@@ -508,6 +508,10 @@ mod tests {
         assert!(error.is_unknown_provider());
         assert!(!error.is_unknown_entity_type());
         assert!(!error.is_invalid_address());
-        assert_eq!(error.to_string(), "unknown provider \"myanimelist\"");
+        assert_eq!(
+            error.to_string(),
+            "unknown provider \"myanimelist\"; expected mal, anilist, kitsu, anidb, anime_planet, \
+             anisearch, animeschedule, syoboi, ann, livechart, simkl or animecountdown"
+        );
     }
 }

@@ -4,9 +4,47 @@
 //! way the domain constructors do, in this order: the provider name, then the entity type,
 //! then the address.
 
+use std::fmt;
+
 use echora_protos::shared_proto::v1::{EntityType as ProtoEntityType, PageKey as ProtoPageKey};
 
+use crate::error::write_choices;
 use crate::{EntityType, KeyError, PageKey, Provider};
+
+/// Lists every `shared_proto.v1.EntityType` a request may name, with its number.
+///
+/// Services add it to an error about a missing or unknown entity type, so the caller sees the
+/// accepted values. The list follows [`EntityType::ALL`].
+///
+/// # Examples
+///
+/// ```
+/// assert_eq!(
+///     echora_domain::build_proto_entity_type_choices(),
+///     "ENTITY_TYPE_ANIME (1), ENTITY_TYPE_CHARACTER (2) or ENTITY_TYPE_EPISODE (3)"
+/// );
+/// ```
+#[must_use]
+pub fn build_proto_entity_type_choices() -> String {
+    ProtoEntityTypeChoices.to_string()
+}
+
+/// Writes the proto entity type list that [`build_proto_entity_type_choices`] returns.
+struct ProtoEntityTypeChoices;
+
+impl fmt::Display for ProtoEntityTypeChoices {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let choices = EntityType::ALL.map(|entity_type| {
+            let proto_entity_type = ProtoEntityType::from(entity_type);
+            format!(
+                "{} ({})",
+                proto_entity_type.as_str_name(),
+                i32::from(proto_entity_type)
+            )
+        });
+        write_choices(formatter, &choices)
+    }
+}
 
 impl From<EntityType> for ProtoEntityType {
     fn from(entity_type: EntityType) -> Self {
@@ -98,11 +136,20 @@ mod tests {
             EntityType::try_from(ProtoEntityType::Unspecified as i32).unwrap_err();
         assert!(unspecified_error.is_unspecified_entity_type());
         assert!(!unspecified_error.is_unknown_entity_type());
+        assert_eq!(
+            unspecified_error.to_string(),
+            "entity type must be specified; expected ENTITY_TYPE_ANIME (1), \
+             ENTITY_TYPE_CHARACTER (2) or ENTITY_TYPE_EPISODE (3)"
+        );
 
         let unknown_error = EntityType::try_from(99).unwrap_err();
         assert!(unknown_error.is_unknown_entity_type());
         assert!(!unknown_error.is_unspecified_entity_type());
-        assert_eq!(unknown_error.to_string(), "unknown EntityType number 99");
+        assert_eq!(
+            unknown_error.to_string(),
+            "unknown EntityType number 99; expected ENTITY_TYPE_ANIME (1), \
+             ENTITY_TYPE_CHARACTER (2) or ENTITY_TYPE_EPISODE (3)"
+        );
     }
 
     #[test]

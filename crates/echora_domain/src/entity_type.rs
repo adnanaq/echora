@@ -108,6 +108,9 @@ mod tests {
         let error = "manga".parse::<EntityType>().unwrap_err();
         assert!(error.is_unknown_entity_type());
         assert!(!error.is_unknown_provider());
-        assert_eq!(error.to_string(), "unknown entity type: manga");
+        assert_eq!(
+            error.to_string(),
+            "unknown entity type: manga; expected anime, character or episode"
+        );
     }
 }

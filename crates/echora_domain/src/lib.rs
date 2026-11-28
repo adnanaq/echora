@@ -50,5 +50,8 @@ pub use entity_type::EntityType;
 pub use error::KeyError;
 #[doc(inline)]
 pub use page_key::{Address, PageKey};
+#[cfg(feature = "proto")]
+#[doc(inline)]
+pub use proto::build_proto_entity_type_choices;
 #[doc(inline)]
 pub use provider::Provider;

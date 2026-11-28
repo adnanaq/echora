@@ -4,7 +4,9 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use echora_domain::{EntityType as DbEntityType, PageKey, Provider};
+use echora_domain::{
+    EntityType as DbEntityType, PageKey, Provider, build_proto_entity_type_choices,
+};
 use postgres_db::{
     AnimeCompanyInput, AnimeRelationClaimInput, AnimeRelationInput, AnimeRelationsAndGraphInput,
     AnimeSourceMaterialInput, CompanyXrefInput, PageSource, SourceMaterialXrefInput,
@@ -298,11 +300,15 @@ fn map_anime_relation_type(enum_number: i32) -> Result<&'static str, Status> {
 ///
 /// # Errors
 ///
-/// Returns `INVALID_ARGUMENT` for an unspecified or unknown value.
+/// Returns `INVALID_ARGUMENT` for an unspecified or unknown value, listing the values that are
+/// accepted.
 pub(crate) fn map_entity_type(enum_number: i32) -> Result<DbEntityType, Status> {
     DbEntityType::try_from(enum_number).map_err(|err| {
         if err.is_unspecified_entity_type() {
-            Status::invalid_argument("relation_claim.target_page.entity_type must be specified")
+            Status::invalid_argument(format!(
+                "relation_claim.target_page.entity_type must be specified; expected {}",
+                build_proto_entity_type_choices()
+            ))
         } else {
             Status::invalid_argument(err.to_string())
         }
@@ -765,8 +771,20 @@ mod tests {
             map_entity_type(EntityType::Character as i32).ok(),
             Some(DbEntityType::Character)
         );
-        assert!(map_entity_type(EntityType::Unspecified as i32).is_err());
-        assert!(map_entity_type(99).is_err());
+        let accepted_entity_types =
+            "ENTITY_TYPE_ANIME (1), ENTITY_TYPE_CHARACTER (2) or ENTITY_TYPE_EPISODE (3)";
+        assert_eq!(
+            map_entity_type(EntityType::Unspecified as i32)
+                .unwrap_err()
+                .message(),
+            format!(
+                "relation_claim.target_page.entity_type must be specified; expected {accepted_entity_types}"
+            )
+        );
+        assert_eq!(
+            map_entity_type(99).unwrap_err().message(),
+            format!("unknown EntityType number 99; expected {accepted_entity_types}")
+        );
     }
 
     async fn assert_lookup_values_exist(

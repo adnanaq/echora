@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use crate::{EntityType, Provider};
+
 /// Reports a provider name, entity type or page address that is not valid.
 ///
 /// The `is_*` methods tell the cases apart, so a caller can answer each with its own
@@ -129,24 +131,86 @@ impl KeyError {
     }
 }
 
+/// Writes the message, ending with the values that would have been accepted.
+///
+/// A refused provider or entity type names the accepted values, so a caller can correct the
+/// request without reading the proto. The lists come from [`Provider::ALL`] and
+/// [`EntityType::ALL`], so a new value shows up in every message.
 impl fmt::Display for KeyError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
-            KeyErrorKind::UnknownProvider(name) => write!(formatter, "unknown provider {name:?}"),
+            KeyErrorKind::UnknownProvider(name) => {
+                write!(formatter, "unknown provider {name:?}; expected ")?;
+                write_choices(formatter, &Provider::ALL.map(Provider::as_str))
+            }
             KeyErrorKind::UnknownEntityType(name) => {
-                write!(formatter, "unknown entity type: {name}")
+                write!(formatter, "unknown entity type: {name}; expected ")?;
+                write_choices(formatter, &EntityType::ALL.map(EntityType::as_str))
             }
             #[cfg(feature = "proto")]
-            KeyErrorKind::UnknownEntityTypeNumber(enum_number) => {
-                write!(formatter, "unknown EntityType number {enum_number}")
-            }
+            KeyErrorKind::UnknownEntityTypeNumber(enum_number) => write!(
+                formatter,
+                "unknown EntityType number {enum_number}; expected {}",
+                crate::build_proto_entity_type_choices()
+            ),
             #[cfg(feature = "proto")]
-            KeyErrorKind::UnspecifiedEntityType => {
-                write!(formatter, "entity type must be specified")
-            }
+            KeyErrorKind::UnspecifiedEntityType => write!(
+                formatter,
+                "entity type must be specified; expected {}",
+                crate::build_proto_entity_type_choices()
+            ),
             KeyErrorKind::InvalidAddress(message) => formatter.write_str(message),
         }
     }
 }
 
+/// Writes `choices` as one list, as in `a, b or c`.
+pub(crate) fn write_choices<T: fmt::Display>(
+    formatter: &mut fmt::Formatter<'_>,
+    choices: &[T],
+) -> fmt::Result {
+    let Some((last_choice, leading_choices)) = choices.split_last() else {
+        return Ok(());
+    };
+    for (position, choice) in leading_choices.iter().enumerate() {
+        if position > 0 {
+            formatter.write_str(", ")?;
+        }
+        write!(formatter, "{choice}")?;
+    }
+    if !leading_choices.is_empty() {
+        formatter.write_str(" or ")?;
+    }
+    write!(formatter, "{last_choice}")
+}
+
 impl std::error::Error for KeyError {}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt;
+
+    use super::*;
+
+    struct ChoiceList<'choices>(&'choices [&'choices str]);
+
+    impl fmt::Display for ChoiceList<'_> {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write_choices(formatter, self.0)
+        }
+    }
+
+    #[test]
+    fn write_choices_joins_with_commas_and_or_before_last_choice() {
+        assert_eq!(ChoiceList(&[]).to_string(), "");
+        assert_eq!(ChoiceList(&["anime"]).to_string(), "anime");
+        assert_eq!(
+            ChoiceList(&["anime", "episode"]).to_string(),
+            "anime or episode"
+        );
+        assert_eq!(
+            ChoiceList(&["anime", "character", "episode"]).to_string(),
+            "anime, character or episode"
+        );
+    }
+}

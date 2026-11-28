@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use echora_domain::{KeyError, PageKey, Provider};
+use echora_domain::{KeyError, PageKey, Provider, build_proto_entity_type_choices};
 use opentelemetry::global;
 use opentelemetry::metrics::Gauge;
 use postgres_db::{
@@ -884,11 +884,15 @@ fn build_page_observation(
 /// # Errors
 ///
 /// Returns `INVALID_ARGUMENT` for an unknown provider, an unspecified or unknown entity type,
-/// or an address the provider's pattern does not allow.
+/// or an address the provider's pattern does not allow. The message for a provider or entity
+/// type lists the values that are accepted.
 fn parse_page_key(proto_key: ProtoPageKey) -> Result<PageKey, Status> {
     PageKey::try_from(proto_key).map_err(|err| {
-        if err.is_unspecified_entity_type() || err.is_unknown_entity_type() {
-            Status::invalid_argument("page.page_key.entity_type must be specified")
+        if err.is_unspecified_entity_type() {
+            Status::invalid_argument(format!(
+                "page.page_key.entity_type must be specified; expected {}",
+                build_proto_entity_type_choices()
+            ))
         } else {
             map_key_error(err)
         }
@@ -1862,6 +1866,44 @@ mod tests {
                 .expect_err("incomplete page must be refused");
             assert_eq!(status.code(), tonic::Code::InvalidArgument);
         }
+    }
+
+    #[test]
+    fn build_page_observation_unset_or_unknown_key_value_lists_accepted_values() {
+        let refused_message = |entity_type: i32, provider: &str| {
+            let mut stored_page = build_stored_page(Vec::new());
+            stored_page.page_key = Some(ProtoPageKey {
+                provider: provider.to_owned(),
+                entity_type,
+                address: "21".to_owned(),
+            });
+            let status = build_page_observation(stored_page, &HashSet::new())
+                .expect_err("invalid page key must be refused");
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+            status
+                .message()
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+        };
+
+        assert_eq!(
+            refused_message(ProtoEntityType::Unspecified as i32, "mal"),
+            "page.page_key.entity_type must be specified; expected ENTITY_TYPE_ANIME (1), \
+             ENTITY_TYPE_CHARACTER (2) or ENTITY_TYPE_EPISODE (3)"
+        );
+        assert_eq!(
+            refused_message(99, "mal"),
+            "invalid argument: unknown EntityType number 99; expected ENTITY_TYPE_ANIME (1), \
+             ENTITY_TYPE_CHARACTER (2) or ENTITY_TYPE_EPISODE (3)"
+        );
+        assert_eq!(
+            refused_message(ProtoEntityType::Anime as i32, "myanimelist"),
+            "invalid argument: unknown provider \"myanimelist\"; expected mal, anilist, kitsu, \
+             anidb, anime_planet, anisearch, animeschedule, syoboi, ann, livechart, simkl or \
+             animecountdown"
+        );
     }
 
     #[sqlx::test(migrations = "../postgres_db/migrations")]
