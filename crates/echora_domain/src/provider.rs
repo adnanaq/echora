@@ -91,8 +91,14 @@ impl Provider {
 
     /// Validates that `address` matches this provider's address format for `entity_type`.
     ///
-    /// A MAL episode page has no ID of its own, so its address is the work's ID and the
-    /// episode number joined by a colon, as in `21:1`.
+    /// Each provider's rules are these:
+    ///
+    /// - MAL, `AniList`, `AniDB`, aniSearch, ANN, `LiveChart`, SIMKL, `AnimeCountdown` and Syoboi
+    ///   addresses are a run of ASCII digits.
+    /// - A MAL episode page has no ID of its own, so its address is the work's ID and the
+    ///   episode number joined by a colon, as in `21:1`.
+    /// - Kitsu, Anime-Planet and `AnimeSchedule` addresses are slugs, which may not hold `/`, `?`,
+    ///   `#`, whitespace or control characters, Unicode ones included.
     ///
     /// # Examples
     ///
@@ -154,12 +160,13 @@ impl Provider {
                 }
             }
             Self::Kitsu | Self::AnimePlanet | Self::AnimeSchedule => {
-                if address
-                    .bytes()
-                    .any(|byte| matches!(byte, b'/' | b'?' | b'#' | b' ' | b'\t' | b'\n' | b'\r'))
-                {
+                if address.chars().any(|character| {
+                    character.is_whitespace()
+                        || character.is_control()
+                        || matches!(character, '/' | '?' | '#')
+                }) {
                     Err(KeyError::invalid_address(format!(
-                        "provider {} address contains invalid path or whitespace characters: {address:?}",
+                        "provider {} address contains path, whitespace or control characters: {address:?}",
                         self.as_str()
                     )))
                 } else {
@@ -293,6 +300,78 @@ mod tests {
     }
 
     #[test]
+    fn provider_validate_address_slug_with_unicode_whitespace_or_control_character_returns_invalid_address()
+     {
+        for provider in [
+            Provider::Kitsu,
+            Provider::AnimePlanet,
+            Provider::AnimeSchedule,
+        ] {
+            assert!(
+                provider
+                    .validate_address(EntityType::Anime, "shingeki-no-kyojin-café")
+                    .is_ok()
+            );
+            for refused_address in [
+                "cowboy\u{a0}bebop",
+                "cowboy\u{3000}bebop",
+                "cowboy\u{2028}bebop",
+                "cowboy\u{b}bebop",
+                "cowboy\u{c}bebop",
+                "cowboy\u{0}bebop",
+                "cowboy\u{7f}bebop",
+                "cowboy bebop",
+                "cowboy?bebop",
+                "cowboy#bebop",
+            ] {
+                let error = provider
+                    .validate_address(EntityType::Anime, refused_address)
+                    .unwrap_err();
+                assert!(error.is_invalid_address());
+                assert_eq!(
+                    error.to_string(),
+                    format!(
+                        "provider {} address contains path, whitespace or control characters: {refused_address:?}",
+                        provider.as_str()
+                    )
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn provider_validate_address_numeric_provider_non_ascii_digits_or_empty_returns_invalid_address()
+     {
+        for provider in [
+            Provider::Mal,
+            Provider::AniList,
+            Provider::AniDb,
+            Provider::AniSearch,
+            Provider::Ann,
+            Provider::LiveChart,
+            Provider::Simkl,
+            Provider::AnimeCountdown,
+            Provider::Syoboi,
+        ] {
+            assert!(provider.validate_address(EntityType::Anime, "21").is_ok());
+            for refused_address in ["２１", "٢١", "21\u{a0}", "-21", "+21", ""] {
+                assert!(
+                    provider
+                        .validate_address(EntityType::Anime, refused_address)
+                        .unwrap_err()
+                        .is_invalid_address()
+                );
+            }
+        }
+        assert!(
+            Provider::Mal
+                .validate_address(EntityType::Episode, "２１:1")
+                .unwrap_err()
+                .is_invalid_address()
+        );
+    }
+
+    #[test]
     fn provider_from_str_round_trips_every_lookup_value() {
         for provider_name in [
             "mal",
@@ -337,10 +416,6 @@ mod tests {
         assert!(error.is_unknown_provider());
         assert!(!error.is_unknown_entity_type());
         assert!(!error.is_invalid_address());
-        assert!(
-            error
-                .to_string()
-                .starts_with("unknown provider \"myanimelist\"")
-        );
+        assert_eq!(error.to_string(), "unknown provider \"myanimelist\"");
     }
 }

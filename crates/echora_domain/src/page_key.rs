@@ -8,6 +8,10 @@ use crate::{EntityType, KeyError, Provider};
 ///
 /// An address is only built together with the provider and entity type whose rules it
 /// passed, so every `Address` is valid for the page it was built for.
+///
+/// `Address` has no serde form of its own on purpose. An address read on its own could not
+/// be checked, since its rules depend on the provider and entity type, so it is only read
+/// and written as part of a [`PageKey`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Address(String);
 
@@ -178,8 +182,8 @@ mod tests {
         let error = PageKey::new(Provider::Mal, EntityType::Anime, "invalid").unwrap_err();
         assert!(error.is_invalid_address());
         assert_eq!(
-            error.to_string().lines().next(),
-            Some("provider mal requires a numeric address, got \"invalid\"")
+            error.to_string(),
+            "provider mal requires a numeric address, got \"invalid\""
         );
     }
 

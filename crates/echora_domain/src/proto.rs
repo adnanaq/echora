@@ -90,11 +90,7 @@ mod tests {
         let unknown_error = EntityType::try_from(99).unwrap_err();
         assert!(unknown_error.is_unknown_entity_type());
         assert!(!unknown_error.is_unspecified_entity_type());
-        assert!(
-            unknown_error
-                .to_string()
-                .starts_with("unknown EntityType number 99")
-        );
+        assert_eq!(unknown_error.to_string(), "unknown EntityType number 99");
     }
 
     #[test]

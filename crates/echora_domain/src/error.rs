@@ -1,16 +1,20 @@
 //! The error returned when a provider, entity type or page address is refused.
 
-use std::backtrace::{Backtrace, BacktraceStatus};
 use std::fmt;
 
 /// Reports a provider name, entity type or page address that is not valid.
 ///
 /// The `is_*` methods tell the cases apart, so a caller can answer each with its own
-/// message or status code.
+/// message or status code. `Display` writes one sentence naming the refused value, which
+/// callers use as the text of their own error, such as a gRPC `INVALID_ARGUMENT` message.
+///
+/// A key error carries no backtrace. A refused key is bad input, not a fault, and every
+/// service turns it into its own error type through `From` (`postgres_db::Error`,
+/// `temporal_workflows::PortError`), which captures the backtrace at the point the key was
+/// refused. A second backtrace here would only repeat that one inside the message.
 #[derive(Debug)]
 pub struct KeyError {
     kind: KeyErrorKind,
-    backtrace: Backtrace,
 }
 
 #[derive(Debug)]
@@ -25,12 +29,9 @@ enum KeyErrorKind {
 }
 
 impl KeyError {
-    /// Creates an error of `kind`, capturing a backtrace when `RUST_BACKTRACE` asks for one.
-    fn from_kind(kind: KeyErrorKind) -> Self {
-        Self {
-            kind,
-            backtrace: Backtrace::capture(),
-        }
+    /// Creates an error of `kind`.
+    const fn from_kind(kind: KeyErrorKind) -> Self {
+        Self { kind }
     }
 
     /// Creates an error for a provider name no [`crate::Provider`] has.
@@ -145,13 +146,6 @@ impl fmt::Display for KeyError {
             }
             KeyErrorKind::InvalidAddress(message) => formatter.write_str(message),
         }
-        .and_then(|()| {
-            if self.backtrace.status() == BacktraceStatus::Captured {
-                write!(formatter, "\n\nbacktrace:\n{}", self.backtrace)
-            } else {
-                Ok(())
-            }
-        })
     }
 }
 

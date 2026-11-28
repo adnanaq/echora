@@ -6,7 +6,7 @@ Domain types that every Echora Rust service shares, so the PostgreSQL Service, t
 
 - `Provider`: an external site whose anime pages the catalogue stores. `Provider::ALL` lists every provider in the order of the `provider` lookup table.
 - `EntityType`: a work, character or episode, which is also what a provider page describes. The variants follow the `shared_proto.v1.EntityType` numbers.
-- `Address` and `PageKey`: one provider page. A page key is built only through `PageKey::new`, which checks the address against its provider's rules for that entity type, so a MAL episode address is `<work id>:<episode number>` and a Kitsu address may not hold `/`, `?`, `#` or whitespace.
+- `Address` and `PageKey`: one provider page. A page key is built only through `PageKey::new`, which checks the address against its provider's rules for that entity type, so a MAL episode address is `<work id>:<episode number>` and a Kitsu, Anime-Planet or AnimeSchedule address may not hold `/`, `?`, `#`, whitespace or control characters, Unicode ones included.
 - `KeyError`: why a provider name, entity type or address was refused. `is_unknown_provider`, `is_unknown_entity_type`, `is_unspecified_entity_type` and `is_invalid_address` tell the cases apart, so each service answers with its own status code.
 
 Every value is written by its lookup name (`mal`, `anime_planet`, `episode`), the same name the PostgreSQL lookup tables and the protos use.
