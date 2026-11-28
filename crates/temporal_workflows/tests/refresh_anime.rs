@@ -432,7 +432,12 @@ fn scheduling_helpers_compute_backoff_priority_and_parse_slugs() {
         assert_eq!(<&'static str>::from(trigger), trigger.as_str());
         assert!((1..=4).contains(&trigger.default_priority_key()));
     }
-    assert!(RefreshTrigger::from_str("unknown").is_err());
+    assert_eq!(
+        RefreshTrigger::from_str("manual")
+            .expect_err("unknown trigger")
+            .to_string(),
+        "unknown refresh trigger: \"manual\""
+    );
 
     let err_with_source =
         PortError::retryable("boom").with_source(std::io::Error::other("io failure"));
@@ -882,6 +887,7 @@ async fn refresh_anime_workflow_refreshes_due_pages_retries_aborted_and_starts_d
             pages: vec![
                 build_page_summary(Provider::Mal, "1", false, None),
                 build_page_summary(Provider::Kitsu, "2", true, None),
+                build_page_summary(Provider::Ann, "3", false, None),
             ],
             entity_merge_version: Some(1),
         };
@@ -932,6 +938,12 @@ async fn refresh_anime_workflow_refreshes_due_pages_retries_aborted_and_starts_d
     ensure!(outcome.final_outcome == RefreshOutcome::Succeeded);
 
     let state = fake.state.lock().expect("lock");
+    ensure!(
+        state
+            .fetch_calls
+            .iter()
+            .all(|(page_key, _)| page_key.provider() != Provider::Ann)
+    );
     ensure!(state.merge_calls == 3);
     ensure!(state.merge_versions_seen == vec![2, 2, 2]);
     ensure!(state.recorded_outcomes == vec![(anime_id, RefreshOutcome::Succeeded, 7)]);
