@@ -19,6 +19,8 @@ sqlx = ["dep:sqlx"]
 
 [dependencies]
 echora_protos = { workspace = true, optional = true }
+# Unicode's Default_Ignorable_Code_Point set, for refusing invisible characters in slugs.
+icu_properties = { workspace = true, features = ["compiled_data"] }
 serde = { workspace = true, optional = true }
 sqlx = { workspace = true, optional = true, features = ["postgres"] }
 

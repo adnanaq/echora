@@ -3,6 +3,9 @@
 use std::fmt;
 use std::str::FromStr;
 
+use icu_properties::CodePointSetData;
+use icu_properties::props::DefaultIgnorableCodePoint;
+
 use crate::{EntityType, KeyError};
 
 /// Supported external anime metadata providers.
@@ -208,7 +211,7 @@ fn is_slug_address(address: &str) -> bool {
             character.is_whitespace()
                 || character.is_control()
                 || character.is_uppercase()
-                || is_invisible_format_character(character)
+                || is_invisible_character(character)
                 // TODO(ECHO-141): refuse `%` and `:` too once saves skip a linked page key they
                 // refuse. Three live AnimeSchedule pages link broken keys holding them, and
                 // refusing those keys now would fail the whole save of each linking work.
@@ -216,21 +219,14 @@ fn is_slug_address(address: &str) -> bool {
         })
 }
 
-/// Returns whether `character` changes how text displays without showing a glyph.
+/// Returns whether `character` renders as nothing, so a slug holding it looks like one without.
 ///
-/// These are the soft hyphen, the zero-width spaces and joiners, the bidirectional marks,
-/// embeddings, overrides and isolates, the word joiner and invisible operators, and the
-/// byte-order mark. A slug holding one looks the same as a slug without it.
-fn is_invisible_format_character(character: char) -> bool {
-    matches!(
-        character,
-        '\u{ad}'
-            | '\u{200b}'..='\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{feff}'
-    )
+/// This is Unicode's `Default_Ignorable_Code_Point` property, which covers the soft hyphen,
+/// zero-width spaces and joiners, bidirectional marks and overrides, variation selectors,
+/// Hangul fillers, tag characters and the byte-order mark. Unicode assigns new characters of
+/// this kind inside the same ranges, so the set stays complete without a hand-written list.
+fn is_invisible_character(character: char) -> bool {
+    CodePointSetData::new::<DefaultIgnorableCodePoint>().contains(character)
 }
 
 /// Returns whether a run of digits has a zero before other digits, as in `021`.
@@ -393,6 +389,14 @@ mod tests {
                 "cowboy\u{202e}bebop",
                 "cowboy\u{2066}bebop",
                 "cowboy\u{ad}bebop",
+                "cowboy\u{34f}bebop",
+                "cowboy\u{fe0f}bebop",
+                "cowboy\u{3164}bebop",
+                "cowboy\u{ffa0}bebop",
+                "cowboy\u{115f}bebop",
+                "cowboy\u{180e}bebop",
+                "cowboy\u{61c}bebop",
+                "cowboy\u{e0001}bebop",
                 "cowboy\u{b}bebop",
                 "cowboy\u{0}bebop",
                 "cowboy\u{7f}bebop",
