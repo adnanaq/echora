@@ -63,12 +63,10 @@ impl FromStr for EntityType {
     type Err = KeyError;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        match raw {
-            "anime" => Ok(Self::Anime),
-            "character" => Ok(Self::Character),
-            "episode" => Ok(Self::Episode),
-            other => Err(KeyError::unknown_entity_type(other)),
-        }
+        Self::ALL
+            .into_iter()
+            .find(|entity_type| entity_type.as_str() == raw)
+            .ok_or_else(|| KeyError::unknown_entity_type(raw))
     }
 }
 

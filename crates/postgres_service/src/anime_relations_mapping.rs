@@ -304,7 +304,7 @@ pub(crate) fn map_entity_type(enum_number: i32) -> Result<DbEntityType, Status> 
         if err.is_unspecified_entity_type() {
             Status::invalid_argument("relation_claim.target_page.entity_type must be specified")
         } else {
-            Status::invalid_argument(format!("unknown EntityType number {enum_number}"))
+            Status::invalid_argument(err.to_string())
         }
     })
 }

@@ -1,13 +1,13 @@
 //! Deterministic `RefreshAnimeWorkflow` orchestrating page fetches, merges, and downstream starts.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::num::NonZeroU32;
 use std::pin::Pin;
 use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use echora_domain::PageKey;
+use echora_domain::{PageKey, Provider};
 use futures::FutureExt as _;
 use temporalio_common::{Priority, RetryPolicy};
 use temporalio_macros::{workflow, workflow_methods};
@@ -275,6 +275,40 @@ pub fn matches_fetch_request(
     }
 }
 
+/// Lists the providers of `pages` that [`select_pages_to_refresh`] skips, each once.
+///
+/// These providers have no fetcher, so their pages are never refreshed. The workflow logs
+/// them on each cycle, which tells a refresh that skipped pages apart from one where nothing
+/// was due.
+///
+/// # Examples
+///
+/// ```
+/// use echora_domain::{EntityType, PageKey, Provider};
+/// use temporal_workflows::{EntityPageSummary, find_providers_without_page_fetcher};
+///
+/// let build_page = |provider, address| EntityPageSummary {
+///     page_key: PageKey::new(provider, EntityType::Anime, address).expect("valid page key"),
+///     is_partial_source: false,
+///     fetched_at_epoch_seconds: None,
+///     is_dead: false,
+///     fetch_failed_at_epoch_seconds: None,
+///     fetch_failures: 0,
+/// };
+/// let pages = [build_page(Provider::Mal, "1"), build_page(Provider::Simkl, "2")];
+/// assert_eq!(find_providers_without_page_fetcher(&pages), vec![Provider::Simkl]);
+/// ```
+#[must_use]
+pub fn find_providers_without_page_fetcher(pages: &[EntityPageSummary]) -> Vec<Provider> {
+    pages
+        .iter()
+        .map(|page| page.page_key.provider())
+        .filter(|provider| !has_page_fetcher(*provider))
+        .collect::<BTreeSet<Provider>>()
+        .into_iter()
+        .collect()
+}
+
 /// Selects the deduplicated list of [`RefreshPageInput`] tasks to run.
 ///
 /// Pages of a provider outside [`crate::PAGE_FETCH_PROVIDERS`] are never selected, since no
@@ -378,9 +412,10 @@ mod workflow_impl {
         RefreshAnimeInput, RefreshAnimeOutcome, RefreshBodyError, RefreshOutcome, RefreshProgress,
         RefreshTrigger, SyncWorkflowContext, UpdateServiceActivities, WorkflowCancellationToken,
         WorkflowContext, WorkflowContextView, WorkflowResult, WorkflowTermination,
-        build_update_service_activity_options, call_record_refresh, finish_cycle, merge_priority,
-        resolve_priority_key, run_pending_merge, run_refresh_page_batch, select_pages_to_refresh,
-        to_epoch_seconds, workflow, workflow_methods,
+        build_update_service_activity_options, call_record_refresh,
+        find_providers_without_page_fetcher, finish_cycle, merge_priority, resolve_priority_key,
+        run_pending_merge, run_refresh_page_batch, select_pages_to_refresh, to_epoch_seconds,
+        workflow, workflow_methods,
     };
     use tracing::{Level, event};
 
@@ -503,6 +538,21 @@ mod workflow_impl {
                 ctx.state_mut(|state| std::mem::take(&mut state.pending_fetch_requests));
             let include_due_pages = is_first_cycle && input.trigger != RefreshTrigger::Remerge;
             let now_epoch_seconds = to_epoch_seconds(ctx.workflow_time());
+            let skipped_providers = find_providers_without_page_fetcher(&list_output.pages);
+            if !skipped_providers.is_empty() {
+                let skipped_provider_names = skipped_providers
+                    .iter()
+                    .map(|provider| provider.as_str())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                event!(
+                    name: "update_service.refresh.providers_without_fetcher",
+                    Level::INFO,
+                    anime.id = %input.anime_id,
+                    provider.names = %skipped_provider_names,
+                    "skipping pages of {{provider.names}} for {{anime.id}}, which have no fetcher yet",
+                );
+            }
             let pages_to_refresh = select_pages_to_refresh(
                 &list_output.pages,
                 now_epoch_seconds,

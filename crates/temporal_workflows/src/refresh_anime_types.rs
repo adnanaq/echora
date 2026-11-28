@@ -63,29 +63,27 @@ mod duration_seconds {
 
 /// Error returned when parsing a refresh trigger name fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParseSlugError {
-    expected: &'static str,
+pub struct ParseTriggerError {
     input: String,
 }
 
-impl ParseSlugError {
-    /// Creates a parse error describing `expected` and the rejected `input`.
+impl ParseTriggerError {
+    /// Creates a parse error for the rejected trigger name `input`.
     #[must_use]
-    pub(crate) fn new(expected: &'static str, input: impl Into<String>) -> Self {
+    pub(crate) fn new(input: impl Into<String>) -> Self {
         Self {
-            expected,
             input: input.into(),
         }
     }
 }
 
-impl fmt::Display for ParseSlugError {
+impl fmt::Display for ParseTriggerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "unknown {}: {:?}", self.expected, self.input)
+        write!(f, "unknown refresh trigger: {:?}", self.input)
     }
 }
 
-impl std::error::Error for ParseSlugError {}
+impl std::error::Error for ParseTriggerError {}
 
 /// Origin that started a refresh workflow, mapped to priority and fairness keys.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
@@ -182,7 +180,7 @@ impl From<RefreshTrigger> for &'static str {
 }
 
 impl TryFrom<String> for RefreshTrigger {
-    type Error = ParseSlugError;
+    type Error = ParseTriggerError;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
         value.parse()
@@ -196,13 +194,13 @@ impl fmt::Display for RefreshTrigger {
 }
 
 impl FromStr for RefreshTrigger {
-    type Err = ParseSlugError;
+    type Err = ParseTriggerError;
 
     fn from_str(input: &str) -> Result<Self, Self::Err> {
         Self::ALL
             .into_iter()
             .find(|trigger| trigger.as_str() == input)
-            .ok_or_else(|| ParseSlugError::new("refresh trigger", input))
+            .ok_or_else(|| ParseTriggerError::new(input))
     }
 }
 

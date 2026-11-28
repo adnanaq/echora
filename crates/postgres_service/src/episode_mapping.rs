@@ -120,7 +120,7 @@ pub fn to_proto_episode_reference(known_episode: EpisodeReferenceInput) -> Episo
                      source,
                      title,
                  }| ProtoPageSource {
-                    page_key: Some(ProtoPageKey::from(&page_key)),
+                    page_key: Some(ProtoPageKey::from(page_key)),
                     source: source.map(String::from).unwrap_or_default(),
                     title: title.unwrap_or_default(),
                 },

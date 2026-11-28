@@ -48,7 +48,7 @@ pub use ports::{
 pub use refresh_anime_types::{
     DEFAULT_MERGE_COALESCE_WAIT_SECONDS, DEFAULT_MERGE_FIRST_WAIT_MINUTES, DEFAULT_MERGE_VERSION,
     DEFAULT_REFRESH_AFTER_DAYS, EntityPageSummary, EntityPages, FetchRequestedSignal,
-    ListEntityPagesOutput, MAX_PAGE_RETRY_BACKOFF_HOURS, MergeAnimeOutput, ParseSlugError,
+    ListEntityPagesOutput, MAX_PAGE_RETRY_BACKOFF_HOURS, MergeAnimeOutput, ParseTriggerError,
     RecordRefreshInput, RefreshAnimeInput, RefreshAnimeOutcome, RefreshOutcome, RefreshPageInput,
     RefreshPageOutput, RefreshSettings, RefreshTrigger, SECONDS_PER_DAY, StartEntityWorkflowsInput,
     build_refresh_anime_workflow_id, build_refresh_episode_workflow_id,
@@ -56,8 +56,9 @@ pub use refresh_anime_types::{
 };
 #[doc(inline)]
 pub use refresh_anime_workflow::{
-    RefreshAnimeWorkflow, build_priority, compute_page_backoff_seconds, is_page_due,
-    matches_fetch_request, merge_priority, select_pages_to_refresh,
+    RefreshAnimeWorkflow, build_priority, compute_page_backoff_seconds,
+    find_providers_without_page_fetcher, is_page_due, matches_fetch_request, merge_priority,
+    select_pages_to_refresh,
 };
 
 /// Development namespace, used when `TEMPORAL_NAMESPACE` is unset.
@@ -116,7 +117,7 @@ pub fn has_page_fetcher(provider: Provider) -> bool {
 pub enum WorkerQueueSpec {
     /// Registers workflows and core orchestration activities on `update-service`.
     UpdateService,
-    /// Registers provider fetch activities on `provider-<slug>`.
+    /// Registers provider fetch activities on `provider-<name>`.
     Provider(Provider),
     /// Registers AI activities on `agent-service`.
     AgentService,

@@ -18,21 +18,14 @@ pub struct Address(String);
 impl Address {
     /// Creates a validated page address for a `provider` page describing `entity_type`.
     ///
-    /// # Examples
-    ///
-    /// ```
-    /// use echora_domain::{Address, EntityType, Provider};
-    ///
-    /// let address = Address::new(Provider::Mal, EntityType::Anime, "21")?;
-    /// assert_eq!(address.as_str(), "21");
-    /// # Ok::<(), echora_domain::KeyError>(())
-    /// ```
+    /// Only [`PageKey::new`] builds an address, since an address is valid only together with
+    /// the provider and entity type it was checked for.
     ///
     /// # Errors
     ///
     /// Returns an invalid-address error when `address` does not match
     /// `provider`'s identifier rules for `entity_type`.
-    pub fn new(
+    pub(crate) fn new(
         provider: Provider,
         entity_type: EntityType,
         address: impl Into<String>,
@@ -47,11 +40,11 @@ impl Address {
     /// # Examples
     ///
     /// ```
-    /// use echora_domain::{Address, EntityType, Provider};
+    /// use echora_domain::{EntityType, PageKey, Provider};
     ///
-    /// let address =
-    ///     Address::new(Provider::Mal, EntityType::Anime, "21").expect("MAL addresses are numeric");
-    /// assert_eq!(address.as_str(), "21");
+    /// let page_key =
+    ///     PageKey::new(Provider::Mal, EntityType::Anime, "21").expect("MAL addresses are numeric");
+    /// assert_eq!(page_key.address().as_str(), "21");
     /// ```
     #[must_use]
     pub fn as_str(&self) -> &str {
@@ -134,6 +127,12 @@ impl PageKey {
     #[must_use]
     pub const fn address(&self) -> &Address {
         &self.address
+    }
+
+    /// Splits this page key into its provider, entity type and address text.
+    #[cfg(feature = "proto")]
+    pub(crate) fn into_parts(self) -> (Provider, EntityType, String) {
+        (self.provider, self.entity_type, self.address.0)
     }
 }
 

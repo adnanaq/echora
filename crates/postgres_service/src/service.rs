@@ -169,7 +169,7 @@ impl PostgresService for PostgresGrpcService {
 
         let partial_source_pages = outcome
             .partial_source_pages
-            .iter()
+            .into_iter()
             .map(ProtoPageKey::from)
             .collect();
 
@@ -376,7 +376,7 @@ impl PostgresService for PostgresGrpcService {
                 .pages
                 .into_iter()
                 .map(|page| ProtoEntityPage {
-                    page_key: Some(ProtoPageKey::from(&page.page_key)),
+                    page_key: Some(ProtoPageKey::from(page.page_key)),
                     is_partial_source: page.is_partial_source,
                     fetched_at: page.fetched_at.map(to_proto_timestamp),
                     is_dead: page.is_dead,
@@ -656,7 +656,7 @@ impl PostgresService for PostgresGrpcService {
             pages: pages
                 .into_iter()
                 .map(|entry| ProtoDuePage {
-                    page_key: Some(ProtoPageKey::from(&entry.page_key)),
+                    page_key: Some(ProtoPageKey::from(entry.page_key)),
                     anime_id: entry.anime_id.to_string(),
                 })
                 .collect(),
@@ -754,7 +754,7 @@ fn to_proto_stored_pages(pages: Vec<LoadedSourcePage>) -> Vec<ProtoStoredPage> {
     pages
         .into_iter()
         .map(|page| ProtoStoredPage {
-            page_key: Some(ProtoPageKey::from(&page.page_key)),
+            page_key: Some(ProtoPageKey::from(page.page_key)),
             fetched_at: Some(to_proto_timestamp(page.fetched_at)),
             is_dead: page.is_dead,
             responses: page

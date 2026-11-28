@@ -204,21 +204,10 @@ impl FromStr for Provider {
     type Err = KeyError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "mal" => Ok(Self::Mal),
-            "anilist" => Ok(Self::AniList),
-            "anidb" => Ok(Self::AniDb),
-            "anisearch" => Ok(Self::AniSearch),
-            "ann" => Ok(Self::Ann),
-            "livechart" => Ok(Self::LiveChart),
-            "simkl" => Ok(Self::Simkl),
-            "animecountdown" => Ok(Self::AnimeCountdown),
-            "syoboi" => Ok(Self::Syoboi),
-            "kitsu" => Ok(Self::Kitsu),
-            "anime_planet" => Ok(Self::AnimePlanet),
-            "animeschedule" => Ok(Self::AnimeSchedule),
-            _ => Err(KeyError::unknown_provider(value)),
-        }
+        Self::ALL
+            .into_iter()
+            .find(|provider| provider.as_str() == value)
+            .ok_or_else(|| KeyError::unknown_provider(value))
     }
 }
 
@@ -232,6 +221,8 @@ impl TryFrom<String> for Provider {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
 
     #[test]
@@ -407,6 +398,22 @@ mod tests {
         assert_eq!(providers.len(), Provider::ALL.len());
         for provider in Provider::ALL {
             assert_eq!(provider.as_str().parse::<Provider>().ok(), Some(provider));
+        }
+    }
+
+    #[test]
+    fn provider_as_str_every_provider_distinct_lowercase_ascii() {
+        let provider_names: HashSet<&str> =
+            Provider::ALL.into_iter().map(Provider::as_str).collect();
+        assert_eq!(provider_names.len(), Provider::ALL.len());
+        for provider_name in provider_names {
+            assert_ne!(provider_name, "");
+            assert!(
+                provider_name
+                    .chars()
+                    .all(|character| character.is_ascii_lowercase() || character == '_'),
+                "provider name {provider_name:?} must be lowercase ASCII letters or underscores"
+            );
         }
     }
 

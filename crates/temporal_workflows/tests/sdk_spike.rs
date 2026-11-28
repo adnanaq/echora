@@ -10,7 +10,7 @@ use temporal_workflows::testing::start_local_environment;
 use temporal_workflows::{
     AGENT_SERVICE_TASK_QUEUE, DEFAULT_TEMPORAL_NAMESPACE, PAGE_FETCH_PROVIDERS,
     REFRESH_TRIGGER_SEARCH_ATTRIBUTE, SpikeInput, SpikeWorkflow, UPDATE_SERVICE_TASK_QUEUE,
-    WorkerQueueSpec, build_spike_worker_options, build_worker_options, has_page_fetcher,
+    WorkerQueueSpec, build_spike_worker_options, build_worker_options,
 };
 use temporalio_client::schedules::{
     CreateScheduleOptions, DeleteScheduleOptions, PauseScheduleOptions, ScheduleAction,
@@ -167,12 +167,6 @@ fn page_fetch_providers_lists_each_provider_once_sorted_by_name() {
     assert!(provider_names.is_sorted());
     let distinct_providers: HashSet<Provider> = PAGE_FETCH_PROVIDERS.into_iter().collect();
     assert_eq!(distinct_providers.len(), PAGE_FETCH_PROVIDERS.len());
-    for provider in Provider::ALL {
-        assert_eq!(
-            has_page_fetcher(provider),
-            PAGE_FETCH_PROVIDERS.contains(&provider)
-        );
-    }
 }
 
 #[test]
@@ -183,21 +177,6 @@ fn worker_queue_spec_task_queue_every_provider_prefixes_own_name() {
             format!("provider-{}", provider.as_str())
         );
         assert_eq!(provider.to_string(), provider.as_str());
-    }
-}
-
-#[test]
-fn provider_as_str_every_provider_distinct_lowercase_ascii() {
-    let provider_names: HashSet<&str> = Provider::ALL.into_iter().map(Provider::as_str).collect();
-    assert_eq!(provider_names.len(), Provider::ALL.len());
-    for provider_name in provider_names {
-        assert_ne!(provider_name, "");
-        assert!(
-            provider_name
-                .chars()
-                .all(|character| character.is_ascii_lowercase() || character == '_'),
-            "provider name {provider_name:?} must be lowercase ASCII letters or underscores"
-        );
     }
 }
 

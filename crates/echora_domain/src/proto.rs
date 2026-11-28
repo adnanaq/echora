@@ -56,6 +56,18 @@ impl From<&PageKey> for ProtoPageKey {
     }
 }
 
+/// Moves the page key's address into the message, where `From<&PageKey>` copies it.
+impl From<PageKey> for ProtoPageKey {
+    fn from(page_key: PageKey) -> Self {
+        let (provider, entity_type, address) = page_key.into_parts();
+        Self {
+            provider: provider.as_str().to_owned(),
+            entity_type: ProtoEntityType::from(entity_type).into(),
+            address,
+        }
+    }
+}
+
 /// Reads a proto page key, checking its provider, entity type and address in that order.
 impl TryFrom<ProtoPageKey> for PageKey {
     type Error = KeyError;
@@ -104,6 +116,7 @@ mod tests {
             let proto_page_key = ProtoPageKey::from(&page_key);
             assert_eq!(proto_page_key.provider, "mal");
             assert_eq!(proto_page_key.address, address);
+            assert_eq!(ProtoPageKey::from(page_key.clone()), proto_page_key);
             assert_eq!(PageKey::try_from(proto_page_key).unwrap(), page_key);
         }
     }

@@ -27,8 +27,8 @@ use temporal_workflows::{
     RefreshTrigger, StartEntityWorkflowsInput, UPDATE_SERVICE_TASK_QUEUE, UpdateServiceActivities,
     UpdateServicePorts, UpdateServiceWorkerConfig, WorkerQueueSpec, WorkflowStarterPort,
     build_priority, build_refresh_anime_workflow_id, build_update_service_worker_options,
-    build_worker_options, compute_page_backoff_seconds, is_page_due, matches_fetch_request,
-    merge_priority, select_pages_to_refresh,
+    build_worker_options, compute_page_backoff_seconds, find_providers_without_page_fetcher,
+    is_page_due, matches_fetch_request, merge_priority, select_pages_to_refresh,
 };
 use temporalio_client::{
     Client, WorkflowCancelOptions, WorkflowGetResultOptions, WorkflowIdConflictPolicy,
@@ -801,6 +801,23 @@ async fn start_entity_workflows_cancels_cleanly_when_activity_context_is_cancell
         ))
     ));
     assert_eq!(fake.state.lock().expect("lock").started_batches.len(), 0);
+}
+
+#[test]
+fn find_providers_without_page_fetcher_lists_each_skipped_provider_once() {
+    assert_eq!(
+        find_providers_without_page_fetcher(&[
+            build_page_summary(Provider::Ann, "10", false, None),
+            build_page_summary(Provider::Mal, "9", false, None),
+            build_page_summary(Provider::Ann, "11", true, None),
+            build_page_summary(Provider::Simkl, "12", false, None),
+        ]),
+        vec![Provider::Ann, Provider::Simkl]
+    );
+    assert_eq!(
+        find_providers_without_page_fetcher(&[build_page_summary(Provider::Mal, "9", false, None)]),
+        Vec::<Provider>::new()
+    );
 }
 
 #[tokio::test]

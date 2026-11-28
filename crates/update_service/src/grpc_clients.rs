@@ -299,7 +299,7 @@ impl CatalogueDataPort for GrpcCatalogueAdapter {
             postgres
                 .store_page(StorePageRequest {
                     page: Some(StoredPage {
-                        page_key: Some(ProtoPageKey::from(&page_key)),
+                        page_key: Some(ProtoPageKey::from(page_key)),
                         fetched_at: Some(prost_types::Timestamp::from(failed_at)),
                         is_not_found: false,
                         is_dead: false,
