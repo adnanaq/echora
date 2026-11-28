@@ -99,9 +99,12 @@ impl Provider {
     ///   keep zero padding would need a rule of its own.
     /// - A MAL episode page has no ID of its own, so its address is the work's ID and the
     ///   episode number joined by a colon, as in `21:1`, each written the same way.
-    /// - Kitsu, Anime-Planet and `AnimeSchedule` addresses are slugs of lowercase ASCII letters,
-    ///   digits and hyphens. Anything else, such as `/`, `..`, `%20`, whitespace or an invisible
-    ///   character, would let two keys look alike or change a URL built from the address.
+    /// - Kitsu, Anime-Planet and `AnimeSchedule` addresses are slugs. Real slugs hold more than
+    ///   letters, digits and hyphens (`senryuu_shoujo`, `a3-season-autumn-&-winter`,
+    ///   `bang-dream!-garupa-pico`, `xue-zhong-han-dao-xíng`), so a slug is refused only when it
+    ///   is `.` or `..`, or holds whitespace, a control character, an uppercase letter, an
+    ///   invisible formatting character, or one of `/ ? # \`. Those would let two keys look
+    ///   alike, duplicate a lowercase key, or change a URL built from the address.
     ///
     /// # Examples
     ///
@@ -113,6 +116,7 @@ impl Provider {
     /// assert!(Provider::Kitsu.validate_address(EntityType::Anime, "cowboy-bebop").is_ok());
     /// assert!(Provider::Mal.validate_address(EntityType::Anime, "not-numeric").is_err());
     /// assert!(Provider::Mal.validate_address(EntityType::Anime, "021").is_err());
+    /// assert!(Provider::Kitsu.validate_address(EntityType::Anime, "senryuu_shoujo").is_ok());
     /// assert!(Provider::Kitsu.validate_address(EntityType::Anime, "Cowboy-Bebop").is_err());
     /// ```
     ///
@@ -170,14 +174,12 @@ impl Provider {
                 }
             }
             Self::Kitsu | Self::AnimePlanet | Self::AnimeSchedule => {
-                if address
-                    .bytes()
-                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-                {
+                if is_slug_address(address) {
                     Ok(())
                 } else {
                     Err(KeyError::invalid_address(format!(
-                        "provider {} address may hold only lowercase ASCII letters, digits and hyphens, got {address:?}",
+                        "provider {} address may not be \".\" or \"..\", or hold whitespace, control, \
+                         uppercase or invisible characters or any of / ? # \\, got {address:?}",
                         self.as_str()
                     )))
                 }
@@ -197,6 +199,38 @@ impl Provider {
 /// Returns whether `address` is a non-empty run of ASCII digits.
 fn is_digit_run(address: &str) -> bool {
     !address.is_empty() && address.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Returns whether `address` is a slug a provider could serve and a URL can hold unchanged.
+fn is_slug_address(address: &str) -> bool {
+    !matches!(address, "." | "..")
+        && !address.chars().any(|character| {
+            character.is_whitespace()
+                || character.is_control()
+                || character.is_uppercase()
+                || is_invisible_format_character(character)
+                // TODO(ECHO-141): refuse `%` and `:` too once saves skip a linked page key they
+                // refuse. Three live AnimeSchedule pages link broken keys holding them, and
+                // refusing those keys now would fail the whole save of each linking work.
+                || matches!(character, '/' | '?' | '#' | '\\')
+        })
+}
+
+/// Returns whether `character` changes how text displays without showing a glyph.
+///
+/// These are the soft hyphen, the zero-width spaces and joiners, the bidirectional marks,
+/// embeddings, overrides and isolates, the word joiner and invisible operators, and the
+/// byte-order mark. A slug holding one looks the same as a slug without it.
+fn is_invisible_format_character(character: char) -> bool {
+    matches!(
+        character,
+        '\u{ad}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}'
+    )
 }
 
 /// Returns whether a run of digits has a zero before other digits, as in `021`.
@@ -313,43 +347,60 @@ mod tests {
     }
 
     #[test]
-    fn provider_validate_address_slug_outside_lowercase_letters_digits_and_hyphens_returns_invalid_address()
+    fn provider_validate_address_real_slugs_with_punctuation_or_non_ascii_letters_return_ok() {
+        for (provider, real_address) in [
+            (Provider::Kitsu, "cowboy-bebop"),
+            (Provider::Kitsu, "12"),
+            (Provider::Kitsu, "senryuu_shoujo"),
+            (Provider::Kitsu, "d_cide-traumerei"),
+            (
+                Provider::Kitsu,
+                "koukaku-kidoutai-sac_2045-jizoku-kanou-sensou",
+            ),
+            (Provider::Kitsu, "a3-season-autumn-&-winter"),
+            (Provider::Kitsu, "dakaretai-otoko-1-i-ni-odosarete-imasu."),
+            (Provider::AnimeSchedule, "bang-dream!-garupa-pico"),
+            (Provider::AnimeSchedule, "xue-zhong-han-dao-xíng"),
+            (Provider::AnimePlanet, "raise-a-suilen-nvade-show"),
+        ] {
+            assert!(
+                provider
+                    .validate_address(EntityType::Anime, real_address)
+                    .is_ok(),
+                "{provider} {real_address:?} must be accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn provider_validate_address_slug_with_invisible_path_or_uppercase_character_returns_invalid_address()
      {
         for provider in [
             Provider::Kitsu,
             Provider::AnimePlanet,
             Provider::AnimeSchedule,
         ] {
-            for accepted_address in ["cowboy-bebop", "shingeki-no-kyojin-3", "12"] {
-                assert!(
-                    provider
-                        .validate_address(EntityType::Anime, accepted_address)
-                        .is_ok()
-                );
-            }
             for refused_address in [
-                "shingeki-no-kyojin-café",
+                ".",
+                "..",
                 "Cowboy-Bebop",
-                "cowboy_bebop",
+                "cowboy-bebop-Í",
                 "cowboy\u{a0}bebop",
                 "cowboy\u{3000}bebop",
                 "cowboy\u{2028}bebop",
                 "cowboy\u{200b}bebop",
                 "cowboy\u{feff}bebop",
                 "cowboy\u{202e}bebop",
+                "cowboy\u{2066}bebop",
                 "cowboy\u{ad}bebop",
                 "cowboy\u{b}bebop",
-                "cowboy\u{c}bebop",
                 "cowboy\u{0}bebop",
                 "cowboy\u{7f}bebop",
                 "cowboy bebop",
+                "cowboy/bebop",
                 "cowboy?bebop",
                 "cowboy#bebop",
-                "cowboy/bebop",
                 "cowboy\\bebop",
-                "cowboy%20bebop",
-                ".",
-                "..",
             ] {
                 let error = provider
                     .validate_address(EntityType::Anime, refused_address)
@@ -358,7 +409,8 @@ mod tests {
                 assert_eq!(
                     error.to_string(),
                     format!(
-                        "provider {} address may hold only lowercase ASCII letters, digits and hyphens, got {refused_address:?}",
+                        "provider {} address may not be \".\" or \"..\", or hold whitespace, control, \
+                         uppercase or invisible characters or any of / ? # \\, got {refused_address:?}",
                         provider.as_str()
                     )
                 );
