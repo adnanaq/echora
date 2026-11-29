@@ -2,7 +2,7 @@
 //!
 //! The database keeps provider-facing words such as `TV SPECIAL` or `PG-13 - Teens 13 or older`,
 //! which are not the proto value names, so each enum has one table used in both directions.
-//! [`define_lookup_texts`] turns each table into a complete `match`, so a value added to the
+//! `define_lookup_texts!` turns each table into a complete `match`, so a value added to the
 //! proto fails the build until its table lists it.
 
 use tonic::Status;

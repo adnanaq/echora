@@ -59,6 +59,7 @@ list_pages(anime_id)
                                      into workflow history so callers only need anime_id
 
 for each source page that is due, or that a fetch_requested signal names,
+whose provider has a fetcher (PAGE_FETCH_PROVIDERS),
 on that provider's task queue, all at once:
   refresh_page(page_key, max_age)
     EnrichmentService.FetchPage      fetch the page's responses, as received; the response
@@ -179,6 +180,8 @@ Only an entity's own refresh workflow merges and saves it. Temporal allows at mo
 
 Every provider has its own Temporal task queue for `refresh_page`, and each queue has a rate limit on activities per second, set on the queue itself with `temporal task-queue config set --queue-rps-limit` (see [[temporal_infrastructure#Rate limits|Temporal Infrastructure]]). Temporal enforces that limit on the server, across every worker polling the queue, so adding workers never raises a provider's request rate. A limit set on the queue takes precedence over the workers' own `max_task_queue_activities_per_second`, so differently configured workers cannot fight over it.
 
+Only providers whose pages the Enrichment Service fetches have a worker on their queue. They are listed in `PAGE_FETCH_PROVIDERS` in `temporal_workflows`, and a refresh skips and logs the pages of every other provider. Simkl, LiveChart and Anime News Network join the list with ECHO-80, ECHO-81 and ECHO-82.
+
 All triggers share these queues, so their order is set with Temporal's task queue priority and fairness:
 
 | Work | Priority key | Fairness key |
@@ -211,7 +214,7 @@ In practice each AniDB page refreshes about every 110 days, which is what the bu
 
 > **Linear:** ECHO-113, ECHO-99
 
-Request pacing in `libs/enrichment` (`polite_http.py`) holds requests to a site apart across one process, not across processes, and a queue's rate limit counts pages, while one MAL page can be several requests. So each provider's pages are fetched by exactly one Enrichment process, and the queue's limit is set from that provider's pace divided by its requests per page. Merging holds no provider pacing, so merge processes scale freely. Fetching and merging run as two deployments of the Enrichment image: merges are CPU-heavy and would otherwise block the fetches' event loop, stalling heartbeats and health checks. The workers for browser-crawled providers (`provider-mal`, `provider-anime-planet`, `provider-anisearch`) cap how many activities they run at once, and the Enrichment Service sets its browser pool limit at startup, so slow crawls cannot pile up browsers until the process runs out of memory.
+Request pacing in `libs/enrichment` (`polite_http.py`) holds requests to a site apart across one process, not across processes, and a queue's rate limit counts pages, while one MAL page can be several requests. So each provider's pages are fetched by exactly one Enrichment process, and the queue's limit is set from that provider's pace divided by its requests per page. Merging holds no provider pacing, so merge processes scale freely. Fetching and merging run as two deployments of the Enrichment image: merges are CPU-heavy and would otherwise block the fetches' event loop, stalling heartbeats and health checks. The workers for browser-crawled providers (`provider-mal`, `provider-anime_planet`, `provider-anisearch`) cap how many activities they run at once, and the Enrichment Service sets its browser pool limit at startup, so slow crawls cannot pile up browsers until the process runs out of memory.
 
 ### Activity timeouts
 
