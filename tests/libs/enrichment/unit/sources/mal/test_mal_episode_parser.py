@@ -5,8 +5,11 @@ from enrichment.sources.mal.mal_episode_parser import (
     _parse_episode_staff,
     _parse_title_info,
     build_episode_from_raw,
+    build_episode_list_page_url,
+    count_episode_list_pages,
     extract_episode_from_html,
     extract_episode_list_from_html,
+    find_episode_list_url,
 )
 
 _EP1_URL = "https://myanimelist.net/anime/21/One_Piece/episode/1"
@@ -23,6 +26,9 @@ def test_xpaths_episode_queries_are_defined() -> None:
         "info_box",
         "char_tables",
         "staff_tables",
+        "episode_list_rows",
+        "work_tab_links",
+        "episode_list_page_links",
     } <= MAL_EPISODE_XPATHS.keys()
 
 
@@ -421,3 +427,106 @@ def test_extract_episode_list_from_html_recap_mark_sets_recap(read_page) -> None
     assert episodes_by_number[279].recap is True
     assert episodes_by_number[279].filler is False
     assert sum(episode.recap for episode in episodes_by_number.values()) == 5
+
+
+def test_extract_episode_list_from_html_row_without_number_or_link_is_skipped() -> None:
+    list_html = """<table class="episode_list"><tbody>
+    <tr class="episode-list-data">
+      <td class="episode-number">-</td>
+      <td class="episode-title"><a href="/anime/1/Cowboy_Bebop/episode/0">Special</a></td>
+    </tr>
+    <tr class="episode-list-data">
+      <td class="episode-number">2</td>
+      <td class="episode-title">Not yet linked</td>
+    </tr>
+    <tr class="episode-list-data">
+      <td class="episode-number">3</td>
+      <td class="episode-title"><a href="/anime/1/Cowboy_Bebop/episode/3">Honky Tonk Women</a></td>
+    </tr>
+    </tbody></table>"""
+
+    episodes = extract_episode_list_from_html(list_html)
+
+    assert [episode.episode_number for episode in episodes] == [3]
+
+
+def test_find_episode_list_url_work_with_episodes_tab_returns_slug_address(
+    read_page,
+) -> None:
+    assert find_episode_list_url(read_page("cowboy_bebop_main")) == (
+        "https://myanimelist.net/anime/1/Cowboy_Bebop/episode"
+    )
+
+
+def test_find_episode_list_url_movie_without_episodes_tab_returns_none(
+    read_page,
+) -> None:
+    assert find_episode_list_url(read_page("cowboy_bebop_movie_main")) is None
+
+
+def test_find_episode_list_url_relative_tab_link_returns_absolute_address() -> None:
+    work_html = """<div id="horiznav_nav"><ul>
+      <li><a href="/anime/1/Cowboy_Bebop/video">Videos</a></li>
+      <li><a href="/anime/1/Cowboy_Bebop/episode">Episodes</a></li>
+    </ul></div>"""
+
+    assert find_episode_list_url(work_html) == (
+        "https://myanimelist.net/anime/1/Cowboy_Bebop/episode"
+    )
+
+
+def test_find_episode_list_url_page_without_tab_bar_returns_none() -> None:
+    assert find_episode_list_url("<html><body></body></html>") is None
+
+
+@pytest.mark.parametrize(
+    ("page_name", "page_count"),
+    [
+        ("one_piece_episodes", 12),
+        ("one_piece_episodes_offset_100", 12),
+        ("one_piece_episodes_offset_200", 12),
+        ("cowboy_bebop_episodes", 1),
+    ],
+)
+def test_count_episode_list_pages_saved_page_returns_page_count(
+    read_page, page_name: str, page_count: int
+) -> None:
+    assert count_episode_list_pages(read_page(page_name)) == page_count
+
+
+def test_count_episode_list_pages_link_without_offset_number_is_ignored() -> None:
+    list_html = """<div class="pagination ac">
+      <a class="link" href="/anime/21/One_Piece/episode?offset=0">1 - 100</a>
+      <a class="link" href="/anime/21/One_Piece/episode?offset=last">Last</a>
+      <a class="link" href="/anime/21/One_Piece/episode">Episodes</a>
+      <a class="link" href="/anime/21/One_Piece/episode?offset=200">201 - 300</a>
+    </div>"""
+
+    assert count_episode_list_pages(list_html) == 3
+
+
+@pytest.mark.parametrize(
+    ("page_number", "page_url"),
+    [
+        (1, "https://myanimelist.net/anime/21/One_Piece/episode?offset=0"),
+        (2, "https://myanimelist.net/anime/21/One_Piece/episode?offset=100"),
+        (12, "https://myanimelist.net/anime/21/One_Piece/episode?offset=1100"),
+    ],
+)
+def test_build_episode_list_page_url_page_number_sets_offset(
+    page_number: int, page_url: str
+) -> None:
+    assert (
+        build_episode_list_page_url(
+            "https://myanimelist.net/anime/21/One_Piece/episode", page_number
+        )
+        == page_url
+    )
+
+
+def test_build_episode_list_page_url_existing_query_keeps_it_and_replaces_offset() -> (
+    None
+):
+    assert build_episode_list_page_url(
+        "https://myanimelist.net/anime/1/Cowboy_Bebop/episode?sort=asc&offset=900", 2
+    ) == ("https://myanimelist.net/anime/1/Cowboy_Bebop/episode?sort=asc&offset=100")
