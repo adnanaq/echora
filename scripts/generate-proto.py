@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Generate checked-in Python gRPC stubs for vector and enrichment services.
+Generate the checked-in Python protobuf and gRPC stubs for every target in ``TARGETS``.
 
 Run via Pants, which supplies grpcio-tools and the repo root as cwd::
 
@@ -98,6 +98,21 @@ TARGETS: list[ProtoTarget] = [
             ("from v1 import", "from postgres_proto.v1 import"),
             ("import v1.", "import postgres_proto.v1."),
             ("from postgres_service.v1 import", "from postgres_proto.v1 import"),
+            ("from common.v1 import", "from shared_proto.v1 import"),
+        ),
+    },
+    {
+        "name": "events",
+        "protos": [
+            PROTO_ROOT / "events" / "v1" / "events.proto",
+        ],
+        "proto_include": PROTO_ROOT / "events",
+        "proto_extra_includes": [PROTO_ROOT],
+        "out_root": REPO_ROOT / "libs" / "common" / "src" / "events_proto",
+        "rewrites": (
+            ("from v1 import", "from events_proto.v1 import"),
+            ("import v1.", "import events_proto.v1."),
+            ("from events.v1 import", "from events_proto.v1 import"),
             ("from common.v1 import", "from shared_proto.v1 import"),
         ),
     },

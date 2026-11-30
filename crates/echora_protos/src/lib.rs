@@ -20,6 +20,12 @@ mod generated {
         }
     }
 
+    pub mod events_proto {
+        pub mod v1 {
+            tonic::include_proto!("events.v1");
+        }
+    }
+
     pub mod enrichment_service_proto {
         pub mod v1 {
             tonic::include_proto!("enrichment_service.v1");
@@ -28,4 +34,4 @@ mod generated {
 }
 
 #[doc(inline)]
-pub use generated::{enrichment_service_proto, postgres_service_proto, shared_proto};
+pub use generated::{enrichment_service_proto, events_proto, postgres_service_proto, shared_proto};
