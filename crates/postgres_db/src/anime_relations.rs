@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use echora_domain::{EntityType, PageKey, Provider};
+use event_bus::{CatalogueChange, catalogue_subject};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -435,7 +436,7 @@ async fn notify_anime_relating_to_page(
         if relating_anime_row.is_merged {
             crate::anime::insert_catalogue_outbox_event(
                 tx,
-                crate::anime::ANIME_UPDATED_SUBJECT,
+                catalogue_subject(EntityType::Anime, CatalogueChange::Updated),
                 relating_anime_row.id,
                 relating_anime_row.version,
                 None,

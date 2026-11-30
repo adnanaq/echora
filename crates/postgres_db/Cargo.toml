@@ -17,8 +17,10 @@ test-util = []
 chrono = { workspace = true, features = ["clock", "std"] }
 echora_domain = { workspace = true, features = ["proto", "sqlx"] }
 echora_protos.workspace = true
+event_bus.workspace = true
 flate2 = { workspace = true, features = ["rust_backend"] }
-prost = { workspace = true, features = ["derive", "std"] }
+prost = { workspace = true, features = ["std"] }
+prost-types = { workspace = true, features = ["std"] }
 sha2 = { workspace = true, features = ["std"] }
 sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls", "postgres", "migrate", "macros", "chrono", "uuid"] }
 tracing.workspace = true
@@ -27,4 +29,4 @@ uuid.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
-tracing-subscriber = { workspace = true, features = ["fmt"] }
+tracing-test = { workspace = true, features = ["no-env-filter"] }

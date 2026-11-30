@@ -14,7 +14,7 @@ use postgres_db::{
     list_requested_merges, list_score_anime, list_upcoming_episodes, list_visible_episodes,
     load_anime, load_character, load_episode, mark_episode_aired, read_visible_anime,
     read_visible_character, read_visible_episode, record_page_observation, record_refresh,
-    save_anime, save_character, save_episode,
+    save_anime, save_character, save_episode, to_proto_timestamp,
 };
 use prost::Message as _;
 use sqlx::PgPool;
@@ -802,14 +802,6 @@ pub(crate) fn to_proto_episode_list_entry(entry: EpisodeListEntryInput) -> Proto
 /// Maps a refused provider name, entity type or page address to `INVALID_ARGUMENT`.
 pub(crate) fn map_key_error(err: KeyError) -> Status {
     map_db_error(&postgres_db::Error::from(err))
-}
-
-/// Converts a UTC timestamp into a protobuf `Timestamp`.
-pub(crate) fn to_proto_timestamp(timestamp: DateTime<Utc>) -> prost_types::Timestamp {
-    prost_types::Timestamp {
-        seconds: timestamp.timestamp(),
-        nanos: i32::try_from(timestamp.timestamp_subsec_nanos()).unwrap_or(0),
-    }
 }
 
 /// Converts a fetched page from a `StorePage` request into a page observation.

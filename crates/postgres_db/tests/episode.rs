@@ -14,10 +14,11 @@ use postgres_db::{
     delete_episode, load_anime, load_episode, mark_episode_aired, save_anime, save_episode,
 };
 use sqlx::PgPool;
+use tracing_test::traced_test;
 use url::Url;
 use uuid::Uuid;
 
-use crate::support::{CapturedLogs, build_anime_save, insert_unmerged_anime};
+use crate::support::{build_anime_save, insert_unmerged_anime};
 
 fn build_episode_reference(episode_id: Uuid, episode_number: i32) -> EpisodeReferenceInput {
     EpisodeReferenceInput {
@@ -279,23 +280,29 @@ async fn mark_episode_aired_deleted_anime_returns_not_found(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+#[traced_test]
 async fn save_episode_first_merge_logs_saved_event(pool: PgPool) {
     let episode_id = create_listed_episode(&pool, build_episode_reference(Uuid::now_v7(), 1))
         .await
         .expect("work save creates the episode");
-    let captured_logs = CapturedLogs::install_global();
 
     save_episode(&pool, &build_episode_save(episode_id, 1, "episode-v1"))
         .await
         .expect("first merge saves the episode");
 
-    let log_text = captured_logs.read_lines_with(&format!("episode.id={episode_id}"));
-    assert!(log_text.contains("saved episode"), "{log_text}");
-    assert!(log_text.contains("episode.version=2"), "{log_text}");
-    assert!(
-        log_text.contains("outbox.subject=\"episode.created\""),
-        "{log_text}"
-    );
+    let episode_marker = format!("episode.id={episode_id}");
+    logs_assert(|log_lines: &[&str]| {
+        log_lines
+            .iter()
+            .find(|log_line| {
+                log_line.contains(&episode_marker)
+                    && log_line.contains("saved episode")
+                    && log_line.contains("episode.version=2")
+                    && log_line.contains("outbox.subject=\"episode.created\"")
+            })
+            .map(|_| ())
+            .ok_or_else(|| format!("no saved-episode line for {episode_marker}"))
+    });
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -503,6 +510,43 @@ async fn read_episode_page_source(pool: &PgPool, address: &str) -> Option<String
     .fetch_one(pool)
     .await
     .expect("read the episode page URL")
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn load_anime_stored_episode_page_url_not_url_returns_invalid_argument(pool: PgPool) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    let mut episode_reference = build_episode_reference(Uuid::now_v7(), 1);
+    episode_reference.page_sources = vec![PageSource {
+        page_key: PageKey::new(Provider::Mal, EntityType::Episode, "21:1").expect("valid page key"),
+        source: Some(
+            Url::parse("https://myanimelist.net/anime/21/One_Piece/episode/1").expect("valid URL"),
+        ),
+        title: None,
+    }];
+    save_anime(
+        &pool,
+        &build_anime_save(anime_id, 1, "work-v1", vec![episode_reference]),
+    )
+    .await
+    .expect("the work lists the episode");
+    sqlx::query(
+        "UPDATE provider_page SET source = 'not a url'
+         WHERE provider = 'mal' AND entity_type = 'episode' AND address = '21:1'",
+    )
+    .execute(&pool)
+    .await
+    .expect("corrupt the stored episode page URL");
+
+    let load_error = load_anime(&pool, anime_id)
+        .await
+        .expect_err("a stored URL that is not a URL fails the load");
+
+    assert!(load_error.is_invalid_argument());
+    assert!(
+        load_error
+            .to_string()
+            .contains("stored page URL \"not a url\" is not a URL")
+    );
 }
 
 #[sqlx::test(migrations = "./migrations")]

@@ -23,7 +23,7 @@ use crate::service::shared_proto::v1::{
     ScoreCalculations, SourceMaterialType, Statistics, StreamingEntry, ThemeEntry, ThemeSong,
     TrailerEntry,
 };
-use crate::service::to_proto_timestamp;
+use postgres_db::to_proto_timestamp;
 
 /// Converts a stored work into a [`GetAnimeResponse`].
 ///

@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, Timelike as _, Utc};
 use echora_domain::{EntityType, PageKey, Provider};
+use echora_protos::events_proto::v1::EpisodeAiredNotification;
+use event_bus::{CatalogueChange, EPISODE_AIRED_SUBJECT, catalogue_subject};
 use prost::Message as _;
 use sqlx::{PgPool, Postgres, Transaction};
 use tracing::Level;
@@ -11,8 +13,8 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::anime::{
-    FieldCorrectionRecord, LoadedSourcePage, ProtoTimestamp, decompress_body,
-    insert_catalogue_outbox_event, to_proto_timestamp,
+    FieldCorrectionRecord, LoadedSourcePage, decompress_body, insert_catalogue_outbox_event,
+    insert_outbox_row, to_proto_timestamp,
 };
 use crate::provider_page::{record_page_sources, record_referenced_page_sources};
 use crate::{Error, PageResponse, PageSource};
@@ -178,24 +180,6 @@ pub struct SaveEpisodeOutcome {
 pub struct MarkEpisodeAiredOutcome {
     /// Whether `notification.episode.aired` was written by this call.
     pub has_notified: bool,
-}
-
-#[derive(PartialEq, prost::Message)]
-struct ProtoEpisodeAiredNotification {
-    #[prost(string, tag = "1")]
-    event_id: String,
-    #[prost(message, optional, tag = "2")]
-    saved_at: Option<ProtoTimestamp>,
-    #[prost(string, tag = "3")]
-    anime_id: String,
-    #[prost(string, tag = "4")]
-    anime_title: String,
-    #[prost(string, tag = "5")]
-    episode_id: String,
-    #[prost(int32, tag = "6")]
-    episode_number: i32,
-    #[prost(message, optional, tag = "7")]
-    aired_at: Option<ProtoTimestamp>,
 }
 
 /// The episodes a work's save created and the existing ones whose list entries changed.
@@ -607,11 +591,12 @@ pub async fn save_episode(
     replace_episode_streaming(&mut tx, input.episode_id, &input.streaming).await?;
     replace_episode_characters(&mut tx, input.episode_id, &input.characters).await?;
 
-    let subject = if is_first_merge {
-        "episode.created"
+    let catalogue_change = if is_first_merge {
+        CatalogueChange::Created
     } else {
-        "episode.updated"
+        CatalogueChange::Updated
     };
+    let subject = catalogue_subject(EntityType::Episode, catalogue_change);
     insert_catalogue_outbox_event(
         &mut tx,
         subject,
@@ -1074,7 +1059,7 @@ pub async fn mark_episode_aired(
     };
 
     let event_id = Uuid::now_v7();
-    let notification = ProtoEpisodeAiredNotification {
+    let notification = EpisodeAiredNotification {
         event_id: event_id.to_string(),
         saved_at: Some(to_proto_timestamp(now)),
         anime_id: row.anime_id.to_string(),
@@ -1083,21 +1068,15 @@ pub async fn mark_episode_aired(
         episode_number: row.episode_number,
         aired_at: row.aired_at.map(to_proto_timestamp),
     };
-    let payload = notification.encode_to_vec();
-
-    sqlx::query!(
-        r#"
-        INSERT INTO outbox (id, subject, entity_id, version, payload, created_at, traceparent)
-        VALUES ($1, 'notification.episode.aired', $2, $3, $4, $5, $6)
-        "#,
+    insert_outbox_row(
+        &mut tx,
         event_id,
+        EPISODE_AIRED_SUBJECT,
         episode_id,
         row.version,
-        payload,
-        now,
+        &notification.encode_to_vec(),
         traceparent,
     )
-    .execute(&mut *tx)
     .await?;
 
     tx.commit().await?;
@@ -1190,7 +1169,7 @@ pub async fn delete_episode(
 
     insert_catalogue_outbox_event(
         &mut tx,
-        "episode.deleted",
+        catalogue_subject(EntityType::Episode, CatalogueChange::Deleted),
         episode_id,
         next_version,
         Some(existing.anime_id),
@@ -1696,6 +1675,44 @@ mod tests {
     use super::*;
     use crate::provider_page::{FetchOutcome, PageObservation, record_page_observation};
 
+    /// `EpisodeAiredNotification` bytes written to the outbox by the encoder this crate used
+    /// before it switched to the generated types.
+    const STORED_EPISODE_AIRED_NOTIFICATION: [u8; 146] = [
+        10, 36, 48, 49, 57, 48, 97, 49, 98, 50, 45, 99, 51, 100, 52, 45, 55, 101, 53, 102, 45, 56,
+        97, 57, 98, 45, 48, 99, 49, 100, 50, 101, 51, 102, 52, 97, 53, 98, 18, 11, 8, 128, 226,
+        207, 170, 6, 16, 149, 154, 239, 58, 26, 36, 48, 49, 57, 48, 97, 49, 98, 50, 45, 99, 51,
+        100, 52, 45, 55, 101, 53, 102, 45, 56, 97, 57, 98, 45, 48, 99, 49, 100, 50, 101, 51, 102,
+        52, 97, 53, 100, 34, 7, 77, 111, 110, 115, 116, 101, 114, 42, 36, 48, 49, 57, 48, 97, 49,
+        98, 50, 45, 99, 51, 100, 52, 45, 55, 101, 53, 102, 45, 56, 97, 57, 98, 45, 48, 99, 49, 100,
+        50, 101, 51, 102, 52, 97, 53, 101, 48, 74, 58, 6, 8, 240, 147, 207, 170, 6,
+    ];
+
+    #[test]
+    fn generated_episode_aired_notification_reads_and_writes_stored_outbox_bytes() {
+        let expected_notification = EpisodeAiredNotification {
+            event_id: "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b".to_owned(),
+            saved_at: Some(to_proto_timestamp(
+                DateTime::from_timestamp(1_700_000_000, 123_456_789).unwrap(),
+            )),
+            anime_id: "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d".to_owned(),
+            anime_title: "Monster".to_owned(),
+            episode_id: "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e".to_owned(),
+            episode_number: 74,
+            aired_at: Some(to_proto_timestamp(
+                DateTime::from_timestamp(1_699_990_000, 0).unwrap(),
+            )),
+        };
+
+        assert_eq!(
+            EpisodeAiredNotification::decode(STORED_EPISODE_AIRED_NOTIFICATION.as_slice()).unwrap(),
+            expected_notification
+        );
+        assert_eq!(
+            expected_notification.encode_to_vec(),
+            STORED_EPISODE_AIRED_NOTIFICATION
+        );
+    }
+
     fn sample_save_episode_input(episode_id: Uuid, expected_version: i64) -> SaveEpisodeInput {
         SaveEpisodeInput {
             episode_id,
@@ -2077,7 +2094,7 @@ mod tests {
 
     #[sqlx::test]
     async fn save_episode_handles_create_noop_update_and_version_conflict(pool: PgPool) {
-        let (_, episode_id) = seed_anime_and_episode(&pool, None).await;
+        let (anime_id, episode_id) = seed_anime_and_episode(&pool, None).await;
         let first_merge_input = sample_save_episode_input(episode_id, 1);
 
         let first_merge_outcome = save_episode(&pool, &first_merge_input).await.unwrap();
@@ -2092,6 +2109,19 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(subjects, vec!["episode.created".to_owned()]);
+        let (created_row_id, created_payload): (Uuid, Vec<u8>) =
+            sqlx::query_as("SELECT id, payload FROM outbox WHERE entity_id = $1")
+                .bind(episode_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let created_event =
+            echora_protos::events_proto::v1::CatalogueEvent::decode(created_payload.as_slice())
+                .unwrap();
+        assert_eq!(created_event.event_id, created_row_id.to_string());
+        assert_eq!(created_event.entity_id, episode_id.to_string());
+        assert_eq!(created_event.version, 2);
+        assert_eq!(created_event.anime_id, Some(anime_id.to_string()));
 
         let image_count: i64 = sqlx::query_scalar!(
             "SELECT COUNT(*) FROM episode_image WHERE episode_id = $1",
@@ -2191,8 +2221,7 @@ mod tests {
         assert_eq!(outbox_rows[0].subject, "notification.episode.aired");
         assert_eq!(outbox_rows[0].traceparent.as_deref(), Some("00-trace-01"));
 
-        let decoded =
-            ProtoEpisodeAiredNotification::decode(outbox_rows[0].payload.as_slice()).unwrap();
+        let decoded = EpisodeAiredNotification::decode(outbox_rows[0].payload.as_slice()).unwrap();
         assert_eq!(decoded.anime_id, anime_id.to_string());
         assert_eq!(decoded.anime_title, "Cowboy Bebop");
         assert_eq!(decoded.episode_id, aired_episode_id.to_string());

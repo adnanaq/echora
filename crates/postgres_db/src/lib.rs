@@ -18,7 +18,7 @@ mod scheduling;
 #[doc(inline)]
 pub use anime::{
     ANIME_HASH_FORMAT, FieldCorrectionRecord, LoadAnimeOutcome, LoadedSourcePage, SaveAnimeInput,
-    SaveAnimeOutcome, load_anime, save_anime,
+    SaveAnimeOutcome, load_anime, save_anime, to_proto_timestamp,
 };
 #[doc(inline)]
 pub use anime_details::{AnimeDetailsInput, AnimeImageInput, AnimeThemeInput, AnimeTitleInput};

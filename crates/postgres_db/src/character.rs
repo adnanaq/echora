@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
 use echora_domain::{EntityType, PageKey, Provider};
+use event_bus::{CatalogueChange, catalogue_subject};
 use sqlx::{PgPool, Postgres, Transaction};
 use tracing::Level;
 use uuid::Uuid;
@@ -31,12 +32,6 @@ use crate::{Error, PageResponse, PageSource};
 
 /// Current canonical hash format version stored in `character.hash_format`.
 pub const CHARACTER_HASH_FORMAT: i16 = 1;
-
-/// Subject of the notice for a character's first merge.
-const CHARACTER_CREATED_SUBJECT: &str = "character.created";
-
-/// Subject of the notice for a later change to a character.
-const CHARACTER_UPDATED_SUBJECT: &str = "character.updated";
 
 /// A work a character's pages name, by the work's page, with the character's role there.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -491,11 +486,12 @@ pub async fn save_character(
     replace_character_mangaography(&mut tx, input.character_id, &input.mangaography).await?;
     recompute_character_graph_edges(&mut tx, input.character_id).await?;
 
-    let subject = if existing.merged_at.is_none() {
-        CHARACTER_CREATED_SUBJECT
+    let catalogue_change = if existing.merged_at.is_none() {
+        CatalogueChange::Created
     } else {
-        CHARACTER_UPDATED_SUBJECT
+        CatalogueChange::Updated
     };
+    let subject = catalogue_subject(EntityType::Character, catalogue_change);
     insert_catalogue_outbox_event(
         &mut tx,
         subject,
@@ -1087,7 +1083,7 @@ pub(crate) async fn notify_characters_naming_anime_page(
         if updated_character.is_merged {
             insert_catalogue_outbox_event(
                 tx,
-                CHARACTER_UPDATED_SUBJECT,
+                catalogue_subject(EntityType::Character, CatalogueChange::Updated),
                 updated_character.id,
                 updated_character.version,
                 None,

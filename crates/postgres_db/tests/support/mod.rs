@@ -1,4 +1,4 @@
-//! Builders and log capture shared by the integration tests.
+//! Builders shared by the integration tests.
 //!
 //! Each test binary compiles this module on its own and uses only part of it.
 
@@ -7,9 +7,6 @@
     clippy::expect_used,
     reason = "a failed setup step stops the test, as a test's own expect does"
 )]
-
-use std::io;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use std::collections::BTreeMap;
 
@@ -197,58 +194,5 @@ pub fn build_anime_save(
         schedule_and_stats: AnimeScheduleAndStatsInput::default(),
         relations_and_graph: AnimeRelationsAndGraphInput::default(),
         episodes,
-    }
-}
-
-/// Collects every log line the test binary writes, from every thread.
-///
-/// The subscriber is global, since a thread-scoped one misses events when another test
-/// thread caches a call site as unwatched. Tests running in parallel share the lines, so
-/// each test checks only lines naming its own entity ID or page address.
-#[derive(Debug, Clone, Default)]
-pub struct CapturedLogs {
-    lines: Arc<Mutex<Vec<u8>>>,
-}
-
-impl CapturedLogs {
-    /// Returns the binary's log capture, installing the global subscriber on first use.
-    pub fn install_global() -> &'static Self {
-        static GLOBAL_LOGS: OnceLock<CapturedLogs> = OnceLock::new();
-        GLOBAL_LOGS.get_or_init(|| {
-            let captured_logs = Self::default();
-            let writer_logs = captured_logs.clone();
-            let subscriber = tracing_subscriber::fmt()
-                .with_max_level(tracing::Level::TRACE)
-                .with_ansi(false)
-                .with_writer(move || writer_logs.clone())
-                .finish();
-            tracing::subscriber::set_global_default(subscriber)
-                .unwrap_or_else(|error| panic!("only this module sets the subscriber: {error}"));
-            captured_logs
-        })
-    }
-
-    /// Returns every captured line that contains `marker`.
-    pub fn read_lines_with(&self, marker: &str) -> String {
-        let lines = self.lines.lock().unwrap_or_else(PoisonError::into_inner);
-        String::from_utf8_lossy(&lines)
-            .lines()
-            .filter(|line| line.contains(marker))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-}
-
-impl io::Write for CapturedLogs {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.lines
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
     }
 }
