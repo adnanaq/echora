@@ -14,8 +14,8 @@ use async_nats::jetstream::consumer::pull;
 use async_nats::jetstream::message::PublishMessage;
 use async_nats::jetstream::{self, AckKind, stream};
 use event_bus::{
-    EventBus, EventStream, NOTIFICATION_SUBJECTS, catalogue_subjects, delete_streams,
-    ensure_streams, ensure_streams_until_ready,
+    EventBus, EventStream, NOTIFICATION_SUBJECTS, StreamReplicas, catalogue_subjects,
+    delete_streams, ensure_streams, ensure_streams_until_ready,
 };
 use futures::StreamExt as _;
 use tokio::sync::{Mutex, MutexGuard};
@@ -29,9 +29,6 @@ const BACKGROUND_WAIT: Duration = Duration::from_secs(15);
 
 /// Pause between checks while waiting on NATS.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
-
-/// Replica count of every stream in these tests, the only one a single server accepts.
-const SINGLE_SERVER_REPLICAS: usize = 1;
 
 fn read_nats_test_url() -> String {
     std::env::var("NATS_TEST_URL")
@@ -104,7 +101,7 @@ async fn ensure_streams_empty_server_creates_streams_with_documented_settings() 
     let (event_bus, _stream_guard) = connect_to_empty_server().await;
     let jetstream = event_bus.jetstream();
 
-    ensure_streams(jetstream, SINGLE_SERVER_REPLICAS)
+    ensure_streams(jetstream, StreamReplicas::SINGLE_SERVER)
         .await
         .expect("set up streams");
 
@@ -160,14 +157,14 @@ async fn ensure_streams_empty_server_creates_streams_with_documented_settings() 
 async fn ensure_streams_second_run_keeps_stored_messages() {
     let (event_bus, _stream_guard) = connect_to_empty_server().await;
     let jetstream = event_bus.jetstream();
-    ensure_streams(jetstream, SINGLE_SERVER_REPLICAS)
+    ensure_streams(jetstream, StreamReplicas::SINGLE_SERVER)
         .await
         .expect("first setup");
     publish_with(jetstream, "anime.updated", PublishMessage::build())
         .await
         .expect("publish one notice");
 
-    ensure_streams(jetstream, SINGLE_SERVER_REPLICAS)
+    ensure_streams(jetstream, StreamReplicas::SINGLE_SERVER)
         .await
         .expect("second setup");
 
@@ -194,7 +191,7 @@ async fn ensure_streams_changed_settings_updates_stream() {
         .await
         .expect("create an outdated ANIME_EVENTS");
 
-    ensure_streams(jetstream, SINGLE_SERVER_REPLICAS)
+    ensure_streams(jetstream, StreamReplicas::SINGLE_SERVER)
         .await
         .expect("update the outdated stream");
 
@@ -223,7 +220,7 @@ async fn ensure_streams_unchangeable_storage_returns_error_naming_stream() {
         .await
         .expect("create ANIME_DLQ in memory");
 
-    let setup_error = ensure_streams(jetstream, SINGLE_SERVER_REPLICAS)
+    let setup_error = ensure_streams(jetstream, StreamReplicas::SINGLE_SERVER)
         .await
         .expect_err("JetStream cannot move a stream from memory to file");
 
@@ -253,7 +250,8 @@ async fn ensure_streams_until_ready_retries_until_conflict_is_removed() {
     let setup_task = tokio::spawn({
         let jetstream = jetstream.clone();
         async move {
-            ensure_streams_until_ready(&jetstream, SINGLE_SERVER_REPLICAS, POLL_INTERVAL).await;
+            ensure_streams_until_ready(&jetstream, StreamReplicas::SINGLE_SERVER, POLL_INTERVAL)
+                .await;
         }
     });
     tokio::time::sleep(POLL_INTERVAL * 4).await;
@@ -293,7 +291,7 @@ async fn ensure_streams_until_ready_retries_until_conflict_is_removed() {
 async fn publish_every_event_subject_lands_in_its_stream() {
     let (event_bus, _stream_guard) = connect_to_empty_server().await;
     let jetstream = event_bus.jetstream();
-    ensure_streams(jetstream, SINGLE_SERVER_REPLICAS)
+    ensure_streams(jetstream, StreamReplicas::SINGLE_SERVER)
         .await
         .expect("set up streams");
 
@@ -340,7 +338,7 @@ async fn publish_every_event_subject_lands_in_its_stream() {
 async fn publish_repeated_message_id_is_dropped_as_duplicate() {
     let (event_bus, _stream_guard) = connect_to_empty_server().await;
     let jetstream = event_bus.jetstream();
-    ensure_streams(jetstream, SINGLE_SERVER_REPLICAS)
+    ensure_streams(jetstream, StreamReplicas::SINGLE_SERVER)
         .await
         .expect("set up streams");
 
@@ -370,7 +368,7 @@ async fn publish_repeated_message_id_is_dropped_as_duplicate() {
 async fn publish_message_ttl_is_accepted_only_by_notification_events() {
     let (event_bus, _stream_guard) = connect_to_empty_server().await;
     let jetstream = event_bus.jetstream();
-    ensure_streams(jetstream, SINGLE_SERVER_REPLICAS)
+    ensure_streams(jetstream, StreamReplicas::SINGLE_SERVER)
         .await
         .expect("set up streams");
 
@@ -398,7 +396,7 @@ async fn publish_message_ttl_is_accepted_only_by_notification_events() {
 async fn dead_letters_capture_max_deliveries_and_terminated_advisories() {
     let (event_bus, _stream_guard) = connect_to_empty_server().await;
     let jetstream = event_bus.jetstream();
-    ensure_streams(jetstream, SINGLE_SERVER_REPLICAS)
+    ensure_streams(jetstream, StreamReplicas::SINGLE_SERVER)
         .await
         .expect("set up streams");
     let anime_events = jetstream
@@ -451,7 +449,8 @@ async fn dead_letters_capture_max_deliveries_and_terminated_advisories() {
 async fn ensure_streams_replicas_above_single_server_are_refused() {
     let (event_bus, _stream_guard) = connect_to_empty_server().await;
 
-    let setup_error = ensure_streams(event_bus.jetstream(), 3)
+    let three_replicas = StreamReplicas::new(3).expect("three copies are allowed");
+    let setup_error = ensure_streams(event_bus.jetstream(), three_replicas)
         .await
         .expect_err("a single server cannot keep three copies");
 
@@ -485,7 +484,7 @@ async fn keep_streams_ready_first_connect_creates_streams_with_replicas() {
     let setup_task = tokio::spawn(
         event_bus
             .clone()
-            .keep_streams_ready(SINGLE_SERVER_REPLICAS, POLL_INTERVAL),
+            .keep_streams_ready(StreamReplicas::SINGLE_SERVER, POLL_INTERVAL),
     );
 
     let deadline = tokio::time::Instant::now() + BACKGROUND_WAIT;
@@ -505,7 +504,10 @@ async fn keep_streams_ready_first_connect_creates_streams_with_replicas() {
         let stream_config = read_stream_info(event_bus.jetstream(), event_stream)
             .await
             .config;
-        assert_eq!(stream_config.num_replicas, SINGLE_SERVER_REPLICAS);
+        assert_eq!(
+            stream_config.num_replicas,
+            StreamReplicas::SINGLE_SERVER.get()
+        );
     }
     assert!(
         !setup_task.is_finished(),

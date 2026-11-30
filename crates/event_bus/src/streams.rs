@@ -12,8 +12,8 @@ use async_nats::jetstream::{self, stream};
 use echora_domain::EntityType;
 use tracing::Level;
 
-use crate::StreamSetupError;
 use crate::subjects::NOTIFICATION_SUBJECT_ROOT;
+use crate::{StreamReplicas, StreamSetupError};
 
 /// Hours in one day, for retention periods written in days.
 const HOURS_PER_DAY: u64 = 24;
@@ -135,12 +135,12 @@ impl EventStream {
     /// Builds the full JetStream configuration of the stream with `replicas` copies.
     ///
     /// Every stream is stored on file. Settings not named here keep JetStream's defaults.
-    pub(crate) fn config(self, replicas: usize) -> stream::Config {
+    pub(crate) fn config(self, replicas: StreamReplicas) -> stream::Config {
         let base_config = stream::Config {
             name: self.name().to_owned(),
             subjects: self.subjects(),
             storage: stream::StorageType::File,
-            num_replicas: replicas,
+            num_replicas: replicas.get(),
             ..stream::Config::default()
         };
         match self {
@@ -171,8 +171,7 @@ impl fmt::Display for EventStream {
 
 /// Creates every stream that is missing and updates every stream whose settings differ.
 ///
-/// Each stream keeps `replicas` copies, which JetStream accepts from 1 to 5 and which a
-/// single server accepts only as 1. Running it again changes nothing, since JetStream accepts
+/// Each stream keeps `replicas` copies, and a single server accepts only one. Running it again changes nothing, since JetStream accepts
 /// an update that matches the stored settings.
 ///
 /// # Errors
@@ -187,13 +186,13 @@ impl fmt::Display for EventStream {
 /// # #[tokio::main(flavor = "current_thread")]
 /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let event_bus = event_bus::EventBus::connect("nats://localhost:4222", "docs").await?;
-/// event_bus::ensure_streams(event_bus.jetstream(), 1).await?;
+/// event_bus::ensure_streams(event_bus.jetstream(), event_bus::StreamReplicas::SINGLE_SERVER).await?;
 /// # Ok(())
 /// # }
 /// ```
 pub async fn ensure_streams(
     jetstream: &jetstream::Context,
-    replicas: usize,
+    replicas: StreamReplicas,
 ) -> Result<(), StreamSetupError> {
     for event_stream in EventStream::ALL {
         jetstream
@@ -225,13 +224,14 @@ pub async fn ensure_streams(
 /// use std::time::Duration;
 ///
 /// let event_bus = event_bus::EventBus::connect("nats://localhost:4222", "docs").await?;
-/// event_bus::ensure_streams_until_ready(event_bus.jetstream(), 1, Duration::from_secs(5)).await;
+/// let replicas = event_bus::StreamReplicas::SINGLE_SERVER;
+/// event_bus::ensure_streams_until_ready(event_bus.jetstream(), replicas, Duration::from_secs(5)).await;
 /// # Ok(())
 /// # }
 /// ```
 pub async fn ensure_streams_until_ready(
     jetstream: &jetstream::Context,
-    replicas: usize,
+    replicas: StreamReplicas,
     retry_wait: Duration,
 ) {
     while let Err(setup_error) = ensure_streams(jetstream, replicas).await {
@@ -369,9 +369,9 @@ mod tests {
 
     #[test]
     fn config_dead_letters_outlive_anime_events_and_only_notifications_allow_ttl() {
-        let anime_events = EventStream::AnimeEvents.config(1);
-        let dead_letters = EventStream::AnimeDeadLetters.config(1);
-        let notifications = EventStream::NotificationEvents.config(1);
+        let anime_events = EventStream::AnimeEvents.config(StreamReplicas::SINGLE_SERVER);
+        let dead_letters = EventStream::AnimeDeadLetters.config(StreamReplicas::SINGLE_SERVER);
+        let notifications = EventStream::NotificationEvents.config(StreamReplicas::SINGLE_SERVER);
 
         assert!(dead_letters.max_age > anime_events.max_age);
         assert!(dead_letters.subjects.iter().all(|subject| {
@@ -385,7 +385,12 @@ mod tests {
     #[test]
     fn config_every_stream_keeps_requested_replicas() {
         for event_stream in EventStream::ALL {
-            assert_eq!(event_stream.config(3).num_replicas, 3, "{event_stream}");
+            let replicas = StreamReplicas::new(3).expect("three copies are allowed");
+            assert_eq!(
+                event_stream.config(replicas).num_replicas,
+                3,
+                "{event_stream}"
+            );
         }
     }
 
@@ -393,7 +398,7 @@ mod tests {
     fn config_duplicate_window_outlasts_relay_claim_and_fits_retention() {
         let relay_claim = Duration::from_secs(30);
         for event_stream in [EventStream::AnimeEvents, EventStream::NotificationEvents] {
-            let stream_config = event_stream.config(1);
+            let stream_config = event_stream.config(StreamReplicas::SINGLE_SERVER);
             assert!(
                 stream_config.duplicate_window > relay_claim,
                 "{event_stream:?}"

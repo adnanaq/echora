@@ -27,12 +27,6 @@ const DEFAULT_NATS_URL: &str = "nats://localhost:4222";
 /// One copy is all a single server, such as the dev compose NATS, accepts.
 const DEFAULT_NATS_STREAM_REPLICAS: usize = 1;
 
-/// Replica counts JetStream accepts for a stream.
-///
-/// The NATS stream API refuses fewer than one copy and more than five, and production
-/// clusters of three servers use three.
-const NATS_STREAM_REPLICAS_RANGE: RangeInclusive<usize> = 1..=5;
-
 /// Every port a server may listen on; port 0 would ask the system for any free port.
 const PORT_RANGE: RangeInclusive<u16> = 1..=u16::MAX;
 
@@ -55,9 +49,10 @@ pub struct CommonSettings {
     ///
     /// The NATS client checks it when it connects.
     pub nats_url: String,
-    /// Copies JetStream keeps of each event stream, 1 to 5.
+    /// Copies JetStream keeps of each event stream.
     ///
     /// Every stream setup applies it, so a count changed by hand on the server is put back.
+    /// `event_bus::StreamReplicas` checks that JetStream accepts the count.
     pub nats_stream_replicas: usize,
 }
 
@@ -188,11 +183,10 @@ impl CommonSettings {
             defaults.postgres_service_port,
         )?;
         let nats_url = parse_non_blank(&lookup, "NATS_URL", defaults.nats_url)?;
-        let nats_stream_replicas = parse_in_range(
+        let nats_stream_replicas = parse_number(
             &lookup,
             "NATS_STREAM_REPLICAS",
             defaults.nats_stream_replicas,
-            NATS_STREAM_REPLICAS_RANGE,
         )?;
 
         let obs_defaults = defaults.observability;
@@ -306,6 +300,22 @@ where
     parse_in_range(lookup, name, default, PORT_RANGE)
 }
 
+/// Reads a number setting, or `default` when it is unset.
+fn parse_number<F, T>(lookup: &F, name: &'static str, default: T) -> Result<T, Error>
+where
+    F: Fn(&str) -> Option<String>,
+    T: FromStr,
+    T::Err: fmt::Display,
+{
+    let Some(env_value) = lookup(name) else {
+        return Ok(default);
+    };
+    env_value
+        .trim()
+        .parse()
+        .map_err(|err| Error::invalid_env(name, format!("invalid number {env_value:?}: {err}")))
+}
+
 /// Reads a number setting that must fall within `allowed`, or `default` when it is unset.
 fn parse_in_range<F, T>(
     lookup: &F,
@@ -318,13 +328,7 @@ where
     T: FromStr + PartialOrd + fmt::Display,
     T::Err: fmt::Display,
 {
-    let Some(env_value) = lookup(name) else {
-        return Ok(default);
-    };
-    let number: T = env_value
-        .trim()
-        .parse()
-        .map_err(|err| Error::invalid_env(name, format!("invalid number {env_value:?}: {err}")))?;
+    let number = parse_number(lookup, name, default)?;
     if allowed.contains(&number) {
         Ok(number)
     } else {
@@ -465,8 +469,6 @@ mod tests {
         }
 
         for (replicas, reason) in [
-            ("0", "must be between 1 and 5, got 0"),
-            ("6", "must be between 1 and 5, got 6"),
             ("-1", "invalid number \"-1\""),
             ("three", "invalid number \"three\""),
         ] {

@@ -8,6 +8,7 @@ use std::fmt;
 use async_nats::jetstream::context::{CreateStreamError, CreateStreamErrorKind};
 
 use crate::EventStream;
+use crate::replicas::ALLOWED_STREAM_REPLICAS;
 
 /// Failure to accept a NATS server URL.
 #[derive(Debug)]
@@ -89,7 +90,8 @@ impl StreamSetupError {
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() -> Result<(), event_bus::ConnectError> {
     /// let event_bus = event_bus::EventBus::connect("nats://localhost:4222", "docs").await?;
-    /// if let Err(setup_error) = event_bus::ensure_streams(event_bus.jetstream(), 1).await {
+    /// let replicas = event_bus::StreamReplicas::SINGLE_SERVER;
+    /// if let Err(setup_error) = event_bus::ensure_streams(event_bus.jetstream(), replicas).await {
     ///     eprintln!("{} is not set up", setup_error.stream());
     /// }
     /// # Ok(())
@@ -110,9 +112,10 @@ impl StreamSetupError {
     ///
     /// ```no_run
     /// # #[tokio::main(flavor = "current_thread")]
-    /// # async fn main() -> Result<(), event_bus::ConnectError> {
+    /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let event_bus = event_bus::EventBus::connect("nats://localhost:4222", "docs").await?;
-    /// if let Err(setup_error) = event_bus::ensure_streams(event_bus.jetstream(), 3).await {
+    /// let replicas = event_bus::StreamReplicas::new(3)?;
+    /// if let Err(setup_error) = event_bus::ensure_streams(event_bus.jetstream(), replicas).await {
     ///     // A single server refuses three copies, so this does not pass on its own.
     ///     assert!(setup_error.is_refused());
     /// }
@@ -141,6 +144,51 @@ impl std::error::Error for StreamSetupError {
         Some(&self.source)
     }
 }
+
+/// Replica count JetStream does not accept for a stream.
+#[derive(Debug)]
+pub struct InvalidStreamReplicasError {
+    count: usize,
+    backtrace: Backtrace,
+}
+
+impl InvalidStreamReplicasError {
+    /// Creates an error for a replica count outside the range JetStream accepts.
+    pub(crate) fn new(count: usize) -> Self {
+        Self {
+            count,
+            backtrace: Backtrace::capture(),
+        }
+    }
+
+    /// Returns the replica count that was refused.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// let invalid_replicas = event_bus::StreamReplicas::new(0).expect_err("zero is below one");
+    /// assert_eq!(invalid_replicas.count(), 0);
+    /// ```
+    #[must_use]
+    pub fn count(&self) -> usize {
+        self.count
+    }
+}
+
+impl fmt::Display for InvalidStreamReplicasError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "a JetStream stream keeps {} to {} copies, got {}",
+            ALLOWED_STREAM_REPLICAS.start(),
+            ALLOWED_STREAM_REPLICAS.end(),
+            self.count
+        )
+        .and_then(|()| write_captured_backtrace(formatter, &self.backtrace))
+    }
+}
+
+impl std::error::Error for InvalidStreamReplicasError {}
 
 /// Writes `backtrace` after an error's summary when `RUST_BACKTRACE` asked for one.
 fn write_captured_backtrace(

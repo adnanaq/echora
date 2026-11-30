@@ -8,8 +8,8 @@ use async_nats::jetstream;
 use tokio::sync::Notify;
 use tracing::Level;
 
-use crate::ConnectError;
 use crate::streams::ensure_streams_until_ready;
+use crate::{ConnectError, StreamReplicas};
 
 /// A service's NATS connection and its JetStream context.
 ///
@@ -26,7 +26,8 @@ use crate::streams::ensure_streams_until_ready;
 /// use std::time::Duration;
 ///
 /// let event_bus = event_bus::EventBus::connect("nats://localhost:4222", "docs").await?;
-/// tokio::spawn(event_bus.clone().keep_streams_ready(1, Duration::from_secs(5)));
+/// let replicas = event_bus::StreamReplicas::SINGLE_SERVER;
+/// tokio::spawn(event_bus.clone().keep_streams_ready(replicas, Duration::from_secs(5)));
 /// event_bus.jetstream().publish("anime.updated", "notice".into()).await?.await?;
 /// # Ok(())
 /// # }
@@ -114,11 +115,12 @@ impl EventBus {
     /// use std::time::Duration;
     ///
     /// let event_bus = event_bus::EventBus::connect("nats://localhost:4222", "docs").await?;
-    /// tokio::spawn(event_bus.clone().keep_streams_ready(1, Duration::from_secs(5)));
+    /// let replicas = event_bus::StreamReplicas::SINGLE_SERVER;
+    /// tokio::spawn(event_bus.clone().keep_streams_ready(replicas, Duration::from_secs(5)));
     /// # Ok(())
     /// # }
     /// ```
-    pub async fn keep_streams_ready(self, replicas: usize, retry_wait: Duration) {
+    pub async fn keep_streams_ready(self, replicas: StreamReplicas, retry_wait: Duration) {
         loop {
             self.connect_signal.notified().await;
             ensure_streams_until_ready(&self.jetstream, replicas, retry_wait).await;

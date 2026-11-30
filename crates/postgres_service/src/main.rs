@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use common::{CommonSettings, init_telemetry};
-use event_bus::EventBus;
+use event_bus::{EventBus, StreamReplicas};
 use mimalloc::MiMalloc;
 use postgres_db::{connect_pool, run_migrations};
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -45,10 +45,13 @@ const STREAM_SETUP_RETRY_WAIT: Duration = Duration::from_secs(5);
 /// # Errors
 ///
 /// Returns an error when settings, telemetry, the signal handlers, the database or the
-/// server fail to start, or when `NATS_URL` is not a NATS server address.
+/// server fail to start, when `NATS_URL` is not a NATS server address, or when
+/// `NATS_STREAM_REPLICAS` is outside 1 to 5.
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let settings = CommonSettings::from_env()?;
+    let stream_replicas = StreamReplicas::new(settings.nats_stream_replicas)
+        .context("invalid environment variable NATS_STREAM_REPLICAS")?;
     let _telemetry_guard = init_telemetry("postgres-service", &settings)?;
     let listen_addr = settings.postgres_service_addr()?;
     let database_url =
@@ -65,7 +68,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(
         event_bus
             .clone()
-            .keep_streams_ready(settings.nats_stream_replicas, STREAM_SETUP_RETRY_WAIT),
+            .keep_streams_ready(stream_replicas, STREAM_SETUP_RETRY_WAIT),
     );
 
     let (health_reporter, health_service) = tonic_health::server::health_reporter();

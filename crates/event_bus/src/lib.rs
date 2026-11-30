@@ -4,7 +4,8 @@
 //! services consume them. This crate holds what they share:
 //!
 //! - the subject of every event, built by [`catalogue_subject`] or named by a constant;
-//! - the streams that hold the events, [`EventStream`], with their retention and settings;
+//! - the streams that hold the events, [`EventStream`], with their retention and settings, and
+//!   the number of copies JetStream keeps of each, [`StreamReplicas`];
 //! - [`EventBus`], the connection a service keeps open, which sets the streams up again after
 //!   every reconnect, and [`ensure_streams`], which makes the streams match their definitions.
 //!
@@ -17,13 +18,16 @@
 
 mod connection;
 mod error;
+mod replicas;
 mod streams;
 mod subjects;
 
 #[doc(inline)]
 pub use connection::EventBus;
 #[doc(inline)]
-pub use error::{ConnectError, StreamSetupError};
+pub use error::{ConnectError, InvalidStreamReplicasError, StreamSetupError};
+#[doc(inline)]
+pub use replicas::StreamReplicas;
 #[cfg(feature = "test-util")]
 #[doc(inline)]
 pub use streams::delete_streams;
