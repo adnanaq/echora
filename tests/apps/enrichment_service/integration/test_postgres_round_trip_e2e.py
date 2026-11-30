@@ -24,7 +24,7 @@ from enrichment_proto.v1.enrichment_service_pb2 import (
 from google.protobuf.wrappers_pb2 import StringValue
 from postgres_proto.v1 import postgres_service_pb2_grpc
 from postgres_proto.v1.postgres_service_pb2 import (
-    GetEntityRequest,
+    GetAnimeRequest,
     LoadAnimeRequest,
     LoadCharacterRequest,
     LoadEpisodeRequest,
@@ -144,7 +144,7 @@ async def test_merge_anime_postgres_full_round_trip_end_to_end() -> None:
                 for page_source in merged_1.page_sources
             ] == [("anilist", "21")]
 
-            got_1 = await postgres_stub.GetAnime(GetEntityRequest(entity_id=anime_id))
+            got_1 = await postgres_stub.GetAnime(GetAnimeRequest(anime_id=anime_id))
             assert got_1.version == saved_1.version
             assert list(got_1.anime.sources) == [
                 page_source.source for page_source in merged_1.page_sources
