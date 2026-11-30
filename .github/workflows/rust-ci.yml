@@ -95,8 +95,11 @@ jobs:
 
       # The only lines left uncovered are the arguments of tracing events, which
       # llvm-cov reports as uncovered even when the event runs.
+      # The tests wrote their coverage data where show-env pointed them, so the report reads
+      # it through the same environment.
       - name: Check coverage and write the report
         run: |
+          source <(cargo llvm-cov show-env --sh)
           cargo llvm-cov report --lcov --output-path lcov.info --fail-under-lines 99
           {
             echo '### Rust coverage'
