@@ -5,15 +5,18 @@ so both share one parser:
 
 - ``extract_episode_from_html`` reads one episode page into its raw fields;
 - ``build_episode_from_raw`` turns those fields into a ``MalEpisode``;
-- ``extract_episode_list_from_html`` reads every row of an episode list page.
+- ``extract_episode_list_from_html`` reads every row of an episode list page;
+- ``find_episode_list_url`` reads a work page's link to its episode list;
+- ``count_episode_list_pages`` reads how many pages an episode list has.
 """
 
 import re
 from typing import Any, cast
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 from enrichment.sources.base.page_fetcher import parse_html_document
 from enrichment.sources.base.utils import parse_iso_date
-from enrichment.sources.mal.mal_base import parse_duration_seconds
+from enrichment.sources.mal.mal_base import MAL_BASE_URL, parse_duration_seconds
 from enrichment.sources.mal.mal_models import (
     EpisodeCharacterRef,
     EpisodeStaffRef,
@@ -36,7 +39,12 @@ MAL_EPISODE_XPATHS: dict[str, str] = {
         "//table[contains(@class,'fl-l')][preceding::h2[1][normalize-space()='Staff']]"
     ),
     "episode_list_rows": "//tr[contains(@class,'episode-list-data')]",
+    "work_tab_links": "//div[@id='horiznav_nav']//a/@href",
+    "episode_list_page_links": "//div[contains(@class,'pagination')]/a/@href",
 }
+
+# Episodes MAL shows on one episode list page; page n starts at offset (n - 1) * 100.
+MAL_EPISODE_LIST_PAGE_SIZE = 100
 
 
 def _read_element_text(el: Any) -> str:
@@ -296,6 +304,67 @@ def extract_episode_list_from_html(html: str) -> list[MalEpisode]:
             )
         )
     return episodes
+
+
+def find_episode_list_url(html: str) -> str | None:
+    """Find the address of a work's episode list in its MAL work page.
+
+    The work page's tab bar has an ``Episodes`` tab only when MAL keeps an episode
+    list for the work. A movie has none, and its ``/episode`` address answers with
+    MAL's 404 page, so the tab decides whether the list is fetched at all.
+
+    Args:
+        html: Full HTML of a MAL work page.
+
+    Returns:
+        The episode list's absolute address with the work's slug, or ``None`` when
+        the tab bar has no ``Episodes`` tab.
+    """
+    if not html:
+        return None
+    tab_links = cast(
+        list[str], parse_html_document(html).xpath(MAL_EPISODE_XPATHS["work_tab_links"])
+    )
+    return next(
+        (
+            urljoin(MAL_BASE_URL, str(tab_link))
+            for tab_link in tab_links
+            if urlsplit(str(tab_link)).path.endswith("/episode")
+        ),
+        None,
+    )
+
+
+def count_episode_list_pages(html: str) -> int:
+    """Count the pages of a MAL episode list from one of its pages.
+
+    The pagination bar links the first pages, the pages around the current one and
+    the last page, each by its ``offset``. The largest offset therefore names the
+    last page. A list of up to 100 episodes has no pagination bar and is one page.
+
+    Args:
+        html: Full HTML of any page of a MAL episode list.
+
+    Returns:
+        The number of pages in the list, at least 1.
+    """
+    page_links = (
+        cast(
+            list[str],
+            parse_html_document(html).xpath(
+                MAL_EPISODE_XPATHS["episode_list_page_links"]
+            ),
+        )
+        if html
+        else []
+    )
+    offsets = [
+        int(offset)
+        for page_link in page_links
+        for offset in parse_qs(urlsplit(str(page_link)).query).get("offset", [])
+        if offset.isdigit()
+    ]
+    return max(offsets, default=0) // MAL_EPISODE_LIST_PAGE_SIZE + 1
 
 
 def _parse_episode_characters(

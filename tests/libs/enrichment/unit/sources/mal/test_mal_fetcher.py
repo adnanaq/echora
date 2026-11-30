@@ -2,7 +2,7 @@ from typing import Any, Self
 from unittest.mock import patch
 
 import pytest
-from enrichment.sources.base.exceptions import ServiceNetworkError
+from enrichment.sources.base.exceptions import ServiceNetworkError, ServiceParseError
 from enrichment.sources.mal import mal_fetcher
 from enrichment.sources.mal.mal_fetcher import MalFetcher
 from shared_proto.v1.anime_pb2 import EntityType
@@ -377,3 +377,197 @@ async def test_mal_fetcher_character_page_error404_returns_not_found() -> None:
 
     assert fetched.is_not_found is True
     assert fetched.responses == ()
+
+
+_BEBOP_ADDRESS = "https://myanimelist.net/anime/1/Cowboy_Bebop"
+_PICS_HTML = "<html><body><div class='border_solid'>Pictures</div></body></html>"
+_CHARACTERS_HTML = (
+    "<html><body><table class='js-anime-character-table'></table></body></html>"
+)
+_NOT_FOUND_HTML = '<html><body><div class="error404">Not Found</div></body></html>'
+
+
+def _build_work_html(*tab_paths: str) -> str:
+    tab_links = "".join(
+        f'<li><a href="{tab_path}">tab</a></li>' for tab_path in tab_paths
+    )
+    return (
+        f'<html><head><link rel="canonical" href="{_BEBOP_ADDRESS}" /></head><body>'
+        '<h1 class="title-name"><strong>Cowboy Bebop</strong></h1>'
+        f'<div id="horiznav_nav"><ul>{tab_links}</ul></div></body></html>'
+    )
+
+
+def _build_list_html(page_number: int, *offsets: int) -> str:
+    page_links = "".join(
+        f'<a class="link" href="{_BEBOP_ADDRESS}/episode?offset={offset}">page</a>'
+        for offset in offsets
+    )
+    return (
+        f'<html><body><h1 class="title-name">List page {page_number}</h1>'
+        f'<div class="pagination ac">{page_links}</div></body></html>'
+    )
+
+
+def _serve_work_pages(work_html: str, **pages: str) -> dict[str, str]:
+    return {
+        "https://myanimelist.net/anime/1": work_html,
+        f"{_BEBOP_ADDRESS}/pics": _PICS_HTML,
+        f"{_BEBOP_ADDRESS}/characters": _CHARACTERS_HTML,
+        **{
+            f"{_BEBOP_ADDRESS}/{page_path}": page_html
+            for page_path, page_html in pages.items()
+        },
+    }
+
+
+async def _fetch_bebop_work(browser, open_browser) -> Any:
+    with (
+        open_browser(mal_fetcher, browser),
+        patch.object(mal_fetcher.asyncio, "sleep", autospec=True),
+    ):
+        return await MalFetcher().fetch_page(
+            PageKey(
+                provider="mal", entity_type=EntityType.ENTITY_TYPE_ANIME, address="1"
+            )
+        )
+
+
+@pytest.mark.asyncio
+async def test_mal_fetcher_anime_page_saved_work_stores_episode_list(
+    original_datadir, browser_serving, open_browser
+) -> None:
+    saved_pages_dir = original_datadir.parent / "test_mal_episode_parser"
+    work_html = (saved_pages_dir / "cowboy_bebop_main.html").read_text(encoding="utf-8")
+    list_html = (saved_pages_dir / "cowboy_bebop_episodes.html").read_text(
+        encoding="utf-8"
+    )
+    browser = browser_serving(_serve_work_pages(work_html, episode=list_html))
+
+    fetched = await _fetch_bebop_work(browser, open_browser)
+
+    assert [response.request_name for response in fetched.responses] == [
+        "main",
+        "pics",
+        "characters",
+        "episodes_page_1",
+    ]
+    assert fetched.responses[3].body == list_html.encode("utf-8")
+    assert fetched.responses[3].content_type == "text/html"
+
+
+@pytest.mark.asyncio
+async def test_mal_fetcher_anime_page_long_list_stores_every_list_page_in_order(
+    browser_serving, open_browser
+) -> None:
+    first_list_html = _build_list_html(1, 0, 100, 200)
+    second_list_html = _build_list_html(2, 0, 100, 200)
+    third_list_html = _build_list_html(3, 0, 100, 200)
+    browser = browser_serving(
+        _serve_work_pages(
+            _build_work_html(
+                "/anime/1/Cowboy_Bebop/video", "/anime/1/Cowboy_Bebop/episode"
+            ),
+            **{
+                "episode": first_list_html,
+                "episode?offset=100": second_list_html,
+                "episode?offset=200": third_list_html,
+            },
+        )
+    )
+
+    fetched = await _fetch_bebop_work(browser, open_browser)
+
+    list_responses = {
+        response.request_name: response.body
+        for response in fetched.responses
+        if response.request_name.startswith("episodes_page_")
+    }
+    assert list_responses == {
+        "episodes_page_1": first_list_html.encode("utf-8"),
+        "episodes_page_2": second_list_html.encode("utf-8"),
+        "episodes_page_3": third_list_html.encode("utf-8"),
+    }
+    assert [call.args[0] for call in browser.get.call_args_list][3:] == [
+        f"{_BEBOP_ADDRESS}/episode",
+        f"{_BEBOP_ADDRESS}/episode?offset=100",
+        f"{_BEBOP_ADDRESS}/episode?offset=200",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_mal_fetcher_anime_page_without_episodes_tab_stores_no_list(
+    original_datadir, browser_serving, open_browser
+) -> None:
+    movie_html = (
+        original_datadir.parent
+        / "test_mal_episode_parser"
+        / "cowboy_bebop_movie_main.html"
+    ).read_text(encoding="utf-8")
+    movie_address = "https://myanimelist.net/anime/5/Cowboy_Bebop__Tengoku_no_Tobira"
+    browser = browser_serving(
+        {
+            "https://myanimelist.net/anime/5": movie_html,
+            f"{movie_address}/pics": _PICS_HTML,
+            f"{movie_address}/characters": _CHARACTERS_HTML,
+        }
+    )
+
+    with (
+        open_browser(mal_fetcher, browser),
+        patch.object(mal_fetcher.asyncio, "sleep", autospec=True),
+    ):
+        fetched = await MalFetcher().fetch_page(
+            PageKey(
+                provider="mal", entity_type=EntityType.ENTITY_TYPE_ANIME, address="5"
+            )
+        )
+
+    assert [response.request_name for response in fetched.responses] == [
+        "main",
+        "pics",
+        "characters",
+    ]
+    assert not any("/episode" in call.args[0] for call in browser.get.call_args_list)
+
+
+@pytest.mark.asyncio
+async def test_mal_fetcher_anime_page_list_page_not_loading_raises_network_error(
+    browser_serving, open_browser
+) -> None:
+    browser = browser_serving(
+        _serve_work_pages(
+            _build_work_html("/anime/1/Cowboy_Bebop/episode"),
+            episode=_build_list_html(1, 0, 100, 200),
+            **{"episode?offset=100": _build_list_html(2, 0, 100, 200)},
+        )
+    )
+
+    with pytest.raises(ServiceNetworkError) as raised:
+        await _fetch_bebop_work(browser, open_browser)
+
+    assert str(raised.value).startswith(
+        "[mal] network error: MAL anime 1 episode list page 3 of 3 did not load: "
+        f"navigation failed for {_BEBOP_ADDRESS}/episode?offset=200"
+    )
+
+
+@pytest.mark.asyncio
+async def test_mal_fetcher_anime_page_list_answering_404_raises_parse_error(
+    browser_serving, open_browser
+) -> None:
+    browser = browser_serving(
+        _serve_work_pages(
+            _build_work_html("/anime/1/Cowboy_Bebop/episode"),
+            episode=_NOT_FOUND_HTML,
+        )
+    )
+
+    with pytest.raises(ServiceParseError) as raised:
+        await _fetch_bebop_work(browser, open_browser)
+
+    assert str(raised.value) == (
+        "[mal] parse error: MAL anime 1 episode list page 1 at "
+        f"{_BEBOP_ADDRESS}/episode answered with MAL's 404 page, although the work "
+        "page links the episode list"
+    )
