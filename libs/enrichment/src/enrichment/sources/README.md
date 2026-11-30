@@ -123,7 +123,7 @@ Browser scraping via zendriver (CDP) + lxml XPath.
 
 | Module | Purpose |
 |---|---|
-| `mal_fetcher.py` | `MalFetcher` — raw `PageResponse` fetcher (`ANIME`, `CHARACTER`, `EPISODE`) |
+| `mal_fetcher.py` | `MalFetcher` — raw `PageResponse` fetcher (`ANIME`, `CHARACTER`, `EPISODE`). An anime page also stores every page of the work's episode list as `episodes_page_<n>` when its `Episodes` tab links one; a list page that fails fails the whole fetch |
 | `mal_helper.py` | `MalHelper` — legacy helper entry point; orchestrates anime, episodes, characters |
 | `mal_anime_crawler.py` | `fetch_mal_anime(url)` — zendriver + lxml XPath |
 | `mal_episode_crawler.py` | `fetch_mal_episodes(urls, output_path)` — zendriver + lxml XPath |
@@ -169,7 +169,7 @@ REST API via aiohttp with Redis HTTP cache.
 
 | Module | Purpose |
 |---|---|
-| `kitsu_fetcher.py` | `KitsuFetcher` — raw `PageResponse` fetcher (`ANIME`, `CHARACTER`) |
+| `kitsu_fetcher.py` | `KitsuFetcher` — raw `PageResponse` fetcher (`ANIME`, `CHARACTER`, `EPISODE`). An episode page, keyed by its numeric Kitsu episode ID, is `GET /episodes/{id}?include=media` stored as `main` |
 | `kitsu_helper.py` | `KitsuHelper` — legacy helper entry point (anime, episodes, characters) |
 | `kitsu_mapper.py` | Kitsu API / stored `PageResponse`s → canonical dicts |
 | `kitsu_models.py` | Pydantic source models |
