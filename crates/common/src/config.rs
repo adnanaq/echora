@@ -13,6 +13,12 @@ use crate::Error;
 /// and `8003` (`review_page`) to avoid port collisions in local compose.
 const DEFAULT_POSTGRES_SERVICE_PORT: u16 = 8004;
 
+/// Default NATS server URL, the client port of the dev compose `nats` service.
+///
+/// `4222` is the port NATS clients use by convention. Compose and production
+/// set `NATS_URL` to the server's own host name.
+const DEFAULT_NATS_URL: &str = "nats://localhost:4222";
+
 /// Holds deployment environment, logging, and telemetry configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommonSettings {
@@ -28,6 +34,10 @@ pub struct CommonSettings {
     pub postgres_service_host: String,
     /// Network bind port for the PostgreSQL Service gRPC server.
     pub postgres_service_port: u16,
+    /// URL of the NATS server that carries catalogue and notification events.
+    ///
+    /// The NATS client checks it when it connects.
+    pub nats_url: String,
 }
 
 /// Holds OpenTelemetry toggle and exporter configuration.
@@ -70,6 +80,7 @@ impl Default for CommonSettings {
             observability: ObservabilitySettings::default(),
             postgres_service_host: "0.0.0.0".to_owned(),
             postgres_service_port: DEFAULT_POSTGRES_SERVICE_PORT,
+            nats_url: DEFAULT_NATS_URL.to_owned(),
         }
     }
 }
@@ -154,6 +165,7 @@ impl CommonSettings {
             "POSTGRES_SERVICE_PORT",
             defaults.postgres_service_port,
         )?;
+        let nats_url = lookup("NATS_URL").unwrap_or(defaults.nats_url);
 
         let obs_defaults = defaults.observability;
         let observability = ObservabilitySettings {
@@ -184,6 +196,7 @@ impl CommonSettings {
             observability,
             postgres_service_host,
             postgres_service_port,
+            nats_url,
         })
     }
 
@@ -303,6 +316,7 @@ mod tests {
         assert_eq!(settings.log_level, "INFO");
         assert_eq!(settings.postgres_service_host, "0.0.0.0");
         assert_eq!(settings.postgres_service_port, 8004);
+        assert_eq!(settings.nats_url, "nats://localhost:4222");
         assert!(settings.observability.otel_enabled);
         assert_eq!(
             settings.observability.otel_exporter_otlp_endpoint,
@@ -319,6 +333,7 @@ mod tests {
             ("POSTGRES_SERVICE_HOST", "127.0.0.1"),
             ("POSTGRES_SERVICE_PORT", "9004"),
             ("OTEL_ENABLED", "0"),
+            ("NATS_URL", "nats://nats:4222"),
         ]);
         let settings = CommonSettings::from_lookup(|name| {
             overrides.get(name).map(|value| (*value).to_owned())
@@ -326,6 +341,7 @@ mod tests {
         .expect("overrides should parse");
 
         assert_eq!(settings.environment, "production");
+        assert_eq!(settings.nats_url, "nats://nats:4222");
         assert!(!settings.debug);
         assert_eq!(settings.log_level, "WARNING");
         assert!(!settings.observability.otel_enabled);
