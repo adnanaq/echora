@@ -187,6 +187,39 @@ groups:
           description: "Target {{ $labels.instance }} (job={{ $labels.job }}) is unreachable."
 
   # ---------------------------------------------------------------------------
+  # NATS JetStream: the event bus, from nats-exporter (docker-compose.obs-link.yml)
+  # ---------------------------------------------------------------------------
+  - name: echora.nats
+    rules:
+      # status_value is 1 only when /healthz?js-enabled-only=true answers "ok", and 0 when
+      # it answers anything else or NATS cannot be reached. It checks one node only; a
+      # cluster also needs the js-meta-only check (P-ECHO-21).
+      - alert: NatsJetStreamUnhealthy
+        expr: nats_healthz_js_enabled_only_status_value == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: nats
+        annotations:
+          summary: "NATS JetStream is not healthy"
+          description: >
+            {{ $labels.server_id }} reports "{{ $labels.value }}" for its JetStream health check.
+            Catalogue events wait in the outbox until it recovers.
+
+      # A dead-letter advisory means a consumer gave up on a catalogue event or terminated it.
+      # last_seq only rises, so an advisory expiring from ANIME_DLQ cannot hide a new one.
+      - alert: AnimeEventDeadLettered
+        expr: increase(nats_stream_last_seq{stream_name="ANIME_DLQ"}[5m]) > 0
+        labels:
+          severity: warning
+          component: nats
+        annotations:
+          summary: "A catalogue event reached ANIME_DLQ"
+          description: >
+            {{ $value | humanize }} new dead-letter advisories in the last 5 minutes.
+            Read them with: docker exec echora-dev-nats-box nats stream view ANIME_DLQ
+
+  # ---------------------------------------------------------------------------
   # Update Service: Temporal workflow and activity health
   # ---------------------------------------------------------------------------
   - name: echora.update_service
