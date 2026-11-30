@@ -91,6 +91,28 @@ services:
       start_period: 15s
     restart: unless-stopped
 
+  nats:
+    # One node without auth or TLS; accounts, TLS and a 3-node cluster come with P-ECHO-21.
+    # The Alpine variant, as in NATS's own Helm chart, has the wget the health check needs.
+    image: nats:2.15.3-alpine
+    container_name: echora-nats
+    command: ["-js", "-m", "8222", "-sd", "/data"]
+    ports:
+      - "127.0.0.1:4222:4222"
+      - "127.0.0.1:8222:8222"
+    volumes:
+      - nats-data:/data
+    networks:
+      - echora-network
+    healthcheck:
+      # Fails until JetStream is running, not only the server.
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8222/healthz?js-enabled-only=true"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
   vector-service:
     build:
       context: ..
@@ -269,6 +291,8 @@ services:
       - POSTGRES_SERVICE_HOST=0.0.0.0
       - POSTGRES_SERVICE_PORT=8004
       - DATABASE_URL=${DATABASE_URL:?set DATABASE_URL in .env}
+      # Not in depends_on: the service starts without NATS and sets up the streams once it answers.
+      - NATS_URL=${NATS_URL:-nats://nats:4222}
       # Off until a production collector exists (see vector-service).
       - OTEL_ENABLED=false
     networks:
@@ -312,6 +336,8 @@ volumes:
   redis-data:
     driver: local
   postgres-data:
+    driver: local
+  nats-data:
     driver: local
   model-cache:
     driver: local

@@ -305,6 +305,8 @@ services:
       - POSTGRES_SERVICE_HOST=0.0.0.0
       - POSTGRES_SERVICE_PORT=8004
       - DATABASE_URL=postgres://${POSTGRES_USER:?set POSTGRES_USER in .env}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:?set POSTGRES_DB in .env}
+      # Not in depends_on: the service starts without NATS and sets up the streams once it answers.
+      - NATS_URL=nats://nats:4222
       # Observability — OFF by default; see the vector-service block above.
       - OTEL_ENABLED=${OTEL_ENABLED:-false}
       - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}
@@ -322,6 +324,41 @@ services:
       timeout: 10s
       retries: 3
       start_period: 15s
+    restart: unless-stopped
+
+  nats:
+    # The Alpine variant, as in NATS's own Helm chart, has the wget the health check needs.
+    image: nats:2.15.3-alpine
+    container_name: echora-dev-nats
+    command: ["-js", "-m", "8222", "-sd", "/data"]
+    ports:
+      - "4222:4222" # clients
+      - "8222:8222" # monitoring
+    volumes:
+      - nats-data:/data
+    networks:
+      - echora-network
+    healthcheck:
+      # Fails until JetStream is running, not only the server.
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8222/healthz?js-enabled-only=true"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+  nats-box:
+    # NATS CLI for inspecting streams: docker exec -it echora-dev-nats-box nats stream ls
+    image: natsio/nats-box:0.20.2
+    container_name: echora-dev-nats-box
+    command: ["tail", "-f", "/dev/null"]
+    environment:
+      - NATS_URL=nats://nats:4222
+    networks:
+      - echora-network
+    depends_on:
+      nats:
+        condition: service_healthy
     restart: unless-stopped
 
   temporal:
@@ -401,6 +438,8 @@ volumes:
   redisinsight-data:
     driver: local
   temporal-dev-data:
+    driver: local
+  nats-data:
     driver: local
   # Model cache for embedding models (BGE-M3 + ViT-L-14, ~4 GB total).
   # Plain named volume, matching docker-compose.prd.yml. Docker creates it on
