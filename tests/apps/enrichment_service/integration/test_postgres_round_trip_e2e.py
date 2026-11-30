@@ -21,7 +21,7 @@ from enrichment_proto.v1.enrichment_service_pb2 import (
     MergeCharacterRequest,
     MergeEpisodeRequest,
 )
-from google.protobuf.wrappers_pb2 import StringValue
+from google.protobuf.wrappers_pb2 import StringValue  # ty: ignore[unresolved-import]
 from postgres_proto.v1 import postgres_service_pb2_grpc
 from postgres_proto.v1.postgres_service_pb2 import (
     GetAnimeRequest,
@@ -45,6 +45,10 @@ from shared_proto.v1.merge_pb2 import (
 )
 
 pytestmark = pytest.mark.integration
+
+# Prefix of the addresses real provider pages are stored under in these tests, as in
+# the other integration tests, so a run never overwrites or collides with real pages.
+TEST_ADDRESS_PREFIX = "999999"
 
 
 def _run_psql(sql: str, variables: dict[str, str] | None = None) -> str:
@@ -70,12 +74,53 @@ def _run_psql(sql: str, variables: dict[str, str] | None = None) -> str:
     return proc.stdout.strip()
 
 
+async def _store_page_under_test_address(
+    postgres_stub: postgres_service_pb2_grpc.PostgresServiceStub,
+    fetched_page: StoredPage,
+) -> str:
+    """Store a fetched page under its test address and return that address.
+
+    The page keeps the provider's real content, so the merge reads real data, while the
+    stored page and its links use an address no real page has.
+
+    Args:
+        postgres_stub: Client of the PostgreSQL Service.
+        fetched_page: Page as FetchPage returned it, under its real address.
+
+    Returns:
+        The test address the page is stored under.
+    """
+    test_page = StoredPage()
+    test_page.CopyFrom(fetched_page)
+    test_page.page_key.address = f"{TEST_ADDRESS_PREFIX}{fetched_page.page_key.address}"
+    await postgres_stub.StorePage(StorePageRequest(page=test_page))
+    return test_page.page_key.address
+
+
+def _delete_test_pages(
+    provider_addresses: list[tuple[str, str]], entity_type: str
+) -> None:
+    """Delete the pages a test stored under its test addresses.
+
+    Args:
+        provider_addresses: Provider and test address of each stored page.
+        entity_type: Lookup name of the pages' entity type, such as ``anime``.
+    """
+    for provider, test_address in provider_addresses:
+        _run_psql(
+            "DELETE FROM provider_page WHERE provider = :'provider' "
+            "AND entity_type = :'entity_type' AND address = :'address';",
+            {"provider": provider, "entity_type": entity_type, "address": test_address},
+        )
+
+
 @pytest.mark.asyncio
 async def test_merge_anime_postgres_full_round_trip_end_to_end() -> None:
     """Verify FetchPage, StorePage, LoadAnime, MergeAnime, SaveAnime, GetAnime, and locking."""
     enrichment_target = os.getenv("ENRICHMENT_SERVICE_ADDR", "localhost:8002")
     postgres_target = os.getenv("POSTGRES_SERVICE_ADDR", "localhost:8004")
     anime_id = generate_entity_id()
+    test_address = f"{TEST_ADDRESS_PREFIX}21"
 
     try:
         async with (
@@ -99,16 +144,19 @@ async def test_merge_anime_postgres_full_round_trip_end_to_end() -> None:
                 ),
                 timeout=30,
             )
-            await postgres_stub.StorePage(StorePageRequest(page=fetched.page))
+            stored_address = await _store_page_under_test_address(
+                postgres_stub, fetched.page
+            )
+            assert stored_address == test_address
 
             await asyncio.to_thread(
                 _run_psql,
                 (
                     "INSERT INTO anime (id) VALUES (:'anime_id');\n"
                     "INSERT INTO anime_source (anime_id, provider, entity_type, address) "
-                    "VALUES (:'anime_id', 'anilist', 'anime', '21');"
+                    "VALUES (:'anime_id', 'anilist', 'anime', :'address');"
                 ),
-                {"anime_id": anime_id},
+                {"anime_id": anime_id, "address": test_address},
             )
 
             loaded_1 = await postgres_stub.LoadAnime(
@@ -142,7 +190,7 @@ async def test_merge_anime_postgres_full_round_trip_end_to_end() -> None:
             assert [
                 (page_source.page_key.provider, page_source.page_key.address)
                 for page_source in merged_1.page_sources
-            ] == [("anilist", "21")]
+            ] == [("anilist", test_address)]
 
             got_1 = await postgres_stub.GetAnime(GetAnimeRequest(anime_id=anime_id))
             assert got_1.version == saved_1.version
@@ -244,6 +292,9 @@ async def test_merge_anime_postgres_full_round_trip_end_to_end() -> None:
                 "DELETE FROM anime WHERE id = :'anime_id';"
             ),
             {"anime_id": anime_id},
+        )
+        await asyncio.to_thread(
+            _delete_test_pages, [("anilist", test_address)], "anime"
         )
 
 
@@ -473,6 +524,10 @@ async def test_merge_character_postgres_full_scenarios_end_to_end() -> None:
         ("mal", "1"),
         ("anime_planet", "spike-spiegel"),
     ]
+    test_pages = [
+        (provider, f"{TEST_ADDRESS_PREFIX}{address}")
+        for provider, address in provider_pages
+    ]
 
     try:
         async with (
@@ -497,14 +552,14 @@ async def test_merge_character_postgres_full_scenarios_end_to_end() -> None:
                     ),
                     timeout=30,
                 )
-                await postgres_stub.StorePage(StorePageRequest(page=fetched.page))
+                await _store_page_under_test_address(postgres_stub, fetched.page)
 
             await asyncio.to_thread(
                 _run_psql,
                 "INSERT INTO character (id, name) VALUES (:'char_id', 'Spike Temp');",
                 {"char_id": char_id},
             )
-            for provider, address in provider_pages:
+            for provider, address in test_pages:
                 await asyncio.to_thread(
                     _run_psql,
                     (
@@ -613,6 +668,7 @@ async def test_merge_character_postgres_full_scenarios_end_to_end() -> None:
             ),
             {"char_id": char_id},
         )
+        await asyncio.to_thread(_delete_test_pages, test_pages, "character")
 
 
 @pytest.mark.asyncio
