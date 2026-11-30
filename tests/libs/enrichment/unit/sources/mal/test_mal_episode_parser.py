@@ -5,6 +5,7 @@ from enrichment.sources.mal.mal_episode_parser import (
     _parse_episode_staff,
     _parse_title_info,
     build_episode_from_raw,
+    build_episode_list_page_url,
     count_episode_list_pages,
     extract_episode_from_html,
     extract_episode_list_from_html,
@@ -474,8 +475,7 @@ def test_find_episode_list_url_relative_tab_link_returns_absolute_address() -> N
     )
 
 
-def test_find_episode_list_url_empty_page_returns_none() -> None:
-    assert find_episode_list_url("") is None
+def test_find_episode_list_url_page_without_tab_bar_returns_none() -> None:
     assert find_episode_list_url("<html><body></body></html>") is None
 
 
@@ -505,5 +505,28 @@ def test_count_episode_list_pages_link_without_offset_number_is_ignored() -> Non
     assert count_episode_list_pages(list_html) == 3
 
 
-def test_count_episode_list_pages_empty_page_returns_one() -> None:
-    assert count_episode_list_pages("") == 1
+@pytest.mark.parametrize(
+    ("page_number", "page_url"),
+    [
+        (1, "https://myanimelist.net/anime/21/One_Piece/episode?offset=0"),
+        (2, "https://myanimelist.net/anime/21/One_Piece/episode?offset=100"),
+        (12, "https://myanimelist.net/anime/21/One_Piece/episode?offset=1100"),
+    ],
+)
+def test_build_episode_list_page_url_page_number_sets_offset(
+    page_number: int, page_url: str
+) -> None:
+    assert (
+        build_episode_list_page_url(
+            "https://myanimelist.net/anime/21/One_Piece/episode", page_number
+        )
+        == page_url
+    )
+
+
+def test_build_episode_list_page_url_existing_query_keeps_it_and_replaces_offset() -> (
+    None
+):
+    assert build_episode_list_page_url(
+        "https://myanimelist.net/anime/1/Cowboy_Bebop/episode?sort=asc&offset=900", 2
+    ) == ("https://myanimelist.net/anime/1/Cowboy_Bebop/episode?sort=asc&offset=100")

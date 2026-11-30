@@ -18,7 +18,7 @@ from enrichment.sources.base.page_fetcher import (
 from enrichment.sources.base.page_readiness import wait_for_page
 from enrichment.sources.mal.mal_base import MAL_DOMAIN
 from enrichment.sources.mal.mal_episode_parser import (
-    MAL_EPISODE_LIST_PAGE_SIZE,
+    build_episode_list_page_url,
     count_episode_list_pages,
     find_episode_list_url,
 )
@@ -161,10 +161,9 @@ async def _fetch_episode_list_pages(
     responses = [build_html_response("episodes_page_1", first_page_html)]
     for page_number in range(2, page_count + 1):
         await asyncio.sleep(_INTER_REQUEST_DELAY)
-        offset = (page_number - 1) * MAL_EPISODE_LIST_PAGE_SIZE
         page_html = await _read_episode_list_page(
             browser,
-            f"{episode_list_url}?offset={offset}",
+            build_episode_list_page_url(episode_list_url, page_number),
             f"{list_label} {page_number} of {page_count}",
         )
         responses.append(build_html_response(f"episodes_page_{page_number}", page_html))
