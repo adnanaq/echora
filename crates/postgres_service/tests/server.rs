@@ -10,7 +10,7 @@ use std::process::{Child, Command, ExitStatus};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use event_bus::{EventBus, EventStream, delete_streams};
+use event_bus::{EventBus, EventStream, delete_streams, read_nats_test_url};
 
 /// Longest wait for the server to start or stop before the test fails.
 ///
@@ -25,10 +25,6 @@ fn find_free_port() -> u16 {
         .and_then(|listener| listener.local_addr())
         .expect("reserve a local port")
         .port()
-}
-
-fn read_nats_test_url() -> String {
-    std::env::var("NATS_TEST_URL").expect("NATS_TEST_URL is set to a NATS server for the tests")
 }
 
 fn start_server(port: u16, database_url: Option<&str>, host: &str) -> Child {

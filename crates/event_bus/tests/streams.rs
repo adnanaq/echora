@@ -15,7 +15,7 @@ use async_nats::jetstream::message::PublishMessage;
 use async_nats::jetstream::{self, AckKind, stream};
 use event_bus::{
     EventBus, EventStream, NOTIFICATION_SUBJECTS, StreamReplicas, catalogue_subjects,
-    delete_streams, ensure_streams, ensure_streams_until_ready,
+    delete_streams, ensure_streams, ensure_streams_until_ready, read_nats_test_url,
 };
 use futures::StreamExt as _;
 use tokio::sync::{Mutex, MutexGuard};
@@ -29,11 +29,6 @@ const BACKGROUND_WAIT: Duration = Duration::from_secs(15);
 
 /// Pause between checks while waiting on NATS.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
-
-fn read_nats_test_url() -> String {
-    std::env::var("NATS_TEST_URL")
-        .expect("NATS_TEST_URL is set to a NATS server with JetStream for the tests")
-}
 
 /// Returns a connection to the test server with none of the three streams in it.
 async fn connect_to_empty_server() -> (EventBus, MutexGuard<'static, ()>) {
