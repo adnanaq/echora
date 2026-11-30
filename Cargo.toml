@@ -23,9 +23,11 @@ expect_used = "warn"
 echora_domain = { path = "crates/echora_domain", version = "0.1.0" }
 common = { path = "crates/common", version = "0.1.0" }
 echora_protos = { path = "crates/echora_protos", version = "0.1.0" }
+event_bus = { path = "crates/event_bus", version = "0.1.0" }
 postgres_db = { path = "crates/postgres_db", version = "0.1.0" }
 temporal_workflows = { path = "crates/temporal_workflows", version = "0.1.0" }
 anyhow = { version = "1.0", default-features = false, features = ["std"] }
+async-nats = { version = "0.53", default-features = false }
 chrono = { version = "0.4", default-features = false }
 dotenvy = { version = "0.15", default-features = false }
 flate2 = { version = "1.1", default-features = false }
@@ -58,4 +60,5 @@ tonic-prost-build = { version = "0.14", default-features = false }
 tracing = { version = "0.1", default-features = false, features = ["std", "attributes"] }
 tracing-opentelemetry = { version = "0.31", default-features = false }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter", "json", "ansi"] }
+tracing-test = { version = "0.2", default-features = false }
 uuid = { version = "1.16", default-features = false, features = ["std", "v7"] }

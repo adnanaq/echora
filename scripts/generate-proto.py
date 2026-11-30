@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Generate checked-in Python gRPC stubs for vector and enrichment services.
+Generate the checked-in Python protobuf and gRPC stubs for every target in ``TARGETS``.
 
 Run via Pants, which supplies grpcio-tools and the repo root as cwd::
 
@@ -33,6 +33,32 @@ class ProtoTarget(TypedDict):
     optional: NotRequired[bool]
 
 
+def _build_import_rewrites(
+    output_package: str, proto_package: str
+) -> tuple[tuple[str, str], ...]:
+    """Build the import rewrites that point one target's stubs at its output package.
+
+    protoc writes imports relative to the include root, as ``v1`` or as the proto package
+    (``postgres_service.v1``), while the stubs are installed under ``output_package``.
+
+    Args:
+        output_package: Python package the stubs are installed in, such as ``postgres_proto``.
+        proto_package: First part of the proto package, such as ``postgres_service``.
+
+    Returns:
+        The ``(before, after)`` replacements, in the order they must run.
+    """
+    rewrites = [
+        ("from v1 import", f"from {output_package}.v1 import"),
+        ("import v1.", f"import {output_package}.v1."),
+    ]
+    if proto_package != output_package:
+        rewrites.append(
+            (f"from {proto_package}.v1 import", f"from {output_package}.v1 import")
+        )
+    return tuple(rewrites)
+
+
 TARGETS: list[ProtoTarget] = [
     {
         "name": "shared_proto",
@@ -45,11 +71,7 @@ TARGETS: list[ProtoTarget] = [
         "proto_include": PROTO_ROOT,
         "out_root": REPO_ROOT / "libs" / "common" / "src" / "shared_proto",
         "relocate_shared_proto_v1_to_v1": True,
-        "rewrites": (
-            ("from v1 import", "from shared_proto.v1 import"),
-            ("import v1.", "import shared_proto.v1."),
-            ("from common.v1 import", "from shared_proto.v1 import"),
-        ),
+        "rewrites": _build_import_rewrites("shared_proto", "shared_proto"),
     },
     {
         "name": "vector_service",
@@ -60,12 +82,7 @@ TARGETS: list[ProtoTarget] = [
         "proto_include": PROTO_ROOT / "vector_service",
         "proto_extra_includes": [PROTO_ROOT],
         "out_root": REPO_ROOT / "apps" / "vector_service" / "src" / "vector_proto",
-        "rewrites": (
-            ("from v1 import", "from vector_proto.v1 import"),
-            ("import v1.", "import vector_proto.v1."),
-            ("from vector_service.v1 import", "from vector_proto.v1 import"),
-            ("from common.v1 import", "from shared_proto.v1 import"),
-        ),
+        "rewrites": _build_import_rewrites("vector_proto", "vector_service"),
     },
     {
         "name": "enrichment_service",
@@ -79,12 +96,7 @@ TARGETS: list[ProtoTarget] = [
         / "enrichment_service"
         / "src"
         / "enrichment_proto",
-        "rewrites": (
-            ("from v1 import", "from enrichment_proto.v1 import"),
-            ("import v1.", "import enrichment_proto.v1."),
-            ("from enrichment_service.v1 import", "from enrichment_proto.v1 import"),
-            ("from common.v1 import", "from shared_proto.v1 import"),
-        ),
+        "rewrites": _build_import_rewrites("enrichment_proto", "enrichment_service"),
     },
     {
         "name": "postgres_service",
@@ -94,12 +106,17 @@ TARGETS: list[ProtoTarget] = [
         "proto_include": PROTO_ROOT / "postgres_service",
         "proto_extra_includes": [PROTO_ROOT],
         "out_root": REPO_ROOT / "libs" / "common" / "src" / "postgres_proto",
-        "rewrites": (
-            ("from v1 import", "from postgres_proto.v1 import"),
-            ("import v1.", "import postgres_proto.v1."),
-            ("from postgres_service.v1 import", "from postgres_proto.v1 import"),
-            ("from common.v1 import", "from shared_proto.v1 import"),
-        ),
+        "rewrites": _build_import_rewrites("postgres_proto", "postgres_service"),
+    },
+    {
+        "name": "events",
+        "protos": [
+            PROTO_ROOT / "events" / "v1" / "events.proto",
+        ],
+        "proto_include": PROTO_ROOT / "events",
+        "proto_extra_includes": [PROTO_ROOT],
+        "out_root": REPO_ROOT / "libs" / "common" / "src" / "events_proto",
+        "rewrites": _build_import_rewrites("events_proto", "events"),
     },
     # Agent proto generation is disabled for now.
     # {

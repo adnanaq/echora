@@ -16,13 +16,13 @@ use crate::anime_relations_mapping::{
 };
 use crate::anime_schedule_and_stats_mapping::build_schedule_and_stats;
 use crate::episode_mapping::build_episode_references;
-use crate::lookup_text::LookupText as _;
 use crate::service::parse_page_sources;
 use crate::service::postgres_service_proto::v1::SaveAnimeRequest;
 use crate::service::shared_proto::v1::{
     Anime, AnimeImages, AnimeRating, AnimeSeason, AnimeStatus, AnimeType, EntityType,
     EpisodeReference, RelationClaim, SourceMaterialType, ThemeEntry,
 };
+use postgres_db::LookupText as _;
 
 /// Maps a `shared_proto.v1.Anime` and save metadata into [`SaveAnimeInput`].
 ///

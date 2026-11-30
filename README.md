@@ -159,6 +159,7 @@ docker compose -f docker/docker-compose.dev.yml up -d --build
 | review page (HTTP, this machine only) | <http://127.0.0.1:8003>                                 |
 | postgres_service (gRPC)               | `localhost:8004`                                        |
 | Temporal (gRPC / UI)                  | `localhost:7233` / <http://localhost:8233>              |
+| NATS JetStream (clients / monitoring) | `localhost:4222` / <http://localhost:8222>              |
 | Qdrant dashboard                      | <http://localhost:6333/dashboard>                       |
 | Redis                                 | `localhost:6379`                                        |
 | RedisInsight                          | <http://localhost:5540> (add host `redis`, port `6379`) |
@@ -178,7 +179,7 @@ uv sync
 .venv/bin/python --version        # Python 3.14.x
 
 # 2. Start only the backing services
-docker compose -f docker/docker-compose.dev.yml up -d qdrant redis postgres
+docker compose -f docker/docker-compose.dev.yml up -d qdrant redis postgres nats
 
 # 3. Run a service
 ./pants run apps/vector_service:vector_service        # gRPC on :8001
@@ -239,6 +240,13 @@ Qdrant is plain HTTP either way:
 
 ```bash
 curl http://localhost:6333/healthz
+```
+
+NATS answers on its monitoring port, and `nats-box` lists the streams the PostgreSQL Service created:
+
+```bash
+curl "http://localhost:8222/healthz?js-enabled-only=true"
+docker exec echora-dev-nats-box nats stream ls
 ```
 
 ```bash
@@ -509,7 +517,8 @@ uv run python script.py
   - `apps/vector_service` (gRPC on `:8001`)
   - `apps/enrichment_service` (gRPC on `:8002`)
   - `apps/review_page` (HTTP on `127.0.0.1:8003`)
-  - `crates/postgres_service` (gRPC on `:8004`)
+  - `crates/postgres_service` (gRPC on `:8004`; sets up the NATS JetStream streams at startup)
+  - `crates/event_bus` (NATS JetStream subjects, stream definitions and connecting, shared by the services)
   - `crates/temporal_workflows` (Temporal workflow and activity definitions)
   - `crates/update_service` (Temporal Rust worker process)
 - Active vector gRPC methods:

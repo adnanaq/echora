@@ -91,7 +91,7 @@ Nodes, edges, provenance, franchises and the SQL for each read are in [[Database
 | ~~Database access and migrations~~ | ~~`sqlx` (Postgres, compile-time checked queries, `sqlx migrate`) (ECHO-93)~~ |
 | ~~gRPC server and generated code~~ | ~~`tonic` and `prost` (ECHO-97)~~ |
 | ~~Async runtime~~ | ~~`tokio` (ECHO-87)~~ |
-| NATS | `async-nats` (ECHO-106) |
+| ~~NATS~~ | ~~`async-nats`, through the shared `event_bus` crate (ECHO-90)~~; the relay publishes with it (ECHO-106) |
 | ~~Errors in libraries~~ | ~~Error structs with a private kind, `is_…` methods such as `is_version_conflict()`, and `From` conversions so `?` works (ECHO-87)~~ |
 | ~~Errors in apps~~ | ~~`anyhow`, and `postgres_service` turns library errors into gRPC statuses in one function (ECHO-97)~~ |
 | ~~Logs and traces~~ | ~~`tracing` with named events (`outbox.publish.failed`) and message templates, exported through OpenTelemetry like the other services (ECHO-87)~~ |
@@ -115,6 +115,7 @@ echora/
 ├── .cargo/config.toml               # target CPU for the production servers (ECHO-87)
 └── crates/                          # every Rust crate, side by side
     ├── common/                      # settings from env, then .env, then defaults; tracing and OpenTelemetry setup (ECHO-87)
+    ├── event_bus/                   # NATS subjects, stream definitions and connecting, shared by every service (ECHO-90)
     ├── postgres_db/                 # all SQL: pages, works, episodes, characters, corrections, approvals (ECHO-93)
     │   ├── migrations/              # sqlx migrations, the only schema source (ECHO-93)
     │   └── src/outbox.rs            # relay task that publishes outbox rows to NATS (ECHO-106)

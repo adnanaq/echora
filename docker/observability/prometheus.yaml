@@ -35,3 +35,9 @@ scrape_configs:
       per_collection: ["true"]
     static_configs:
       - targets: ["qdrant:6333"]
+
+  # NATS server, JetStream stream and consumer metrics (nats_varz_*, nats_stream_*,
+  # nats_consumer_*), served by nats-exporter from docker-compose.obs-link.yml.
+  - job_name: nats
+    static_configs:
+      - targets: ["nats-exporter:7777"]

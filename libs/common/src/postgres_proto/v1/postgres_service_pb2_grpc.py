@@ -87,18 +87,18 @@ class PostgresServiceStub:
                 _registered_method=True)
         self.ListDueAnime = channel.unary_unary(
                 '/postgres_service.v1.PostgresService/ListDueAnime',
-                request_serializer=v1_dot_postgres__service__pb2.ListDueRequest.SerializeToString,
-                response_deserializer=v1_dot_postgres__service__pb2.ListDueResponse.FromString,
+                request_serializer=v1_dot_postgres__service__pb2.ListDueAnimeRequest.SerializeToString,
+                response_deserializer=v1_dot_postgres__service__pb2.ListDueAnimeResponse.FromString,
                 _registered_method=True)
         self.ListDueEpisodes = channel.unary_unary(
                 '/postgres_service.v1.PostgresService/ListDueEpisodes',
-                request_serializer=v1_dot_postgres__service__pb2.ListDueRequest.SerializeToString,
-                response_deserializer=v1_dot_postgres__service__pb2.ListDueResponse.FromString,
+                request_serializer=v1_dot_postgres__service__pb2.ListDueEpisodesRequest.SerializeToString,
+                response_deserializer=v1_dot_postgres__service__pb2.ListDueEpisodesResponse.FromString,
                 _registered_method=True)
         self.ListDueCharacters = channel.unary_unary(
                 '/postgres_service.v1.PostgresService/ListDueCharacters',
-                request_serializer=v1_dot_postgres__service__pb2.ListDueRequest.SerializeToString,
-                response_deserializer=v1_dot_postgres__service__pb2.ListDueResponse.FromString,
+                request_serializer=v1_dot_postgres__service__pb2.ListDueCharactersRequest.SerializeToString,
+                response_deserializer=v1_dot_postgres__service__pb2.ListDueCharactersResponse.FromString,
                 _registered_method=True)
         self.ListUpcomingEpisodes = channel.unary_unary(
                 '/postgres_service.v1.PostgresService/ListUpcomingEpisodes',
@@ -117,22 +117,22 @@ class PostgresServiceStub:
                 _registered_method=True)
         self.GetAnime = channel.unary_unary(
                 '/postgres_service.v1.PostgresService/GetAnime',
-                request_serializer=v1_dot_postgres__service__pb2.GetEntityRequest.SerializeToString,
+                request_serializer=v1_dot_postgres__service__pb2.GetAnimeRequest.SerializeToString,
                 response_deserializer=v1_dot_postgres__service__pb2.GetAnimeResponse.FromString,
                 _registered_method=True)
         self.GetEpisode = channel.unary_unary(
                 '/postgres_service.v1.PostgresService/GetEpisode',
-                request_serializer=v1_dot_postgres__service__pb2.GetEntityRequest.SerializeToString,
+                request_serializer=v1_dot_postgres__service__pb2.GetEpisodeRequest.SerializeToString,
                 response_deserializer=v1_dot_postgres__service__pb2.GetEpisodeResponse.FromString,
                 _registered_method=True)
         self.ListEpisodes = channel.unary_unary(
                 '/postgres_service.v1.PostgresService/ListEpisodes',
-                request_serializer=v1_dot_postgres__service__pb2.GetEntityRequest.SerializeToString,
+                request_serializer=v1_dot_postgres__service__pb2.ListEpisodesRequest.SerializeToString,
                 response_deserializer=v1_dot_postgres__service__pb2.ListEpisodesResponse.FromString,
                 _registered_method=True)
         self.GetCharacter = channel.unary_unary(
                 '/postgres_service.v1.PostgresService/GetCharacter',
-                request_serializer=v1_dot_postgres__service__pb2.GetEntityRequest.SerializeToString,
+                request_serializer=v1_dot_postgres__service__pb2.GetCharacterRequest.SerializeToString,
                 response_deserializer=v1_dot_postgres__service__pb2.GetCharacterResponse.FromString,
                 _registered_method=True)
         self.ListEntityVersions = channel.unary_unary(
@@ -360,18 +360,18 @@ def add_PostgresServiceServicer_to_server(servicer, server):
             ),
             'ListDueAnime': grpc.unary_unary_rpc_method_handler(
                     servicer.ListDueAnime,
-                    request_deserializer=v1_dot_postgres__service__pb2.ListDueRequest.FromString,
-                    response_serializer=v1_dot_postgres__service__pb2.ListDueResponse.SerializeToString,
+                    request_deserializer=v1_dot_postgres__service__pb2.ListDueAnimeRequest.FromString,
+                    response_serializer=v1_dot_postgres__service__pb2.ListDueAnimeResponse.SerializeToString,
             ),
             'ListDueEpisodes': grpc.unary_unary_rpc_method_handler(
                     servicer.ListDueEpisodes,
-                    request_deserializer=v1_dot_postgres__service__pb2.ListDueRequest.FromString,
-                    response_serializer=v1_dot_postgres__service__pb2.ListDueResponse.SerializeToString,
+                    request_deserializer=v1_dot_postgres__service__pb2.ListDueEpisodesRequest.FromString,
+                    response_serializer=v1_dot_postgres__service__pb2.ListDueEpisodesResponse.SerializeToString,
             ),
             'ListDueCharacters': grpc.unary_unary_rpc_method_handler(
                     servicer.ListDueCharacters,
-                    request_deserializer=v1_dot_postgres__service__pb2.ListDueRequest.FromString,
-                    response_serializer=v1_dot_postgres__service__pb2.ListDueResponse.SerializeToString,
+                    request_deserializer=v1_dot_postgres__service__pb2.ListDueCharactersRequest.FromString,
+                    response_serializer=v1_dot_postgres__service__pb2.ListDueCharactersResponse.SerializeToString,
             ),
             'ListUpcomingEpisodes': grpc.unary_unary_rpc_method_handler(
                     servicer.ListUpcomingEpisodes,
@@ -390,22 +390,22 @@ def add_PostgresServiceServicer_to_server(servicer, server):
             ),
             'GetAnime': grpc.unary_unary_rpc_method_handler(
                     servicer.GetAnime,
-                    request_deserializer=v1_dot_postgres__service__pb2.GetEntityRequest.FromString,
+                    request_deserializer=v1_dot_postgres__service__pb2.GetAnimeRequest.FromString,
                     response_serializer=v1_dot_postgres__service__pb2.GetAnimeResponse.SerializeToString,
             ),
             'GetEpisode': grpc.unary_unary_rpc_method_handler(
                     servicer.GetEpisode,
-                    request_deserializer=v1_dot_postgres__service__pb2.GetEntityRequest.FromString,
+                    request_deserializer=v1_dot_postgres__service__pb2.GetEpisodeRequest.FromString,
                     response_serializer=v1_dot_postgres__service__pb2.GetEpisodeResponse.SerializeToString,
             ),
             'ListEpisodes': grpc.unary_unary_rpc_method_handler(
                     servicer.ListEpisodes,
-                    request_deserializer=v1_dot_postgres__service__pb2.GetEntityRequest.FromString,
+                    request_deserializer=v1_dot_postgres__service__pb2.ListEpisodesRequest.FromString,
                     response_serializer=v1_dot_postgres__service__pb2.ListEpisodesResponse.SerializeToString,
             ),
             'GetCharacter': grpc.unary_unary_rpc_method_handler(
                     servicer.GetCharacter,
-                    request_deserializer=v1_dot_postgres__service__pb2.GetEntityRequest.FromString,
+                    request_deserializer=v1_dot_postgres__service__pb2.GetCharacterRequest.FromString,
                     response_serializer=v1_dot_postgres__service__pb2.GetCharacterResponse.SerializeToString,
             ),
             'ListEntityVersions': grpc.unary_unary_rpc_method_handler(
@@ -715,8 +715,8 @@ class PostgresService:
             request,
             target,
             '/postgres_service.v1.PostgresService/ListDueAnime',
-            v1_dot_postgres__service__pb2.ListDueRequest.SerializeToString,
-            v1_dot_postgres__service__pb2.ListDueResponse.FromString,
+            v1_dot_postgres__service__pb2.ListDueAnimeRequest.SerializeToString,
+            v1_dot_postgres__service__pb2.ListDueAnimeResponse.FromString,
             options,
             channel_credentials,
             insecure,
@@ -742,8 +742,8 @@ class PostgresService:
             request,
             target,
             '/postgres_service.v1.PostgresService/ListDueEpisodes',
-            v1_dot_postgres__service__pb2.ListDueRequest.SerializeToString,
-            v1_dot_postgres__service__pb2.ListDueResponse.FromString,
+            v1_dot_postgres__service__pb2.ListDueEpisodesRequest.SerializeToString,
+            v1_dot_postgres__service__pb2.ListDueEpisodesResponse.FromString,
             options,
             channel_credentials,
             insecure,
@@ -769,8 +769,8 @@ class PostgresService:
             request,
             target,
             '/postgres_service.v1.PostgresService/ListDueCharacters',
-            v1_dot_postgres__service__pb2.ListDueRequest.SerializeToString,
-            v1_dot_postgres__service__pb2.ListDueResponse.FromString,
+            v1_dot_postgres__service__pb2.ListDueCharactersRequest.SerializeToString,
+            v1_dot_postgres__service__pb2.ListDueCharactersResponse.FromString,
             options,
             channel_credentials,
             insecure,
@@ -877,7 +877,7 @@ class PostgresService:
             request,
             target,
             '/postgres_service.v1.PostgresService/GetAnime',
-            v1_dot_postgres__service__pb2.GetEntityRequest.SerializeToString,
+            v1_dot_postgres__service__pb2.GetAnimeRequest.SerializeToString,
             v1_dot_postgres__service__pb2.GetAnimeResponse.FromString,
             options,
             channel_credentials,
@@ -904,7 +904,7 @@ class PostgresService:
             request,
             target,
             '/postgres_service.v1.PostgresService/GetEpisode',
-            v1_dot_postgres__service__pb2.GetEntityRequest.SerializeToString,
+            v1_dot_postgres__service__pb2.GetEpisodeRequest.SerializeToString,
             v1_dot_postgres__service__pb2.GetEpisodeResponse.FromString,
             options,
             channel_credentials,
@@ -931,7 +931,7 @@ class PostgresService:
             request,
             target,
             '/postgres_service.v1.PostgresService/ListEpisodes',
-            v1_dot_postgres__service__pb2.GetEntityRequest.SerializeToString,
+            v1_dot_postgres__service__pb2.ListEpisodesRequest.SerializeToString,
             v1_dot_postgres__service__pb2.ListEpisodesResponse.FromString,
             options,
             channel_credentials,
@@ -958,7 +958,7 @@ class PostgresService:
             request,
             target,
             '/postgres_service.v1.PostgresService/GetCharacter',
-            v1_dot_postgres__service__pb2.GetEntityRequest.SerializeToString,
+            v1_dot_postgres__service__pb2.GetCharacterRequest.SerializeToString,
             v1_dot_postgres__service__pb2.GetCharacterResponse.FromString,
             options,
             channel_credentials,

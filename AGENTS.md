@@ -125,7 +125,7 @@ uv run ty check libs/http_cache/
 cargo fmt --all
 SQLX_OFFLINE=true cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-DATABASE_URL=postgres://<user>:<password>@127.0.0.1:5432/<db> cargo test --workspace
+DATABASE_URL=postgres://<user>:<password>@127.0.0.1:5432/<db> NATS_TEST_URL=nats://127.0.0.1:4223 cargo test --workspace  # needs a separate NATS, since the tests recreate the streams
 DATABASE_URL=postgres://<user>:<password>@127.0.0.1:5432/<db> cargo sqlx prepare --workspace -- --all-targets
 cargo run -p postgres_service                        # gRPC on :8004 (requires DATABASE_URL)
 cargo run -p update_service                          # Temporal worker (requires TEMPORAL_ADDRESS, default :7233)
@@ -193,6 +193,10 @@ docker exec echora-dev-postgres-service   grpc_health_probe -addr=localhost:8004
 # Qdrant health (plain HTTP)
 curl http://localhost:6333/healthz
 
+# NATS JetStream health and streams (event bus)
+curl "http://localhost:8222/healthz?js-enabled-only=true"
+docker exec echora-dev-nats-box nats stream ls
+
 # Database statistics: VectorAdminService/GetStats
 # Server reflection is not enabled, so a gRPC client must be given the protos
 # from protos/vector_service/v1/vector_admin.proto
@@ -232,7 +236,7 @@ echora/
 │   └── work_matching/             # Which provider pages belong to the same work
 │
 ├── tests/                         # Test suite (mirrors libs/)
-├── crates/                        # Rust workspace (active: common, echora_domain, echora_protos, postgres_db, postgres_service, temporal_workflows, update_service; planned: backend)
+├── crates/                        # Rust workspace (active: common, echora_domain, echora_protos, event_bus, postgres_db, postgres_service, temporal_workflows, update_service; planned: backend)
 ├── data/                          # Data files & Qdrant storage
 ├── docker/                        # Docker Compose configurations
 └── scripts/                       # Utility scripts

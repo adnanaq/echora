@@ -54,7 +54,9 @@ Methods that carry page bodies accept and send messages up to 64 MB, compressed 
 
 ## Configuration
 
-`DATABASE_URL` is required. The service also reads the shared settings described in [`common`](../common/README.md), such as `POSTGRES_SERVICE_HOST`, `POSTGRES_SERVICE_PORT`, `LOG_LEVEL` and the `OTEL_*` switches.
+`DATABASE_URL` is required. The service also reads the shared settings described in [`common`](../common/README.md), such as `POSTGRES_SERVICE_HOST`, `POSTGRES_SERVICE_PORT`, `NATS_URL`, `LOG_LEVEL` and the `OTEL_*` switches.
+
+At startup the service connects to NATS through [`event_bus`](../event_bus/README.md) and keeps that connection for its whole run. After every successful connect it sets up the `ANIME_EVENTS`, `ANIME_DLQ` and `NOTIFICATION_EVENTS` streams with `NATS_STREAM_REPLICAS` copies, retrying every 5 seconds until JetStream accepts them, so reads and saves never wait for NATS and a NATS restart gets its streams back. A malformed or blank `NATS_URL`, or a replica count outside 1 to 5, stops the service at startup.
 
 `DEAD_PAGE_REVIEW_<PROVIDER>`, such as `DEAD_PAGE_REVIEW_MAL`, turns off the review of missing pages for one provider when set to `0`, `false` or `no`. That provider's pages are then marked dead directly after two "not found" answers a day apart. Review is on for every provider by default.
 

@@ -1,0 +1,31 @@
+[package]
+name = "event_bus"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# `delete_streams`, for tests in this and other crates that need a server without the streams.
+test-util = []
+
+[dependencies]
+# `server_2_11` adds the stream's `allow_msg_ttl` setting, which NOTIFICATION_EVENTS needs.
+# `ring` is rustls's crypto provider; without exactly one provider, a `tls://` connect panics.
+async-nats = { workspace = true, features = ["jetstream", "ring", "server_2_11"] }
+echora_domain.workspace = true
+tokio = { workspace = true, features = ["time"] }
+tracing.workspace = true
+
+[dev-dependencies]
+futures.workspace = true
+tokio = { workspace = true, features = ["sync"] }
+tracing-test = { workspace = true, features = ["no-env-filter"] }
+
+[[test]]
+name = "streams"
+required-features = ["test-util"]

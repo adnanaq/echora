@@ -15,6 +15,7 @@ chrono = { workspace = true, features = ["std"] }
 common.workspace = true
 echora_domain = { workspace = true, features = ["proto"] }
 echora_protos.workspace = true
+event_bus.workspace = true
 mimalloc.workspace = true
 opentelemetry = { workspace = true, features = ["metrics"] }
 postgres_db.workspace = true
@@ -30,5 +31,6 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+event_bus = { workspace = true, features = ["test-util"] }
 sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls", "postgres", "migrate", "macros", "chrono", "uuid"] }
 postgres_db = { workspace = true, features = ["test-util"] }

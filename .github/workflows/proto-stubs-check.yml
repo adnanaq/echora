@@ -8,6 +8,8 @@ on:
       - "scripts/check_anime_model_proto_contract.py"
       - "libs/common/src/common/models/anime.py"
       - "libs/common/src/shared_proto/**"
+      - "libs/common/src/postgres_proto/**"
+      - "libs/common/src/events_proto/**"
       - "apps/vector_service/src/vector_proto/**"
       - "apps/enrichment_service/src/enrichment_proto/**"
       - "scripts/BUILD"
@@ -23,6 +25,8 @@ on:
       - "scripts/check_anime_model_proto_contract.py"
       - "libs/common/src/common/models/anime.py"
       - "libs/common/src/shared_proto/**"
+      - "libs/common/src/postgres_proto/**"
+      - "libs/common/src/events_proto/**"
       - "apps/vector_service/src/vector_proto/**"
       - "apps/enrichment_service/src/enrichment_proto/**"
       - "scripts/BUILD"
@@ -84,5 +88,7 @@ jobs:
         run: |
           git diff --exit-code -- \
             libs/common/src/shared_proto \
+            libs/common/src/postgres_proto \
+            libs/common/src/events_proto \
             apps/vector_service/src/vector_proto \
             apps/enrichment_service/src/enrichment_proto
