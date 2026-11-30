@@ -192,7 +192,7 @@ Tracked in the Linear initiative "Catalogue platform". Cleanup issues follow the
 2. **Enrichment methods** `FetchPage`, `MergeAnime`, `MergeEpisode` and `MergeCharacter`, with the merge taking the work's ID instead of deriving it. ~~ECHO-88~~, ~~ECHO-89~~, ~~ECHO-94~~, ~~ECHO-99~~, ~~ECHO-105~~, ~~ECHO-109~~, ~~ECHO-110~~
 3. **Update Service** refresh workflows, `SweepCatalogueWorkflow` and episode tracking, with queue rate limits, priority and fairness. ~~ECHO-95~~, ~~ECHO-111~~, ECHO-112 to ECHO-113, ECHO-117 to ECHO-119
 4. **Cleaned seed and seed load**: write `cleaned_seed.jsonl`, then `LoadSeedReleaseWorkflow`; then the character list, built from works' character lists, and its load. ECHO-92, ECHO-120, ECHO-135
-5. **Vector Service consumers** for the catalogue events, with the version stored in each point. ~~ECHO-90~~, ECHO-106, ECHO-114, ECHO-121, ECHO-122
+5. **Vector Service consumers** for the catalogue events, with the version stored in each point. ~~ECHO-90~~, ~~ECHO-106~~, ECHO-114, ECHO-121, ECHO-122
 6. **Backend**, once GraphQL or REST is decided. Backend project
 7. **Approval queue** in PostgreSQL, and the review page moved onto it. Approval queue project
 8. **Knowledge graph** reads and franchises, with the franchise link check sending its candidates to the approval queue. P-ECHO-22

@@ -249,6 +249,8 @@ curl "http://localhost:8222/healthz?js-enabled-only=true"
 docker exec echora-dev-nats-box nats stream ls
 ```
 
+The `Messages` column of `ANIME_EVENTS` grows as the outbox relay publishes the events saves wrote. A row the relay cannot publish is parked and raises the `OutboxRowParked` alert, and `crates/postgres_service/README.md` explains how to send it again.
+
 ```bash
 docker compose -f docker/docker-compose.dev.yml ps       # health status
 docker compose -f docker/docker-compose.dev.yml logs -f vector-service
@@ -517,7 +519,7 @@ uv run python script.py
   - `apps/vector_service` (gRPC on `:8001`)
   - `apps/enrichment_service` (gRPC on `:8002`)
   - `apps/review_page` (HTTP on `127.0.0.1:8003`)
-  - `crates/postgres_service` (gRPC on `:8004`; sets up the NATS JetStream streams at startup)
+  - `crates/postgres_service` (gRPC on `:8004`; sets up the NATS JetStream streams at startup, and its outbox relay publishes saved events to them)
   - `crates/event_bus` (NATS JetStream subjects, stream definitions and connecting, shared by the services)
   - `crates/temporal_workflows` (Temporal workflow and activity definitions)
   - `crates/update_service` (Temporal Rust worker process)

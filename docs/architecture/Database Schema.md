@@ -1815,7 +1815,7 @@ CREATE TABLE outbox (  -- (ECHO-98)
   created_at     timestamptz NOT NULL DEFAULT now(),
   claimed_until  timestamptz,                -- a relay is publishing the row until then (ECHO-106)
   published_at   timestamptz,                -- (ECHO-106)
-  publish_failures int NOT NULL DEFAULT 0,   -- failed sends; the row is parked after RELAY_MAX_FAILURES (ECHO-106)
+  publish_failures int NOT NULL DEFAULT 0,   -- sends JetStream refused; an outage does not count; parked after RELAY_MAX_FAILURES (ECHO-106)
   parked_at      timestamptz,                -- taken out of the queue; alerted on, and sent again by hand once fixed (ECHO-106)
   traceparent    text                        -- the save's trace context, sent as a NATS header (ECHO-106)
 );
@@ -1832,7 +1832,7 @@ CREATE INDEX outbox_unpublished_idx ON outbox(id) WHERE published_at IS NULL AND
 - `LoadAnime` returns the work's relation corrections with its other corrections. `MergeAnime` drops the ignored claims before it picks each link's type, then applies `set_type`, so a refresh never brings a corrected link back. (P-ECHO-22)
 - The daily cleanup job reports a relation correction whose pages no longer give that link, and sends one back to review when the provider's claim changed type since `seen_relation_type`. (P-ECHO-22)
 - `ExportCorrections` writes every correction, crossover mark and confirmed link to a file in the repository, and `ImportCorrections` loads that file into a rebuilt database. The decisions are then kept in git history as well as in backups. (P-ECHO-15)
-- The outbox relay is described in [[event_driven_architecture#2. The outbox relay publishes|Event-Driven Architecture]]. (ECHO-106)
+- ~~The outbox relay is described in [[event_driven_architecture#2. The outbox relay publishes|Event-Driven Architecture]]. (ECHO-106)~~
 
 ---
 

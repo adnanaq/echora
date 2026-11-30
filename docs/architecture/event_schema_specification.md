@@ -87,7 +87,7 @@ Notification events carry what a notification shows, so the notification service
 - ~~They go to the `NOTIFICATION_EVENTS` stream, which allows a per-message expiry. (ECHO-90)~~
 - ~~The status notification is written by the work's save, in the same transaction as the status change. (ECHO-98)~~
 - ~~The aired notification is written by `MarkEpisodeAired`, once, when episode tracking confirms the episode aired. (ECHO-103)~~
-- The relay sends each one with a `Nats-TTL`, so a notification the service could not deliver in time expires. (ECHO-106)
+- ~~The relay sends each one with a 24-hour `Nats-TTL`, so a notification the service could not deliver within a day expires. (ECHO-106)~~
 
 ```protobuf
 // Episode tracking confirmed an episode aired, through MarkEpisodeAired.

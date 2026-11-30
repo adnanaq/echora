@@ -42,7 +42,16 @@ curl -sf http://localhost:3200/ready    # Tempo
 
 # Emit a test trace and metric for end-to-end verification
 uv run scripts/observability_smoke_check.py --endpoint http://localhost:4317
+
+# Check the alert rules, then run their unit tests (both run in the Observability Smoke workflow)
+docker compose -f docker/docker-compose.obs.yml run --rm --no-deps \
+  --entrypoint promtool prometheus check rules /etc/prometheus/alert-rules.yml
+docker compose -f docker/docker-compose.obs.yml run --rm --no-deps \
+  -v "$PWD/docker/observability/prometheus-alert-rules.test.yaml:/etc/prometheus/alert-rules.test.yml:ro" \
+  --entrypoint promtool prometheus test rules /etc/prometheus/alert-rules.test.yml
 ```
+
+The alert rule tests in `docker/observability/prometheus-alert-rules.test.yaml` feed made-up metric values to the rules and state which alerts must fire. A new or changed rule gets a test there.
 
 ---
 
@@ -133,6 +142,7 @@ The following metrics are tracked across the platform. Every metric also carries
 | `echora_cache_operation_duration_seconds` | Histogram | Redis cache operation duration. |
 | `echora_batcher_queue_wait_seconds` | Histogram | Time a search waited in a request batcher's queue before its batch call started, by `batcher` (`text_embedding`, `qdrant_query`). |
 | `echora_batcher_batch_size` | Histogram | Searches in each batch call, by `batcher`. |
+| `outbox_relay_rows_parked_total` | Counter | Outbox rows the PostgreSQL Service's relay parked after `RELAY_MAX_FAILURES` refused sends. Recorded as 0 when the relay is created, so the `OutboxRowParked` alert sees the first park after a restart (ECHO-106). |
 
 Qdrant's own metrics (request latency inside Qdrant, CPU per collection, update
 queue length, running optimizations, memory) come from Qdrant's `/metrics`
@@ -248,7 +258,7 @@ to reach the batch that served it.
 
 The following integrations are pending implementation of NATS and Temporal:
 
-- **NATS**: Context injection into headers for Publisher/Consumer patterns. The outbox relay will send each row's stored `traceparent` as a header (ECHO-106), and the vector service will continue the trace from it (ECHO-114). NATS's own metrics are already scraped (see 4.2).
+- **NATS**: Context injection into headers for Publisher/Consumer patterns. The outbox relay sends each row's stored `traceparent` as a NATS header (ECHO-106), and the vector service will continue the trace from it (ECHO-114). NATS's own metrics are already scraped (see 4.2).
 - **Temporal**: Workflow and Activity interceptors for end-to-end lineage.
 - **Contract Tests**: Ensuring trace propagation across message brokers and task queues.
 
