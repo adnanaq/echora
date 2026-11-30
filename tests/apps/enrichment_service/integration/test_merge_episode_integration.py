@@ -41,7 +41,7 @@ async def test_merge_episode_with_postgres_store_page_end_to_end() -> None:
         page_key=PageKey(
             provider="kitsu",
             entity_type=anime_pb2.ENTITY_TYPE_EPISODE,
-            address="501",
+            address="999999501",
         ),
         fetched_at=to_proto_timestamp(datetime.now(UTC)),
         responses=[
@@ -51,7 +51,7 @@ async def test_merge_episode_with_postgres_store_page_end_to_end() -> None:
                 body=json.dumps(
                     {
                         "data": {
-                            "id": "501",
+                            "id": "999999501",
                             "type": "episodes",
                             "attributes": {
                                 "number": 1,
@@ -153,7 +153,7 @@ async def test_five_episodes_per_provider_end_to_end() -> None:
         {
             "data": [
                 {
-                    "id": str(500 + num),
+                    "id": str(999999500 + num),
                     "type": "episodes",
                     "attributes": {
                         "number": num,
@@ -213,7 +213,7 @@ async def test_five_episodes_per_provider_end_to_end() -> None:
                     page_key=PageKey(
                         provider="anidb",
                         entity_type=anime_pb2.ENTITY_TYPE_ANIME,
-                        address="69",
+                        address="999999069",
                     ),
                     fetched_at=now_ts,
                     responses=[
@@ -228,7 +228,7 @@ async def test_five_episodes_per_provider_end_to_end() -> None:
                     page_key=PageKey(
                         provider="anisearch",
                         entity_type=anime_pb2.ENTITY_TYPE_ANIME,
-                        address="2227",
+                        address="999999227",
                     ),
                     fetched_at=now_ts,
                     responses=[
@@ -248,7 +248,7 @@ async def test_five_episodes_per_provider_end_to_end() -> None:
                     page_key=PageKey(
                         provider="kitsu",
                         entity_type=anime_pb2.ENTITY_TYPE_ANIME,
-                        address="12",
+                        address="999999012",
                     ),
                     fetched_at=now_ts,
                     responses=[
@@ -278,7 +278,7 @@ async def test_five_episodes_per_provider_end_to_end() -> None:
                             page_key=PageKey(
                                 provider="kitsu",
                                 entity_type=anime_pb2.ENTITY_TYPE_EPISODE,
-                                address=str(500 + num),
+                                address=str(999999500 + num),
                             ),
                             fetched_at=now_ts,
                             responses=[
@@ -288,7 +288,7 @@ async def test_five_episodes_per_provider_end_to_end() -> None:
                                     body=json.dumps(
                                         {
                                             "data": {
-                                                "id": str(500 + num),
+                                                "id": str(999999500 + num),
                                                 "type": "episodes",
                                                 "attributes": {
                                                     "number": num,
@@ -322,7 +322,7 @@ async def test_five_episodes_per_provider_end_to_end() -> None:
                     page_key=PageKey(
                         provider="mal",
                         entity_type=anime_pb2.ENTITY_TYPE_EPISODE,
-                        address=f"21:{ep_num}",
+                        address=f"999999021:{ep_num}",
                     ),
                     fetched_at=now_ts,
                     responses=[

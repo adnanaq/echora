@@ -36,7 +36,7 @@ async def test_merge_anime_with_postgres_store_page_end_to_end() -> None:
         page_key=PageKey(
             provider="anilist",
             entity_type=anime_pb2.ENTITY_TYPE_ANIME,
-            address="21",
+            address="999999021",
         ),
         fetched_at=to_proto_timestamp(datetime.now(UTC)),
         responses=[
