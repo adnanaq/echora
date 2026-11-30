@@ -5,8 +5,8 @@
 //!
 //! - the subject of every event, built by [`catalogue_subject`] or named by a constant;
 //! - the streams that hold the events, [`EventStream`], with their retention and settings;
-//! - [`connect_jetstream`], which opens the connection, and [`ensure_streams`], which makes
-//!   the streams match their definitions.
+//! - [`EventBus`], the connection a service keeps open, which sets the streams up again after
+//!   every reconnect, and [`ensure_streams`], which makes the streams match their definitions.
 //!
 //! The event messages themselves are generated from `protos/events/v1/events.proto` in
 //! `echora_protos::events_proto`.
@@ -21,9 +21,12 @@ mod streams;
 mod subjects;
 
 #[doc(inline)]
-pub use connection::connect_jetstream;
+pub use connection::EventBus;
 #[doc(inline)]
-pub use error::Error;
+pub use error::{ConnectError, StreamSetupError};
+#[cfg(feature = "test-util")]
+#[doc(inline)]
+pub use streams::delete_streams;
 #[doc(inline)]
 pub use streams::{EventStream, ensure_streams, ensure_streams_until_ready};
 #[doc(inline)]

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use common::{CommonSettings, init_telemetry};
-use event_bus::{connect_jetstream, ensure_streams_until_ready};
+use event_bus::EventBus;
 use mimalloc::MiMalloc;
 use postgres_db::{connect_pool, run_migrations};
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -39,7 +39,8 @@ const STREAM_SETUP_RETRY_WAIT: Duration = Duration::from_secs(5);
 
 /// Starts the PostgreSQL Service's gRPC server and runs until `SIGINT` or `SIGTERM`.
 ///
-/// The JetStream streams are set up in the background, retried until NATS answers.
+/// The JetStream streams are set up in the background after every connect to NATS, retried
+/// until JetStream accepts them.
 ///
 /// # Errors
 ///
@@ -59,9 +60,12 @@ async fn main() -> anyhow::Result<()> {
     run_migrations(&pool).await?;
 
     // Reads and saves never wait for NATS, since saved rows wait in the outbox until it answers.
-    let jetstream = connect_jetstream(&settings.nats_url, NATS_CLIENT_NAME).await?;
+    // The connection lives as long as `event_bus`, and the streams are set up after every connect.
+    let event_bus = EventBus::connect(&settings.nats_url, NATS_CLIENT_NAME).await?;
     tokio::spawn(
-        async move { ensure_streams_until_ready(&jetstream, STREAM_SETUP_RETRY_WAIT).await },
+        event_bus
+            .clone()
+            .keep_streams_ready(settings.nats_stream_replicas, STREAM_SETUP_RETRY_WAIT),
     );
 
     let (health_reporter, health_service) = tonic_health::server::health_reporter();

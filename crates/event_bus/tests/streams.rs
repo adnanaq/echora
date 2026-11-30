@@ -14,8 +14,8 @@ use async_nats::jetstream::consumer::pull;
 use async_nats::jetstream::message::PublishMessage;
 use async_nats::jetstream::{self, AckKind, stream};
 use event_bus::{
-    EventStream, NOTIFICATION_SUBJECTS, catalogue_subjects, connect_jetstream, ensure_streams,
-    ensure_streams_until_ready,
+    EventBus, EventStream, NOTIFICATION_SUBJECTS, catalogue_subjects, delete_streams,
+    ensure_streams, ensure_streams_until_ready,
 };
 use futures::StreamExt as _;
 use tokio::sync::{Mutex, MutexGuard};
@@ -30,23 +30,24 @@ const BACKGROUND_WAIT: Duration = Duration::from_secs(15);
 /// Pause between checks while waiting on NATS.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-/// Returns a JetStream context on the test server with none of the three streams in it.
-async fn connect_to_empty_server() -> (jetstream::Context, MutexGuard<'static, ()>) {
+/// Replica count of every stream in these tests, the only one a single server accepts.
+const SINGLE_SERVER_REPLICAS: usize = 1;
+
+fn read_nats_test_url() -> String {
+    std::env::var("NATS_TEST_URL")
+        .expect("NATS_TEST_URL is set to a NATS server with JetStream for the tests")
+}
+
+/// Returns a connection to the test server with none of the three streams in it.
+async fn connect_to_empty_server() -> (EventBus, MutexGuard<'static, ()>) {
     let stream_guard = STREAM_LOCK.lock().await;
-    let server_url = std::env::var("NATS_TEST_URL")
-        .expect("NATS_TEST_URL is set to a NATS server with JetStream for the tests");
-    let jetstream = connect_jetstream(&server_url, "event-bus-tests")
+    let event_bus = EventBus::connect(&read_nats_test_url(), "event-bus-tests")
         .await
         .expect("connect to the test NATS server");
-    for event_stream in EventStream::ALL {
-        if jetstream.get_stream(event_stream.name()).await.is_ok() {
-            jetstream
-                .delete_stream(event_stream.name())
-                .await
-                .expect("delete a stream left by an earlier test");
-        }
-    }
-    (jetstream, stream_guard)
+    delete_streams(event_bus.jetstream())
+        .await
+        .expect("delete the streams left by an earlier test");
+    (event_bus, stream_guard)
 }
 
 async fn read_stream_info(
@@ -100,9 +101,12 @@ async fn wait_for_message_count(
 #[tokio::test]
 #[traced_test]
 async fn ensure_streams_empty_server_creates_streams_with_documented_settings() {
-    let (jetstream, _stream_guard) = connect_to_empty_server().await;
+    let (event_bus, _stream_guard) = connect_to_empty_server().await;
+    let jetstream = event_bus.jetstream();
 
-    ensure_streams(&jetstream).await.expect("set up streams");
+    ensure_streams(jetstream, SINGLE_SERVER_REPLICAS)
+        .await
+        .expect("set up streams");
 
     logs_assert(|log_lines: &[&str]| {
         EventStream::ALL
@@ -117,7 +121,7 @@ async fn ensure_streams_empty_server_creates_streams_with_documented_settings() 
                 Err(format!("no ready line for {event_stream}"))
             })
     });
-    let anime_events = read_stream_info(&jetstream, EventStream::AnimeEvents)
+    let anime_events = read_stream_info(jetstream, EventStream::AnimeEvents)
         .await
         .config;
     assert_eq!(
@@ -129,7 +133,7 @@ async fn ensure_streams_empty_server_creates_streams_with_documented_settings() 
     assert_eq!(anime_events.duplicate_window, Duration::from_mins(10));
     assert!(!anime_events.allow_message_ttl);
 
-    let dead_letters = read_stream_info(&jetstream, EventStream::AnimeDeadLetters)
+    let dead_letters = read_stream_info(jetstream, EventStream::AnimeDeadLetters)
         .await
         .config;
     assert_eq!(
@@ -142,7 +146,7 @@ async fn ensure_streams_empty_server_creates_streams_with_documented_settings() 
     assert_eq!(dead_letters.storage, stream::StorageType::File);
     assert_eq!(dead_letters.max_age, Duration::from_hours(30 * 24));
 
-    let notifications = read_stream_info(&jetstream, EventStream::NotificationEvents)
+    let notifications = read_stream_info(jetstream, EventStream::NotificationEvents)
         .await
         .config;
     assert_eq!(notifications.subjects, ["notification.>"]);
@@ -154,16 +158,21 @@ async fn ensure_streams_empty_server_creates_streams_with_documented_settings() 
 
 #[tokio::test]
 async fn ensure_streams_second_run_keeps_stored_messages() {
-    let (jetstream, _stream_guard) = connect_to_empty_server().await;
-    ensure_streams(&jetstream).await.expect("first setup");
-    publish_with(&jetstream, "anime.updated", PublishMessage::build())
+    let (event_bus, _stream_guard) = connect_to_empty_server().await;
+    let jetstream = event_bus.jetstream();
+    ensure_streams(jetstream, SINGLE_SERVER_REPLICAS)
+        .await
+        .expect("first setup");
+    publish_with(jetstream, "anime.updated", PublishMessage::build())
         .await
         .expect("publish one notice");
 
-    ensure_streams(&jetstream).await.expect("second setup");
+    ensure_streams(jetstream, SINGLE_SERVER_REPLICAS)
+        .await
+        .expect("second setup");
 
     assert_eq!(
-        read_stream_info(&jetstream, EventStream::AnimeEvents)
+        read_stream_info(jetstream, EventStream::AnimeEvents)
             .await
             .state
             .messages,
@@ -173,7 +182,8 @@ async fn ensure_streams_second_run_keeps_stored_messages() {
 
 #[tokio::test]
 async fn ensure_streams_changed_settings_updates_stream() {
-    let (jetstream, _stream_guard) = connect_to_empty_server().await;
+    let (event_bus, _stream_guard) = connect_to_empty_server().await;
+    let jetstream = event_bus.jetstream();
     jetstream
         .create_stream(stream::Config {
             name: "ANIME_EVENTS".to_owned(),
@@ -184,11 +194,11 @@ async fn ensure_streams_changed_settings_updates_stream() {
         .await
         .expect("create an outdated ANIME_EVENTS");
 
-    ensure_streams(&jetstream)
+    ensure_streams(jetstream, SINGLE_SERVER_REPLICAS)
         .await
         .expect("update the outdated stream");
 
-    let anime_events = read_stream_info(&jetstream, EventStream::AnimeEvents)
+    let anime_events = read_stream_info(jetstream, EventStream::AnimeEvents)
         .await
         .config;
     assert_eq!(
@@ -201,7 +211,8 @@ async fn ensure_streams_changed_settings_updates_stream() {
 
 #[tokio::test]
 async fn ensure_streams_unchangeable_storage_returns_error_naming_stream() {
-    let (jetstream, _stream_guard) = connect_to_empty_server().await;
+    let (event_bus, _stream_guard) = connect_to_empty_server().await;
+    let jetstream = event_bus.jetstream();
     jetstream
         .create_stream(stream::Config {
             name: "ANIME_DLQ".to_owned(),
@@ -212,12 +223,12 @@ async fn ensure_streams_unchangeable_storage_returns_error_naming_stream() {
         .await
         .expect("create ANIME_DLQ in memory");
 
-    let setup_error = ensure_streams(&jetstream)
+    let setup_error = ensure_streams(jetstream, SINGLE_SERVER_REPLICAS)
         .await
         .expect_err("JetStream cannot move a stream from memory to file");
 
-    assert!(setup_error.is_stream_setup());
-    assert_eq!(setup_error.stream_name(), Some("ANIME_DLQ"));
+    assert_eq!(setup_error.stream(), EventStream::AnimeDeadLetters);
+    assert!(setup_error.is_refused());
     assert!(
         setup_error
             .to_string()
@@ -228,7 +239,8 @@ async fn ensure_streams_unchangeable_storage_returns_error_naming_stream() {
 #[tokio::test]
 #[traced_test]
 async fn ensure_streams_until_ready_retries_until_conflict_is_removed() {
-    let (jetstream, _stream_guard) = connect_to_empty_server().await;
+    let (event_bus, _stream_guard) = connect_to_empty_server().await;
+    let jetstream = event_bus.jetstream();
     jetstream
         .create_stream(stream::Config {
             name: "NOTIFICATION_EVENTS".to_owned(),
@@ -240,7 +252,9 @@ async fn ensure_streams_until_ready_retries_until_conflict_is_removed() {
         .expect("create NOTIFICATION_EVENTS in memory");
     let setup_task = tokio::spawn({
         let jetstream = jetstream.clone();
-        async move { ensure_streams_until_ready(&jetstream, POLL_INTERVAL).await }
+        async move {
+            ensure_streams_until_ready(&jetstream, SINGLE_SERVER_REPLICAS, POLL_INTERVAL).await;
+        }
     });
     tokio::time::sleep(POLL_INTERVAL * 4).await;
     assert!(
@@ -251,13 +265,13 @@ async fn ensure_streams_until_ready_retries_until_conflict_is_removed() {
         log_lines
             .iter()
             .find(|log_line| {
-                log_line.contains("JetStream stream setup failed")
-                    && log_line
-                        .contains("cannot create or update JetStream stream NOTIFICATION_EVENTS")
+                log_line.contains("ERROR")
+                    && log_line.contains("JetStream refused stream")
+                    && log_line.contains("stream.name=NOTIFICATION_EVENTS")
                     && log_line.contains("retry.wait_seconds=0.05")
             })
             .map(|_| ())
-            .ok_or_else(|| "no setup-failed line naming NOTIFICATION_EVENTS".to_owned())
+            .ok_or_else(|| "no refused line naming NOTIFICATION_EVENTS".to_owned())
     });
 
     jetstream
@@ -269,7 +283,7 @@ async fn ensure_streams_until_ready_retries_until_conflict_is_removed() {
         .await
         .expect("setup finishes once the conflict is gone")
         .expect("setup task does not panic");
-    let notifications = read_stream_info(&jetstream, EventStream::NotificationEvents)
+    let notifications = read_stream_info(jetstream, EventStream::NotificationEvents)
         .await
         .config;
     assert_eq!(notifications.storage, stream::StorageType::File);
@@ -277,12 +291,15 @@ async fn ensure_streams_until_ready_retries_until_conflict_is_removed() {
 
 #[tokio::test]
 async fn publish_every_event_subject_lands_in_its_stream() {
-    let (jetstream, _stream_guard) = connect_to_empty_server().await;
-    ensure_streams(&jetstream).await.expect("set up streams");
+    let (event_bus, _stream_guard) = connect_to_empty_server().await;
+    let jetstream = event_bus.jetstream();
+    ensure_streams(jetstream, SINGLE_SERVER_REPLICAS)
+        .await
+        .expect("set up streams");
 
     for subject in catalogue_subjects() {
         let publish_ack = publish_with(
-            &jetstream,
+            jetstream,
             subject,
             PublishMessage::build().expected_stream("ANIME_EVENTS"),
         )
@@ -292,7 +309,7 @@ async fn publish_every_event_subject_lands_in_its_stream() {
     }
     for subject in NOTIFICATION_SUBJECTS {
         let publish_ack = publish_with(
-            &jetstream,
+            jetstream,
             subject,
             PublishMessage::build().expected_stream("NOTIFICATION_EVENTS"),
         )
@@ -302,7 +319,7 @@ async fn publish_every_event_subject_lands_in_its_stream() {
     }
 
     let wrong_stream = publish_with(
-        &jetstream,
+        jetstream,
         "anime.created",
         PublishMessage::build().expected_stream("NOTIFICATION_EVENTS"),
     )
@@ -312,7 +329,7 @@ async fn publish_every_event_subject_lands_in_its_stream() {
         "a notice is refused by the wrong stream"
     );
     let unheld_subject =
-        publish_with(&jetstream, "unrelated.subject", PublishMessage::build()).await;
+        publish_with(jetstream, "unrelated.subject", PublishMessage::build()).await;
     assert!(
         unheld_subject.is_err(),
         "no stream holds an unrelated subject"
@@ -321,19 +338,22 @@ async fn publish_every_event_subject_lands_in_its_stream() {
 
 #[tokio::test]
 async fn publish_repeated_message_id_is_dropped_as_duplicate() {
-    let (jetstream, _stream_guard) = connect_to_empty_server().await;
-    ensure_streams(&jetstream).await.expect("set up streams");
+    let (event_bus, _stream_guard) = connect_to_empty_server().await;
+    let jetstream = event_bus.jetstream();
+    ensure_streams(jetstream, SINGLE_SERVER_REPLICAS)
+        .await
+        .expect("set up streams");
 
     for subject in ["anime.created", "notification.episode.aired"] {
         let first_ack = publish_with(
-            &jetstream,
+            jetstream,
             subject,
             PublishMessage::build().message_id("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"),
         )
         .await
         .expect("first publish");
         let repeated_ack = publish_with(
-            &jetstream,
+            jetstream,
             subject,
             PublishMessage::build().message_id("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b"),
         )
@@ -348,17 +368,20 @@ async fn publish_repeated_message_id_is_dropped_as_duplicate() {
 
 #[tokio::test]
 async fn publish_message_ttl_is_accepted_only_by_notification_events() {
-    let (jetstream, _stream_guard) = connect_to_empty_server().await;
-    ensure_streams(&jetstream).await.expect("set up streams");
+    let (event_bus, _stream_guard) = connect_to_empty_server().await;
+    let jetstream = event_bus.jetstream();
+    ensure_streams(jetstream, SINGLE_SERVER_REPLICAS)
+        .await
+        .expect("set up streams");
 
     let notification_ack = publish_with(
-        &jetstream,
+        jetstream,
         "notification.anime.status.changed",
         PublishMessage::build().ttl(Duration::from_hours(1)),
     )
     .await;
     let catalogue_ack = publish_with(
-        &jetstream,
+        jetstream,
         "anime.updated",
         PublishMessage::build().ttl(Duration::from_hours(1)),
     )
@@ -373,8 +396,11 @@ async fn publish_message_ttl_is_accepted_only_by_notification_events() {
 
 #[tokio::test]
 async fn dead_letters_capture_max_deliveries_and_terminated_advisories() {
-    let (jetstream, _stream_guard) = connect_to_empty_server().await;
-    ensure_streams(&jetstream).await.expect("set up streams");
+    let (event_bus, _stream_guard) = connect_to_empty_server().await;
+    let jetstream = event_bus.jetstream();
+    ensure_streams(jetstream, SINGLE_SERVER_REPLICAS)
+        .await
+        .expect("set up streams");
     let anime_events = jetstream
         .get_stream("ANIME_EVENTS")
         .await
@@ -389,7 +415,7 @@ async fn dead_letters_capture_max_deliveries_and_terminated_advisories() {
         .await
         .expect("create a consumer that delivers once");
     for subject in ["anime.created", "episode.updated"] {
-        publish_with(&jetstream, subject, PublishMessage::build())
+        publish_with(jetstream, subject, PublishMessage::build())
             .await
             .expect("publish a notice");
     }
@@ -416,16 +442,83 @@ async fn dead_letters_capture_max_deliveries_and_terminated_advisories() {
         .expect("terminate the second notice");
     drop(ignored_message);
 
-    wait_for_message_count(&jetstream, EventStream::AnimeDeadLetters, 2).await;
-    let dead_letters = read_stream_info(&jetstream, EventStream::AnimeDeadLetters).await;
+    wait_for_message_count(jetstream, EventStream::AnimeDeadLetters, 2).await;
+    let dead_letters = read_stream_info(jetstream, EventStream::AnimeDeadLetters).await;
     assert_eq!(dead_letters.state.subjects_count, 2);
 }
 
 #[tokio::test]
-async fn connect_jetstream_unreachable_server_returns_without_waiting() {
+async fn ensure_streams_replicas_above_single_server_are_refused() {
+    let (event_bus, _stream_guard) = connect_to_empty_server().await;
+
+    let setup_error = ensure_streams(event_bus.jetstream(), 3)
+        .await
+        .expect_err("a single server cannot keep three copies");
+
+    assert_eq!(setup_error.stream(), EventStream::AnimeEvents);
+    assert!(setup_error.is_refused());
+    assert!(setup_error.to_string().contains("10074"), "{setup_error}");
+}
+
+#[tokio::test]
+async fn delete_streams_unreachable_server_returns_error() {
+    let client = async_nats::ConnectOptions::new()
+        .retry_on_initial_connect()
+        .connect("nats://127.0.0.1:1")
+        .await
+        .expect("connect returns while the server is down");
+    let jetstream = jetstream::ContextBuilder::new()
+        .timeout(Duration::from_millis(200))
+        .build(client);
+
+    let delete_result = delete_streams(&jetstream).await;
+
+    assert!(delete_result.is_err(), "{delete_result:?}");
+}
+
+#[tokio::test]
+async fn keep_streams_ready_first_connect_creates_streams_with_replicas() {
+    let (_cleared_event_bus, _stream_guard) = connect_to_empty_server().await;
+    let event_bus = EventBus::connect(&read_nats_test_url(), "event-bus-tests")
+        .await
+        .expect("connect a second client");
+    let setup_task = tokio::spawn(
+        event_bus
+            .clone()
+            .keep_streams_ready(SINGLE_SERVER_REPLICAS, POLL_INTERVAL),
+    );
+
+    let deadline = tokio::time::Instant::now() + BACKGROUND_WAIT;
+    for event_stream in EventStream::ALL {
+        while event_bus
+            .jetstream()
+            .get_stream(event_stream.name())
+            .await
+            .is_err()
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{event_stream} was not created after the first connect"
+            );
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+        let stream_config = read_stream_info(event_bus.jetstream(), event_stream)
+            .await
+            .config;
+        assert_eq!(stream_config.num_replicas, SINGLE_SERVER_REPLICAS);
+    }
+    assert!(
+        !setup_task.is_finished(),
+        "setup keeps waiting for reconnects"
+    );
+    setup_task.abort();
+}
+
+#[tokio::test]
+async fn connect_unreachable_server_returns_without_waiting() {
     let connect_result = tokio::time::timeout(
         Duration::from_secs(2),
-        connect_jetstream("nats://127.0.0.1:1", "event-bus-tests"),
+        EventBus::connect("nats://127.0.0.1:1", "event-bus-tests"),
     )
     .await
     .expect("connect returns while the server is down");
@@ -434,12 +527,12 @@ async fn connect_jetstream_unreachable_server_returns_without_waiting() {
 }
 
 #[tokio::test]
-async fn connect_jetstream_malformed_url_returns_connect_error() {
-    let connect_error = connect_jetstream("nats://bad host:4222", "event-bus-tests")
+async fn connect_malformed_url_returns_connect_error() {
+    let connect_error = EventBus::connect("nats://bad host:4222", "event-bus-tests")
         .await
         .expect_err("a host with a space is not a URL");
 
-    assert!(connect_error.is_connect());
+    assert_eq!(connect_error.server_url(), "nats://bad host:4222");
     assert!(
         connect_error
             .to_string()

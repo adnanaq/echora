@@ -10,7 +10,7 @@ use std::process::{Child, Command, ExitStatus};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use event_bus::{EventStream, connect_jetstream};
+use event_bus::{EventBus, EventStream, delete_streams};
 
 /// Longest wait for the server to start or stop before the test fails.
 ///
@@ -32,22 +32,28 @@ fn read_nats_test_url() -> String {
 }
 
 fn start_server(port: u16, database_url: Option<&str>, host: &str) -> Child {
-    start_server_with_nats(port, database_url, host, &read_nats_test_url())
+    start_server_with_settings(
+        port,
+        database_url,
+        host,
+        &[("NATS_URL", &read_nats_test_url())],
+    )
 }
 
-fn start_server_with_nats(
+/// Starts the server with the test settings, then each of `settings` as `(name, value)`.
+fn start_server_with_settings(
     port: u16,
     database_url: Option<&str>,
     host: &str,
-    nats_url: &str,
+    settings: &[(&str, &str)],
 ) -> Child {
     let mut server_command = Command::new(env!("CARGO_BIN_EXE_postgres_service"));
     server_command
         .env("POSTGRES_SERVICE_HOST", host)
         .env("POSTGRES_SERVICE_PORT", port.to_string())
-        .env("NATS_URL", nats_url)
         .env("OTEL_ENABLED", "false")
-        .env_remove("DATABASE_URL");
+        .env_remove("DATABASE_URL")
+        .envs(settings.iter().copied());
     if let Some(url) = database_url {
         server_command.env("DATABASE_URL", url);
     }
@@ -79,28 +85,28 @@ fn wait_for_exit(server: &mut Child) -> ExitStatus {
 
 fn delete_event_streams(runtime: &tokio::runtime::Runtime, nats_url: &str) {
     runtime.block_on(async {
-        let jetstream = connect_jetstream(nats_url, "postgres-service-tests")
+        let event_bus = EventBus::connect(nats_url, "postgres-service-tests")
             .await
             .expect("connect to the test NATS");
-        for event_stream in EventStream::ALL {
-            if jetstream.get_stream(event_stream.name()).await.is_ok() {
-                jetstream
-                    .delete_stream(event_stream.name())
-                    .await
-                    .expect("delete a stream left by an earlier test");
-            }
-        }
+        delete_streams(event_bus.jetstream())
+            .await
+            .expect("delete the streams left by an earlier test");
     });
 }
 
 fn wait_for_event_streams(runtime: &tokio::runtime::Runtime, nats_url: &str) {
     runtime.block_on(async {
-        let jetstream = connect_jetstream(nats_url, "postgres-service-tests")
+        let event_bus = EventBus::connect(nats_url, "postgres-service-tests")
             .await
             .expect("connect to the test NATS");
         let deadline = Instant::now() + SERVER_WAIT;
         for event_stream in EventStream::ALL {
-            while jetstream.get_stream(event_stream.name()).await.is_err() {
+            while event_bus
+                .jetstream()
+                .get_stream(event_stream.name())
+                .await
+                .is_err()
+            {
                 assert!(
                     Instant::now() < deadline,
                     "postgres_service did not create {event_stream}"
@@ -170,8 +176,12 @@ fn postgres_service_startup_creates_streams_on_nats() {
 fn postgres_service_unreachable_nats_still_serves() {
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL is set for tests");
     let port = find_free_port();
-    let mut server =
-        start_server_with_nats(port, Some(&database_url), "127.0.0.1", "nats://127.0.0.1:1");
+    let mut server = start_server_with_settings(
+        port,
+        Some(&database_url),
+        "127.0.0.1",
+        &[("NATS_URL", "nats://127.0.0.1:1")],
+    );
 
     wait_until_listening(&mut server, port);
 
@@ -180,14 +190,30 @@ fn postgres_service_unreachable_nats_still_serves() {
 }
 
 #[test]
-fn postgres_service_malformed_nats_url_exits_with_error() {
+fn postgres_service_invalid_nats_settings_exit_with_error() {
     let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL is set for tests");
-    let mut server = start_server_with_nats(
-        find_free_port(),
-        Some(&database_url),
-        "127.0.0.1",
-        "nats://bad host:4222",
-    );
+    let nats_test_url = read_nats_test_url();
+    for invalid_settings in [
+        [
+            ("NATS_URL", "nats://bad host:4222"),
+            ("NATS_STREAM_REPLICAS", "1"),
+        ],
+        [("NATS_URL", ""), ("NATS_STREAM_REPLICAS", "1")],
+        [
+            ("NATS_URL", nats_test_url.as_str()),
+            ("NATS_STREAM_REPLICAS", "6"),
+        ],
+    ] {
+        let mut server = start_server_with_settings(
+            find_free_port(),
+            Some(&database_url),
+            "127.0.0.1",
+            &invalid_settings,
+        );
 
-    assert!(!wait_for_exit(&mut server).success());
+        assert!(
+            !wait_for_exit(&mut server).success(),
+            "{invalid_settings:?} must stop the server"
+        );
+    }
 }

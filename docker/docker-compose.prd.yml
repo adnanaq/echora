@@ -293,6 +293,8 @@ services:
       - DATABASE_URL=${DATABASE_URL:?set DATABASE_URL in .env}
       # Not in depends_on: the service starts without NATS and sets up the streams once it answers.
       - NATS_URL=${NATS_URL:-nats://nats:4222}
+      # Copies of each event stream; 1 for the single NATS node, 3 for the cluster (P-ECHO-21).
+      - NATS_STREAM_REPLICAS=${NATS_STREAM_REPLICAS:-1}
       # Off until a production collector exists (see vector-service).
       - OTEL_ENABLED=false
     networks:

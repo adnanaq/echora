@@ -1,152 +1,156 @@
-//! Errors from connecting to NATS and setting up the JetStream streams.
+//! Errors from connecting to NATS and from setting up the JetStream streams.
+//!
+//! Connecting and stream setup never fail the same way, so each has its own error type.
 
 use std::backtrace::{Backtrace, BacktraceStatus};
 use std::fmt;
 
-use async_nats::ConnectError;
-use async_nats::jetstream::context::CreateStreamError;
+use async_nats::jetstream::context::{CreateStreamError, CreateStreamErrorKind};
 
-/// Failure to reach NATS or to make a stream match its definition.
+use crate::EventStream;
+
+/// Failure to accept a NATS server URL.
 #[derive(Debug)]
-pub struct Error {
-    kind: ErrorKind,
+pub struct ConnectError {
+    server_url: String,
+    source: async_nats::ConnectError,
     backtrace: Backtrace,
 }
 
-#[derive(Debug)]
-enum ErrorKind {
-    Connect {
-        server_url: String,
-        source: ConnectError,
-    },
-    StreamSetup {
-        stream_name: &'static str,
-        source: CreateStreamError,
-    },
-}
-
-impl Error {
-    /// Creates an error of `kind`, capturing a backtrace when `RUST_BACKTRACE` asks for one.
-    fn from_kind(kind: ErrorKind) -> Self {
+impl ConnectError {
+    /// Creates an error for a NATS server URL the client refused.
+    pub(crate) fn new(server_url: &str, source: async_nats::ConnectError) -> Self {
         Self {
-            kind,
+            server_url: server_url.to_owned(),
+            source,
             backtrace: Backtrace::capture(),
         }
     }
 
-    /// Creates an error for a NATS server URL the client refused.
-    pub(crate) fn connect(server_url: &str, source: ConnectError) -> Self {
-        Self::from_kind(ErrorKind::Connect {
-            server_url: server_url.to_owned(),
-            source,
-        })
-    }
-
-    /// Creates an error for a stream JetStream would not create or update.
-    pub(crate) fn stream_setup(stream_name: &'static str, source: CreateStreamError) -> Self {
-        Self::from_kind(ErrorKind::StreamSetup {
-            stream_name,
-            source,
-        })
-    }
-
-    /// Returns `true` when the NATS client refused the server URL.
+    /// Returns the server URL the client refused.
     ///
     /// # Examples
     ///
     /// ```
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() {
-    /// let error = event_bus::connect_jetstream("nats://bad host:4222", "docs")
+    /// let connect_error = event_bus::EventBus::connect("nats://bad host:4222", "docs")
     ///     .await
     ///     .expect_err("a host with a space is not a URL");
-    /// assert!(error.is_connect());
-    /// assert!(!error.is_stream_setup());
+    /// assert_eq!(connect_error.server_url(), "nats://bad host:4222");
     /// # }
     /// ```
     #[must_use]
-    pub fn is_connect(&self) -> bool {
-        matches!(self.kind, ErrorKind::Connect { .. })
+    pub fn server_url(&self) -> &str {
+        &self.server_url
+    }
+}
+
+impl fmt::Display for ConnectError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "cannot connect to NATS at {:?}: {}; check NATS_URL",
+            self.server_url, self.source
+        )
+        .and_then(|()| write_captured_backtrace(formatter, &self.backtrace))
+    }
+}
+
+impl std::error::Error for ConnectError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Failure to create or update one JetStream stream.
+#[derive(Debug)]
+pub struct StreamSetupError {
+    stream: EventStream,
+    source: CreateStreamError,
+    backtrace: Backtrace,
+}
+
+impl StreamSetupError {
+    /// Creates an error for a stream JetStream would not create or update.
+    pub(crate) fn new(stream: EventStream, source: CreateStreamError) -> Self {
+        Self {
+            stream,
+            source,
+            backtrace: Backtrace::capture(),
+        }
     }
 
-    /// Returns `true` when JetStream refused to create or update a stream.
-    ///
-    /// This happens while NATS is unreachable, and when a stored stream differs in a
-    /// setting JetStream cannot change, such as its storage type.
+    /// Returns the stream that could not be set up.
     ///
     /// # Examples
     ///
     /// ```no_run
     /// # #[tokio::main(flavor = "current_thread")]
-    /// # async fn main() -> Result<(), event_bus::Error> {
-    /// let jetstream = event_bus::connect_jetstream("nats://localhost:4222", "docs").await?;
-    /// if let Err(setup_error) = event_bus::ensure_streams(&jetstream).await {
-    ///     assert!(setup_error.is_stream_setup());
-    ///     assert!(setup_error.stream_name().is_some());
+    /// # async fn main() -> Result<(), event_bus::ConnectError> {
+    /// let event_bus = event_bus::EventBus::connect("nats://localhost:4222", "docs").await?;
+    /// if let Err(setup_error) = event_bus::ensure_streams(event_bus.jetstream(), 1).await {
+    ///     eprintln!("{} is not set up", setup_error.stream());
     /// }
     /// # Ok(())
     /// # }
     /// ```
     #[must_use]
-    pub fn is_stream_setup(&self) -> bool {
-        matches!(self.kind, ErrorKind::StreamSetup { .. })
+    pub fn stream(&self) -> EventStream {
+        self.stream
     }
 
-    /// Returns the stream JetStream refused to set up, for a stream setup error.
+    /// Returns `true` when JetStream answered and refused the stream's settings.
     ///
-    /// A connect error names no stream, so it returns `None`.
+    /// A refusal does not pass on its own, as when a stored stream has another storage type.
+    /// Any other failure, such as a timeout while NATS is unreachable, can pass once NATS
+    /// answers.
     ///
     /// # Examples
     ///
-    /// ```
+    /// ```no_run
     /// # #[tokio::main(flavor = "current_thread")]
-    /// # async fn main() {
-    /// let connect_error = event_bus::connect_jetstream("nats://bad host:4222", "docs")
-    ///     .await
-    ///     .expect_err("a host with a space is not a URL");
-    /// assert_eq!(connect_error.stream_name(), None);
+    /// # async fn main() -> Result<(), event_bus::ConnectError> {
+    /// let event_bus = event_bus::EventBus::connect("nats://localhost:4222", "docs").await?;
+    /// if let Err(setup_error) = event_bus::ensure_streams(event_bus.jetstream(), 3).await {
+    ///     // A single server refuses three copies, so this does not pass on its own.
+    ///     assert!(setup_error.is_refused());
+    /// }
+    /// # Ok(())
     /// # }
     /// ```
     #[must_use]
-    pub fn stream_name(&self) -> Option<&'static str> {
-        match self.kind {
-            ErrorKind::StreamSetup { stream_name, .. } => Some(stream_name),
-            ErrorKind::Connect { .. } => None,
-        }
+    pub fn is_refused(&self) -> bool {
+        matches!(self.source.kind(), CreateStreamErrorKind::JetStream(_))
     }
 }
 
-impl fmt::Display for Error {
+impl fmt::Display for StreamSetupError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.kind {
-            ErrorKind::Connect { server_url, source } => write!(
-                formatter,
-                "cannot connect to NATS at {server_url:?}: {source}; check NATS_URL"
-            ),
-            ErrorKind::StreamSetup {
-                stream_name,
-                source,
-            } => write!(
-                formatter,
-                "cannot create or update JetStream stream {stream_name}: {source}"
-            ),
-        }
-        .and_then(|()| {
-            if self.backtrace.status() == BacktraceStatus::Captured {
-                write!(formatter, "\n\nbacktrace:\n{}", self.backtrace)
-            } else {
-                Ok(())
-            }
-        })
+        write!(
+            formatter,
+            "cannot create or update JetStream stream {}: {}",
+            self.stream, self.source
+        )
+        .and_then(|()| write_captured_backtrace(formatter, &self.backtrace))
     }
 }
 
-impl std::error::Error for Error {
+impl std::error::Error for StreamSetupError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match &self.kind {
-            ErrorKind::Connect { source, .. } => Some(source),
-            ErrorKind::StreamSetup { source, .. } => Some(source),
-        }
+        Some(&self.source)
+    }
+}
+
+/// Writes `backtrace` after an error's summary when `RUST_BACKTRACE` asked for one.
+fn write_captured_backtrace(
+    formatter: &mut fmt::Formatter<'_>,
+    backtrace: &Backtrace,
+) -> fmt::Result {
+    if backtrace.status() == BacktraceStatus::Captured {
+        write!(formatter, "\n\nbacktrace:\n{backtrace}")
+    } else {
+        Ok(())
     }
 }
 
@@ -155,31 +159,32 @@ mod tests {
     use std::error::Error as _;
 
     use async_nats::ConnectErrorKind;
-    use async_nats::jetstream::context::CreateStreamErrorKind;
 
     use super::*;
 
     #[test]
-    fn error_names_url_or_stream_and_keeps_source() {
-        let connect_error = Error::connect(
+    fn connect_error_names_url_and_keeps_source() {
+        let connect_error = ConnectError::new(
             "nats://nowhere:4222",
-            ConnectError::new(ConnectErrorKind::ServerParse),
+            async_nats::ConnectError::new(ConnectErrorKind::ServerParse),
         );
-        assert!(connect_error.is_connect());
-        assert!(!connect_error.is_stream_setup());
-        assert_eq!(connect_error.stream_name(), None);
+
+        assert_eq!(connect_error.server_url(), "nats://nowhere:4222");
         assert!(connect_error.source().is_some());
         let connect_text = connect_error.to_string();
         assert!(connect_text.starts_with("cannot connect to NATS at \"nats://nowhere:4222\": "));
         assert!(connect_text.contains("check NATS_URL"));
+    }
 
-        let setup_error = Error::stream_setup(
-            "ANIME_EVENTS",
+    #[test]
+    fn stream_setup_error_timeout_is_not_refused() {
+        let setup_error = StreamSetupError::new(
+            EventStream::AnimeEvents,
             CreateStreamError::new(CreateStreamErrorKind::TimedOut),
         );
-        assert!(setup_error.is_stream_setup());
-        assert!(!setup_error.is_connect());
-        assert_eq!(setup_error.stream_name(), Some("ANIME_EVENTS"));
+
+        assert_eq!(setup_error.stream(), EventStream::AnimeEvents);
+        assert!(!setup_error.is_refused());
         assert!(setup_error.source().is_some());
         assert!(
             setup_error
@@ -190,11 +195,9 @@ mod tests {
 
     #[test]
     fn display_captured_backtrace_follows_summary() {
-        let traced_error = Error {
-            kind: ErrorKind::StreamSetup {
-                stream_name: "ANIME_DLQ",
-                source: CreateStreamError::new(CreateStreamErrorKind::TimedOut),
-            },
+        let traced_error = StreamSetupError {
+            stream: EventStream::AnimeDeadLetters,
+            source: CreateStreamError::new(CreateStreamErrorKind::TimedOut),
             backtrace: Backtrace::force_capture(),
         };
 

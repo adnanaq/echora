@@ -19,6 +19,15 @@ pub const EPISODE_AIRED_SUBJECT: &str = "notification.episode.aired";
 pub const NOTIFICATION_SUBJECTS: [&str; 2] = [ANIME_STATUS_CHANGED_SUBJECT, EPISODE_AIRED_SUBJECT];
 
 /// Change a catalogue event reports about a work, an episode or a character.
+///
+/// # Examples
+///
+/// ```
+/// use echora_domain::EntityType;
+/// use event_bus::{CatalogueChange, catalogue_subject};
+///
+/// assert_eq!(catalogue_subject(EntityType::Character, CatalogueChange::Updated), "character.updated");
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CatalogueChange {
     /// The entity's first merge was saved.

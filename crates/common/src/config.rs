@@ -2,8 +2,11 @@
 
 use std::collections::HashMap;
 use std::env;
+use std::fmt;
 use std::net::{IpAddr, SocketAddr};
+use std::ops::RangeInclusive;
 use std::path::Path;
+use std::str::FromStr;
 
 use crate::Error;
 
@@ -18,6 +21,20 @@ const DEFAULT_POSTGRES_SERVICE_PORT: u16 = 8004;
 /// `4222` is the port NATS clients use by convention. Compose and production
 /// set `NATS_URL` to the server's own host name.
 const DEFAULT_NATS_URL: &str = "nats://localhost:4222";
+
+/// Copies JetStream keeps of each event stream unless `NATS_STREAM_REPLICAS` says otherwise.
+///
+/// One copy is all a single server, such as the dev compose NATS, accepts.
+const DEFAULT_NATS_STREAM_REPLICAS: usize = 1;
+
+/// Replica counts JetStream accepts for a stream.
+///
+/// The NATS stream API refuses fewer than one copy and more than five, and production
+/// clusters of three servers use three.
+const NATS_STREAM_REPLICAS_RANGE: RangeInclusive<usize> = 1..=5;
+
+/// Every port a server may listen on; port 0 would ask the system for any free port.
+const PORT_RANGE: RangeInclusive<u16> = 1..=u16::MAX;
 
 /// Holds deployment environment, logging, and telemetry configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,6 +55,10 @@ pub struct CommonSettings {
     ///
     /// The NATS client checks it when it connects.
     pub nats_url: String,
+    /// Copies JetStream keeps of each event stream, 1 to 5.
+    ///
+    /// Every stream setup applies it, so a count changed by hand on the server is put back.
+    pub nats_stream_replicas: usize,
 }
 
 /// Holds OpenTelemetry toggle and exporter configuration.
@@ -81,6 +102,7 @@ impl Default for CommonSettings {
             postgres_service_host: "0.0.0.0".to_owned(),
             postgres_service_port: DEFAULT_POSTGRES_SERVICE_PORT,
             nats_url: DEFAULT_NATS_URL.to_owned(),
+            nats_stream_replicas: DEFAULT_NATS_STREAM_REPLICAS,
         }
     }
 }
@@ -165,7 +187,13 @@ impl CommonSettings {
             "POSTGRES_SERVICE_PORT",
             defaults.postgres_service_port,
         )?;
-        let nats_url = lookup("NATS_URL").unwrap_or(defaults.nats_url);
+        let nats_url = parse_non_blank(&lookup, "NATS_URL", defaults.nats_url)?;
+        let nats_stream_replicas = parse_in_range(
+            &lookup,
+            "NATS_STREAM_REPLICAS",
+            defaults.nats_stream_replicas,
+            NATS_STREAM_REPLICAS_RANGE,
+        )?;
 
         let obs_defaults = defaults.observability;
         let observability = ObservabilitySettings {
@@ -197,6 +225,7 @@ impl CommonSettings {
             postgres_service_host,
             postgres_service_port,
             nats_url,
+            nats_stream_replicas,
         })
     }
 
@@ -274,17 +303,57 @@ fn parse_port<F>(lookup: &F, name: &'static str, default: u16) -> Result<u16, Er
 where
     F: Fn(&str) -> Option<String>,
 {
+    parse_in_range(lookup, name, default, PORT_RANGE)
+}
+
+/// Reads a number setting that must fall within `allowed`, or `default` when it is unset.
+fn parse_in_range<F, T>(
+    lookup: &F,
+    name: &'static str,
+    default: T,
+    allowed: RangeInclusive<T>,
+) -> Result<T, Error>
+where
+    F: Fn(&str) -> Option<String>,
+    T: FromStr + PartialOrd + fmt::Display,
+    T::Err: fmt::Display,
+{
     let Some(env_value) = lookup(name) else {
         return Ok(default);
     };
-    let port: u16 = env_value
+    let number: T = env_value
         .trim()
         .parse()
-        .map_err(|err| Error::invalid_env(name, format!("invalid port {env_value:?}: {err}")))?;
-    if port == 0 {
-        return Err(Error::invalid_env(name, "port must be between 1 and 65535"));
+        .map_err(|err| Error::invalid_env(name, format!("invalid number {env_value:?}: {err}")))?;
+    if allowed.contains(&number) {
+        Ok(number)
+    } else {
+        Err(Error::invalid_env(
+            name,
+            format!(
+                "must be between {} and {}, got {number}",
+                allowed.start(),
+                allowed.end()
+            ),
+        ))
     }
-    Ok(port)
+}
+
+/// Reads a text setting that must not be blank, or `default` when it is unset.
+///
+/// A blank value is refused rather than read as unset, since it is most likely a template
+/// line nobody filled in.
+fn parse_non_blank<F>(lookup: &F, name: &'static str, default: String) -> Result<String, Error>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    match lookup(name) {
+        None => Ok(default),
+        Some(env_value) if env_value.trim().is_empty() => {
+            Err(Error::invalid_env(name, "must not be blank"))
+        }
+        Some(env_value) => Ok(env_value.trim().to_owned()),
+    }
 }
 
 fn parse_log_level<F>(lookup: &F, name: &'static str, default: &str) -> Result<String, Error>
@@ -317,6 +386,7 @@ mod tests {
         assert_eq!(settings.postgres_service_host, "0.0.0.0");
         assert_eq!(settings.postgres_service_port, 8004);
         assert_eq!(settings.nats_url, "nats://localhost:4222");
+        assert_eq!(settings.nats_stream_replicas, 1);
         assert!(settings.observability.otel_enabled);
         assert_eq!(
             settings.observability.otel_exporter_otlp_endpoint,
@@ -333,7 +403,8 @@ mod tests {
             ("POSTGRES_SERVICE_HOST", "127.0.0.1"),
             ("POSTGRES_SERVICE_PORT", "9004"),
             ("OTEL_ENABLED", "0"),
-            ("NATS_URL", "nats://nats:4222"),
+            ("NATS_URL", " nats://nats:4222 "),
+            ("NATS_STREAM_REPLICAS", "3"),
         ]);
         let settings = CommonSettings::from_lookup(|name| {
             overrides.get(name).map(|value| (*value).to_owned())
@@ -342,6 +413,7 @@ mod tests {
 
         assert_eq!(settings.environment, "production");
         assert_eq!(settings.nats_url, "nats://nats:4222");
+        assert_eq!(settings.nats_stream_replicas, 3);
         assert!(!settings.debug);
         assert_eq!(settings.log_level, "WARNING");
         assert!(!settings.observability.otel_enabled);
@@ -355,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn from_lookup_rejects_invalid_port_and_bool() {
+    fn from_lookup_invalid_values_return_invalid_env_naming_setting() {
         let bad_port = CommonSettings::from_lookup(|name| {
             (name == "POSTGRES_SERVICE_PORT").then(|| "0".to_owned())
         })
@@ -378,6 +450,38 @@ mod tests {
             CommonSettings::from_lookup(|name| (name == "LOG_LEVEL").then(|| "VERBOSE".to_owned()))
                 .expect_err("an unknown log level must fail");
         assert!(unknown_level.is_invalid_env());
+
+        for blank_url in ["", "   "] {
+            let blank_nats_url = CommonSettings::from_lookup(|name| {
+                (name == "NATS_URL").then(|| blank_url.to_owned())
+            })
+            .expect_err("a blank NATS_URL must fail");
+            assert!(blank_nats_url.is_invalid_env());
+            assert!(
+                blank_nats_url
+                    .to_string()
+                    .starts_with("invalid environment variable NATS_URL: must not be blank")
+            );
+        }
+
+        for (replicas, reason) in [
+            ("0", "must be between 1 and 5, got 0"),
+            ("6", "must be between 1 and 5, got 6"),
+            ("-1", "invalid number \"-1\""),
+            ("three", "invalid number \"three\""),
+        ] {
+            let bad_replicas = CommonSettings::from_lookup(|name| {
+                (name == "NATS_STREAM_REPLICAS").then(|| replicas.to_owned())
+            })
+            .expect_err(replicas);
+            assert!(bad_replicas.is_invalid_env());
+            assert!(
+                bad_replicas
+                    .to_string()
+                    .contains(&format!("NATS_STREAM_REPLICAS: {reason}")),
+                "{bad_replicas}"
+            );
+        }
     }
 
     fn write_dotenv_file(file_name: &str, contents: &str) -> std::path::PathBuf {

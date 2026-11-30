@@ -1,7 +1,9 @@
 //! The JetStream streams that hold catalogue events, their dead letters and notifications.
 //!
 //! The PostgreSQL Service creates them at startup and updates them when their stored
-//! settings differ, through JetStream's own create-or-update request.
+//! settings differ, through JetStream's own create-or-update request. The definitions here
+//! are the only source of the streams' settings: a setting changed by hand on the server is
+//! put back at the next setup, so the replica count is passed in from the service's settings.
 
 use std::fmt;
 use std::time::Duration;
@@ -10,7 +12,7 @@ use async_nats::jetstream::{self, stream};
 use echora_domain::EntityType;
 use tracing::Level;
 
-use crate::Error;
+use crate::StreamSetupError;
 use crate::subjects::NOTIFICATION_SUBJECT_ROOT;
 
 /// Hours in one day, for retention periods written in days.
@@ -130,15 +132,15 @@ impl EventStream {
         }
     }
 
-    /// Builds the full JetStream configuration of the stream.
+    /// Builds the full JetStream configuration of the stream with `replicas` copies.
     ///
-    /// Every stream is stored on file. Settings not named here keep JetStream's defaults,
-    /// such as one replica, which production raises.
-    pub(crate) fn config(self) -> stream::Config {
+    /// Every stream is stored on file. Settings not named here keep JetStream's defaults.
+    pub(crate) fn config(self, replicas: usize) -> stream::Config {
         let base_config = stream::Config {
             name: self.name().to_owned(),
             subjects: self.subjects(),
             storage: stream::StorageType::File,
+            num_replicas: replicas,
             ..stream::Config::default()
         };
         match self {
@@ -169,31 +171,35 @@ impl fmt::Display for EventStream {
 
 /// Creates every stream that is missing and updates every stream whose settings differ.
 ///
-/// Running it again changes nothing, since JetStream accepts an update that matches the
-/// stored settings.
+/// Each stream keeps `replicas` copies, which JetStream accepts from 1 to 5 and which a
+/// single server accepts only as 1. Running it again changes nothing, since JetStream accepts
+/// an update that matches the stored settings.
 ///
 /// # Errors
 ///
-/// Returns a stream setup error naming the first stream JetStream refused. That happens
-/// while NATS is unreachable, and when a stored stream differs in a setting JetStream cannot
-/// change, such as its storage type.
+/// Returns a stream setup error naming the first stream JetStream did not set up. That
+/// happens while NATS is unreachable, and when JetStream refuses the settings, such as a
+/// stored stream with another storage type.
 ///
 /// # Examples
 ///
 /// ```no_run
 /// # #[tokio::main(flavor = "current_thread")]
-/// # async fn main() -> Result<(), event_bus::Error> {
-/// let jetstream = event_bus::connect_jetstream("nats://localhost:4222", "docs").await?;
-/// event_bus::ensure_streams(&jetstream).await?;
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let event_bus = event_bus::EventBus::connect("nats://localhost:4222", "docs").await?;
+/// event_bus::ensure_streams(event_bus.jetstream(), 1).await?;
 /// # Ok(())
 /// # }
 /// ```
-pub async fn ensure_streams(jetstream: &jetstream::Context) -> Result<(), Error> {
+pub async fn ensure_streams(
+    jetstream: &jetstream::Context,
+    replicas: usize,
+) -> Result<(), StreamSetupError> {
     for event_stream in EventStream::ALL {
         jetstream
-            .create_or_update_stream(event_stream.config())
+            .create_or_update_stream(event_stream.config(replicas))
             .await
-            .map_err(|source| Error::stream_setup(event_stream.name(), source))?;
+            .map_err(|source| StreamSetupError::new(event_stream, source))?;
         tracing::event!(
             name: "event_bus.stream_setup.succeeded",
             Level::INFO,
@@ -207,39 +213,122 @@ pub async fn ensure_streams(jetstream: &jetstream::Context) -> Result<(), Error>
 /// Calls [`ensure_streams`] until it succeeds, waiting `retry_wait` after each failure.
 ///
 /// A service runs it in the background, so it starts and serves requests while NATS is
-/// still unreachable. Each failure is logged as `event_bus.stream_setup.failed`.
+/// still unreachable. A failure that can pass on its own, such as a timeout, is logged as a
+/// warning. A refusal by JetStream is logged as an error, since it lasts until someone
+/// changes the stream on the server.
 ///
 /// # Examples
 ///
 /// ```no_run
 /// # #[tokio::main(flavor = "current_thread")]
-/// # async fn main() -> Result<(), event_bus::Error> {
+/// # async fn main() -> Result<(), event_bus::ConnectError> {
 /// use std::time::Duration;
 ///
-/// let jetstream = event_bus::connect_jetstream("nats://localhost:4222", "docs").await?;
-/// tokio::spawn(async move {
-///     event_bus::ensure_streams_until_ready(&jetstream, Duration::from_secs(5)).await;
-/// });
+/// let event_bus = event_bus::EventBus::connect("nats://localhost:4222", "docs").await?;
+/// event_bus::ensure_streams_until_ready(event_bus.jetstream(), 1, Duration::from_secs(5)).await;
 /// # Ok(())
 /// # }
 /// ```
-pub async fn ensure_streams_until_ready(jetstream: &jetstream::Context, retry_wait: Duration) {
-    while let Err(setup_error) = ensure_streams(jetstream).await {
-        tracing::event!(
-            name: "event_bus.stream_setup.failed",
-            Level::WARN,
-            error.message = %setup_error,
-            retry.wait_seconds = retry_wait.as_secs_f64(),
-            "JetStream stream setup failed, retrying in {{retry.wait_seconds}} s: {{error.message}}",
-        );
+pub async fn ensure_streams_until_ready(
+    jetstream: &jetstream::Context,
+    replicas: usize,
+    retry_wait: Duration,
+) {
+    while let Err(setup_error) = ensure_streams(jetstream, replicas).await {
+        log_stream_setup_failure(&setup_error, retry_wait);
         tokio::time::sleep(retry_wait).await;
     }
 }
 
+/// Logs a failed stream setup, as an error when JetStream refused it and a warning otherwise.
+fn log_stream_setup_failure(setup_error: &StreamSetupError, retry_wait: Duration) {
+    if setup_error.is_refused() {
+        tracing::event!(
+            name: "event_bus.stream_setup.refused",
+            Level::ERROR,
+            stream.name = %setup_error.stream(),
+            error.message = %setup_error,
+            retry.wait_seconds = retry_wait.as_secs_f64(),
+            "JetStream refused stream {{stream.name}}, retrying in {{retry.wait_seconds}} s: {{error.message}}",
+        );
+    } else {
+        tracing::event!(
+            name: "event_bus.stream_setup.failed",
+            Level::WARN,
+            stream.name = %setup_error.stream(),
+            error.message = %setup_error,
+            retry.wait_seconds = retry_wait.as_secs_f64(),
+            "JetStream stream setup failed, retrying in {{retry.wait_seconds}} s: {{error.message}}",
+        );
+    }
+}
+
+/// Deletes every stream [`EventStream`] defines, skipping the ones that do not exist.
+///
+/// For tests that need a server without the streams.
+///
+/// # Errors
+///
+/// Returns the first failure other than a missing stream.
+///
+/// # Examples
+///
+/// ```no_run
+/// # #[tokio::main(flavor = "current_thread")]
+/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let event_bus = event_bus::EventBus::connect("nats://127.0.0.1:4223", "tests").await?;
+/// event_bus::delete_streams(event_bus.jetstream()).await?;
+/// # Ok(())
+/// # }
+/// ```
+#[cfg(feature = "test-util")]
+pub async fn delete_streams(
+    jetstream: &jetstream::Context,
+) -> Result<(), jetstream::context::DeleteStreamError> {
+    use async_nats::jetstream::ErrorCode;
+    use async_nats::jetstream::context::DeleteStreamErrorKind;
+
+    for event_stream in EventStream::ALL {
+        match jetstream.delete_stream(event_stream.name()).await {
+            Ok(_) => {}
+            Err(delete_error) => match delete_error.kind() {
+                DeleteStreamErrorKind::JetStream(jetstream_error)
+                    if jetstream_error.error_code() == ErrorCode::STREAM_NOT_FOUND => {}
+                DeleteStreamErrorKind::JetStream(_)
+                | DeleteStreamErrorKind::EmptyName
+                | DeleteStreamErrorKind::Request
+                | DeleteStreamErrorKind::InvalidStreamName => return Err(delete_error),
+            },
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use async_nats::jetstream::context::{CreateStreamError, CreateStreamErrorKind};
+    use tracing_test::traced_test;
+
     use super::*;
     use crate::{NOTIFICATION_SUBJECTS, catalogue_subjects};
+
+    #[test]
+    #[traced_test]
+    fn log_stream_setup_failure_timeout_logs_warning_naming_stream() {
+        let setup_error = StreamSetupError::new(
+            EventStream::AnimeEvents,
+            CreateStreamError::new(CreateStreamErrorKind::TimedOut),
+        );
+
+        log_stream_setup_failure(&setup_error, Duration::from_secs(5));
+
+        let has_warning = logs_contain("WARN")
+            && logs_contain("JetStream stream setup failed")
+            && logs_contain("stream.name=ANIME_EVENTS")
+            && logs_contain("retry.wait_seconds=5");
+        assert!(has_warning);
+        assert!(!logs_contain("ERROR"));
+    }
 
     fn is_captured_by_root(subject: &str, stream_subject: &str) -> bool {
         let root = stream_subject.strip_suffix(".>").expect("a root wildcard");
@@ -280,9 +369,9 @@ mod tests {
 
     #[test]
     fn config_dead_letters_outlive_anime_events_and_only_notifications_allow_ttl() {
-        let anime_events = EventStream::AnimeEvents.config();
-        let dead_letters = EventStream::AnimeDeadLetters.config();
-        let notifications = EventStream::NotificationEvents.config();
+        let anime_events = EventStream::AnimeEvents.config(1);
+        let dead_letters = EventStream::AnimeDeadLetters.config(1);
+        let notifications = EventStream::NotificationEvents.config(1);
 
         assert!(dead_letters.max_age > anime_events.max_age);
         assert!(dead_letters.subjects.iter().all(|subject| {
@@ -294,10 +383,17 @@ mod tests {
     }
 
     #[test]
+    fn config_every_stream_keeps_requested_replicas() {
+        for event_stream in EventStream::ALL {
+            assert_eq!(event_stream.config(3).num_replicas, 3, "{event_stream}");
+        }
+    }
+
+    #[test]
     fn config_duplicate_window_outlasts_relay_claim_and_fits_retention() {
         let relay_claim = Duration::from_secs(30);
         for event_stream in [EventStream::AnimeEvents, EventStream::NotificationEvents] {
-            let stream_config = event_stream.config();
+            let stream_config = event_stream.config(1);
             assert!(
                 stream_config.duplicate_window > relay_claim,
                 "{event_stream:?}"

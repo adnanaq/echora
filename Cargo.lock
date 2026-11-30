@@ -58,6 +58,7 @@ dependencies = [
  "portable-atomic",
  "rand 0.10.4",
  "regex",
+ "ring",
  "rustls-native-certs",
  "rustls-pki-types",
  "rustls-webpki",
