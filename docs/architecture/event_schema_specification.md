@@ -367,9 +367,9 @@ service PostgresService {
   // What is due
   rpc ListEntityPages(ListEntityPagesRequest) returns (ListEntityPagesResponse);  // ~~(ECHO-108)~~
   rpc RecordRefresh(RecordRefreshRequest) returns (RecordRefreshResponse);  // ~~(ECHO-108)~~
-  rpc ListDueAnime(ListDueRequest) returns (ListDueResponse);  // ~~(ECHO-108)~~
-  rpc ListDueEpisodes(ListDueRequest) returns (ListDueResponse);  // ~~(ECHO-108)~~
-  rpc ListDueCharacters(ListDueRequest) returns (ListDueResponse);  // ~~(ECHO-108)~~
+  rpc ListDueAnime(ListDueAnimeRequest) returns (ListDueAnimeResponse);  // ~~(ECHO-108)~~ ~~(ECHO-90)~~
+  rpc ListDueEpisodes(ListDueEpisodesRequest) returns (ListDueEpisodesResponse);  // ~~(ECHO-108)~~ ~~(ECHO-90)~~
+  rpc ListDueCharacters(ListDueCharactersRequest) returns (ListDueCharactersResponse);  // ~~(ECHO-108)~~ ~~(ECHO-90)~~
   rpc ListUpcomingEpisodes(ListUpcomingEpisodesRequest) returns (ListUpcomingEpisodesResponse);  // ~~(ECHO-108)~~
   rpc ListScoreAnime(ListScoreAnimeRequest) returns (ListScoreAnimeResponse);  // ~~(ECHO-108)~~
   rpc ListRequestedMerges(ListRequestedMergesRequest) returns (ListRequestedMergesResponse);  // ~~(ECHO-108)~~
@@ -380,10 +380,10 @@ service PostgresService {
   rpc SaveGeneratedText(SaveGeneratedTextRequest) returns (SaveGeneratedTextResponse);  // (ECHO-115)
 
   // Reads, for event consumers and the backend
-  rpc GetAnime(GetEntityRequest) returns (GetAnimeResponse);  // ~~(ECHO-108)~~
-  rpc GetEpisode(GetEntityRequest) returns (GetEpisodeResponse);  // ~~(ECHO-108)~~
-  rpc ListEpisodes(GetEntityRequest) returns (ListEpisodesResponse);  // ~~(ECHO-108)~~
-  rpc GetCharacter(GetEntityRequest) returns (GetCharacterResponse);  // ~~(ECHO-108)~~
+  rpc GetAnime(GetAnimeRequest) returns (GetAnimeResponse);  // ~~(ECHO-108)~~
+  rpc GetEpisode(GetEpisodeRequest) returns (GetEpisodeResponse);  // ~~(ECHO-108)~~
+  rpc ListEpisodes(ListEpisodesRequest) returns (ListEpisodesResponse);  // ~~(ECHO-108)~~
+  rpc GetCharacter(GetCharacterRequest) returns (GetCharacterResponse);  // ~~(ECHO-108)~~
   rpc ListEntityVersions(ListEntityVersionsRequest) returns (ListEntityVersionsResponse);  // ~~(ECHO-108)~~
 
   // Budgeted providers
@@ -481,8 +481,10 @@ message SaveCharacterRequest {  // (ECHO-104)
   repeated shared_proto.v1.PageSource page_sources = 5;  // from MergeCharacterResponse (ECHO-108)
 }
 
-// SaveEpisode, SaveCharacter and DeleteAnime each have their own response, since buf's
-// STANDARD lint (RPC_RESPONSE_STANDARD_NAME, RPC_REQUEST_RESPONSE_UNIQUE) refuses a shared one.
+// Every RPC has its own request and response, since buf's STANDARD lint
+// (RPC_REQUEST_STANDARD_NAME, RPC_RESPONSE_STANDARD_NAME, RPC_REQUEST_RESPONSE_UNIQUE)
+// refuses a shared one. Fields several RPCs need live in one shared message they wrap,
+// such as DueEntitiesQuery. (ECHO-90)
 message SaveEpisodeResponse {  // (ECHO-103)
   bool has_changed = 1;
   int64 version = 2;
@@ -557,7 +559,7 @@ message DeleteAnimeRequest {  // (ECHO-107)
   optional string merged_into_anime_id = 3;
 }
 
-message ListDueRequest {  // (ECHO-108)
+message DueEntitiesQuery {  // (ECHO-108) (ECHO-90)
   google.protobuf.Timestamp due_before = 1;  // the sweep's fixed cutoff, compared with next_refresh_at
   int32 older_after_years = 2;               // entities older than this refresh only when opened; 0 to 1000
   int32 page_size = 3;
@@ -566,9 +568,13 @@ message ListDueRequest {  // (ECHO-108)
   int32 merge_version = 6;                   // the current merge code; entities merged by older code are due whatever their age
 }
 
-message ListDueResponse {  // (ECHO-108)
-  repeated DueEntity entities = 1;
-}
+// Each ListDue RPC wraps the shared query, and lists the due entities in (next_refresh_at, id) order.
+message ListDueAnimeRequest { DueEntitiesQuery query = 1; }            // (ECHO-90); a missing query is INVALID_ARGUMENT
+message ListDueAnimeResponse { repeated DueEntity entities = 1; }      // (ECHO-90)
+message ListDueEpisodesRequest { DueEntitiesQuery query = 1; }         // (ECHO-90)
+message ListDueEpisodesResponse { repeated DueEntity entities = 1; }   // (ECHO-90)
+message ListDueCharactersRequest { DueEntitiesQuery query = 1; }       // (ECHO-90)
+message ListDueCharactersResponse { repeated DueEntity entities = 1; } // (ECHO-90)
 
 message DueEntity {  // (ECHO-108)
   string entity_id = 1;
@@ -680,9 +686,10 @@ message SaveGeneratedTextResponse {  // (ECHO-115)
   bool has_changed = 1;
 }
 
-message GetEntityRequest {  // (ECHO-108)
-  string entity_id = 1;
-}
+message GetAnimeRequest { string anime_id = 1; }          // (ECHO-108) (ECHO-90)
+message GetEpisodeRequest { string episode_id = 1; }      // (ECHO-108) (ECHO-90)
+message ListEpisodesRequest { string anime_id = 1; }      // (ECHO-108) (ECHO-90); the work whose episodes to list
+message GetCharacterRequest { string character_id = 1; }  // (ECHO-108) (ECHO-90)
 
 message GetAnimeResponse {  // (ECHO-108)
   shared_proto.v1.Anime anime = 1;
