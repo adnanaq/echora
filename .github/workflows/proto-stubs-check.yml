@@ -12,8 +12,6 @@ on:
       - "libs/common/src/events_proto/**"
       - "apps/vector_service/src/vector_proto/**"
       - "apps/enrichment_service/src/enrichment_proto/**"
-      - "scripts/BUILD"
-      - "pants.toml"
       - "pyproject.toml"
       - "uv.lock"
       - "buf.yaml"
@@ -29,8 +27,6 @@ on:
       - "libs/common/src/events_proto/**"
       - "apps/vector_service/src/vector_proto/**"
       - "apps/enrichment_service/src/enrichment_proto/**"
-      - "scripts/BUILD"
-      - "pants.toml"
       - "pyproject.toml"
       - "uv.lock"
       - "buf.yaml"
@@ -47,10 +43,8 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Set up Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: "3.14"
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
 
       - name: Install buf
         run: |
@@ -70,22 +64,11 @@ jobs:
             --path protos/shared_proto/v1/merge.proto \
             --path protos/events/v1/events.proto
 
-      # The two scripts below need only grpcio-tools and the proto and model packages (see
-      # scripts/BUILD), so the cache stays small. Its key names what it holds, so an older
-      # cache built with every library's packages is never restored into it.
-      - name: Restore Pants cache
-        uses: actions/cache@v5
-        with:
-          path: ~/.cache/pants
-          key: ${{ runner.os }}-pants-proto-scripts-${{ hashFiles('pants.toml', 'pyproject.toml', 'uv.lock', 'scripts/BUILD') }}
-          restore-keys: |
-            ${{ runner.os }}-pants-proto-scripts-
-
       - name: Regenerate protobuf stubs
-        run: ./pants run scripts/generate-proto.py
+        run: uv run --locked --only-group model-checks python scripts/generate-proto.py
 
       - name: Validate anime model/proto contract
-        run: ./pants run scripts/check_anime_model_proto_contract.py
+        run: PYTHONPATH=libs/common/src uv run --locked --only-group model-checks python scripts/check_anime_model_proto_contract.py
 
       - name: Fail on generated stub drift
         run: |

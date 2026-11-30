@@ -351,8 +351,8 @@ The canonical model in `libs/common/src/common/models/anime.py` is the one sourc
   - every stored field of `Anime`, `Episode` and `Character` has the table or column the naming rule in `docs/architecture/Database Schema.md` (Naming Rule) gives it. Fields the rule cannot derive, or that are not stored yet, are listed with their reason in the script's `FIELD_EXCEPTIONS`.
 
 ```bash
-PYTHONPATH=libs/common/src uv run python scripts/check_anime_model_proto_contract.py
-PYTHONPATH=libs/common/src uv run python scripts/check_postgres_schema.py
+PYTHONPATH=libs/common/src uv run --only-group model-checks python scripts/check_anime_model_proto_contract.py
+PYTHONPATH=libs/common/src uv run --only-group model-checks python scripts/check_postgres_schema.py
 ```
 
 `.github/workflows/postgres-schema-check.yml` runs the schema check whenever the model, the migrations or the script change.

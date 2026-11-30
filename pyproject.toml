@@ -123,6 +123,14 @@ dev = [
     "ty>=0.0.84",
     "types-requests>=2.33.0.20260906",
 ]
+# What the scripts that check the anime model import (proto stubs, proto contract, PostgreSQL
+# schema), so CI runs them with `uv run --only-group model-checks` without the project's
+# dependencies. uv.lock picks the versions.
+model-checks = [
+    "grpcio-tools",
+    "langcodes[data]",
+    "pydantic",
+]
 
 [tool.ty.environment]
 # Must stay in sync with requires-python, [tool.ruff] target-version,

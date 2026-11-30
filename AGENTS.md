@@ -132,9 +132,9 @@ cargo run -p update_service                          # Temporal worker (requires
 ./pants package crates/postgres_service:postgres-service-image
 
 # Proto stubs & PostgreSQL schema check: lookup enums and stored field names (uv and Pants equivalents)
-uv run --extra dev python scripts/generate-proto.py
+uv run --only-group model-checks python scripts/generate-proto.py
 ./pants run scripts/generate-proto.py
-PYTHONPATH=libs/common/src uv run python scripts/check_postgres_schema.py
+PYTHONPATH=libs/common/src uv run --only-group model-checks python scripts/check_postgres_schema.py
 ./pants run scripts/check_postgres_schema.py
 ```
 
