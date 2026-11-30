@@ -9,8 +9,11 @@ mod lookup_text;
 mod read_mapping;
 mod service;
 
+use std::time::Duration;
+
 use anyhow::Context as _;
 use common::{CommonSettings, init_telemetry};
+use event_bus::{connect_jetstream, ensure_streams_until_ready};
 use mimalloc::MiMalloc;
 use postgres_db::{connect_pool, run_migrations};
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -25,12 +28,23 @@ use service::{MAX_PAGE_MESSAGE_BYTES, PostgresGrpcService, read_providers_withou
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
+/// Name the service's NATS connection reports, shown by `nats server report connections`.
+const NATS_CLIENT_NAME: &str = "postgres-service";
+
+/// Wait between attempts to set up the JetStream streams while NATS is unreachable.
+///
+/// Short enough that the streams exist soon after NATS starts, long enough that an outage
+/// logs one warning every few seconds rather than a flood.
+const STREAM_SETUP_RETRY_WAIT: Duration = Duration::from_secs(5);
+
 /// Starts the PostgreSQL Service's gRPC server and runs until `SIGINT` or `SIGTERM`.
+///
+/// The JetStream streams are set up in the background, retried until NATS answers.
 ///
 /// # Errors
 ///
 /// Returns an error when settings, telemetry, the signal handlers, the database or the
-/// server fail to start.
+/// server fail to start, or when `NATS_URL` is not a NATS server address.
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let settings = CommonSettings::from_env()?;
@@ -43,6 +57,12 @@ async fn main() -> anyhow::Result<()> {
 
     let pool = connect_pool(&database_url, 10).await?;
     run_migrations(&pool).await?;
+
+    // Reads and saves never wait for NATS, since saved rows wait in the outbox until it answers.
+    let jetstream = connect_jetstream(&settings.nats_url, NATS_CLIENT_NAME).await?;
+    tokio::spawn(
+        async move { ensure_streams_until_ready(&jetstream, STREAM_SETUP_RETRY_WAIT).await },
+    );
 
     let (health_reporter, health_service) = tonic_health::server::health_reporter();
     health_reporter

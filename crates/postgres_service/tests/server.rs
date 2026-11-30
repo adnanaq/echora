@@ -1,6 +1,6 @@
 //! Integration tests that run the `postgres_service` binary against PostgreSQL.
 
-#![allow(
+#![expect(
     clippy::expect_used,
     reason = "a failed setup step stops the test, as a test's own expect does"
 )]
@@ -9,6 +9,8 @@ use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command, ExitStatus};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
+
+use event_bus::{EventStream, connect_jetstream};
 
 /// Longest wait for the server to start or stop before the test fails.
 ///
@@ -25,11 +27,25 @@ fn find_free_port() -> u16 {
         .port()
 }
 
+fn read_nats_test_url() -> String {
+    std::env::var("NATS_TEST_URL").expect("NATS_TEST_URL is set to a NATS server for the tests")
+}
+
 fn start_server(port: u16, database_url: Option<&str>, host: &str) -> Child {
+    start_server_with_nats(port, database_url, host, &read_nats_test_url())
+}
+
+fn start_server_with_nats(
+    port: u16,
+    database_url: Option<&str>,
+    host: &str,
+    nats_url: &str,
+) -> Child {
     let mut server_command = Command::new(env!("CARGO_BIN_EXE_postgres_service"));
     server_command
         .env("POSTGRES_SERVICE_HOST", host)
         .env("POSTGRES_SERVICE_PORT", port.to_string())
+        .env("NATS_URL", nats_url)
         .env("OTEL_ENABLED", "false")
         .env_remove("DATABASE_URL");
     if let Some(url) = database_url {
@@ -59,6 +75,40 @@ fn wait_for_exit(server: &mut Child) -> ExitStatus {
         assert!(Instant::now() < deadline, "postgres_service did not stop");
         sleep(POLL_INTERVAL);
     }
+}
+
+fn delete_event_streams(runtime: &tokio::runtime::Runtime, nats_url: &str) {
+    runtime.block_on(async {
+        let jetstream = connect_jetstream(nats_url, "postgres-service-tests")
+            .await
+            .expect("connect to the test NATS");
+        for event_stream in EventStream::ALL {
+            if jetstream.get_stream(event_stream.name()).await.is_ok() {
+                jetstream
+                    .delete_stream(event_stream.name())
+                    .await
+                    .expect("delete a stream left by an earlier test");
+            }
+        }
+    });
+}
+
+fn wait_for_event_streams(runtime: &tokio::runtime::Runtime, nats_url: &str) {
+    runtime.block_on(async {
+        let jetstream = connect_jetstream(nats_url, "postgres-service-tests")
+            .await
+            .expect("connect to the test NATS");
+        let deadline = Instant::now() + SERVER_WAIT;
+        for event_stream in EventStream::ALL {
+            while jetstream.get_stream(event_stream.name()).await.is_err() {
+                assert!(
+                    Instant::now() < deadline,
+                    "postgres_service did not create {event_stream}"
+                );
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+        }
+    });
 }
 
 fn send_signal(server: &Child, signal_name: &str) {
@@ -98,4 +148,46 @@ fn postgres_service_invalid_startup_settings_exit_with_error() {
 
     assert!(!missing_database_status.success());
     assert!(!invalid_host_status.success());
+}
+
+#[test]
+fn postgres_service_startup_creates_streams_on_nats() {
+    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL is set for tests");
+    let nats_url = read_nats_test_url();
+    let runtime = tokio::runtime::Runtime::new().expect("start a runtime for the NATS checks");
+    delete_event_streams(&runtime, &nats_url);
+    let port = find_free_port();
+    let mut server = start_server(port, Some(&database_url), "127.0.0.1");
+    wait_until_listening(&mut server, port);
+
+    wait_for_event_streams(&runtime, &nats_url);
+
+    send_signal(&server, "TERM");
+    assert!(wait_for_exit(&mut server).success());
+}
+
+#[test]
+fn postgres_service_unreachable_nats_still_serves() {
+    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL is set for tests");
+    let port = find_free_port();
+    let mut server =
+        start_server_with_nats(port, Some(&database_url), "127.0.0.1", "nats://127.0.0.1:1");
+
+    wait_until_listening(&mut server, port);
+
+    send_signal(&server, "TERM");
+    assert!(wait_for_exit(&mut server).success());
+}
+
+#[test]
+fn postgres_service_malformed_nats_url_exits_with_error() {
+    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL is set for tests");
+    let mut server = start_server_with_nats(
+        find_free_port(),
+        Some(&database_url),
+        "127.0.0.1",
+        "nats://bad host:4222",
+    );
+
+    assert!(!wait_for_exit(&mut server).success());
 }
