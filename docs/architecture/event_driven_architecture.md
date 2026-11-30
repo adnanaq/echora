@@ -562,7 +562,7 @@ Consumer: notification-consumer         # planned, Notification Service (P-ECHO-
 
 Neither service waits for NATS to start, and both retry stream and consumer setup in the background until NATS answers.
 
-- ~~The PostgreSQL Service creates the streams at startup, and updates their settings when they differ, through `event_bus::ensure_streams`, which uses JetStream's own create-or-update request. A malformed `NATS_URL` stops the service at startup. (ECHO-90)~~
+- ~~The PostgreSQL Service creates the streams at startup and after every reconnect, and updates their settings when they differ, through `event_bus::ensure_streams`, which uses JetStream's own create-or-update request. The code is the only source of the settings, so the replica count comes from `NATS_STREAM_REPLICAS`. A malformed or blank `NATS_URL` stops the service at startup. (ECHO-90)~~
 - The PostgreSQL Service serves reads and saves without NATS, since rows wait in the outbox. (ECHO-106)
 - The vector service serves search without NATS, and creates its own durable consumers at startup with `nats-py`'s `add_consumer`. JetStream accepts a create whose settings match the existing consumer, so this is safe on every start. (ECHO-114)
 
@@ -628,6 +628,7 @@ docker exec echora-dev-nats-box nats consumer report ANIME_EVENTS # consumer lag
 | Age of the oldest pending notice | Over an hour. A count of pending messages rises on every sweep and says nothing; age shows a consumer falling behind |
 | Unpublished outbox rows | Oldest row older than 5 minutes |
 | ~~Dead-letter advisories~~ | ~~Any, as `AnimeEventDeadLettered` (ECHO-90)~~ |
+| ~~Event streams~~ | ~~Any of the three missing for 5 minutes while JetStream is healthy, as `NatsEventStreamMissing` (ECHO-90)~~ |
 | ~~JetStream health~~ | ~~`/healthz?js-enabled-only=true` not answering `ok` for 2 minutes, as `NatsJetStreamUnhealthy` (ECHO-90)~~ |
 | Ack time | Over 5 s |
 
@@ -675,7 +676,7 @@ docker exec -it echora-dev-nats-box nats sub "anime.>"   # watch notices as they
 > - [ ] TLS on NATS connections
 > - [ ] One NATS account per service; only the PostgreSQL Service may publish `anime.>`, `episode.>`, `character.>` and `notification.>`
 > - [ ] Mutual TLS between services, with each server's interceptor allowing each caller only its methods (see [[postgres_integration_architecture_decision#Security|PostgreSQL Service]])
-> - [ ] A NATS cluster of 3 nodes, with streams replicated 3 times
+> - [ ] A NATS cluster of 3 nodes, with streams replicated 3 times (`NATS_STREAM_REPLICAS=3`)
 > - [x] `ANIME_EVENTS` dupe window set to 10 minutes
 > - [ ] `prometheus-nats-exporter` runs beside every NATS server
 > - [ ] Each cluster node's health check also asks `/healthz?js-meta-only=true`, since `js-enabled-only` passes on a node of a cluster that lost quorum ([NATS docs](https://docs.nats.io/learn/monitoring/prometheus-and-dashboards))

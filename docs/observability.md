@@ -155,7 +155,8 @@ prefix. Prometheus scrapes it as the `nats` job:
 
 The "NATS JetStream" and "NATS Servers" dashboards are the ones NATS publishes
 with the exporter, pointed at this Prometheus. The `echora.nats` alert rules fire
-when JetStream is unhealthy and when a catalogue event reaches `ANIME_DLQ`.
+when JetStream is unhealthy, when one of the three event streams stays missing, and when
+a catalogue event reaches `ANIME_DLQ`.
 
 ### 4.3 Distributed Tracing
 
