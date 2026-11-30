@@ -142,6 +142,21 @@ observability network so Prometheus can reach it. The "Echora Qdrant Overview"
 dashboard shows them. Once Qdrant has an API key, `/metrics` needs it in the
 `api-key` header (see the comment in `docker/observability/prometheus.yaml`).
 
+NATS serves its numbers as JSON on its monitoring port (8222), which Prometheus
+cannot read. In dev, `docker-compose.obs-link.yml` starts
+[`prometheus-nats-exporter`](https://docs.nats.io/learn/monitoring/prometheus-and-dashboards),
+which reads that port and serves Prometheus metrics on port 7777 with the `nats_`
+prefix. Prometheus scrapes it as the `nats` job:
+
+- `nats_varz_*` for the server: connections, memory, CPU, messages in and out.
+- `nats_stream_*` and `nats_server_total_*` for the JetStream streams.
+- `nats_consumer_*` for consumer lag (`num_pending`), in-flight messages and redeliveries, once the vector service's consumers exist.
+- `nats_healthz_js_enabled_only_status_value`, which is 1 while `/healthz?js-enabled-only=true` answers `ok`.
+
+The "NATS JetStream" and "NATS Servers" dashboards are the ones NATS publishes
+with the exporter, pointed at this Prometheus. The `echora.nats` alert rules fire
+when JetStream is unhealthy and when a catalogue event reaches `ANIME_DLQ`.
+
 ### 4.3 Distributed Tracing
 
 Echora uses **W3C Trace Context** for propagation.
@@ -232,7 +247,7 @@ to reach the batch that served it.
 
 The following integrations are pending implementation of NATS and Temporal:
 
-- **NATS**: Context injection into headers for Publisher/Consumer patterns.
+- **NATS**: Context injection into headers for Publisher/Consumer patterns. The outbox relay will send each row's stored `traceparent` as a header (ECHO-106), and the vector service will continue the trace from it (ECHO-114). NATS's own metrics are already scraped (see 4.2).
 - **Temporal**: Workflow and Activity interceptors for end-to-end lineage.
 - **Contract Tests**: Ensuring trace propagation across message brokers and task queues.
 

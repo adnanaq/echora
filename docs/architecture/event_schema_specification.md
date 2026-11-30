@@ -36,7 +36,9 @@ The domain types (`Anime`, `Episode`, `Character` and their enums) are defined o
 
 ## Catalogue Events
 
-Works, episodes and characters are separate entities, each with its own refresh, so each has its own created, updated and deleted events. All of them use one message, and the subject says which entity and which change. They go to the `ANIME_EVENTS` stream. See [[event_driven_architecture#Thin Events|Thin Events]] for why they carry no data. (ECHO-90)
+~~Works, episodes and characters are separate entities, each with its own refresh, so each has its own created, updated and deleted events. All of them use one message, and the subject says which entity and which change. They go to the `ANIME_EVENTS` stream. See [[event_driven_architecture#Thin Events|Thin Events]] for why they carry no data. (ECHO-90)~~
+
+~~The subjects come from `event_bus::catalogue_subject`, and the Rust and Python types are generated from `events.proto` into `echora_protos::events_proto` and `libs/common/src/events_proto`. (ECHO-90)~~
 
 ```protobuf
 // protos/events/v1/events.proto
@@ -82,7 +84,7 @@ message CatalogueEvent {  // (ECHO-90)
 
 Notification events carry what a notification shows, so the notification service can send a message without reading PostgreSQL. They come from the same outbox as catalogue events.
 
-- They go to the `NOTIFICATION_EVENTS` stream, which allows a per-message expiry. (ECHO-90)
+- ~~They go to the `NOTIFICATION_EVENTS` stream, which allows a per-message expiry. (ECHO-90)~~
 - ~~The status notification is written by the work's save, in the same transaction as the status change. (ECHO-98)~~
 - ~~The aired notification is written by `MarkEpisodeAired`, once, when episode tracking confirms the episode aired. (ECHO-103)~~
 - The relay sends each one with a `Nats-TTL`, so a notification the service could not deliver in time expires. (ECHO-106)

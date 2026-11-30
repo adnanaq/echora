@@ -112,18 +112,18 @@ NATS JetStream carries the catalogue events. The reasons:
 - **One small server.** NATS is a single binary with JetStream built in, so development and production run the same thing without a separate coordination cluster.
 - **Durable, at-least-once delivery.** JetStream keeps messages on disk, tracks each durable consumer's position and redelivers unacknowledged messages.
 - **What the design needs is built in.** Broker-side deduplication (`Nats-Msg-Id`), per-message expiry (`Nats-TTL`) and max-delivery advisories for the dead-letter stream need no extra code.
-- **Official clients for both languages.** `async-nats` for the Rust PostgreSQL Service and `nats-py` for the Python services. (ECHO-90)
+- ~~**Official clients for both languages.** `async-nats` for the Rust services, through the `event_bus` crate, and `nats-py` for the Python services. (ECHO-90)~~
 
 Catalogue events are small notices kept for days, so the long retention and replay of a log such as Kafka buy nothing here. Kafka is worth adding only if a long-kept, replayable stream of every user action is wanted later, for recommendations or analytics, and then beside NATS, not instead of it.
 
-The server is pinned to the [2.15](https://docs.nats.io/release-notes/upgrade-to-2.15) line, the latest. NATS ships a minor release about every six months and patches only the latest line and the one before it ([supported versions](https://docs.nats.io/release-notes/)), so the pin moves when 2.16 ships. Before that move, any permissions on `$JS.ACK.>` or `$JS.FC.>` subjects must change to the new format that 2.16 turns on by default. (ECHO-90)
+~~The server is pinned to the [2.15](https://docs.nats.io/release-notes/upgrade-to-2.15) line, the latest, as the `nats:2.15.3-alpine` image. The Alpine variant is the one NATS's own Helm chart uses, and it has the `wget` a compose health check needs. NATS ships a minor release about every six months and patches only the latest line and the one before it ([supported versions](https://docs.nats.io/release-notes/)), so the pin moves when 2.16 ships. Before that move, any permissions on `$JS.ACK.>` or `$JS.FC.>` subjects must change to the new format that 2.16 turns on by default. (ECHO-90)~~
 
 What newer releases offer, and what the design takes from them:
 
 - **Publishing one notice at a time, asynchronously.** NATS's [publishing guide](https://docs.nats.io/learn/jetstream/advanced-publishing) recommends one-at-a-time or async publishing unless messages must land together or throughput demands more. The relay publishes a batch asynchronously and waits for every confirmation. Atomic batches (2.12) are for messages that only make sense together, and each notice stands alone. Fast batch publishing (2.14) is for throughput far above ours. NATS's guide also notes that Rust reaches atomic batches through the Synadia Orbit libraries, not `async-nats` itself. (ECHO-106)
 - **Message schedules (2.12, recurring from 2.14)** are not used. Temporal already runs episode tracking and the sweep, with retries and history.
 - **Consumer reset (2.14)** moves a consumer back to an earlier sequence without recreating it (`reset_consumer` in `nats-py` 2.16). It can replay up to the 7 days the stream keeps. A full re-index reads PostgreSQL instead. (ECHO-121)
-- **Strict JetStream API (2.12)** rejects requests with unknown fields, so the clients stay on current releases: `async-nats` and `nats-py` 2.16 or later. (ECHO-90)
+- ~~**Strict JetStream API (2.12)** rejects requests with unknown fields, so the clients stay on current releases, `async-nats` 0.53 and `nats-py` 2.17. (ECHO-90)~~
 - **A default limit of 1,000 consumers per stream (2.15)** is far above the few consumers each stream has.
 
 ## Thin Events
@@ -558,11 +558,11 @@ Consumer: notification-consumer         # planned, Notification Service (P-ECHO-
   Backoff:       [30s, 2m, 5m]
 ```
 
-**Dupe window.** JetStream keeps every `Nats-Msg-Id` of the window in memory, at about 140 bytes each, and [does not reliably return that memory](https://www.synadia.com/insights/checks/nats-large-deduplication-window.md). A seed load can send close to a million notices in a day, so a 24-hour window would hold over 100 MB for nothing. The window only needs to outlast the relay's own retry: a row is published again no sooner than its 30-second claim runs out, so 10 minutes covers a relay restart with room to spare. A copy that arrives after a longer outage is harmless, since consumers skip a notice whose version they already indexed. (ECHO-90)
+~~**Dupe window.** JetStream keeps every `Nats-Msg-Id` of the window in memory, at about 140 bytes each, and [does not reliably return that memory](https://www.synadia.com/insights/checks/nats-large-deduplication-window.md). A seed load can send close to a million notices in a day, so a 24-hour window would hold over 100 MB for nothing. The window only needs to outlast the relay's own retry: a row is published again no sooner than its 30-second claim runs out, so 10 minutes covers a relay restart with room to spare. A copy that arrives after a longer outage is harmless, since consumers skip a notice whose version they already indexed. (ECHO-90)~~
 
 Neither service waits for NATS to start, and both retry stream and consumer setup in the background until NATS answers.
 
-- The PostgreSQL Service creates the streams at startup, and updates their settings when they differ. (ECHO-90)
+- ~~The PostgreSQL Service creates the streams at startup, and updates their settings when they differ, through `event_bus::ensure_streams`, which uses JetStream's own create-or-update request. A malformed `NATS_URL` stops the service at startup. (ECHO-90)~~
 - The PostgreSQL Service serves reads and saves without NATS, since rows wait in the outbox. (ECHO-106)
 - The vector service serves search without NATS, and creates its own durable consumers at startup with `nats-py`'s `add_consumer`. JetStream accepts a create whose settings match the existing consumer, so this is safe on every start. (ECHO-114)
 
@@ -600,7 +600,7 @@ After `max_deliver` attempts, the NATS server publishes an advisory to `$JS.EVEN
 
 ```bash
 # Read the failed message named by an advisory
-docker exec echora-nats-box nats stream get ANIME_EVENTS 12345
+docker exec echora-dev-nats-box nats stream get ANIME_EVENTS 12345
 ```
 
 The `dlq-alert-consumer` pulls from `ANIME_DLQ` and sends an alert with the consumer name, `stream_seq` and delivery count for every advisory. Start by alerting on every one, and batch the alerts only if they become noise.
@@ -609,14 +609,14 @@ The `dlq-alert-consumer` pulls from `ANIME_DLQ` and sends an alert with the cons
 
 > **Linear:** ECHO-122
 
-NATS serves its numbers as JSON on the monitoring port, which Prometheus cannot read. [`prometheus-nats-exporter`](https://docs.nats.io/learn/monitoring/prometheus-and-dashboards) runs beside each server, reads port 8222 and serves Prometheus metrics on port 7777, such as `nats_consumer_num_pending` for consumer lag and `nats_consumer_num_redelivered`. Prometheus scrapes it like the other services, and Grafana charts it.
+~~NATS serves its numbers as JSON on the monitoring port, which Prometheus cannot read. [`prometheus-nats-exporter`](https://docs.nats.io/learn/monitoring/prometheus-and-dashboards) 0.20.3 runs beside the server, reads port 8222 and serves Prometheus metrics on port 7777, such as `nats_consumer_num_pending` for consumer lag and `nats_consumer_num_redelivered`. Prometheus scrapes it as the `nats` job, and Grafana charts it with the "NATS JetStream" and "NATS Servers" dashboards NATS publishes with the exporter. In dev it starts with `docker-compose.obs-link.yml`. (ECHO-90)~~
 
 ```bash
-prometheus-nats-exporter -varz -jsz=all -prefix nats -port 7777 http://localhost:8222
+prometheus-nats-exporter -varz -connz -jsz=all -healthz_js_enabled_only -prefix nats -port 7777 http://localhost:8222
 
 curl http://localhost:8222/jsz                                # JetStream, as JSON
-docker exec echora-nats-box nats stream info ANIME_EVENTS     # stream
-docker exec echora-nats-box nats consumer report ANIME_EVENTS # consumer lag
+docker exec echora-dev-nats-box nats stream info ANIME_EVENTS     # stream
+docker exec echora-dev-nats-box nats consumer report ANIME_EVENTS # consumer lag
 ```
 
 | Metric | Alert when |
@@ -627,36 +627,44 @@ docker exec echora-nats-box nats consumer report ANIME_EVENTS # consumer lag
 | Parked outbox rows | Any |
 | Age of the oldest pending notice | Over an hour. A count of pending messages rises on every sweep and says nothing; age shows a consumer falling behind |
 | Unpublished outbox rows | Oldest row older than 5 minutes |
-| Dead-letter advisories | Any |
+| ~~Dead-letter advisories~~ | ~~Any, as `AnimeEventDeadLettered` (ECHO-90)~~ |
+| ~~JetStream health~~ | ~~`/healthz?js-enabled-only=true` not answering `ok` for 2 minutes, as `NatsJetStreamUnhealthy` (ECHO-90)~~ |
 | Ack time | Over 5 s |
 
 ## Local Development
 
+~~The dev compose runs NATS and `nats-box`, and `postgres-service` gets `NATS_URL=nats://nats:4222`. The production compose runs the same single NATS node. (ECHO-90)~~
+
 ```yaml
-# docker/docker-compose.dev.yml addition (ECHO-90)
+# docker/docker-compose.dev.yml (ECHO-90)
 nats:
-  image: nats:2.15
-  container_name: echora-nats
+  image: nats:2.15.3-alpine
+  container_name: echora-dev-nats
   command: ["-js", "-m", "8222", "-sd", "/data"]
   ports:
     - "4222:4222"   # clients
     - "8222:8222"   # monitoring
   volumes:
     - nats-data:/data
+  healthcheck:
+    test: ["CMD", "wget", "-q", "--spider", "http://localhost:8222/healthz?js-enabled-only=true"]
 
 nats-box:
   image: natsio/nats-box:0.20.2
-  container_name: echora-nats-box
+  container_name: echora-dev-nats-box
   command: ["tail", "-f", "/dev/null"]
+  environment:
+    - NATS_URL=nats://nats:4222
   depends_on:
-    - nats
+    nats:
+      condition: service_healthy
 ```
 
 ```bash
 docker compose -f docker/docker-compose.dev.yml up -d nats nats-box
 curl "http://localhost:8222/healthz?js-enabled-only=true"   # also checks JetStream
-docker exec -it echora-nats-box nats stream ls
-docker exec -it echora-nats-box nats sub "anime.>"   # watch notices as they are sent
+docker exec -it echora-dev-nats-box nats stream ls
+docker exec -it echora-dev-nats-box nats sub "anime.>"   # watch notices as they are sent
 ```
 
 ## Production
@@ -668,8 +676,9 @@ docker exec -it echora-nats-box nats sub "anime.>"   # watch notices as they are
 > - [ ] One NATS account per service; only the PostgreSQL Service may publish `anime.>`, `episode.>`, `character.>` and `notification.>`
 > - [ ] Mutual TLS between services, with each server's interceptor allowing each caller only its methods (see [[postgres_integration_architecture_decision#Security|PostgreSQL Service]])
 > - [ ] A NATS cluster of 3 nodes, with streams replicated 3 times
-> - [ ] `ANIME_EVENTS` dupe window set to 10 minutes
+> - [x] `ANIME_EVENTS` dupe window set to 10 minutes
 > - [ ] `prometheus-nats-exporter` runs beside every NATS server
+> - [ ] Each cluster node's health check also asks `/healthz?js-meta-only=true`, since `js-enabled-only` passes on a node of a cluster that lost quorum ([NATS docs](https://docs.nats.io/learn/monitoring/prometheus-and-dashboards))
 > - [ ] `ANIME_DLQ` exists with 30-day retention, and `dlq-alert-consumer` is connected to alerting
 > - [ ] Every publish sets `Nats-Msg-Id` and `Nats-Expected-Stream`
 > - [ ] `NOTIFICATION_EVENTS` allows message TTL, and every notification sets `Nats-TTL`
@@ -680,15 +689,15 @@ docker exec -it echora-nats-box nats sub "anime.>"   # watch notices as they are
 # Three-node cluster
 services:
   nats-1:
-    image: nats:2.15
+    image: nats:2.15.3-alpine
     command: ["-js", "-sd", "/data", "-cluster_name", "echora", "-cluster", "nats://0.0.0.0:6222",
               "-routes", "nats://nats-2:6222,nats://nats-3:6222"]
   nats-2:
-    image: nats:2.15
+    image: nats:2.15.3-alpine
     command: ["-js", "-sd", "/data", "-cluster_name", "echora", "-cluster", "nats://0.0.0.0:6222",
               "-routes", "nats://nats-1:6222,nats://nats-3:6222"]
   nats-3:
-    image: nats:2.15
+    image: nats:2.15.3-alpine
     command: ["-js", "-sd", "/data", "-cluster_name", "echora", "-cluster", "nats://0.0.0.0:6222",
               "-routes", "nats://nats-1:6222,nats://nats-2:6222"]
 ```
