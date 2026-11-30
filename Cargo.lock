@@ -2153,13 +2153,16 @@ name = "postgres_service"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-nats",
  "chrono",
  "common",
  "echora_domain",
  "echora_protos",
  "event_bus",
+ "futures",
  "mimalloc",
  "opentelemetry 0.30.0",
+ "opentelemetry_sdk 0.30.0",
  "postgres_db",
  "prost 0.14.6",
  "prost-types",
@@ -2169,6 +2172,7 @@ dependencies = [
  "tonic 0.14.9",
  "tonic-health",
  "tracing",
+ "tracing-test",
  "url",
  "uuid",
 ]

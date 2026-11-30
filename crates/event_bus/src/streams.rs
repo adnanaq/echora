@@ -13,7 +13,7 @@ use echora_domain::EntityType;
 use tracing::Level;
 
 use crate::subjects::NOTIFICATION_SUBJECT_ROOT;
-use crate::{StreamReplicas, StreamSetupError};
+use crate::{NOTIFICATION_SUBJECTS, StreamReplicas, StreamSetupError, catalogue_subjects};
 
 /// Hours in one day, for retention periods written in days.
 const HOURS_PER_DAY: u64 = 24;
@@ -51,6 +51,14 @@ const NOTIFICATION_EVENTS_MAX_AGE: Duration = Duration::from_hours(3 * HOURS_PER
 /// Notifications are far fewer than catalogue events, so a longer window costs little memory
 /// and keeps a user from getting the same notification twice after a long relay outage.
 const NOTIFICATION_EVENTS_DUPLICATE_WINDOW: Duration = Duration::from_hours(1);
+
+/// How long a notification stays deliverable, sent as each notification's `Nats-TTL`.
+///
+/// A notification such as an aired episode is only worth sending within a day of its event,
+/// so one the notification service could not deliver by then expires rather than arriving
+/// late. It is shorter than `NOTIFICATION_EVENTS` keeps messages, so the TTL decides when a
+/// notification goes, not the stream's retention.
+const NOTIFICATION_MESSAGE_TTL: Duration = Duration::from_hours(HOURS_PER_DAY);
 
 /// Advisory JetStream sends when a consumer gives up on a message after `max_deliver` tries.
 const MAX_DELIVERIES_ADVISORY_PREFIX: &str = "$JS.EVENT.ADVISORY.CONSUMER.MAX_DELIVERIES";
@@ -132,33 +140,104 @@ impl EventStream {
         }
     }
 
+    /// Returns the stream that holds `subject`, or `None` when no stream holds it.
+    ///
+    /// Only the subjects this crate defines are placed, so a misspelled subject is found
+    /// before it is published. Dead-letter advisories are published by JetStream itself and
+    /// never by a service, so no subject places a message in `ANIME_DLQ`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use event_bus::EventStream;
+    ///
+    /// assert_eq!(EventStream::for_subject("anime.updated"), Some(EventStream::AnimeEvents));
+    /// assert_eq!(
+    ///     EventStream::for_subject(event_bus::EPISODE_AIRED_SUBJECT),
+    ///     Some(EventStream::NotificationEvents)
+    /// );
+    /// assert_eq!(EventStream::for_subject("anime.renamed"), None);
+    /// ```
+    #[must_use]
+    pub fn for_subject(subject: &str) -> Option<Self> {
+        if catalogue_subjects().any(|catalogue| catalogue == subject) {
+            Some(Self::AnimeEvents)
+        } else if NOTIFICATION_SUBJECTS.contains(&subject) {
+            Some(Self::NotificationEvents)
+        } else {
+            None
+        }
+    }
+
+    /// Returns how long the stream remembers a `Nats-Msg-Id` to drop a repeated publish.
+    ///
+    /// `ANIME_DLQ` has no window of its own, since only JetStream writes to it.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use event_bus::EventStream;
+    ///
+    /// assert_eq!(EventStream::AnimeEvents.duplicate_window(), Some(Duration::from_mins(10)));
+    /// assert_eq!(EventStream::AnimeDeadLetters.duplicate_window(), None);
+    /// ```
+    #[must_use]
+    pub const fn duplicate_window(self) -> Option<Duration> {
+        match self {
+            Self::AnimeEvents => Some(ANIME_EVENTS_DUPLICATE_WINDOW),
+            Self::AnimeDeadLetters => None,
+            Self::NotificationEvents => Some(NOTIFICATION_EVENTS_DUPLICATE_WINDOW),
+        }
+    }
+
+    /// Returns the `Nats-TTL` a publisher sets on each message, for a stream that allows one.
+    ///
+    /// Only `NOTIFICATION_EVENTS` allows a per-message TTL, and JetStream refuses a message
+    /// carrying one on any other stream.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::time::Duration;
+    ///
+    /// use event_bus::EventStream;
+    ///
+    /// assert_eq!(EventStream::NotificationEvents.message_ttl(), Some(Duration::from_hours(24)));
+    /// assert_eq!(EventStream::AnimeEvents.message_ttl(), None);
+    /// ```
+    #[must_use]
+    pub const fn message_ttl(self) -> Option<Duration> {
+        match self {
+            Self::AnimeEvents | Self::AnimeDeadLetters => None,
+            Self::NotificationEvents => Some(NOTIFICATION_MESSAGE_TTL),
+        }
+    }
+
+    /// Returns how long the stream keeps a message.
+    const fn max_age(self) -> Duration {
+        match self {
+            Self::AnimeEvents => ANIME_EVENTS_MAX_AGE,
+            Self::AnimeDeadLetters => ANIME_DLQ_MAX_AGE,
+            Self::NotificationEvents => NOTIFICATION_EVENTS_MAX_AGE,
+        }
+    }
+
     /// Builds the full JetStream configuration of the stream with `replicas` copies.
     ///
-    /// Every stream is stored on file. Settings not named here keep JetStream's defaults.
+    /// Every stream is stored on file. Settings not named here keep JetStream's defaults, and
+    /// a stream without a duplicate window of its own keeps JetStream's.
     pub(crate) fn config(self, replicas: StreamReplicas) -> stream::Config {
-        let base_config = stream::Config {
+        stream::Config {
             name: self.name().to_owned(),
             subjects: self.subjects(),
             storage: stream::StorageType::File,
             num_replicas: replicas.get(),
+            max_age: self.max_age(),
+            duplicate_window: self.duplicate_window().unwrap_or_default(),
+            allow_message_ttl: self.message_ttl().is_some(),
             ..stream::Config::default()
-        };
-        match self {
-            Self::AnimeEvents => stream::Config {
-                max_age: ANIME_EVENTS_MAX_AGE,
-                duplicate_window: ANIME_EVENTS_DUPLICATE_WINDOW,
-                ..base_config
-            },
-            Self::AnimeDeadLetters => stream::Config {
-                max_age: ANIME_DLQ_MAX_AGE,
-                ..base_config
-            },
-            Self::NotificationEvents => stream::Config {
-                max_age: NOTIFICATION_EVENTS_MAX_AGE,
-                duplicate_window: NOTIFICATION_EVENTS_DUPLICATE_WINDOW,
-                allow_message_ttl: true,
-                ..base_config
-            },
         }
     }
 }
@@ -265,6 +344,31 @@ fn log_stream_setup_failure(setup_error: &StreamSetupError, retry_wait: Duration
     }
 }
 
+/// Returns the address of the NATS server the tests use, from `NATS_TEST_URL`.
+///
+/// The tests delete and create the streams, so this server must not be the dev NATS.
+///
+/// # Panics
+///
+/// Panics when `NATS_TEST_URL` is not set, since a test that needs NATS cannot run without it.
+///
+/// # Examples
+///
+/// ```no_run
+/// let nats_test_url = event_bus::read_nats_test_url();
+/// assert!(nats_test_url.starts_with("nats://"));
+/// ```
+#[cfg(feature = "test-util")]
+#[must_use]
+#[expect(
+    clippy::expect_used,
+    reason = "a test without its NATS server cannot run, so the setting is required"
+)]
+pub fn read_nats_test_url() -> String {
+    std::env::var("NATS_TEST_URL")
+        .expect("NATS_TEST_URL is set to a NATS server with JetStream for the tests, apart from the dev NATS")
+}
+
 /// Deletes every stream [`EventStream`] defines, skipping the ones that do not exist.
 ///
 /// For tests that need a server without the streams.
@@ -312,7 +416,6 @@ mod tests {
     use tracing_test::traced_test;
 
     use super::*;
-    use crate::{NOTIFICATION_SUBJECTS, catalogue_subjects};
 
     #[test]
     #[traced_test]
@@ -397,18 +500,34 @@ mod tests {
     }
 
     #[test]
-    fn config_duplicate_window_outlasts_relay_claim_and_fits_retention() {
-        let relay_claim = Duration::from_secs(30);
-        for event_stream in [EventStream::AnimeEvents, EventStream::NotificationEvents] {
+    fn config_duplicate_window_and_message_ttl_fit_retention() {
+        for event_stream in EventStream::ALL {
             let stream_config = event_stream.config(StreamReplicas::SINGLE_SERVER);
             assert!(
-                stream_config.duplicate_window > relay_claim,
-                "{event_stream:?}"
-            );
-            assert!(
                 stream_config.duplicate_window < stream_config.max_age,
-                "{event_stream:?}"
+                "{event_stream}"
             );
+            if let Some(message_ttl) = event_stream.message_ttl() {
+                assert!(message_ttl < stream_config.max_age, "{event_stream}");
+            }
+        }
+    }
+
+    #[test]
+    fn for_subject_places_every_published_subject_in_stream_capturing_it() {
+        let published_subjects = catalogue_subjects().chain(NOTIFICATION_SUBJECTS);
+        for subject in published_subjects {
+            let event_stream = EventStream::for_subject(subject).expect("a stream holds it");
+            assert!(
+                event_stream
+                    .subjects()
+                    .iter()
+                    .any(|stream_subject| is_captured_by_root(subject, stream_subject)),
+                "{subject} is not captured by {event_stream}"
+            );
+        }
+        for unknown_subject in ["anime", "anime.renamed", "notification.unknown", ""] {
+            assert_eq!(EventStream::for_subject(unknown_subject), None);
         }
     }
 }

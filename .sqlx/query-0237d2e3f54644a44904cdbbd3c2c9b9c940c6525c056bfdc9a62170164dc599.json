@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        WITH claimed AS (\n            UPDATE outbox SET claimed_until = now() + $2\n            WHERE id IN (\n                SELECT id FROM outbox\n                WHERE published_at IS NULL AND parked_at IS NULL\n                  AND (claimed_until IS NULL OR claimed_until < now())\n                ORDER BY id\n                LIMIT $1\n                FOR UPDATE SKIP LOCKED\n            )\n            RETURNING id, subject, payload, traceparent\n        )\n        SELECT id AS outbox_id, subject, payload, traceparent FROM claimed ORDER BY id\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "outbox_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "subject",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "payload",
+        "type_info": "Bytea"
+      },
+      {
+        "ordinal": 3,
+        "name": "traceparent",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8",
+        "Interval"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      true
+    ]
+  },
+  "hash": "0237d2e3f54644a44904cdbbd3c2c9b9c940c6525c056bfdc9a62170164dc599"
+}

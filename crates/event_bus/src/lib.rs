@@ -28,11 +28,11 @@ pub use connection::EventBus;
 pub use error::{ConnectError, InvalidStreamReplicasError, StreamSetupError};
 #[doc(inline)]
 pub use replicas::StreamReplicas;
-#[cfg(feature = "test-util")]
-#[doc(inline)]
-pub use streams::delete_streams;
 #[doc(inline)]
 pub use streams::{EventStream, ensure_streams, ensure_streams_until_ready};
+#[cfg(feature = "test-util")]
+#[doc(inline)]
+pub use streams::{delete_streams, read_nats_test_url};
 #[doc(inline)]
 pub use subjects::{
     ANIME_STATUS_CHANGED_SUBJECT, CatalogueChange, EPISODE_AIRED_SUBJECT, NOTIFICATION_SUBJECTS,

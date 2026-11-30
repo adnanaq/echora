@@ -247,6 +247,29 @@ groups:
             service to create a deleted stream again.
 
   # ---------------------------------------------------------------------------
+  # PostgreSQL Service: outbox relay
+  # ---------------------------------------------------------------------------
+  - name: echora.postgres_service
+    rules:
+      # The relay parks a row after RELAY_MAX_FAILURES sends JetStream refused, such as a
+      # subject no stream holds, so it stops blocking the rows behind it. A parked row is never
+      # sent until someone fixes the cause and clears parked_at, so every one needs a look. The
+      # relay records the counter as 0 when it is created, so increase() sees the first park after a
+      # restart, and reads a restart's reset to 0 as a reset rather than a fall.
+      - alert: OutboxRowParked
+        expr: sum by (exported_job) (increase(outbox_relay_rows_parked_total[5m])) > 0
+        labels:
+          severity: warning
+          component: postgres-service
+        annotations:
+          summary: "An outbox row was parked"
+          description: >
+            Outbox rows were parked in the last 5 minutes ({{ $value | humanize }}), and they will
+            not be published. Find them in the postgres-service log as outbox.row.parked, or as
+            the outbox rows whose parked_at is set. Fix the cause, then clear parked_at and
+            publish_failures to send them again.
+
+  # ---------------------------------------------------------------------------
   # Update Service: Temporal workflow and activity health
   # ---------------------------------------------------------------------------
   - name: echora.update_service

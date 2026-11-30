@@ -1,4 +1,4 @@
-//! Work loading, version-checked saving, and transactional outbox writes.
+//! Work loading and version-checked saving, with the save's outbox events.
 
 use std::collections::HashMap;
 use std::io::Read as _;
@@ -6,7 +6,7 @@ use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
 use echora_domain::{EntityType, PageKey, Provider};
-use echora_protos::events_proto::v1::{AnimeStatusChangedNotification, CatalogueEvent};
+use echora_protos::events_proto::v1::AnimeStatusChangedNotification;
 use echora_protos::shared_proto::v1::AnimeStatus;
 use event_bus::{ANIME_STATUS_CHANGED_SUBJECT, CatalogueChange, catalogue_subject};
 use flate2::read::GzDecoder;
@@ -24,6 +24,7 @@ use crate::episode::{
     SyncAnimeEpisodesOutcome, load_known_episodes, sync_anime_episodes,
     validate_anime_episode_references,
 };
+use crate::outbox::{insert_catalogue_outbox_event, insert_outbox_row};
 use crate::provider_page::{record_page_sources, record_referenced_page_sources};
 use crate::{
     AnimeDetailsInput, AnimeRelationsAndGraphInput, AnimeScheduleAndStatsInput,
@@ -767,37 +768,6 @@ async fn emit_anime_outbox_events(
     Ok(())
 }
 
-/// Inserts one outbox row with its payload and trace context.
-///
-/// # Errors
-///
-/// Returns a database error when a query fails.
-pub(crate) async fn insert_outbox_row(
-    tx: &mut Transaction<'_, Postgres>,
-    event_id: Uuid,
-    subject: &str,
-    entity_id: Uuid,
-    version: i64,
-    payload: &[u8],
-    traceparent: Option<&str>,
-) -> Result<(), Error> {
-    sqlx::query!(
-        r#"
-        INSERT INTO outbox (id, subject, entity_id, version, payload, traceparent)
-        VALUES ($1, $2, $3, $4, $5, $6)
-        "#,
-        event_id,
-        subject,
-        entity_id,
-        version,
-        payload,
-        traceparent,
-    )
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
-}
-
 /// Checks that `country` is an ISO 3166-1 alpha-2 code.
 ///
 /// A code is two uppercase ASCII letters, such as `JP`.
@@ -863,43 +833,6 @@ fn validate_save_input(input: &SaveAnimeInput) -> Result<(), Error> {
     Ok(())
 }
 
-/// Writes a `CatalogueEvent` outbox row for a work or an episode.
-///
-/// Episode events carry their work's ID in `anime_id`.
-///
-/// # Errors
-///
-/// Returns a database error when a query fails.
-pub(crate) async fn insert_catalogue_outbox_event(
-    tx: &mut Transaction<'_, Postgres>,
-    subject: &str,
-    entity_id: Uuid,
-    version: i64,
-    anime_id: Option<Uuid>,
-    saved_at: DateTime<Utc>,
-    traceparent: Option<&str>,
-) -> Result<(), Error> {
-    let event_id = Uuid::now_v7();
-    let payload = CatalogueEvent {
-        event_id: event_id.to_string(),
-        saved_at: Some(to_proto_timestamp(saved_at)),
-        entity_id: entity_id.to_string(),
-        version,
-        anime_id: anime_id.map(|id| id.to_string()),
-    }
-    .encode_to_vec();
-    insert_outbox_row(
-        tx,
-        event_id,
-        subject,
-        entity_id,
-        version,
-        &payload,
-        traceparent,
-    )
-    .await
-}
-
 /// Converts stored `anime_status` lookup text into its proto enum value.
 ///
 /// # Errors
@@ -954,6 +887,7 @@ mod tests {
     };
     use crate::{AnimeImageInput, AnimeThemeInput, AnimeTitleInput};
     use echora_domain::{PageKey, Provider};
+    use echora_protos::events_proto::v1::CatalogueEvent;
 
     fn sample_save_input(anime_id: Uuid, expected_version: i64) -> SaveAnimeInput {
         SaveAnimeInput {

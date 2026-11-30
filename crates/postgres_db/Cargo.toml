@@ -30,3 +30,7 @@ uuid.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 tracing-test = { workspace = true, features = ["no-env-filter"] }
+
+[[test]]
+name = "outbox"
+required-features = ["test-util"]

@@ -13,6 +13,7 @@ mod error;
 mod graph_projection;
 mod language_code;
 mod lookup_text;
+mod outbox;
 mod provider_page;
 mod scheduling;
 
@@ -62,6 +63,14 @@ pub use episode_reads::{
 pub use error::Error;
 #[doc(inline)]
 pub use lookup_text::LookupText;
+#[doc(inline)]
+pub use outbox::{
+    ClaimedOutboxRow, ParkedOutboxRow, claim_outbox_rows, mark_outbox_rows_published,
+    record_outbox_publish_failures, release_outbox_claims,
+};
+#[cfg(feature = "test-util")]
+#[doc(inline)]
+pub use outbox::{OutboxRowState, insert_test_outbox_row, read_outbox_row_state};
 #[doc(inline)]
 pub use provider_page::{
     FetchOutcome, PageObservation, PageResponse, PageSource, compute_responses_hash,
