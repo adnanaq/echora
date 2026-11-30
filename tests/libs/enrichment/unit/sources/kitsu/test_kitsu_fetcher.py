@@ -1,82 +1,78 @@
-"""Unit tests for KitsuFetcher."""
-
 import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import create_autospec, patch
 
+import aiohttp
 import pytest
+from enrichment.sources.kitsu import kitsu_fetcher
 from enrichment.sources.kitsu.kitsu_fetcher import KitsuFetcher
+from http_cache import HTTPCacheManager
 from shared_proto.v1.anime_pb2 import EntityType
 from shared_proto.v1.merge_pb2 import PageKey
 
+_KITSU_API = "https://kitsu.io/api/edge"
 
-def _mock_get_response(
+
+def _build_response(
     status: int,
     payload: dict[str, Any],
     *,
-    from_cache: bool = True,
-) -> MagicMock:
-    response = MagicMock()
+    from_cache: bool,
+) -> aiohttp.ClientResponse:
+    response = create_autospec(aiohttp.ClientResponse, instance=True)
     response.status = status
     response.headers = {"Content-Type": "application/vnd.api+json"}
     response.from_cache = from_cache
-    response.url = "https://kitsu.io/api/edge/mock"
-    raw_bytes = json.dumps(payload).encode("utf-8")
-
-    async def _read() -> bytes:
-        return raw_bytes
-
-    response.read = _read
-    response.raise_for_status = MagicMock()
-    cm = MagicMock()
-
-    async def _aenter(_self: object) -> MagicMock:
-        return response
-
-    async def _aexit(_self: object, *_args: object) -> bool:
-        return False
-
-    cm.__aenter__ = _aenter
-    cm.__aexit__ = _aexit
-    return cm
+    response.read.return_value = json.dumps(payload).encode("utf-8")
+    if status != 200:
+        response.raise_for_status.side_effect = aiohttp.ClientResponseError(
+            create_autospec(aiohttp.RequestInfo, instance=True),
+            (),
+            status=status,
+            message="Service Unavailable",
+        )
+    return response
 
 
 def _mock_kitsu_cache(
     routes: dict[str, dict[str, Any]],
     *,
     not_found_paths: set[str] | None = None,
-) -> tuple[MagicMock, list[dict[str, Any]]]:
+    failing_paths: set[str] | None = None,
+    from_cache: bool = True,
+) -> tuple[HTTPCacheManager, list[dict[str, Any]]]:
     recorded: list[dict[str, Any]] = []
     not_found = not_found_paths or set()
+    failing = failing_paths or set()
 
-    def _make_session() -> MagicMock:
-        session = MagicMock()
+    def build_get(session_url: str, **request: Any) -> Any:
+        recorded.append({"url": session_url, **request})
+        path = session_url.removeprefix(_KITSU_API)
+        page_offset = (request.get("params") or {}).get("page[offset]", 0)
+        if path in not_found:
+            status, payload = 404, {"errors": [{"status": "404"}]}
+        elif path in failing:
+            status, payload = 503, {"errors": [{"status": "503"}]}
+        else:
+            status, payload = 200, routes.get(f"{path}@{page_offset}", routes.get(path))
 
-        def _get(
-            url: str, *, headers: dict[str, str], params: dict[str, Any] | None = None
-        ) -> MagicMock:
-            recorded.append({"url": url, "headers": headers, "params": params})
-            path = url.removeprefix("https://kitsu.io/api/edge")
-            if path in not_found:
-                return _mock_get_response(404, {"errors": [{"status": "404"}]})
-            return _mock_get_response(200, routes[path])
+        @asynccontextmanager
+        async def answer() -> AsyncIterator[aiohttp.ClientResponse]:
+            yield _build_response(status, payload, from_cache=from_cache)
 
-        session.get = _get
+        return answer()
 
-        async def _aenter(_self: object) -> MagicMock:
-            return session
+    @asynccontextmanager
+    async def open_session(*_args: Any, **_kwargs: Any) -> AsyncIterator[Any]:
+        session = create_autospec(aiohttp.ClientSession, instance=True)
+        session.get.side_effect = build_get
+        yield session
 
-        async def _aexit(_self: object, *_args: object) -> bool:
-            return False
-
-        ctx = MagicMock()
-        ctx.__aenter__ = _aenter
-        ctx.__aexit__ = _aexit
-        return ctx
-
-    cache = MagicMock()
-    cache.get_aiohttp_session.side_effect = lambda *_a, **_kw: _make_session()
+    cache = create_autospec(HTTPCacheManager, instance=True)
+    cache.get_aiohttp_session.side_effect = open_session
     return cache, recorded
 
 
@@ -260,3 +256,161 @@ async def test_kitsu_fetcher_reports_not_found_for_missing_character() -> None:
     )
     assert fetched.is_not_found is True
     assert fetched.responses == ()
+
+
+@pytest.mark.asyncio
+async def test_kitsu_fetcher_episode_page_stores_main_with_included_work(
+    original_datadir,
+) -> None:
+    saved_episode = json.loads(
+        (
+            original_datadir.parent
+            / "test_kitsu_mapper"
+            / "kitsu_episode_103482_with_media.json"
+        ).read_text(encoding="utf-8")
+    )
+    cache, calls = _mock_kitsu_cache({"/episodes/103482": saved_episode})
+
+    fetched = await KitsuFetcher(cache).fetch_page(
+        PageKey(
+            provider="kitsu",
+            entity_type=EntityType.ENTITY_TYPE_EPISODE,
+            address="103482",
+        ),
+        max_age=timedelta(0),
+    )
+
+    assert fetched.is_not_found is False
+    assert [response.request_name for response in fetched.responses] == ["main"]
+    assert fetched.responses[0].content_type == "application/vnd.api+json"
+    assert json.loads(fetched.responses[0].body) == saved_episode
+    assert [(call["url"], call["params"]) for call in calls] == [
+        (f"{_KITSU_API}/episodes/103482", {"include": "media"})
+    ]
+    assert calls[0]["headers"]["Cache-Control"] == "no-cache"
+
+
+@pytest.mark.asyncio
+async def test_kitsu_fetcher_unknown_episode_returns_not_found() -> None:
+    cache, _ = _mock_kitsu_cache({}, not_found_paths={"/episodes/999999999"})
+
+    fetched = await KitsuFetcher(cache).fetch_page(
+        PageKey(
+            provider="kitsu",
+            entity_type=EntityType.ENTITY_TYPE_EPISODE,
+            address="999999999",
+        )
+    )
+
+    assert fetched.is_not_found is True
+    assert fetched.responses == ()
+
+
+@pytest.mark.asyncio
+async def test_kitsu_fetcher_slug_episode_address_raises_value_error() -> None:
+    cache, calls = _mock_kitsu_cache({})
+
+    with pytest.raises(ValueError, match="requires a numeric address"):
+        await KitsuFetcher(cache).fetch_page(
+            PageKey(
+                provider="kitsu",
+                entity_type=EntityType.ENTITY_TYPE_EPISODE,
+                address="one-piece-episode-1",
+            )
+        )
+
+    assert calls == []
+
+
+@pytest.mark.asyncio
+async def test_kitsu_fetcher_slug_lookup_not_found_returns_not_found() -> None:
+    cache, _ = _mock_kitsu_cache({}, not_found_paths={"/characters"})
+
+    fetched = await KitsuFetcher(cache).fetch_page(
+        PageKey(
+            provider="kitsu",
+            entity_type=EntityType.ENTITY_TYPE_CHARACTER,
+            address="monkey-d-luffy",
+        )
+    )
+
+    assert fetched.is_not_found is True
+    assert fetched.responses == ()
+
+
+@pytest.mark.asyncio
+async def test_kitsu_fetcher_unmatched_character_slug_returns_not_found() -> None:
+    cache, calls = _mock_kitsu_cache({"/characters": {"data": []}})
+
+    fetched = await KitsuFetcher(cache).fetch_page(
+        PageKey(
+            provider="kitsu",
+            entity_type=EntityType.ENTITY_TYPE_CHARACTER,
+            address="no-such-character",
+        )
+    )
+
+    assert fetched.is_not_found is True
+    assert [call["params"] for call in calls] == [{"filter[slug]": "no-such-character"}]
+
+
+@pytest.mark.asyncio
+async def test_kitsu_fetcher_live_list_fetches_every_page_with_pause() -> None:
+    full_page = {
+        "data": [{"id": str(number), "type": "episodes"} for number in range(20)],
+        "meta": {"count": 25},
+    }
+    last_page = {
+        "data": [{"id": str(number), "type": "episodes"} for number in range(5)],
+        "meta": {"count": 25},
+    }
+    empty_list = {"data": [], "meta": {"count": 0}}
+    routes = {
+        "/anime/12": {"data": {"id": "12", "type": "anime", "attributes": {}}},
+        "/anime/12/genres": empty_list,
+        "/anime/12/categories": empty_list,
+        "/anime/12/anime-productions": empty_list,
+        "/anime/12/mappings": empty_list,
+        "/anime/12/episodes@0": full_page,
+        "/anime/12/episodes@20": last_page,
+        "/anime/12/characters": empty_list,
+    }
+    cache, _ = _mock_kitsu_cache(routes, from_cache=False)
+
+    with patch.object(kitsu_fetcher.asyncio, "sleep", autospec=True) as sleep:
+        fetched = await KitsuFetcher(cache).fetch_page(
+            PageKey(
+                provider="kitsu", entity_type=EntityType.ENTITY_TYPE_ANIME, address="12"
+            )
+        )
+
+    episode_responses = [
+        response
+        for response in fetched.responses
+        if response.request_name.startswith("episodes_page_")
+    ]
+    assert [response.request_name for response in episode_responses] == [
+        "episodes_page_1",
+        "episodes_page_2",
+    ]
+    assert [json.loads(response.body) for response in episode_responses] == [
+        full_page,
+        last_page,
+    ]
+    sleep.assert_awaited_once_with(kitsu_fetcher._INTER_PAGE_SLEEP_S)
+
+
+@pytest.mark.asyncio
+async def test_kitsu_fetcher_server_error_raises_client_response_error() -> None:
+    cache, _ = _mock_kitsu_cache({}, failing_paths={"/episodes/103482"})
+
+    with pytest.raises(aiohttp.ClientResponseError) as raised:
+        await KitsuFetcher(cache).fetch_page(
+            PageKey(
+                provider="kitsu",
+                entity_type=EntityType.ENTITY_TYPE_EPISODE,
+                address="103482",
+            )
+        )
+
+    assert raised.value.status == 503
