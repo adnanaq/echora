@@ -15,12 +15,12 @@ use tonic::Status;
 use url::Url;
 
 use crate::anime_mapping::map_source_material_type;
-use crate::lookup_text::LookupText as _;
 use crate::service::shared_proto::v1::{
     AnimeRelationType, AnimeStatus, CompanyEntry, CompanyRole, PageKey as ProtoPageKey,
     RelatedAnimeList, RelatedSourceMaterial, RelatedSourceMaterialList, RelationClaim,
 };
 use crate::service::{map_key_error, parse_page_title};
+use postgres_db::LookupText as _;
 
 /// Collects a work's relations, claims, source material and companies for the save.
 ///

@@ -12,7 +12,6 @@ use uuid::Uuid;
 
 use crate::anime_mapping::parse_proto_timestamp;
 use crate::anime_relations_mapping::{build_page_source_from_url, parse_character_target_from_url};
-use crate::lookup_text::LookupText as _;
 use crate::service::parse_page_sources;
 use crate::service::postgres_service_proto::v1::SaveEpisodeRequest;
 use crate::service::shared_proto::v1::{
@@ -20,6 +19,7 @@ use crate::service::shared_proto::v1::{
     PageKey as ProtoPageKey, PageSource as ProtoPageSource,
 };
 use crate::service::{map_key_error, to_proto_episode_list_entry};
+use postgres_db::LookupText as _;
 
 /// Maps repeated `EpisodeReference` proto messages into [`EpisodeReferenceInput`]s.
 ///

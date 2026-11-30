@@ -16,6 +16,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use tracing::Level;
 use uuid::Uuid;
 
+use crate::LookupText as _;
 use crate::anime_details::{replace_anime_details, validate_anime_details};
 use crate::anime_relations::{replace_relations_and_graph, validate_relations_and_graph};
 use crate::anime_schedule_and_stats::{replace_schedule_and_stats, validate_schedule_and_stats};
@@ -744,21 +745,21 @@ async fn emit_anime_outbox_events(
         let prev_status = status_to_proto(prev_status_str)?;
         let curr_status = status_to_proto(&input.status)?;
         let notif_event_id = Uuid::now_v7();
-        let notif_payload = encode_status_changed_notification(
-            notif_event_id,
-            now,
-            input.anime_id,
-            &input.title,
-            prev_status,
-            curr_status,
-        );
+        let notification = AnimeStatusChangedNotification {
+            event_id: notif_event_id.to_string(),
+            saved_at: Some(to_proto_timestamp(now)),
+            anime_id: input.anime_id.to_string(),
+            anime_title: input.title.clone(),
+            previous_status: prev_status.into(),
+            current_status: curr_status.into(),
+        };
         insert_outbox_row(
             tx,
             notif_event_id,
             ANIME_STATUS_CHANGED_SUBJECT,
             input.anime_id,
             next_version,
-            &notif_payload,
+            &notification.encode_to_vec(),
             input.traceparent.as_deref(),
         )
         .await?;
@@ -901,20 +902,15 @@ pub(crate) async fn insert_catalogue_outbox_event(
 
 /// Converts stored `anime_status` lookup text into its proto enum value.
 ///
-/// The lookup text is the proto value's name without its `ANIME_STATUS_` prefix, such as
-/// `FINISHED` for `ANIME_STATUS_FINISHED`.
-///
 /// # Errors
 ///
-/// Returns an invalid-argument error for text that names no `AnimeStatus` value.
+/// Returns an invalid-argument error for text the lookup table does not list.
 fn status_to_proto(status: &str) -> Result<AnimeStatus, Error> {
-    AnimeStatus::from_str_name(&format!("ANIME_STATUS_{status}"))
-        .filter(|proto_status| *proto_status != AnimeStatus::Unspecified)
-        .ok_or_else(|| {
-            Error::invalid_argument(format!(
-                "stored anime_status {status:?} names no AnimeStatus value"
-            ))
-        })
+    AnimeStatus::find_by_lookup_text(status).ok_or_else(|| {
+        Error::invalid_argument(format!(
+            "stored anime_status {status:?} names no AnimeStatus value"
+        ))
+    })
 }
 
 /// Decompresses a stored gzip response body.
@@ -948,26 +944,6 @@ pub(crate) fn decompress_body(compressed: &[u8]) -> Result<Vec<u8>, Error> {
 #[must_use]
 pub fn to_proto_timestamp(timestamp: DateTime<Utc>) -> Timestamp {
     Timestamp::from(SystemTime::from(timestamp))
-}
-
-/// Encodes an `AnimeStatusChangedNotification` payload for an outbox row.
-fn encode_status_changed_notification(
-    event_id: Uuid,
-    saved_at: DateTime<Utc>,
-    anime_id: Uuid,
-    anime_title: &str,
-    previous_status: AnimeStatus,
-    current_status: AnimeStatus,
-) -> Vec<u8> {
-    AnimeStatusChangedNotification {
-        event_id: event_id.to_string(),
-        saved_at: Some(to_proto_timestamp(saved_at)),
-        anime_id: anime_id.to_string(),
-        anime_title: anime_title.to_owned(),
-        previous_status: previous_status.into(),
-        current_status: current_status.into(),
-    }
-    .encode_to_vec()
 }
 
 #[cfg(test)]
@@ -1170,19 +1146,18 @@ mod tests {
             STORED_CATALOGUE_EVENT
         );
 
-        let notification_bytes = encode_status_changed_notification(
-            Uuid::nil(),
-            saved_at,
-            Uuid::nil(),
-            "Monster",
-            AnimeStatus::Ongoing,
-            AnimeStatus::Finished,
+        let expected_notification = AnimeStatusChangedNotification {
+            event_id: "e".to_owned(),
+            saved_at: Some(to_proto_timestamp(saved_at)),
+            anime_id: "a".to_owned(),
+            anime_title: "Monster".to_owned(),
+            previous_status: AnimeStatus::Ongoing.into(),
+            current_status: AnimeStatus::Finished.into(),
+        };
+        assert_eq!(
+            expected_notification.encode_to_vec(),
+            STORED_STATUS_CHANGED_NOTIFICATION
         );
-        let decoded_notification =
-            AnimeStatusChangedNotification::decode(notification_bytes.as_slice()).unwrap();
-        assert_eq!(decoded_notification.anime_title, "Monster");
-        assert_eq!(decoded_notification.previous_status(), AnimeStatus::Ongoing);
-        assert_eq!(decoded_notification.current_status(), AnimeStatus::Finished);
         let stored_notification =
             AnimeStatusChangedNotification::decode(STORED_STATUS_CHANGED_NOTIFICATION.as_slice())
                 .unwrap();

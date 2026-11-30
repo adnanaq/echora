@@ -3,15 +3,15 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
+use chrono::{DateTime, NaiveDate, NaiveTime};
 use postgres_db::{
     AnimeBroadcastInput, AnimeContextualRankInput, AnimeExternalSourceInput, AnimeHiatusInput,
     AnimeScheduleAndStatsInput, AnimeStatisticsInput, AnimeStreamingSourceInput,
     AnimeThemeSongInput, AnimeTrailerInput, EpisodeRangeInput,
 };
-use prost_types::Timestamp;
 use tonic::Status;
 
+use crate::anime_mapping::parse_proto_timestamp;
 use crate::service::shared_proto::v1::{
     AnimeHiatus, Broadcast, ContextualRank, EpisodeRange, ExternalLink, Statistics, StreamingEntry,
     ThemeSong, TrailerEntry,
@@ -289,16 +289,18 @@ fn map_broadcast(broadcast: Broadcast) -> Result<AnimeBroadcastInput, Status> {
         sub_delay_days,
         dub_delay_days,
         premiere_jp: premiere_jp
-            .map(|proto_timestamp| timestamp_to_utc(proto_timestamp, "broadcast.premiere_jp"))
+            .map(|proto_timestamp| parse_proto_timestamp("broadcast.premiere_jp", proto_timestamp))
             .transpose()?,
         premiere_sub: premiere_sub
-            .map(|proto_timestamp| timestamp_to_utc(proto_timestamp, "broadcast.premiere_sub"))
+            .map(|proto_timestamp| parse_proto_timestamp("broadcast.premiere_sub", proto_timestamp))
             .transpose()?,
         premiere_dub: premiere_dub
-            .map(|proto_timestamp| timestamp_to_utc(proto_timestamp, "broadcast.premiere_dub"))
+            .map(|proto_timestamp| parse_proto_timestamp("broadcast.premiere_dub", proto_timestamp))
             .transpose()?,
         next_episode_at: next_episode_at
-            .map(|proto_timestamp| timestamp_to_utc(proto_timestamp, "broadcast.next_episode_at"))
+            .map(|proto_timestamp| {
+                parse_proto_timestamp("broadcast.next_episode_at", proto_timestamp)
+            })
             .transpose()?,
         next_episode_number,
     })
@@ -386,21 +388,10 @@ fn opt_i64_to_i32(value: Option<i64>, field_name: &str) -> Result<Option<i32>, S
         .transpose()
 }
 
-/// Converts a protobuf `Timestamp` into a UTC timestamp.
-///
-/// # Errors
-///
-/// Returns `INVALID_ARGUMENT` naming `field_name` when the time is out of range.
-fn timestamp_to_utc(proto_timestamp: Timestamp, field_name: &str) -> Result<DateTime<Utc>, Status> {
-    let nanos = u32::try_from(proto_timestamp.nanos)
-        .map_err(|_| Status::invalid_argument(format!("{field_name} has negative nanos")))?;
-    DateTime::<Utc>::from_timestamp(proto_timestamp.seconds, nanos)
-        .ok_or_else(|| Status::invalid_argument(format!("{field_name} is out of range")))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prost_types::Timestamp;
 
     #[test]
     fn build_schedule_and_stats_maps_all_extended_fields() {

@@ -3,7 +3,7 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono::Duration as ChronoDuration;
 use echora_domain::{KeyError, PageKey, Provider, build_proto_entity_type_choices};
 use opentelemetry::global;
 use opentelemetry::metrics::Gauge;
@@ -846,7 +846,8 @@ fn build_page_observation(
     let page_key = parse_page_key(
         page_key.ok_or_else(|| Status::invalid_argument("page.page_key must be provided"))?,
     )?;
-    let observed_at = parse_fetch_time(
+    let observed_at = parse_proto_timestamp(
+        "page.fetched_at",
         fetched_at.ok_or_else(|| Status::invalid_argument("page.fetched_at must be provided"))?,
     )?;
 
@@ -943,18 +944,6 @@ pub(crate) fn parse_page_url(source: &str) -> Result<Option<Url>, Status> {
     })
 }
 
-/// Converts the proto fetch time of a page into a UTC timestamp.
-///
-/// # Errors
-///
-/// Returns `INVALID_ARGUMENT` when the nanoseconds are negative or the time is out of range.
-fn parse_fetch_time(fetched_at: prost_types::Timestamp) -> Result<DateTime<Utc>, Status> {
-    let nanos = u32::try_from(fetched_at.nanos)
-        .map_err(|_| Status::invalid_argument("page.fetched_at.nanos is invalid"))?;
-    DateTime::<Utc>::from_timestamp(fetched_at.seconds, nanos)
-        .ok_or_else(|| Status::invalid_argument("page.fetched_at is out of range"))
-}
-
 /// Reads which providers' missing pages are marked dead without review.
 ///
 /// Each provider has the setting `DEAD_PAGE_REVIEW_<PROVIDER>`, such as `DEAD_PAGE_REVIEW_MAL`.
@@ -983,6 +972,7 @@ pub fn read_providers_without_review(
 
 #[cfg(test)]
 mod tests {
+    use chrono::Utc;
     use std::collections::HashMap;
 
     use tonic::metadata::MetadataValue;
