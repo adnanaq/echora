@@ -70,13 +70,16 @@ jobs:
             --path protos/shared_proto/v1/merge.proto \
             --path protos/events/v1/events.proto
 
+      # The two scripts below need only grpcio-tools and the proto and model packages (see
+      # scripts/BUILD), so the cache stays small. Its key names what it holds, so an older
+      # cache built with every library's packages is never restored into it.
       - name: Restore Pants cache
         uses: actions/cache@v5
         with:
           path: ~/.cache/pants
-          key: ${{ runner.os }}-pants-${{ hashFiles('pants.toml', 'pyproject.toml', 'uv.lock') }}
+          key: ${{ runner.os }}-pants-proto-scripts-${{ hashFiles('pants.toml', 'pyproject.toml', 'uv.lock', 'scripts/BUILD') }}
           restore-keys: |
-            ${{ runner.os }}-pants-
+            ${{ runner.os }}-pants-proto-scripts-
 
       - name: Regenerate protobuf stubs
         run: ./pants run scripts/generate-proto.py

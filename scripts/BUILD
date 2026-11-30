@@ -9,8 +9,13 @@ python_sources(
         "//libs/work_matching/src/work_matching",
         "//:reqs0#grpcio-tools",
     ],
+    # The proto scripts take only what they import, so CI runs them without the ML libraries.
     overrides={
-        "generate-proto.py": {"run_goal_use_sandbox": False},
+        "generate-proto.py": {
+            "run_goal_use_sandbox": False,
+            "dependencies": ["//:reqs0#grpcio-tools"],
+        },
+        "check_anime_model_proto_contract.py": {"dependencies": []},
         "reindex_anime_database.py": {"run_goal_use_sandbox": False},
     },
 )
