@@ -159,7 +159,9 @@ pub fn init_telemetry(
 ///
 /// The client writes every connection change as a plain `INFO` line, whatever else is set up.
 /// `event_bus` logs the same changes as named, structured events at their real level, so the
-/// client's own lines are kept only from `WARN` up.
+/// client's own lines are kept only from `WARN` up. The client's `ERROR` lines stay, because
+/// they hold the detail of a failed connect attempt, such as an authorization violation, while
+/// the event `event_bus` receives names only the kind of failure.
 const ASYNC_NATS_TARGET: &str = "async_nats";
 
 /// Builds the log filter for `level`, keeping the `async-nats` client at `WARN` or quieter.

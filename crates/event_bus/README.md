@@ -26,7 +26,7 @@ The messages are generated from `protos/events/v1/events.proto` in `echora_proto
 | `ANIME_DLQ` | The max-delivery and terminated advisories of `ANIME_EVENTS` consumers | File | 30 days | |
 | `NOTIFICATION_EVENTS` | `notification.>` | File | 3 days | Duplicate window 1 hour, per-message TTL allowed |
 
-- **The code is the only source of the settings.** Every setup sends each stream's full definition, so a setting changed by hand on the server is put back at the next setup. The replica count is part of the definition and comes from the service's `NATS_STREAM_REPLICAS` setting: 1 for a single server, 3 for the production cluster.
+- **The code is the only source of the settings.** Every setup sends each stream's full definition, so a setting changed by hand on the server is put back at the next setup. The replica count is part of the definition and comes from the service's `NATS_STREAM_REPLICAS` setting: 1 for a single server, 3 for the production cluster. The stream functions take it as a `StreamReplicas`, which can only hold a count JetStream allows (1 to 5), so a caller that skips the setting cannot send JetStream a count out of range.
 - **Duplicate window.** The outbox relay sends a row again only after its 30-second claim runs out, so 10 minutes covers a relay restart. JetStream keeps every message ID of the window in memory, so a longer window costs memory during a seed load for no gain.
 - **Dead letters.** JetStream has no dead-letter queue of its own. It sends an advisory when a consumer gives up on a message or terminates it, and `ANIME_DLQ` keeps those advisories longer than `ANIME_EVENTS` keeps the messages they name.
 - **Settings JetStream refuses.** A stored stream with another storage type cannot be updated. `StreamSetupError::is_refused` tells this apart from a timeout, the failure is logged as an error naming the stream, and the stream must be deleted by hand. The `NatsEventStreamMissing` alert fires while a stream stays missing.
@@ -39,11 +39,11 @@ The messages are generated from `protos/events/v1/events.proto` in `echora_proto
 
 Each setup retries until JetStream accepts every stream. A failure that can pass on its own, such as a timeout while NATS is down, is logged as a warning with the message `JetStream stream setup failed`. A refusal is logged as an error with the message `JetStream refused stream`. Every log line names the stream in `stream.name`.
 
-Each change of the connection is logged as a structured event at its own level, such as a warning `lost the NATS connection, reconnecting`. The `async-nats` client also logs every change as a plain `INFO` line, so `common`'s log filter keeps the `async_nats` target at `WARN` or quieter.
+Each change of the connection is logged as a structured event at its own level, such as a warning `lost the NATS connection, reconnecting`. The `async-nats` client also logs every change as a plain `INFO` line, so `common`'s log filter keeps the `async_nats` target at `WARN` or quieter. The client's `ERROR` lines stay. They give the detail of each failed connect attempt, such as `expected INFO, got nothing` while NATS restarts or an authorization violation, and `event_bus`'s own warning names only the kind of failure. An ordinary NATS restart therefore logs a few `ERROR` lines from `async_nats::connector`.
 
 ## Errors
 
-Connecting and stream setup fail in different ways, so each has its own error type. `ConnectError` names the refused URL. `StreamSetupError` names the `EventStream` that was not set up, and `is_refused` says whether JetStream answered and refused it.
+Connecting, stream setup and the replica count fail in different ways, so each has its own error type. `ConnectError` names the refused URL. `InvalidStreamReplicasError` names a replica count outside 1 to 5. `StreamSetupError` names the `EventStream` that was not set up, and `is_refused` says whether JetStream answered and refused it.
 
 ## Tests
 
