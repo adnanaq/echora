@@ -259,17 +259,19 @@ async def test_kitsu_fetcher_reports_not_found_for_missing_character() -> None:
 
 
 @pytest.mark.asyncio
-async def test_kitsu_fetcher_episode_page_stores_main_with_included_work(
-    original_datadir,
-) -> None:
-    saved_episode = json.loads(
-        (
-            original_datadir.parent
-            / "test_kitsu_mapper"
-            / "kitsu_episode_103482_with_media.json"
-        ).read_text(encoding="utf-8")
-    )
-    cache, calls = _mock_kitsu_cache({"/episodes/103482": saved_episode})
+async def test_kitsu_fetcher_episode_page_stores_main_with_included_work() -> None:
+    episode_record = {
+        "data": {
+            "id": "103482",
+            "type": "episodes",
+            "attributes": {"number": 1, "canonicalTitle": "I'm Luffy!"},
+            "relationships": {"media": {"data": {"id": "12", "type": "anime"}}},
+        },
+        "included": [
+            {"id": "12", "type": "anime", "attributes": {"slug": "one-piece"}}
+        ],
+    }
+    cache, calls = _mock_kitsu_cache({"/episodes/103482": episode_record})
 
     fetched = await KitsuFetcher(cache).fetch_page(
         PageKey(
@@ -283,7 +285,7 @@ async def test_kitsu_fetcher_episode_page_stores_main_with_included_work(
     assert fetched.is_not_found is False
     assert [response.request_name for response in fetched.responses] == ["main"]
     assert fetched.responses[0].content_type == "application/vnd.api+json"
-    assert json.loads(fetched.responses[0].body) == saved_episode
+    assert json.loads(fetched.responses[0].body) == episode_record
     assert [(call["url"], call["params"]) for call in calls] == [
         (f"{_KITSU_API}/episodes/103482", {"include": "media"})
     ]
