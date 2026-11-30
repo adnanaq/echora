@@ -171,8 +171,8 @@ impl fmt::Display for EventStream {
 
 /// Creates every stream that is missing and updates every stream whose settings differ.
 ///
-/// Each stream keeps `replicas` copies, and a single server accepts only one. Running it again changes nothing, since JetStream accepts
-/// an update that matches the stored settings.
+/// Each stream keeps `replicas` copies, and a single server accepts only one. Running it
+/// again changes nothing, since JetStream accepts an update that matches the stored settings.
 ///
 /// # Errors
 ///
@@ -186,7 +186,8 @@ impl fmt::Display for EventStream {
 /// # #[tokio::main(flavor = "current_thread")]
 /// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
 /// let event_bus = event_bus::EventBus::connect("nats://localhost:4222", "docs").await?;
-/// event_bus::ensure_streams(event_bus.jetstream(), event_bus::StreamReplicas::SINGLE_SERVER).await?;
+/// let replicas = event_bus::StreamReplicas::SINGLE_SERVER;
+/// event_bus::ensure_streams(event_bus.jetstream(), replicas).await?;
 /// # Ok(())
 /// # }
 /// ```
@@ -225,7 +226,8 @@ pub async fn ensure_streams(
 ///
 /// let event_bus = event_bus::EventBus::connect("nats://localhost:4222", "docs").await?;
 /// let replicas = event_bus::StreamReplicas::SINGLE_SERVER;
-/// event_bus::ensure_streams_until_ready(event_bus.jetstream(), replicas, Duration::from_secs(5)).await;
+/// let retry_wait = Duration::from_secs(5);
+/// event_bus::ensure_streams_until_ready(event_bus.jetstream(), replicas, retry_wait).await;
 /// # Ok(())
 /// # }
 /// ```

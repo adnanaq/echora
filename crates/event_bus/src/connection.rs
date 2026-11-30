@@ -54,7 +54,8 @@ impl EventBus {
     /// ```no_run
     /// # #[tokio::main(flavor = "current_thread")]
     /// # async fn main() -> Result<(), event_bus::ConnectError> {
-    /// let event_bus = event_bus::EventBus::connect("nats://localhost:4222", "postgres-service").await?;
+    /// let event_bus =
+    ///     event_bus::EventBus::connect("nats://localhost:4222", "postgres-service").await?;
     /// let stream_names = event_bus.jetstream().stream_names();
     /// # Ok(())
     /// # }

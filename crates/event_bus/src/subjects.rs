@@ -26,7 +26,10 @@ pub const NOTIFICATION_SUBJECTS: [&str; 2] = [ANIME_STATUS_CHANGED_SUBJECT, EPIS
 /// use echora_domain::EntityType;
 /// use event_bus::{CatalogueChange, catalogue_subject};
 ///
-/// assert_eq!(catalogue_subject(EntityType::Character, CatalogueChange::Updated), "character.updated");
+/// assert_eq!(
+///     catalogue_subject(EntityType::Character, CatalogueChange::Updated),
+///     "character.updated"
+/// );
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CatalogueChange {
