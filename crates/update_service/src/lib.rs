@@ -39,15 +39,14 @@ use futures::future::join_all;
 pub use grpc_clients::{
     FETCH_ERROR_METADATA_KEY, FETCH_ERROR_PROVIDER_BLOCKED, GrpcCatalogueAdapter,
     MAX_GRPC_MESSAGE_BYTES, TemporalWorkflowStarter, build_enrichment_client,
-    build_postgres_client, enrichment_service_proto, map_grpc_status, postgres_service_proto,
-    shared_proto,
+    build_postgres_client, map_grpc_status, map_workflow_start_error,
+    map_workflow_update_with_start_error,
 };
 use temporal_workflows::{
-    DEFAULT_MERGE_COALESCE_WAIT_SECONDS, DEFAULT_MERGE_FIRST_WAIT_MINUTES, DEFAULT_MERGE_VERSION,
-    DEFAULT_REFRESH_AFTER_DAYS, DEFAULT_TEMPORAL_NAMESPACE, PAGE_FETCH_PROVIDERS,
-    REFRESH_TRIGGER_SEARCH_ATTRIBUTE, RefreshSettings, UPDATE_SERVICE_TASK_QUEUE,
-    UpdateServicePorts, UpdateServiceWorkerConfig, WorkerQueueSpec,
-    build_update_service_worker_options,
+    DEFAULT_MERGE_FIRST_WAIT_MINUTES, DEFAULT_MERGE_VERSION, DEFAULT_REFRESH_AFTER_DAYS,
+    DEFAULT_TEMPORAL_NAMESPACE, PAGE_FETCH_PROVIDERS, REFRESH_TRIGGER_SEARCH_ATTRIBUTE,
+    RefreshSettings, UPDATE_SERVICE_TASK_QUEUE, UpdateServicePorts, UpdateServiceWorkerConfig,
+    WorkerQueueSpec, build_update_service_worker_options,
 };
 use temporalio_client::tonic::{Code, Request};
 use temporalio_client::{Client, ClientOptions, ConnectionOptions};
@@ -80,6 +79,9 @@ const DEFAULT_ENRICHMENT_SERVICE_ADDRESS: &str = "http://localhost:8002";
 /// Leaves 10 seconds of headroom inside Docker/Kubernetes' standard 30-second stop timeout
 /// so cancelled `refresh_page` activities unwind cleanly before `SIGKILL`.
 const DEFAULT_GRACEFUL_SHUTDOWN_SECONDS: u64 = 20;
+
+/// Seconds in one minute, used to convert `MERGE_FIRST_WAIT_MINUTES` into seconds.
+const SECONDS_PER_MINUTE: u64 = 60;
 
 /// Interval at which Temporal Core pushes OTLP metrics to the collector.
 ///
@@ -270,14 +272,20 @@ impl UpdateServiceSettings {
     }
 
     /// Returns the worker refresh policy settings passed into Update Service activities.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `refresh_after_days < 1` or `merge_version < 1` (impossible for instances
+    /// loaded through [`Self::from_env`] or [`Self::from_vars`]).
     #[must_use]
-    pub const fn refresh_settings(&self) -> RefreshSettings {
-        RefreshSettings::new(
-            self.refresh_after_days,
-            self.merge_version,
-            self.merge_first_wait_minutes.saturating_mul(60),
-            DEFAULT_MERGE_COALESCE_WAIT_SECONDS,
-        )
+    pub fn refresh_settings(&self) -> RefreshSettings {
+        RefreshSettings::new()
+            .with_refresh_after_days(self.refresh_after_days)
+            .with_merge_version(self.merge_version)
+            .with_merge_first_wait_seconds(
+                self.merge_first_wait_minutes
+                    .saturating_mul(SECONDS_PER_MINUTE),
+            )
     }
 }
 

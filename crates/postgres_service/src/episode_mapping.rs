@@ -12,13 +12,14 @@ use uuid::Uuid;
 
 use crate::anime_mapping::parse_proto_timestamp;
 use crate::anime_relations_mapping::{build_page_source_from_url, parse_character_target_from_url};
-use crate::service::parse_page_sources;
 use crate::service::postgres_service_proto::v1::SaveEpisodeRequest;
 use crate::service::shared_proto::v1::{
     CharacterRole, Episode, EpisodeCharacter, EpisodeListEntry, EpisodeReference,
     PageKey as ProtoPageKey, PageSource as ProtoPageSource,
 };
-use crate::service::{map_key_error, to_proto_episode_list_entry};
+use crate::service::{
+    map_key_error, parse_page_sources, to_proto_episode_list_entry, validate_merge_version,
+};
 use postgres_db::LookupText as _;
 
 /// Maps repeated `EpisodeReference` proto messages into [`EpisodeReferenceInput`]s.
@@ -137,8 +138,9 @@ pub fn to_proto_episode_reference(known_episode: EpisodeReferenceInput) -> Episo
 ///
 /// # Errors
 ///
-/// Returns [`Status::invalid_argument`] if `episode_id` is not a valid UUID, the episode is
-/// missing, an enum or timestamp is invalid, or a page source has no valid page key.
+/// Returns [`Status::invalid_argument`] if `episode_id` is not a valid UUID, `merge_version`
+/// is not positive, the episode is missing, an enum or timestamp is invalid, or a page source
+/// has no valid page key.
 pub fn build_save_episode_input(
     request: SaveEpisodeRequest,
     traceparent: Option<String>,
@@ -152,6 +154,7 @@ pub fn build_save_episode_input(
     } = request;
     let episode_id = Uuid::parse_str(&episode_id_text)
         .map_err(|err| Status::invalid_argument(format!("invalid episode_id UUID: {err}")))?;
+    let merge_version = validate_merge_version(merge_version)?;
     let episode = episode.ok_or_else(|| Status::invalid_argument("episode must be provided"))?;
     let page_sources = parse_page_sources(page_sources)?;
 
@@ -485,6 +488,11 @@ mod tests {
             |reference| reference.episode_id = "not-a-uuid".to_owned(),
             |reference| first_page_key(reference).provider = "not_a_provider".to_owned(),
             |reference| first_page_key(reference).entity_type = EntityType::Anime as i32,
+            |reference| {
+                let page_key = first_page_key(reference);
+                page_key.entity_type = EntityType::Anime as i32;
+                page_key.address = "21".to_owned();
+            },
             |reference| first_page_key(reference).address = "not-numeric".to_owned(),
             |reference| reference.page_sources[0].page_key = None,
             |reference| reference.list_entries[0].provider = "not_a_provider".to_owned(),
@@ -574,6 +582,25 @@ mod tests {
         )
         .expect_err("a request without an episode is refused");
         assert_eq!(missing_episode_status.code(), Code::InvalidArgument);
+
+        for invalid_version in [0, -1] {
+            let status = build_save_episode_input(
+                SaveEpisodeRequest {
+                    episode_id: Uuid::now_v7().to_string(),
+                    expected_version: 1,
+                    episode: Some(Episode {
+                        episode_number: 1,
+                        title: "Placeholder".to_owned(),
+                        ..Episode::default()
+                    }),
+                    merge_version: invalid_version,
+                    page_sources: Vec::new(),
+                },
+                None,
+            )
+            .expect_err("non-positive merge_version must be refused");
+            assert_eq!(status.code(), Code::InvalidArgument);
+        }
     }
 
     #[test]

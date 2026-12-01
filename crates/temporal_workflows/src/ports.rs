@@ -6,22 +6,22 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use echora_domain::{KeyError, PageKey};
+use echora_domain::{EntityType, KeyError, PageKey};
 use futures::future::BoxFuture;
 use temporalio_sdk::ApplicationFailure;
 use temporalio_sdk::activities::ActivityError;
 use uuid::Uuid;
 
-use crate::refresh_anime_types::{
-    EntityPages, MergeAnimeOutput, RefreshOutcome, RefreshPageOutput, StartEntityWorkflowsInput,
+use crate::refresh_types::{
+    EntityPages, MergeEntityOutput, RefreshOutcome, RefreshPageOutput, StartEntityWorkflowsInput,
 };
 
-/// Result of one `LoadAnime` -> `MergeAnime` -> `SaveAnime` attempt.
+/// Result of one `Load*` -> `Merge*` -> `Save*` attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MergeAttemptOutcome {
     /// Merge and save succeeded (or no fields changed).
-    Saved(MergeAnimeOutput),
-    /// `SaveAnime` returned `ABORTED` due to an optimistic concurrency conflict.
+    Saved(MergeEntityOutput),
+    /// `Save*` returned `ABORTED` due to an optimistic concurrency conflict.
     VersionConflict(String),
 }
 
@@ -143,6 +143,10 @@ impl PortError {
     }
 
     /// Converts this error into an [`ActivityError`] preserving its retry classification.
+    ///
+    /// Prefer this over `?` in activities: Temporal's blanket `From<E: Into<anyhow::Error>>`
+    /// implementation for [`ActivityError`] turns arbitrary `StdError` types into retryable
+    /// failures, dropping non-retryable and provider-blocked classifications.
     #[must_use]
     pub fn into_activity_error(self) -> ActivityError {
         ActivityError::application(ApplicationFailure::from(self))
@@ -205,7 +209,11 @@ pub trait CatalogueDataPort: Send + Sync {
     ///
     /// Returns a non-retryable [`PortError`] if the entity does not exist or its stored
     /// page metadata cannot be decoded, or a retryable [`PortError`] on transient RPC errors.
-    fn list_entity_pages(&self, anime_id: Uuid) -> BoxFuture<'_, Result<EntityPages, PortError>>;
+    fn list_entity_pages(
+        &self,
+        entity_type: EntityType,
+        entity_id: Uuid,
+    ) -> BoxFuture<'_, Result<EntityPages, PortError>>;
 
     /// Fetches a page via `EnrichmentService.FetchPage` and stores it via `PostgresService.StorePage`.
     ///
@@ -232,15 +240,16 @@ pub trait CatalogueDataPort: Send + Sync {
         failed_at: SystemTime,
     ) -> BoxFuture<'_, Result<(), PortError>>;
 
-    /// Runs one `LoadAnime` -> `MergeAnime` -> `SaveAnime` attempt.
+    /// Runs one `Load*` -> `Merge*` -> `Save*` attempt for `entity_type`.
     ///
     /// # Errors
     ///
     /// Returns a non-retryable [`PortError`] on permanent validation or missing-entity errors,
     /// or a retryable [`PortError`] on transient `PostgresService` or `EnrichmentService` errors.
-    fn merge_anime_attempt(
+    fn merge_entity_attempt(
         &self,
-        anime_id: Uuid,
+        entity_type: EntityType,
+        entity_id: Uuid,
         merge_version: i32,
     ) -> BoxFuture<'_, Result<MergeAttemptOutcome, PortError>>;
 
@@ -252,7 +261,8 @@ pub trait CatalogueDataPort: Send + Sync {
     /// invalid, or a retryable [`PortError`] on transient `PostgresService` failures.
     fn record_refresh(
         &self,
-        anime_id: Uuid,
+        entity_type: EntityType,
+        entity_id: Uuid,
         outcome: RefreshOutcome,
         refresh_after_days: i64,
     ) -> BoxFuture<'_, Result<(), PortError>>;
@@ -260,7 +270,7 @@ pub trait CatalogueDataPort: Send + Sync {
 
 /// Port wrapping top-level Temporal workflow starts with `USE_EXISTING` conflict policy.
 pub trait WorkflowStarterPort: Send + Sync {
-    /// Starts `RefreshEpisodeWorkflow` and/or `WriteSynopsisWorkflow` as top-level workflows.
+    /// Starts top-level episode, character, and synopsis workflows with `USE_EXISTING`.
     ///
     /// # Errors
     ///
@@ -334,7 +344,11 @@ fn not_configured<T: Send + 'static>(
 
 #[cfg(feature = "test-util")]
 impl CatalogueDataPort for NoopPort {
-    fn list_entity_pages(&self, _anime_id: Uuid) -> BoxFuture<'_, Result<EntityPages, PortError>> {
+    fn list_entity_pages(
+        &self,
+        _entity_type: EntityType,
+        _entity_id: Uuid,
+    ) -> BoxFuture<'_, Result<EntityPages, PortError>> {
         not_configured("CatalogueDataPort")
     }
 
@@ -354,9 +368,10 @@ impl CatalogueDataPort for NoopPort {
         not_configured("CatalogueDataPort")
     }
 
-    fn merge_anime_attempt(
+    fn merge_entity_attempt(
         &self,
-        _anime_id: Uuid,
+        _entity_type: EntityType,
+        _entity_id: Uuid,
         _merge_version: i32,
     ) -> BoxFuture<'_, Result<MergeAttemptOutcome, PortError>> {
         not_configured("CatalogueDataPort")
@@ -364,7 +379,8 @@ impl CatalogueDataPort for NoopPort {
 
     fn record_refresh(
         &self,
-        _anime_id: Uuid,
+        _entity_type: EntityType,
+        _entity_id: Uuid,
         _outcome: RefreshOutcome,
         _refresh_after_days: i64,
     ) -> BoxFuture<'_, Result<(), PortError>> {

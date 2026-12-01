@@ -22,13 +22,14 @@
 
 mod activities;
 mod ports;
-mod refresh_anime_types;
-mod refresh_anime_workflow;
+mod refresh_entity_workflows;
+mod refresh_types;
+mod refresh_workflow;
 
 use std::fmt;
 use std::time::Duration;
 
-use echora_domain::Provider;
+use echora_domain::{EntityType, Provider};
 use temporalio_common::worker::{
     VersioningBehavior, WorkerDeploymentOptions, WorkerDeploymentVersion,
 };
@@ -45,17 +46,22 @@ pub use ports::{
     CatalogueDataPort, MergeAttemptOutcome, PortError, UpdateServicePorts, WorkflowStarterPort,
 };
 #[doc(inline)]
-pub use refresh_anime_types::{
-    DEFAULT_MERGE_COALESCE_WAIT_SECONDS, DEFAULT_MERGE_FIRST_WAIT_MINUTES, DEFAULT_MERGE_VERSION,
-    DEFAULT_REFRESH_AFTER_DAYS, EntityPageSummary, EntityPages, FetchRequestedSignal,
-    ListEntityPagesOutput, MAX_PAGE_RETRY_BACKOFF_HOURS, MergeAnimeOutput, ParseTriggerError,
-    RecordRefreshInput, RefreshAnimeInput, RefreshAnimeOutcome, RefreshOutcome, RefreshPageInput,
-    RefreshPageOutput, RefreshSettings, RefreshTrigger, SECONDS_PER_DAY, StartEntityWorkflowsInput,
-    build_refresh_anime_workflow_id, build_refresh_episode_workflow_id,
-    build_write_synopsis_workflow_id,
+pub use refresh_entity_workflows::{RefreshCharacterWorkflow, RefreshEpisodeWorkflow};
+#[doc(inline)]
+pub use refresh_types::{
+    CharacterFetchTarget, DEFAULT_MERGE_COALESCE_WAIT_SECONDS, DEFAULT_MERGE_FIRST_WAIT_MINUTES,
+    DEFAULT_MERGE_VERSION, DEFAULT_REFRESH_AFTER_DAYS, EntityPageSummary, EntityPages,
+    FetchRequestedUpdate, InvalidRefreshSettingsError, ListEntityPagesInput, ListEntityPagesOutput,
+    MAX_PAGE_RETRY_BACKOFF_HOURS, MAX_PRIORITY_KEY, MIN_PRIORITY_KEY, MergeEntityOutput,
+    ParseTriggerError, RecordRefreshInput, RefreshAnimeInput, RefreshAnimeOutcome,
+    RefreshEntityInput, RefreshEntityOutcome, RefreshOutcome, RefreshPageInput, RefreshPageOutput,
+    RefreshSettings, RefreshTrigger, SECONDS_PER_DAY, StartEntityWorkflowsInput,
+    SynopsisWorkflowInput, WriteSynopsisWorkflow, build_refresh_anime_workflow_id,
+    build_refresh_character_workflow_id, build_refresh_entity_workflow_id,
+    build_refresh_episode_workflow_id, build_write_synopsis_workflow_id, encode_workflow_input,
 };
 #[doc(inline)]
-pub use refresh_anime_workflow::{
+pub use refresh_workflow::{
     RefreshAnimeWorkflow, build_priority, compute_page_backoff_seconds,
     find_providers_without_page_fetcher, is_page_due, matches_fetch_request, merge_priority,
     select_pages_to_refresh,
@@ -96,20 +102,35 @@ pub const PAGE_FETCH_PROVIDERS: [Provider; 8] = [
     Provider::Syoboi,
 ];
 
-/// Returns whether the enrichment service fetches pages of `provider`.
+/// Returns whether the enrichment service fetches pages for `(provider, entity_type)`.
+///
+/// Mirrors `supported_entity_types` on each fetcher in `libs/enrichment/src/enrichment/sources/`:
+/// - `mal`, `kitsu`: anime, episode, character
+/// - `anidb`, `anilist`, `anime_planet`, `anisearch`: anime, character
+/// - `animeschedule`, `syoboi`: anime
+/// - `ann`, `livechart`, `simkl`, `animecountdown`: none
 ///
 /// # Examples
 ///
 /// ```
-/// use echora_domain::Provider;
+/// use echora_domain::{EntityType, Provider};
 /// use temporal_workflows::has_page_fetcher;
 ///
-/// assert!(has_page_fetcher(Provider::Mal));
-/// assert!(!has_page_fetcher(Provider::Ann));
+/// assert!(has_page_fetcher(Provider::Mal, EntityType::Episode));
+/// assert!(!has_page_fetcher(Provider::AniDb, EntityType::Episode));
+/// assert!(has_page_fetcher(Provider::AniDb, EntityType::Anime));
+/// assert!(!has_page_fetcher(Provider::Ann, EntityType::Anime));
 /// ```
 #[must_use]
-pub fn has_page_fetcher(provider: Provider) -> bool {
-    PAGE_FETCH_PROVIDERS.contains(&provider)
+pub const fn has_page_fetcher(provider: Provider, entity_type: EntityType) -> bool {
+    match provider {
+        Provider::Mal | Provider::Kitsu => true,
+        Provider::AniDb | Provider::AniList | Provider::AnimePlanet | Provider::AniSearch => {
+            matches!(entity_type, EntityType::Anime | EntityType::Character)
+        }
+        Provider::AnimeSchedule | Provider::Syoboi => matches!(entity_type, EntityType::Anime),
+        Provider::Ann | Provider::LiveChart | Provider::Simkl | Provider::AnimeCountdown => false,
+    }
 }
 
 /// Task queue a worker polls, which decides what the worker registers.
@@ -226,10 +247,11 @@ pub fn build_worker_options(
 
 /// Builds `WorkerOptions` registering Update Service workflows and activities for `queue_spec`.
 ///
-/// `UpdateService` registers [`RefreshAnimeWorkflow`] and [`UpdateServiceActivities`];
-/// `Provider(_)` registers [`ProviderActivities`]; `AgentService` leaves registration empty
-/// because `agent_service` owns that queue. Setting `graceful_shutdown_period` causes the SDK
-/// to cancel in-flight activities after that duration during worker drain.
+/// `UpdateService` registers [`RefreshAnimeWorkflow`], [`RefreshEpisodeWorkflow`],
+/// [`RefreshCharacterWorkflow`], and [`UpdateServiceActivities`]; `Provider(_)` registers
+/// [`ProviderActivities`]; `AgentService` leaves registration empty because `agent_service`
+/// owns that queue. Setting `graceful_shutdown_period` causes the SDK to cancel in-flight
+/// activities after that duration during worker drain.
 ///
 /// # Errors
 ///
@@ -275,12 +297,15 @@ pub fn build_update_service_worker_options(
     .maybe_graceful_shutdown_period(config.graceful_shutdown_period);
 
     let builder = match queue_spec {
-        WorkerQueueSpec::UpdateService => builder
-            .register_activities(UpdateServiceActivities::with_settings(
+        WorkerQueueSpec::UpdateService => {
+            let builder = builder.register_activities(UpdateServiceActivities::with_settings(
                 config.ports.clone(),
                 config.refresh_settings,
-            ))
-            .register_workflow::<RefreshAnimeWorkflow>()?,
+            ));
+            let builder = builder.register_workflow::<RefreshAnimeWorkflow>()?;
+            let builder = builder.register_workflow::<RefreshEpisodeWorkflow>()?;
+            builder.register_workflow::<RefreshCharacterWorkflow>()?
+        }
         WorkerQueueSpec::Provider(_) => {
             builder.register_activities(ProviderActivities::new(config.ports.clone()))
         }
@@ -291,11 +316,11 @@ pub fn build_update_service_worker_options(
 }
 
 #[cfg(feature = "spike")]
-#[allow(
+#[expect(
     missing_docs,
     reason = "temporalio_macros generates undocumented associated constants"
 )]
-#[allow(
+#[expect(
     clippy::unused_async_trait_impl,
     reason = "temporalio_macros copies each async #[activity] into a generated trait impl"
 )]
@@ -430,6 +455,20 @@ mod spike {
 #[cfg(feature = "spike")]
 #[doc(inline)]
 pub use spike::{SpikeActivities, SpikeInput, SpikeWorkflow, build_spike_worker_options};
+
+// Compile-time check ensuring primary public types stay Send + Sync across async tasks.
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<UpdateServicePorts>();
+    assert_send_sync::<UpdateServiceActivities>();
+    assert_send_sync::<ProviderActivities>();
+    assert_send_sync::<PortError>();
+    assert_send_sync::<ParseTriggerError>();
+    assert_send_sync::<InvalidRefreshSettingsError>();
+    assert_send_sync::<RefreshSettings>();
+    assert_send_sync::<WorkerQueueSpec>();
+    assert_send_sync::<UpdateServiceWorkerConfig>();
+};
 
 #[cfg(feature = "test-util")]
 pub mod testing {

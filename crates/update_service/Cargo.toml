@@ -19,7 +19,6 @@ mimalloc.workspace = true
 opentelemetry.workspace = true
 prost.workspace = true
 prost-types.workspace = true
-serde.workspace = true
 temporal_workflows.workspace = true
 # tls-ring gives the client a TLS provider, which TEMPORAL_API_KEY and TEMPORAL_TLS need.
 temporalio-client = { workspace = true, features = ["envconfig", "tls-ring"] }
