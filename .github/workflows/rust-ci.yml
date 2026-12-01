@@ -68,6 +68,12 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
+      # A service container cannot pass the -js flag JetStream needs, so NATS starts here.
+      - name: Start NATS with JetStream
+        run: |
+          docker run -d --name nats -p 4222:4222 -p 8222:8222 nats:2.15.3-alpine -js -m 8222
+          timeout 30 sh -c 'until curl -sf "http://localhost:8222/healthz?js-enabled-only=true"; do sleep 1; done'
+
       - name: Check formatting
         run: cargo fmt --all -- --check
 
@@ -82,6 +88,7 @@ jobs:
         env:
           SQLX_OFFLINE: "true"
           DATABASE_URL: postgres://echora:echora_ci_password@localhost:5432/echora
+          NATS_TEST_URL: nats://localhost:4222
         run: |
           cargo llvm-cov clean --workspace
           cargo llvm-cov --workspace --locked --no-report

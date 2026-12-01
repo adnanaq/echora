@@ -30,11 +30,15 @@ _VOICE_CONCURRENCY = 5
 
 
 class KitsuFetcher(PageFetcher):
-    """Fetches raw Kitsu JSON:API responses for anime and character pages."""
+    """Fetches raw Kitsu JSON:API responses for anime, character and episode pages."""
 
     provider: ClassVar[str] = "kitsu"
     supported_entity_types: ClassVar[frozenset[EntityType]] = frozenset(
-        {EntityType.ENTITY_TYPE_ANIME, EntityType.ENTITY_TYPE_CHARACTER}
+        {
+            EntityType.ENTITY_TYPE_ANIME,
+            EntityType.ENTITY_TYPE_CHARACTER,
+            EntityType.ENTITY_TYPE_EPISODE,
+        }
     )
 
     def __init__(self, cache: HTTPCacheManager) -> None:
@@ -52,21 +56,36 @@ class KitsuFetcher(PageFetcher):
         *,
         max_age: timedelta | None = None,
     ) -> FetchedPage:
-        """Fetch raw JSON:API responses for a Kitsu anime or character page.
+        """Fetch raw JSON:API responses for a Kitsu anime, character or episode page.
 
         Args:
-            page_key: Kitsu PageKey with a numeric or slug address.
+            page_key: Kitsu PageKey. An anime or character address is a numeric ID
+                or a slug, and an episode address is its numeric Kitsu episode ID.
             max_age: Optional cache freshness bound; zero forces a live fetch.
 
         Returns:
             FetchedPage holding raw PageResponse objects or not-found status.
+
+        Raises:
+            ValueError: If the page key is not a Kitsu anime, character or episode
+                key, or an episode address is not numeric.
         """
-        validate_page_key(page_key, self.provider, self.supported_entity_types)
+        is_episode = page_key.entity_type == EntityType.ENTITY_TYPE_EPISODE
+        validate_page_key(
+            page_key,
+            self.provider,
+            self.supported_entity_types,
+            numeric_address=is_episode,
+        )
         async with self._cache.get_aiohttp_session(
             "kitsu", timeout=aiohttp.ClientTimeout(total=30)
         ) as session:
             if page_key.entity_type == EntityType.ENTITY_TYPE_ANIME:
                 return await self._fetch_anime_page(
+                    page_key, max_age=max_age, session=session
+                )
+            if is_episode:
+                return await self._fetch_episode_page(
                     page_key, max_age=max_age, session=session
                 )
             return await self._fetch_character_page(
@@ -130,12 +149,10 @@ class KitsuFetcher(PageFetcher):
         )
         if anime_id is None:
             return FetchedPage(page_key=page_key, responses=(), is_not_found=True)
-
-        try:
-            main_raw, main_type, _, _ = await self._make_raw_request(
-                f"/anime/{anime_id}", max_age=max_age, session=session
-            )
-        except ServiceNotFoundError:
+        main_response = await self._fetch_main_response(
+            f"/anime/{anime_id}", max_age=max_age, session=session
+        )
+        if main_response is None:
             return FetchedPage(page_key=page_key, responses=(), is_not_found=True)
 
         sub_endpoints: tuple[tuple[str, str, dict[str, Any] | None], ...] = (
@@ -162,9 +179,7 @@ class KitsuFetcher(PageFetcher):
                 for endpoint, prefix, params in sub_endpoints
             ]
         )
-        responses = [
-            PageResponse(request_name="main", content_type=main_type, body=main_raw)
-        ]
+        responses = [main_response]
         for page_group in sub_results:
             responses.extend(page_group)
         return FetchedPage(page_key=page_key, responses=tuple(responses))
@@ -191,11 +206,10 @@ class KitsuFetcher(PageFetcher):
         )
         if char_id is None:
             return FetchedPage(page_key=page_key, responses=(), is_not_found=True)
-        try:
-            main_raw, main_type, _, _ = await self._make_raw_request(
-                f"/characters/{char_id}", max_age=max_age, session=session
-            )
-        except ServiceNotFoundError:
+        main_response = await self._fetch_main_response(
+            f"/characters/{char_id}", max_age=max_age, session=session
+        )
+        if main_response is None:
             return FetchedPage(page_key=page_key, responses=(), is_not_found=True)
 
         media_char_pages = await self._paginate_raw(
@@ -225,13 +239,70 @@ class KitsuFetcher(PageFetcher):
         voice_groups = await asyncio.gather(
             *[_fetch_voices(mc_id) for mc_id in media_char_ids]
         )
-        responses = [
-            PageResponse(request_name="main", content_type=main_type, body=main_raw),
-            *media_char_pages,
-        ]
+        responses = [main_response, *media_char_pages]
         for group in voice_groups:
             responses.extend(group)
         return FetchedPage(page_key=page_key, responses=tuple(responses))
+
+    async def _fetch_episode_page(
+        self,
+        page_key: PageKey,
+        *,
+        max_age: timedelta | None,
+        session: Any,
+    ) -> FetchedPage:
+        """Fetch a raw Kitsu episode with its work included, stored as ``main``.
+
+        The episode's own record does not hold the work's slug, which its URL
+        needs, so ``include=media`` adds the work to the same response.
+
+        Args:
+            page_key: Kitsu episode PageKey whose address is the Kitsu episode ID.
+            max_age: Optional cache freshness bound.
+            session: Active aiohttp session.
+
+        Returns:
+            FetchedPage holding the ``main`` response, or not-found status when
+            Kitsu does not know the episode ID.
+        """
+        main_response = await self._fetch_main_response(
+            f"/episodes/{page_key.address}",
+            {"include": "media"},
+            max_age=max_age,
+            session=session,
+        )
+        if main_response is None:
+            return FetchedPage(page_key=page_key, responses=(), is_not_found=True)
+        return FetchedPage(page_key=page_key, responses=(main_response,))
+
+    async def _fetch_main_response(
+        self,
+        endpoint: str,
+        params: dict[str, Any] | None = None,
+        *,
+        max_age: timedelta | None,
+        session: Any,
+    ) -> PageResponse | None:
+        """Fetch the single record a Kitsu page is named after, as its ``main`` response.
+
+        Args:
+            endpoint: Kitsu API path of the record, such as ``"/anime/12"``.
+            params: Optional query parameters, such as ``{"include": "media"}``.
+            max_age: Optional cache freshness bound.
+            session: Active aiohttp session.
+
+        Returns:
+            The record's raw ``main`` response, or ``None`` when Kitsu answers 404.
+        """
+        try:
+            raw_bytes, content_type, _, _ = await self._make_raw_request(
+                endpoint, params, max_age=max_age, session=session
+            )
+        except ServiceNotFoundError:
+            return None
+        return PageResponse(
+            request_name="main", content_type=content_type, body=raw_bytes
+        )
 
     async def _paginate_raw(
         self,

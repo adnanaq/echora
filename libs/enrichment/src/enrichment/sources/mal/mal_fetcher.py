@@ -7,7 +7,7 @@ from datetime import timedelta
 from typing import Any, ClassVar
 
 from enrichment.sources.base.browser import browser_session
-from enrichment.sources.base.exceptions import ServiceNetworkError
+from enrichment.sources.base.exceptions import ServiceNetworkError, ServiceParseError
 from enrichment.sources.base.page_fetcher import (
     FetchedPage,
     PageFetcher,
@@ -17,8 +17,13 @@ from enrichment.sources.base.page_fetcher import (
 )
 from enrichment.sources.base.page_readiness import wait_for_page
 from enrichment.sources.mal.mal_base import MAL_DOMAIN
+from enrichment.sources.mal.mal_episode_parser import (
+    build_episode_list_page_url,
+    count_episode_list_pages,
+    find_episode_list_url,
+)
 from shared_proto.v1.anime_pb2 import EntityType
-from shared_proto.v1.merge_pb2 import PageKey
+from shared_proto.v1.merge_pb2 import PageKey, PageResponse
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +91,85 @@ async def _navigate_and_read_optional(
         return None
 
 
+async def _read_episode_list_page(
+    browser: Any,
+    url: str,
+    page_label: str,
+) -> str:
+    """Read one page of a work's MAL episode list, which the whole fetch needs.
+
+    A list page is never optional: a missing page would read as MAL dropping its
+    episodes, so any failure fails the fetch and Temporal retries it.
+
+    Args:
+        browser: Active zendriver browser instance.
+        url: Address of the list page.
+        page_label: The work and page for error messages, such as
+            ``"MAL anime 21 episode list page 2 of 12"``.
+
+    Returns:
+        The list page's rendered HTML.
+
+    Raises:
+        ServiceNetworkError: If the list page does not load.
+        ServiceParseError: If MAL answers the linked list page with its 404 page.
+    """
+    try:
+        html, _ = await _navigate_and_read(
+            browser, url, f"{_TITLE_SELECTOR}, {_NOT_FOUND_SELECTOR}"
+        )
+    except ServiceNetworkError as exc:
+        load_message = f"{page_label} did not load: {exc.cause}"
+        raise ServiceNetworkError(service="mal", cause=load_message) from exc
+    if _NOT_FOUND_MARKER.search(html):
+        missing_message = (
+            f"{page_label} at {url} answered with MAL's 404 page, although the "
+            "work page links the episode list"
+        )
+        raise ServiceParseError(service="mal", cause=missing_message)
+    return html
+
+
+async def _fetch_episode_list_pages(
+    browser: Any,
+    anime_id: str,
+    episode_list_url: str,
+) -> list[PageResponse]:
+    """Fetch every page of a work's MAL episode list as ``episodes_page_<n>``.
+
+    The first page's pagination bar gives the page count. Every page is fetched on
+    every fetch, because the stored responses of a page are replaced as one set.
+
+    Args:
+        browser: Active zendriver browser instance.
+        anime_id: MAL anime ID, for error messages.
+        episode_list_url: The list's address from the work page's ``Episodes`` tab.
+
+    Returns:
+        One HTML response per list page, in page order.
+
+    Raises:
+        ServiceNetworkError: If a list page does not load.
+        ServiceParseError: If MAL answers a list page with its 404 page.
+    """
+    list_label = f"MAL anime {anime_id} episode list page"
+    await asyncio.sleep(_INTER_REQUEST_DELAY)
+    first_page_html = await _read_episode_list_page(
+        browser, episode_list_url, f"{list_label} 1"
+    )
+    page_count = count_episode_list_pages(first_page_html)
+    responses = [build_html_response("episodes_page_1", first_page_html)]
+    for page_number in range(2, page_count + 1):
+        await asyncio.sleep(_INTER_REQUEST_DELAY)
+        page_html = await _read_episode_list_page(
+            browser,
+            build_episode_list_page_url(episode_list_url, page_number),
+            f"{list_label} {page_number} of {page_count}",
+        )
+        responses.append(build_html_response(f"episodes_page_{page_number}", page_html))
+    return responses
+
+
 class MalFetcher(PageFetcher):
     """Fetches raw MyAnimeList HTML responses for anime, character, and episode pages."""
 
@@ -112,6 +196,11 @@ class MalFetcher(PageFetcher):
 
         Returns:
             FetchedPage holding raw HTML PageResponse objects or not-found status.
+
+        Raises:
+            ServiceNetworkError: If a required page does not load.
+            ServiceParseError: If MAL answers a linked episode list page with its
+                404 page.
         """
         del max_age
         is_episode = page_key.entity_type == EntityType.ENTITY_TYPE_EPISODE
@@ -128,13 +217,22 @@ class MalFetcher(PageFetcher):
         return await self._fetch_character_page(page_key)
 
     async def _fetch_anime_page(self, page_key: PageKey) -> FetchedPage:
-        """Fetch raw MAL anime main, /pics, and /characters HTML responses.
+        """Fetch raw MAL anime main, /pics, /characters and episode list responses.
+
+        The episode list is fetched only when the work page links it, as
+        ``episodes_page_<n>`` responses. The pictures and cast pages are optional,
+        while every list page is required.
 
         Args:
             page_key: MAL anime PageKey.
 
         Returns:
             FetchedPage holding raw HTML responses or not-found status.
+
+        Raises:
+            ServiceNetworkError: If the main page or an episode list page does not load.
+            ServiceParseError: If MAL answers a linked episode list page with its
+                404 page.
         """
         url = f"https://myanimelist.net/anime/{page_key.address}"
         async with browser_session(headless=True, allowed_site=MAL_DOMAIN) as session:
@@ -164,6 +262,14 @@ class MalFetcher(PageFetcher):
             )
             if chars_result is not None:
                 responses.append(build_html_response("characters", chars_result[0]))
+
+            episode_list_url = find_episode_list_url(main_html)
+            if episode_list_url is not None:
+                responses.extend(
+                    await _fetch_episode_list_pages(
+                        browser, page_key.address, episode_list_url
+                    )
+                )
 
         return FetchedPage(page_key=page_key, responses=tuple(responses))
 

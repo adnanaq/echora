@@ -8,17 +8,19 @@
 mod support;
 
 use chrono::{Duration, Utc};
+use echora_domain::{EntityType, PageKey, Provider};
 use postgres_db::{
-    AnimeRelationInput, AnimeRelationsAndGraphInput, EntityType, FetchOutcome, PageKey,
-    PageObservation, PageResponse, PageSource, Provider, record_page_observation, save_anime,
+    AnimeRelationInput, AnimeRelationsAndGraphInput, FetchOutcome, PageObservation, PageResponse,
+    PageSource, record_page_observation, save_anime,
 };
 use sqlx::PgPool;
+use tracing_test::traced_test;
 use url::Url;
 use uuid::Uuid;
 
 use crate::support::{
-    CapturedLogs, build_anime_save, build_mal_page_source, insert_unmerged_anime,
-    insert_unmerged_character, link_character_page, link_mal_anime_pages,
+    build_anime_save, build_mal_page_source, insert_unmerged_anime, insert_unmerged_character,
+    link_character_page, link_mal_anime_pages,
 };
 
 fn build_success(body: &[u8]) -> FetchOutcome {
@@ -146,9 +148,9 @@ async fn record_page_observation_changed_episode_page_queues_episode_merge(pool:
 }
 
 #[sqlx::test(migrations = "./migrations")]
+#[traced_test]
 async fn record_page_observation_logs_recorded_event_with_page_key(pool: PgPool) {
     let page_key = PageKey::new(Provider::Mal, EntityType::Anime, "23").expect("valid page key");
-    let captured_logs = CapturedLogs::install_global();
 
     record_page_observation(
         &pool,
@@ -161,11 +163,18 @@ async fn record_page_observation_logs_recorded_event_with_page_key(pool: PgPool)
     .await
     .expect("record the page");
 
-    let log_text = captured_logs.read_lines_with("page.address=23");
-    assert!(log_text.contains("recorded provider page"), "{log_text}");
-    assert!(log_text.contains("page.has_changed=true"), "{log_text}");
-    assert!(log_text.contains("page.provider=mal"), "{log_text}");
-    assert!(log_text.contains("page.address=23"), "{log_text}");
+    logs_assert(|log_lines: &[&str]| {
+        log_lines
+            .iter()
+            .find(|log_line| {
+                log_line.contains("recorded provider page")
+                    && log_line.contains("page.has_changed=true")
+                    && log_line.contains("page.provider=mal")
+                    && log_line.contains("page.address=23")
+            })
+            .map(|_| ())
+            .ok_or_else(|| "no recorded-page line for mal page 23".to_owned())
+    });
 }
 
 #[sqlx::test(migrations = "./migrations")]

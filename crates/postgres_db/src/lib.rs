@@ -12,13 +12,14 @@ mod episode_reads;
 mod error;
 mod graph_projection;
 mod language_code;
+mod lookup_text;
 mod provider_page;
 mod scheduling;
 
 #[doc(inline)]
 pub use anime::{
     ANIME_HASH_FORMAT, FieldCorrectionRecord, LoadAnimeOutcome, LoadedSourcePage, SaveAnimeInput,
-    SaveAnimeOutcome, load_anime, save_anime,
+    SaveAnimeOutcome, load_anime, save_anime, to_proto_timestamp,
 };
 #[doc(inline)]
 pub use anime_details::{AnimeDetailsInput, AnimeImageInput, AnimeThemeInput, AnimeTitleInput};
@@ -60,9 +61,11 @@ pub use episode_reads::{
 #[doc(inline)]
 pub use error::Error;
 #[doc(inline)]
+pub use lookup_text::LookupText;
+#[doc(inline)]
 pub use provider_page::{
-    Address, EntityType, FetchOutcome, PageKey, PageObservation, PageResponse, PageSource,
-    Provider, compute_responses_hash, encode_page_key_proto, record_page_observation,
+    FetchOutcome, PageObservation, PageResponse, PageSource, compute_responses_hash,
+    encode_page_key_proto, record_page_observation,
 };
 #[doc(inline)]
 pub use scheduling::{

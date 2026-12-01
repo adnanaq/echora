@@ -1,18 +1,19 @@
 //! Integration tests verifying `postgres_db` migrations, page observations, and saves.
 
+use std::collections::BTreeSet;
 use std::env;
 
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
+use echora_domain::{EntityType, PageKey, Provider};
 use postgres_db::{
     ANIME_HASH_FORMAT, AnimeBroadcastInput, AnimeCompanyInput, AnimeContextualRankInput,
     AnimeDetailsInput, AnimeExternalSourceInput, AnimeHiatusInput, AnimeImageInput,
     AnimeRelationClaimInput, AnimeRelationInput, AnimeRelationsAndGraphInput,
     AnimeScheduleAndStatsInput, AnimeSourceMaterialInput, AnimeStatisticsInput,
     AnimeStreamingSourceInput, AnimeThemeInput, AnimeThemeSongInput, AnimeTitleInput,
-    AnimeTrailerInput, CompanyXrefInput, EntityType, EpisodeRangeInput, Error, FetchOutcome,
-    PageKey, PageObservation, PageResponse, PageSource, Provider, SaveAnimeInput,
-    SourceMaterialXrefInput, connect_pool, link_anime_source_page, load_anime,
-    record_page_observation, run_migrations, save_anime,
+    AnimeTrailerInput, CompanyXrefInput, EpisodeRangeInput, Error, FetchOutcome, PageObservation,
+    PageResponse, PageSource, SaveAnimeInput, SourceMaterialXrefInput, connect_pool,
+    link_anime_source_page, load_anime, record_page_observation, run_migrations, save_anime,
 };
 use url::Url;
 use uuid::Uuid;
@@ -38,6 +39,20 @@ async fn lookup_and_name_tables_migrate_and_seed_expected_rows() -> Result<(), E
     .fetch_one(&pool)
     .await?;
     assert_eq!(extra_providers, Some(4));
+
+    let stored_providers: BTreeSet<Provider> = sqlx::query_scalar("SELECT value FROM provider")
+        .fetch_all(&pool)
+        .await?
+        .into_iter()
+        .collect();
+    assert_eq!(stored_providers, BTreeSet::from(Provider::ALL));
+    let stored_entity_types: BTreeSet<EntityType> =
+        sqlx::query_scalar("SELECT value FROM entity_type")
+            .fetch_all(&pool)
+            .await?
+            .into_iter()
+            .collect();
+    assert_eq!(stored_entity_types, BTreeSet::from(EntityType::ALL));
 
     let has_dead_page =
         sqlx::query_scalar!("SELECT EXISTS(SELECT 1 FROM approval_kind WHERE value = 'dead_page')")

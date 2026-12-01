@@ -3,17 +3,18 @@
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono::Duration as ChronoDuration;
+use echora_domain::{KeyError, PageKey, Provider, build_proto_entity_type_choices};
 use opentelemetry::global;
 use opentelemetry::metrics::Gauge;
 use postgres_db::{
-    DueEntitiesQuery, EntityType, EpisodeListEntryInput, FetchOutcome, FieldCorrectionRecord,
-    LoadedSourcePage, PageKey, PageObservation, PageResponse, PageSource, Provider, RefreshOutcome,
-    list_due_anime, list_due_characters, list_due_episodes, list_due_pages, list_entity_pages,
-    list_entity_versions, list_requested_merges, list_score_anime, list_upcoming_episodes,
-    list_visible_episodes, load_anime, load_character, load_episode, mark_episode_aired,
-    read_visible_anime, read_visible_character, read_visible_episode, record_page_observation,
-    record_refresh, save_anime, save_character, save_episode,
+    DueEntitiesQuery, EpisodeListEntryInput, FetchOutcome, FieldCorrectionRecord, LoadedSourcePage,
+    PageObservation, PageResponse, PageSource, RefreshOutcome, list_due_anime, list_due_characters,
+    list_due_episodes, list_due_pages, list_entity_pages, list_entity_versions,
+    list_requested_merges, list_score_anime, list_upcoming_episodes, list_visible_episodes,
+    load_anime, load_character, load_episode, mark_episode_aired, read_visible_anime,
+    read_visible_character, read_visible_episode, record_page_observation, record_refresh,
+    save_anime, save_character, save_episode, to_proto_timestamp,
 };
 use prost::Message as _;
 use sqlx::PgPool;
@@ -34,11 +35,14 @@ pub use echora_protos::{postgres_service_proto, shared_proto};
 
 use postgres_service_proto::v1::postgres_service_server::PostgresService;
 use postgres_service_proto::v1::{
-    DueEntity as ProtoDueEntity, DuePage as ProtoDuePage, EntityPage as ProtoEntityPage,
-    EntityVersion as ProtoEntityVersion, GetAnimeResponse, GetCharacterResponse, GetEntityRequest,
-    GetEpisodeResponse, ListDuePagesRequest, ListDuePagesResponse, ListDueRequest, ListDueResponse,
-    ListEntityPagesRequest, ListEntityPagesResponse, ListEntityVersionsRequest,
-    ListEntityVersionsResponse, ListEpisodesResponse, ListRequestedMergesRequest,
+    DueEntitiesQuery as ProtoDueEntitiesQuery, DueEntity as ProtoDueEntity,
+    DuePage as ProtoDuePage, EntityPage as ProtoEntityPage, EntityVersion as ProtoEntityVersion,
+    GetAnimeRequest, GetAnimeResponse, GetCharacterRequest, GetCharacterResponse,
+    GetEpisodeRequest, GetEpisodeResponse, ListDueAnimeRequest, ListDueAnimeResponse,
+    ListDueCharactersRequest, ListDueCharactersResponse, ListDueEpisodesRequest,
+    ListDueEpisodesResponse, ListDuePagesRequest, ListDuePagesResponse, ListEntityPagesRequest,
+    ListEntityPagesResponse, ListEntityVersionsRequest, ListEntityVersionsResponse,
+    ListEpisodesRequest, ListEpisodesResponse, ListRequestedMergesRequest,
     ListRequestedMergesResponse, ListScoreAnimeRequest, ListScoreAnimeResponse,
     ListUpcomingEpisodesRequest, ListUpcomingEpisodesResponse, LoadAnimeRequest, LoadAnimeResponse,
     LoadCharacterRequest, LoadCharacterResponse, LoadEpisodeRequest, LoadEpisodeResponse,
@@ -48,9 +52,8 @@ use postgres_service_proto::v1::{
     StorePageRequest, StorePageResponse, UpcomingEpisode as ProtoUpcomingEpisode,
 };
 use shared_proto::v1::{
-    EntityType as ProtoEntityType, EpisodeListEntry as ProtoEpisodeListEntry,
-    FieldCorrection as ProtoFieldCorrection, PageKey as ProtoPageKey,
-    PageResponse as ProtoPageResponse, PageSource as ProtoPageSource,
+    EpisodeListEntry as ProtoEpisodeListEntry, FieldCorrection as ProtoFieldCorrection,
+    PageKey as ProtoPageKey, PageResponse as ProtoPageResponse, PageSource as ProtoPageSource,
     StoredPage as ProtoStoredPage,
 };
 
@@ -169,8 +172,8 @@ impl PostgresService for PostgresGrpcService {
 
         let partial_source_pages = outcome
             .partial_source_pages
-            .iter()
-            .map(to_proto_page_key)
+            .into_iter()
+            .map(ProtoPageKey::from)
             .collect();
 
         let corrections = to_proto_corrections(outcome.corrections);
@@ -376,7 +379,7 @@ impl PostgresService for PostgresGrpcService {
                 .pages
                 .into_iter()
                 .map(|page| ProtoEntityPage {
-                    page_key: Some(to_proto_page_key(&page.page_key)),
+                    page_key: Some(ProtoPageKey::from(page.page_key)),
                     is_partial_source: page.is_partial_source,
                     fetched_at: page.fetched_at.map(to_proto_timestamp),
                     is_dead: page.is_dead,
@@ -416,51 +419,57 @@ impl PostgresService for PostgresGrpcService {
     ///
     /// # Errors
     ///
-    /// Returns `INVALID_ARGUMENT` when `due_before` is missing, `page_size <= 0`, or a
-    /// cursor is invalid, or the mapped status of a database error.
+    /// Returns `INVALID_ARGUMENT` when the query or its `due_before` is missing,
+    /// `page_size <= 0`, or a cursor is invalid, or the mapped status of a database error.
     async fn list_due_anime(
         &self,
-        request: Request<ListDueRequest>,
-    ) -> Result<Response<ListDueResponse>, Status> {
-        let query = parse_due_query(&request.into_inner())?;
+        request: Request<ListDueAnimeRequest>,
+    ) -> Result<Response<ListDueAnimeResponse>, Status> {
+        let query = parse_due_query(request.into_inner().query.as_ref())?;
         let due = list_due_anime(&self.pool, &query)
             .await
             .map_err(|err| map_db_error(&err))?;
-        Ok(Response::new(to_list_due_response(due)))
+        Ok(Response::new(ListDueAnimeResponse {
+            entities: build_due_entities(due),
+        }))
     }
 
     /// Pages through episodes of ongoing and upcoming works due for refresh.
     ///
     /// # Errors
     ///
-    /// Returns `INVALID_ARGUMENT` when `due_before` is missing, `page_size <= 0`, or a
-    /// cursor is invalid, or the mapped status of a database error.
+    /// Returns `INVALID_ARGUMENT` when the query or its `due_before` is missing,
+    /// `page_size <= 0`, or a cursor is invalid, or the mapped status of a database error.
     async fn list_due_episodes(
         &self,
-        request: Request<ListDueRequest>,
-    ) -> Result<Response<ListDueResponse>, Status> {
-        let query = parse_due_query(&request.into_inner())?;
+        request: Request<ListDueEpisodesRequest>,
+    ) -> Result<Response<ListDueEpisodesResponse>, Status> {
+        let query = parse_due_query(request.into_inner().query.as_ref())?;
         let due = list_due_episodes(&self.pool, &query)
             .await
             .map_err(|err| map_db_error(&err))?;
-        Ok(Response::new(to_list_due_response(due)))
+        Ok(Response::new(ListDueEpisodesResponse {
+            entities: build_due_entities(due),
+        }))
     }
 
     /// Pages through characters of ongoing and upcoming works due for refresh.
     ///
     /// # Errors
     ///
-    /// Returns `INVALID_ARGUMENT` when `due_before` is missing, `page_size <= 0`, or a
-    /// cursor is invalid, or the mapped status of a database error.
+    /// Returns `INVALID_ARGUMENT` when the query or its `due_before` is missing,
+    /// `page_size <= 0`, or a cursor is invalid, or the mapped status of a database error.
     async fn list_due_characters(
         &self,
-        request: Request<ListDueRequest>,
-    ) -> Result<Response<ListDueResponse>, Status> {
-        let query = parse_due_query(&request.into_inner())?;
+        request: Request<ListDueCharactersRequest>,
+    ) -> Result<Response<ListDueCharactersResponse>, Status> {
+        let query = parse_due_query(request.into_inner().query.as_ref())?;
         let due = list_due_characters(&self.pool, &query)
             .await
             .map_err(|err| map_db_error(&err))?;
-        Ok(Response::new(to_list_due_response(due)))
+        Ok(Response::new(ListDueCharactersResponse {
+            entities: build_due_entities(due),
+        }))
     }
 
     /// Lists episodes of ongoing and upcoming works airing within `window_days`.
@@ -545,9 +554,9 @@ impl PostgresService for PostgresGrpcService {
     /// or missing, or the mapped status of a database error.
     async fn get_anime(
         &self,
-        request: Request<GetEntityRequest>,
+        request: Request<GetAnimeRequest>,
     ) -> Result<Response<GetAnimeResponse>, Status> {
-        let anime_id = parse_uuid_arg(&request.into_inner().entity_id, "entity_id")?;
+        let anime_id = parse_uuid_arg(&request.into_inner().anime_id, "anime_id")?;
         let record = read_visible_anime(&self.pool, anime_id)
             .await
             .map_err(|err| map_db_error(&err))?;
@@ -562,9 +571,9 @@ impl PostgresService for PostgresGrpcService {
     /// or missing, or the mapped status of a database error.
     async fn get_episode(
         &self,
-        request: Request<GetEntityRequest>,
+        request: Request<GetEpisodeRequest>,
     ) -> Result<Response<GetEpisodeResponse>, Status> {
-        let episode_id = parse_uuid_arg(&request.into_inner().entity_id, "entity_id")?;
+        let episode_id = parse_uuid_arg(&request.into_inner().episode_id, "episode_id")?;
         let record = read_visible_episode(&self.pool, episode_id)
             .await
             .map_err(|err| map_db_error(&err))?;
@@ -578,9 +587,9 @@ impl PostgresService for PostgresGrpcService {
     /// Returns `INVALID_ARGUMENT` for an invalid UUID, or the mapped status of a database error.
     async fn list_episodes(
         &self,
-        request: Request<GetEntityRequest>,
+        request: Request<ListEpisodesRequest>,
     ) -> Result<Response<ListEpisodesResponse>, Status> {
-        let anime_id = parse_uuid_arg(&request.into_inner().entity_id, "entity_id")?;
+        let anime_id = parse_uuid_arg(&request.into_inner().anime_id, "anime_id")?;
         let records = list_visible_episodes(&self.pool, anime_id)
             .await
             .map_err(|err| map_db_error(&err))?;
@@ -595,9 +604,9 @@ impl PostgresService for PostgresGrpcService {
     /// or missing, or the mapped status of a database error.
     async fn get_character(
         &self,
-        request: Request<GetEntityRequest>,
+        request: Request<GetCharacterRequest>,
     ) -> Result<Response<GetCharacterResponse>, Status> {
-        let character_id = parse_uuid_arg(&request.into_inner().entity_id, "entity_id")?;
+        let character_id = parse_uuid_arg(&request.into_inner().character_id, "character_id")?;
         let record = read_visible_character(&self.pool, character_id)
             .await
             .map_err(|err| map_db_error(&err))?;
@@ -647,7 +656,7 @@ impl PostgresService for PostgresGrpcService {
         request: Request<ListDuePagesRequest>,
     ) -> Result<Response<ListDuePagesResponse>, Status> {
         let req = request.into_inner();
-        let provider: Provider = req.provider.parse().map_err(|err| map_db_error(&err))?;
+        let provider: Provider = req.provider.parse().map_err(map_key_error)?;
         let pages = list_due_pages(&self.pool, provider, req.page_size)
             .await
             .map_err(|err| map_db_error(&err))?;
@@ -656,7 +665,7 @@ impl PostgresService for PostgresGrpcService {
             pages: pages
                 .into_iter()
                 .map(|entry| ProtoDuePage {
-                    page_key: Some(to_proto_page_key(&entry.page_key)),
+                    page_key: Some(ProtoPageKey::from(entry.page_key)),
                     anime_id: entry.anime_id.to_string(),
                 })
                 .collect(),
@@ -701,8 +710,11 @@ fn parse_proto_duration(duration: Option<prost_types::Duration>) -> Result<Chron
         .map_err(|err| Status::invalid_argument(format!("refresh_after is too long: {err}")))
 }
 
-/// Parses a [`ListDueRequest`] into [`DueEntitiesQuery`].
-fn parse_due_query(req: &ListDueRequest) -> Result<DueEntitiesQuery, Status> {
+/// Parses the query of a `ListDue*` request into [`DueEntitiesQuery`].
+///
+/// A request without its query is refused, since every field of the query is needed.
+fn parse_due_query(query: Option<&ProtoDueEntitiesQuery>) -> Result<DueEntitiesQuery, Status> {
+    let req = query.ok_or_else(|| Status::invalid_argument("query must be provided"))?;
     let due_before = req
         .due_before
         .ok_or_else(|| Status::invalid_argument("due_before must be provided"))?;
@@ -727,17 +739,15 @@ fn parse_due_query(req: &ListDueRequest) -> Result<DueEntitiesQuery, Status> {
     })
 }
 
-/// Converts due-entity records into a [`ListDueResponse`].
-fn to_list_due_response(records: Vec<postgres_db::DueEntityRecord>) -> ListDueResponse {
-    ListDueResponse {
-        entities: records
-            .into_iter()
-            .map(|entry| ProtoDueEntity {
-                entity_id: entry.entity_id.to_string(),
-                next_refresh_at: entry.next_refresh_at.map(to_proto_timestamp),
-            })
-            .collect(),
-    }
+/// Converts due-entity records into the entities every `ListDue*` response holds.
+fn build_due_entities(records: Vec<postgres_db::DueEntityRecord>) -> Vec<ProtoDueEntity> {
+    records
+        .into_iter()
+        .map(|entry| ProtoDueEntity {
+            entity_id: entry.entity_id.to_string(),
+            next_refresh_at: entry.next_refresh_at.map(to_proto_timestamp),
+        })
+        .collect()
 }
 
 /// Reads the W3C `traceparent` header of a request, when it is present as text.
@@ -754,7 +764,7 @@ fn to_proto_stored_pages(pages: Vec<LoadedSourcePage>) -> Vec<ProtoStoredPage> {
     pages
         .into_iter()
         .map(|page| ProtoStoredPage {
-            page_key: Some(to_proto_page_key(&page.page_key)),
+            page_key: Some(ProtoPageKey::from(page.page_key)),
             fetched_at: Some(to_proto_timestamp(page.fetched_at)),
             is_dead: page.is_dead,
             responses: page
@@ -799,26 +809,9 @@ pub(crate) fn to_proto_episode_list_entry(entry: EpisodeListEntryInput) -> Proto
     }
 }
 
-/// Converts a page key into its proto message.
-pub(crate) fn to_proto_page_key(key: &PageKey) -> ProtoPageKey {
-    let entity_type = match key.entity_type() {
-        EntityType::Anime => ProtoEntityType::Anime,
-        EntityType::Episode => ProtoEntityType::Episode,
-        EntityType::Character => ProtoEntityType::Character,
-    };
-    ProtoPageKey {
-        provider: key.provider().as_str().to_owned(),
-        entity_type: entity_type as i32,
-        address: key.address().as_str().to_owned(),
-    }
-}
-
-/// Converts a UTC timestamp into a protobuf `Timestamp`.
-pub(crate) fn to_proto_timestamp(timestamp: DateTime<Utc>) -> prost_types::Timestamp {
-    prost_types::Timestamp {
-        seconds: timestamp.timestamp(),
-        nanos: i32::try_from(timestamp.timestamp_subsec_nanos()).unwrap_or(0),
-    }
+/// Maps a refused provider name, entity type or page address to `INVALID_ARGUMENT`.
+pub(crate) fn map_key_error(err: KeyError) -> Status {
+    map_db_error(&postgres_db::Error::from(err))
 }
 
 /// Converts a fetched page from a `StorePage` request into a page observation.
@@ -853,7 +846,8 @@ fn build_page_observation(
     let page_key = parse_page_key(
         page_key.ok_or_else(|| Status::invalid_argument("page.page_key must be provided"))?,
     )?;
-    let observed_at = parse_fetch_time(
+    let observed_at = parse_proto_timestamp(
+        "page.fetched_at",
         fetched_at.ok_or_else(|| Status::invalid_argument("page.fetched_at must be provided"))?,
     )?;
 
@@ -893,23 +887,19 @@ fn build_page_observation(
 /// # Errors
 ///
 /// Returns `INVALID_ARGUMENT` for an unknown provider, an unspecified or unknown entity type,
-/// or an address the provider's pattern does not allow.
+/// or an address the provider's pattern does not allow. The message for a provider or entity
+/// type lists the values that are accepted.
 fn parse_page_key(proto_key: ProtoPageKey) -> Result<PageKey, Status> {
-    let provider: Provider = proto_key
-        .provider
-        .parse()
-        .map_err(|err| map_db_error(&err))?;
-    let entity_type = match ProtoEntityType::try_from(proto_key.entity_type) {
-        Ok(ProtoEntityType::Anime) => EntityType::Anime,
-        Ok(ProtoEntityType::Episode) => EntityType::Episode,
-        Ok(ProtoEntityType::Character) => EntityType::Character,
-        Ok(ProtoEntityType::Unspecified) | Err(_) => {
-            return Err(Status::invalid_argument(
-                "page.page_key.entity_type must be specified",
-            ));
+    PageKey::try_from(proto_key).map_err(|err| {
+        if err.is_unspecified_entity_type() {
+            Status::invalid_argument(format!(
+                "page.page_key.entity_type must be specified; expected {}",
+                build_proto_entity_type_choices()
+            ))
+        } else {
+            map_key_error(err)
         }
-    };
-    PageKey::new(provider, entity_type, proto_key.address).map_err(|err| map_db_error(&err))
+    })
 }
 
 /// Converts a save request's page URLs into validated [`PageSource`]s.
@@ -954,18 +944,6 @@ pub(crate) fn parse_page_url(source: &str) -> Result<Option<Url>, Status> {
     })
 }
 
-/// Converts the proto fetch time of a page into a UTC timestamp.
-///
-/// # Errors
-///
-/// Returns `INVALID_ARGUMENT` when the nanoseconds are negative or the time is out of range.
-fn parse_fetch_time(fetched_at: prost_types::Timestamp) -> Result<DateTime<Utc>, Status> {
-    let nanos = u32::try_from(fetched_at.nanos)
-        .map_err(|_| Status::invalid_argument("page.fetched_at.nanos is invalid"))?;
-    DateTime::<Utc>::from_timestamp(fetched_at.seconds, nanos)
-        .ok_or_else(|| Status::invalid_argument("page.fetched_at is out of range"))
-}
-
 /// Reads which providers' missing pages are marked dead without review.
 ///
 /// Each provider has the setting `DEAD_PAGE_REVIEW_<PROVIDER>`, such as `DEAD_PAGE_REVIEW_MAL`.
@@ -994,14 +972,17 @@ pub fn read_providers_without_review(
 
 #[cfg(test)]
 mod tests {
+    use chrono::Utc;
     use std::collections::HashMap;
 
     use tonic::metadata::MetadataValue;
 
+    use echora_domain::EntityType;
+
     use super::*;
     use crate::service::shared_proto::v1::{
-        Anime, AnimeStatus, AnimeType, Character, CharacterRole, Episode, EpisodeListEntry,
-        EpisodeReference, Ography,
+        Anime, AnimeStatus, AnimeType, Character, CharacterRole, EntityType as ProtoEntityType,
+        Episode, EpisodeListEntry, EpisodeReference, Ography,
     };
 
     const WORK_PAGE_ADDRESS: &str = "21";
@@ -1211,7 +1192,7 @@ mod tests {
     }
 
     #[test]
-    fn to_proto_page_key_keeps_every_entity_type() {
+    fn proto_page_key_from_keeps_every_entity_type() {
         for (entity_type, proto_entity_type, address) in [
             (EntityType::Anime, ProtoEntityType::Anime, "40"),
             (EntityType::Episode, ProtoEntityType::Episode, "40:1"),
@@ -1220,7 +1201,7 @@ mod tests {
             let page_key =
                 PageKey::new(Provider::Mal, entity_type, address).expect("valid page key");
 
-            let proto_page_key = to_proto_page_key(&page_key);
+            let proto_page_key = ProtoPageKey::from(&page_key);
 
             assert_eq!(proto_page_key, build_page_key(proto_entity_type, address));
         }
@@ -1879,6 +1860,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn build_page_observation_unset_or_unknown_key_value_lists_accepted_values() {
+        let refused_message = |entity_type: i32, provider: &str| {
+            let mut stored_page = build_stored_page(Vec::new());
+            stored_page.page_key = Some(ProtoPageKey {
+                provider: provider.to_owned(),
+                entity_type,
+                address: "21".to_owned(),
+            });
+            let status = build_page_observation(stored_page, &HashSet::new())
+                .expect_err("invalid page key must be refused");
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+            status
+                .message()
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_owned()
+        };
+
+        assert_eq!(
+            refused_message(ProtoEntityType::Unspecified as i32, "mal"),
+            "page.page_key.entity_type must be specified; expected ENTITY_TYPE_ANIME (1), \
+             ENTITY_TYPE_CHARACTER (2) or ENTITY_TYPE_EPISODE (3)"
+        );
+        assert_eq!(
+            refused_message(99, "mal"),
+            "invalid argument: unknown EntityType number 99; expected ENTITY_TYPE_ANIME (1), \
+             ENTITY_TYPE_CHARACTER (2) or ENTITY_TYPE_EPISODE (3)"
+        );
+        assert_eq!(
+            refused_message(ProtoEntityType::Anime as i32, "myanimelist"),
+            "invalid argument: unknown provider \"myanimelist\"; expected mal, anilist, kitsu, \
+             anidb, anime_planet, anisearch, animeschedule, syoboi, ann, livechart, simkl or \
+             animecountdown"
+        );
+    }
+
     #[sqlx::test(migrations = "../postgres_db/migrations")]
     async fn scheduling_and_read_rpcs_cover_success_and_error_paths(pool: PgPool) {
         let service = PostgresGrpcService::new(pool.clone(), HashSet::new());
@@ -1902,8 +1921,8 @@ mod tests {
 
         // Get* before merge -> NotFound
         let not_found_anime = service
-            .get_anime(Request::new(GetEntityRequest {
-                entity_id: anime_id.to_string(),
+            .get_anime(Request::new(GetAnimeRequest {
+                anime_id: anime_id.to_string(),
             }))
             .await
             .expect_err("unmerged anime must be NotFound");
@@ -1912,8 +1931,8 @@ mod tests {
         let missing_id = Uuid::now_v7().to_string();
         assert_eq!(
             service
-                .get_episode(Request::new(GetEntityRequest {
-                    entity_id: missing_id.clone(),
+                .get_episode(Request::new(GetEpisodeRequest {
+                    episode_id: missing_id.clone(),
                 }))
                 .await
                 .expect_err("missing episode")
@@ -1922,8 +1941,8 @@ mod tests {
         );
         assert_eq!(
             service
-                .get_character(Request::new(GetEntityRequest {
-                    entity_id: missing_id,
+                .get_character(Request::new(GetCharacterRequest {
+                    character_id: missing_id,
                 }))
                 .await
                 .expect_err("missing character")
@@ -2001,13 +2020,15 @@ mod tests {
             nanos: 0,
         };
         let due_anime = service
-            .list_due_anime(Request::new(ListDueRequest {
-                due_before: Some(future_ts),
-                older_after_years: 30,
-                page_size: 10,
-                after_next_refresh_at: None,
-                after_id: None,
-                merge_version: 2,
+            .list_due_anime(Request::new(ListDueAnimeRequest {
+                query: Some(ProtoDueEntitiesQuery {
+                    due_before: Some(future_ts),
+                    older_after_years: 30,
+                    page_size: 10,
+                    after_next_refresh_at: None,
+                    after_id: None,
+                    merge_version: 2,
+                }),
             }))
             .await
             .expect("list_due_anime")
@@ -2015,13 +2036,15 @@ mod tests {
         assert_eq!(due_anime.entities.len(), 1);
 
         let due_episodes = service
-            .list_due_episodes(Request::new(ListDueRequest {
-                due_before: Some(future_ts),
-                older_after_years: 30,
-                page_size: 10,
-                after_next_refresh_at: None,
-                after_id: None,
-                merge_version: 2,
+            .list_due_episodes(Request::new(ListDueEpisodesRequest {
+                query: Some(ProtoDueEntitiesQuery {
+                    due_before: Some(future_ts),
+                    older_after_years: 30,
+                    page_size: 10,
+                    after_next_refresh_at: None,
+                    after_id: None,
+                    merge_version: 2,
+                }),
             }))
             .await
             .expect("list_due_episodes")
@@ -2029,13 +2052,15 @@ mod tests {
         assert_eq!(due_episodes.entities.len(), 1);
 
         let due_characters = service
-            .list_due_characters(Request::new(ListDueRequest {
-                due_before: Some(future_ts),
-                older_after_years: 30,
-                page_size: 10,
-                after_next_refresh_at: None,
-                after_id: None,
-                merge_version: 2,
+            .list_due_characters(Request::new(ListDueCharactersRequest {
+                query: Some(ProtoDueEntitiesQuery {
+                    due_before: Some(future_ts),
+                    older_after_years: 30,
+                    page_size: 10,
+                    after_next_refresh_at: None,
+                    after_id: None,
+                    merge_version: 2,
+                }),
             }))
             .await
             .expect("list_due_characters")
@@ -2090,8 +2115,8 @@ mod tests {
 
         // GetAnime, GetEpisode, ListEpisodes, GetCharacter
         let got_anime = service
-            .get_anime(Request::new(GetEntityRequest {
-                entity_id: anime_id.to_string(),
+            .get_anime(Request::new(GetAnimeRequest {
+                anime_id: anime_id.to_string(),
             }))
             .await
             .expect("get_anime")
@@ -2099,8 +2124,8 @@ mod tests {
         assert_eq!(got_anime.anime.expect("anime").id, anime_id.to_string());
 
         let got_ep = service
-            .get_episode(Request::new(GetEntityRequest {
-                entity_id: episode_id.to_string(),
+            .get_episode(Request::new(GetEpisodeRequest {
+                episode_id: episode_id.to_string(),
             }))
             .await
             .expect("get_episode")
@@ -2108,8 +2133,8 @@ mod tests {
         assert_eq!(got_ep.episode.expect("episode").episode_number, 1);
 
         let listed_eps = service
-            .list_episodes(Request::new(GetEntityRequest {
-                entity_id: anime_id.to_string(),
+            .list_episodes(Request::new(ListEpisodesRequest {
+                anime_id: anime_id.to_string(),
             }))
             .await
             .expect("list_episodes")
@@ -2117,8 +2142,8 @@ mod tests {
         assert_eq!(listed_eps.episodes.len(), 1);
 
         let got_char = service
-            .get_character(Request::new(GetEntityRequest {
-                entity_id: character_id.to_string(),
+            .get_character(Request::new(GetCharacterRequest {
+                character_id: character_id.to_string(),
             }))
             .await
             .expect("get_character")
@@ -2153,8 +2178,8 @@ mod tests {
         // Invalid argument checks
         assert_eq!(
             service
-                .get_anime(Request::new(GetEntityRequest {
-                    entity_id: "bad-uuid".to_owned(),
+                .get_anime(Request::new(GetAnimeRequest {
+                    anime_id: "bad-uuid".to_owned(),
                 }))
                 .await
                 .expect_err("bad uuid")
@@ -2189,16 +2214,18 @@ mod tests {
         );
         assert_eq!(
             service
-                .list_due_anime(Request::new(ListDueRequest {
-                    due_before: Some(future_ts),
-                    older_after_years: 30,
-                    page_size: 10,
-                    after_next_refresh_at: Some(prost_types::Timestamp {
-                        seconds: Utc::now().timestamp() + 365 * 86_400,
-                        nanos: 0,
+                .list_due_anime(Request::new(ListDueAnimeRequest {
+                    query: Some(ProtoDueEntitiesQuery {
+                        due_before: Some(future_ts),
+                        older_after_years: 30,
+                        page_size: 10,
+                        after_next_refresh_at: Some(prost_types::Timestamp {
+                            seconds: Utc::now().timestamp() + 365 * 86_400,
+                            nanos: 0,
+                        }),
+                        after_id: Some(Uuid::nil().to_string()),
+                        merge_version: 2,
                     }),
-                    after_id: Some(Uuid::nil().to_string()),
-                    merge_version: 2,
                 }))
                 .await
                 .expect("due anime with cursor")
@@ -2209,13 +2236,15 @@ mod tests {
         );
         assert_eq!(
             service
-                .list_due_anime(Request::new(ListDueRequest {
-                    due_before: None,
-                    older_after_years: 30,
-                    page_size: 10,
-                    after_next_refresh_at: None,
-                    after_id: None,
-                    merge_version: 1,
+                .list_due_anime(Request::new(ListDueAnimeRequest {
+                    query: Some(ProtoDueEntitiesQuery {
+                        due_before: None,
+                        older_after_years: 30,
+                        page_size: 10,
+                        after_next_refresh_at: None,
+                        after_id: None,
+                        merge_version: 1,
+                    }),
                 }))
                 .await
                 .expect_err("missing due_before")
@@ -2282,8 +2311,8 @@ mod tests {
             .await
             .expect("save anime");
         let anime = service
-            .get_anime(Request::new(GetEntityRequest {
-                entity_id: anime_id.to_string(),
+            .get_anime(Request::new(GetAnimeRequest {
+                anime_id: anime_id.to_string(),
             }))
             .await
             .expect("get anime")
@@ -2305,16 +2334,13 @@ mod tests {
             .expect("build lazy pool");
         let service = build_service(unreachable_pool);
         let entity_id = Uuid::now_v7().to_string();
-        let due_request = || ListDueRequest {
+        let due_query = || ProtoDueEntitiesQuery {
             due_before: Some(to_proto_timestamp(Utc::now())),
             older_after_years: 30,
             page_size: 10,
             after_next_refresh_at: Some(to_proto_timestamp(Utc::now())),
             after_id: Some(Uuid::now_v7().to_string()),
             merge_version: 1,
-        };
-        let entity_request = || GetEntityRequest {
-            entity_id: entity_id.clone(),
         };
         let statuses = vec![
             service
@@ -2382,15 +2408,21 @@ mod tests {
                 .await
                 .map(|_| ()),
             service
-                .list_due_anime(Request::new(due_request()))
+                .list_due_anime(Request::new(ListDueAnimeRequest {
+                    query: Some(due_query()),
+                }))
                 .await
                 .map(|_| ()),
             service
-                .list_due_episodes(Request::new(due_request()))
+                .list_due_episodes(Request::new(ListDueEpisodesRequest {
+                    query: Some(due_query()),
+                }))
                 .await
                 .map(|_| ()),
             service
-                .list_due_characters(Request::new(due_request()))
+                .list_due_characters(Request::new(ListDueCharactersRequest {
+                    query: Some(due_query()),
+                }))
                 .await
                 .map(|_| ()),
             service
@@ -2415,19 +2447,27 @@ mod tests {
                 .await
                 .map(|_| ()),
             service
-                .get_anime(Request::new(entity_request()))
+                .get_anime(Request::new(GetAnimeRequest {
+                    anime_id: entity_id.clone(),
+                }))
                 .await
                 .map(|_| ()),
             service
-                .get_episode(Request::new(entity_request()))
+                .get_episode(Request::new(GetEpisodeRequest {
+                    episode_id: entity_id.clone(),
+                }))
                 .await
                 .map(|_| ()),
             service
-                .list_episodes(Request::new(entity_request()))
+                .list_episodes(Request::new(ListEpisodesRequest {
+                    anime_id: entity_id.clone(),
+                }))
                 .await
                 .map(|_| ()),
             service
-                .get_character(Request::new(entity_request()))
+                .get_character(Request::new(GetCharacterRequest {
+                    character_id: entity_id.clone(),
+                }))
                 .await
                 .map(|_| ()),
             service
@@ -2506,9 +2546,9 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../postgres_db/migrations")]
-    async fn list_due_anime_invalid_cursor_returns_invalid_argument(pool: PgPool) {
+    async fn list_due_anime_invalid_query_returns_invalid_argument(pool: PgPool) {
         let service = build_service(pool);
-        let valid_request = ListDueRequest {
+        let valid_query = ProtoDueEntitiesQuery {
             due_before: Some(to_proto_timestamp(Utc::now())),
             older_after_years: 30,
             page_size: 10,
@@ -2517,26 +2557,33 @@ mod tests {
             merge_version: 1,
         };
         for invalid_request in [
-            ListDueRequest {
-                after_next_refresh_at: Some(prost_types::Timestamp {
-                    seconds: 0,
-                    nanos: -1,
+            ListDueAnimeRequest { query: None },
+            ListDueAnimeRequest {
+                query: Some(ProtoDueEntitiesQuery {
+                    after_next_refresh_at: Some(prost_types::Timestamp {
+                        seconds: 0,
+                        nanos: -1,
+                    }),
+                    ..valid_query.clone()
                 }),
-                ..valid_request.clone()
             },
-            ListDueRequest {
-                after_id: Some("not-a-uuid".to_owned()),
-                ..valid_request.clone()
+            ListDueAnimeRequest {
+                query: Some(ProtoDueEntitiesQuery {
+                    after_id: Some("not-a-uuid".to_owned()),
+                    ..valid_query.clone()
+                }),
             },
-            ListDueRequest {
-                due_before: None,
-                ..valid_request
+            ListDueAnimeRequest {
+                query: Some(ProtoDueEntitiesQuery {
+                    due_before: None,
+                    ..valid_query
+                }),
             },
         ] {
             let status = service
                 .list_due_anime(Request::new(invalid_request))
                 .await
-                .expect_err("invalid cursor");
+                .expect_err("invalid query");
             assert_eq!(
                 status.code(),
                 tonic::Code::InvalidArgument,

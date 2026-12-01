@@ -35,10 +35,12 @@ use update_service::postgres_service_proto::v1::postgres_service_server::{
     PostgresService, PostgresServiceServer,
 };
 use update_service::postgres_service_proto::v1::{
-    EntityPage, GetAnimeResponse, GetCharacterResponse, GetEntityRequest, GetEpisodeResponse,
-    ListDuePagesRequest, ListDuePagesResponse, ListDueRequest, ListDueResponse,
-    ListEntityPagesRequest, ListEntityPagesResponse, ListEntityVersionsRequest,
-    ListEntityVersionsResponse, ListEpisodesResponse, ListRequestedMergesRequest,
+    EntityPage, GetAnimeRequest, GetAnimeResponse, GetCharacterRequest, GetCharacterResponse,
+    GetEpisodeRequest, GetEpisodeResponse, ListDueAnimeRequest, ListDueAnimeResponse,
+    ListDueCharactersRequest, ListDueCharactersResponse, ListDueEpisodesRequest,
+    ListDueEpisodesResponse, ListDuePagesRequest, ListDuePagesResponse, ListEntityPagesRequest,
+    ListEntityPagesResponse, ListEntityVersionsRequest, ListEntityVersionsResponse,
+    ListEpisodesRequest, ListEpisodesResponse, ListRequestedMergesRequest,
     ListRequestedMergesResponse, ListScoreAnimeRequest, ListScoreAnimeResponse,
     ListUpcomingEpisodesRequest, ListUpcomingEpisodesResponse, LoadAnimeRequest, LoadAnimeResponse,
     LoadCharacterRequest, LoadCharacterResponse, LoadEpisodeRequest, LoadEpisodeResponse,
@@ -346,22 +348,22 @@ impl PostgresService for ConfigurableCatalogueMock {
 
     async fn list_due_anime(
         &self,
-        _request: Request<ListDueRequest>,
-    ) -> Result<Response<ListDueResponse>, Status> {
+        _request: Request<ListDueAnimeRequest>,
+    ) -> Result<Response<ListDueAnimeResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
 
     async fn list_due_episodes(
         &self,
-        _request: Request<ListDueRequest>,
-    ) -> Result<Response<ListDueResponse>, Status> {
+        _request: Request<ListDueEpisodesRequest>,
+    ) -> Result<Response<ListDueEpisodesResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
 
     async fn list_due_characters(
         &self,
-        _request: Request<ListDueRequest>,
-    ) -> Result<Response<ListDueResponse>, Status> {
+        _request: Request<ListDueCharactersRequest>,
+    ) -> Result<Response<ListDueCharactersResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
 
@@ -388,28 +390,28 @@ impl PostgresService for ConfigurableCatalogueMock {
 
     async fn get_anime(
         &self,
-        _request: Request<GetEntityRequest>,
+        _request: Request<GetAnimeRequest>,
     ) -> Result<Response<GetAnimeResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
 
     async fn get_episode(
         &self,
-        _request: Request<GetEntityRequest>,
+        _request: Request<GetEpisodeRequest>,
     ) -> Result<Response<GetEpisodeResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
 
     async fn list_episodes(
         &self,
-        _request: Request<GetEntityRequest>,
+        _request: Request<ListEpisodesRequest>,
     ) -> Result<Response<ListEpisodesResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
 
     async fn get_character(
         &self,
-        _request: Request<GetEntityRequest>,
+        _request: Request<GetCharacterRequest>,
     ) -> Result<Response<GetCharacterResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
+use echora_domain::{EntityType, PageKey};
 pub use echora_protos::{enrichment_service_proto, postgres_service_proto, shared_proto};
 use enrichment_service_proto::v1::enrichment_service_client::EnrichmentServiceClient;
 use enrichment_service_proto::v1::{
@@ -25,12 +26,11 @@ use prost::Message as _;
 use serde::{Deserialize, Serialize};
 use shared_proto::v1::{EntityType as ProtoEntityType, PageKey as ProtoPageKey, StoredPage};
 use temporal_workflows::{
-    CatalogueDataPort, CharacterFetchTarget, EntityPageSummary, EntityPages, EntityType,
-    MergeAttemptOutcome, MergeEntityOutput, PortError, Provider, REFRESH_TRIGGER_SEARCH_ATTRIBUTE,
-    RefreshCharacterWorkflow, RefreshEntityInput, RefreshEpisodeWorkflow, RefreshOutcome,
-    RefreshPageKey, RefreshPageOutput, RefreshTrigger, SECONDS_PER_DAY, StartEntityWorkflowsInput,
-    UPDATE_SERVICE_TASK_QUEUE, WorkflowStarterPort, build_priority,
-    build_refresh_character_workflow_id, build_refresh_episode_workflow_id,
+    CatalogueDataPort, CharacterFetchTarget, EntityPageSummary, EntityPages, MergeAttemptOutcome,
+    MergeEntityOutput, PortError, REFRESH_TRIGGER_SEARCH_ATTRIBUTE, RefreshCharacterWorkflow,
+    RefreshEntityInput, RefreshEpisodeWorkflow, RefreshOutcome, RefreshPageOutput, RefreshTrigger,
+    SECONDS_PER_DAY, StartEntityWorkflowsInput, UPDATE_SERVICE_TASK_QUEUE, WorkflowStarterPort,
+    build_priority, build_refresh_character_workflow_id, build_refresh_episode_workflow_id,
     build_write_synopsis_workflow_id,
 };
 use temporalio_client::{Client, WorkflowIdConflictPolicy, WorkflowStartOptions};
@@ -215,30 +215,12 @@ impl fmt::Debug for GrpcCatalogueAdapter {
     }
 }
 
-/// Converts an [`EntityType`] into a proto `EntityType` discriminator.
-fn to_proto_entity_type(entity_type: EntityType) -> i32 {
-    match entity_type {
-        EntityType::Anime => i32::from(ProtoEntityType::Anime),
-        EntityType::Character => i32::from(ProtoEntityType::Character),
-        EntityType::Episode => i32::from(ProtoEntityType::Episode),
-    }
-}
-
 /// Converts a `std::time::Duration` into a proto `Duration`, saturating on `i64::MAX` overflow.
 fn to_proto_duration(duration: Duration) -> prost_types::Duration {
     prost_types::Duration::try_from(duration).unwrap_or(prost_types::Duration {
         seconds: i64::MAX,
         nanos: 999_999_999,
     })
-}
-
-/// Converts a [`RefreshPageKey`] into a proto `PageKey`.
-fn to_proto_page_key(key: &RefreshPageKey) -> ProtoPageKey {
-    ProtoPageKey {
-        provider: key.provider.slug().to_owned(),
-        entity_type: to_proto_entity_type(key.entity_type),
-        address: key.address.clone(),
-    }
 }
 
 /// Parses a list of UUID strings returned by `PostgresService`.
@@ -421,30 +403,6 @@ async fn merge_character_rpc(
     })
 }
 
-/// Converts a proto `PageKey` into a strongly typed [`RefreshPageKey`].
-fn from_proto_page_key(key: ProtoPageKey) -> Result<RefreshPageKey, PortError> {
-    let provider: Provider = key
-        .provider
-        .parse()
-        .map_err(|err| PortError::non_retryable(format!("{err} in PageKey")))?;
-    let entity_type = match ProtoEntityType::try_from(key.entity_type) {
-        Ok(ProtoEntityType::Anime) => EntityType::Anime,
-        Ok(ProtoEntityType::Character) => EntityType::Character,
-        Ok(ProtoEntityType::Episode) => EntityType::Episode,
-        Ok(ProtoEntityType::Unspecified) | Err(_) => {
-            return Err(PortError::non_retryable(format!(
-                "invalid entity_type in PageKey: {}",
-                key.entity_type
-            )));
-        }
-    };
-    Ok(RefreshPageKey {
-        provider,
-        entity_type,
-        address: key.address,
-    })
-}
-
 impl CatalogueDataPort for GrpcCatalogueAdapter {
     fn list_entity_pages(
         &self,
@@ -455,7 +413,7 @@ impl CatalogueDataPort for GrpcCatalogueAdapter {
         Box::pin(async move {
             let response = postgres
                 .list_entity_pages(ListEntityPagesRequest {
-                    entity_type: to_proto_entity_type(entity_type),
+                    entity_type: ProtoEntityType::from(entity_type).into(),
                     entity_id: entity_id.to_string(),
                 })
                 .await
@@ -470,7 +428,7 @@ impl CatalogueDataPort for GrpcCatalogueAdapter {
                         PortError::non_retryable("ListEntityPages response item missing page_key")
                     })?;
                     Ok(EntityPageSummary {
-                        page_key: from_proto_page_key(raw_key)?,
+                        page_key: PageKey::try_from(raw_key)?,
                         is_partial_source: page.is_partial_source,
                         fetched_at_epoch_seconds: page.fetched_at.map(|ts| ts.seconds),
                         is_dead: page.is_dead,
@@ -489,14 +447,14 @@ impl CatalogueDataPort for GrpcCatalogueAdapter {
 
     fn fetch_and_store_page(
         &self,
-        page_key: RefreshPageKey,
+        page_key: PageKey,
         max_age: Duration,
     ) -> BoxFuture<'_, Result<RefreshPageOutput, PortError>> {
         let mut enrichment = self.enrichment.clone();
         let mut postgres = self.postgres.clone();
         let adapter = self.clone();
         Box::pin(async move {
-            let proto_key = to_proto_page_key(&page_key);
+            let proto_key = ProtoPageKey::from(&page_key);
             let fetched_page = enrichment
                 .fetch_page(FetchPageRequest {
                     page_key: Some(proto_key),
@@ -528,7 +486,7 @@ impl CatalogueDataPort for GrpcCatalogueAdapter {
 
     fn record_page_failure(
         &self,
-        page_key: RefreshPageKey,
+        page_key: PageKey,
         failed_at: SystemTime,
     ) -> BoxFuture<'_, Result<(), PortError>> {
         let mut postgres = self.postgres.clone();
@@ -536,7 +494,7 @@ impl CatalogueDataPort for GrpcCatalogueAdapter {
             postgres
                 .store_page(StorePageRequest {
                     page: Some(StoredPage {
-                        page_key: Some(to_proto_page_key(&page_key)),
+                        page_key: Some(ProtoPageKey::from(page_key)),
                         fetched_at: Some(prost_types::Timestamp::from(failed_at)),
                         is_not_found: false,
                         is_dead: false,
@@ -596,7 +554,7 @@ impl CatalogueDataPort for GrpcCatalogueAdapter {
             let refresh_after = to_proto_duration(Duration::from_secs(refresh_seconds));
             postgres
                 .record_refresh(RecordRefreshRequest {
-                    entity_type: to_proto_entity_type(entity_type),
+                    entity_type: ProtoEntityType::from(entity_type).into(),
                     entity_id: entity_id.to_string(),
                     outcome,
                     refresh_after: Some(refresh_after),

@@ -1,2 +1,4 @@
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
+# Product names written in prose; ".." keeps clippy's default list.
+doc-valid-idents = ["JetStream", ".."]

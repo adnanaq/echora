@@ -44,6 +44,7 @@ dependencies = [
     "grpcio==1.84.0",
     "grpcio-health-checking==1.84.0",
     "protobuf==7.36.2",
+    "nats-py==2.17.0",  # NATS JetStream client for catalogue events; the server's strict API needs 2.16+
     "flagembedding>=1.4.2",
     # Observability
     "opentelemetry-api==1.45.0",

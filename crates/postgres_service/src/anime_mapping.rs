@@ -1,9 +1,10 @@
 //! Exhaustive protobuf-to-SQL mapping and canonical hashing for `Anime`.
 
 use chrono::{DateTime, Utc};
+use echora_domain::EntityType as DbEntityType;
 use postgres_db::{
     ANIME_HASH_FORMAT, AnimeDetailsInput, AnimeImageInput, AnimeThemeInput, AnimeTitleInput,
-    EntityType as DbEntityType, SaveAnimeInput,
+    SaveAnimeInput,
 };
 use prost::Message as _;
 use sha2::{Digest as _, Sha256};
@@ -15,13 +16,13 @@ use crate::anime_relations_mapping::{
 };
 use crate::anime_schedule_and_stats_mapping::build_schedule_and_stats;
 use crate::episode_mapping::build_episode_references;
-use crate::lookup_text::LookupText as _;
 use crate::service::parse_page_sources;
 use crate::service::postgres_service_proto::v1::SaveAnimeRequest;
 use crate::service::shared_proto::v1::{
     Anime, AnimeImages, AnimeRating, AnimeSeason, AnimeStatus, AnimeType, EntityType,
     EpisodeReference, RelationClaim, SourceMaterialType, ThemeEntry,
 };
+use postgres_db::LookupText as _;
 
 /// Maps a `shared_proto.v1.Anime` and save metadata into [`SaveAnimeInput`].
 ///
@@ -503,7 +504,8 @@ pub(crate) fn map_source_material_type(enum_number: i32) -> Result<&'static str,
 
 #[cfg(test)]
 mod tests {
-    use postgres_db::{PageKey, PageSource, Provider};
+    use echora_domain::{PageKey, Provider};
+    use postgres_db::PageSource;
     use tonic::Code;
     use url::Url;
 

@@ -79,9 +79,8 @@ pub fn init_telemetry(
     service_name: &str,
     settings: &CommonSettings,
 ) -> Result<TelemetryGuard, Error> {
-    let filter_directive = map_log_level(&settings.log_level);
-    let env_filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(filter_directive));
+    let env_filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| build_env_filter(map_log_level(&settings.log_level)));
 
     let resource = Resource::builder()
         .with_service_name(service_name.to_owned())
@@ -156,6 +155,21 @@ pub fn init_telemetry(
     })
 }
 
+/// Target of the `async-nats` client's own log lines.
+///
+/// The client writes every connection change as a plain `INFO` line, whatever else is set up.
+/// `event_bus` logs the same changes as named, structured events at their real level, so the
+/// client's own lines are kept only from `WARN` up. The client's `ERROR` lines stay, because
+/// they hold the detail of a failed connect attempt, such as an authorization violation, while
+/// the event `event_bus` receives names only the kind of failure.
+const ASYNC_NATS_TARGET: &str = "async_nats";
+
+/// Builds the log filter for `level`, keeping the `async-nats` client at `WARN` or quieter.
+fn build_env_filter(level: &str) -> EnvFilter {
+    let async_nats_level = if level == "error" { "error" } else { "warn" };
+    EnvFilter::new(format!("{level},{ASYNC_NATS_TARGET}={async_nats_level}"))
+}
+
 fn map_log_level(python_level: &str) -> &'static str {
     match python_level {
         "DEBUG" => "debug",
@@ -168,6 +182,19 @@ fn map_log_level(python_level: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_env_filter_keeps_async_nats_at_warn_or_quieter() {
+        assert_eq!(build_env_filter("info").to_string(), "async_nats=warn,info");
+        assert_eq!(
+            build_env_filter("debug").to_string(),
+            "async_nats=warn,debug"
+        );
+        assert_eq!(
+            build_env_filter("error").to_string(),
+            "async_nats=error,error"
+        );
+    }
 
     #[test]
     fn map_log_level_translates_python_names() {

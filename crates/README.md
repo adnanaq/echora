@@ -5,12 +5,15 @@ Echora's Rust code is one Cargo workspace. The workspace file is `Cargo.toml` at
 | Crate | Kind | What it holds |
 | --- | --- | --- |
 | [`common`](common/README.md) | Library | Settings from the environment, the shared error type, and logging and OpenTelemetry setup |
+| [`echora_domain`](echora_domain/README.md) | Library | Domain types every service shares: `Provider`, `EntityType` and `PageKey` |
+| `echora_protos` | Library | The Rust code generated from `protos/`, compiled once in its `build.rs` for every crate |
+| [`event_bus`](event_bus/README.md) | Library | NATS JetStream access: event subjects, the stream definitions, and connecting |
 | [`postgres_db`](postgres_db/README.md) | Library | The PostgreSQL schema as `sqlx` migrations, and every query the catalogue runs |
 | [`postgres_service`](postgres_service/README.md) | Binary | The PostgreSQL Service, a gRPC server over `postgres_db` |
 | [`temporal_workflows`](temporal_workflows/README.md) | Library | Temporal workflows, activities, task queues, and Worker Versioning helpers |
 | [`update_service`](update_service/README.md) | Binary | Temporal Rust worker process polling `update-service`, provider, and `agent-service` queues |
 
-`postgres_service` depends on both libraries. `postgres_db` depends on neither of the others, so it can be tested on its own.
+`postgres_service` depends on `postgres_db` and `event_bus`. `postgres_db` depends only on `echora_domain`, `echora_protos` and `event_bus`, whose subjects it writes into the outbox, so it can be tested on its own.
 
 ## Workspace Rules
 
@@ -93,7 +96,7 @@ cargo llvm-cov --workspace --open
 
 ## Protos
 
-`postgres_service` builds its gRPC code from `protos/` in its own `build.rs`, with `tonic-prost-build`. Nothing generated is checked in. The Python stubs are generated separately:
+`echora_protos` builds the Rust code for every proto the crates use from `protos/` in its `build.rs`, with `tonic-prost-build`. Nothing generated is checked in. The Python stubs are generated separately:
 
 ```bash
 uv run --extra dev python scripts/generate-proto.py
@@ -102,5 +105,5 @@ buf lint
 
 ## CI
 
-- `.github/workflows/rust-ci.yml` checks formatting and runs clippy offline. It then runs the tests against PostgreSQL 18 under `cargo-llvm-cov`, and fails when line coverage falls under 99%. The coverage table goes in the run's summary, and `lcov.info` is kept as the `rust-coverage` artifact. A second job runs `cargo audit` and `cargo-udeps`. Changes to `crates/`, `protos/`, `.sqlx/`, `clippy.toml` or the Cargo files start it.
+- `.github/workflows/rust-ci.yml` checks formatting and runs clippy offline. It then runs the tests against PostgreSQL 18 and a NATS server with JetStream under `cargo-llvm-cov`, and fails when line coverage falls under 99%. The coverage table goes in the run's summary, and `lcov.info` is kept as the `rust-coverage` artifact. A second job runs `cargo audit` and `cargo-udeps`. Changes to `crates/`, `protos/`, `.sqlx/`, `clippy.toml` or the Cargo files start it.
 - `.github/workflows/proto-stubs-check.yml` runs `buf lint`, and `buf breaking` on the protos PostgreSQL stores.

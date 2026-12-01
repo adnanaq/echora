@@ -13,6 +13,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
+use echora_domain::{EntityType, PageKey, Provider};
+use event_bus::{CatalogueChange, catalogue_subject};
 use sqlx::{PgPool, Postgres, Transaction};
 use tracing::Level;
 use uuid::Uuid;
@@ -26,16 +28,10 @@ use crate::provider_page::{
     NamedPageDetails, collect_named_page_details, record_page_sources,
     record_referenced_page_sources,
 };
-use crate::{EntityType, Error, PageKey, PageResponse, PageSource, Provider};
+use crate::{Error, PageResponse, PageSource};
 
 /// Current canonical hash format version stored in `character.hash_format`.
 pub const CHARACTER_HASH_FORMAT: i16 = 1;
-
-/// Subject of the notice for a character's first merge.
-const CHARACTER_CREATED_SUBJECT: &str = "character.created";
-
-/// Subject of the notice for a later change to a character.
-const CHARACTER_UPDATED_SUBJECT: &str = "character.updated";
 
 /// A work a character's pages name, by the work's page, with the character's role there.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -375,9 +371,10 @@ async fn record_character_save_pages(
 /// # use sqlx::PgPool;
 /// # use url::Url;
 /// # use uuid::Uuid;
+/// # use echora_domain::{EntityType, PageKey, Provider};
 /// # use postgres_db::{
-/// #     CHARACTER_HASH_FORMAT, CharacterAppearanceInput, EntityType, PageKey, PageSource,
-/// #     Provider, SaveCharacterInput, SaveCharacterOutcome, save_character,
+/// #     CHARACTER_HASH_FORMAT, CharacterAppearanceInput, PageSource, SaveCharacterInput,
+/// #     SaveCharacterOutcome, save_character,
 /// # };
 /// # async fn example(pool: &PgPool, character_id: Uuid) -> Result<(), Box<dyn std::error::Error>> {
 /// let input = SaveCharacterInput {
@@ -489,11 +486,12 @@ pub async fn save_character(
     replace_character_mangaography(&mut tx, input.character_id, &input.mangaography).await?;
     recompute_character_graph_edges(&mut tx, input.character_id).await?;
 
-    let subject = if existing.merged_at.is_none() {
-        CHARACTER_CREATED_SUBJECT
+    let catalogue_change = if existing.merged_at.is_none() {
+        CatalogueChange::Created
     } else {
-        CHARACTER_UPDATED_SUBJECT
+        CatalogueChange::Updated
     };
+    let subject = catalogue_subject(EntityType::Character, catalogue_change);
     insert_catalogue_outbox_event(
         &mut tx,
         subject,
@@ -1085,7 +1083,7 @@ pub(crate) async fn notify_characters_naming_anime_page(
         if updated_character.is_merged {
             insert_catalogue_outbox_event(
                 tx,
-                CHARACTER_UPDATED_SUBJECT,
+                catalogue_subject(EntityType::Character, CatalogueChange::Updated),
                 updated_character.id,
                 updated_character.version,
                 None,

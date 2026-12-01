@@ -13,6 +13,7 @@ mod definitions {
     use std::sync::Arc;
     use std::time::{Duration, SystemTime};
 
+    use echora_domain::{EntityType, PageKey};
     use temporalio_macros::activities;
     use temporalio_sdk::activities::{ActivityContext, ActivityError};
     use tracing::{Level, event};
@@ -20,9 +21,8 @@ mod definitions {
 
     use crate::ports::{MergeAttemptOutcome, PortError, UpdateServicePorts};
     use crate::refresh_anime_types::{
-        EntityType, ListEntityPagesInput, ListEntityPagesOutput, MergeEntityOutput,
-        RecordRefreshInput, RefreshPageInput, RefreshPageKey, RefreshPageOutput, RefreshSettings,
-        StartEntityWorkflowsInput,
+        ListEntityPagesInput, ListEntityPagesOutput, MergeEntityOutput, RecordRefreshInput,
+        RefreshPageInput, RefreshPageOutput, RefreshSettings, StartEntityWorkflowsInput,
     };
 
     /// Maximum `Load*` -> `Merge*` -> `Save*` retries inside one merge activity attempt.
@@ -236,7 +236,7 @@ mod definitions {
         pub async fn record_page_failure(
             self: Arc<Self>,
             _ctx: ActivityContext,
-            page_key: RefreshPageKey,
+            page_key: PageKey,
         ) -> Result<(), ActivityError> {
             self.deps
                 .ports
@@ -376,7 +376,7 @@ mod definitions {
             input: RefreshPageInput,
         ) -> Result<RefreshPageOutput, ActivityError> {
             let page_key = input.page_key;
-            let heartbeat_detail = format!("{}:{}", page_key.provider, page_key.address);
+            let heartbeat_detail = format!("{}:{}", page_key.provider(), page_key.address());
             run_with_heartbeats(
                 &ctx,
                 self.deps.heartbeat_interval,

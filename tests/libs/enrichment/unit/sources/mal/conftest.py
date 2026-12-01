@@ -32,6 +32,12 @@ and review the diff. Each item reads ``<file>: <address>, captured <date>``.
   2026-11-27.
 - test_mal_episode_parser/cowboy_bebop_episodes.html:
   https://myanimelist.net/anime/1/Cowboy_Bebop/episode, captured on 2026-11-27.
+- test_mal_episode_parser/cowboy_bebop_main.html:
+  https://myanimelist.net/anime/1, captured on 2026-11-29. Its tab bar links the
+  episode list.
+- test_mal_episode_parser/cowboy_bebop_movie_main.html:
+  https://myanimelist.net/anime/5, captured on 2026-11-29. A movie whose tab bar has
+  no episode list, and whose ``/episode`` address answers with MAL's 404 page.
 """
 
 from pathlib import Path

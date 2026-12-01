@@ -86,7 +86,7 @@ async def test_merge_character_with_postgres_store_page_end_to_end() -> None:
         page_key=PageKey(
             provider="anilist",
             entity_type=anime_pb2.ENTITY_TYPE_CHARACTER,
-            address="40",
+            address="999999040",
         ),
         fetched_at=now_ts,
         responses=[

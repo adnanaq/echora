@@ -5,13 +5,14 @@
     reason = "temporalio_macros generates undocumented associated constants"
 )]
 mod definitions {
+    use echora_domain::EntityType;
     use temporalio_macros::{workflow, workflow_methods};
     use temporalio_sdk::{
         SyncWorkflowContext, WorkflowContext, WorkflowContextView, WorkflowResult,
     };
 
     use crate::refresh_anime_types::{
-        EntityType, FetchRequestedSignal, RefreshEntityInput, RefreshEntityOutcome,
+        FetchRequestedSignal, RefreshEntityInput, RefreshEntityOutcome,
     };
     use crate::refresh_anime_workflow::{
         EntityRefreshWorkflowState, RefreshCoreState, run_entity_refresh,
