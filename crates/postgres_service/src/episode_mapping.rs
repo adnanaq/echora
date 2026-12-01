@@ -12,13 +12,14 @@ use uuid::Uuid;
 
 use crate::anime_mapping::parse_proto_timestamp;
 use crate::anime_relations_mapping::{build_page_source_from_url, parse_character_target_from_url};
-use crate::service::parse_page_sources;
 use crate::service::postgres_service_proto::v1::SaveEpisodeRequest;
 use crate::service::shared_proto::v1::{
     CharacterRole, Episode, EpisodeCharacter, EpisodeListEntry, EpisodeReference,
     PageKey as ProtoPageKey, PageSource as ProtoPageSource,
 };
-use crate::service::{map_key_error, to_proto_episode_list_entry};
+use crate::service::{
+    map_key_error, parse_page_sources, to_proto_episode_list_entry, validate_merge_version,
+};
 use postgres_db::LookupText as _;
 
 /// Maps repeated `EpisodeReference` proto messages into [`EpisodeReferenceInput`]s.
@@ -153,9 +154,7 @@ pub fn build_save_episode_input(
     } = request;
     let episode_id = Uuid::parse_str(&episode_id_text)
         .map_err(|err| Status::invalid_argument(format!("invalid episode_id UUID: {err}")))?;
-    if merge_version <= 0 {
-        return Err(Status::invalid_argument("merge_version must be positive"));
-    }
+    let merge_version = validate_merge_version(merge_version)?;
     let episode = episode.ok_or_else(|| Status::invalid_argument("episode must be provided"))?;
     let page_sources = parse_page_sources(page_sources)?;
 

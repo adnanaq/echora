@@ -19,9 +19,9 @@ use crate::anime_relations_mapping::{
     build_page_source_from_url, build_source_material_xref_from_url, parse_anime_target_from_url,
 };
 use crate::episode_mapping::map_character_role;
-use crate::service::parse_page_sources;
 use crate::service::postgres_service_proto::v1::SaveCharacterRequest;
 use crate::service::shared_proto::v1::{Character, Ography};
+use crate::service::{parse_page_sources, validate_merge_version};
 
 /// Maps a `SaveCharacterRequest` payload into [`SaveCharacterInput`].
 ///
@@ -46,9 +46,7 @@ pub fn build_save_character_input(
     } = request;
     let character_id = Uuid::parse_str(&character_id_text)
         .map_err(|err| Status::invalid_argument(format!("invalid character_id UUID: {err}")))?;
-    if merge_version <= 0 {
-        return Err(Status::invalid_argument("merge_version must be positive"));
-    }
+    let merge_version = validate_merge_version(merge_version)?;
     let character =
         character.ok_or_else(|| Status::invalid_argument("character must be provided"))?;
     let page_sources = parse_page_sources(page_sources)?;

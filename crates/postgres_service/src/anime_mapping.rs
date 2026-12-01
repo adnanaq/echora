@@ -16,12 +16,12 @@ use crate::anime_relations_mapping::{
 };
 use crate::anime_schedule_and_stats_mapping::build_schedule_and_stats;
 use crate::episode_mapping::build_episode_references;
-use crate::service::parse_page_sources;
 use crate::service::postgres_service_proto::v1::SaveAnimeRequest;
 use crate::service::shared_proto::v1::{
     Anime, AnimeImages, AnimeRating, AnimeSeason, AnimeStatus, AnimeType, EntityType,
     EpisodeReference, RelationClaim, SourceMaterialType, ThemeEntry,
 };
+use crate::service::{parse_page_sources, validate_merge_version};
 use postgres_db::LookupText as _;
 
 /// Maps a `shared_proto.v1.Anime` and save metadata into [`SaveAnimeInput`].
@@ -63,9 +63,7 @@ pub fn build_save_anime_input(
     } = request;
     let anime_id = Uuid::parse_str(&anime_id_text)
         .map_err(|err| Status::invalid_argument(format!("invalid anime_id UUID: {err}")))?;
-    if merge_version <= 0 {
-        return Err(Status::invalid_argument("merge_version must be positive"));
-    }
+    let merge_version = validate_merge_version(merge_version)?;
     let anime = anime.ok_or_else(|| Status::invalid_argument("anime must be provided"))?;
     let page_sources = parse_page_sources(page_sources)?;
 
