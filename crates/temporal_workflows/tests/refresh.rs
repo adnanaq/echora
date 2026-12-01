@@ -27,16 +27,25 @@ use temporal_workflows::{
     RefreshEpisodeWorkflow, RefreshOutcome, RefreshPageInput, RefreshPageOutput, RefreshSettings,
     RefreshTrigger, StartEntityWorkflowsInput, UPDATE_SERVICE_TASK_QUEUE, UpdateServiceActivities,
     UpdateServicePorts, UpdateServiceWorkerConfig, WorkerQueueSpec, WorkflowStarterPort,
-    build_priority, build_refresh_anime_workflow_id, build_refresh_character_workflow_id,
+    WriteSynopsisWorkflow, build_priority, build_refresh_anime_workflow_id,
+    build_refresh_character_workflow_id, build_refresh_entity_workflow_id,
     build_refresh_episode_workflow_id, build_update_service_worker_options, build_worker_options,
-    build_write_synopsis_workflow_id, compute_page_backoff_seconds,
-    find_providers_without_page_fetcher, is_page_due, matches_fetch_request, merge_priority,
-    select_pages_to_refresh,
+    build_write_synopsis_workflow_id, compute_page_backoff_seconds, encode_workflow_input,
+    find_providers_without_page_fetcher, has_page_fetcher, is_page_due, matches_fetch_request,
+    merge_priority, select_pages_to_refresh,
 };
 use temporalio_client::{
-    Client, WorkflowCancelOptions, WorkflowGetResultOptions, WorkflowIdConflictPolicy,
-    WorkflowSignalOptions, WorkflowStartOptions,
+    Client, NamespacedClient as _, WorkflowCancelOptions, WorkflowDescribeOptions,
+    WorkflowExecuteUpdateOptions, WorkflowGetResultOptions, WorkflowIdConflictPolicy,
+    WorkflowSignalOptions, WorkflowStartOptions, WorkflowUpdateWithStartOptions,
 };
+use temporalio_common::WorkflowDefinition as _;
+use temporalio_common::data_converters::{
+    GenericPayloadConverter as _, PayloadConverter, RawValue, SerializationContext,
+    SerializationContextData, TemporalSerializable,
+};
+use temporalio_common::protos::temporal::api::common::v1::Payload;
+use temporalio_common::protos::temporal::api::enums::v1::WorkflowExecutionStatus;
 use temporalio_common::worker::WorkerDeploymentVersion;
 use temporalio_sdk::Worker;
 use temporalio_sdk::activities::ActivityError;
@@ -90,8 +99,10 @@ struct FakeState {
     updated_episode_ids: Vec<Uuid>,
     page_delays: BTreeMap<Provider, Duration>,
     page_errors: BTreeMap<Provider, PageErrorMode>,
+    page_errors_once: BTreeMap<Provider, PageErrorMode>,
     page_changes: BTreeMap<Provider, bool>,
     page_reported_failed: BTreeMap<Provider, bool>,
+    page_has_stored_responses: BTreeMap<Provider, bool>,
     page_started: BTreeMap<Provider, Arc<Notify>>,
     record_refresh_delay: Duration,
     record_refresh_entered: Option<Arc<Notify>>,
@@ -141,7 +152,7 @@ impl CatalogueDataPort for FakePorts {
     ) -> BoxFuture<'_, Result<RefreshPageOutput, PortError>> {
         let state = self.state.clone();
         Box::pin(async move {
-            let (delay, error_mode, has_changed, has_failed, started_notify) = {
+            let (delay, error_mode, has_changed, has_failed, has_stored_responses, started_notify) = {
                 let mut guard = state.lock().expect("lock");
                 guard.fetch_calls.push((page_key.clone(), max_age));
                 let delay = guard
@@ -149,7 +160,10 @@ impl CatalogueDataPort for FakePorts {
                     .get(&page_key.provider())
                     .copied()
                     .unwrap_or(Duration::ZERO);
-                let error_mode = guard.page_errors.get(&page_key.provider()).copied();
+                let error_mode = guard
+                    .page_errors_once
+                    .remove(&page_key.provider())
+                    .or_else(|| guard.page_errors.get(&page_key.provider()).copied());
                 let has_changed = guard
                     .page_changes
                     .get(&page_key.provider())
@@ -160,8 +174,20 @@ impl CatalogueDataPort for FakePorts {
                     .get(&page_key.provider())
                     .copied()
                     .unwrap_or(false);
+                let has_stored_responses = guard
+                    .page_has_stored_responses
+                    .get(&page_key.provider())
+                    .copied()
+                    .unwrap_or(!has_failed);
                 let started_notify = guard.page_started.get(&page_key.provider()).cloned();
-                (delay, error_mode, has_changed, has_failed, started_notify)
+                (
+                    delay,
+                    error_mode,
+                    has_changed,
+                    has_failed,
+                    has_stored_responses,
+                    started_notify,
+                )
             };
             if let Some(notify) = started_notify {
                 notify.notify_one();
@@ -183,6 +209,7 @@ impl CatalogueDataPort for FakePorts {
                     page_key,
                     has_changed,
                     has_failed,
+                    has_stored_responses,
                 }),
             }
         })
@@ -342,7 +369,30 @@ fn build_deployment(build_id: &str) -> WorkerDeploymentVersion {
 }
 
 fn fast_refresh_settings(merge_version: i32) -> RefreshSettings {
-    RefreshSettings::new(7, merge_version, 0, 0)
+    RefreshSettings::default()
+        .with_refresh_after_days(7)
+        .with_merge_version(merge_version)
+        .with_merge_first_wait_seconds(0)
+        .with_merge_coalesce_wait_seconds(0)
+}
+
+fn encode_raw<T: TemporalSerializable + 'static>(client: &Client, input: &T) -> RawValue {
+    encode_workflow_input(client.data_converter().payload_converter(), input)
+        .expect("encode test workflow input")
+}
+
+fn build_raw_json_payload(json: &str) -> Payload {
+    Payload {
+        metadata: [("encoding".to_owned(), b"json/plain".to_vec())]
+            .into_iter()
+            .collect(),
+        data: json.as_bytes().to_vec(),
+        external_payloads: Vec::new(),
+    }
+}
+
+fn build_raw_json(json: &str) -> RawValue {
+    RawValue::new(vec![build_raw_json_payload(json)])
 }
 
 async fn run_with_workers<T, F, Fut>(
@@ -485,11 +535,94 @@ fn scheduling_helpers_compute_backoff_priority_and_parse_slugs() {
         assert_eq!(<&'static str>::from(trigger), trigger.as_str());
         assert!((1..=4).contains(&trigger.default_priority_key()));
     }
+    let bad_trigger = RefreshTrigger::from_str("manual").expect_err("unknown trigger");
+    assert_eq!(bad_trigger.input(), "manual");
     assert_eq!(
-        RefreshTrigger::from_str("manual")
-            .expect_err("unknown trigger")
-            .to_string(),
-        "unknown refresh trigger: \"manual\""
+        bad_trigger.to_string(),
+        "unknown refresh trigger: \"manual\"; expected user, episode, review, fanout, sweep, seed, or remerge"
+    );
+    assert!(format!("{bad_trigger:?}").contains("manual"));
+    assert_eq!(
+        RefreshTrigger::User.child_fanout_trigger(),
+        RefreshTrigger::Fanout
+    );
+    assert_eq!(
+        RefreshTrigger::User.child_fanout_priority(NonZeroU32::new(1)),
+        None
+    );
+    assert_eq!(
+        RefreshTrigger::Seed.child_fanout_trigger(),
+        RefreshTrigger::Seed
+    );
+    assert_eq!(
+        RefreshTrigger::Seed.child_fanout_priority(NonZeroU32::new(3)),
+        NonZeroU32::new(3)
+    );
+}
+
+#[test]
+fn refresh_settings_fetcher_matrix_and_strict_serde_reject_invalid_values() {
+    assert_eq!(RefreshSettings::new(), RefreshSettings::default());
+    let err_days = RefreshSettings::new()
+        .try_with_refresh_after_days(0)
+        .expect_err("zero refresh_after_days rejected");
+    assert_eq!(err_days.setting(), "refresh_after_days");
+    assert_eq!(err_days.value(), 0);
+    let err_settings = RefreshSettings::default()
+        .try_with_merge_version(0)
+        .expect_err("zero merge_version rejected");
+    assert_eq!(err_settings.setting(), "merge_version");
+    assert_eq!(err_settings.value(), 0);
+    assert_eq!(
+        err_settings,
+        RefreshSettings::new()
+            .try_with_merge_version(0)
+            .expect_err("same invalid merge_version")
+    );
+    assert_ne!(err_days, err_settings);
+    assert!(err_settings.to_string().contains("merge_version"));
+    assert!(format!("{err_settings:?}").contains("InvalidRefreshSettingsError"));
+
+    assert_eq!(WriteSynopsisWorkflow.name(), "WriteSynopsisWorkflow");
+    assert_eq!(
+        build_refresh_entity_workflow_id(EntityType::Episode, Uuid::nil()),
+        build_refresh_episode_workflow_id(Uuid::nil())
+    );
+    assert!(has_page_fetcher(Provider::Mal, EntityType::Episode));
+    assert!(has_page_fetcher(Provider::Kitsu, EntityType::Episode));
+    assert!(!has_page_fetcher(Provider::AniDb, EntityType::Episode));
+    assert!(has_page_fetcher(Provider::AniDb, EntityType::Character));
+    assert!(!has_page_fetcher(Provider::Syoboi, EntityType::Character));
+    assert!(has_page_fetcher(Provider::Syoboi, EntityType::Anime));
+    assert!(!has_page_fetcher(Provider::Ann, EntityType::Anime));
+
+    let converter = PayloadConverter::serde_json();
+    let ser_ctx = SerializationContext::new(&SerializationContextData::None, &converter);
+    assert!(
+        converter
+            .from_payload::<FetchRequestedSignal>(
+                &ser_ctx,
+                build_raw_json_payload(r#"{"max_age_seconds":-1}"#),
+            )
+            .is_err()
+    );
+    assert!(
+        converter
+            .from_payload::<FetchRequestedSignal>(
+                &ser_ctx,
+                build_raw_json_payload(r#"{"max_age":{"secs":0,"nanos":0}}"#),
+            )
+            .is_err()
+    );
+    assert!(
+        converter
+            .from_payload::<RefreshEntityInput>(
+                &ser_ctx,
+                build_raw_json_payload(
+                    r#"{"entity_id":"00000000-0000-0000-0000-000000000000","extra":true}"#,
+                ),
+            )
+            .is_err()
     );
 }
 
@@ -994,12 +1127,15 @@ async fn refresh_anime_workflow_refreshes_due_pages_retries_aborted_and_starts_d
             let handle = client
                 .start_workflow(
                     RefreshAnimeWorkflow::run,
-                    RefreshAnimeInput {
-                        anime_id,
-                        trigger: RefreshTrigger::User,
-                        priority: NonZeroU32::new(1),
-                        pages_relinked: false,
-                    },
+                    encode_raw(
+                        &client,
+                        &RefreshAnimeInput {
+                            anime_id,
+                            trigger: RefreshTrigger::User,
+                            priority: NonZeroU32::new(1),
+                            pages_relinked: false,
+                        },
+                    ),
                     WorkflowStartOptions::new(
                         UPDATE_SERVICE_TASK_QUEUE,
                         build_refresh_anime_workflow_id(anime_id),
@@ -1044,7 +1180,11 @@ async fn refresh_anime_workflow_refreshes_due_pages_retries_aborted_and_starts_d
     ensure!(state.started_batches[0].created_episode_ids == vec![created_ep]);
     ensure!(state.started_batches[0].updated_episode_ids == vec![updated_ep]);
     ensure!(state.started_batches[0].synopsis_anime_id.is_none());
+    ensure!(state.started_batches[0].trigger == RefreshTrigger::Fanout);
+    ensure!(state.started_batches[0].priority.is_none());
     ensure!(state.started_batches[1].synopsis_anime_id == Some(anime_id));
+    ensure!(state.started_batches[1].trigger == RefreshTrigger::User);
+    ensure!(state.started_batches[1].priority == NonZeroU32::new(1));
     Ok(())
 }
 
@@ -1069,17 +1209,24 @@ async fn refresh_anime_workflow_default_input_uses_worker_merge_version_and_swee
     let outcome = run_with_workers(
         "test-worker-settings",
         fake.clone(),
-        RefreshSettings::new(14, 3, 0, 0),
+        RefreshSettings::default()
+            .with_refresh_after_days(14)
+            .with_merge_version(3)
+            .with_merge_first_wait_seconds(0)
+            .with_merge_coalesce_wait_seconds(0),
         &[],
         None,
         |client| async move {
             let handle = client
                 .start_workflow(
                     RefreshAnimeWorkflow::run,
-                    RefreshAnimeInput {
-                        anime_id,
-                        ..RefreshAnimeInput::default()
-                    },
+                    encode_raw(
+                        &client,
+                        &RefreshAnimeInput {
+                            anime_id,
+                            ..RefreshAnimeInput::default()
+                        },
+                    ),
                     WorkflowStartOptions::new(
                         UPDATE_SERVICE_TASK_QUEUE,
                         build_refresh_anime_workflow_id(anime_id),
@@ -1117,7 +1264,7 @@ async fn refresh_anime_workflow_remerge_trigger_skips_due_pages_and_merges_store
     {
         let mut guard = fake.state.lock().expect("lock");
         guard.pages = EntityPages {
-            pages: vec![build_page_summary(Provider::Mal, "1", false, None)],
+            pages: vec![build_page_summary(Provider::Mal, "1", false, Some(1_000))],
             entity_merge_version: Some(1),
         };
     }
@@ -1133,12 +1280,15 @@ async fn refresh_anime_workflow_remerge_trigger_skips_due_pages_and_merges_store
             let handle = client
                 .start_workflow(
                     RefreshAnimeWorkflow::run,
-                    RefreshAnimeInput {
-                        anime_id,
-                        trigger: RefreshTrigger::Remerge,
-                        priority: None,
-                        pages_relinked: false,
-                    },
+                    encode_raw(
+                        &client,
+                        &RefreshAnimeInput {
+                            anime_id,
+                            trigger: RefreshTrigger::Remerge,
+                            priority: None,
+                            pages_relinked: false,
+                        },
+                    ),
                     WorkflowStartOptions::new(
                         UPDATE_SERVICE_TASK_QUEUE,
                         build_refresh_anime_workflow_id(anime_id),
@@ -1196,12 +1346,15 @@ async fn refresh_anime_workflow_signals_during_record_refresh_and_synopsis_trigg
             let handle = client
                 .start_workflow(
                     RefreshAnimeWorkflow::run,
-                    RefreshAnimeInput {
-                        anime_id,
-                        trigger: RefreshTrigger::User,
-                        priority: NonZeroU32::new(1),
-                        pages_relinked: false,
-                    },
+                    encode_raw(
+                        &client,
+                        &RefreshAnimeInput {
+                            anime_id,
+                            trigger: RefreshTrigger::User,
+                            priority: NonZeroU32::new(1),
+                            pages_relinked: false,
+                        },
+                    ),
                     WorkflowStartOptions::new(
                         UPDATE_SERVICE_TASK_QUEUE,
                         build_refresh_anime_workflow_id(anime_id),
@@ -1219,14 +1372,14 @@ async fn refresh_anime_workflow_signals_during_record_refresh_and_synopsis_trigg
                 .await?;
             record_entered.notified().await;
             handle
-                .signal(
+                .execute_update(
                     RefreshAnimeWorkflow::fetch_requested,
                     FetchRequestedSignal {
                         providers: vec![Provider::Kitsu],
                         max_age: Duration::ZERO,
                         priority: NonZeroU32::new(1),
                     },
-                    WorkflowSignalOptions::default(),
+                    WorkflowExecuteUpdateOptions::default(),
                 )
                 .await?;
             let result: RefreshAnimeOutcome = tokio::time::timeout(
@@ -1277,19 +1430,26 @@ async fn refresh_anime_workflow_handles_early_merge_wait_condition_and_blocked_p
     let outcome = run_with_workers(
         "test-early",
         fake.clone(),
-        RefreshSettings::new(7, 2, 1, 1),
+        RefreshSettings::default()
+            .with_refresh_after_days(7)
+            .with_merge_version(2)
+            .with_merge_first_wait_seconds(1)
+            .with_merge_coalesce_wait_seconds(1),
         &[Provider::Mal, Provider::AniList],
         None,
         |client| async move {
             let handle = client
                 .start_workflow(
                     RefreshAnimeWorkflow::run,
-                    RefreshAnimeInput {
-                        anime_id,
-                        trigger: RefreshTrigger::Sweep,
-                        priority: NonZeroU32::new(3),
-                        pages_relinked: false,
-                    },
+                    encode_raw(
+                        &client,
+                        &RefreshAnimeInput {
+                            anime_id,
+                            trigger: RefreshTrigger::Sweep,
+                            priority: NonZeroU32::new(3),
+                            pages_relinked: false,
+                        },
+                    ),
                     WorkflowStartOptions::new(
                         UPDATE_SERVICE_TASK_QUEUE,
                         build_refresh_anime_workflow_id(anime_id),
@@ -1300,14 +1460,14 @@ async fn refresh_anime_workflow_handles_early_merge_wait_condition_and_blocked_p
                 .await?;
             tokio::time::sleep(Duration::from_millis(1_200)).await;
             handle
-                .signal(
+                .execute_update(
                     RefreshAnimeWorkflow::fetch_requested,
                     FetchRequestedSignal {
                         providers: vec![Provider::Mal],
                         max_age: Duration::ZERO,
                         priority: NonZeroU32::new(1),
                     },
-                    WorkflowSignalOptions::default(),
+                    WorkflowExecuteUpdateOptions::default(),
                 )
                 .await?;
             handle
@@ -1368,10 +1528,13 @@ async fn refresh_anime_workflow_records_page_failures_for_non_retryable_and_time
             let handle = client
                 .start_workflow(
                     RefreshAnimeWorkflow::run,
-                    RefreshAnimeInput {
-                        anime_id,
-                        ..RefreshAnimeInput::default()
-                    },
+                    encode_raw(
+                        &client,
+                        &RefreshAnimeInput {
+                            anime_id,
+                            ..RefreshAnimeInput::default()
+                        },
+                    ),
                     WorkflowStartOptions::new(
                         UPDATE_SERVICE_TASK_QUEUE,
                         build_refresh_anime_workflow_id(anime_id),
@@ -1425,12 +1588,15 @@ async fn assert_workflow_failure_records_failed(
             let handle = client
                 .start_workflow(
                     RefreshAnimeWorkflow::run,
-                    RefreshAnimeInput {
-                        anime_id,
-                        trigger: RefreshTrigger::User,
-                        priority: NonZeroU32::new(1),
-                        pages_relinked: true,
-                    },
+                    encode_raw(
+                        &client,
+                        &RefreshAnimeInput {
+                            anime_id,
+                            trigger: RefreshTrigger::User,
+                            priority: NonZeroU32::new(1),
+                            pages_relinked: true,
+                        },
+                    ),
                     WorkflowStartOptions::new(
                         UPDATE_SERVICE_TASK_QUEUE,
                         build_refresh_anime_workflow_id(anime_id),
@@ -1468,7 +1634,15 @@ async fn refresh_anime_workflow_records_failed_when_merge_fails_non_retryably() 
 {
     assert_workflow_failure_records_failed("test-fail-merge", |guard| {
         guard.merge_fail_non_retryable = true;
-        guard.pages.entity_merge_version = Some(0);
+        guard.pages = EntityPages {
+            pages: vec![build_page_summary(
+                Provider::Mal,
+                "1",
+                false,
+                Some(i64::MAX / 2),
+            )],
+            entity_merge_version: Some(0),
+        };
     })
     .await
 }
@@ -1478,7 +1652,15 @@ async fn refresh_anime_workflow_records_failed_when_synopsis_start_fails() -> an
     assert_workflow_failure_records_failed("test-fail-synopsis", |guard| {
         guard.has_changed_synopses = true;
         guard.synopsis_start_fail = true;
-        guard.pages.entity_merge_version = Some(0);
+        guard.pages = EntityPages {
+            pages: vec![build_page_summary(
+                Provider::Mal,
+                "1",
+                false,
+                Some(i64::MAX / 2),
+            )],
+            entity_merge_version: Some(0),
+        };
     })
     .await
 }
@@ -1519,17 +1701,24 @@ async fn refresh_anime_workflow_cancellation_cancels_in_flight_pages_and_records
     let cancelled = run_with_workers(
         "test-cancel-wf",
         fake.clone(),
-        RefreshSettings::new(7, 1, 60, 60),
+        RefreshSettings::default()
+            .with_refresh_after_days(7)
+            .with_merge_version(1)
+            .with_merge_first_wait_seconds(60)
+            .with_merge_coalesce_wait_seconds(60),
         &[Provider::Kitsu, Provider::Mal],
         Some(Duration::from_millis(50)),
         |client| async move {
             let handle = client
                 .start_workflow(
                     RefreshAnimeWorkflow::run,
-                    RefreshAnimeInput {
-                        anime_id,
-                        ..RefreshAnimeInput::default()
-                    },
+                    encode_raw(
+                        &client,
+                        &RefreshAnimeInput {
+                            anime_id,
+                            ..RefreshAnimeInput::default()
+                        },
+                    ),
                     WorkflowStartOptions::new(
                         UPDATE_SERVICE_TASK_QUEUE,
                         build_refresh_anime_workflow_id(anime_id),
@@ -1587,17 +1776,24 @@ async fn refresh_anime_workflow_coalesces_late_pages_and_cancels_unused_timer() 
     let outcome = run_with_workers(
         "test-coalesce",
         fake.clone(),
-        RefreshSettings::new(7, 1, 1, 5),
+        RefreshSettings::default()
+            .with_refresh_after_days(7)
+            .with_merge_version(1)
+            .with_merge_first_wait_seconds(1)
+            .with_merge_coalesce_wait_seconds(5),
         &[Provider::Mal, Provider::Kitsu, Provider::AniList],
         None,
         |client| async move {
             let handle = client
                 .start_workflow(
                     RefreshAnimeWorkflow::run,
-                    RefreshAnimeInput {
-                        anime_id,
-                        ..RefreshAnimeInput::default()
-                    },
+                    encode_raw(
+                        &client,
+                        &RefreshAnimeInput {
+                            anime_id,
+                            ..RefreshAnimeInput::default()
+                        },
+                    ),
                     WorkflowStartOptions::new(
                         UPDATE_SERVICE_TASK_QUEUE,
                         build_refresh_anime_workflow_id(anime_id),
@@ -1645,10 +1841,13 @@ async fn refresh_anime_workflow_record_refresh_failure_does_not_double_record() 
             let handle = client
                 .start_workflow(
                     RefreshAnimeWorkflow::run,
-                    RefreshAnimeInput {
-                        anime_id,
-                        ..RefreshAnimeInput::default()
-                    },
+                    encode_raw(
+                        &client,
+                        &RefreshAnimeInput {
+                            anime_id,
+                            ..RefreshAnimeInput::default()
+                        },
+                    ),
                     WorkflowStartOptions::new(
                         UPDATE_SERVICE_TASK_QUEUE,
                         build_refresh_anime_workflow_id(anime_id),
@@ -1694,17 +1893,24 @@ async fn refresh_anime_workflow_mid_batch_merge_failure_cancels_remaining_pages(
     let failed = run_with_workers(
         "test-mid-batch-fail",
         fake.clone(),
-        RefreshSettings::new(7, 1, 1, 1),
+        RefreshSettings::default()
+            .with_refresh_after_days(7)
+            .with_merge_version(1)
+            .with_merge_first_wait_seconds(1)
+            .with_merge_coalesce_wait_seconds(1),
         &[Provider::Mal, Provider::AniList],
         Some(Duration::from_millis(50)),
         |client| async move {
             let handle = client
                 .start_workflow(
                     RefreshAnimeWorkflow::run,
-                    RefreshAnimeInput {
-                        anime_id,
-                        ..RefreshAnimeInput::default()
-                    },
+                    encode_raw(
+                        &client,
+                        &RefreshAnimeInput {
+                            anime_id,
+                            ..RefreshAnimeInput::default()
+                        },
+                    ),
                     WorkflowStartOptions::new(
                         UPDATE_SERVICE_TASK_QUEUE,
                         build_refresh_anime_workflow_id(anime_id),
@@ -1757,17 +1963,24 @@ async fn refresh_anime_workflow_mid_batch_merge_signal_cancels_timer_and_tracks_
     let outcome = run_with_workers(
         "test-mid-batch-signal",
         fake.clone(),
-        RefreshSettings::new(7, 1, 60, 60),
+        RefreshSettings::default()
+            .with_refresh_after_days(7)
+            .with_merge_version(1)
+            .with_merge_first_wait_seconds(60)
+            .with_merge_coalesce_wait_seconds(60),
         &[Provider::Mal, Provider::Kitsu],
         None,
         |client| async move {
             let handle = client
                 .start_workflow(
                     RefreshAnimeWorkflow::run,
-                    RefreshAnimeInput {
-                        anime_id,
-                        ..RefreshAnimeInput::default()
-                    },
+                    encode_raw(
+                        &client,
+                        &RefreshAnimeInput {
+                            anime_id,
+                            ..RefreshAnimeInput::default()
+                        },
+                    ),
                     WorkflowStartOptions::new(
                         UPDATE_SERVICE_TASK_QUEUE,
                         build_refresh_anime_workflow_id(anime_id),
@@ -1833,10 +2046,13 @@ async fn refresh_anime_workflow_record_page_failure_error_cancels_remaining_page
             let handle = client
                 .start_workflow(
                     RefreshAnimeWorkflow::run,
-                    RefreshAnimeInput {
-                        anime_id,
-                        ..RefreshAnimeInput::default()
-                    },
+                    encode_raw(
+                        &client,
+                        &RefreshAnimeInput {
+                            anime_id,
+                            ..RefreshAnimeInput::default()
+                        },
+                    ),
                     WorkflowStartOptions::new(
                         UPDATE_SERVICE_TASK_QUEUE,
                         build_refresh_anime_workflow_id(anime_id),
@@ -1893,12 +2109,15 @@ async fn refresh_episode_workflow_executes_end_to_end_with_aborted_retry() -> an
             let ep_handle = client
                 .start_workflow(
                     RefreshEpisodeWorkflow::run,
-                    RefreshEntityInput {
-                        entity_id: episode_id,
-                        trigger: RefreshTrigger::Episode,
-                        priority: NonZeroU32::new(2),
-                        pages_relinked: false,
-                    },
+                    encode_raw(
+                        &client,
+                        &RefreshEntityInput {
+                            entity_id: episode_id,
+                            trigger: RefreshTrigger::Episode,
+                            priority: NonZeroU32::new(2),
+                            pages_relinked: false,
+                        },
+                    ),
                     WorkflowStartOptions::new(
                         UPDATE_SERVICE_TASK_QUEUE,
                         build_refresh_episode_workflow_id(episode_id),
@@ -1964,29 +2183,35 @@ async fn refresh_character_workflow_executes_end_to_end_with_signals() -> anyhow
         &[Provider::Mal],
         None,
         |client| async move {
-            let ch_handle = client
-                .signal_with_start_workflow(
+            client
+                .execute_update_with_start_workflow(
                     RefreshCharacterWorkflow::run,
-                    RefreshEntityInput {
-                        entity_id: character_id,
-                        trigger: RefreshTrigger::User,
-                        priority: NonZeroU32::new(1),
-                        pages_relinked: false,
-                    },
+                    encode_raw(
+                        &client,
+                        &RefreshEntityInput {
+                            entity_id: character_id,
+                            trigger: RefreshTrigger::User,
+                            priority: NonZeroU32::new(1),
+                            pages_relinked: false,
+                        },
+                    ),
                     RefreshCharacterWorkflow::fetch_requested,
                     FetchRequestedSignal {
                         providers: vec![Provider::Mal],
                         max_age: Duration::ZERO,
                         priority: NonZeroU32::new(1),
                     },
-                    WorkflowStartOptions::new(
+                    WorkflowUpdateWithStartOptions::new(
                         UPDATE_SERVICE_TASK_QUEUE,
                         build_refresh_character_workflow_id(character_id),
+                        WorkflowIdConflictPolicy::UseExisting,
                     )
-                    .id_conflict_policy(WorkflowIdConflictPolicy::UseExisting)
                     .build(),
                 )
                 .await?;
+            let ch_handle = client.get_workflow_handle::<RefreshCharacterWorkflow>(
+                build_refresh_character_workflow_id(character_id),
+            );
             ch_handle
                 .signal(
                     RefreshCharacterWorkflow::merge_requested,
@@ -2050,12 +2275,15 @@ async fn refresh_episode_workflow_with_no_pages_merges_when_signaled_with_start(
             let handle = client
                 .signal_with_start_workflow(
                     RefreshEpisodeWorkflow::run,
-                    RefreshEntityInput {
-                        entity_id: episode_id,
-                        trigger: RefreshTrigger::Sweep,
-                        priority: None,
-                        pages_relinked: false,
-                    },
+                    encode_raw(
+                        &client,
+                        &RefreshEntityInput {
+                            entity_id: episode_id,
+                            trigger: RefreshTrigger::Sweep,
+                            priority: None,
+                            pages_relinked: false,
+                        },
+                    ),
                     RefreshEpisodeWorkflow::merge_requested,
                     (),
                     WorkflowStartOptions::new(
@@ -2120,29 +2348,35 @@ async fn refresh_episode_workflow_handles_fetch_requested_signal() -> anyhow::Re
         &[Provider::Mal],
         None,
         |client| async move {
-            let handle = client
-                .signal_with_start_workflow(
+            client
+                .execute_update_with_start_workflow(
                     RefreshEpisodeWorkflow::run,
-                    RefreshEntityInput {
-                        entity_id: episode_id,
-                        trigger: RefreshTrigger::Episode,
-                        priority: NonZeroU32::new(2),
-                        pages_relinked: false,
-                    },
+                    encode_raw(
+                        &client,
+                        &RefreshEntityInput {
+                            entity_id: episode_id,
+                            trigger: RefreshTrigger::Episode,
+                            priority: NonZeroU32::new(2),
+                            pages_relinked: false,
+                        },
+                    ),
                     RefreshEpisodeWorkflow::fetch_requested,
                     FetchRequestedSignal {
                         providers: vec![Provider::Mal],
                         max_age: Duration::ZERO,
                         priority: NonZeroU32::new(1),
                     },
-                    WorkflowStartOptions::new(
+                    WorkflowUpdateWithStartOptions::new(
                         UPDATE_SERVICE_TASK_QUEUE,
                         build_refresh_episode_workflow_id(episode_id),
+                        WorkflowIdConflictPolicy::UseExisting,
                     )
-                    .id_conflict_policy(WorkflowIdConflictPolicy::UseExisting)
                     .build(),
                 )
                 .await?;
+            let handle = client.get_workflow_handle::<RefreshEpisodeWorkflow>(
+                build_refresh_episode_workflow_id(episode_id),
+            );
             let out: RefreshEntityOutcome = tokio::time::timeout(
                 TEST_WAIT,
                 handle.get_result(WorkflowGetResultOptions::default()),
@@ -2166,7 +2400,18 @@ async fn refresh_episode_and_character_workflows_record_failed_on_merge_error() 
     {
         let mut guard = fake.state.lock().expect("lock");
         guard.merge_fail_non_retryable = true;
-        guard.pages.entity_merge_version = Some(0);
+        guard.pages = EntityPages {
+            pages: vec![EntityPageSummary {
+                page_key: PageKey::new(Provider::Mal, EntityType::Character, "1")
+                    .expect("valid page key"),
+                is_partial_source: false,
+                fetched_at_epoch_seconds: Some(i64::MAX / 2),
+                is_dead: false,
+                fetch_failed_at_epoch_seconds: None,
+                fetch_failures: 0,
+            }],
+            entity_merge_version: Some(0),
+        };
     }
 
     let episode_id = Uuid::now_v7();
@@ -2181,10 +2426,13 @@ async fn refresh_episode_and_character_workflows_record_failed_on_merge_error() 
             let ep_handle = client
                 .start_workflow(
                     RefreshEpisodeWorkflow::run,
-                    RefreshEntityInput {
-                        entity_id: episode_id,
-                        ..RefreshEntityInput::default()
-                    },
+                    encode_raw(
+                        &client,
+                        &RefreshEntityInput {
+                            entity_id: episode_id,
+                            ..RefreshEntityInput::default()
+                        },
+                    ),
                     WorkflowStartOptions::new(
                         UPDATE_SERVICE_TASK_QUEUE,
                         build_refresh_episode_workflow_id(episode_id),
@@ -2201,10 +2449,13 @@ async fn refresh_episode_and_character_workflows_record_failed_on_merge_error() 
             let ch_handle = client
                 .start_workflow(
                     RefreshCharacterWorkflow::run,
-                    RefreshEntityInput {
-                        entity_id: character_id,
-                        ..RefreshEntityInput::default()
-                    },
+                    encode_raw(
+                        &client,
+                        &RefreshEntityInput {
+                            entity_id: character_id,
+                            ..RefreshEntityInput::default()
+                        },
+                    ),
                     WorkflowStartOptions::new(
                         UPDATE_SERVICE_TASK_QUEUE,
                         build_refresh_character_workflow_id(character_id),
@@ -2235,6 +2486,840 @@ async fn refresh_episode_and_character_workflows_record_failed_on_merge_error() 
                     7
                 ),
             ]
+    );
+    Ok(())
+}
+
+/// Sends a raw `fetch_requested` update directly via Temporal's gRPC client to test invalid JSON.
+async fn send_raw_fetch_update(
+    client: &Client,
+    workflow_id: String,
+    json: &str,
+) -> Result<(), String> {
+    use temporalio_client::grpc::WorkflowService as _;
+    use temporalio_common::protos::temporal::api::common::v1::{Payloads, WorkflowExecution};
+    use temporalio_common::protos::temporal::api::enums::v1::UpdateWorkflowExecutionLifecycleStage;
+    use temporalio_common::protos::temporal::api::update::v1::{
+        Input as UpdateInput, Meta as UpdateMeta, Request as UpdateRequest, WaitPolicy,
+        outcome::Value as OutcomeValue,
+    };
+    use temporalio_common::protos::temporal::api::workflowservice::v1::UpdateWorkflowExecutionRequest;
+
+    let mut rpc_client = client.clone();
+    let request = UpdateWorkflowExecutionRequest {
+        namespace: client.namespace(),
+        workflow_execution: Some(WorkflowExecution {
+            workflow_id,
+            run_id: String::new(),
+        }),
+        wait_policy: Some(WaitPolicy {
+            lifecycle_stage: UpdateWorkflowExecutionLifecycleStage::Completed as i32,
+        }),
+        request: Some(UpdateRequest {
+            meta: Some(UpdateMeta {
+                update_id: format!("bad-update-{}", Uuid::now_v7()),
+                identity: "test-client".to_owned(),
+            }),
+            input: Some(UpdateInput {
+                header: None,
+                name: "fetch_requested".to_owned(),
+                args: Some(Payloads {
+                    payloads: vec![build_raw_json_payload(json)],
+                }),
+            }),
+            ..UpdateRequest::default()
+        }),
+        first_execution_run_id: String::new(),
+    };
+    let response = rpc_client
+        .update_workflow_execution(temporalio_client::tonic::Request::new(request))
+        .await
+        .map_err(|status| status.to_string())?
+        .into_inner();
+    match response.outcome.and_then(|outcome| outcome.value) {
+        Some(OutcomeValue::Failure(failure)) => Err(failure.message),
+        Some(OutcomeValue::Success(_)) => Ok(()),
+        None => Err("update returned no outcome".to_owned()),
+    }
+}
+
+#[tokio::test]
+async fn bad_start_inputs_fail_cleanly_without_wedging_all_three_workflows() -> anyhow::Result<()> {
+    let fake = FakePorts::default();
+    let sample_id = Uuid::now_v7();
+    let bad_anime_payloads = [
+        format!(r#"{{"anime_id":"{sample_id}","trigger":"manual"}}"#),
+        format!(r#"{{"anime_id":"{sample_id}","priority":0}}"#),
+        format!(r#"{{"anime_id":"{sample_id}","priority":9}}"#),
+        format!(r#"{{"anime_id":"{sample_id}","unexpected_field":true}}"#),
+    ];
+    let bad_entity_payloads = [
+        format!(r#"{{"entity_id":"{sample_id}","trigger":"manual"}}"#),
+        format!(r#"{{"entity_id":"{sample_id}","priority":0}}"#),
+        format!(r#"{{"entity_id":"{sample_id}","priority":9}}"#),
+        format!(r#"{{"entity_id":"{sample_id}","unexpected_field":true}}"#),
+    ];
+
+    run_with_workers(
+        "test-b1-bad-start",
+        fake.clone(),
+        fast_refresh_settings(1),
+        &[],
+        None,
+        |client| async move {
+            for (idx, payload) in bad_anime_payloads.iter().enumerate() {
+                let wf_id = format!("bad-anime-{idx}-{}", Uuid::now_v7());
+                let handle = client
+                    .start_workflow(
+                        RefreshAnimeWorkflow::run,
+                        build_raw_json(payload),
+                        WorkflowStartOptions::new(UPDATE_SERVICE_TASK_QUEUE, wf_id).build(),
+                    )
+                    .await?;
+                let res: Result<RefreshAnimeOutcome, _> = tokio::time::timeout(
+                    TEST_WAIT,
+                    handle.get_result(WorkflowGetResultOptions::default()),
+                )
+                .await?;
+                ensure!(res.is_err(), "bad anime start {payload} must fail");
+                let desc = handle.describe(WorkflowDescribeOptions::default()).await?;
+                let status = desc
+                    .raw_description
+                    .workflow_execution_info
+                    .map(|info| info.status);
+                ensure!(status == Some(WorkflowExecutionStatus::Failed as i32));
+            }
+            for (idx, payload) in bad_entity_payloads.iter().enumerate() {
+                let ep_wf_id = format!("bad-ep-{idx}-{}", Uuid::now_v7());
+                let ep_handle = client
+                    .start_workflow(
+                        RefreshEpisodeWorkflow::run,
+                        build_raw_json(payload),
+                        WorkflowStartOptions::new(UPDATE_SERVICE_TASK_QUEUE, ep_wf_id).build(),
+                    )
+                    .await?;
+                let ep_res: Result<RefreshEntityOutcome, _> = tokio::time::timeout(
+                    TEST_WAIT,
+                    ep_handle.get_result(WorkflowGetResultOptions::default()),
+                )
+                .await?;
+                ensure!(ep_res.is_err(), "bad episode start {payload} must fail");
+                let ep_desc = ep_handle
+                    .describe(WorkflowDescribeOptions::default())
+                    .await?;
+                ensure!(
+                    ep_desc
+                        .raw_description
+                        .workflow_execution_info
+                        .map(|info| info.status)
+                        == Some(WorkflowExecutionStatus::Failed as i32)
+                );
+
+                let ch_wf_id = format!("bad-ch-{idx}-{}", Uuid::now_v7());
+                let ch_handle = client
+                    .start_workflow(
+                        RefreshCharacterWorkflow::run,
+                        build_raw_json(payload),
+                        WorkflowStartOptions::new(UPDATE_SERVICE_TASK_QUEUE, ch_wf_id).build(),
+                    )
+                    .await?;
+                let ch_res: Result<RefreshEntityOutcome, _> = tokio::time::timeout(
+                    TEST_WAIT,
+                    ch_handle.get_result(WorkflowGetResultOptions::default()),
+                )
+                .await?;
+                ensure!(ch_res.is_err(), "bad character start {payload} must fail");
+                let ch_desc = ch_handle
+                    .describe(WorkflowDescribeOptions::default())
+                    .await?;
+                ensure!(
+                    ch_desc
+                        .raw_description
+                        .workflow_execution_info
+                        .map(|info| info.status)
+                        == Some(WorkflowExecutionStatus::Failed as i32)
+                );
+            }
+            Ok(())
+        },
+    )
+    .await?;
+
+    let state = fake.state.lock().expect("lock");
+    ensure!(state.recorded_outcomes.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn bad_fetch_requested_updates_are_rejected_without_wedging_all_three_workflows()
+-> anyhow::Result<()> {
+    let mal_started = Arc::new(Notify::new());
+    let fake = FakePorts::default();
+    {
+        let mut guard = fake.state.lock().expect("lock");
+        guard
+            .page_delays
+            .insert(Provider::Mal, Duration::from_millis(600));
+        guard
+            .page_started
+            .insert(Provider::Mal, mal_started.clone());
+    }
+
+    let bad_updates = [
+        r#"{"providers":["myanimelist"]}"#,
+        r#"{"max_age_seconds":-1}"#,
+        r#"{"max_age":{"secs":0,"nanos":0}}"#,
+        r#"{"priority":0}"#,
+        r#"{"priority":9}"#,
+    ];
+
+    let anime_id = Uuid::now_v7();
+    let fake_for_setup = fake.clone();
+    run_with_workers(
+        "test-b1-bad-updates",
+        fake.clone(),
+        fast_refresh_settings(1),
+        &[Provider::Mal],
+        None,
+        |client| async move {
+            // 1. Anime workflow
+            {
+                let mut guard = fake_for_setup.state.lock().expect("lock");
+                guard.pages = EntityPages {
+                    pages: vec![build_page_summary(Provider::Mal, "1", false, None)],
+                    entity_merge_version: Some(1),
+                };
+            }
+            let anime_wf_id = build_refresh_anime_workflow_id(anime_id);
+            let anime_handle = client
+                .start_workflow(
+                    RefreshAnimeWorkflow::run,
+                    encode_raw(
+                        &client,
+                        &RefreshAnimeInput {
+                            anime_id,
+                            ..RefreshAnimeInput::default()
+                        },
+                    ),
+                    WorkflowStartOptions::new(UPDATE_SERVICE_TASK_QUEUE, anime_wf_id.clone())
+                        .build(),
+                )
+                .await?;
+            mal_started.notified().await;
+            for bad_json in bad_updates {
+                ensure!(
+                    send_raw_fetch_update(&client, anime_wf_id.clone(), bad_json)
+                        .await
+                        .is_err(),
+                    "bad anime update {bad_json} must be rejected"
+                );
+            }
+            let anime_out: RefreshAnimeOutcome = tokio::time::timeout(
+                TEST_WAIT,
+                anime_handle.get_result(WorkflowGetResultOptions::default()),
+            )
+            .await??;
+            ensure!(anime_out.final_outcome == RefreshOutcome::Succeeded);
+            Ok(())
+        },
+    )
+    .await
+}
+
+fn build_entity_page_summary(
+    provider: Provider,
+    entity_type: EntityType,
+    address: &str,
+) -> EntityPageSummary {
+    EntityPageSummary {
+        page_key: PageKey::new(provider, entity_type, address).expect("valid page key"),
+        is_partial_source: false,
+        fetched_at_epoch_seconds: None,
+        is_dead: false,
+        fetch_failed_at_epoch_seconds: None,
+        fetch_failures: 0,
+    }
+}
+
+#[tokio::test]
+async fn bad_fetch_requested_updates_are_rejected_without_wedging_episode_and_character_workflows()
+-> anyhow::Result<()> {
+    let mal_started = Arc::new(Notify::new());
+    let fake = FakePorts::default();
+    {
+        let mut guard = fake.state.lock().expect("lock");
+        guard
+            .page_delays
+            .insert(Provider::Mal, Duration::from_millis(600));
+        guard
+            .page_started
+            .insert(Provider::Mal, mal_started.clone());
+    }
+    let episode_id = Uuid::now_v7();
+    let character_id = Uuid::now_v7();
+    let fake_for_setup = fake.clone();
+    run_with_workers(
+        "test-b1-bad-entity-updates",
+        fake,
+        fast_refresh_settings(1),
+        &[Provider::Mal],
+        None,
+        |client| async move {
+            {
+                let mut guard = fake_for_setup.state.lock().expect("lock");
+                guard.pages = EntityPages {
+                    pages: vec![build_entity_page_summary(
+                        Provider::Mal,
+                        EntityType::Episode,
+                        "1:1",
+                    )],
+                    entity_merge_version: Some(1),
+                };
+            }
+            let ep_wf_id = build_refresh_episode_workflow_id(episode_id);
+            let ep_handle = client
+                .start_workflow(
+                    RefreshEpisodeWorkflow::run,
+                    encode_raw(
+                        &client,
+                        &RefreshEntityInput {
+                            entity_id: episode_id,
+                            ..RefreshEntityInput::default()
+                        },
+                    ),
+                    WorkflowStartOptions::new(UPDATE_SERVICE_TASK_QUEUE, ep_wf_id.clone()).build(),
+                )
+                .await?;
+            mal_started.notified().await;
+            ensure!(
+                send_raw_fetch_update(&client, ep_wf_id, r#"{"providers":["myanimelist"]}"#)
+                    .await
+                    .is_err()
+            );
+            let ep_out: RefreshEntityOutcome = tokio::time::timeout(
+                TEST_WAIT,
+                ep_handle.get_result(WorkflowGetResultOptions::default()),
+            )
+            .await??;
+            ensure!(ep_out.final_outcome == RefreshOutcome::Succeeded);
+
+            {
+                let mut guard = fake_for_setup.state.lock().expect("lock");
+                guard.pages = EntityPages {
+                    pages: vec![build_entity_page_summary(
+                        Provider::Mal,
+                        EntityType::Character,
+                        "1",
+                    )],
+                    entity_merge_version: Some(1),
+                };
+            }
+            let ch_wf_id = build_refresh_character_workflow_id(character_id);
+            let ch_handle = client
+                .start_workflow(
+                    RefreshCharacterWorkflow::run,
+                    encode_raw(
+                        &client,
+                        &RefreshEntityInput {
+                            entity_id: character_id,
+                            ..RefreshEntityInput::default()
+                        },
+                    ),
+                    WorkflowStartOptions::new(UPDATE_SERVICE_TASK_QUEUE, ch_wf_id.clone()).build(),
+                )
+                .await?;
+            mal_started.notified().await;
+            ensure!(
+                send_raw_fetch_update(&client, ch_wf_id, r#"{"priority":9}"#)
+                    .await
+                    .is_err()
+            );
+            let ch_out: RefreshEntityOutcome = tokio::time::timeout(
+                TEST_WAIT,
+                ch_handle.get_result(WorkflowGetResultOptions::default()),
+            )
+            .await??;
+            ensure!(ch_out.final_outcome == RefreshOutcome::Succeeded);
+            Ok(())
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn unmerged_character_and_anime_skip_merge_when_all_fetches_fail_or_not_found()
+-> anyhow::Result<()> {
+    // 1. Unmerged character whose page fetch fails -> merges_run == 0, PagesFailed (never Failed)
+    let fake_fail = FakePorts::default();
+    {
+        let mut guard = fake_fail.state.lock().expect("lock");
+        guard
+            .page_errors
+            .insert(Provider::AniList, PageErrorMode::NonRetryable);
+        guard.merge_fail_non_retryable = true;
+        guard.pages = EntityPages {
+            pages: vec![EntityPageSummary {
+                page_key: PageKey::new(Provider::AniList, EntityType::Character, "99")
+                    .expect("valid page key"),
+                is_partial_source: false,
+                fetched_at_epoch_seconds: None,
+                is_dead: false,
+                fetch_failed_at_epoch_seconds: None,
+                fetch_failures: 0,
+            }],
+            entity_merge_version: None,
+        };
+    }
+    let ch_fail_id = Uuid::now_v7();
+    let ch_fail_out = run_with_workers(
+        "test-b2-ch-fail",
+        fake_fail.clone(),
+        fast_refresh_settings(1),
+        &[Provider::AniList],
+        None,
+        |client| async move {
+            let handle = client
+                .start_workflow(
+                    RefreshCharacterWorkflow::run,
+                    encode_raw(
+                        &client,
+                        &RefreshEntityInput {
+                            entity_id: ch_fail_id,
+                            ..RefreshEntityInput::default()
+                        },
+                    ),
+                    WorkflowStartOptions::new(
+                        UPDATE_SERVICE_TASK_QUEUE,
+                        build_refresh_character_workflow_id(ch_fail_id),
+                    )
+                    .build(),
+                )
+                .await?;
+            let out: RefreshEntityOutcome = tokio::time::timeout(
+                TEST_WAIT,
+                handle.get_result(WorkflowGetResultOptions::default()),
+            )
+            .await??;
+            Ok(out)
+        },
+    )
+    .await?;
+    ensure!(ch_fail_out.merges_run == 0);
+    ensure!(ch_fail_out.pages_failed == 1);
+    ensure!(ch_fail_out.final_outcome == RefreshOutcome::PagesFailed);
+    ensure!(fake_fail.state.lock().expect("lock").merge_calls == 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unmerged_anime_skips_merge_when_all_fetches_return_not_found() -> anyhow::Result<()> {
+    let fake_not_found = FakePorts::default();
+    {
+        let mut guard = fake_not_found.state.lock().expect("lock");
+        guard.page_changes.insert(Provider::Mal, false);
+        guard.page_has_stored_responses.insert(Provider::Mal, false);
+        guard.merge_fail_non_retryable = true;
+        guard.pages = EntityPages {
+            pages: vec![build_page_summary(Provider::Mal, "999", false, None)],
+            entity_merge_version: None,
+        };
+    }
+    let anime_nf_id = Uuid::now_v7();
+    let anime_nf_out = run_with_workers(
+        "test-b2-anime-nf",
+        fake_not_found.clone(),
+        fast_refresh_settings(1),
+        &[Provider::Mal],
+        None,
+        |client| async move {
+            let handle = client
+                .start_workflow(
+                    RefreshAnimeWorkflow::run,
+                    encode_raw(
+                        &client,
+                        &RefreshAnimeInput {
+                            anime_id: anime_nf_id,
+                            ..RefreshAnimeInput::default()
+                        },
+                    ),
+                    WorkflowStartOptions::new(
+                        UPDATE_SERVICE_TASK_QUEUE,
+                        build_refresh_anime_workflow_id(anime_nf_id),
+                    )
+                    .build(),
+                )
+                .await?;
+            let out: RefreshAnimeOutcome = tokio::time::timeout(
+                TEST_WAIT,
+                handle.get_result(WorkflowGetResultOptions::default()),
+            )
+            .await??;
+            Ok(out)
+        },
+    )
+    .await?;
+    ensure!(anime_nf_out.merges_run == 0);
+    ensure!(anime_nf_out.pages_failed == 0);
+    ensure!(anime_nf_out.final_outcome == RefreshOutcome::Succeeded);
+    ensure!(fake_not_found.state.lock().expect("lock").merge_calls == 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn refresh_episode_workflow_skips_anidb_episode_and_preserves_backoff() -> anyhow::Result<()>
+{
+    // 1. B3: AniDB episode page is skipped (no episode fetcher), MAL episode succeeds -> Succeeded
+    let skip_ports = FakePorts::default();
+    {
+        let mut guard = skip_ports.state.lock().expect("lock");
+        guard.pages = EntityPages {
+            pages: vec![
+                EntityPageSummary {
+                    page_key: PageKey::new(Provider::AniDb, EntityType::Episode, "877")
+                        .expect("valid page key"),
+                    is_partial_source: false,
+                    fetched_at_epoch_seconds: None,
+                    is_dead: false,
+                    fetch_failed_at_epoch_seconds: Some(i64::MAX / 2),
+                    fetch_failures: 2,
+                },
+                EntityPageSummary {
+                    page_key: PageKey::new(Provider::Mal, EntityType::Episode, "1:3")
+                        .expect("valid page key"),
+                    is_partial_source: false,
+                    fetched_at_epoch_seconds: None,
+                    is_dead: false,
+                    fetch_failed_at_epoch_seconds: None,
+                    fetch_failures: 0,
+                },
+            ],
+            entity_merge_version: Some(1),
+        };
+    }
+    let skipped_episode_id = Uuid::now_v7();
+    let skipped_out = run_with_workers(
+        "test-b3-ep-skip",
+        skip_ports.clone(),
+        fast_refresh_settings(1),
+        &[Provider::Mal],
+        None,
+        |client| async move {
+            let handle = client
+                .start_workflow(
+                    RefreshEpisodeWorkflow::run,
+                    encode_raw(
+                        &client,
+                        &RefreshEntityInput {
+                            entity_id: skipped_episode_id,
+                            ..RefreshEntityInput::default()
+                        },
+                    ),
+                    WorkflowStartOptions::new(
+                        UPDATE_SERVICE_TASK_QUEUE,
+                        build_refresh_episode_workflow_id(skipped_episode_id),
+                    )
+                    .build(),
+                )
+                .await?;
+            let out: RefreshEntityOutcome = tokio::time::timeout(
+                TEST_WAIT,
+                handle.get_result(WorkflowGetResultOptions::default()),
+            )
+            .await??;
+            Ok(out)
+        },
+    )
+    .await?;
+    ensure!(skipped_out.pages_refreshed == 1);
+    ensure!(skipped_out.pages_failed == 0);
+    ensure!(skipped_out.merges_run == 1);
+    ensure!(skipped_out.final_outcome == RefreshOutcome::Succeeded);
+    Ok(())
+}
+
+#[tokio::test]
+async fn followup_refresh_during_page_backoff_preserves_pages_failed_outcome() -> anyhow::Result<()>
+{
+    let backoff_ports = FakePorts::default();
+    {
+        let mut guard = backoff_ports.state.lock().expect("lock");
+        guard.pages = EntityPages {
+            pages: vec![
+                EntityPageSummary {
+                    page_key: PageKey::new(Provider::Kitsu, EntityType::Episode, "229113")
+                        .expect("valid page key"),
+                    is_partial_source: false,
+                    fetched_at_epoch_seconds: None,
+                    is_dead: false,
+                    fetch_failed_at_epoch_seconds: Some(i64::MAX / 2),
+                    fetch_failures: 2,
+                },
+                EntityPageSummary {
+                    page_key: PageKey::new(Provider::Mal, EntityType::Episode, "1:3")
+                        .expect("valid page key"),
+                    is_partial_source: false,
+                    fetched_at_epoch_seconds: Some(i64::MAX / 2),
+                    is_dead: false,
+                    fetch_failed_at_epoch_seconds: None,
+                    fetch_failures: 0,
+                },
+            ],
+            entity_merge_version: Some(1),
+        };
+    }
+    let backoff_episode_id = Uuid::now_v7();
+    let backoff_out = run_with_workers(
+        "test-b4-backoff",
+        backoff_ports.clone(),
+        fast_refresh_settings(1),
+        &[],
+        None,
+        |client| async move {
+            let handle = client
+                .start_workflow(
+                    RefreshEpisodeWorkflow::run,
+                    encode_raw(
+                        &client,
+                        &RefreshEntityInput {
+                            entity_id: backoff_episode_id,
+                            pages_relinked: true,
+                            ..RefreshEntityInput::default()
+                        },
+                    ),
+                    WorkflowStartOptions::new(
+                        UPDATE_SERVICE_TASK_QUEUE,
+                        build_refresh_episode_workflow_id(backoff_episode_id),
+                    )
+                    .build(),
+                )
+                .await?;
+            let out: RefreshEntityOutcome = tokio::time::timeout(
+                TEST_WAIT,
+                handle.get_result(WorkflowGetResultOptions::default()),
+            )
+            .await??;
+            Ok(out)
+        },
+    )
+    .await?;
+    ensure!(backoff_out.pages_refreshed == 0);
+    ensure!(backoff_out.merges_run == 1);
+    ensure!(backoff_out.final_outcome == RefreshOutcome::PagesFailed);
+    Ok(())
+}
+
+#[tokio::test]
+async fn refresh_character_workflow_clears_failed_outcome_when_second_cycle_recovers()
+-> anyhow::Result<()> {
+    let record_entered = Arc::new(Notify::new());
+    let recovery_ports = FakePorts::default();
+    {
+        let mut guard = recovery_ports.state.lock().expect("lock");
+        guard
+            .page_errors_once
+            .insert(Provider::Kitsu, PageErrorMode::NonRetryable);
+        guard.record_refresh_delay = Duration::from_millis(500);
+        guard.record_refresh_entered = Some(record_entered.clone());
+        guard.pages = EntityPages {
+            pages: vec![EntityPageSummary {
+                page_key: PageKey::new(Provider::Kitsu, EntityType::Character, "1")
+                    .expect("valid page key"),
+                is_partial_source: false,
+                fetched_at_epoch_seconds: None,
+                is_dead: false,
+                fetch_failed_at_epoch_seconds: None,
+                fetch_failures: 0,
+            }],
+            entity_merge_version: Some(1),
+        };
+    }
+    let character_id = Uuid::now_v7();
+    let recovery_out = run_with_workers(
+        "test-f2-recover",
+        recovery_ports.clone(),
+        fast_refresh_settings(1),
+        &[Provider::Kitsu],
+        None,
+        |client| async move {
+            let handle = client
+                .start_workflow(
+                    RefreshCharacterWorkflow::run,
+                    encode_raw(
+                        &client,
+                        &RefreshEntityInput {
+                            entity_id: character_id,
+                            ..RefreshEntityInput::default()
+                        },
+                    ),
+                    WorkflowStartOptions::new(
+                        UPDATE_SERVICE_TASK_QUEUE,
+                        build_refresh_character_workflow_id(character_id),
+                    )
+                    .build(),
+                )
+                .await?;
+            record_entered.notified().await;
+            handle
+                .execute_update(
+                    RefreshCharacterWorkflow::fetch_requested,
+                    FetchRequestedSignal {
+                        providers: vec![Provider::Kitsu],
+                        max_age: Duration::ZERO,
+                        priority: NonZeroU32::new(1),
+                    },
+                    WorkflowExecuteUpdateOptions::default(),
+                )
+                .await?;
+            let out: RefreshEntityOutcome = tokio::time::timeout(
+                TEST_WAIT,
+                handle.get_result(WorkflowGetResultOptions::default()),
+            )
+            .await??;
+            Ok(out)
+        },
+    )
+    .await?;
+    ensure!(recovery_out.final_outcome == RefreshOutcome::Succeeded);
+    ensure!(recovery_out.merges_run == 1);
+    let state = recovery_ports.state.lock().expect("lock");
+    ensure!(state.recorded_outcomes.len() >= 2);
+    ensure!(state.recorded_outcomes[0].2 == RefreshOutcome::PagesFailed);
+    ensure!(
+        state
+            .recorded_outcomes
+            .last()
+            .is_some_and(|row| row.2 == RefreshOutcome::Succeeded)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn merge_first_wait_zero_runs_early_merge_and_episode_cancellation_records_failed()
+-> anyhow::Result<()> {
+    // 1. F3: merge_first_wait_seconds == 0 runs merge immediately after fast page 1
+    let fake_f3 = FakePorts::default();
+    {
+        let mut guard = fake_f3.state.lock().expect("lock");
+        guard
+            .page_delays
+            .insert(Provider::Kitsu, Duration::from_millis(600));
+        guard.page_changes.insert(Provider::Kitsu, false);
+        guard.pages = EntityPages {
+            pages: vec![
+                build_page_summary(Provider::Mal, "1", false, None),
+                build_page_summary(Provider::Kitsu, "2", false, None),
+            ],
+            entity_merge_version: Some(1),
+        };
+    }
+    let anime_f3_id = Uuid::now_v7();
+    let f3_out = run_with_workers(
+        "test-f3-zero-wait",
+        fake_f3.clone(),
+        fast_refresh_settings(1),
+        &[Provider::Mal, Provider::Kitsu],
+        None,
+        |client| async move {
+            let handle = client
+                .start_workflow(
+                    RefreshAnimeWorkflow::run,
+                    encode_raw(
+                        &client,
+                        &RefreshAnimeInput {
+                            anime_id: anime_f3_id,
+                            ..RefreshAnimeInput::default()
+                        },
+                    ),
+                    WorkflowStartOptions::new(
+                        UPDATE_SERVICE_TASK_QUEUE,
+                        build_refresh_anime_workflow_id(anime_f3_id),
+                    )
+                    .build(),
+                )
+                .await?;
+            let out: RefreshAnimeOutcome = tokio::time::timeout(
+                TEST_WAIT,
+                handle.get_result(WorkflowGetResultOptions::default()),
+            )
+            .await??;
+            Ok(out)
+        },
+    )
+    .await?;
+    ensure!(f3_out.pages_refreshed == 2);
+    ensure!(f3_out.merges_run == 1);
+    ensure!(f3_out.final_outcome == RefreshOutcome::Succeeded);
+    Ok(())
+}
+
+#[tokio::test]
+async fn refresh_episode_workflow_cancellation_records_failed_via_detached_token()
+-> anyhow::Result<()> {
+    let mal_started = Arc::new(Notify::new());
+    let fake_cancel = FakePorts::default();
+    {
+        let mut guard = fake_cancel.state.lock().expect("lock");
+        guard
+            .page_delays
+            .insert(Provider::Mal, Duration::from_secs(30));
+        guard
+            .page_started
+            .insert(Provider::Mal, mal_started.clone());
+        guard.pages = EntityPages {
+            pages: vec![EntityPageSummary {
+                page_key: PageKey::new(Provider::Mal, EntityType::Episode, "1:5")
+                    .expect("valid page key"),
+                is_partial_source: false,
+                fetched_at_epoch_seconds: None,
+                is_dead: false,
+                fetch_failed_at_epoch_seconds: None,
+                fetch_failures: 0,
+            }],
+            entity_merge_version: Some(1),
+        };
+    }
+    let ep_cancel_id = Uuid::now_v7();
+    let ep_cancelled = run_with_workers(
+        "test-f7-ep-cancel",
+        fake_cancel.clone(),
+        fast_refresh_settings(1),
+        &[Provider::Mal],
+        Some(Duration::from_millis(50)),
+        |client| async move {
+            let handle = client
+                .start_workflow(
+                    RefreshEpisodeWorkflow::run,
+                    encode_raw(
+                        &client,
+                        &RefreshEntityInput {
+                            entity_id: ep_cancel_id,
+                            ..RefreshEntityInput::default()
+                        },
+                    ),
+                    WorkflowStartOptions::new(
+                        UPDATE_SERVICE_TASK_QUEUE,
+                        build_refresh_episode_workflow_id(ep_cancel_id),
+                    )
+                    .build(),
+                )
+                .await?;
+            mal_started.notified().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            handle.cancel(WorkflowCancelOptions::default()).await?;
+            let res: Result<RefreshEntityOutcome, _> = tokio::time::timeout(
+                TEST_WAIT,
+                handle.get_result(WorkflowGetResultOptions::default()),
+            )
+            .await?;
+            Ok(res.is_err())
+        },
+    )
+    .await?;
+    ensure!(ep_cancelled);
+    let cancel_state = fake_cancel.state.lock().expect("lock");
+    ensure!(
+        cancel_state.recorded_outcomes
+            == vec![(EntityType::Episode, ep_cancel_id, RefreshOutcome::Failed, 7)]
     );
     Ok(())
 }

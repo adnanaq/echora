@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use common::{CommonSettings, ObservabilitySettings};
-use echora_domain::Provider;
+use echora_domain::{EntityType, Provider};
 use support::{complete_refresh_workflow, find_free_port, start_mock_grpc_server};
 use temporal_workflows::testing::start_local_environment;
 use temporal_workflows::{
@@ -399,7 +399,7 @@ fn list_worker_queue_specs_update_service_then_every_page_fetch_provider() {
     for provider in Provider::ALL {
         assert_eq!(
             list_worker_queue_specs().contains(&WorkerQueueSpec::Provider(provider)),
-            has_page_fetcher(provider)
+            has_page_fetcher(provider, EntityType::Anime)
         );
     }
 }

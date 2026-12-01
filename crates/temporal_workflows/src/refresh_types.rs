@@ -1,5 +1,6 @@
-//! Serializable workflow, signal, and activity payloads for entity refresh workflows.
+//! Serializable workflow, update, signal, and activity payloads for entity refresh workflows.
 
+use std::backtrace::{Backtrace, BacktraceStatus};
 use std::fmt;
 use std::num::NonZeroU32;
 use std::str::FromStr;
@@ -7,6 +8,11 @@ use std::time::Duration;
 
 use echora_domain::{EntityType, PageKey, Provider};
 use serde::{Deserialize, Serialize};
+use temporalio_common::data_converters::{
+    GenericPayloadConverter as _, PayloadConversionError, PayloadConverter, RawValue,
+    SerializationContext, SerializationContextData, TemporalSerializable,
+};
+use temporalio_common::{HasWorkflowDefinition, WorkflowDefinition};
 use uuid::Uuid;
 
 /// Seconds in one minute, used to convert wait-minute settings into seconds.
@@ -15,7 +21,7 @@ const SECONDS_PER_MINUTE: u64 = 60;
 /// Seconds in one day, shared across due-page calculations and gRPC duration conversions.
 pub const SECONDS_PER_DAY: i64 = 86_400;
 
-/// Default days before a stored page or work counts as due for refresh.
+/// Default days before a stored page or entity counts as due for refresh.
 ///
 /// Matches `REFRESH_AFTER_DAYS` in `docs/architecture/update_service.md`.
 pub const DEFAULT_REFRESH_AFTER_DAYS: i64 = 7;
@@ -42,6 +48,12 @@ pub const DEFAULT_MERGE_COALESCE_WAIT_SECONDS: u64 = 5;
 /// Matches the 1-week cap in `docs/architecture/update_service.md` and `postgres_db`.
 pub const MAX_PAGE_RETRY_BACKOFF_HOURS: i64 = 168;
 
+/// Highest Temporal priority key accepted by refresh workflows (`1` = highest urgency).
+pub const MIN_PRIORITY_KEY: u32 = 1;
+
+/// Lowest Temporal priority key accepted by refresh workflows (`5` = lowest urgency).
+pub const MAX_PRIORITY_KEY: u32 = 5;
+
 mod duration_seconds {
     use std::time::Duration;
 
@@ -58,16 +70,63 @@ mod duration_seconds {
     where
         D: Deserializer<'de>,
     {
-        let seconds = i64::deserialize(deserializer)?;
-        let non_negative = u64::try_from(seconds.max(0)).unwrap_or(0);
-        Ok(Duration::from_secs(non_negative))
+        u64::deserialize(deserializer).map(Duration::from_secs)
     }
 }
 
+/// Validates that an optional priority key falls inside `1..=5`.
+///
+/// # Errors
+///
+/// Returns an error message naming the invalid value when `priority` exceeds [`MAX_PRIORITY_KEY`].
+pub(crate) fn validate_priority_key(priority: Option<NonZeroU32>) -> Result<(), String> {
+    if let Some(value) = priority
+        && value.get() > MAX_PRIORITY_KEY
+    {
+        return Err(format!(
+            "priority must be between {MIN_PRIORITY_KEY} and {MAX_PRIORITY_KEY}, got {}",
+            value.get()
+        ));
+    }
+    Ok(())
+}
+
+/// Encodes a typed workflow input into a [`RawValue`] without panicking.
+///
+/// Refresh workflows accept [`RawValue`] so malformed external payloads fail cleanly inside
+/// `#[run]` instead of looping inside the SDK's workflow factory. Typed Rust callers use this
+/// helper to serialize [`RefreshAnimeInput`] or [`RefreshEntityInput`] with the client's
+/// [`PayloadConverter`].
+///
+/// # Errors
+///
+/// Returns [`PayloadConversionError`] if the payload converter cannot serialize `value`.
+///
+/// # Examples
+///
+/// ```
+/// use temporal_workflows::{RefreshEntityInput, encode_workflow_input};
+/// use temporalio_common::data_converters::PayloadConverter;
+///
+/// let converter = PayloadConverter::serde_json();
+/// let raw = encode_workflow_input(&converter, &RefreshEntityInput::default())?;
+/// assert_eq!(raw.payloads.len(), 1);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+pub fn encode_workflow_input<T: TemporalSerializable + 'static>(
+    converter: &PayloadConverter,
+    value: &T,
+) -> Result<RawValue, PayloadConversionError> {
+    let context_data = SerializationContextData::None;
+    let ser_ctx = SerializationContext::new(&context_data, converter);
+    let payload = converter.to_payload(&ser_ctx, value)?;
+    Ok(RawValue::new(vec![payload]))
+}
+
 /// Error returned when parsing a refresh trigger name fails.
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseTriggerError {
     input: String,
+    backtrace: Backtrace,
 }
 
 impl ParseTriggerError {
@@ -76,28 +135,120 @@ impl ParseTriggerError {
     pub(crate) fn new(input: impl Into<String>) -> Self {
         Self {
             input: input.into(),
+            backtrace: Backtrace::capture(),
         }
+    }
+
+    /// Returns the unrecognized trigger name that failed to parse.
+    #[must_use]
+    pub fn input(&self) -> &str {
+        &self.input
+    }
+}
+
+impl PartialEq for ParseTriggerError {
+    fn eq(&self, other: &Self) -> bool {
+        self.input == other.input
+    }
+}
+
+impl Eq for ParseTriggerError {}
+
+impl fmt::Debug for ParseTriggerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ParseTriggerError")
+            .field("input", &self.input)
+            .finish_non_exhaustive()
     }
 }
 
 impl fmt::Display for ParseTriggerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "unknown refresh trigger: {:?}", self.input)
+        write!(
+            f,
+            "unknown refresh trigger: {:?}; expected user, episode, review, fanout, sweep, seed, or remerge",
+            self.input
+        )?;
+        if self.backtrace.status() == BacktraceStatus::Captured {
+            write!(f, "\n{}", self.backtrace)?;
+        }
+        Ok(())
     }
 }
 
 impl std::error::Error for ParseTriggerError {}
 
+/// Error returned when constructing [`RefreshSettings`] with out-of-range values.
+pub struct InvalidRefreshSettingsError {
+    setting: &'static str,
+    value: i64,
+    backtrace: Backtrace,
+}
+
+impl InvalidRefreshSettingsError {
+    #[must_use]
+    fn new(setting: &'static str, value: i64) -> Self {
+        Self {
+            setting,
+            value,
+            backtrace: Backtrace::capture(),
+        }
+    }
+
+    /// Returns the name of the setting that failed validation.
+    #[must_use]
+    pub const fn setting(&self) -> &'static str {
+        self.setting
+    }
+
+    /// Returns the rejected numeric value supplied for [`Self::setting`].
+    #[must_use]
+    pub const fn value(&self) -> i64 {
+        self.value
+    }
+}
+
+impl PartialEq for InvalidRefreshSettingsError {
+    fn eq(&self, other: &Self) -> bool {
+        self.setting == other.setting && self.value == other.value
+    }
+}
+
+impl Eq for InvalidRefreshSettingsError {}
+
+impl fmt::Debug for InvalidRefreshSettingsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InvalidRefreshSettingsError")
+            .field("setting", &self.setting)
+            .field("value", &self.value)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Display for InvalidRefreshSettingsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} must be >= 1, got {}", self.setting, self.value)?;
+        if self.backtrace.status() == BacktraceStatus::Captured {
+            write!(f, "\n{}", self.backtrace)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for InvalidRefreshSettingsError {}
+
 /// Origin that started a refresh workflow, mapped to priority and fairness keys.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(try_from = "String", into = "&'static str")]
 pub enum RefreshTrigger {
-    /// Work opened by a user (priority 1, fairness `user`).
+    /// Direct interactive open by a user (priority 1, fairness `user`).
     User,
     /// Episode tracking around expected air time (priority 2, fairness `episode`).
     Episode,
     /// Requested merge from an approval, page move, or new AI text (priority 2, fairness `review`).
     Review,
+    /// Background episode or character fan-out started from a user refresh (priority 3, fairness `fanout`).
+    Fanout,
     /// Weekly catalogue sweep or daily score refresh (priority 3, fairness `sweep`).
     #[default]
     Sweep,
@@ -109,10 +260,11 @@ pub enum RefreshTrigger {
 
 impl RefreshTrigger {
     /// Every supported refresh trigger, each listed once.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::User,
         Self::Episode,
         Self::Review,
+        Self::Fanout,
         Self::Sweep,
         Self::Seed,
         Self::Remerge,
@@ -126,6 +278,7 @@ impl RefreshTrigger {
     /// use temporal_workflows::RefreshTrigger;
     ///
     /// assert_eq!(RefreshTrigger::User.as_str(), "user");
+    /// assert_eq!(RefreshTrigger::Fanout.as_str(), "fanout");
     /// assert_eq!(RefreshTrigger::Remerge.as_str(), "remerge");
     /// ```
     #[must_use]
@@ -134,6 +287,7 @@ impl RefreshTrigger {
             Self::User => "user",
             Self::Episode => "episode",
             Self::Review => "review",
+            Self::Fanout => "fanout",
             Self::Sweep => "sweep",
             Self::Seed => "seed",
             Self::Remerge => "remerge",
@@ -148,6 +302,7 @@ impl RefreshTrigger {
     /// use temporal_workflows::RefreshTrigger;
     ///
     /// assert_eq!(RefreshTrigger::User.default_priority_key(), 1);
+    /// assert_eq!(RefreshTrigger::Fanout.default_priority_key(), 3);
     /// assert_eq!(RefreshTrigger::Sweep.default_priority_key(), 3);
     /// assert_eq!(RefreshTrigger::Remerge.default_priority_key(), 4);
     /// ```
@@ -156,7 +311,7 @@ impl RefreshTrigger {
         match self {
             Self::User => 1,
             Self::Episode | Self::Review => 2,
-            Self::Sweep | Self::Seed => 3,
+            Self::Fanout | Self::Sweep | Self::Seed => 3,
             Self::Remerge => 4,
         }
     }
@@ -169,10 +324,44 @@ impl RefreshTrigger {
     /// use temporal_workflows::RefreshTrigger;
     ///
     /// assert_eq!(RefreshTrigger::Seed.fairness_key(), "seed");
+    /// assert_eq!(RefreshTrigger::Fanout.fairness_key(), "fanout");
     /// ```
     #[must_use]
     pub const fn fairness_key(self) -> &'static str {
         self.as_str()
+    }
+
+    /// Returns the trigger used for child entity fan-out started by a work refresh.
+    ///
+    /// Demotes `User` to `Fanout` (priority 3, fairness `"fanout"`) so a user opening a
+    /// long-running work never queues other users' P1 opens or P2 episode/review work behind
+    /// hundreds of child refreshes, while keeping bulk triggers (`Seed`, `Sweep`, `Remerge`)
+    /// intact for visibility caps and fairness weights.
+    #[must_use]
+    pub const fn child_fanout_trigger(self) -> Self {
+        match self {
+            Self::User => Self::Fanout,
+            Self::Episode
+            | Self::Review
+            | Self::Fanout
+            | Self::Sweep
+            | Self::Seed
+            | Self::Remerge => self,
+        }
+    }
+
+    /// Returns the priority key passed to child entity fan-out started by a work refresh.
+    #[must_use]
+    pub const fn child_fanout_priority(self, current: Option<NonZeroU32>) -> Option<NonZeroU32> {
+        match self {
+            Self::User => None,
+            Self::Episode
+            | Self::Review
+            | Self::Fanout
+            | Self::Sweep
+            | Self::Seed
+            | Self::Remerge => current,
+        }
     }
 }
 
@@ -207,39 +396,165 @@ impl FromStr for RefreshTrigger {
     }
 }
 
+/// Raw wire representation used to validate [`RefreshSettings`] on deserialization.
+#[derive(Deserialize)]
+struct RawRefreshSettings {
+    refresh_after_days: i64,
+    merge_version: i32,
+    merge_first_wait_seconds: u64,
+    merge_coalesce_wait_seconds: u64,
+    #[cfg(feature = "test-util")]
+    #[serde(default)]
+    refresh_page_timeout_seconds: Option<u64>,
+}
+
 /// Worker-level refresh policy settings applied deterministically via `list_pages`.
+///
+/// Guarantees `refresh_after_days >= 1` and `merge_version >= 1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(try_from = "RawRefreshSettings")]
 pub struct RefreshSettings {
-    /// Age in days before a stored page or work counts as due (`REFRESH_AFTER_DAYS`).
-    pub refresh_after_days: i64,
+    /// Age in days before a stored page or entity counts as due (`REFRESH_AFTER_DAYS`).
+    refresh_after_days: i64,
     /// Current mapping and merge code version (`MERGE_VERSION`).
-    pub merge_version: i32,
+    merge_version: i32,
     /// Seconds to wait after the first stored page before running the first merge.
-    pub merge_first_wait_seconds: u64,
+    merge_first_wait_seconds: u64,
     /// Seconds to coalesce late-arriving pages after the first merge has run.
-    pub merge_coalesce_wait_seconds: u64,
+    merge_coalesce_wait_seconds: u64,
     #[cfg(feature = "test-util")]
     #[serde(default)]
     pub(crate) refresh_page_timeout_seconds: Option<u64>,
 }
 
+impl TryFrom<RawRefreshSettings> for RefreshSettings {
+    type Error = InvalidRefreshSettingsError;
+
+    fn try_from(raw: RawRefreshSettings) -> Result<Self, Self::Error> {
+        let settings = Self::default()
+            .try_with_refresh_after_days(raw.refresh_after_days)?
+            .try_with_merge_version(raw.merge_version)?
+            .with_merge_first_wait_seconds(raw.merge_first_wait_seconds)
+            .with_merge_coalesce_wait_seconds(raw.merge_coalesce_wait_seconds);
+        #[cfg(feature = "test-util")]
+        let settings = if let Some(timeout) = raw.refresh_page_timeout_seconds {
+            settings.with_refresh_page_timeout(timeout)
+        } else {
+            settings
+        };
+        Ok(settings)
+    }
+}
+
 impl RefreshSettings {
-    /// Creates worker refresh settings from explicit day, version, and merge-wait values.
+    /// Creates [`RefreshSettings`] populated with the documented default values.
     #[must_use]
-    pub const fn new(
-        refresh_after_days: i64,
-        merge_version: i32,
-        merge_first_wait_seconds: u64,
-        merge_coalesce_wait_seconds: u64,
-    ) -> Self {
+    pub const fn new() -> Self {
         Self {
-            refresh_after_days,
-            merge_version,
-            merge_first_wait_seconds,
-            merge_coalesce_wait_seconds,
+            refresh_after_days: DEFAULT_REFRESH_AFTER_DAYS,
+            merge_version: DEFAULT_MERGE_VERSION,
+            merge_first_wait_seconds: DEFAULT_MERGE_FIRST_WAIT_MINUTES * SECONDS_PER_MINUTE,
+            merge_coalesce_wait_seconds: DEFAULT_MERGE_COALESCE_WAIT_SECONDS,
             #[cfg(feature = "test-util")]
             refresh_page_timeout_seconds: None,
         }
+    }
+
+    /// Returns the age in days before a stored page or entity counts as due.
+    #[must_use]
+    pub const fn refresh_after_days(self) -> i64 {
+        self.refresh_after_days
+    }
+
+    /// Returns the current mapping and merge code version (`>= 1`).
+    #[must_use]
+    pub const fn merge_version(self) -> i32 {
+        self.merge_version
+    }
+
+    /// Returns the seconds to wait after the first stored page before running the first merge.
+    #[must_use]
+    pub const fn merge_first_wait_seconds(self) -> u64 {
+        self.merge_first_wait_seconds
+    }
+
+    /// Returns the seconds to coalesce late-arriving pages after the first merge has run.
+    #[must_use]
+    pub const fn merge_coalesce_wait_seconds(self) -> u64 {
+        self.merge_coalesce_wait_seconds
+    }
+
+    /// Sets `refresh_after_days`, returning an error if `days < 1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidRefreshSettingsError`] when `days` is less than `1`.
+    pub fn try_with_refresh_after_days(
+        mut self,
+        days: i64,
+    ) -> Result<Self, InvalidRefreshSettingsError> {
+        if days < 1 {
+            return Err(InvalidRefreshSettingsError::new("refresh_after_days", days));
+        }
+        self.refresh_after_days = days;
+        Ok(self)
+    }
+
+    /// Sets `merge_version`, returning an error if `merge_version < 1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidRefreshSettingsError`] when `merge_version` is less than `1`.
+    pub fn try_with_merge_version(
+        mut self,
+        merge_version: i32,
+    ) -> Result<Self, InvalidRefreshSettingsError> {
+        if merge_version < 1 {
+            return Err(InvalidRefreshSettingsError::new(
+                "merge_version",
+                i64::from(merge_version),
+            ));
+        }
+        self.merge_version = merge_version;
+        Ok(self)
+    }
+
+    /// Sets `refresh_after_days` in `const` or pre-validated contexts.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `days < 1`.
+    #[must_use]
+    pub const fn with_refresh_after_days(mut self, days: i64) -> Self {
+        assert!(days >= 1, "refresh_after_days must be >= 1");
+        self.refresh_after_days = days;
+        self
+    }
+
+    /// Sets `merge_version` in `const` or pre-validated contexts.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `merge_version < 1`.
+    #[must_use]
+    pub const fn with_merge_version(mut self, merge_version: i32) -> Self {
+        assert!(merge_version >= 1, "merge_version must be >= 1");
+        self.merge_version = merge_version;
+        self
+    }
+
+    /// Sets the seconds to wait after the first stored page before running the first merge.
+    #[must_use]
+    pub const fn with_merge_first_wait_seconds(mut self, seconds: u64) -> Self {
+        self.merge_first_wait_seconds = seconds;
+        self
+    }
+
+    /// Sets the seconds to coalesce late-arriving pages after the first merge has run.
+    #[must_use]
+    pub const fn with_merge_coalesce_wait_seconds(mut self, seconds: u64) -> Self {
+        self.merge_coalesce_wait_seconds = seconds;
+        self
     }
 
     /// Overrides the `refresh_page` start-to-close timeout for fast timeout tests.
@@ -253,13 +568,27 @@ impl RefreshSettings {
 
 impl Default for RefreshSettings {
     fn default() -> Self {
-        Self::new(
-            DEFAULT_REFRESH_AFTER_DAYS,
-            DEFAULT_MERGE_VERSION,
-            DEFAULT_MERGE_FIRST_WAIT_MINUTES * SECONDS_PER_MINUTE,
-            DEFAULT_MERGE_COALESCE_WAIT_SECONDS,
-        )
+        Self::new()
     }
+}
+
+/// Builds the fixed Temporal workflow ID for any entity refresh (`refresh-<entity_type>-<id>`).
+///
+/// # Examples
+///
+/// ```
+/// use echora_domain::EntityType;
+/// use temporal_workflows::build_refresh_entity_workflow_id;
+/// use uuid::Uuid;
+///
+/// assert_eq!(
+///     build_refresh_entity_workflow_id(EntityType::Episode, Uuid::nil()),
+///     "refresh-episode-00000000-0000-0000-0000-000000000000"
+/// );
+/// ```
+#[must_use]
+pub fn build_refresh_entity_workflow_id(entity_type: EntityType, entity_id: Uuid) -> String {
+    format!("refresh-{entity_type}-{entity_id}")
 }
 
 /// Builds the fixed Temporal workflow ID for a work refresh.
@@ -278,7 +607,7 @@ impl Default for RefreshSettings {
 /// ```
 #[must_use]
 pub fn build_refresh_anime_workflow_id(anime_id: Uuid) -> String {
-    format!("refresh-anime-{anime_id}")
+    build_refresh_entity_workflow_id(EntityType::Anime, anime_id)
 }
 
 /// Builds the fixed Temporal workflow ID for an episode refresh.
@@ -296,7 +625,7 @@ pub fn build_refresh_anime_workflow_id(anime_id: Uuid) -> String {
 /// ```
 #[must_use]
 pub fn build_refresh_episode_workflow_id(episode_id: Uuid) -> String {
-    format!("refresh-episode-{episode_id}")
+    build_refresh_entity_workflow_id(EntityType::Episode, episode_id)
 }
 
 /// Builds the fixed Temporal workflow ID for a character refresh.
@@ -314,7 +643,7 @@ pub fn build_refresh_episode_workflow_id(episode_id: Uuid) -> String {
 /// ```
 #[must_use]
 pub fn build_refresh_character_workflow_id(character_id: Uuid) -> String {
-    format!("refresh-character-{character_id}")
+    build_refresh_entity_workflow_id(EntityType::Character, character_id)
 }
 
 /// Builds the fixed Temporal workflow ID for a work's synopsis workflow.
@@ -335,15 +664,43 @@ pub fn build_write_synopsis_workflow_id(anime_id: Uuid) -> String {
     format!("synopsis-anime-{anime_id}")
 }
 
+/// Input payload for the external `WriteSynopsisWorkflow` (ECHO-115).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SynopsisWorkflowInput {
+    /// Target work UUID.
+    pub anime_id: Uuid,
+    /// `RefreshTrigger` search attribute value inherited from the work refresh.
+    pub trigger: RefreshTrigger,
+    /// Priority key inherited from the work refresh.
+    pub priority: Option<NonZeroU32>,
+}
+
+/// Typed workflow definition stub for the external `WriteSynopsisWorkflow` (ECHO-115).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct WriteSynopsisWorkflow;
+
+impl WorkflowDefinition for WriteSynopsisWorkflow {
+    type Input = SynopsisWorkflowInput;
+    type Output = ();
+
+    fn name(&self) -> &'static str {
+        "WriteSynopsisWorkflow"
+    }
+}
+
+impl HasWorkflowDefinition for WriteSynopsisWorkflow {
+    type Run = Self;
+}
+
 /// Page metadata returned by the `list_pages` activity.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct EntityPageSummary {
     /// Provider page reference.
     pub page_key: PageKey,
-    /// Whether this page is a partial source (never fetched or merged for this work).
+    /// Whether this page is a partial source (never fetched or merged for this entity).
     #[serde(default)]
     pub is_partial_source: bool,
-    /// UTC epoch seconds when the page was last fetched, or `None` if never fetched.
+    /// UTC epoch seconds when responses were last stored, or `None` if never stored.
     #[serde(default)]
     pub fetched_at_epoch_seconds: Option<i64>,
     /// Whether the page has been confirmed dead.
@@ -412,6 +769,9 @@ pub struct RefreshPageOutput {
     /// Whether every fetch attempt failed (recorded on the page; does not fail the refresh).
     #[serde(default)]
     pub has_failed: bool,
+    /// Whether the fetch stored non-empty responses (false for `is_not_found` or failures).
+    #[serde(default)]
+    pub has_stored_responses: bool,
 }
 
 /// Claim-check output returned by `merge_anime`, `merge_episode`, and `merge_character`.
@@ -436,7 +796,7 @@ pub struct MergeEntityOutput {
 pub struct CharacterFetchTarget {
     /// Target known character UUID.
     pub character_id: Uuid,
-    /// Fetch request signal delivered atomically with `USE_EXISTING` signal-with-start.
+    /// Fetch request delivered atomically with `USE_EXISTING` update-with-start.
     pub fetch: FetchRequestedSignal,
 }
 
@@ -455,19 +815,19 @@ pub struct StartEntityWorkflowsInput {
     /// Newly created character UUIDs whose `RefreshCharacterWorkflow` should be started.
     #[serde(default)]
     pub character_ids: Vec<Uuid>,
-    /// Known characters listed on a work that need a `fetch_requested` signal-with-start.
+    /// Known characters listed on a work that need a `fetch_requested` update-with-start.
     #[serde(default)]
     pub character_fetch_requests: Vec<CharacterFetchTarget>,
-    /// `RefreshTrigger` search attribute value inherited from the starter.
+    /// `RefreshTrigger` search attribute value passed to started workflows.
     #[serde(default)]
     pub trigger: RefreshTrigger,
-    /// Temporal priority key (`1` = highest, `5` = lowest) inherited by started workflows.
+    /// Temporal priority key (`1` = highest, `5` = lowest) passed to started workflows.
     #[serde(default)]
     pub priority: Option<NonZeroU32>,
 }
 
 impl StartEntityWorkflowsInput {
-    /// Returns the total number of downstream workflow starts and signal-with-starts requested.
+    /// Returns the total number of downstream workflow dispatch items in this request.
     ///
     /// # Examples
     ///
@@ -495,9 +855,9 @@ impl StartEntityWorkflowsInput {
 /// Outcome recorded at the end of a refresh via `record_refresh`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 pub enum RefreshOutcome {
-    /// Every due page succeeded or no pages were due.
+    /// Every due page succeeded or no pages were due, and no linked page is in failure backoff.
     Succeeded,
-    /// Merge completed, but one or more source pages failed every attempt.
+    /// Refresh finished, but one or more fetcher-supported source pages failed or remain in backoff.
     PagesFailed,
     /// Merge, save, or refresh orchestration failed.
     Failed,
@@ -514,26 +874,28 @@ pub struct RecordRefreshInput {
     pub outcome: RefreshOutcome,
 }
 
-/// Signal payload requesting specific provider pages (`fetch_requested`).
+/// Update payload requesting specific provider pages (`fetch_requested`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct FetchRequestedSignal {
-    /// Providers requested to refresh (empty means all non-dead source pages).
+    /// Providers requested to refresh (empty means all non-dead fetcher-supported source pages).
     #[serde(default)]
     pub providers: Vec<Provider>,
     /// Maximum acceptable cache age (`Duration::ZERO` always fetches).
     #[serde(default, rename = "max_age_seconds", with = "duration_seconds")]
     pub max_age: Duration,
-    /// Priority key requested by the caller (`1` = highest, `None` keeps current priority).
+    /// Priority key requested by the caller (`1..=5`, `None` keeps current priority).
     #[serde(default)]
     pub priority: Option<NonZeroU32>,
 }
 
 /// Input passed when starting `RefreshAnimeWorkflow`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct RefreshAnimeInput {
     /// Target work UUID.
     pub anime_id: Uuid,
-    /// `RefreshTrigger` search attribute value (`user`, `episode`, `review`, `sweep`, `seed`, `remerge`).
+    /// `RefreshTrigger` search attribute value (`user`, `episode`, `review`, `fanout`, `sweep`, `seed`, `remerge`).
     #[serde(default)]
     pub trigger: RefreshTrigger,
     /// Initial priority key (`1..=5`, `None` uses `trigger.default_priority_key()`).
@@ -562,13 +924,13 @@ pub struct RefreshAnimeOutcome {
     pub anime_id: Uuid,
     /// Number of `refresh_page` calls completed.
     pub pages_refreshed: usize,
-    /// Number of `refresh_page` calls that ended in page failure.
+    /// Number of `refresh_page` calls that ended in page failure during this run.
     pub pages_failed: usize,
     /// Number of `merge_anime` executions performed.
     pub merges_run: usize,
-    /// Number of episode refreshes requested via `start_entity_workflows`.
+    /// Number of episode workflow dispatch requests sent via `start_entity_workflows`.
     pub episode_workflows_started: usize,
-    /// Whether `WriteSynopsisWorkflow` was started after all pages settled.
+    /// Whether `WriteSynopsisWorkflow` was requested after all pages settled.
     pub synopsis_workflow_started: bool,
     /// Final outcome recorded via `record_refresh`.
     pub final_outcome: RefreshOutcome,
@@ -576,10 +938,11 @@ pub struct RefreshAnimeOutcome {
 
 /// Input passed when starting `RefreshEpisodeWorkflow` or `RefreshCharacterWorkflow`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct RefreshEntityInput {
     /// Target episode or character UUID.
     pub entity_id: Uuid,
-    /// `RefreshTrigger` search attribute value (`user`, `episode`, `review`, `sweep`, `seed`, `remerge`).
+    /// `RefreshTrigger` search attribute value (`user`, `episode`, `review`, `fanout`, `sweep`, `seed`, `remerge`).
     #[serde(default)]
     pub trigger: RefreshTrigger,
     /// Initial priority key (`1..=5`, `None` uses `trigger.default_priority_key()`).
@@ -597,7 +960,7 @@ pub struct RefreshEntityOutcome {
     pub entity_id: Uuid,
     /// Number of `refresh_page` calls completed.
     pub pages_refreshed: usize,
-    /// Number of `refresh_page` calls that ended in page failure.
+    /// Number of `refresh_page` calls that ended in page failure during this run.
     pub pages_failed: usize,
     /// Number of merge executions performed.
     pub merges_run: usize,

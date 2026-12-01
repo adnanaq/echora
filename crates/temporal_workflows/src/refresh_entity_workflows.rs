@@ -1,21 +1,20 @@
 //! Temporal workflow definitions for `RefreshEpisodeWorkflow` and `RefreshCharacterWorkflow`.
 
-#[allow(
+#[expect(
     missing_docs,
     reason = "temporalio_macros generates undocumented associated constants"
 )]
 mod definitions {
     use echora_domain::EntityType;
+    use temporalio_common::data_converters::RawValue;
     use temporalio_macros::{workflow, workflow_methods};
     use temporalio_sdk::{
         SyncWorkflowContext, WorkflowContext, WorkflowContextView, WorkflowResult,
     };
 
-    use crate::refresh_anime_types::{
-        FetchRequestedSignal, RefreshEntityInput, RefreshEntityOutcome,
-    };
-    use crate::refresh_anime_workflow::{
-        EntityRefreshWorkflowState, RefreshCoreState, run_entity_refresh,
+    use crate::refresh_types::{FetchRequestedSignal, RefreshEntityInput, RefreshEntityOutcome};
+    use crate::refresh_workflow::{
+        EntityRefreshWorkflowState, RefreshCoreState, run_entity_refresh, validate_fetch_request,
     };
 
     /// Durable workflow refreshing one episode (`refresh-episode-<episode_id>`).
@@ -39,22 +38,36 @@ mod definitions {
 
     #[workflow_methods]
     impl RefreshEpisodeWorkflow {
-        /// Initializes `RefreshEpisodeWorkflow` from `input`.
+        /// Stores raw start input for deferred decoding inside [`Self::run`].
         #[init]
-        fn new(_ctx: &WorkflowContextView, input: RefreshEntityInput) -> Self {
+        fn new(_ctx: &WorkflowContextView, raw_input: RawValue) -> Self {
             Self {
-                core: RefreshCoreState::new(input),
+                core: RefreshCoreState::from_raw(raw_input),
             }
         }
 
+        /// Rejects malformed or out-of-range `fetch_requested` updates before writing history.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if `request.priority` is outside `1..=5`.
+        #[update_validator(fetch_requested)]
+        pub fn validate_fetch_requested(
+            &self,
+            _ctx: &WorkflowContextView,
+            request: &FetchRequestedSignal,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            validate_fetch_request(request)
+        }
+
         /// Requests specific providers to refresh with a custom `max_age` and priority.
-        #[signal]
+        #[update]
         pub fn fetch_requested(
             &mut self,
             _ctx: &mut SyncWorkflowContext<Self>,
-            signal: FetchRequestedSignal,
+            request: FetchRequestedSignal,
         ) {
-            self.core.apply_fetch_requested(signal);
+            self.core.apply_fetch_requested(request);
         }
 
         /// Marks that the episode needs a merge even if no provider page changed.
@@ -65,17 +78,22 @@ mod definitions {
 
         /// Runs the episode refresh lifecycle and records the outcome via `record_refresh`.
         ///
-        /// Every failure or cancellation path records `RefreshOutcome::Failed` before returning.
-        /// Any `merge_requested` or `fetch_requested` signal arriving during the final activity
-        /// triggers another cycle before the workflow completes.
+        /// Malformed start inputs fail cleanly once with a non-retryable `ApplicationFailure`
+        /// so the workflow ID is freed immediately. Every runtime failure or cancellation path
+        /// records `RefreshOutcome::Failed` before returning. Any `merge_requested` signal or
+        /// `fetch_requested` update arriving during the final activity triggers another cycle
+        /// before the workflow completes.
         ///
         /// # Errors
         ///
-        /// Returns a workflow failure or cancellation when `list_pages`, `merge_episode`,
-        /// `record_page_failure`, or `record_refresh` fails, or when the workflow is cancelled.
+        /// Returns a non-retryable workflow failure on invalid input, or a workflow failure or
+        /// cancellation when `list_pages`, `merge_episode`, `record_page_failure`, or
+        /// `record_refresh` fails, or when the workflow is cancelled.
         #[run]
         pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<RefreshEntityOutcome> {
-            Ok(run_entity_refresh(ctx).await?.outcome)
+            Ok(run_entity_refresh::<Self, RefreshEntityInput>(ctx)
+                .await?
+                .outcome)
         }
     }
 
@@ -100,22 +118,36 @@ mod definitions {
 
     #[workflow_methods]
     impl RefreshCharacterWorkflow {
-        /// Initializes `RefreshCharacterWorkflow` from `input`.
+        /// Stores raw start input for deferred decoding inside [`Self::run`].
         #[init]
-        fn new(_ctx: &WorkflowContextView, input: RefreshEntityInput) -> Self {
+        fn new(_ctx: &WorkflowContextView, raw_input: RawValue) -> Self {
             Self {
-                core: RefreshCoreState::new(input),
+                core: RefreshCoreState::from_raw(raw_input),
             }
         }
 
+        /// Rejects malformed or out-of-range `fetch_requested` updates before writing history.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if `request.priority` is outside `1..=5`.
+        #[update_validator(fetch_requested)]
+        pub fn validate_fetch_requested(
+            &self,
+            _ctx: &WorkflowContextView,
+            request: &FetchRequestedSignal,
+        ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            validate_fetch_request(request)
+        }
+
         /// Requests specific providers to refresh with a custom `max_age` and priority.
-        #[signal]
+        #[update]
         pub fn fetch_requested(
             &mut self,
             _ctx: &mut SyncWorkflowContext<Self>,
-            signal: FetchRequestedSignal,
+            request: FetchRequestedSignal,
         ) {
-            self.core.apply_fetch_requested(signal);
+            self.core.apply_fetch_requested(request);
         }
 
         /// Marks that the character needs a merge even if no provider page changed.
@@ -126,17 +158,22 @@ mod definitions {
 
         /// Runs the character refresh lifecycle and records the outcome via `record_refresh`.
         ///
-        /// Every failure or cancellation path records `RefreshOutcome::Failed` before returning.
-        /// Any `merge_requested` or `fetch_requested` signal arriving during the final activity
-        /// triggers another cycle before the workflow completes.
+        /// Malformed start inputs fail cleanly once with a non-retryable `ApplicationFailure`
+        /// so the workflow ID is freed immediately. Every runtime failure or cancellation path
+        /// records `RefreshOutcome::Failed` before returning. Any `merge_requested` signal or
+        /// `fetch_requested` update arriving during the final activity triggers another cycle
+        /// before the workflow completes.
         ///
         /// # Errors
         ///
-        /// Returns a workflow failure or cancellation when `list_pages`, `merge_character`,
-        /// `record_page_failure`, or `record_refresh` fails, or when the workflow is cancelled.
+        /// Returns a non-retryable workflow failure on invalid input, or a workflow failure or
+        /// cancellation when `list_pages`, `merge_character`, `record_page_failure`, or
+        /// `record_refresh` fails, or when the workflow is cancelled.
         #[run]
         pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<RefreshEntityOutcome> {
-            Ok(run_entity_refresh(ctx).await?.outcome)
+            Ok(run_entity_refresh::<Self, RefreshEntityInput>(ctx)
+                .await?
+                .outcome)
         }
     }
 }

@@ -1,12 +1,8 @@
 //! Temporal activity implementations for `update-service` and `provider-<slug>` queues.
 
-#[allow(
+#[expect(
     missing_docs,
     reason = "temporalio_macros generates undocumented associated constants"
-)]
-#[allow(
-    clippy::unused_async_trait_impl,
-    reason = "temporalio_macros copies each async #[activity] into a generated trait impl"
 )]
 mod definitions {
     use std::future::Future;
@@ -20,7 +16,7 @@ mod definitions {
     use uuid::Uuid;
 
     use crate::ports::{MergeAttemptOutcome, PortError, UpdateServicePorts};
-    use crate::refresh_anime_types::{
+    use crate::refresh_types::{
         ListEntityPagesInput, ListEntityPagesOutput, MergeEntityOutput, RecordRefreshInput,
         RefreshPageInput, RefreshPageOutput, RefreshSettings, StartEntityWorkflowsInput,
     };
@@ -116,7 +112,7 @@ mod definitions {
     async fn run_with_heartbeats<T, F>(
         ctx: &ActivityContext,
         heartbeat_interval: Duration,
-        heartbeat_detail: &str,
+        build_heartbeat_detail: impl Fn() -> String,
         start_operation: impl FnOnce() -> F,
     ) -> Result<T, ActivityError>
     where
@@ -144,11 +140,12 @@ mod definitions {
                     return outcome.map_err(PortError::into_activity_error);
                 }
                 _ = heartbeat_ticker.tick() => {
-                    if let Err(err) = ctx.record_heartbeat(heartbeat_detail.to_owned()).await {
+                    let heartbeat_detail = build_heartbeat_detail();
+                    if let Err(err) = ctx.record_heartbeat(heartbeat_detail.clone()).await {
                         event!(
                             name: "update_service.activity.heartbeat_failed",
                             Level::DEBUG,
-                            heartbeat.detail = heartbeat_detail,
+                            heartbeat.detail = %heartbeat_detail,
                             error.message = %err,
                             "failed to encode activity heartbeat {{heartbeat.detail}}: {{error.message}}",
                         );
@@ -165,14 +162,20 @@ mod definitions {
         entity_type: EntityType,
         entity_id: Uuid,
     ) -> Result<MergeEntityOutput, ActivityError> {
-        let merge_version = deps.settings.merge_version;
+        let merge_version = deps.settings.merge_version();
         for attempt in 1..=MAX_ABORTED_RETRIES_PER_ATTEMPT {
-            let heartbeat_detail = format!("merge:{entity_type}:{entity_id}:{attempt}");
-            match run_with_heartbeats(ctx, deps.heartbeat_interval, &heartbeat_detail, || {
-                deps.ports
-                    .catalogue()
-                    .merge_entity_attempt(entity_type, entity_id, merge_version)
-            })
+            match run_with_heartbeats(
+                ctx,
+                deps.heartbeat_interval,
+                || format!("merge:{entity_type}:{entity_id}:{attempt}"),
+                || {
+                    deps.ports.catalogue().merge_entity_attempt(
+                        entity_type,
+                        entity_id,
+                        merge_version,
+                    )
+                },
+            )
             .await?
             {
                 MergeAttemptOutcome::Saved(output) => return Ok(output),
@@ -319,11 +322,11 @@ mod definitions {
             ctx: ActivityContext,
             input: StartEntityWorkflowsInput,
         ) -> Result<usize, ActivityError> {
-            let heartbeat_detail = format!("start:{}", input.target_count());
+            let target_count = input.target_count();
             run_with_heartbeats(
                 &ctx,
                 self.deps.heartbeat_interval,
-                &heartbeat_detail,
+                || format!("start:{target_count}"),
                 || self.deps.ports.starter().start_entity_workflows(input),
             )
             .await
@@ -348,7 +351,7 @@ mod definitions {
                     input.entity_type,
                     input.entity_id,
                     input.outcome,
-                    self.deps.settings.refresh_after_days,
+                    self.deps.settings.refresh_after_days(),
                 )
                 .await
                 .map_err(PortError::into_activity_error)
@@ -361,8 +364,8 @@ mod definitions {
         ///
         /// Transient fetch failures are returned to Temporal for exponential retry up to the
         /// policy's maximum attempts. Provider blocks and permanent gRPC errors return
-        /// non-retryable failures immediately; `RefreshAnimeWorkflow` records every terminal
-        /// page failure uniformly through `UpdateServiceActivities::record_page_failure`.
+        /// non-retryable failures immediately; refresh workflows record every terminal page
+        /// failure uniformly through `UpdateServiceActivities::record_page_failure`.
         ///
         /// # Errors
         ///
@@ -376,11 +379,12 @@ mod definitions {
             input: RefreshPageInput,
         ) -> Result<RefreshPageOutput, ActivityError> {
             let page_key = input.page_key;
-            let heartbeat_detail = format!("{}:{}", page_key.provider(), page_key.address());
+            let provider = page_key.provider();
+            let address = page_key.address().as_str().to_owned();
             run_with_heartbeats(
                 &ctx,
                 self.deps.heartbeat_interval,
-                &heartbeat_detail,
+                || format!("{provider}:{address}"),
                 || {
                     self.deps
                         .ports

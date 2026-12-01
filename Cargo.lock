@@ -4288,7 +4288,6 @@ dependencies = [
  "opentelemetry 0.30.0",
  "prost 0.14.6",
  "prost-types",
- "serde",
  "temporal_workflows",
  "temporalio-client",
  "temporalio-common",

@@ -12,21 +12,39 @@ use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
+use anyhow::Context as _;
 use echora_domain::{EntityType, PageKey, Provider};
+use echora_protos::postgres_service_proto::v1::EntityPage;
+use echora_protos::shared_proto::v1::{EntityType as ProtoEntityType, PageKey as ProtoPageKey};
+use futures::future::BoxFuture;
 use support::{MockCatalogueState, start_configurable_mock_grpc_server};
 use temporal_workflows::testing::start_local_environment;
 use temporal_workflows::{
-    CatalogueDataPort, CharacterFetchTarget, FetchRequestedSignal, MergeAttemptOutcome,
-    RefreshOutcome, RefreshTrigger, StartEntityWorkflowsInput, WorkflowStarterPort,
+    CatalogueDataPort, CharacterFetchTarget, EntityPages, FetchRequestedSignal,
+    MergeAttemptOutcome, MergeEntityOutput, PortError, RefreshCharacterWorkflow,
+    RefreshEpisodeWorkflow, RefreshOutcome, RefreshPageOutput, RefreshSettings, RefreshTrigger,
+    StartEntityWorkflowsInput, UpdateServicePorts, UpdateServiceWorkerConfig, WorkerQueueSpec,
+    WorkflowStarterPort, WriteSynopsisWorkflow, build_refresh_character_workflow_id,
+    build_refresh_episode_workflow_id, build_update_service_worker_options,
+    build_write_synopsis_workflow_id,
 };
+use temporalio_client::errors::{
+    WorkflowStartError, WorkflowUpdateError, WorkflowUpdateWithStartError,
+};
+use temporalio_client::{WorkflowDescribeOptions, WorkflowHandle};
+use temporalio_common::data_converters::PayloadConversionError;
+use temporalio_common::protos::temporal::api::failure::v1::Failure;
+use temporalio_common::worker::WorkerDeploymentVersion;
+use temporalio_sdk::Worker;
+use temporalio_sdk::runtime::{Runtime, RuntimeOptions};
+use tokio::sync::Notify;
 use tonic::metadata::MetadataValue;
 use tonic::transport::Channel;
 use tonic::{Code, Status};
-use update_service::postgres_service_proto::v1::EntityPage;
-use update_service::shared_proto::v1::{EntityType as ProtoEntityType, PageKey as ProtoPageKey};
 use update_service::{
     FETCH_ERROR_METADATA_KEY, FETCH_ERROR_PROVIDER_BLOCKED, GrpcCatalogueAdapter,
     TemporalWorkflowStarter, build_enrichment_client, build_postgres_client, map_grpc_status,
+    map_workflow_start_error, map_workflow_update_with_start_error,
 };
 use uuid::Uuid;
 
@@ -172,7 +190,13 @@ async fn grpc_catalogue_adapter_covers_happy_blocked_transient_aborted_and_page_
         .await?;
     assert!(refreshed.has_changed);
     assert!(!refreshed.has_failed);
+    assert!(refreshed.has_stored_responses);
     assert!(adapter.max_message_bytes_seen() > 0);
+
+    let clamped_duration_refresh = adapter
+        .fetch_and_store_page(page_key.clone(), Duration::MAX)
+        .await?;
+    assert!(clamped_duration_refresh.has_stored_responses);
 
     state.lock().expect("lock").fail_fetch_page_transient = true;
     let transient_err = adapter
@@ -355,74 +379,288 @@ async fn grpc_catalogue_adapter_covers_happy_blocked_transient_aborted_and_page_
     Ok(())
 }
 
+#[test]
+fn map_workflow_start_and_update_errors_classify_permanent_and_transient_variants() {
+    let payload_err = map_workflow_start_error(WorkflowStartError::PayloadConversion(
+        PayloadConversionError::EncodingError("bad payload".into()),
+    ));
+    assert!(payload_err.is_non_retryable());
+    assert!(payload_err.source().is_some());
+
+    let already_started = map_workflow_start_error(WorkflowStartError::AlreadyStarted {
+        run_id: Some("run-1".to_owned()),
+        source: Status::already_exists("exists"),
+    });
+    assert!(already_started.is_non_retryable());
+
+    let permanent_rpc =
+        map_workflow_start_error(WorkflowStartError::Rpc(Status::invalid_argument("bad")));
+    assert!(permanent_rpc.is_non_retryable());
+
+    let transient_rpc =
+        map_workflow_start_error(WorkflowStartError::Rpc(Status::unavailable("down")));
+    assert!(transient_rpc.is_retryable());
+
+    let update_start_err =
+        map_workflow_update_with_start_error(WorkflowUpdateWithStartError::Start(
+            WorkflowStartError::Rpc(Status::failed_precondition("missing search attribute")),
+        ));
+    assert!(update_start_err.is_non_retryable());
+
+    let update_payload_err =
+        map_workflow_update_with_start_error(WorkflowUpdateWithStartError::PayloadConversion(
+            PayloadConversionError::EncodingError("bad update".into()),
+        ));
+    assert!(update_payload_err.is_non_retryable());
+
+    let update_rejected = map_workflow_update_with_start_error(
+        WorkflowUpdateWithStartError::Update(WorkflowUpdateError::Failed(Box::new(Failure {
+            message: "priority out of range".to_owned(),
+            ..Failure::default()
+        }))),
+    );
+    assert!(update_rejected.is_non_retryable());
+
+    let update_not_found =
+        map_workflow_update_with_start_error(WorkflowUpdateWithStartError::Update(
+            WorkflowUpdateError::NotFound(Status::not_found("missing workflow")),
+        ));
+    assert!(update_not_found.is_non_retryable());
+
+    let update_transient = map_workflow_update_with_start_error(
+        WorkflowUpdateWithStartError::Update(WorkflowUpdateError::Rpc(Status::unavailable("busy"))),
+    );
+    assert!(update_transient.is_retryable());
+
+    let update_rpc_transient = map_workflow_update_with_start_error(
+        WorkflowUpdateWithStartError::Rpc(Status::deadline_exceeded("timeout")),
+    );
+    assert!(update_rpc_transient.is_retryable());
+
+    let update_inner_payload = map_workflow_update_with_start_error(
+        WorkflowUpdateWithStartError::Update(WorkflowUpdateError::PayloadConversion(
+            PayloadConversionError::EncodingError("bad".into()),
+        )),
+    );
+    assert!(update_inner_payload.is_non_retryable());
+
+    let update_other = map_workflow_update_with_start_error(WorkflowUpdateWithStartError::Other(
+        Box::new(std::io::Error::other("other")),
+    ));
+    assert!(update_other.is_retryable());
+
+    let update_inner_other =
+        map_workflow_update_with_start_error(WorkflowUpdateWithStartError::Update(
+            WorkflowUpdateError::Other(Box::new(std::io::Error::other("inner"))),
+        ));
+    assert!(update_inner_other.is_retryable());
+}
+
+/// Minimal `CatalogueDataPort` that pauses `list_entity_pages` until `release` is notified.
+struct HoldingCataloguePort {
+    release: Arc<Notify>,
+}
+
+impl CatalogueDataPort for HoldingCataloguePort {
+    fn list_entity_pages(
+        &self,
+        _entity_type: EntityType,
+        _entity_id: Uuid,
+    ) -> BoxFuture<'_, Result<EntityPages, PortError>> {
+        let release = self.release.clone();
+        Box::pin(async move {
+            release.notified().await;
+            Ok(EntityPages {
+                pages: Vec::new(),
+                entity_merge_version: Some(1),
+            })
+        })
+    }
+
+    fn fetch_and_store_page(
+        &self,
+        page_key: PageKey,
+        _max_age: Duration,
+    ) -> BoxFuture<'_, Result<RefreshPageOutput, PortError>> {
+        Box::pin(async move {
+            Ok(RefreshPageOutput {
+                page_key,
+                has_changed: false,
+                has_failed: false,
+                has_stored_responses: true,
+            })
+        })
+    }
+
+    fn record_page_failure(
+        &self,
+        _page_key: PageKey,
+        _failed_at: SystemTime,
+    ) -> BoxFuture<'_, Result<(), PortError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn merge_entity_attempt(
+        &self,
+        _entity_type: EntityType,
+        _entity_id: Uuid,
+        _merge_version: i32,
+    ) -> BoxFuture<'_, Result<MergeAttemptOutcome, PortError>> {
+        Box::pin(async { Ok(MergeAttemptOutcome::Saved(MergeEntityOutput::default())) })
+    }
+
+    fn record_refresh(
+        &self,
+        _entity_type: EntityType,
+        _entity_id: Uuid,
+        _outcome: RefreshOutcome,
+        _refresh_after_days: i64,
+    ) -> BoxFuture<'_, Result<(), PortError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+async fn fetch_run_id<W: temporalio_common::HasWorkflowDefinition>(
+    handle: &WorkflowHandle<temporalio_client::Client, W>,
+) -> anyhow::Result<String> {
+    let desc = handle.describe(WorkflowDescribeOptions::default()).await?;
+    let run_id = desc
+        .raw_description
+        .workflow_execution_info
+        .and_then(|info| info.execution)
+        .map(|exec| exec.run_id)
+        .context("described workflow must have run_id")?;
+    Ok(run_id)
+}
+
 #[tokio::test]
 async fn temporal_workflow_starter_starts_and_deduplicates_downstream_workflows()
 -> anyhow::Result<()> {
     let environment = start_local_environment(None).await?;
-    let starter = TemporalWorkflowStarter::new(environment.client().clone());
+    let client = environment.client().clone();
+    let release = Arc::new(Notify::new());
+    let runtime = Runtime::from_current_tokio(RuntimeOptions::default())?;
+    let ports = UpdateServicePorts::new(
+        HoldingCataloguePort {
+            release: release.clone(),
+        },
+        TemporalWorkflowStarter::new(client.clone()),
+    );
+    let worker_config = UpdateServiceWorkerConfig {
+        deployment_version: WorkerDeploymentVersion::builder()
+            .deployment_name("update-service".to_owned())
+            .build_id("test-starter".to_owned())
+            .build(),
+        versioning_behavior: None,
+        graceful_shutdown_period: None,
+        ports,
+        refresh_settings: RefreshSettings::default(),
+    };
+    let mut worker = Worker::new(
+        &runtime,
+        client.clone(),
+        build_update_service_worker_options(WorkerQueueSpec::UpdateService, &worker_config)?,
+    )?;
+    let shutdown = worker.shutdown_handle();
+    let starter = TemporalWorkflowStarter::new(client.clone());
     assert!(format!("{starter:?}").contains("TemporalWorkflowStarter"));
     let anime_id = Uuid::now_v7();
+    let ep_created = Uuid::now_v7();
+    let ep_overlap = Uuid::now_v7();
+    let ep_updated = Uuid::now_v7();
+    let ch_created = Uuid::now_v7();
+    let ch_fetch = Uuid::now_v7();
 
-    let input = StartEntityWorkflowsInput {
-        synopsis_anime_id: Some(anime_id),
-        created_episode_ids: vec![Uuid::now_v7(), Uuid::now_v7()],
-        updated_episode_ids: vec![Uuid::now_v7()],
-        character_ids: vec![Uuid::now_v7()],
-        character_fetch_requests: vec![CharacterFetchTarget {
-            character_id: Uuid::now_v7(),
-            fetch: FetchRequestedSignal {
-                providers: vec![Provider::AniList],
-                max_age: Duration::ZERO,
-                priority: NonZeroU32::new(2),
-            },
-        }],
-        trigger: RefreshTrigger::User,
-        priority: NonZeroU32::new(1),
-    };
-    let started_count = starter.start_entity_workflows(input.clone()).await?;
-    assert_eq!(started_count, 6);
+    let (worker_res, test_res): (_, anyhow::Result<()>) = tokio::join!(worker.run(), async {
+        let input = StartEntityWorkflowsInput {
+            synopsis_anime_id: Some(anime_id),
+            // Intentionally includes duplicate and overlapping IDs to verify deduplication.
+            created_episode_ids: vec![ep_created, ep_created, ep_overlap],
+            updated_episode_ids: vec![ep_overlap, ep_updated],
+            character_ids: vec![ch_created, ch_created, ch_fetch],
+            character_fetch_requests: vec![
+                CharacterFetchTarget {
+                    character_id: ch_fetch,
+                    fetch: FetchRequestedSignal {
+                        providers: vec![Provider::AniList],
+                        max_age: Duration::from_secs(60),
+                        priority: NonZeroU32::new(3),
+                    },
+                },
+                CharacterFetchTarget {
+                    character_id: ch_fetch,
+                    fetch: FetchRequestedSignal {
+                        providers: vec![Provider::Kitsu, Provider::AniList],
+                        max_age: Duration::ZERO,
+                        priority: NonZeroU32::new(2),
+                    },
+                },
+            ],
+            trigger: RefreshTrigger::Fanout,
+            priority: None,
+        };
+        // 1 synopsis + 3 unique episodes + 1 plain character + 1 fetched character = 6 actions.
+        let started_count = starter.start_entity_workflows(input.clone()).await?;
+        assert_eq!(started_count, 6);
 
-    let deduplicated_count = starter.start_entity_workflows(input).await?;
-    assert_eq!(deduplicated_count, 6);
+        let ep_handle = client.get_workflow_handle::<RefreshEpisodeWorkflow>(
+            build_refresh_episode_workflow_id(ep_created),
+        );
+        let ch_handle = client.get_workflow_handle::<RefreshCharacterWorkflow>(
+            build_refresh_character_workflow_id(ch_fetch),
+        );
+        let syn_handle = client.get_workflow_handle::<WriteSynopsisWorkflow>(
+            build_write_synopsis_workflow_id(anime_id),
+        );
+        let ep_run_before = fetch_run_id(&ep_handle).await?;
+        let ch_run_before = fetch_run_id(&ch_handle).await?;
+        let syn_run_before = fetch_run_id(&syn_handle).await?;
 
-    let empty_count = starter
-        .start_entity_workflows(StartEntityWorkflowsInput::default())
-        .await?;
-    assert_eq!(empty_count, 0);
+        let deduplicated_count = starter.start_entity_workflows(input).await?;
+        assert_eq!(deduplicated_count, 6);
 
+        assert_eq!(fetch_run_id(&ep_handle).await?, ep_run_before);
+        assert_eq!(fetch_run_id(&ch_handle).await?, ch_run_before);
+        assert_eq!(fetch_run_id(&syn_handle).await?, syn_run_before);
+
+        // Invalid update priority (> 5) must be rejected non-retryably by #[update_validator].
+        let rejected_err = starter
+            .start_entity_workflows(StartEntityWorkflowsInput {
+                character_fetch_requests: vec![CharacterFetchTarget {
+                    character_id: ch_fetch,
+                    fetch: FetchRequestedSignal {
+                        providers: Vec::new(),
+                        max_age: Duration::ZERO,
+                        priority: NonZeroU32::new(9),
+                    },
+                }],
+                ..StartEntityWorkflowsInput::default()
+            })
+            .await
+            .expect_err("priority > 5 update must be rejected");
+        assert!(rejected_err.is_non_retryable());
+
+        let empty_count = starter
+            .start_entity_workflows(StartEntityWorkflowsInput::default())
+            .await?;
+        assert_eq!(empty_count, 0);
+
+        release.notify_waiters();
+        shutdown();
+        Ok(())
+    });
+    worker_res?;
+    test_res?;
     environment.shutdown().await?;
 
-    for failure_input in [
-        StartEntityWorkflowsInput {
+    let stopped_err = starter
+        .start_entity_workflows(StartEntityWorkflowsInput {
             created_episode_ids: vec![Uuid::now_v7()],
             ..StartEntityWorkflowsInput::default()
-        },
-        StartEntityWorkflowsInput {
-            updated_episode_ids: vec![Uuid::now_v7()],
-            ..StartEntityWorkflowsInput::default()
-        },
-        StartEntityWorkflowsInput {
-            character_ids: vec![Uuid::now_v7()],
-            ..StartEntityWorkflowsInput::default()
-        },
-        StartEntityWorkflowsInput {
-            character_fetch_requests: vec![CharacterFetchTarget {
-                character_id: Uuid::now_v7(),
-                fetch: FetchRequestedSignal::default(),
-            }],
-            ..StartEntityWorkflowsInput::default()
-        },
-        StartEntityWorkflowsInput {
-            synopsis_anime_id: Some(Uuid::now_v7()),
-            ..StartEntityWorkflowsInput::default()
-        },
-    ] {
-        let stopped_err = starter
-            .start_entity_workflows(failure_input)
-            .await
-            .expect_err("starting workflow after server shutdown must fail retryably");
-        assert!(stopped_err.is_retryable());
-        assert!(stopped_err.source().is_some());
-    }
+        })
+        .await
+        .expect_err("starting workflow after server shutdown must fail retryably");
+    assert!(stopped_err.is_retryable());
+    assert!(stopped_err.source().is_some());
     Ok(())
 }

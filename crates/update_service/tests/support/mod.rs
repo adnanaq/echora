@@ -16,25 +16,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
-use temporal_workflows::{
-    RefreshAnimeInput, RefreshAnimeOutcome, RefreshAnimeWorkflow, RefreshOutcome, RefreshTrigger,
-    UPDATE_SERVICE_TASK_QUEUE, build_refresh_anime_workflow_id,
-};
-use temporalio_client::{Client, WorkflowGetResultOptions, WorkflowStartOptions};
-use tonic::metadata::MetadataValue;
-use tonic::{Request, Response, Status};
-use update_service::enrichment_service_proto::v1::enrichment_service_server::{
+use echora_protos::enrichment_service_proto::v1::enrichment_service_server::{
     EnrichmentService, EnrichmentServiceServer,
 };
-use update_service::enrichment_service_proto::v1::{
+use echora_protos::enrichment_service_proto::v1::{
     FetchPageRequest, FetchPageResponse, HealthRequest, HealthResponse, MergeAnimeRequest,
     MergeAnimeResponse, MergeCharacterRequest, MergeCharacterResponse, MergeEpisodeRequest,
     MergeEpisodeResponse, RunPipelineRequest, RunPipelineResponse,
 };
-use update_service::postgres_service_proto::v1::postgres_service_server::{
+use echora_protos::postgres_service_proto::v1::postgres_service_server::{
     PostgresService, PostgresServiceServer,
 };
-use update_service::postgres_service_proto::v1::{
+use echora_protos::postgres_service_proto::v1::{
     EntityPage, GetAnimeRequest, GetAnimeResponse, GetCharacterRequest, GetCharacterResponse,
     GetEpisodeRequest, GetEpisodeResponse, ListDueAnimeRequest, ListDueAnimeResponse,
     ListDueCharactersRequest, ListDueCharactersResponse, ListDueEpisodesRequest,
@@ -48,9 +41,18 @@ use update_service::postgres_service_proto::v1::{
     SaveAnimeRequest, SaveAnimeResponse, SaveCharacterRequest, SaveCharacterResponse,
     SaveEpisodeRequest, SaveEpisodeResponse, StorePageRequest, StorePageResponse,
 };
-use update_service::shared_proto::v1::{
+use echora_protos::shared_proto::v1::{
     EntityType as ProtoEntityType, PageKey, PageResponse, PageSource, StoredPage,
 };
+use temporal_workflows::{
+    RefreshAnimeInput, RefreshAnimeOutcome, RefreshAnimeWorkflow, RefreshOutcome, RefreshTrigger,
+    UPDATE_SERVICE_TASK_QUEUE, build_refresh_anime_workflow_id, encode_workflow_input,
+};
+use temporalio_client::{
+    Client, NamespacedClient as _, WorkflowGetResultOptions, WorkflowStartOptions,
+};
+use tonic::metadata::MetadataValue;
+use tonic::{Request, Response, Status};
 use update_service::{FETCH_ERROR_METADATA_KEY, FETCH_ERROR_PROVIDER_BLOCKED};
 use uuid::Uuid;
 
@@ -609,16 +611,20 @@ pub async fn complete_refresh_workflow(
     timeout: Duration,
 ) -> anyhow::Result<()> {
     let workflow_id = build_refresh_anime_workflow_id(anime_id);
+    let raw_input = encode_workflow_input(
+        client.data_converter().payload_converter(),
+        &RefreshAnimeInput {
+            anime_id,
+            trigger: RefreshTrigger::User,
+            priority: NonZeroU32::new(1),
+            pages_relinked: false,
+        },
+    )?;
     let outcome: RefreshAnimeOutcome = tokio::time::timeout(timeout, async {
         let handle = client
             .start_workflow(
                 RefreshAnimeWorkflow::run,
-                RefreshAnimeInput {
-                    anime_id,
-                    trigger: RefreshTrigger::User,
-                    priority: NonZeroU32::new(1),
-                    pages_relinked: false,
-                },
+                raw_input,
                 WorkflowStartOptions::new(UPDATE_SERVICE_TASK_QUEUE, workflow_id).build(),
             )
             .await?;

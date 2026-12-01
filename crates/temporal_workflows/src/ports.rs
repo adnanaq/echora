@@ -12,7 +12,7 @@ use temporalio_sdk::ApplicationFailure;
 use temporalio_sdk::activities::ActivityError;
 use uuid::Uuid;
 
-use crate::refresh_anime_types::{
+use crate::refresh_types::{
     EntityPages, MergeEntityOutput, RefreshOutcome, RefreshPageOutput, StartEntityWorkflowsInput,
 };
 
