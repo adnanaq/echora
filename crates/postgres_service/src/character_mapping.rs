@@ -29,9 +29,9 @@ use crate::service::shared_proto::v1::{Character, Ography};
 ///
 /// # Errors
 ///
-/// Returns [`Status::invalid_argument`] when `character_id` is not a valid UUID, the
-/// character is missing, a role is unknown, `favorites` does not fit the stored column, or a
-/// page source has no valid page key.
+/// Returns [`Status::invalid_argument`] when `character_id` is not a valid UUID,
+/// `merge_version` is not positive, the character is missing, a role is unknown, `favorites`
+/// does not fit the stored column, or a page source has no valid page key.
 pub fn build_save_character_input(
     request: SaveCharacterRequest,
     traceparent: Option<String>,
@@ -45,6 +45,9 @@ pub fn build_save_character_input(
     } = request;
     let character_id = Uuid::parse_str(&character_id_text)
         .map_err(|err| Status::invalid_argument(format!("invalid character_id UUID: {err}")))?;
+    if merge_version <= 0 {
+        return Err(Status::invalid_argument("merge_version must be positive"));
+    }
     let character =
         character.ok_or_else(|| Status::invalid_argument("character must be provided"))?;
     let page_sources = parse_page_sources(page_sources)?;
@@ -420,7 +423,7 @@ mod tests {
         }
         let missing_character_status = build_save_character_input(
             SaveCharacterRequest {
-                character_id: valid_id,
+                character_id: valid_id.clone(),
                 expected_version: 1,
                 character: None,
                 merge_version: 1,
@@ -430,6 +433,21 @@ mod tests {
         )
         .expect_err("a request without a character is refused");
         assert_eq!(missing_character_status.code(), Code::InvalidArgument);
+
+        for invalid_version in [0, -1] {
+            let status = build_save_character_input(
+                SaveCharacterRequest {
+                    character_id: valid_id.clone(),
+                    expected_version: 1,
+                    character: Some(build_character()),
+                    merge_version: invalid_version,
+                    page_sources: Vec::new(),
+                },
+                None,
+            )
+            .expect_err("non-positive merge_version must be refused");
+            assert_eq!(status.code(), Code::InvalidArgument);
+        }
     }
 
     #[test]
