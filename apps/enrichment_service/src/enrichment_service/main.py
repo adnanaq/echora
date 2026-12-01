@@ -92,6 +92,19 @@ async def _close_page_fetchers(runtime: EnrichmentRuntime) -> None:
         await page_fetcher.close()
 
 
+def _configure_browser_pool(settings) -> None:
+    """Apply the configured concurrent browser cap to the enrichment browser pool.
+
+    Args:
+        settings: Application settings containing the enrichment browser pool limit.
+    """
+    max_browsers = settings.enrichment.enrichment_max_concurrent_browsers
+    configure_browser_pool(max_browsers)
+    logger.info(
+        "Configured browser pool limit: max_concurrent_browsers=%d", max_browsers
+    )
+
+
 async def serve() -> None:
     """Start the enrichment_service gRPC server.
 
@@ -104,11 +117,7 @@ async def serve() -> None:
     settings = get_settings()
     # 1. Initialize Telemetry (MUST BE FIRST)
     _setup_observability(settings)
-    max_browsers = settings.enrichment.enrichment_max_concurrent_browsers
-    configure_browser_pool(max_browsers)
-    logger.info(
-        "Configured browser pool limit: max_concurrent_browsers=%d", max_browsers
-    )
+    _configure_browser_pool(settings)
 
     runtime = await build_runtime(settings)
 
