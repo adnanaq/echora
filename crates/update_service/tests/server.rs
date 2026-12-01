@@ -8,7 +8,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail, ensure};
 use support::{complete_refresh_workflow, find_free_port, start_mock_grpc_server};
+use temporal_workflows::DEFAULT_TEMPORAL_NAMESPACE;
 use temporal_workflows::testing::start_local_environment;
+use temporalio_client::tonic::Request;
+use temporalio_common::protos::temporal::api::enums::v1::TaskQueueType;
+use temporalio_common::protos::temporal::api::taskqueue::v1::TaskQueue;
+use temporalio_common::protos::temporal::api::workflowservice::v1::DescribeTaskQueueRequest;
 use temporalio_sdk::testing::{LocalServer, WorkflowEnvironment};
 use uuid::Uuid;
 
@@ -162,7 +167,10 @@ async fn update_service_configure_queues_subcommand_applies_limits_and_exits_zer
     let (environment, address) = start_local_environment_on_free_port().await?;
     let mut process = start_update_service_process(
         &["configure-queues"],
-        &[("TEMPORAL_ADDRESS", address.as_str())],
+        &[
+            ("TEMPORAL_ADDRESS", address.as_str()),
+            ("ANIDB_DAILY_BUDGET", "180"),
+        ],
     )?;
     let exit_status = wait_for_exit(&mut process.child).await?;
     let stderr_text = read_stderr(&mut process.child)?;
@@ -170,19 +178,78 @@ async fn update_service_configure_queues_subcommand_applies_limits_and_exits_zer
         exit_status.success(),
         "configure-queues exit {exit_status}: {stderr_text}"
     );
+
+    let described = environment
+        .client()
+        .connection()
+        .workflow_service()
+        .describe_task_queue(Request::new(DescribeTaskQueueRequest {
+            namespace: DEFAULT_TEMPORAL_NAMESPACE.to_owned(),
+            task_queue: Some(TaskQueue {
+                name: "provider-anidb".to_owned(),
+                ..TaskQueue::default()
+            }),
+            task_queue_type: i32::from(TaskQueueType::Activity),
+            report_config: true,
+            ..DescribeTaskQueueRequest::default()
+        }))
+        .await?
+        .into_inner();
+    let stored_rps = described
+        .config
+        .and_then(|cfg| cfg.queue_rate_limit)
+        .and_then(|limit_cfg| limit_cfg.rate_limit)
+        .map(|limit| limit.requests_per_second)
+        .context("DescribeTaskQueue must report provider-anidb rate limit")?;
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "comparing against Temporal RateLimit f32 proto"
+    )]
+    let expected_rps = (180.0_f64 / 86_400.0_f64) as f32;
+    ensure!(
+        (stored_rps - expected_rps).abs() < 1e-6,
+        "provider-anidb stored {stored_rps}, expected {expected_rps}"
+    );
+
+    environment.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn update_service_configure_queues_missing_namespace_exits_nonzero() -> anyhow::Result<()> {
+    let (environment, address) = start_local_environment_on_free_port().await?;
+    let mut process = start_update_service_process(
+        &["configure-queues"],
+        &[
+            ("TEMPORAL_ADDRESS", address.as_str()),
+            ("TEMPORAL_NAMESPACE", "missing-namespace"),
+        ],
+    )?;
+    let exit_status = wait_for_exit(&mut process.child).await?;
+    let stderr_text = read_stderr(&mut process.child)?;
+    ensure!(!exit_status.success());
+    ensure!(
+        stderr_text.contains("Temporal namespace missing-namespace is not available"),
+        "{stderr_text}"
+    );
     environment.shutdown().await?;
     Ok(())
 }
 
 #[tokio::test]
 async fn update_service_unknown_cli_arg_exits_nonzero() -> anyhow::Result<()> {
-    let mut process = start_update_service_process(&["unknown-subcommand"], &[])?;
-    let exit_status = wait_for_exit(&mut process.child).await?;
-    let stderr_text = read_stderr(&mut process.child)?;
-    ensure!(!exit_status.success());
-    ensure!(
-        stderr_text.contains("usage: update_service [configure-queues]"),
-        "{stderr_text}"
-    );
+    for args in [
+        &["unknown-subcommand"][..],
+        &["configure-queues", "extra"][..],
+    ] {
+        let mut process = start_update_service_process(args, &[])?;
+        let exit_status = wait_for_exit(&mut process.child).await?;
+        let stderr_text = read_stderr(&mut process.child)?;
+        ensure!(!exit_status.success());
+        ensure!(
+            stderr_text.contains("usage: update_service [configure-queues]"),
+            "{stderr_text}"
+        );
+    }
     Ok(())
 }

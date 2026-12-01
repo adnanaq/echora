@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import signal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, create_autospec
@@ -89,7 +90,7 @@ async def test_close_page_fetchers_closes_every_registered_fetcher() -> None:
 
 
 @pytest.mark.asyncio
-async def test_serve_configures_browser_pool_from_settings(monkeypatch) -> None:
+async def test_serve_configures_browser_pool_from_settings(monkeypatch, caplog) -> None:
     """Confirm serve() applies enrichment_max_concurrent_browsers at startup."""
     fake_settings = SimpleNamespace(
         environment=SimpleNamespace(value="development"),
@@ -125,6 +126,8 @@ async def test_serve_configures_browser_pool_from_settings(monkeypatch) -> None:
     monkeypatch.setattr(main.grpc.aio, "server", lambda **_kwargs: fake_server)
     monkeypatch.setattr(main, "close_cache", AsyncMock())
 
-    await main.serve()
+    with caplog.at_level(logging.INFO, logger=main.__name__):
+        await main.serve()
 
     configure_pool_mock.assert_called_once_with(3)
+    assert "Configured browser pool limit: max_concurrent_browsers=3" in caplog.messages

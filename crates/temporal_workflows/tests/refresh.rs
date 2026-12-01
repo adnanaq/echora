@@ -38,8 +38,9 @@ use temporal_workflows::{
 };
 use temporalio_client::{
     Client, NamespacedClient as _, WorkflowCancelOptions, WorkflowDescribeOptions,
-    WorkflowExecuteUpdateOptions, WorkflowGetResultOptions, WorkflowIdConflictPolicy,
-    WorkflowSignalOptions, WorkflowStartOptions, WorkflowUpdateWithStartOptions,
+    WorkflowExecuteUpdateOptions, WorkflowFetchHistoryOptions, WorkflowGetResultOptions,
+    WorkflowIdConflictPolicy, WorkflowSignalOptions, WorkflowStartOptions,
+    WorkflowUpdateWithStartOptions,
 };
 use temporalio_common::WorkflowDefinition as _;
 use temporalio_common::data_converters::{
@@ -48,6 +49,7 @@ use temporalio_common::data_converters::{
 };
 use temporalio_common::protos::temporal::api::common::v1::Payload;
 use temporalio_common::protos::temporal::api::enums::v1::WorkflowExecutionStatus;
+use temporalio_common::protos::temporal::api::history::v1::history_event;
 use temporalio_common::worker::WorkerDeploymentVersion;
 use temporalio_sdk::Worker;
 use temporalio_sdk::activities::ActivityError;
@@ -672,6 +674,43 @@ fn provider_worker_policies_wire_fallback_rps_and_browser_activity_caps() {
                 .max_concurrent_activities,
             Some(DEFAULT_BROWSER_ACTIVITY_SLOTS)
         );
+    }
+}
+
+#[test]
+fn provider_worker_policies_pin_exact_rps_and_concurrency_caps() {
+    let custom_budget = NonZeroU32::new(180).expect("non-zero budget");
+    let expected_policies = [
+        (Provider::AniDb, 150.0 / 86_400.0, NonZeroUsize::new(1)),
+        (Provider::Mal, 0.10, NonZeroUsize::new(2)),
+        (Provider::AniSearch, 0.16, NonZeroUsize::new(2)),
+        (Provider::AnimePlanet, 0.33, NonZeroUsize::new(2)),
+        (Provider::AniList, 0.50, None),
+        (Provider::Kitsu, 2.0, None),
+        (Provider::AnimeSchedule, 1.0, None),
+        (Provider::Syoboi, 1.0, None),
+        (Provider::Ann, 1.0, None),
+        (Provider::LiveChart, 1.0, None),
+        (Provider::Simkl, 1.0, None),
+        (Provider::AnimeCountdown, 1.0, None),
+    ];
+    assert_eq!(expected_policies.len(), Provider::ALL.len());
+
+    for (provider, expected_rps, expected_slots) in expected_policies {
+        let default_policy = resolve_provider_worker_policy(provider, DEFAULT_ANIDB_DAILY_BUDGET);
+        assert!(
+            (default_policy.queue_rps_limit - expected_rps).abs() < 1e-12,
+            "unexpected default RPS for {provider:?}: got {}, expected {expected_rps}",
+            default_policy.queue_rps_limit
+        );
+        assert_eq!(default_policy.max_concurrent_activities, expected_slots);
+
+        let custom_policy = resolve_provider_worker_policy(provider, custom_budget);
+        if provider == Provider::AniDb {
+            assert!((custom_policy.queue_rps_limit - 180.0 / 86_400.0).abs() < 1e-12);
+        } else {
+            assert_eq!(custom_policy, default_policy);
+        }
     }
 }
 
@@ -3523,5 +3562,89 @@ async fn refresh_episode_workflow_cancellation_records_failed_via_detached_token
         cancel_state.recorded_outcomes
             == vec![(EntityType::Episode, ep_cancel_id, RefreshOutcome::Failed, 7)]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn refresh_workflow_records_activity_priority_and_fairness_weight_in_history()
+-> anyhow::Result<()> {
+    let fake_ports = FakePorts::default();
+    fake_ports.state.lock().expect("lock").pages = EntityPages {
+        pages: vec![build_page_summary(Provider::AniList, "1", false, None)],
+        entity_merge_version: Some(1),
+    };
+    let sweep_id = Uuid::now_v7();
+    let user_id = Uuid::now_v7();
+
+    let (sweep_priority, user_priority) = run_with_workers(
+        "test-priority-history",
+        fake_ports,
+        fast_refresh_settings(1),
+        &[Provider::AniList],
+        None,
+        |client| async move {
+            let mut recorded = Vec::new();
+            for (entity_id, trigger, priority) in [
+                (sweep_id, RefreshTrigger::Sweep, None),
+                (user_id, RefreshTrigger::User, NonZeroU32::new(1)),
+            ] {
+                let handle = client
+                    .start_workflow(
+                        RefreshCharacterWorkflow::run,
+                        encode_raw(
+                            &client,
+                            &RefreshEntityInput {
+                                entity_id,
+                                trigger,
+                                priority,
+                                ..RefreshEntityInput::default()
+                            },
+                        ),
+                        WorkflowStartOptions::new(
+                            UPDATE_SERVICE_TASK_QUEUE,
+                            build_refresh_character_workflow_id(entity_id),
+                        )
+                        .build(),
+                    )
+                    .await?;
+                let out: RefreshEntityOutcome = tokio::time::timeout(
+                    TEST_WAIT,
+                    handle.get_result(WorkflowGetResultOptions::default()),
+                )
+                .await??;
+                ensure!(out.final_outcome == RefreshOutcome::Succeeded);
+
+                let events = handle
+                    .fetch_history(WorkflowFetchHistoryOptions::default())
+                    .into_events()
+                    .await?;
+                let refresh_page_priority = events
+                    .iter()
+                    .find_map(|event| {
+                        if let Some(
+                            history_event::Attributes::ActivityTaskScheduledEventAttributes(attrs),
+                        ) = event.attributes.as_ref()
+                            && attrs.task_queue.as_ref().map(|tq| tq.name.as_str())
+                                == Some("provider-anilist")
+                        {
+                            attrs.priority.clone()
+                        } else {
+                            None
+                        }
+                    })
+                    .expect("provider-anilist ActivityTaskScheduled priority");
+                recorded.push((
+                    refresh_page_priority.priority_key,
+                    refresh_page_priority.fairness_key,
+                    refresh_page_priority.fairness_weight,
+                ));
+            }
+            Ok((recorded[0].clone(), recorded[1].clone()))
+        },
+    )
+    .await?;
+
+    assert_eq!(sweep_priority, (3, "sweep".to_owned(), 1.0));
+    assert_eq!(user_priority, (1, "user".to_owned(), 0.0));
     Ok(())
 }

@@ -2,14 +2,21 @@
 
 mod support;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU32;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
 use common::{CommonSettings, ObservabilitySettings};
 use echora_domain::{EntityType, Provider};
-use support::{complete_refresh_workflow, find_free_port, start_mock_grpc_server};
+use echora_protos::postgres_service_proto::v1::EntityPage;
+use echora_protos::shared_proto::v1::{EntityType as ProtoEntityType, PageKey as ProtoPageKey};
+use support::{
+    MockCatalogueState, complete_refresh_workflow, find_free_port,
+    start_configurable_mock_grpc_server, start_mock_grpc_server,
+};
 use temporal_workflows::testing::start_local_environment;
 use temporal_workflows::{
     DEFAULT_ANIDB_DAILY_BUDGET, DEFAULT_TEMPORAL_NAMESPACE, PAGE_FETCH_PROVIDERS,
@@ -28,7 +35,8 @@ use temporalio_common::worker::VersioningBehavior;
 use temporalio_sdk::testing::{LocalServer, LocalWorkflowEnvironmentOptions, WorkflowEnvironment};
 use update_service::{
     UpdateServiceSettings, build_all_worker_options, build_runtime_options,
-    configure_provider_queues_with_client, list_worker_queue_specs, run_workers,
+    configure_provider_queues, configure_provider_queues_with_client, list_worker_queue_specs,
+    run_workers,
 };
 use uuid::Uuid;
 
@@ -191,6 +199,10 @@ fn settings_from_vars_overrides_replace_defaults() -> anyhow::Result<()> {
         settings.versioning_behavior,
         Some(VersioningBehavior::Pinned)
     );
+    let debug_output = format!("{settings:?}");
+    assert!(debug_output.contains("enrichment_fetch_service_address"));
+    assert!(debug_output.contains("enrichment_merge_service_address"));
+    assert!(debug_output.contains("anidb_daily_budget"));
     Ok(())
 }
 
@@ -260,6 +272,8 @@ fn settings_from_vars_invalid_address_fails() {
         ("MERGE_VERSION", "-1"),
         ("MERGE_FIRST_WAIT_MINUTES", "abc"),
         ("ANIDB_DAILY_BUDGET", "0"),
+        ("ANIDB_DAILY_BUDGET", "-5"),
+        ("ANIDB_DAILY_BUDGET", "abc"),
         ("WORKER_GRACEFUL_SHUTDOWN_SECONDS", "-5"),
     ] {
         let settings_error = load_settings_error(&[(var, bad_value)]);
@@ -287,6 +301,10 @@ fn settings_from_vars_blank_values_use_defaults() -> anyhow::Result<()> {
         ("WORKER_BUILD_ID", ""),
         ("WORKER_VERSIONING_ENABLED", " "),
         ("WORKER_VERSIONING_BEHAVIOR", ""),
+        ("ENRICHMENT_SERVICE_ADDRESS", "http://shared:8002"),
+        ("ENRICHMENT_FETCH_SERVICE_ADDRESS", "  "),
+        ("ENRICHMENT_MERGE_SERVICE_ADDRESS", ""),
+        ("ANIDB_DAILY_BUDGET", " "),
     ])?;
     assert_eq!(settings.namespace, "echora-dev");
     assert_eq!(
@@ -298,6 +316,15 @@ fn settings_from_vars_blank_values_use_defaults() -> anyhow::Result<()> {
         env!("CARGO_PKG_VERSION")
     );
     assert_eq!(settings.versioning_behavior, None);
+    assert_eq!(
+        settings.enrichment_fetch_service_address.as_str(),
+        "http://shared:8002/"
+    );
+    assert_eq!(
+        settings.enrichment_merge_service_address.as_str(),
+        "http://shared:8002/"
+    );
+    assert_eq!(settings.anidb_daily_budget, DEFAULT_ANIDB_DAILY_BUDGET);
     Ok(())
 }
 
@@ -672,6 +699,17 @@ async fn configure_provider_queues_applies_rate_limits_and_updates_idempotently(
         configure_provider_queues_with_client(&client, DEFAULT_TEMPORAL_NAMESPACE, custom_budget)
             .await?;
     assert_eq!(first_pass.len(), PAGE_FETCH_PROVIDERS.len());
+    let first_anidb = first_pass
+        .iter()
+        .find(|entry| entry.provider == Provider::AniDb)
+        .context("first pass includes AniDB")?;
+    assert_eq!(
+        first_anidb.to_string(),
+        format!(
+            "{}: {} rps",
+            first_anidb.task_queue, first_anidb.queue_rps_limit
+        )
+    );
 
     let second_pass = configure_provider_queues_with_client(
         &client,
@@ -689,12 +727,10 @@ async fn configure_provider_queues_applies_rate_limits_and_updates_idempotently(
             reason = "comparing against Temporal RateLimit f32 proto"
         )]
         let expected_rps = expected.queue_rps_limit as f32;
-        assert!(
-            (entry.queue_rps_limit - expected_rps).abs() < 1e-6,
-            "mismatch on {}: got {}, expected {}",
-            entry.task_queue,
-            entry.queue_rps_limit,
-            expected_rps
+        assert!((entry.queue_rps_limit - expected_rps).abs() < 1e-6);
+        assert_eq!(
+            entry.to_string(),
+            format!("{}: {} rps", entry.task_queue, entry.queue_rps_limit)
         );
 
         let described = workflow_service
@@ -710,19 +746,219 @@ async fn configure_provider_queues_applies_rate_limits_and_updates_idempotently(
             }))
             .await?
             .into_inner();
-        let stored_rps = described
+        let queue_config = described
             .config
-            .and_then(|cfg| cfg.queue_rate_limit)
-            .and_then(|limit_cfg| limit_cfg.rate_limit)
-            .map(|limit| limit.requests_per_second)
-            .context("DescribeTaskQueue must report stored queue_rate_limit")?;
+            .context("DescribeTaskQueue must report config")?;
         assert!(
-            (stored_rps - expected_rps).abs() < 1e-6,
-            "stored rate limit mismatch on {}: got {stored_rps}, expected {expected_rps}",
+            queue_config.fairness_weight_overrides.is_empty(),
+            "configure-queues must leave server-side fairness overrides unset on {}",
             entry.task_queue
         );
+        let rate_limit_config = queue_config
+            .queue_rate_limit
+            .context("DescribeTaskQueue must report stored queue_rate_limit")?;
+        let stored_rps = rate_limit_config
+            .rate_limit
+            .map(|limit| limit.requests_per_second)
+            .context("queue_rate_limit must include rate_limit")?;
+        assert!((stored_rps - expected_rps).abs() < 1e-6);
+
+        let stored_reason = rate_limit_config
+            .metadata
+            .map(|meta| meta.reason)
+            .unwrap_or_default();
+        let expected_reason = if entry.provider == Provider::AniDb {
+            format!("AniDB daily budget: {DEFAULT_ANIDB_DAILY_BUDGET} requests/day")
+        } else {
+            expected.rate_limit_reason.to_owned()
+        };
+        assert_eq!(stored_reason, expected_reason);
     }
 
     environment.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn configure_provider_queues_end_to_end_and_error_paths() -> anyhow::Result<()> {
+    let port = find_free_port()?;
+    let environment = start_local_environment(Some(port)).await?;
+    let address = format!("127.0.0.1:{port}");
+
+    let valid_settings = load_settings(&[
+        ("TEMPORAL_ADDRESS", address.as_str()),
+        ("TEMPORAL_NAMESPACE", DEFAULT_TEMPORAL_NAMESPACE),
+        ("ANIDB_DAILY_BUDGET", "180"),
+    ])?;
+    let configured = configure_provider_queues(&valid_settings).await?;
+    assert_eq!(configured.len(), PAGE_FETCH_PROVIDERS.len());
+
+    let missing_ns_settings = load_settings(&[
+        ("TEMPORAL_ADDRESS", address.as_str()),
+        ("TEMPORAL_NAMESPACE", "missing-namespace"),
+    ])?;
+    let missing_ns_err = configure_provider_queues(&missing_ns_settings)
+        .await
+        .expect_err("missing namespace must fail");
+    assert!(
+        format!("{missing_ns_err:#}")
+            .contains("Temporal namespace missing-namespace is not available"),
+        "{missing_ns_err:#}"
+    );
+
+    let unreachable_settings = load_settings(&[("TEMPORAL_ADDRESS", "127.0.0.1:1")])?;
+    let unreachable_err = configure_provider_queues(&unreachable_settings)
+        .await
+        .expect_err("unreachable Temporal must fail");
+    assert!(
+        format!("{unreachable_err:#}").contains("failed to connect to Temporal"),
+        "{unreachable_err:#}"
+    );
+
+    let rpc_err = configure_provider_queues_with_client(
+        environment.client(),
+        "missing-namespace",
+        DEFAULT_ANIDB_DAILY_BUDGET,
+    )
+    .await
+    .expect_err("UpdateTaskQueueConfig on missing namespace must fail");
+    assert!(
+        format!("{rpc_err:#}").contains("failed to configure Temporal activity rate limit"),
+        "{rpc_err:#}"
+    );
+
+    environment.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn run_workers_split_enrichment_addresses_route_fetch_and_merge_separately()
+-> anyhow::Result<()> {
+    let port = find_free_port()?;
+    let environment = start_local_environment(Some(port)).await?;
+    let pg_state = Arc::new(Mutex::new(MockCatalogueState {
+        pages: vec![EntityPage {
+            page_key: Some(ProtoPageKey {
+                provider: Provider::AniList.as_str().to_owned(),
+                entity_type: ProtoEntityType::Anime as i32,
+                address: "1".to_owned(),
+            }),
+            ..EntityPage::default()
+        }],
+        ..MockCatalogueState::default()
+    }));
+    let fetch_state = Arc::new(Mutex::new(MockCatalogueState::default()));
+    let merge_state = Arc::new(Mutex::new(MockCatalogueState::default()));
+    let pg_url = start_configurable_mock_grpc_server(pg_state).await?;
+    let fetch_url = start_configurable_mock_grpc_server(fetch_state.clone()).await?;
+    let merge_url = start_configurable_mock_grpc_server(merge_state.clone()).await?;
+
+    let address = format!("127.0.0.1:{port}");
+    let settings = load_settings(&[
+        ("TEMPORAL_ADDRESS", address.as_str()),
+        ("POSTGRES_SERVICE_ADDRESS", pg_url.as_str()),
+        ("ENRICHMENT_FETCH_SERVICE_ADDRESS", fetch_url.as_str()),
+        ("ENRICHMENT_MERGE_SERVICE_ADDRESS", merge_url.as_str()),
+        ("MERGE_FIRST_WAIT_MINUTES", "0"),
+    ])?;
+    let client = environment.client().clone();
+
+    let (shutdown_sender, shutdown_receiver) = tokio::sync::oneshot::channel::<()>();
+    let workflow_check = async {
+        let check_outcome = complete_refresh_workflow(&client, Uuid::now_v7(), WORKFLOW_WAIT).await;
+        let _ = shutdown_sender.send(());
+        check_outcome
+    };
+    let common_settings = otel_disabled_common_settings();
+    let (run_outcome, check_outcome) = tokio::join!(
+        run_workers(&settings, &common_settings, async {
+            drop(shutdown_receiver.await);
+        }),
+        workflow_check,
+    );
+    check_outcome?;
+    run_outcome?;
+    environment.shutdown().await?;
+
+    let fetch_guard = fetch_state.lock().expect("lock fetch state");
+    assert!(fetch_guard.fetch_page_calls >= 1);
+    assert_eq!(fetch_guard.merge_calls, 0);
+    drop(fetch_guard);
+
+    let merge_guard = merge_state.lock().expect("lock merge state");
+    assert_eq!(merge_guard.fetch_page_calls, 0);
+    assert!(merge_guard.merge_calls >= 1);
+    drop(merge_guard);
+
+    Ok(())
+}
+
+#[test]
+fn temporal_dynamic_config_pins_every_provider_queue_to_single_partition() -> anyhow::Result<()> {
+    let config_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docker/temporal/dynamic_config.yaml");
+    let raw = std::fs::read_to_string(&config_path)
+        .with_context(|| format!("read {}", config_path.display()))?;
+
+    let mut current_section = "";
+    let mut fairness_enabled = false;
+    let mut pending_queue: Option<String> = None;
+    let mut read_partitions = BTreeMap::<String, u32>::new();
+    let mut write_partitions = BTreeMap::<String, u32>::new();
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if !line.starts_with(' ') && trimmed.ends_with(':') {
+            current_section = trimmed.trim_end_matches(':');
+            pending_queue = None;
+            continue;
+        }
+        if current_section == "matching.enableFairness" && trimmed == "- value: true" {
+            fairness_enabled = true;
+        } else if let Some(rest) = trimmed.strip_prefix("- constraints:") {
+            assert!(
+                !rest.contains("namespace"),
+                "provider partition rules must apply to all namespaces: {trimmed}"
+            );
+            let start = rest.find('"').context("opening quote for taskQueueName")? + 1;
+            let end = rest[start..]
+                .find('"')
+                .context("closing quote for taskQueueName")?
+                + start;
+            pending_queue = Some(rest[start..end].to_owned());
+        } else if let Some(val_str) = trimmed.strip_prefix("value:")
+            && let Some(queue) = pending_queue.take()
+        {
+            let value: u32 = val_str.trim().parse()?;
+            match current_section {
+                "matching.numTaskqueueReadPartitions" => {
+                    read_partitions.insert(queue, value);
+                }
+                "matching.numTaskqueueWritePartitions" => {
+                    write_partitions.insert(queue, value);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    assert!(
+        fairness_enabled,
+        "matching.enableFairness must be true in dynamic_config.yaml"
+    );
+    let expected_queues: BTreeMap<String, u32> = PAGE_FETCH_PROVIDERS
+        .into_iter()
+        .map(|provider| {
+            (
+                WorkerQueueSpec::Provider(provider).task_queue().to_owned(),
+                1,
+            )
+        })
+        .collect();
+    assert_eq!(read_partitions, expected_queues);
+    assert_eq!(write_partitions, expected_queues);
     Ok(())
 }
