@@ -74,7 +74,8 @@ The Update Service, a Rust process built with the [Temporal Rust SDK](https://te
 | **Activity** | One step of a workflow, a gRPC call to another service. Retried on its own when it fails. |
 | **Timer** | A durable wait, such as a tracked episode sleeping until its air time. |
 | **Schedule** | A recurring start: the weekly sweep, the daily score refresh and the daily episode tracking, each with the `Skip` overlap policy so a run still going is never started twice. |
-| **Signal** | A message to a running workflow, such as `merge_requested` sent to a work's refresh after a synopsis is written. |
+| **Signal** | A fire-and-forget message to a running workflow, such as `merge_requested` sent to a work's refresh after a synopsis is written. |
+| **Update** | A validated request to a running workflow, such as `fetch_requested` (rejected before history if its payload is malformed). |
 | **Priority and fairness** | The order tasks leave a queue: user requests first, then episode tracking, then the sweep and the seed load sharing what is left. |
 | **Namespace** | Echora workflows run in the `echora` namespace in production and in `echora-dev` in development. |
 
@@ -245,7 +246,7 @@ The rules these workflows follow, each explained in [[update_service|Update Serv
   - `refresh_page`, `merge_anime`, `merge_episode`, `merge_character`, and `start_entity_workflows` heartbeat every 20 seconds and watch cancellation. (~~ECHO-111~~, ~~ECHO-112~~)
   - `write_synopsis` heartbeats while `WriteSynopsis` runs. (ECHO-115)
 - A gRPC status a retry cannot fix is returned as a non-retryable failure. (~~ECHO-111~~)
-- A workflow checks for pending `merge_requested` or `fetch_requested` signals after every final activity (`start_entity_workflows` and `record_refresh`), right before it returns. (~~ECHO-111~~)
+- A workflow checks for pending `merge_requested` signals or `fetch_requested` updates after every final activity (`start_entity_workflows` and `record_refresh`), right before it returns. (~~ECHO-111~~, ~~ECHO-112~~)
 
 ---
 
