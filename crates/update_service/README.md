@@ -35,10 +35,13 @@ Worker Versioning, shutdown drain, downstream gRPC endpoints, and refresh defaul
 | `WORKER_BUILD_ID` | crate version | Build ID; required with versioning on, since each deploy needs its own |
 | `WORKER_GRACEFUL_SHUTDOWN_SECONDS` | `20` | Grace window before in-flight activities receive cancellation on shutdown |
 | `POSTGRES_SERVICE_ADDRESS` | `http://localhost:8004` | PostgreSQL Service gRPC URL (64 MiB + gzip) |
-| `ENRICHMENT_SERVICE_ADDRESS` | `http://localhost:8002` | Enrichment Service gRPC URL (64 MiB + gzip) |
+| `ENRICHMENT_SERVICE_ADDRESS` | `http://localhost:8002` | Default Enrichment Service gRPC URL (64 MiB + gzip) |
+| `ENRICHMENT_FETCH_SERVICE_ADDRESS` | `ENRICHMENT_SERVICE_ADDRESS` | Optional dedicated URL for `FetchPage` (one fetch process per provider) |
+| `ENRICHMENT_MERGE_SERVICE_ADDRESS` | `ENRICHMENT_SERVICE_ADDRESS` | Optional dedicated URL for scalable `Merge*` RPCs |
 | `REFRESH_AFTER_DAYS` | `7` | Age in days before a work or page counts as due |
 | `MERGE_VERSION` | `1` | Current mapping/merge code version |
 | `MERGE_FIRST_WAIT_MINUTES` | `10` | Wait after the first stored page before merging |
+| `ANIDB_DAILY_BUDGET` | `150` | Daily AniDB request budget used to pace `provider-anidb` (`budget / 86_400` RPS) |
 
 The binary refuses to start when a value is not one it accepts, when `WORKER_VERSIONING_BEHAVIOR` is set with versioning off, when the namespace does not exist on the server, or when `RefreshTrigger` exists with a non-`Keyword` type.
 
@@ -51,11 +54,14 @@ On `SIGINT` or `SIGTERM`, every worker stops polling, finishes the tasks it is r
 ```bash
 # Locally, against the dev Temporal container
 docker compose --env-file .env -f docker/docker-compose.dev.yml up -d temporal
+cargo run -p update_service -- configure-queues   # one-shot: applies server-side provider queue RPS limits
 cargo run -p update_service
 
 # In Docker, with the rest of the dev stack
 docker compose --env-file .env -f docker/docker-compose.dev.yml up -d --build update-service
 ```
+
+Run `update_service configure-queues` once per deploy (for example as a pre-deploy Job or init container) to apply authoritative server-side `queue-rps-limit` settings via Temporal's `UpdateTaskQueueConfig` API. Normal worker startup (`update_service` with no subcommand) never overwrites server-side queue limits, so live operator overrides made with `temporal task-queue config set` stay intact across worker restarts and scaling.
 
 ## Docker Images
 
@@ -65,8 +71,8 @@ docker compose --env-file .env -f docker/docker-compose.dev.yml up -d --build up
 
 ## Layout
 
-- `src/main.rs` sets `MiMalloc` as the allocator, starts telemetry, loads the settings, and waits for `SIGINT` or `SIGTERM`.
-- `src/lib.rs` defines `UpdateServiceSettings`, `build_runtime_options`, `list_worker_queue_specs`, `build_all_worker_options`, and `run_workers`.
+- `src/main.rs` sets `MiMalloc` as the allocator, parses the optional `configure-queues` subcommand, starts telemetry, loads the settings, and runs either queue configuration or the worker fleet until `SIGINT` or `SIGTERM`.
+- `src/lib.rs` defines `UpdateServiceSettings`, `ConfiguredProviderQueue`, `configure_provider_queues`, `configure_provider_queues_with_client`, `build_runtime_options`, `list_worker_queue_specs`, `build_all_worker_options`, and `run_workers`.
 - `src/grpc_clients.rs` defines `GrpcCatalogueAdapter`, `TemporalWorkflowStarter` (with batch target deduplication and `execute_update_with_start_workflow` for `fetch_requested` updates), gzip/64 MiB tonic client builders, and exhaustive gRPC and Temporal client error mapping (`map_workflow_start_error`, `map_workflow_update_with_start_error`) using shared protobuf stubs from `crates/echora_protos`.
 - `tests/support/mod.rs` holds the shared in-process gRPC mock server and workflow-completion helpers.
 - `tests/worker_config.rs` covers settings, worker options, OpenTelemetry runtime options, and `run_workers` against a local dev server.

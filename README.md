@@ -520,7 +520,7 @@ uv run python script.py
   - `crates/postgres_service` (gRPC on `:8004`; sets up the NATS JetStream streams at startup)
   - `crates/event_bus` (NATS JetStream subjects, stream definitions and connecting, shared by the services)
   - `crates/temporal_workflows` (Temporal workflow and activity definitions: `RefreshAnimeWorkflow`, `RefreshEpisodeWorkflow`, `RefreshCharacterWorkflow`)
-  - `crates/update_service` (Temporal Rust worker process)
+  - `crates/update_service` (Temporal Rust worker process with provider queue rate limits via `configure-queues`, fallback RPS/browser activity caps, priority/fairness weights, and split-ready fetch/merge `enrichment_service` routing)
 - Active vector gRPC methods:
   - `VectorAdminService`: `Health`, `GetStats`
   - `VectorSearchService`: `Search`
