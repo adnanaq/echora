@@ -1,4 +1,4 @@
-//! Deterministic `RefreshAnimeWorkflow` orchestrating page fetches, merges, and downstream starts.
+//! Deterministic entity refresh orchestration shared by work, episode, and character workflows.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -8,9 +8,10 @@ use std::task::Poll;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures::FutureExt as _;
+use futures::future::OptionFuture;
 use temporalio_common::{Priority, RetryPolicy};
 use temporalio_macros::{workflow, workflow_methods};
-use temporalio_sdk::workflows::select;
+use temporalio_sdk::workflows::{WorkflowImplementation, select};
 use temporalio_sdk::{
     ActivityOptions, CancellableFuture, SyncWorkflowContext, WorkflowContext, WorkflowContextView,
     WorkflowResult,
@@ -19,14 +20,16 @@ use temporalio_workflow::{
     ActivityExecutionError, TimerResult, WorkflowCancellationToken, WorkflowTermination,
 };
 use tracing::{Level, event};
+use uuid::Uuid;
 
 use crate::UPDATE_SERVICE_TASK_QUEUE;
 use crate::activities::{ProviderActivities, UpdateServiceActivities};
 use crate::refresh_anime_types::{
-    EntityPageSummary, FetchRequestedSignal, ListEntityPagesOutput, MAX_PAGE_RETRY_BACKOFF_HOURS,
-    MergeAnimeOutput, RecordRefreshInput, RefreshAnimeInput, RefreshAnimeOutcome, RefreshOutcome,
-    RefreshPageInput, RefreshPageKey, RefreshPageOutput, RefreshSettings, RefreshTrigger,
-    SECONDS_PER_DAY, StartEntityWorkflowsInput,
+    EntityPageSummary, EntityType, FetchRequestedSignal, ListEntityPagesInput,
+    ListEntityPagesOutput, MAX_PAGE_RETRY_BACKOFF_HOURS, MergeEntityOutput, RecordRefreshInput,
+    RefreshAnimeInput, RefreshAnimeOutcome, RefreshEntityInput, RefreshEntityOutcome,
+    RefreshOutcome, RefreshPageInput, RefreshPageKey, RefreshPageOutput, RefreshSettings,
+    RefreshTrigger, SECONDS_PER_DAY, StartEntityWorkflowsInput,
 };
 
 /// Seconds in one hour, used to convert backoff hours into seconds.
@@ -49,8 +52,9 @@ const REFRESH_PAGE_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Start-to-close timeout for `record_page_failure`.
 const RECORD_PAGE_FAILURE_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Start-to-close timeout for `merge_anime`, including in-attempt `ABORTED` retries.
-const MERGE_ANIME_TIMEOUT: Duration = Duration::from_secs(120);
+/// Start-to-close timeout for `merge_anime`, `merge_episode`, and `merge_character`,
+/// including in-attempt `ABORTED` retries.
+const MERGE_ENTITY_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Start-to-close timeout for `start_entity_workflows` batches.
 const START_WORKFLOWS_TIMEOUT: Duration = Duration::from_secs(60);
@@ -373,30 +377,81 @@ enum RefreshBodyError {
     RecordRefreshFailed(WorkflowTermination),
 }
 
+/// Shared mutable state embedded inside anime, episode, and character refresh workflows.
+#[derive(Debug)]
+pub(crate) struct RefreshCoreState {
+    pub(crate) input: RefreshEntityInput,
+    pub(crate) current_priority: Option<NonZeroU32>,
+    pub(crate) merge_requested: bool,
+    pub(crate) pending_fetch_requests: Vec<FetchRequestedSignal>,
+}
+
+impl RefreshCoreState {
+    /// Initializes shared workflow state from `input`, resolving its initial priority key.
+    pub(crate) fn new(input: RefreshEntityInput) -> Self {
+        let initial_priority = NonZeroU32::new(resolve_priority_key(input.priority, input.trigger));
+        Self {
+            input,
+            current_priority: initial_priority,
+            merge_requested: false,
+            pending_fetch_requests: Vec::new(),
+        }
+    }
+
+    /// Enqueues a `fetch_requested` signal and promotes `current_priority` when higher.
+    pub(crate) fn apply_fetch_requested(&mut self, signal: FetchRequestedSignal) {
+        self.current_priority = merge_priority(self.current_priority, signal.priority);
+        self.pending_fetch_requests.push(signal);
+    }
+
+    /// Marks that the entity needs another merge before the workflow finishes.
+    pub(crate) fn apply_merge_requested(&mut self) {
+        self.merge_requested = true;
+    }
+}
+
+/// Trait implemented by refresh workflows so anime, episode, and character runs share one engine.
+pub(crate) trait EntityRefreshWorkflowState: WorkflowImplementation + Sized {
+    const ENTITY_TYPE: EntityType;
+    fn core_state(&self) -> &RefreshCoreState;
+    fn core_state_mut(&mut self) -> &mut RefreshCoreState;
+}
+
+/// Internal summary returned by [`run_entity_refresh`] for workflow-specific output mapping.
+pub(crate) struct SharedRefreshSummary {
+    pub(crate) outcome: RefreshEntityOutcome,
+    pub(crate) episode_workflows_started: usize,
+    pub(crate) synopsis_workflow_started: bool,
+}
+
 #[allow(
     missing_docs,
     reason = "temporalio_macros generates undocumented associated constants"
 )]
 mod workflow_impl {
     use super::{
-        FetchRequestedSignal, LIST_PAGES_TIMEOUT, ListEntityPagesOutput, NonZeroU32,
-        RefreshAnimeInput, RefreshAnimeOutcome, RefreshBodyError, RefreshOutcome, RefreshProgress,
-        RefreshTrigger, SyncWorkflowContext, UpdateServiceActivities, WorkflowCancellationToken,
-        WorkflowContext, WorkflowContextView, WorkflowResult, WorkflowTermination,
-        build_update_service_activity_options, call_record_refresh, finish_cycle, merge_priority,
-        resolve_priority_key, run_pending_merge, run_refresh_page_batch, select_pages_to_refresh,
-        to_epoch_seconds, workflow, workflow_methods,
+        EntityRefreshWorkflowState, EntityType, FetchRequestedSignal, RefreshAnimeInput,
+        RefreshAnimeOutcome, RefreshCoreState, SyncWorkflowContext, WorkflowContext,
+        WorkflowContextView, WorkflowResult, run_entity_refresh, workflow, workflow_methods,
     };
-    use tracing::{Level, event};
 
     /// Durable workflow refreshing one work (`refresh-anime-<anime_id>`).
     #[workflow]
     #[derive(Debug)]
     pub struct RefreshAnimeWorkflow {
-        input: RefreshAnimeInput,
-        pub(super) current_priority: Option<NonZeroU32>,
-        pub(super) merge_requested: bool,
-        pending_fetch_requests: Vec<FetchRequestedSignal>,
+        core: RefreshCoreState,
+    }
+
+    impl EntityRefreshWorkflowState for RefreshAnimeWorkflow {
+        const ENTITY_TYPE: EntityType = EntityType::Anime;
+
+        fn core_state(&self) -> &RefreshCoreState {
+            &self.core
+        }
+
+        fn core_state_mut(&mut self) -> &mut RefreshCoreState {
+            &mut self.core
+        }
     }
 
     #[workflow_methods]
@@ -404,13 +459,8 @@ mod workflow_impl {
         /// Initializes `RefreshAnimeWorkflow` from `input`.
         #[init]
         fn new(_ctx: &WorkflowContextView, input: RefreshAnimeInput) -> Self {
-            let initial_priority =
-                NonZeroU32::new(resolve_priority_key(input.priority, input.trigger));
             Self {
-                input,
-                current_priority: initial_priority,
-                merge_requested: false,
-                pending_fetch_requests: Vec::new(),
+                core: RefreshCoreState::new(input.into()),
             }
         }
 
@@ -421,14 +471,13 @@ mod workflow_impl {
             _ctx: &mut SyncWorkflowContext<Self>,
             signal: FetchRequestedSignal,
         ) {
-            self.current_priority = merge_priority(self.current_priority, signal.priority);
-            self.pending_fetch_requests.push(signal);
+            self.core.apply_fetch_requested(signal);
         }
 
         /// Marks that the work needs a merge even if no provider page changed.
         #[signal]
         pub fn merge_requested(&mut self, _ctx: &mut SyncWorkflowContext<Self>) {
-            self.merge_requested = true;
+            self.core.apply_merge_requested();
         }
 
         /// Runs the full refresh lifecycle and records the outcome via `record_refresh`.
@@ -444,111 +493,16 @@ mod workflow_impl {
         /// the workflow is cancelled.
         #[run]
         pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<RefreshAnimeOutcome> {
-            let input = ctx.state(|state| state.input.clone());
-            match run_refresh_cycles(ctx, &input).await {
-                Ok(outcome) => Ok(outcome),
-                Err(RefreshBodyError::RecordRefreshFailed(termination)) => Err(termination),
-                Err(RefreshBodyError::NeedsFailureRecord(termination)) => {
-                    if let Err(record_err) = call_record_refresh(
-                        ctx,
-                        &input,
-                        RefreshOutcome::Failed,
-                        Some(WorkflowCancellationToken::new()),
-                    )
-                    .await
-                    {
-                        event!(
-                            name: "update_service.record_refresh.cleanup_failed",
-                            Level::WARN,
-                            anime.id = %input.anime_id,
-                            error.message = %record_err,
-                            "failed to record Failed refresh outcome for {{anime.id}}: {{error.message}}",
-                        );
-                    }
-                    Err(termination)
-                }
-            }
-        }
-    }
-
-    /// Executes refresh cycles until no `merge_requested` or `fetch_requested` signals remain.
-    async fn run_refresh_cycles(
-        ctx: &WorkflowContext<RefreshAnimeWorkflow>,
-        input: &RefreshAnimeInput,
-    ) -> Result<RefreshAnimeOutcome, RefreshBodyError> {
-        let mut progress = RefreshProgress::new();
-        let mut is_first_cycle = true;
-        let mut pages_relinked = input.pages_relinked;
-
-        loop {
-            let priority_key = ctx.state(|state| state.current_priority);
-            let list_output: ListEntityPagesOutput = ctx
-                .execute_activity(
-                    UpdateServiceActivities::list_pages,
-                    input.anime_id,
-                    build_update_service_activity_options(
-                        LIST_PAGES_TIMEOUT,
-                        priority_key,
-                        input.trigger,
-                        None,
-                    ),
-                )
-                .await
-                .map_err(|err| {
-                    RefreshBodyError::NeedsFailureRecord(WorkflowTermination::from(err))
-                })?;
-
-            let settings = list_output.refresh_settings;
-            let needs_remerge = is_first_cycle
-                && list_output
-                    .entity_merge_version
-                    .is_none_or(|stored_version| stored_version < settings.merge_version);
-
-            let pending_requests =
-                ctx.state_mut(|state| std::mem::take(&mut state.pending_fetch_requests));
-            let include_due_pages = is_first_cycle && input.trigger != RefreshTrigger::Remerge;
-            let now_epoch_seconds = to_epoch_seconds(ctx.workflow_time());
-            let pages_to_refresh = select_pages_to_refresh(
-                &list_output.pages,
-                now_epoch_seconds,
-                settings.refresh_after_days,
-                &pending_requests,
-                include_due_pages,
-            );
-            is_first_cycle = false;
-
-            progress.pending_merge |=
-                pages_relinked || needs_remerge || ctx.state(|state| state.merge_requested);
-            pages_relinked = false;
-            ctx.state_mut(|state| state.merge_requested = false);
-
-            if !pages_to_refresh.is_empty() {
-                run_refresh_page_batch(ctx, input, pages_to_refresh, settings, &mut progress)
-                    .await
-                    .map_err(RefreshBodyError::NeedsFailureRecord)?;
-            }
-
-            while progress.pending_merge || ctx.state(|state| state.merge_requested) {
-                run_pending_merge(ctx, input, &mut progress)
-                    .await
-                    .map_err(RefreshBodyError::NeedsFailureRecord)?;
-            }
-
-            let final_outcome = finish_cycle(ctx, input, &mut progress).await?;
-
-            let has_more_work = ctx
-                .state(|state| state.merge_requested || !state.pending_fetch_requests.is_empty());
-            if !has_more_work {
-                return Ok(RefreshAnimeOutcome {
-                    anime_id: input.anime_id,
-                    pages_refreshed: progress.pages_refreshed,
-                    pages_failed: progress.pages_failed,
-                    merges_run: progress.merges_run,
-                    episode_workflows_started: progress.episode_workflows_started,
-                    synopsis_workflow_started: progress.synopsis_workflow_started,
-                    final_outcome,
-                });
-            }
+            let summary = run_entity_refresh(ctx).await?;
+            Ok(RefreshAnimeOutcome {
+                anime_id: summary.outcome.entity_id,
+                pages_refreshed: summary.outcome.pages_refreshed,
+                pages_failed: summary.outcome.pages_failed,
+                merges_run: summary.outcome.merges_run,
+                episode_workflows_started: summary.episode_workflows_started,
+                synopsis_workflow_started: summary.synopsis_workflow_started,
+                final_outcome: summary.outcome.final_outcome,
+            })
         }
     }
 }
@@ -556,17 +510,161 @@ mod workflow_impl {
 #[doc(inline)]
 pub use workflow_impl::RefreshAnimeWorkflow;
 
+/// Emits a structured warning when recording `RefreshOutcome::Failed` itself fails.
+fn log_cleanup_failure(entity_type: EntityType, entity_id: Uuid, record_err: &WorkflowTermination) {
+    event!(
+        name: "update_service.record_refresh.cleanup_failed",
+        Level::WARN,
+        entity.type = %entity_type,
+        entity.id = %entity_id,
+        error.message = %record_err,
+        "failed to record Failed refresh outcome for {{entity.type}} {{entity.id}}: {{error.message}}",
+    );
+}
+
+/// Emits a structured warning before recording a non-cancelled `refresh_page` failure.
+fn log_page_failure_recording(
+    entity_type: EntityType,
+    entity_id: Uuid,
+    page_key: &RefreshPageKey,
+    activity_err: &ActivityExecutionError,
+) {
+    event!(
+        name: "update_service.refresh_page.recording_failure",
+        Level::WARN,
+        entity.type = %entity_type,
+        entity.id = %entity_id,
+        provider = %page_key.provider,
+        page.address = %page_key.address,
+        error.message = %activity_err,
+        "recording page fetch failure for {{provider}}:{{page.address}} on {{entity.type}} {{entity.id}}: {{error.message}}",
+    );
+}
+
+/// Runs the shared entity refresh lifecycle and guarantees `record_refresh(Failed)` on error.
+pub(crate) async fn run_entity_refresh<W: EntityRefreshWorkflowState>(
+    ctx: &mut WorkflowContext<W>,
+) -> WorkflowResult<SharedRefreshSummary> {
+    let input = ctx.state(|state| state.core_state().input.clone());
+    match run_refresh_cycles(ctx, &input).await {
+        Ok(summary) => Ok(summary),
+        Err(RefreshBodyError::RecordRefreshFailed(termination)) => Err(termination),
+        Err(RefreshBodyError::NeedsFailureRecord(termination)) => {
+            if let Err(record_err) = call_record_refresh(
+                ctx,
+                &input,
+                RefreshOutcome::Failed,
+                Some(WorkflowCancellationToken::new()),
+            )
+            .await
+                && !ctx.is_replaying()
+            {
+                log_cleanup_failure(W::ENTITY_TYPE, input.entity_id, &record_err);
+            }
+            Err(termination)
+        }
+    }
+}
+
+/// Executes refresh cycles until no `merge_requested` or `fetch_requested` signals remain.
+async fn run_refresh_cycles<W: EntityRefreshWorkflowState>(
+    ctx: &WorkflowContext<W>,
+    input: &RefreshEntityInput,
+) -> Result<SharedRefreshSummary, RefreshBodyError> {
+    let mut progress = RefreshProgress::new();
+    let mut is_first_cycle = true;
+    let mut pages_relinked = input.pages_relinked;
+
+    loop {
+        let priority_key = ctx.state(|state| state.core_state().current_priority);
+        let list_output: ListEntityPagesOutput = ctx
+            .execute_activity(
+                UpdateServiceActivities::list_pages,
+                ListEntityPagesInput {
+                    entity_type: W::ENTITY_TYPE,
+                    entity_id: input.entity_id,
+                },
+                build_update_service_activity_options(
+                    LIST_PAGES_TIMEOUT,
+                    priority_key,
+                    input.trigger,
+                    None,
+                ),
+            )
+            .await
+            .map_err(|err| RefreshBodyError::NeedsFailureRecord(WorkflowTermination::from(err)))?;
+
+        let settings = list_output.refresh_settings;
+        let needs_remerge = is_first_cycle
+            && list_output
+                .entity_merge_version
+                .is_none_or(|stored_version| stored_version < settings.merge_version);
+
+        let pending_requests = ctx
+            .state_mut(|state| std::mem::take(&mut state.core_state_mut().pending_fetch_requests));
+        let include_due_pages = is_first_cycle && input.trigger != RefreshTrigger::Remerge;
+        let now_epoch_seconds = to_epoch_seconds(ctx.workflow_time());
+        let pages_to_refresh = select_pages_to_refresh(
+            &list_output.pages,
+            now_epoch_seconds,
+            settings.refresh_after_days,
+            &pending_requests,
+            include_due_pages,
+        );
+        is_first_cycle = false;
+
+        progress.pending_merge |= pages_relinked
+            || needs_remerge
+            || ctx.state(|state| state.core_state().merge_requested);
+        pages_relinked = false;
+        ctx.state_mut(|state| state.core_state_mut().merge_requested = false);
+
+        if !pages_to_refresh.is_empty() {
+            run_refresh_page_batch(ctx, input, pages_to_refresh, settings, &mut progress)
+                .await
+                .map_err(RefreshBodyError::NeedsFailureRecord)?;
+        }
+
+        while progress.pending_merge || ctx.state(|state| state.core_state().merge_requested) {
+            run_pending_merge(ctx, input, &mut progress)
+                .await
+                .map_err(RefreshBodyError::NeedsFailureRecord)?;
+        }
+
+        let final_outcome = finish_cycle(ctx, input, &mut progress).await?;
+
+        let has_more_work = ctx.state(|state| {
+            let core = state.core_state();
+            core.merge_requested || !core.pending_fetch_requests.is_empty()
+        });
+        if !has_more_work {
+            return Ok(SharedRefreshSummary {
+                outcome: RefreshEntityOutcome {
+                    entity_id: input.entity_id,
+                    pages_refreshed: progress.pages_refreshed,
+                    pages_failed: progress.pages_failed,
+                    merges_run: progress.merges_run,
+                    final_outcome,
+                },
+                episode_workflows_started: progress.episode_workflows_started,
+                synopsis_workflow_started: progress.synopsis_workflow_started,
+            });
+        }
+    }
+}
+
 /// Starts `WriteSynopsisWorkflow` when provider synopses changed, then calls `record_refresh`.
-async fn finish_cycle(
-    ctx: &WorkflowContext<RefreshAnimeWorkflow>,
-    input: &RefreshAnimeInput,
+async fn finish_cycle<W: EntityRefreshWorkflowState>(
+    ctx: &WorkflowContext<W>,
+    input: &RefreshEntityInput,
     progress: &mut RefreshProgress,
 ) -> Result<RefreshOutcome, RefreshBodyError> {
-    if progress.pending_synopsis {
+    if W::ENTITY_TYPE == EntityType::Anime && progress.pending_synopsis {
         progress.pending_synopsis = false;
-        let started = start_downstream_workflows(ctx, input, Vec::new(), true)
-            .await
-            .map_err(RefreshBodyError::NeedsFailureRecord)?;
+        let started =
+            start_downstream_workflows(ctx, input, Vec::new(), Vec::new(), Some(input.entity_id))
+                .await
+                .map_err(RefreshBodyError::NeedsFailureRecord)?;
         progress.synopsis_workflow_started |= started > 0;
     }
 
@@ -588,9 +686,9 @@ struct PendingPageFetch<F> {
 }
 
 /// Runs one concurrent batch of `refresh_page` activities with early-merge and late-coalesce timers.
-async fn run_refresh_page_batch(
-    ctx: &WorkflowContext<RefreshAnimeWorkflow>,
-    input: &RefreshAnimeInput,
+async fn run_refresh_page_batch<W: EntityRefreshWorkflowState>(
+    ctx: &WorkflowContext<W>,
+    input: &RefreshEntityInput,
     pages_to_refresh: Vec<RefreshPageInput>,
     settings: RefreshSettings,
     progress: &mut RefreshProgress,
@@ -599,26 +697,28 @@ async fn run_refresh_page_batch(
     let merge_first_wait = Duration::from_secs(settings.merge_first_wait_seconds);
     let merge_coalesce_wait = Duration::from_secs(settings.merge_coalesce_wait_seconds);
 
-    let mut page_futures = Vec::with_capacity(pages_to_refresh.len());
-    for page_input in pages_to_refresh {
-        let page_key = page_input.page_key.clone();
-        let task_queue = page_key.provider.task_queue();
-        let activity_priority_key = ctx.state(|state| state.current_priority);
-        let options = ActivityOptions::with_start_to_close_timeout(page_timeout)
-            .task_queue(task_queue)
-            .heartbeat_timeout(REFRESH_PAGE_HEARTBEAT_TIMEOUT)
-            .retry_policy(standard_retry_policy())
-            .priority(build_priority(activity_priority_key, input.trigger))
-            .build();
-        page_futures.push(PendingPageFetch {
-            page_key,
-            future: Box::pin(ctx.execute_activity(
-                ProviderActivities::refresh_page,
-                page_input,
-                options,
-            )),
-        });
-    }
+    let mut page_futures: Vec<_> = pages_to_refresh
+        .into_iter()
+        .map(|page_input| {
+            let page_key = page_input.page_key.clone();
+            let task_queue = page_key.provider.task_queue();
+            let activity_priority_key = ctx.state(|state| state.core_state().current_priority);
+            let options = ActivityOptions::with_start_to_close_timeout(page_timeout)
+                .task_queue(task_queue)
+                .heartbeat_timeout(REFRESH_PAGE_HEARTBEAT_TIMEOUT)
+                .retry_policy(standard_retry_policy())
+                .priority(build_priority(activity_priority_key, input.trigger))
+                .build();
+            PendingPageFetch {
+                page_key,
+                future: Box::pin(ctx.execute_activity(
+                    ProviderActivities::refresh_page,
+                    page_input,
+                    options,
+                )),
+            }
+        })
+        .collect();
 
     let mut merge_timer: Option<Pin<Box<dyn CancellableFuture<Output = TimerResult> + '_>>> = None;
 
@@ -664,7 +764,7 @@ async fn run_refresh_page_batch(
                 if let Some(timer) = merge_timer.take() {
                     timer.cancel();
                 }
-                if (progress.pending_merge || ctx.state(|state| state.merge_requested))
+                if (progress.pending_merge || ctx.state(|state| state.core_state().merge_requested))
                     && let Err(err) = run_pending_merge(ctx, input, progress).await
                 {
                     cancel_batch_handles(&page_futures, merge_timer.as_deref());
@@ -696,36 +796,38 @@ enum BatchEvent {
     TriggerMerge,
 }
 
-/// Waits deterministically for workflow cancellation, the next page result, a merge timer, or `merge_requested`.
-async fn wait_next_batch_event<'a, F>(
-    ctx: &'a WorkflowContext<RefreshAnimeWorkflow>,
+/// Waits for cancellation, a page result, a merge timer, or `merge_requested`.
+async fn wait_next_batch_event<'a, W, F>(
+    ctx: &'a WorkflowContext<W>,
     page_futures: &mut Vec<PendingPageFetch<F>>,
     merge_timer: &mut Option<Pin<Box<dyn CancellableFuture<Output = TimerResult> + 'a>>>,
 ) -> BatchEvent
 where
+    W: EntityRefreshWorkflowState,
     F: CancellableFuture<Output = Result<RefreshPageOutput, ActivityExecutionError>>,
 {
     let mut cancelled = std::pin::pin!(ctx.cancelled());
-    let mut merge_signal = std::pin::pin!(ctx.wait_condition(|state| state.merge_requested));
+    let mut merge_signal =
+        std::pin::pin!(ctx.wait_condition(|state| state.core_state().merge_requested));
     let mut next_page = std::pin::pin!(poll_any_ready(page_futures).fuse());
 
-    if let Some(timer) = merge_timer.as_mut() {
+    let mut timer_fired = false;
+    let batch_event = {
+        let mut timer: OptionFuture<_> = merge_timer.as_mut().into();
         select! {
             _ = cancelled => BatchEvent::Cancelled,
             (page_key, result) = next_page => BatchEvent::PageCompleted(page_key, Box::new(result)),
-            _ = timer.as_mut() => {
-                *merge_timer = None;
+            _ = timer => {
+                timer_fired = true;
                 BatchEvent::TriggerMerge
             },
             _ = merge_signal => BatchEvent::TriggerMerge,
         }
-    } else {
-        select! {
-            _ = cancelled => BatchEvent::Cancelled,
-            (page_key, result) = next_page => BatchEvent::PageCompleted(page_key, Box::new(result)),
-            _ = merge_signal => BatchEvent::TriggerMerge,
-        }
+    };
+    if timer_fired {
+        *merge_timer = None;
     }
+    batch_event
 }
 
 /// Cancels all in-flight page activities and any active merge timer cleanly.
@@ -745,8 +847,10 @@ fn cancel_batch_handles<F>(
 
 /// Polls pinned page activity futures in deterministic, order-preserving sequence.
 ///
-/// Uses a manual poll loop instead of `FuturesUnordered` because `FuturesUnordered` allocates
-/// its own wakers, which trips Temporal's `SdkGuardedFuture` nondeterminism detector.
+/// Uses `poll_fn` over `&mut Vec` instead of `FuturesUnordered` (whose internal wakers trip
+/// Temporal's `SdkGuardedFuture` nondeterminism detector) or `futures::future::select_all`
+/// (which takes ownership of the `Vec` and would drop remaining in-flight handles when another
+/// `select!` branch wins).
 async fn poll_any_ready<F>(pending: &mut Vec<PendingPageFetch<F>>) -> (RefreshPageKey, F::Output)
 where
     F: Future,
@@ -764,9 +868,9 @@ where
 }
 
 /// Records page failure on non-cancelled activity errors; returns `true` when the page was stored.
-async fn handle_page_completion(
-    ctx: &WorkflowContext<RefreshAnimeWorkflow>,
-    input: &RefreshAnimeInput,
+async fn handle_page_completion<W: EntityRefreshWorkflowState>(
+    ctx: &WorkflowContext<W>,
+    input: &RefreshEntityInput,
     page_key: RefreshPageKey,
     page_result: Result<RefreshPageOutput, ActivityExecutionError>,
     progress: &mut RefreshProgress,
@@ -786,16 +890,15 @@ async fn handle_page_completion(
         }
         Err(ActivityExecutionError::Cancelled(_)) => Err(WorkflowTermination::cancelled()),
         Err(activity_err) => {
-            event!(
-                name: "update_service.refresh_page.recording_failure",
-                Level::WARN,
-                anime.id = %input.anime_id,
-                provider = %page_key.provider,
-                page.address = %page_key.address,
-                error.message = %activity_err,
-                "recording page fetch failure for {{provider}}:{{page.address}} on {{anime.id}}: {{error.message}}",
-            );
-            let priority_key = ctx.state(|state| state.current_priority);
+            if !ctx.is_replaying() {
+                log_page_failure_recording(
+                    W::ENTITY_TYPE,
+                    input.entity_id,
+                    &page_key,
+                    &activity_err,
+                );
+            }
+            let priority_key = ctx.state(|state| state.core_state().current_priority);
             ctx.execute_activity(
                 UpdateServiceActivities::record_page_failure,
                 page_key,
@@ -814,60 +917,91 @@ async fn handle_page_completion(
     }
 }
 
-/// Clears merge flags, runs `merge_anime`, and starts episode refreshes for changed episodes.
-async fn run_pending_merge(
-    ctx: &WorkflowContext<RefreshAnimeWorkflow>,
-    input: &RefreshAnimeInput,
+/// Clears merge flags, runs the entity's merge activity, and starts anime episode refreshes.
+async fn run_pending_merge<W: EntityRefreshWorkflowState>(
+    ctx: &WorkflowContext<W>,
+    input: &RefreshEntityInput,
     progress: &mut RefreshProgress,
 ) -> WorkflowResult<()> {
     progress.pending_merge = false;
-    ctx.state_mut(|state| state.merge_requested = false);
-    let priority_key = ctx.state(|state| state.current_priority);
+    ctx.state_mut(|state| state.core_state_mut().merge_requested = false);
+    let priority_key = ctx.state(|state| state.core_state().current_priority);
+    let merge_options = build_update_service_activity_options(
+        MERGE_ENTITY_TIMEOUT,
+        priority_key,
+        input.trigger,
+        None,
+    );
 
-    let merge_output: MergeAnimeOutput = ctx
-        .execute_activity(
-            UpdateServiceActivities::merge_anime,
-            input.anime_id,
-            build_update_service_activity_options(
-                MERGE_ANIME_TIMEOUT,
-                priority_key,
-                input.trigger,
-                None,
-            ),
-        )
-        .await?;
+    let merge_output: MergeEntityOutput = match W::ENTITY_TYPE {
+        EntityType::Anime => {
+            ctx.execute_activity(
+                UpdateServiceActivities::merge_anime,
+                input.entity_id,
+                merge_options,
+            )
+            .await?
+        }
+        EntityType::Episode => {
+            ctx.execute_activity(
+                UpdateServiceActivities::merge_episode,
+                input.entity_id,
+                merge_options,
+            )
+            .await?
+        }
+        EntityType::Character => {
+            ctx.execute_activity(
+                UpdateServiceActivities::merge_character,
+                input.entity_id,
+                merge_options,
+            )
+            .await?
+        }
+    };
 
     progress.merges_run += 1;
-    if merge_output.has_changed_synopses {
-        progress.pending_synopsis = true;
-    }
-
-    if !merge_output.changed_episode_ids.is_empty() {
-        let started =
-            start_downstream_workflows(ctx, input, merge_output.changed_episode_ids, false).await?;
-        progress.episode_workflows_started += started;
+    if W::ENTITY_TYPE == EntityType::Anime {
+        if merge_output.has_changed_synopses {
+            progress.pending_synopsis = true;
+        }
+        if !merge_output.created_episode_ids.is_empty()
+            || !merge_output.updated_episode_ids.is_empty()
+        {
+            let started = start_downstream_workflows(
+                ctx,
+                input,
+                merge_output.created_episode_ids,
+                merge_output.updated_episode_ids,
+                None,
+            )
+            .await?;
+            progress.episode_workflows_started += started;
+        }
     }
 
     Ok(())
 }
 
 /// Starts downstream episode and/or synopsis workflows via `start_entity_workflows`.
-async fn start_downstream_workflows(
-    ctx: &WorkflowContext<RefreshAnimeWorkflow>,
-    input: &RefreshAnimeInput,
-    episode_ids: Vec<String>,
-    start_synopsis: bool,
+async fn start_downstream_workflows<W: EntityRefreshWorkflowState>(
+    ctx: &WorkflowContext<W>,
+    input: &RefreshEntityInput,
+    created_episode_ids: Vec<Uuid>,
+    updated_episode_ids: Vec<Uuid>,
+    synopsis_anime_id: Option<Uuid>,
 ) -> WorkflowResult<usize> {
-    let priority_key = ctx.state(|state| state.current_priority);
+    let priority_key = ctx.state(|state| state.core_state().current_priority);
     let started = ctx
         .execute_activity(
             UpdateServiceActivities::start_entity_workflows,
             StartEntityWorkflowsInput {
-                anime_id: input.anime_id,
-                episode_ids,
-                start_synopsis,
+                synopsis_anime_id,
+                created_episode_ids,
+                updated_episode_ids,
                 trigger: input.trigger,
                 priority: priority_key,
+                ..StartEntityWorkflowsInput::default()
             },
             build_update_service_activity_options(
                 START_WORKFLOWS_TIMEOUT,
@@ -881,17 +1015,18 @@ async fn start_downstream_workflows(
 }
 
 /// Records the final refresh outcome via `UpdateServiceActivities::record_refresh`.
-async fn call_record_refresh(
-    ctx: &WorkflowContext<RefreshAnimeWorkflow>,
-    input: &RefreshAnimeInput,
+async fn call_record_refresh<W: EntityRefreshWorkflowState>(
+    ctx: &WorkflowContext<W>,
+    input: &RefreshEntityInput,
     outcome: RefreshOutcome,
     cancellation_token: Option<WorkflowCancellationToken>,
 ) -> WorkflowResult<()> {
-    let priority_key = ctx.state(|state| state.current_priority);
+    let priority_key = ctx.state(|state| state.core_state().current_priority);
     ctx.execute_activity(
         UpdateServiceActivities::record_refresh,
         RecordRefreshInput {
-            anime_id: input.anime_id,
+            entity_type: W::ENTITY_TYPE,
+            entity_id: input.entity_id,
             outcome,
         },
         build_update_service_activity_options(

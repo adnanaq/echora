@@ -56,7 +56,7 @@ pub struct MockCatalogueState {
     pub pages: Vec<EntityPage>,
     pub merge_version: Option<i32>,
     pub aborted_save: bool,
-    pub fail_save_anime_invalid: bool,
+    pub fail_save_invalid: bool,
     pub fail_fetch_page_transient: bool,
     pub fail_fetch_page_blocked: bool,
     pub empty_fetch_page: bool,
@@ -65,10 +65,17 @@ pub struct MockCatalogueState {
     pub invalid_page_provider: bool,
     pub invalid_page_entity_type: bool,
     pub missing_page_key: bool,
+    pub invalid_created_episode_id: bool,
+    pub created_episode_ids: Vec<Uuid>,
+    pub updated_episode_ids: Vec<Uuid>,
+    pub episode_number: i32,
+    pub merged_episode_numbers: Vec<i32>,
     pub saved_page_sources: Vec<PageSource>,
+    pub saved_episode_page_sources: Vec<PageSource>,
+    pub saved_character_page_sources: Vec<PageSource>,
     pub saved_merge_versions: Vec<i32>,
     pub stored_pages: Vec<StoredPage>,
-    pub recorded: Vec<(String, i32)>,
+    pub recorded: Vec<(i32, String, i32)>,
 }
 
 impl Default for MockCatalogueState {
@@ -77,7 +84,7 @@ impl Default for MockCatalogueState {
             pages: Vec::new(),
             merge_version: Some(1),
             aborted_save: false,
-            fail_save_anime_invalid: false,
+            fail_save_invalid: false,
             fail_fetch_page_transient: false,
             fail_fetch_page_blocked: false,
             empty_fetch_page: false,
@@ -86,7 +93,14 @@ impl Default for MockCatalogueState {
             invalid_page_provider: false,
             invalid_page_entity_type: false,
             missing_page_key: false,
+            invalid_created_episode_id: false,
+            created_episode_ids: Vec::new(),
+            updated_episode_ids: Vec::new(),
+            episode_number: 5,
+            merged_episode_numbers: Vec::new(),
             saved_page_sources: Vec::new(),
+            saved_episode_page_sources: Vec::new(),
+            saved_character_page_sources: Vec::new(),
             saved_merge_versions: Vec::new(),
             stored_pages: Vec::new(),
             recorded: Vec::new(),
@@ -202,17 +216,31 @@ impl PostgresService for ConfigurableCatalogueMock {
         if guard.aborted_save {
             return Err(Status::aborted("version conflict"));
         }
-        if guard.fail_save_anime_invalid {
+        if guard.fail_save_invalid {
             return Err(Status::invalid_argument("invalid merge_version"));
         }
         let inner = request.into_inner();
         guard.saved_merge_versions.push(inner.merge_version);
         guard.saved_page_sources = inner.page_sources;
+        let created_episode_ids = if guard.invalid_created_episode_id {
+            vec!["not-a-uuid".to_owned()]
+        } else {
+            guard
+                .created_episode_ids
+                .iter()
+                .map(Uuid::to_string)
+                .collect()
+        };
+        let updated_episode_ids = guard
+            .updated_episode_ids
+            .iter()
+            .map(Uuid::to_string)
+            .collect();
         Ok(Response::new(SaveAnimeResponse {
             has_changed: true,
             version: 2,
-            created_episode_ids: vec!["ep-10".to_owned()],
-            updated_episode_ids: Vec::new(),
+            created_episode_ids,
+            updated_episode_ids,
         }))
     }
 
@@ -225,7 +253,9 @@ impl PostgresService for ConfigurableCatalogueMock {
             return Err(Status::not_found("missing entity"));
         }
         let req = request.into_inner();
-        guard.recorded.push((req.entity_id, req.outcome));
+        guard
+            .recorded
+            .push((req.entity_type, req.entity_id, req.outcome));
         Ok(Response::new(RecordRefreshResponse::default()))
     }
 
@@ -233,14 +263,41 @@ impl PostgresService for ConfigurableCatalogueMock {
         &self,
         _request: Request<LoadEpisodeRequest>,
     ) -> Result<Response<LoadEpisodeResponse>, Status> {
-        Err(Status::unimplemented("unused"))
+        let guard = self.state.lock().expect("lock");
+        if guard.fail_postgres_not_found {
+            return Err(Status::not_found("missing episode"));
+        }
+        Ok(Response::new(LoadEpisodeResponse {
+            version: 1,
+            anime_id: Uuid::nil().to_string(),
+            pages: Vec::new(),
+            corrections: Vec::new(),
+            list_entries: Vec::new(),
+            episode_number: guard.episode_number,
+        }))
     }
 
     async fn save_episode(
         &self,
-        _request: Request<SaveEpisodeRequest>,
+        request: Request<SaveEpisodeRequest>,
     ) -> Result<Response<SaveEpisodeResponse>, Status> {
-        Err(Status::unimplemented("unused"))
+        let mut guard = self.state.lock().expect("lock");
+        if guard.fail_postgres_not_found {
+            return Err(Status::not_found("missing episode save target"));
+        }
+        if guard.aborted_save {
+            return Err(Status::aborted("episode version conflict"));
+        }
+        if guard.fail_save_invalid {
+            return Err(Status::invalid_argument("invalid merge_version"));
+        }
+        let inner = request.into_inner();
+        guard.saved_merge_versions.push(inner.merge_version);
+        guard.saved_episode_page_sources = inner.page_sources;
+        Ok(Response::new(SaveEpisodeResponse {
+            has_changed: true,
+            version: 2,
+        }))
     }
 
     async fn mark_episode_aired(
@@ -254,14 +311,37 @@ impl PostgresService for ConfigurableCatalogueMock {
         &self,
         _request: Request<LoadCharacterRequest>,
     ) -> Result<Response<LoadCharacterResponse>, Status> {
-        Err(Status::unimplemented("unused"))
+        if self.state.lock().expect("lock").fail_postgres_not_found {
+            return Err(Status::not_found("missing character"));
+        }
+        Ok(Response::new(LoadCharacterResponse {
+            version: 1,
+            pages: Vec::new(),
+            corrections: Vec::new(),
+        }))
     }
 
     async fn save_character(
         &self,
-        _request: Request<SaveCharacterRequest>,
+        request: Request<SaveCharacterRequest>,
     ) -> Result<Response<SaveCharacterResponse>, Status> {
-        Err(Status::unimplemented("unused"))
+        let mut guard = self.state.lock().expect("lock");
+        if guard.fail_postgres_not_found {
+            return Err(Status::not_found("missing character save target"));
+        }
+        if guard.aborted_save {
+            return Err(Status::aborted("character version conflict"));
+        }
+        if guard.fail_save_invalid {
+            return Err(Status::invalid_argument("invalid merge_version"));
+        }
+        let inner = request.into_inner();
+        guard.saved_merge_versions.push(inner.merge_version);
+        guard.saved_character_page_sources = inner.page_sources;
+        Ok(Response::new(SaveCharacterResponse {
+            has_changed: true,
+            version: 2,
+        }))
     }
 
     async fn list_due_anime(
@@ -436,16 +516,48 @@ impl EnrichmentService for ConfigurableCatalogueMock {
 
     async fn merge_episode(
         &self,
-        _request: Request<MergeEpisodeRequest>,
+        request: Request<MergeEpisodeRequest>,
     ) -> Result<Response<MergeEpisodeResponse>, Status> {
-        Err(Status::unimplemented("unused"))
+        let mut guard = self.state.lock().expect("lock");
+        if guard.fail_enrichment_invalid {
+            return Err(Status::invalid_argument("bad episode merge"));
+        }
+        guard
+            .merged_episode_numbers
+            .push(request.into_inner().episode_number);
+        Ok(Response::new(MergeEpisodeResponse {
+            episode: None,
+            page_sources: vec![PageSource {
+                page_key: Some(PageKey {
+                    provider: "mal".to_owned(),
+                    entity_type: ProtoEntityType::Episode as i32,
+                    address: "1:5".to_owned(),
+                }),
+                source: "https://myanimelist.net/anime/1/episode/5".to_owned(),
+                title: "Ballad of Fallen Angels".to_owned(),
+            }],
+        }))
     }
 
     async fn merge_character(
         &self,
         _request: Request<MergeCharacterRequest>,
     ) -> Result<Response<MergeCharacterResponse>, Status> {
-        Err(Status::unimplemented("unused"))
+        if self.state.lock().expect("lock").fail_enrichment_invalid {
+            return Err(Status::invalid_argument("bad character merge"));
+        }
+        Ok(Response::new(MergeCharacterResponse {
+            character: None,
+            page_sources: vec![PageSource {
+                page_key: Some(PageKey {
+                    provider: "mal".to_owned(),
+                    entity_type: ProtoEntityType::Character as i32,
+                    address: "1".to_owned(),
+                }),
+                source: "https://myanimelist.net/character/1/Spike_Spiegel".to_owned(),
+                title: "Spike Spiegel".to_owned(),
+            }],
+        }))
     }
 }
 

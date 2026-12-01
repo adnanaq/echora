@@ -1,4 +1,4 @@
-//! Serializable workflow, signal, and activity payloads for `RefreshAnimeWorkflow`.
+//! Serializable workflow, signal, and activity payloads for entity refresh workflows.
 
 use std::fmt;
 use std::num::NonZeroU32;
@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::Provider;
+
+/// Seconds in one minute, used to convert wait-minute settings into seconds.
+const SECONDS_PER_MINUTE: u64 = 60;
 
 /// Seconds in one day, shared across due-page calculations and gRPC duration conversions.
 pub const SECONDS_PER_DAY: i64 = 86_400;
@@ -276,7 +279,7 @@ impl FromStr for RefreshTrigger {
 }
 
 /// Worker-level refresh policy settings applied deterministically via `list_pages`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 pub struct RefreshSettings {
     /// Age in days before a stored page or work counts as due (`REFRESH_AFTER_DAYS`).
     pub refresh_after_days: i64,
@@ -324,7 +327,7 @@ impl Default for RefreshSettings {
         Self::new(
             DEFAULT_REFRESH_AFTER_DAYS,
             DEFAULT_MERGE_VERSION,
-            DEFAULT_MERGE_FIRST_WAIT_MINUTES * 60,
+            DEFAULT_MERGE_FIRST_WAIT_MINUTES * SECONDS_PER_MINUTE,
             DEFAULT_MERGE_COALESCE_WAIT_SECONDS,
         )
     }
@@ -355,15 +358,34 @@ pub fn build_refresh_anime_workflow_id(anime_id: Uuid) -> String {
 ///
 /// ```
 /// use temporal_workflows::build_refresh_episode_workflow_id;
+/// use uuid::Uuid;
 ///
 /// assert_eq!(
-///     build_refresh_episode_workflow_id("ep-456"),
-///     "refresh-episode-ep-456"
+///     build_refresh_episode_workflow_id(Uuid::nil()),
+///     "refresh-episode-00000000-0000-0000-0000-000000000000"
 /// );
 /// ```
 #[must_use]
-pub fn build_refresh_episode_workflow_id(episode_id: &str) -> String {
+pub fn build_refresh_episode_workflow_id(episode_id: Uuid) -> String {
     format!("refresh-episode-{episode_id}")
+}
+
+/// Builds the fixed Temporal workflow ID for a character refresh.
+///
+/// # Examples
+///
+/// ```
+/// use temporal_workflows::build_refresh_character_workflow_id;
+/// use uuid::Uuid;
+///
+/// assert_eq!(
+///     build_refresh_character_workflow_id(Uuid::nil()),
+///     "refresh-character-00000000-0000-0000-0000-000000000000"
+/// );
+/// ```
+#[must_use]
+pub fn build_refresh_character_workflow_id(character_id: Uuid) -> String {
+    format!("refresh-character-{character_id}")
 }
 
 /// Builds the fixed Temporal workflow ID for a work's synopsis workflow.
@@ -417,6 +439,15 @@ pub struct EntityPageSummary {
     pub fetch_failures: i32,
 }
 
+/// Input passed to the `list_pages` activity.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ListEntityPagesInput {
+    /// Catalogue entity type (`anime`, `episode`, or `character`).
+    pub entity_type: EntityType,
+    /// Target entity UUID.
+    pub entity_id: Uuid,
+}
+
 /// Entity page list and stored `merge_version` returned by [`crate::CatalogueDataPort::list_entity_pages`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct EntityPages {
@@ -465,31 +496,50 @@ pub struct RefreshPageOutput {
     pub has_failed: bool,
 }
 
-/// Claim-check output returned by the `merge_anime` activity.
+/// Claim-check output returned by `merge_anime`, `merge_episode`, and `merge_character`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-pub struct MergeAnimeOutput {
+pub struct MergeEntityOutput {
     /// Whether the saved record changed.
     #[serde(default)]
     pub has_changed: bool,
-    /// Episode IDs created or updated by `SaveAnime` that need an episode refresh.
+    /// Episode IDs newly created by `SaveAnime` that need an initial episode refresh.
     #[serde(default)]
-    pub changed_episode_ids: Vec<String>,
+    pub created_episode_ids: Vec<Uuid>,
+    /// Existing episode IDs whose list entries changed in `SaveAnime` and need a merge.
+    #[serde(default)]
+    pub updated_episode_ids: Vec<Uuid>,
     /// Whether provider synopses changed compared to the current synopsis input hash.
     #[serde(default)]
     pub has_changed_synopses: bool,
 }
 
-/// Input passed to `start_entity_workflows` to launch top-level downstream workflows.
+/// Known character notified via `fetch_requested` when discovered on a work.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct CharacterFetchTarget {
+    /// Target known character UUID.
+    pub character_id: Uuid,
+    /// Fetch request signal delivered atomically with `USE_EXISTING` signal-with-start.
+    pub fetch: FetchRequestedSignal,
+}
+
+/// Input passed to `start_entity_workflows` to launch top-level downstream workflows.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct StartEntityWorkflowsInput {
-    /// Parent work UUID (used when starting `WriteSynopsisWorkflow`).
-    pub anime_id: Uuid,
-    /// Episode UUIDs whose `RefreshEpisodeWorkflow` should be started.
+    /// Work UUID whose `WriteSynopsisWorkflow` should be started, if provider synopses changed.
     #[serde(default)]
-    pub episode_ids: Vec<String>,
-    /// Whether to start `WriteSynopsisWorkflow` for `anime_id`.
+    pub synopsis_anime_id: Option<Uuid>,
+    /// Newly created episode UUIDs whose `RefreshEpisodeWorkflow` should be started.
     #[serde(default)]
-    pub start_synopsis: bool,
+    pub created_episode_ids: Vec<Uuid>,
+    /// Existing episode UUIDs whose list entries changed and need `merge_requested` signal-with-start.
+    #[serde(default)]
+    pub updated_episode_ids: Vec<Uuid>,
+    /// Newly created character UUIDs whose `RefreshCharacterWorkflow` should be started.
+    #[serde(default)]
+    pub character_ids: Vec<Uuid>,
+    /// Known characters listed on a work that need a `fetch_requested` signal-with-start.
+    #[serde(default)]
+    pub character_fetch_requests: Vec<CharacterFetchTarget>,
     /// `RefreshTrigger` search attribute value inherited from the starter.
     #[serde(default)]
     pub trigger: RefreshTrigger,
@@ -498,8 +548,34 @@ pub struct StartEntityWorkflowsInput {
     pub priority: Option<NonZeroU32>,
 }
 
+impl StartEntityWorkflowsInput {
+    /// Returns the total number of downstream workflow starts and signal-with-starts requested.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use temporal_workflows::StartEntityWorkflowsInput;
+    /// use uuid::Uuid;
+    ///
+    /// let input = StartEntityWorkflowsInput {
+    ///     created_episode_ids: vec![Uuid::nil()],
+    ///     synopsis_anime_id: Some(Uuid::nil()),
+    ///     ..StartEntityWorkflowsInput::default()
+    /// };
+    /// assert_eq!(input.target_count(), 2);
+    /// ```
+    #[must_use]
+    pub fn target_count(&self) -> usize {
+        self.created_episode_ids.len()
+            + self.updated_episode_ids.len()
+            + self.character_ids.len()
+            + self.character_fetch_requests.len()
+            + usize::from(self.synopsis_anime_id.is_some())
+    }
+}
+
 /// Outcome recorded at the end of a refresh via `record_refresh`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 pub enum RefreshOutcome {
     /// Every due page succeeded or no pages were due.
     Succeeded,
@@ -512,8 +588,10 @@ pub enum RefreshOutcome {
 /// Input passed to the `record_refresh` activity.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct RecordRefreshInput {
-    /// Target work UUID.
-    pub anime_id: Uuid,
+    /// Catalogue entity type (`anime`, `episode`, or `character`).
+    pub entity_type: EntityType,
+    /// Target entity UUID.
+    pub entity_id: Uuid,
     /// Final refresh outcome.
     pub outcome: RefreshOutcome,
 }
@@ -548,6 +626,17 @@ pub struct RefreshAnimeInput {
     pub pages_relinked: bool,
 }
 
+impl From<RefreshAnimeInput> for RefreshEntityInput {
+    fn from(input: RefreshAnimeInput) -> Self {
+        Self {
+            entity_id: input.anime_id,
+            trigger: input.trigger,
+            priority: input.priority,
+            pages_relinked: input.pages_relinked,
+        }
+    }
+}
+
 /// Final summary returned by `RefreshAnimeWorkflow::run`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct RefreshAnimeOutcome {
@@ -563,6 +652,37 @@ pub struct RefreshAnimeOutcome {
     pub episode_workflows_started: usize,
     /// Whether `WriteSynopsisWorkflow` was started after all pages settled.
     pub synopsis_workflow_started: bool,
+    /// Final outcome recorded via `record_refresh`.
+    pub final_outcome: RefreshOutcome,
+}
+
+/// Input passed when starting `RefreshEpisodeWorkflow` or `RefreshCharacterWorkflow`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct RefreshEntityInput {
+    /// Target episode or character UUID.
+    pub entity_id: Uuid,
+    /// `RefreshTrigger` search attribute value (`user`, `episode`, `review`, `sweep`, `seed`, `remerge`).
+    #[serde(default)]
+    pub trigger: RefreshTrigger,
+    /// Initial priority key (`1..=5`, `None` uses `trigger.default_priority_key()`).
+    #[serde(default)]
+    pub priority: Option<NonZeroU32>,
+    /// Whether the entity's pages were recently relinked and require a merge even without fetches.
+    #[serde(default)]
+    pub pages_relinked: bool,
+}
+
+/// Final summary returned by `RefreshEpisodeWorkflow::run` and `RefreshCharacterWorkflow::run`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct RefreshEntityOutcome {
+    /// Target episode or character UUID.
+    pub entity_id: Uuid,
+    /// Number of `refresh_page` calls completed.
+    pub pages_refreshed: usize,
+    /// Number of `refresh_page` calls that ended in page failure.
+    pub pages_failed: usize,
+    /// Number of merge executions performed.
+    pub merges_run: usize,
     /// Final outcome recorded via `record_refresh`.
     pub final_outcome: RefreshOutcome,
 }

@@ -24,6 +24,7 @@ mod activities;
 mod ports;
 mod refresh_anime_types;
 mod refresh_anime_workflow;
+mod refresh_entity_workflows;
 
 use std::fmt;
 use std::str::FromStr;
@@ -47,12 +48,14 @@ pub use ports::{
 };
 #[doc(inline)]
 pub use refresh_anime_types::{
-    DEFAULT_MERGE_COALESCE_WAIT_SECONDS, DEFAULT_MERGE_FIRST_WAIT_MINUTES, DEFAULT_MERGE_VERSION,
-    DEFAULT_REFRESH_AFTER_DAYS, EntityPageSummary, EntityPages, EntityType, FetchRequestedSignal,
-    ListEntityPagesOutput, MAX_PAGE_RETRY_BACKOFF_HOURS, MergeAnimeOutput, ParseSlugError,
-    RecordRefreshInput, RefreshAnimeInput, RefreshAnimeOutcome, RefreshOutcome, RefreshPageInput,
-    RefreshPageKey, RefreshPageOutput, RefreshSettings, RefreshTrigger, SECONDS_PER_DAY,
-    StartEntityWorkflowsInput, build_refresh_anime_workflow_id, build_refresh_episode_workflow_id,
+    CharacterFetchTarget, DEFAULT_MERGE_COALESCE_WAIT_SECONDS, DEFAULT_MERGE_FIRST_WAIT_MINUTES,
+    DEFAULT_MERGE_VERSION, DEFAULT_REFRESH_AFTER_DAYS, EntityPageSummary, EntityPages, EntityType,
+    FetchRequestedSignal, ListEntityPagesInput, ListEntityPagesOutput,
+    MAX_PAGE_RETRY_BACKOFF_HOURS, MergeEntityOutput, ParseSlugError, RecordRefreshInput,
+    RefreshAnimeInput, RefreshAnimeOutcome, RefreshEntityInput, RefreshEntityOutcome,
+    RefreshOutcome, RefreshPageInput, RefreshPageKey, RefreshPageOutput, RefreshSettings,
+    RefreshTrigger, SECONDS_PER_DAY, StartEntityWorkflowsInput, build_refresh_anime_workflow_id,
+    build_refresh_character_workflow_id, build_refresh_episode_workflow_id,
     build_write_synopsis_workflow_id,
 };
 #[doc(inline)]
@@ -60,6 +63,8 @@ pub use refresh_anime_workflow::{
     RefreshAnimeWorkflow, build_priority, compute_page_backoff_seconds, is_page_due,
     matches_fetch_request, merge_priority, select_pages_to_refresh,
 };
+#[doc(inline)]
+pub use refresh_entity_workflows::{RefreshCharacterWorkflow, RefreshEpisodeWorkflow};
 
 /// Development namespace, used when `TEMPORAL_NAMESPACE` is unset.
 ///
@@ -317,10 +322,11 @@ pub fn build_worker_options(
 
 /// Builds `WorkerOptions` registering Update Service workflows and activities for `queue_spec`.
 ///
-/// `UpdateService` registers [`RefreshAnimeWorkflow`] and [`UpdateServiceActivities`];
-/// `Provider(_)` registers [`ProviderActivities`]; `AgentService` leaves registration empty
-/// because `agent_service` owns that queue. Setting `graceful_shutdown_period` causes the SDK
-/// to cancel in-flight activities after that duration during worker drain.
+/// `UpdateService` registers [`RefreshAnimeWorkflow`], [`RefreshEpisodeWorkflow`],
+/// [`RefreshCharacterWorkflow`], and [`UpdateServiceActivities`]; `Provider(_)` registers
+/// [`ProviderActivities`]; `AgentService` leaves registration empty because `agent_service`
+/// owns that queue. Setting `graceful_shutdown_period` causes the SDK to cancel in-flight
+/// activities after that duration during worker drain.
 ///
 /// # Errors
 ///
@@ -366,12 +372,15 @@ pub fn build_update_service_worker_options(
     .maybe_graceful_shutdown_period(config.graceful_shutdown_period);
 
     let builder = match queue_spec {
-        WorkerQueueSpec::UpdateService => builder
-            .register_activities(UpdateServiceActivities::with_settings(
+        WorkerQueueSpec::UpdateService => {
+            let builder = builder.register_activities(UpdateServiceActivities::with_settings(
                 config.ports.clone(),
                 config.refresh_settings,
-            ))
-            .register_workflow::<RefreshAnimeWorkflow>()?,
+            ));
+            let builder = builder.register_workflow::<RefreshAnimeWorkflow>()?;
+            let builder = builder.register_workflow::<RefreshEpisodeWorkflow>()?;
+            builder.register_workflow::<RefreshCharacterWorkflow>()?
+        }
         WorkerQueueSpec::Provider(_) => {
             builder.register_activities(ProviderActivities::new(config.ports.clone()))
         }
