@@ -11,8 +11,10 @@
 //!   `WORKER_VERSIONING_BEHAVIOR`, `WORKER_DEPLOYMENT_NAME`, `WORKER_BUILD_ID`, and
 //!   `WORKER_GRACEFUL_SHUTDOWN_SECONDS`.
 //! - Downstream gRPC addresses and refresh defaults:
-//!   `POSTGRES_SERVICE_ADDRESS`, `ENRICHMENT_SERVICE_ADDRESS`, `REFRESH_AFTER_DAYS`,
-//!   `MERGE_VERSION`, and `MERGE_FIRST_WAIT_MINUTES`.
+//!   `POSTGRES_SERVICE_ADDRESS`, `ENRICHMENT_SERVICE_ADDRESS`, optional split
+//!   `ENRICHMENT_FETCH_SERVICE_ADDRESS` and `ENRICHMENT_MERGE_SERVICE_ADDRESS`,
+//!   `REFRESH_AFTER_DAYS`, `MERGE_VERSION`, `MERGE_FIRST_WAIT_MINUTES`, and
+//!   `ANIDB_DAILY_BUDGET`.
 //!
 //! Temporal SDK Core OTLP metrics reuse [`common::CommonSettings`] (`OTEL_ENABLED`,
 //! `OTEL_ENABLE_METRICS`, `OTEL_EXPORTER_OTLP_ENDPOINT`, and `ENVIRONMENT`) rather than
@@ -21,19 +23,22 @@
 //! [`run_workers`] connects one Temporal client and lazy gRPC channels to `postgres_service`
 //! and `enrichment_service`, runs one worker per task queue the Update Service owns
 //! ([`list_worker_queue_specs`]), and drains every worker cleanly when the shutdown future
-//! resolves or any worker stops.
+//! resolves or any worker stops. [`configure_provider_queues`] applies the authoritative
+//! per-provider queue RPS limits to Temporal via `UpdateTaskQueueConfig` during deployment.
 
 mod grpc_clients;
 
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
+use std::num::NonZeroU32;
 use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, anyhow, bail, ensure};
 use common::CommonSettings;
+use echora_domain::Provider;
 use futures::future::join_all;
 #[doc(inline)]
 pub use grpc_clients::{
@@ -43,19 +48,23 @@ pub use grpc_clients::{
     map_workflow_update_with_start_error,
 };
 use temporal_workflows::{
-    DEFAULT_MERGE_FIRST_WAIT_MINUTES, DEFAULT_MERGE_VERSION, DEFAULT_REFRESH_AFTER_DAYS,
-    DEFAULT_TEMPORAL_NAMESPACE, PAGE_FETCH_PROVIDERS, REFRESH_TRIGGER_SEARCH_ATTRIBUTE,
-    RefreshSettings, UPDATE_SERVICE_TASK_QUEUE, UpdateServicePorts, UpdateServiceWorkerConfig,
-    WorkerQueueSpec, build_update_service_worker_options,
+    DEFAULT_ANIDB_DAILY_BUDGET, DEFAULT_MERGE_FIRST_WAIT_MINUTES, DEFAULT_MERGE_VERSION,
+    DEFAULT_REFRESH_AFTER_DAYS, DEFAULT_TEMPORAL_NAMESPACE, PAGE_FETCH_PROVIDERS,
+    REFRESH_TRIGGER_SEARCH_ATTRIBUTE, RefreshSettings, UPDATE_SERVICE_TASK_QUEUE,
+    UpdateServicePorts, UpdateServiceWorkerConfig, WorkerQueueSpec,
+    build_update_service_worker_options, resolve_provider_worker_policy,
 };
 use temporalio_client::tonic::{Code, Request};
 use temporalio_client::{Client, ClientOptions, ConnectionOptions};
 use temporalio_common::envconfig::{LoadClientConfigProfileOptions, load_client_config_profile};
-use temporalio_common::protos::temporal::api::enums::v1::IndexedValueType;
+use temporalio_common::protos::temporal::api::enums::v1::{IndexedValueType, TaskQueueType};
 use temporalio_common::protos::temporal::api::operatorservice::v1::{
     AddSearchAttributesRequest, ListSearchAttributesRequest,
 };
-use temporalio_common::protos::temporal::api::workflowservice::v1::DescribeNamespaceRequest;
+use temporalio_common::protos::temporal::api::taskqueue::v1::RateLimit;
+use temporalio_common::protos::temporal::api::workflowservice::v1::{
+    DescribeNamespaceRequest, UpdateTaskQueueConfigRequest, update_task_queue_config_request,
+};
 use temporalio_common::telemetry::metrics::CoreMeter;
 use temporalio_common::telemetry::{
     OtelCollectorOptions, TelemetryOptions, build_otlp_metric_exporter,
@@ -103,14 +112,20 @@ pub struct UpdateServiceSettings {
     pub versioning_behavior: Option<VersioningBehavior>,
     /// PostgreSQL Service gRPC URL (default `http://localhost:8004`).
     pub postgres_service_address: Url,
-    /// Enrichment Service gRPC URL (default `http://localhost:8002`).
+    /// Default Enrichment Service gRPC URL (default `http://localhost:8002`).
     pub enrichment_service_address: Url,
+    /// Enrichment fetch gRPC URL (`ENRICHMENT_FETCH_SERVICE_ADDRESS`, defaults to `enrichment_service_address`).
+    pub enrichment_fetch_service_address: Url,
+    /// Enrichment merge gRPC URL (`ENRICHMENT_MERGE_SERVICE_ADDRESS`, defaults to `enrichment_service_address`).
+    pub enrichment_merge_service_address: Url,
     /// Age in days before a work or page counts as due (`REFRESH_AFTER_DAYS`, default `7`).
     pub refresh_after_days: i64,
     /// Current mapping/merge code version (`MERGE_VERSION`, default `1`).
     pub merge_version: i32,
     /// Wait after the first stored page before merging (`MERGE_FIRST_WAIT_MINUTES`, default `10`).
     pub merge_first_wait_minutes: u64,
+    /// Daily `AniDB` request budget used to pace `provider-anidb` (`ANIDB_DAILY_BUDGET`, default `150`).
+    pub anidb_daily_budget: NonZeroU32,
     /// Grace period before in-flight activities receive cancellation on worker shutdown.
     pub graceful_shutdown_period: Duration,
 }
@@ -144,10 +159,12 @@ impl UpdateServiceSettings {
     /// - `WORKER_VERSIONING_BEHAVIOR` is not `pinned` or `auto_upgrade`, or is
     ///   set while Worker Versioning is off;
     /// - Worker Versioning is on and `WORKER_BUILD_ID` is unset;
-    /// - `POSTGRES_SERVICE_ADDRESS` or `ENRICHMENT_SERVICE_ADDRESS` is not a valid URL
-    ///   without a path;
-    /// - `REFRESH_AFTER_DAYS`, `MERGE_VERSION`, `MERGE_FIRST_WAIT_MINUTES`, or
-    ///   `WORKER_GRACEFUL_SHUTDOWN_SECONDS` is not a valid positive/non-negative integer.
+    /// - `POSTGRES_SERVICE_ADDRESS`, `ENRICHMENT_SERVICE_ADDRESS`,
+    ///   `ENRICHMENT_FETCH_SERVICE_ADDRESS`, or `ENRICHMENT_MERGE_SERVICE_ADDRESS` is not a
+    ///   valid URL without a path;
+    /// - `REFRESH_AFTER_DAYS`, `MERGE_VERSION`, `MERGE_FIRST_WAIT_MINUTES`,
+    ///   `ANIDB_DAILY_BUDGET`, or `WORKER_GRACEFUL_SHUTDOWN_SECONDS` is not a valid
+    ///   positive/non-negative integer.
     ///
     /// # Examples
     ///
@@ -197,24 +214,7 @@ impl UpdateServiceSettings {
             connection.target
         );
 
-        let versioning_enabled = parse_bool_flag(
-            "WORKER_VERSIONING_ENABLED",
-            find_non_blank(&lookup, "WORKER_VERSIONING_ENABLED"),
-            false,
-        )?;
-        let versioning_behavior = resolve_versioning_behavior(
-            versioning_enabled,
-            find_non_blank(&lookup, "WORKER_VERSIONING_BEHAVIOR"),
-        )?;
-        let build_id = match find_non_blank(&lookup, "WORKER_BUILD_ID") {
-            Some(build_id) => build_id,
-            None if versioning_enabled => {
-                bail!("WORKER_BUILD_ID must be set when WORKER_VERSIONING_ENABLED is true")
-            }
-            None => env!("CARGO_PKG_VERSION").to_owned(),
-        };
-        let deployment_name = find_non_blank(&lookup, "WORKER_DEPLOYMENT_NAME")
-            .unwrap_or_else(|| UPDATE_SERVICE_TASK_QUEUE.to_owned());
+        let (deployment_version, versioning_behavior) = load_worker_versioning(&lookup)?;
 
         let postgres_service_address = parse_grpc_endpoint_url(
             "POSTGRES_SERVICE_ADDRESS",
@@ -227,6 +227,16 @@ impl UpdateServiceSettings {
             find_non_blank(&lookup, "ENRICHMENT_SERVICE_ADDRESS")
                 .as_deref()
                 .unwrap_or(DEFAULT_ENRICHMENT_SERVICE_ADDRESS),
+        )?;
+        let enrichment_fetch_service_address = parse_optional_grpc_endpoint_url(
+            &lookup,
+            "ENRICHMENT_FETCH_SERVICE_ADDRESS",
+            &enrichment_service_address,
+        )?;
+        let enrichment_merge_service_address = parse_optional_grpc_endpoint_url(
+            &lookup,
+            "ENRICHMENT_MERGE_SERVICE_ADDRESS",
+            &enrichment_service_address,
         )?;
 
         let refresh_after_days = parse_min_int(
@@ -247,6 +257,14 @@ impl UpdateServiceSettings {
             DEFAULT_MERGE_FIRST_WAIT_MINUTES,
             0,
         )?;
+        let raw_anidb_daily_budget = parse_min_int(
+            "ANIDB_DAILY_BUDGET",
+            find_non_blank(&lookup, "ANIDB_DAILY_BUDGET"),
+            DEFAULT_ANIDB_DAILY_BUDGET.get(),
+            1,
+        )?;
+        let anidb_daily_budget = NonZeroU32::new(raw_anidb_daily_budget)
+            .ok_or_else(|| anyhow!("invalid ANIDB_DAILY_BUDGET: must be at least 1"))?;
         let graceful_shutdown_seconds = parse_min_int(
             "WORKER_GRACEFUL_SHUTDOWN_SECONDS",
             find_non_blank(&lookup, "WORKER_GRACEFUL_SHUTDOWN_SECONDS"),
@@ -257,16 +275,16 @@ impl UpdateServiceSettings {
         Ok(Self {
             connection,
             namespace,
-            deployment_version: WorkerDeploymentVersion::builder()
-                .deployment_name(deployment_name)
-                .build_id(build_id)
-                .build(),
+            deployment_version,
             versioning_behavior,
             postgres_service_address,
             enrichment_service_address,
+            enrichment_fetch_service_address,
+            enrichment_merge_service_address,
             refresh_after_days,
             merge_version,
             merge_first_wait_minutes,
+            anidb_daily_budget,
             graceful_shutdown_period: Duration::from_secs(graceful_shutdown_seconds),
         })
     }
@@ -309,9 +327,18 @@ impl fmt::Debug for UpdateServiceSettings {
                 "enrichment_service_address",
                 &self.enrichment_service_address.as_str(),
             )
+            .field(
+                "enrichment_fetch_service_address",
+                &self.enrichment_fetch_service_address.as_str(),
+            )
+            .field(
+                "enrichment_merge_service_address",
+                &self.enrichment_merge_service_address.as_str(),
+            )
             .field("refresh_after_days", &self.refresh_after_days)
             .field("merge_version", &self.merge_version)
             .field("merge_first_wait_minutes", &self.merge_first_wait_minutes)
+            .field("anidb_daily_budget", &self.anidb_daily_budget)
             .field("graceful_shutdown_period", &self.graceful_shutdown_period)
             .finish_non_exhaustive()
     }
@@ -422,6 +449,7 @@ pub fn build_all_worker_options(
         graceful_shutdown_period: Some(settings.graceful_shutdown_period),
         ports: ports.clone(),
         refresh_settings: settings.refresh_settings(),
+        anidb_daily_budget: settings.anidb_daily_budget,
     };
     list_worker_queue_specs()
         .into_iter()
@@ -536,11 +564,176 @@ where
     Ok(())
 }
 
-/// Connects to Temporal, verifies the namespace and search attribute, and builds all workers.
-async fn start_workers(
+/// Result of applying a server-side RPS limit to one provider activity task queue.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConfiguredProviderQueue {
+    /// Provider whose activity task queue was configured.
+    pub provider: Provider,
+    /// Temporal activity task queue name (`provider-<name>`).
+    pub task_queue: &'static str,
+    /// Activities-per-second limit confirmed by Temporal's `UpdateTaskQueueConfigResponse`.
+    pub queue_rps_limit: f32,
+}
+
+impl fmt::Display for ConfiguredProviderQueue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {} rps", self.task_queue, self.queue_rps_limit)
+    }
+}
+
+/// Applies authoritative per-provider queue RPS limits to Temporal via `UpdateTaskQueueConfig`.
+///
+/// Connects using `settings`, verifies the namespace exists, and configures every provider
+/// activity task queue in [`PAGE_FETCH_PROVIDERS`]. Fairness weight overrides are left unset
+/// so workflow-supplied [`temporal_workflows::build_priority`] weights apply by default while
+/// operators can still override weights live with `temporal task-queue config set`.
+///
+/// # Errors
+///
+/// Returns an error if the Temporal connection fails, the namespace does not exist, or any
+/// `UpdateTaskQueueConfig` RPC fails.
+///
+/// # Examples
+///
+/// ```no_run
+/// use update_service::{UpdateServiceSettings, configure_provider_queues};
+///
+/// # async fn example() -> anyhow::Result<()> {
+/// let settings = UpdateServiceSettings::from_env()?;
+/// let configured = configure_provider_queues(&settings).await?;
+/// assert!(!configured.is_empty());
+/// # Ok(())
+/// # }
+/// ```
+pub async fn configure_provider_queues(
     settings: &UpdateServiceSettings,
-    runtime: &Runtime,
-) -> anyhow::Result<Vec<Worker>> {
+) -> anyhow::Result<Vec<ConfiguredProviderQueue>> {
+    let client = connect_temporal_client(settings).await?;
+    configure_provider_queues_with_client(&client, &settings.namespace, settings.anidb_daily_budget)
+        .await
+}
+
+/// Applies per-provider activity queue RPS limits using an existing Temporal `client`.
+///
+/// Idempotent: re-running updates each `provider-<name>` queue in [`PAGE_FETCH_PROVIDERS`]
+/// to its policy rate limit from [`resolve_provider_worker_policy`].
+///
+/// # Errors
+///
+/// Returns an error if any `UpdateTaskQueueConfig` RPC fails or returns no queue rate limit.
+///
+/// # Examples
+///
+/// ```no_run
+/// use temporal_workflows::{DEFAULT_ANIDB_DAILY_BUDGET, DEFAULT_TEMPORAL_NAMESPACE};
+/// use temporalio_client::Client;
+/// use update_service::configure_provider_queues_with_client;
+///
+/// # async fn example(client: &Client) -> anyhow::Result<()> {
+/// let configured = configure_provider_queues_with_client(
+///     client,
+///     DEFAULT_TEMPORAL_NAMESPACE,
+///     DEFAULT_ANIDB_DAILY_BUDGET,
+/// )
+/// .await?;
+/// assert!(!configured.is_empty());
+/// # Ok(())
+/// # }
+/// ```
+pub async fn configure_provider_queues_with_client(
+    client: &Client,
+    namespace: &str,
+    anidb_daily_budget: NonZeroU32,
+) -> anyhow::Result<Vec<ConfiguredProviderQueue>> {
+    let mut workflow_service = client.connection().workflow_service();
+    let identity = format!(
+        "update-service-configure-queues@{}",
+        env!("CARGO_PKG_VERSION")
+    );
+    let mut configured = Vec::with_capacity(PAGE_FETCH_PROVIDERS.len());
+
+    for provider in PAGE_FETCH_PROVIDERS {
+        let task_queue = WorkerQueueSpec::Provider(provider).task_queue();
+        let policy = resolve_provider_worker_policy(provider, anidb_daily_budget);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Temporal RateLimit proto represents requests_per_second as f32"
+        )]
+        let requests_per_second = policy.queue_rps_limit as f32;
+        let reason = if provider == Provider::AniDb {
+            format!("AniDB daily budget: {anidb_daily_budget} requests/day")
+        } else {
+            policy.rate_limit_reason.to_owned()
+        };
+
+        let response = workflow_service
+            .update_task_queue_config(Request::new(UpdateTaskQueueConfigRequest {
+                namespace: namespace.to_owned(),
+                identity: identity.clone(),
+                task_queue: task_queue.to_owned(),
+                task_queue_type: i32::from(TaskQueueType::Activity),
+                update_queue_rate_limit: Some(update_task_queue_config_request::RateLimitUpdate {
+                    rate_limit: Some(RateLimit {
+                        requests_per_second,
+                    }),
+                    reason: reason.clone(),
+                }),
+                ..UpdateTaskQueueConfigRequest::default()
+            }))
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to configure Temporal activity rate limit ({requests_per_second} rps) \
+                     for {task_queue} in namespace {namespace}"
+                )
+            })?
+            .into_inner();
+
+        let applied_rps = response
+            .config
+            .and_then(|config| config.queue_rate_limit)
+            .and_then(|limit_config| limit_config.rate_limit)
+            .map(|limit| limit.requests_per_second)
+            .ok_or_else(|| {
+                anyhow!(
+                    "Temporal UpdateTaskQueueConfig response for {task_queue} in namespace \
+                     {namespace} omitted queue_rate_limit (requested {requests_per_second} rps)"
+                )
+            })?;
+
+        event!(
+            name: "update_service.provider_queue.configured",
+            Level::INFO,
+            temporal.namespace = namespace,
+            temporal.task_queue = task_queue,
+            provider = provider.as_str(),
+            queue.rps_limit = f64::from(applied_rps),
+            queue.rate_limit_reason = reason.as_str(),
+            "configured Temporal activity rate limit on {{temporal.task_queue}} \
+             ({{queue.rps_limit}} rps: {{queue.rate_limit_reason}})",
+        );
+
+        configured.push(ConfiguredProviderQueue {
+            provider,
+            task_queue,
+            queue_rps_limit: applied_rps,
+        });
+    }
+
+    event!(
+        name: "update_service.provider_queues.configured",
+        Level::INFO,
+        temporal.namespace = namespace,
+        provider_queue.count = configured.len(),
+        anidb.daily_budget = anidb_daily_budget.get(),
+        "configured {{provider_queue.count}} provider activity queues in {{temporal.namespace}}",
+    );
+
+    Ok(configured)
+}
+
+/// Connects to Temporal and verifies that `settings.namespace` exists.
+async fn connect_temporal_client(settings: &UpdateServiceSettings) -> anyhow::Result<Client> {
     let client = Client::connect(
         settings.connection.clone(),
         ClientOptions::new(settings.namespace.clone()).build(),
@@ -552,8 +745,8 @@ async fn start_workers(
             settings.connection.target
         )
     })?;
-    // Verify the namespace up front before listing search attributes or creating 9 workers,
-    // so a misspelled namespace fails fast with a clear message.
+    // Verify the namespace up front before listing search attributes, creating workers,
+    // or configuring queues so a misspelled namespace fails fast with a clear message.
     client
         .connection()
         .workflow_service()
@@ -563,18 +756,37 @@ async fn start_workers(
         }))
         .await
         .with_context(|| format!("Temporal namespace {} is not available", settings.namespace))?;
+    Ok(client)
+}
+
+/// Connects to Temporal, verifies the namespace and search attribute, and builds all workers.
+async fn start_workers(
+    settings: &UpdateServiceSettings,
+    runtime: &Runtime,
+) -> anyhow::Result<Vec<Worker>> {
+    let client = connect_temporal_client(settings).await?;
     register_refresh_trigger_attribute(&client, &settings.namespace).await?;
 
     let postgres_channel = Endpoint::from_shared(settings.postgres_service_address.to_string())
         .context("invalid POSTGRES_SERVICE_ADDRESS endpoint")?
         .connect_lazy();
-    let enrichment_channel = Endpoint::from_shared(settings.enrichment_service_address.to_string())
-        .context("invalid ENRICHMENT_SERVICE_ADDRESS endpoint")?
-        .connect_lazy();
+    let fetch_channel =
+        Endpoint::from_shared(settings.enrichment_fetch_service_address.to_string())
+            .context("invalid ENRICHMENT_FETCH_SERVICE_ADDRESS endpoint")?
+            .connect_lazy();
+    let merge_channel =
+        if settings.enrichment_merge_service_address == settings.enrichment_fetch_service_address {
+            fetch_channel.clone()
+        } else {
+            Endpoint::from_shared(settings.enrichment_merge_service_address.to_string())
+                .context("invalid ENRICHMENT_MERGE_SERVICE_ADDRESS endpoint")?
+                .connect_lazy()
+        };
     let ports = UpdateServicePorts::new(
-        GrpcCatalogueAdapter::new(
+        GrpcCatalogueAdapter::with_split_enrichment(
             build_postgres_client(postgres_channel),
-            build_enrichment_client(enrichment_channel),
+            build_enrichment_client(fetch_channel),
+            build_enrichment_client(merge_channel),
         ),
         TemporalWorkflowStarter::new(client.clone()),
     );
@@ -665,6 +877,17 @@ fn parse_bool_flag(
     }
 }
 
+fn parse_optional_grpc_endpoint_url(
+    lookup: &impl Fn(&str) -> Option<String>,
+    name: &str,
+    default_url: &Url,
+) -> anyhow::Result<Url> {
+    match find_non_blank(lookup, name) {
+        Some(raw) => parse_grpc_endpoint_url(name, &raw),
+        None => Ok(default_url.clone()),
+    }
+}
+
 fn parse_grpc_endpoint_url(name: &str, raw_value: &str) -> anyhow::Result<Url> {
     let trimmed = raw_value.trim();
     let candidate = if trimmed.contains("://") {
@@ -704,6 +927,34 @@ where
     Ok(parsed)
 }
 
+fn load_worker_versioning(
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<(WorkerDeploymentVersion, Option<VersioningBehavior>)> {
+    let versioning_enabled = parse_bool_flag(
+        "WORKER_VERSIONING_ENABLED",
+        find_non_blank(lookup, "WORKER_VERSIONING_ENABLED"),
+        false,
+    )?;
+    let versioning_behavior = resolve_versioning_behavior(
+        versioning_enabled,
+        find_non_blank(lookup, "WORKER_VERSIONING_BEHAVIOR"),
+    )?;
+    let build_id = match find_non_blank(lookup, "WORKER_BUILD_ID") {
+        Some(build_id) => build_id,
+        None if versioning_enabled => {
+            bail!("WORKER_BUILD_ID must be set when WORKER_VERSIONING_ENABLED is true")
+        }
+        None => env!("CARGO_PKG_VERSION").to_owned(),
+    };
+    let deployment_name = find_non_blank(lookup, "WORKER_DEPLOYMENT_NAME")
+        .unwrap_or_else(|| UPDATE_SERVICE_TASK_QUEUE.to_owned());
+    let deployment_version = WorkerDeploymentVersion::builder()
+        .deployment_name(deployment_name)
+        .build_id(build_id)
+        .build();
+    Ok((deployment_version, versioning_behavior))
+}
+
 fn resolve_versioning_behavior(
     versioning_enabled: bool,
     raw_value: Option<String>,
@@ -724,3 +975,10 @@ fn resolve_versioning_behavior(
         }
     }
 }
+
+// Compile-time check ensuring primary public types stay Send + Sync across async tasks.
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<UpdateServiceSettings>();
+    assert_send_sync::<ConfiguredProviderQueue>();
+};

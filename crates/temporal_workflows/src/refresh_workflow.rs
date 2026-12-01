@@ -107,6 +107,9 @@ fn decode_raw_workflow_input<T: TemporalDeserializable + 'static>(
 
 /// Builds Temporal `Priority` metadata for a task (`1` = highest, `3` = default).
 ///
+/// Attaches `trigger.fairness_key()` and `trigger.fairness_weight()` so priority-3
+/// background triggers (`fanout`, `sweep`, `seed`) share provider queues evenly.
+///
 /// # Examples
 ///
 /// ```
@@ -117,15 +120,18 @@ fn decode_raw_workflow_input<T: TemporalDeserializable + 'static>(
 /// let priority = build_priority(None, RefreshTrigger::Sweep);
 /// assert_eq!(priority.priority_key, Some(3));
 /// assert_eq!(priority.fairness_key.as_deref(), Some("sweep"));
+/// assert_eq!(priority.fairness_weight, Some(1.0));
 ///
 /// let clamped = build_priority(NonZeroU32::new(9), RefreshTrigger::User);
 /// assert_eq!(clamped.priority_key, Some(5));
+/// assert_eq!(clamped.fairness_weight, None);
 /// ```
 #[must_use]
 pub fn build_priority(priority_key: Option<NonZeroU32>, trigger: RefreshTrigger) -> Priority {
     Priority::builder()
         .priority_key(resolve_priority_key(priority_key, trigger))
         .fairness_key(trigger.fairness_key())
+        .maybe_fairness_weight(trigger.fairness_weight())
         .build()
 }
 

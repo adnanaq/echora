@@ -27,12 +27,14 @@ mod refresh_types;
 mod refresh_workflow;
 
 use std::fmt;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::time::Duration;
 
 use echora_domain::{EntityType, Provider};
 use temporalio_common::worker::{
     VersioningBehavior, WorkerDeploymentOptions, WorkerDeploymentVersion,
 };
+use temporalio_sdk::runtime::worker_tuner::{FixedSizeSlotSupplier, WorkerTuner};
 use temporalio_sdk::workflows::WorkflowRegistrationError;
 use temporalio_sdk::{WorkerOptions, WorkerOptionsBuilder, worker_options_builder};
 
@@ -188,6 +190,150 @@ impl fmt::Display for WorkerQueueSpec {
     }
 }
 
+/// Default daily `AniDB` request budget (`ANIDB_DAILY_BUDGET` in `docs/architecture/update_service.md`).
+///
+/// `AniDB` bans on daily volume near 200 requests/day; 150/day paces `provider-anidb` at
+/// roughly one request every 10 minutes (~0.00174 RPS) with headroom against bans.
+pub const DEFAULT_ANIDB_DAILY_BUDGET: NonZeroU32 = non_zero_u32(150);
+
+/// Default concurrent `refresh_page` activity cap for browser-crawled provider workers.
+///
+/// Caps Chrome process fan-out on `provider-mal`, `provider-anime_planet`, and
+/// `provider-anisearch` so slow crawls cannot exhaust worker or Enrichment memory.
+pub const DEFAULT_BROWSER_ACTIVITY_SLOTS: NonZeroUsize = non_zero_usize(2);
+
+/// Seconds in one day as `f64`, used to convert a daily budget into requests per second.
+const SECONDS_PER_DAY_F64: f64 = 86_400.0;
+
+/// Strict single-slot concurrency cap for `provider-anidb` so requests never burst concurrently.
+const ANIDB_ACTIVITY_SLOTS: NonZeroUsize = non_zero_usize(1);
+
+/// MAL page fetch pace (`1 req / 3s` across ~3 requests per page, conservative `0.10` RPS).
+const MAL_QUEUE_RPS_LIMIT: f64 = 0.10;
+
+/// aniSearch page fetch pace (`1 req / 3s` via `PoliteHttpClient` across ~2 requests per page).
+const ANISEARCH_QUEUE_RPS_LIMIT: f64 = 0.16;
+
+/// Anime-Planet page fetch pace (`1 req / 1.5s` across ~2 requests per page).
+const ANIME_PLANET_QUEUE_RPS_LIMIT: f64 = 0.33;
+
+/// `AniList` GraphQL page fetch pace (well below published 90 req/min limit with pagination headroom).
+const ANILIST_QUEUE_RPS_LIMIT: f64 = 0.50;
+
+/// Kitsu REST API page fetch pace (0.1s inter-page pagination delay).
+const KITSU_QUEUE_RPS_LIMIT: f64 = 2.0;
+
+/// Conservative default page fetch pace for lightweight REST/JSON APIs (`animeschedule`, `syoboi`, future providers).
+const DEFAULT_PROVIDER_QUEUE_RPS_LIMIT: f64 = 1.0;
+
+const fn non_zero_u32(value: u32) -> NonZeroU32 {
+    match NonZeroU32::new(value) {
+        Some(non_zero) => non_zero,
+        None => panic!("expected non-zero u32 constant"),
+    }
+}
+
+const fn non_zero_usize(value: usize) -> NonZeroUsize {
+    match NonZeroUsize::new(value) {
+        Some(non_zero) => non_zero,
+        None => panic!("expected non-zero usize constant"),
+    }
+}
+
+/// Per-provider task-queue rate limit and worker activity concurrency policy.
+///
+/// Serves as the single source of truth for both server-side queue rate limits
+/// (`UpdateTaskQueueConfig`) and worker-side fallback limits and concurrency caps
+/// in [`build_update_service_worker_options`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProviderWorkerPolicy {
+    /// Target activities-per-second cap for this provider's task queue.
+    pub queue_rps_limit: f64,
+    /// Human-readable rationale attached to Temporal's `UpdateTaskQueueConfig` metadata.
+    pub rate_limit_reason: &'static str,
+    /// Optional cap on concurrent `refresh_page` activities executed on one worker.
+    pub max_concurrent_activities: Option<NonZeroUsize>,
+}
+
+/// Resolves the task-queue rate limit and concurrency policy for `provider`.
+///
+/// `anidb_daily_budget` sets `Provider::AniDb`'s pace (`daily_budget / 86_400` RPS) and is
+/// ignored for all other providers.
+///
+/// # Examples
+///
+/// ```
+/// use std::num::NonZeroUsize;
+///
+/// use echora_domain::Provider;
+/// use temporal_workflows::{DEFAULT_ANIDB_DAILY_BUDGET, resolve_provider_worker_policy};
+///
+/// let anidb = resolve_provider_worker_policy(Provider::AniDb, DEFAULT_ANIDB_DAILY_BUDGET);
+/// assert!((anidb.queue_rps_limit * 86_400.0 - 150.0).abs() < 1e-9);
+/// assert_eq!(anidb.max_concurrent_activities, NonZeroUsize::new(1));
+///
+/// let mal = resolve_provider_worker_policy(Provider::Mal, DEFAULT_ANIDB_DAILY_BUDGET);
+/// assert_eq!(mal.max_concurrent_activities, NonZeroUsize::new(2));
+///
+/// let kitsu = resolve_provider_worker_policy(Provider::Kitsu, DEFAULT_ANIDB_DAILY_BUDGET);
+/// assert!(kitsu.max_concurrent_activities.is_none());
+/// ```
+#[must_use]
+pub fn resolve_provider_worker_policy(
+    provider: Provider,
+    anidb_daily_budget: NonZeroU32,
+) -> ProviderWorkerPolicy {
+    match provider {
+        Provider::AniDb => ProviderWorkerPolicy {
+            queue_rps_limit: f64::from(anidb_daily_budget.get()) / SECONDS_PER_DAY_F64,
+            rate_limit_reason: "AniDB daily request budget",
+            max_concurrent_activities: Some(ANIDB_ACTIVITY_SLOTS),
+        },
+        Provider::Mal => ProviderWorkerPolicy {
+            queue_rps_limit: MAL_QUEUE_RPS_LIMIT,
+            rate_limit_reason: "MAL: 1 req / 3s across ~3 requests per page",
+            max_concurrent_activities: Some(DEFAULT_BROWSER_ACTIVITY_SLOTS),
+        },
+        Provider::AniSearch => ProviderWorkerPolicy {
+            queue_rps_limit: ANISEARCH_QUEUE_RPS_LIMIT,
+            rate_limit_reason: "aniSearch: 1 req / 3s across ~2 requests per page",
+            max_concurrent_activities: Some(DEFAULT_BROWSER_ACTIVITY_SLOTS),
+        },
+        Provider::AnimePlanet => ProviderWorkerPolicy {
+            queue_rps_limit: ANIME_PLANET_QUEUE_RPS_LIMIT,
+            rate_limit_reason: "Anime-Planet: 1 req / 1.5s across ~2 requests per page",
+            max_concurrent_activities: Some(DEFAULT_BROWSER_ACTIVITY_SLOTS),
+        },
+        Provider::AniList => ProviderWorkerPolicy {
+            queue_rps_limit: ANILIST_QUEUE_RPS_LIMIT,
+            rate_limit_reason: "AniList: GraphQL pacing below 90 req/min limit",
+            max_concurrent_activities: None,
+        },
+        Provider::Kitsu => ProviderWorkerPolicy {
+            queue_rps_limit: KITSU_QUEUE_RPS_LIMIT,
+            rate_limit_reason: "Kitsu: REST API with 0.1s pagination delay",
+            max_concurrent_activities: None,
+        },
+        Provider::AnimeSchedule => ProviderWorkerPolicy {
+            queue_rps_limit: DEFAULT_PROVIDER_QUEUE_RPS_LIMIT,
+            rate_limit_reason: "AnimeSchedule: REST API pacing",
+            max_concurrent_activities: None,
+        },
+        Provider::Syoboi => ProviderWorkerPolicy {
+            queue_rps_limit: DEFAULT_PROVIDER_QUEUE_RPS_LIMIT,
+            rate_limit_reason: "Syoboi: JSON API pacing",
+            max_concurrent_activities: None,
+        },
+        Provider::Ann | Provider::LiveChart | Provider::Simkl | Provider::AnimeCountdown => {
+            ProviderWorkerPolicy {
+                queue_rps_limit: DEFAULT_PROVIDER_QUEUE_RPS_LIMIT,
+                rate_limit_reason: "Default provider pacing",
+                max_concurrent_activities: None,
+            }
+        }
+    }
+}
+
 /// Configuration bundle passed to [`build_update_service_worker_options`].
 #[derive(Debug, Clone)]
 pub struct UpdateServiceWorkerConfig {
@@ -201,6 +347,8 @@ pub struct UpdateServiceWorkerConfig {
     pub ports: UpdateServicePorts,
     /// Worker-level refresh policy settings supplied to `UpdateServiceActivities`.
     pub refresh_settings: RefreshSettings,
+    /// Daily request budget used to compute `provider-anidb`'s fallback rate limit.
+    pub anidb_daily_budget: NonZeroU32,
 }
 
 /// Starts worker options for `queue_spec` with Worker Versioning applied.
@@ -248,10 +396,12 @@ pub fn build_worker_options(
 /// Builds `WorkerOptions` registering Update Service workflows and activities for `queue_spec`.
 ///
 /// `UpdateService` registers [`RefreshAnimeWorkflow`], [`RefreshEpisodeWorkflow`],
-/// [`RefreshCharacterWorkflow`], and [`UpdateServiceActivities`]; `Provider(_)` registers
-/// [`ProviderActivities`]; `AgentService` leaves registration empty because `agent_service`
-/// owns that queue. Setting `graceful_shutdown_period` causes the SDK to cancel in-flight
-/// activities after that duration during worker drain.
+/// [`RefreshCharacterWorkflow`], and [`UpdateServiceActivities`]. `Provider(provider)`
+/// registers [`ProviderActivities`], sets `max_task_queue_activities_per_second` from
+/// [`resolve_provider_worker_policy`] as a fallback rate limit, and caps activity task slots
+/// on browser-crawled providers. `AgentService` leaves registration empty because
+/// `agent_service` owns that queue. Setting `graceful_shutdown_period` causes the SDK to
+/// cancel in-flight activities after that duration during worker drain.
 ///
 /// # Errors
 ///
@@ -264,8 +414,8 @@ pub fn build_worker_options(
 /// # fn example() -> Result<(), Box<dyn std::error::Error>> {
 /// use std::time::Duration;
 /// use temporal_workflows::{
-///     RefreshSettings, UpdateServicePorts, UpdateServiceWorkerConfig, WorkerQueueSpec,
-///     build_update_service_worker_options,
+///     DEFAULT_ANIDB_DAILY_BUDGET, RefreshSettings, UpdateServicePorts,
+///     UpdateServiceWorkerConfig, WorkerQueueSpec, build_update_service_worker_options,
 /// };
 /// use temporalio_common::worker::WorkerDeploymentVersion;
 ///
@@ -278,6 +428,7 @@ pub fn build_worker_options(
 ///     graceful_shutdown_period: Some(Duration::from_secs(20)),
 ///     ports: UpdateServicePorts::noop(),
 ///     refresh_settings: RefreshSettings::default(),
+///     anidb_daily_budget: DEFAULT_ANIDB_DAILY_BUDGET,
 /// };
 /// let options = build_update_service_worker_options(WorkerQueueSpec::UpdateService, &config)?;
 /// assert_eq!(options.task_queue, "update-service");
@@ -296,7 +447,7 @@ pub fn build_update_service_worker_options(
     )
     .maybe_graceful_shutdown_period(config.graceful_shutdown_period);
 
-    let builder = match queue_spec {
+    match queue_spec {
         WorkerQueueSpec::UpdateService => {
             let builder = builder.register_activities(UpdateServiceActivities::with_settings(
                 config.ports.clone(),
@@ -304,15 +455,26 @@ pub fn build_update_service_worker_options(
             ));
             let builder = builder.register_workflow::<RefreshAnimeWorkflow>()?;
             let builder = builder.register_workflow::<RefreshEpisodeWorkflow>()?;
-            builder.register_workflow::<RefreshCharacterWorkflow>()?
+            Ok(builder
+                .register_workflow::<RefreshCharacterWorkflow>()?
+                .build())
         }
-        WorkerQueueSpec::Provider(_) => {
-            builder.register_activities(ProviderActivities::new(config.ports.clone()))
+        WorkerQueueSpec::Provider(provider) => {
+            let policy = resolve_provider_worker_policy(provider, config.anidb_daily_budget);
+            let mut options = builder
+                .register_activities(ProviderActivities::new(config.ports.clone()))
+                .max_task_queue_activities_per_second(policy.queue_rps_limit)
+                .build();
+            if let Some(max_slots) = policy.max_concurrent_activities
+                && let WorkerTuner::TunerHolder(ref mut holder) = options.tuner
+            {
+                holder.activity_task_slot_supplier =
+                    FixedSizeSlotSupplier::new(max_slots.get()).into();
+            }
+            Ok(options)
         }
-        WorkerQueueSpec::AgentService => builder,
-    };
-
-    Ok(builder.build())
+        WorkerQueueSpec::AgentService => Ok(builder.build()),
+    }
 }
 
 #[cfg(feature = "spike")]
@@ -466,6 +628,7 @@ const _: () = {
     assert_send_sync::<ParseTriggerError>();
     assert_send_sync::<InvalidRefreshSettingsError>();
     assert_send_sync::<RefreshSettings>();
+    assert_send_sync::<ProviderWorkerPolicy>();
     assert_send_sync::<WorkerQueueSpec>();
     assert_send_sync::<UpdateServiceWorkerConfig>();
 };

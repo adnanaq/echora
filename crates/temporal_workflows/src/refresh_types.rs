@@ -54,6 +54,12 @@ pub const MIN_PRIORITY_KEY: u32 = 1;
 /// Lowest Temporal priority key accepted by refresh workflows (`5` = lowest urgency).
 pub const MAX_PRIORITY_KEY: u32 = 5;
 
+/// Temporal fairness weight shared equally by priority-3 background triggers (`fanout`, `sweep`, `seed`).
+///
+/// Matches `docs/architecture/update_service.md` so concurrent bulk queues split provider
+/// capacity evenly without starving higher-priority user or episode refreshes.
+const PRIORITY_3_FAIRNESS_WEIGHT: f32 = 1.0;
+
 mod duration_seconds {
     use std::time::Duration;
 
@@ -329,6 +335,30 @@ impl RefreshTrigger {
     #[must_use]
     pub const fn fairness_key(self) -> &'static str {
         self.as_str()
+    }
+
+    /// Returns the Temporal fairness weight for this trigger, if explicitly balanced.
+    ///
+    /// Priority-3 triggers (`fanout`, `sweep`, and `seed`) each carry weight `1.0` so
+    /// background traffic shares provider capacity evenly when queues back up. Other
+    /// priorities omit an explicit weight and inherit Temporal's default (`1.0`).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use temporal_workflows::RefreshTrigger;
+    ///
+    /// assert_eq!(RefreshTrigger::Fanout.fairness_weight(), Some(1.0));
+    /// assert_eq!(RefreshTrigger::Sweep.fairness_weight(), Some(1.0));
+    /// assert_eq!(RefreshTrigger::Seed.fairness_weight(), Some(1.0));
+    /// assert_eq!(RefreshTrigger::User.fairness_weight(), None);
+    /// ```
+    #[must_use]
+    pub const fn fairness_weight(self) -> Option<f32> {
+        match self {
+            Self::Fanout | Self::Sweep | Self::Seed => Some(PRIORITY_3_FAIRNESS_WEIGHT),
+            Self::User | Self::Episode | Self::Review | Self::Remerge => None,
+        }
     }
 
     /// Returns the trigger used for child entity fan-out started by a work refresh.
