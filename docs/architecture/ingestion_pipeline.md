@@ -25,8 +25,8 @@ Ingestion fills the catalogue from a seed release, the offline anime database. I
 2. **Load the works.** A Temporal workflow turns the cleaned seed into works and page links in PostgreSQL. (ECHO-120)
 3. **Enrich each new work.**
    - The same `RefreshAnimeWorkflow` that keeps works current fetches every page of a new work, merges it and saves it. (~~ECHO-111~~)
-   - Each episode the work lists then gets its own first refresh. (ECHO-112)
-4. **Load the characters.** A character list is built from every work's character lists on each provider, deduplicated across providers, and loaded with `CreateCharacter`. Each new character gets its own first refresh, whose merge reads the works it appears in from its own pages. (ECHO-135) (ECHO-112)
+   - Each episode the work lists then gets its own first refresh. (~~ECHO-112~~)
+4. **Load the characters.** A character list is built from every work's character lists on each provider, deduplicated across providers, and loaded with `CreateCharacter`. Each new character gets its own first refresh, whose merge reads the works it appears in from its own pages. (ECHO-135) (~~ECHO-112~~)
 
 There is no separate ingestion service and no separate enrichment path. A first enrichment is a refresh in which every page is due, so ingestion and updates share one code path, one set of provider rate limits and one history in Temporal. See [[update_service|Update Service]]. (~~ECHO-111~~)
 
@@ -146,7 +146,7 @@ The `RefreshAnimeWorkflow` of a new work finds every page due, since none has be
    - ~~The same save creates the new episodes. (ECHO-103)~~
 3. ~~`SaveAnime` saves the work and writes `anime.created` to the outbox in the same transaction. (ECHO-98)~~
    - The vector service indexes the work from that event. (ECHO-114)
-4. The workflow starts a `RefreshEpisodeWorkflow` for each new episode, which fetches its own pages and sends `episode.created`. (ECHO-112)
+4. The workflow starts a `RefreshEpisodeWorkflow` for each new episode, which fetches its own pages and sends `episode.created`. (~~ECHO-112~~)
 
 The work's refresh creates no characters. They are loaded on their own, below.
 
@@ -169,7 +169,7 @@ Characters have their own list, as works have the cleaned seed. Every provider w
 1. **Build the list.** Every work's character lists are read, each character page is kept once, and pages of one character on different providers become one entry: matched by name and role within one work's lists, with Jev deciding unclear pairs and an uncertain pair going to review as `character_match`. The list is written as a JSONL file. (ECHO-135)
 2. **Load it.** `CreateCharacter` creates each new character with its name and page links. A page that already belongs to a character links the entry's other pages to that character instead, so a repeated load creates nothing twice. (ECHO-135)
 3. **Refresh.**
-   - Each new character's `RefreshCharacterWorkflow` fetches its own pages, merges them and saves it. (ECHO-112)
+   - Each new character's `RefreshCharacterWorkflow` fetches its own pages, merges them and saves it. (~~ECHO-112~~)
    - ~~The merge reads the works the character appears in, and its role in each, from its own pages. (ECHO-110)~~
    - ~~`SaveCharacter` stores the merged character and sends `character.created`. It stores the works it appears in by each work's page, so the character joins every stored work whose page it names. (ECHO-104)~~
 

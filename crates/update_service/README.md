@@ -6,7 +6,7 @@ The Temporal worker binary for Echora's Update Service. It opens one Temporal cl
 
 | Queue | What runs on it |
 | --- | --- |
-| `update-service` | `RefreshAnimeWorkflow`, `list_pages`, `record_page_failure`, `merge_anime`, `start_entity_workflows`, and `record_refresh` |
+| `update-service` | `RefreshAnimeWorkflow`, `RefreshEpisodeWorkflow`, `RefreshCharacterWorkflow`, `list_pages`, `record_page_failure`, `merge_anime`, `merge_episode`, `merge_character`, `start_entity_workflows`, and `record_refresh` |
 | `provider-<slug>` | `refresh_page` fetches for that provider, one queue per provider |
 
 ## Configuration
@@ -67,11 +67,10 @@ docker compose --env-file .env -f docker/docker-compose.dev.yml up -d --build up
 
 - `src/main.rs` sets `MiMalloc` as the allocator, starts telemetry, loads the settings, and waits for `SIGINT` or `SIGTERM`.
 - `src/lib.rs` defines `UpdateServiceSettings`, `build_runtime_options`, `list_worker_queue_specs`, `build_all_worker_options`, and `run_workers`.
-- `src/grpc_clients.rs` defines `GrpcCatalogueAdapter`, `TemporalWorkflowStarter`, gzip/64 MiB tonic client builders, and exhaustive gRPC status mapping.
-- `build.rs` compiles `postgres_service.proto` and `enrichment_service.proto` with `BTreeMap` map fields.
+- `src/grpc_clients.rs` defines `GrpcCatalogueAdapter`, `TemporalWorkflowStarter`, gzip/64 MiB tonic client builders, and exhaustive gRPC status mapping using shared protobuf stubs from `crates/echora_protos`.
 - `tests/support/mod.rs` holds the shared in-process gRPC mock server and workflow-completion helpers.
 - `tests/worker_config.rs` covers settings, worker options, OpenTelemetry runtime options, and `run_workers` against a local dev server.
-- `tests/grpc_integration.rs` tests `GrpcCatalogueAdapter`, `TemporalWorkflowStarter`, gzip round-trips, `ServiceBlockedError` metadata, and `RefreshAnimeWorkflow` against in-process gRPC mocks.
+- `tests/grpc_integration.rs` tests `GrpcCatalogueAdapter` (anime, episode, character merges and scheduling), `TemporalWorkflowStarter`, gzip round-trips, and `ServiceBlockedError` metadata against in-process gRPC mocks.
 - `tests/server.rs` runs the binary and covers both shutdown signals and startup failures.
 
 ## Tests

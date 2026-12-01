@@ -10,9 +10,9 @@ Temporal workflows, activities, and the names every Echora worker and client mus
 - `Provider`: the metadata providers, each with its own `provider-<slug>` queue (`provider-anidb`, `provider-anilist`, `provider-anime_planet`, `provider-animeschedule`, `provider-anisearch`, `provider-kitsu`, `provider-mal`, `provider-syoboi`).
 - `REFRESH_TRIGGER_SEARCH_ATTRIBUTE` (`RefreshTrigger`): the keyword search attribute recording what started a refresh.
 - `WorkerQueueSpec`: the queue a worker polls.
-- `EntityType`, `RefreshTrigger`, `RefreshOutcome`, `RefreshPageKey`, `RefreshAnimeInput`, `RefreshAnimeOutcome`, `FetchRequestedSignal`: strongly typed inputs, outputs, signals, and enums for `RefreshAnimeWorkflow`.
+- `EntityType`, `RefreshTrigger`, `RefreshOutcome`, `RefreshPageKey`, `RefreshAnimeInput`, `RefreshAnimeOutcome`, `RefreshEntityInput`, `RefreshEntityOutcome`, `MergeEntityOutput`, `CharacterFetchTarget`, `FetchRequestedSignal`: strongly typed inputs, outputs, signals, and enums shared by all entity refresh workflows.
 - `CatalogueDataPort`, `WorkflowStarterPort`, `UpdateServicePorts`, `PortError`: dependency-injected port traits and structured error type keeping workflow and activity logic independent of gRPC clients.
-- `UpdateServiceActivities`, `ProviderActivities`, `RefreshAnimeWorkflow`: the work-refresh workflow, its activity bundles (`list_pages`, `refresh_page`, `record_page_failure`, `merge_anime`, `start_entity_workflows`, `record_refresh`), and deterministic scheduling helpers (`is_page_due`, `matches_fetch_request`, `select_pages_to_refresh`, `compute_page_backoff_seconds`, `build_priority`).
+- `UpdateServiceActivities`, `ProviderActivities`, `RefreshAnimeWorkflow`, `RefreshEpisodeWorkflow`, `RefreshCharacterWorkflow`: work, episode, and character refresh workflows sharing one parameterized orchestration loop (`run_entity_refresh`), activity bundles (`list_pages`, `refresh_page`, `record_page_failure`, `merge_anime`, `merge_episode`, `merge_character`, `start_entity_workflows`, `record_refresh`), and deterministic scheduling helpers (`is_page_due`, `matches_fetch_request`, `select_pages_to_refresh`, `compute_page_backoff_seconds`, `build_priority`).
 - `build_worker_options` and `build_update_service_worker_options`: configure one queue with Worker Versioning, graceful shutdown drain (`graceful_shutdown_period`), and workflow/activity registration. `None` leaves the worker unversioned and `Some(behavior)` turns versioning on with that default behavior, so the two Temporal settings cannot disagree.
 
 ## Features
@@ -28,8 +28,9 @@ Building needs no `protoc`, since Temporal's protobuf files are compiled with th
 - `src/refresh_anime_types.rs` holds the typed workflow, activity, signal, and enum models.
 - `src/ports.rs` defines `CatalogueDataPort`, `WorkflowStarterPort`, `UpdateServicePorts`, and `PortError`.
 - `src/activities.rs` implements `UpdateServiceActivities` and `ProviderActivities`.
-- `src/refresh_anime_workflow.rs` implements `RefreshAnimeWorkflow` and its deterministic scheduling/priority helpers.
-- `tests/refresh_anime.rs` covers scheduling helpers, `ActivityEnvironment` unit tests, and end-to-end `RefreshAnimeWorkflow` tests against a local dev server.
+- `src/refresh_anime_workflow.rs` implements `RefreshAnimeWorkflow`, the shared `run_entity_refresh` engine, and deterministic scheduling/priority helpers.
+- `src/refresh_entity_workflows.rs` implements `RefreshEpisodeWorkflow` and `RefreshCharacterWorkflow`.
+- `tests/refresh_anime.rs` covers scheduling helpers, `ActivityEnvironment` unit tests, and end-to-end work, episode, and character refresh workflow tests against a local dev server.
 - `tests/sdk_spike.rs` checks the names and worker options, and runs the ECHO-95 spike against a local dev server.
 
 ## Tests
