@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 use crate::activities::{ProviderActivities, UpdateServiceActivities};
 use crate::refresh_types::{
-    EntityPageSummary, FetchRequestedSignal, ListEntityPagesInput, ListEntityPagesOutput,
+    EntityPageSummary, FetchRequestedUpdate, ListEntityPagesInput, ListEntityPagesOutput,
     MAX_PAGE_RETRY_BACKOFF_HOURS, MAX_PRIORITY_KEY, MIN_PRIORITY_KEY, MergeEntityOutput,
     RecordRefreshInput, RefreshAnimeInput, RefreshAnimeOutcome, RefreshEntityInput,
     RefreshEntityOutcome, RefreshOutcome, RefreshPageInput, RefreshPageOutput, RefreshSettings,
@@ -88,7 +88,7 @@ fn resolve_priority_key(priority_key: Option<NonZeroU32>, trigger: RefreshTrigge
 
 /// Validates a `fetch_requested` update payload inside `#[update_validator]`.
 pub(crate) fn validate_fetch_request(
-    request: &FetchRequestedSignal,
+    request: &FetchRequestedUpdate,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     validate_priority_key(request.priority).map_err(Into::into)
 }
@@ -257,7 +257,7 @@ pub fn is_page_due(
 /// use std::time::Duration;
 ///
 /// use echora_domain::{EntityType, PageKey, Provider};
-/// use temporal_workflows::{EntityPageSummary, FetchRequestedSignal, matches_fetch_request};
+/// use temporal_workflows::{EntityPageSummary, FetchRequestedUpdate, matches_fetch_request};
 ///
 /// let page = EntityPageSummary {
 ///     page_key: PageKey::new(Provider::Kitsu, EntityType::Anime, "1").expect("valid page key"),
@@ -267,7 +267,7 @@ pub fn is_page_due(
 ///     fetch_failed_at_epoch_seconds: None,
 ///     fetch_failures: 0,
 /// };
-/// let signal = FetchRequestedSignal {
+/// let signal = FetchRequestedUpdate {
 ///     providers: vec![Provider::Kitsu],
 ///     max_age: Duration::ZERO,
 ///     priority: NonZeroU32::new(1),
@@ -277,7 +277,7 @@ pub fn is_page_due(
 #[must_use]
 pub fn matches_fetch_request(
     page: &EntityPageSummary,
-    request: &FetchRequestedSignal,
+    request: &FetchRequestedUpdate,
     now_epoch_seconds: i64,
 ) -> bool {
     if page.is_partial_source || page.is_dead {
@@ -362,7 +362,7 @@ pub fn select_pages_to_refresh(
     pages: &[EntityPageSummary],
     now_epoch_seconds: i64,
     refresh_after_days: i64,
-    requests: &[FetchRequestedSignal],
+    requests: &[FetchRequestedUpdate],
     include_due_pages: bool,
 ) -> Vec<RefreshPageInput> {
     let mut selected: BTreeMap<PageKey, Duration> = BTreeMap::new();
@@ -472,10 +472,19 @@ impl RefreshProgress {
         self.has_stored_source_page = pages.iter().any(|page| {
             !page.is_partial_source && !page.is_dead && page.fetched_at_epoch_seconds.is_some()
         });
+        let active_fetchable_keys: BTreeSet<&PageKey> = pages
+            .iter()
+            .filter(|page| {
+                !page.is_partial_source
+                    && !page.is_dead
+                    && has_page_fetcher(page.page_key.provider(), page.page_key.entity_type())
+            })
+            .map(|page| &page.page_key)
+            .collect();
+        self.unresolved_failed_pages
+            .retain(|page_key| active_fetchable_keys.contains(page_key));
         for page in pages {
-            if !page.is_partial_source
-                && !page.is_dead
-                && has_page_fetcher(page.page_key.provider(), page.page_key.entity_type())
+            if active_fetchable_keys.contains(&page.page_key)
                 && page.fetch_failures > 0
                 && page.fetch_failed_at_epoch_seconds.is_some()
             {
@@ -499,7 +508,7 @@ pub(crate) struct RefreshCoreState {
     pub(crate) raw_input: Option<RawValue>,
     pub(crate) current_priority: Option<NonZeroU32>,
     pub(crate) merge_requested: bool,
-    pub(crate) pending_fetch_requests: Vec<FetchRequestedSignal>,
+    pub(crate) pending_fetch_requests: Vec<FetchRequestedUpdate>,
 }
 
 impl RefreshCoreState {
@@ -520,7 +529,7 @@ impl RefreshCoreState {
     }
 
     /// Enqueues a `fetch_requested` update and promotes `current_priority` when higher.
-    pub(crate) fn apply_fetch_requested(&mut self, request: FetchRequestedSignal) {
+    pub(crate) fn apply_fetch_requested(&mut self, request: FetchRequestedUpdate) {
         self.current_priority = merge_priority(self.current_priority, request.priority);
         self.pending_fetch_requests.push(request);
     }
@@ -551,7 +560,7 @@ pub(crate) struct SharedRefreshSummary {
 )]
 mod workflow_impl {
     use super::{
-        EntityRefreshWorkflowState, EntityType, FetchRequestedSignal, RawValue, RefreshAnimeInput,
+        EntityRefreshWorkflowState, EntityType, FetchRequestedUpdate, RawValue, RefreshAnimeInput,
         RefreshAnimeOutcome, RefreshCoreState, SyncWorkflowContext, WorkflowContext,
         WorkflowContextView, WorkflowResult, run_entity_refresh, validate_fetch_request, workflow,
         workflow_methods,
@@ -595,7 +604,7 @@ mod workflow_impl {
         pub fn validate_fetch_requested(
             &self,
             _ctx: &WorkflowContextView,
-            request: &FetchRequestedSignal,
+            request: &FetchRequestedUpdate,
         ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             validate_fetch_request(request)
         }
@@ -605,7 +614,7 @@ mod workflow_impl {
         pub fn fetch_requested(
             &mut self,
             _ctx: &mut SyncWorkflowContext<Self>,
-            request: FetchRequestedSignal,
+            request: FetchRequestedUpdate,
         ) {
             self.core.apply_fetch_requested(request);
         }

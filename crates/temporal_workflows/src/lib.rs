@@ -51,7 +51,7 @@ pub use refresh_entity_workflows::{RefreshCharacterWorkflow, RefreshEpisodeWorkf
 pub use refresh_types::{
     CharacterFetchTarget, DEFAULT_MERGE_COALESCE_WAIT_SECONDS, DEFAULT_MERGE_FIRST_WAIT_MINUTES,
     DEFAULT_MERGE_VERSION, DEFAULT_REFRESH_AFTER_DAYS, EntityPageSummary, EntityPages,
-    FetchRequestedSignal, InvalidRefreshSettingsError, ListEntityPagesInput, ListEntityPagesOutput,
+    FetchRequestedUpdate, InvalidRefreshSettingsError, ListEntityPagesInput, ListEntityPagesOutput,
     MAX_PAGE_RETRY_BACKOFF_HOURS, MAX_PRIORITY_KEY, MIN_PRIORITY_KEY, MergeEntityOutput,
     ParseTriggerError, RecordRefreshInput, RefreshAnimeInput, RefreshAnimeOutcome,
     RefreshEntityInput, RefreshEntityOutcome, RefreshOutcome, RefreshPageInput, RefreshPageOutput,

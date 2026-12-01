@@ -20,7 +20,7 @@ use echora_domain::{EntityType, PageKey, Provider};
 use futures::future::{BoxFuture, join_all};
 use temporal_workflows::testing::start_local_environment;
 use temporal_workflows::{
-    CatalogueDataPort, CharacterFetchTarget, EntityPageSummary, EntityPages, FetchRequestedSignal,
+    CatalogueDataPort, CharacterFetchTarget, EntityPageSummary, EntityPages, FetchRequestedUpdate,
     MAX_ABORTED_RETRIES_PER_ATTEMPT, MAX_PAGE_RETRY_BACKOFF_HOURS, MergeAttemptOutcome,
     MergeEntityOutput, PortError, ProviderActivities, RefreshAnimeInput, RefreshAnimeOutcome,
     RefreshAnimeWorkflow, RefreshCharacterWorkflow, RefreshEntityInput, RefreshEntityOutcome,
@@ -104,6 +104,8 @@ struct FakeState {
     page_reported_failed: BTreeMap<Provider, bool>,
     page_has_stored_responses: BTreeMap<Provider, bool>,
     page_started: BTreeMap<Provider, Arc<Notify>>,
+    page_release: BTreeMap<Provider, Arc<Notify>>,
+    merge_entered: Option<Arc<Notify>>,
     record_refresh_delay: Duration,
     record_refresh_entered: Option<Arc<Notify>>,
     synopsis_delay: Duration,
@@ -152,7 +154,15 @@ impl CatalogueDataPort for FakePorts {
     ) -> BoxFuture<'_, Result<RefreshPageOutput, PortError>> {
         let state = self.state.clone();
         Box::pin(async move {
-            let (delay, error_mode, has_changed, has_failed, has_stored_responses, started_notify) = {
+            let (
+                delay,
+                error_mode,
+                has_changed,
+                has_failed,
+                has_stored_responses,
+                started_notify,
+                release_notify,
+            ) = {
                 let mut guard = state.lock().expect("lock");
                 guard.fetch_calls.push((page_key.clone(), max_age));
                 let delay = guard
@@ -180,6 +190,7 @@ impl CatalogueDataPort for FakePorts {
                     .copied()
                     .unwrap_or(!has_failed);
                 let started_notify = guard.page_started.get(&page_key.provider()).cloned();
+                let release_notify = guard.page_release.get(&page_key.provider()).cloned();
                 (
                     delay,
                     error_mode,
@@ -187,10 +198,14 @@ impl CatalogueDataPort for FakePorts {
                     has_failed,
                     has_stored_responses,
                     started_notify,
+                    release_notify,
                 )
             };
             if let Some(notify) = started_notify {
                 notify.notify_one();
+            }
+            if let Some(notify) = release_notify {
+                notify.notified().await;
             }
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
@@ -243,6 +258,9 @@ impl CatalogueDataPort for FakePorts {
         guard.merge_calls += 1;
         guard.merge_entity_types_seen.push(entity_type);
         guard.merge_versions_seen.push(merge_version);
+        if let Some(notify) = guard.merge_entered.as_ref() {
+            notify.notify_one();
+        }
         if guard.merge_fail_non_retryable {
             return Box::pin(async { Err(PortError::non_retryable("invalid entity_id in merge")) });
         }
@@ -600,7 +618,7 @@ fn refresh_settings_fetcher_matrix_and_strict_serde_reject_invalid_values() {
     let ser_ctx = SerializationContext::new(&SerializationContextData::None, &converter);
     assert!(
         converter
-            .from_payload::<FetchRequestedSignal>(
+            .from_payload::<FetchRequestedUpdate>(
                 &ser_ctx,
                 build_raw_json_payload(r#"{"max_age_seconds":-1}"#),
             )
@@ -608,7 +626,7 @@ fn refresh_settings_fetcher_matrix_and_strict_serde_reject_invalid_values() {
     );
     assert!(
         converter
-            .from_payload::<FetchRequestedSignal>(
+            .from_payload::<FetchRequestedUpdate>(
                 &ser_ctx,
                 build_raw_json_payload(r#"{"max_age":{"secs":0,"nanos":0}}"#),
             )
@@ -690,7 +708,7 @@ fn scheduling_helpers_select_due_and_requested_pages() {
     assert!(!is_page_due(&partial, now, 7));
     assert!(!matches_fetch_request(
         &partial,
-        &FetchRequestedSignal::default(),
+        &FetchRequestedUpdate::default(),
         now
     ));
 
@@ -725,7 +743,7 @@ fn scheduling_helpers_select_due_and_requested_pages() {
     assert!(!is_page_due(&fresh, now, 7));
     assert!(matches_fetch_request(
         &fresh,
-        &FetchRequestedSignal {
+        &FetchRequestedUpdate {
             providers: vec![Provider::Kitsu],
             max_age: Duration::ZERO,
             priority: NonZeroU32::new(1),
@@ -734,7 +752,7 @@ fn scheduling_helpers_select_due_and_requested_pages() {
     ));
     assert!(!matches_fetch_request(
         &fresh,
-        &FetchRequestedSignal {
+        &FetchRequestedUpdate {
             providers: vec![Provider::Mal],
             max_age: Duration::ZERO,
             priority: NonZeroU32::new(1),
@@ -743,7 +761,7 @@ fn scheduling_helpers_select_due_and_requested_pages() {
     ));
     assert!(!matches_fetch_request(
         &fresh,
-        &FetchRequestedSignal {
+        &FetchRequestedUpdate {
             providers: Vec::new(),
             max_age: Duration::from_secs(500),
             priority: NonZeroU32::new(1),
@@ -760,12 +778,12 @@ fn scheduling_helpers_select_due_and_requested_pages() {
         now,
         7,
         &[
-            FetchRequestedSignal {
+            FetchRequestedUpdate {
                 providers: vec![Provider::Kitsu],
                 max_age: Duration::from_secs(50),
                 priority: NonZeroU32::new(3),
             },
-            FetchRequestedSignal {
+            FetchRequestedUpdate {
                 providers: vec![Provider::Kitsu, Provider::Ann],
                 max_age: Duration::ZERO,
                 priority: NonZeroU32::new(1),
@@ -781,7 +799,7 @@ fn scheduling_helpers_select_due_and_requested_pages() {
     );
     assert!(matches_fetch_request(
         &build_page_summary(Provider::Mal, "9", false, None),
-        &FetchRequestedSignal {
+        &FetchRequestedUpdate {
             providers: vec![Provider::Mal],
             max_age: Duration::from_secs(60),
             priority: None,
@@ -1083,7 +1101,7 @@ async fn noop_ports_reject_all_operations() {
             .start_entity_workflows(StartEntityWorkflowsInput {
                 character_fetch_requests: vec![CharacterFetchTarget {
                     character_id: entity_id,
-                    fetch: FetchRequestedSignal::default(),
+                    fetch: FetchRequestedUpdate::default(),
                 }],
                 trigger: RefreshTrigger::Sweep,
                 priority: NonZeroU32::new(3),
@@ -1374,7 +1392,7 @@ async fn refresh_anime_workflow_signals_during_record_refresh_and_synopsis_trigg
             handle
                 .execute_update(
                     RefreshAnimeWorkflow::fetch_requested,
-                    FetchRequestedSignal {
+                    FetchRequestedUpdate {
                         providers: vec![Provider::Kitsu],
                         max_age: Duration::ZERO,
                         priority: NonZeroU32::new(1),
@@ -1462,7 +1480,7 @@ async fn refresh_anime_workflow_handles_early_merge_wait_condition_and_blocked_p
             handle
                 .execute_update(
                     RefreshAnimeWorkflow::fetch_requested,
-                    FetchRequestedSignal {
+                    FetchRequestedUpdate {
                         providers: vec![Provider::Mal],
                         max_age: Duration::ZERO,
                         priority: NonZeroU32::new(1),
@@ -2196,7 +2214,7 @@ async fn refresh_character_workflow_executes_end_to_end_with_signals() -> anyhow
                         },
                     ),
                     RefreshCharacterWorkflow::fetch_requested,
-                    FetchRequestedSignal {
+                    FetchRequestedUpdate {
                         providers: vec![Provider::Mal],
                         max_age: Duration::ZERO,
                         priority: NonZeroU32::new(1),
@@ -2361,7 +2379,7 @@ async fn refresh_episode_workflow_handles_fetch_requested_signal() -> anyhow::Re
                         },
                     ),
                     RefreshEpisodeWorkflow::fetch_requested,
-                    FetchRequestedSignal {
+                    FetchRequestedUpdate {
                         providers: vec![Provider::Mal],
                         max_age: Duration::ZERO,
                         priority: NonZeroU32::new(1),
@@ -3162,7 +3180,7 @@ async fn refresh_character_workflow_clears_failed_outcome_when_second_cycle_reco
             handle
                 .execute_update(
                     RefreshCharacterWorkflow::fetch_requested,
-                    FetchRequestedSignal {
+                    FetchRequestedUpdate {
                         providers: vec![Provider::Kitsu],
                         max_age: Duration::ZERO,
                         priority: NonZeroU32::new(1),
@@ -3194,15 +3212,100 @@ async fn refresh_character_workflow_clears_failed_outcome_when_second_cycle_reco
 }
 
 #[tokio::test]
-async fn merge_first_wait_zero_runs_early_merge_and_episode_cancellation_records_failed()
+async fn refresh_character_workflow_prunes_dead_and_unlinked_failed_pages_on_second_cycle()
 -> anyhow::Result<()> {
-    // 1. F3: merge_first_wait_seconds == 0 runs merge immediately after fast page 1
+    let record_entered = Arc::new(Notify::new());
+    let ports = FakePorts::default();
+    let mut mal_page = build_entity_page_summary(Provider::Mal, EntityType::Character, "1");
+    mal_page.fetched_at_epoch_seconds = Some(4_000_000_000);
+    let kitsu_page = build_entity_page_summary(Provider::Kitsu, EntityType::Character, "2");
+    let anilist_page = build_entity_page_summary(Provider::AniList, EntityType::Character, "3");
+    {
+        let mut guard = ports.state.lock().expect("lock");
+        guard
+            .page_errors
+            .insert(Provider::Kitsu, PageErrorMode::NonRetryable);
+        guard
+            .page_errors
+            .insert(Provider::AniList, PageErrorMode::NonRetryable);
+        guard.record_refresh_delay = Duration::from_millis(500);
+        guard.record_refresh_entered = Some(record_entered.clone());
+        guard.pages = EntityPages {
+            pages: vec![mal_page.clone(), kitsu_page.clone(), anilist_page],
+            entity_merge_version: Some(1),
+        };
+    }
+    let character_id = Uuid::now_v7();
+    let ports_for_client = ports.clone();
+    let mut dead_kitsu = kitsu_page;
+    dead_kitsu.is_dead = true;
+    let out = run_with_workers(
+        "test-prune-dead-unlinked",
+        ports.clone(),
+        fast_refresh_settings(1),
+        &[Provider::Mal, Provider::Kitsu, Provider::AniList],
+        None,
+        |client| async move {
+            let handle = client
+                .start_workflow(
+                    RefreshCharacterWorkflow::run,
+                    encode_raw(
+                        &client,
+                        &RefreshEntityInput {
+                            entity_id: character_id,
+                            ..RefreshEntityInput::default()
+                        },
+                    ),
+                    WorkflowStartOptions::new(
+                        UPDATE_SERVICE_TASK_QUEUE,
+                        build_refresh_character_workflow_id(character_id),
+                    )
+                    .build(),
+                )
+                .await?;
+            record_entered.notified().await;
+            {
+                let mut guard = ports_for_client.state.lock().expect("lock");
+                // Between cycles, Kitsu is marked dead and AniList is unlinked.
+                guard.pages.pages = vec![mal_page, dead_kitsu];
+            }
+            handle
+                .signal(
+                    RefreshCharacterWorkflow::merge_requested,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
+                .await?;
+            let result: RefreshEntityOutcome = tokio::time::timeout(
+                TEST_WAIT,
+                handle.get_result(WorkflowGetResultOptions::default()),
+            )
+            .await??;
+            Ok(result)
+        },
+    )
+    .await?;
+    ensure!(out.final_outcome == RefreshOutcome::Succeeded);
+    ensure!(out.merges_run == 1);
+    let state = ports.state.lock().expect("lock");
+    ensure!(state.recorded_outcomes.len() == 2);
+    ensure!(state.recorded_outcomes[0].2 == RefreshOutcome::PagesFailed);
+    ensure!(state.recorded_outcomes[1].2 == RefreshOutcome::Succeeded);
+    Ok(())
+}
+
+#[tokio::test]
+async fn merge_first_wait_zero_runs_early_merge_before_slow_page_finishes() -> anyhow::Result<()> {
+    // Kitsu stays blocked until merge_entity_attempt notifies `release_kitsu`, so this
+    // test can only finish if merge_first_wait_seconds == 0 runs early merge before Kitsu completes.
+    let release_kitsu = Arc::new(Notify::new());
     let fake_f3 = FakePorts::default();
     {
         let mut guard = fake_f3.state.lock().expect("lock");
         guard
-            .page_delays
-            .insert(Provider::Kitsu, Duration::from_millis(600));
+            .page_release
+            .insert(Provider::Kitsu, release_kitsu.clone());
+        guard.merge_entered = Some(release_kitsu);
         guard.page_changes.insert(Provider::Kitsu, false);
         guard.pages = EntityPages {
             pages: vec![

@@ -20,7 +20,7 @@ use futures::future::BoxFuture;
 use support::{MockCatalogueState, start_configurable_mock_grpc_server};
 use temporal_workflows::testing::start_local_environment;
 use temporal_workflows::{
-    CatalogueDataPort, CharacterFetchTarget, EntityPages, FetchRequestedSignal,
+    CatalogueDataPort, CharacterFetchTarget, EntityPages, FetchRequestedUpdate,
     MergeAttemptOutcome, MergeEntityOutput, PortError, RefreshCharacterWorkflow,
     RefreshEpisodeWorkflow, RefreshOutcome, RefreshPageOutput, RefreshSettings, RefreshTrigger,
     StartEntityWorkflowsInput, UpdateServicePorts, UpdateServiceWorkerConfig, WorkerQueueSpec,
@@ -581,7 +581,7 @@ async fn temporal_workflow_starter_starts_and_deduplicates_downstream_workflows(
             character_fetch_requests: vec![
                 CharacterFetchTarget {
                     character_id: ch_fetch,
-                    fetch: FetchRequestedSignal {
+                    fetch: FetchRequestedUpdate {
                         providers: vec![Provider::AniList],
                         max_age: Duration::from_secs(60),
                         priority: NonZeroU32::new(3),
@@ -589,7 +589,7 @@ async fn temporal_workflow_starter_starts_and_deduplicates_downstream_workflows(
                 },
                 CharacterFetchTarget {
                     character_id: ch_fetch,
-                    fetch: FetchRequestedSignal {
+                    fetch: FetchRequestedUpdate {
                         providers: vec![Provider::Kitsu, Provider::AniList],
                         max_age: Duration::ZERO,
                         priority: NonZeroU32::new(2),
@@ -628,7 +628,7 @@ async fn temporal_workflow_starter_starts_and_deduplicates_downstream_workflows(
             .start_entity_workflows(StartEntityWorkflowsInput {
                 character_fetch_requests: vec![CharacterFetchTarget {
                     character_id: ch_fetch,
-                    fetch: FetchRequestedSignal {
+                    fetch: FetchRequestedUpdate {
                         providers: Vec::new(),
                         max_age: Duration::ZERO,
                         priority: NonZeroU32::new(9),

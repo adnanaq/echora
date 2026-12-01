@@ -27,7 +27,7 @@ use opentelemetry::global;
 use opentelemetry::metrics::Gauge;
 use prost::Message;
 use temporal_workflows::{
-    CatalogueDataPort, CharacterFetchTarget, EntityPageSummary, EntityPages, FetchRequestedSignal,
+    CatalogueDataPort, CharacterFetchTarget, EntityPageSummary, EntityPages, FetchRequestedUpdate,
     MergeAttemptOutcome, MergeEntityOutput, PortError, REFRESH_TRIGGER_SEARCH_ATTRIBUTE,
     RefreshCharacterWorkflow, RefreshEntityInput, RefreshEpisodeWorkflow, RefreshOutcome,
     RefreshPageOutput, RefreshTrigger, SECONDS_PER_DAY, StartEntityWorkflowsInput,
@@ -823,7 +823,7 @@ enum WorkflowStartAction {
 }
 
 /// Merges two `fetch_requested` payloads targeting the same character into one request.
-fn merge_fetch_requests(existing: &mut FetchRequestedSignal, incoming: FetchRequestedSignal) {
+fn merge_fetch_requests(existing: &mut FetchRequestedUpdate, incoming: FetchRequestedUpdate) {
     if existing.providers.is_empty() || incoming.providers.is_empty() {
         existing.providers.clear();
     } else {
@@ -851,7 +851,7 @@ fn build_deduplicated_actions(input: StartEntityWorkflowsInput) -> Vec<WorkflowS
         episode_needs_merge.insert(episode_id, true);
     }
 
-    let mut character_fetches: BTreeMap<Uuid, FetchRequestedSignal> = BTreeMap::new();
+    let mut character_fetches: BTreeMap<Uuid, FetchRequestedUpdate> = BTreeMap::new();
     for target in input.character_fetch_requests {
         character_fetches
             .entry(target.character_id)

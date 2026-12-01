@@ -797,7 +797,7 @@ pub struct CharacterFetchTarget {
     /// Target known character UUID.
     pub character_id: Uuid,
     /// Fetch request delivered atomically with `USE_EXISTING` update-with-start.
-    pub fetch: FetchRequestedSignal,
+    pub fetch: FetchRequestedUpdate,
 }
 
 /// Input passed to `start_entity_workflows` to launch top-level downstream workflows.
@@ -877,7 +877,7 @@ pub struct RecordRefreshInput {
 /// Update payload requesting specific provider pages (`fetch_requested`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct FetchRequestedSignal {
+pub struct FetchRequestedUpdate {
     /// Providers requested to refresh (empty means all non-dead fetcher-supported source pages).
     #[serde(default)]
     pub providers: Vec<Provider>,

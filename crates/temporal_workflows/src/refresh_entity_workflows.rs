@@ -12,7 +12,7 @@ mod definitions {
         SyncWorkflowContext, WorkflowContext, WorkflowContextView, WorkflowResult,
     };
 
-    use crate::refresh_types::{FetchRequestedSignal, RefreshEntityInput, RefreshEntityOutcome};
+    use crate::refresh_types::{FetchRequestedUpdate, RefreshEntityInput, RefreshEntityOutcome};
     use crate::refresh_workflow::{
         EntityRefreshWorkflowState, RefreshCoreState, run_entity_refresh, validate_fetch_request,
     };
@@ -55,7 +55,7 @@ mod definitions {
         pub fn validate_fetch_requested(
             &self,
             _ctx: &WorkflowContextView,
-            request: &FetchRequestedSignal,
+            request: &FetchRequestedUpdate,
         ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             validate_fetch_request(request)
         }
@@ -65,7 +65,7 @@ mod definitions {
         pub fn fetch_requested(
             &mut self,
             _ctx: &mut SyncWorkflowContext<Self>,
-            request: FetchRequestedSignal,
+            request: FetchRequestedUpdate,
         ) {
             self.core.apply_fetch_requested(request);
         }
@@ -135,7 +135,7 @@ mod definitions {
         pub fn validate_fetch_requested(
             &self,
             _ctx: &WorkflowContextView,
-            request: &FetchRequestedSignal,
+            request: &FetchRequestedUpdate,
         ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             validate_fetch_request(request)
         }
@@ -145,7 +145,7 @@ mod definitions {
         pub fn fetch_requested(
             &mut self,
             _ctx: &mut SyncWorkflowContext<Self>,
-            request: FetchRequestedSignal,
+            request: FetchRequestedUpdate,
         ) {
             self.core.apply_fetch_requested(request);
         }
