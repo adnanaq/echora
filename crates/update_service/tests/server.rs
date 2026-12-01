@@ -9,10 +9,30 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, bail, ensure};
 use support::{complete_refresh_workflow, find_free_port, start_mock_grpc_server};
 use temporal_workflows::testing::start_local_environment;
+use temporalio_sdk::testing::{LocalServer, WorkflowEnvironment};
 use uuid::Uuid;
 
 const PROCESS_WAIT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+const MAX_PORT_BIND_ATTEMPTS: usize = 3;
+
+/// Starts a local Temporal dev server on an ephemeral port, retrying if another parallel
+/// test grabs the chosen port before Temporal binds it.
+async fn start_local_environment_on_free_port()
+-> anyhow::Result<(WorkflowEnvironment<LocalServer>, String)> {
+    let mut last_error = None;
+    for _ in 0..MAX_PORT_BIND_ATTEMPTS {
+        let port = find_free_port()?;
+        match start_local_environment(Some(port)).await {
+            Ok(environment) => return Ok((environment, format!("127.0.0.1:{port}"))),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(anyhow::anyhow!(
+        "failed to start local Temporal dev server after {MAX_PORT_BIND_ATTEMPTS} attempts: \
+         {last_error:?}"
+    ))
+}
 
 struct WorkerProcess {
     child: Child,
@@ -28,9 +48,17 @@ impl Drop for WorkerProcess {
 }
 
 fn start_worker_process(extra_vars: &[(&str, &str)]) -> anyhow::Result<WorkerProcess> {
+    start_update_service_process(&[], extra_vars)
+}
+
+fn start_update_service_process(
+    args: &[&str],
+    extra_vars: &[(&str, &str)],
+) -> anyhow::Result<WorkerProcess> {
     let missing_config_file = Path::new(env!("CARGO_TARGET_TMPDIR")).join("missing-temporal.toml");
     let mut command = Command::new(env!("CARGO_BIN_EXE_update_service"));
     command
+        .args(args)
         .env_clear()
         .env("TEMPORAL_CONFIG_FILE", missing_config_file)
         .env("OTEL_ENABLED", "false")
@@ -80,10 +108,8 @@ fn send_signal(worker: &Child, signal_name: &str) -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn update_service_each_shutdown_signal_drains_workers_and_exits_zero() -> anyhow::Result<()> {
-    let port = find_free_port()?;
-    let environment = start_local_environment(Some(port)).await?;
+    let (environment, address) = start_local_environment_on_free_port().await?;
     let grpc_endpoint = start_mock_grpc_server().await?;
-    let address = format!("127.0.0.1:{port}");
     for signal_name in ["TERM", "INT"] {
         let mut worker = start_worker_process(&[
             ("TEMPORAL_ADDRESS", address.as_str()),
@@ -125,6 +151,37 @@ async fn update_service_invalid_versioning_setting_exits_nonzero() -> anyhow::Re
     ensure!(!exit_status.success());
     ensure!(
         stderr_text.contains("WORKER_VERSIONING_ENABLED"),
+        "{stderr_text}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn update_service_configure_queues_subcommand_applies_limits_and_exits_zero()
+-> anyhow::Result<()> {
+    let (environment, address) = start_local_environment_on_free_port().await?;
+    let mut process = start_update_service_process(
+        &["configure-queues"],
+        &[("TEMPORAL_ADDRESS", address.as_str())],
+    )?;
+    let exit_status = wait_for_exit(&mut process.child).await?;
+    let stderr_text = read_stderr(&mut process.child)?;
+    ensure!(
+        exit_status.success(),
+        "configure-queues exit {exit_status}: {stderr_text}"
+    );
+    environment.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn update_service_unknown_cli_arg_exits_nonzero() -> anyhow::Result<()> {
+    let mut process = start_update_service_process(&["unknown-subcommand"], &[])?;
+    let exit_status = wait_for_exit(&mut process.child).await?;
+    let stderr_text = read_stderr(&mut process.child)?;
+    ensure!(!exit_status.success());
+    ensure!(
+        stderr_text.contains("usage: update_service [configure-queues]"),
         "{stderr_text}"
     );
     Ok(())

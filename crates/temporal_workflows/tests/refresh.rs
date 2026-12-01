@@ -10,7 +10,7 @@ use std::any::Any;
 use std::collections::BTreeMap;
 use std::error::Error as _;
 use std::future::Future;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::str::FromStr as _;
 use std::sync::{Arc, Mutex, Once};
 use std::time::{Duration, SystemTime};
@@ -20,19 +20,21 @@ use echora_domain::{EntityType, PageKey, Provider};
 use futures::future::{BoxFuture, join_all};
 use temporal_workflows::testing::start_local_environment;
 use temporal_workflows::{
-    CatalogueDataPort, CharacterFetchTarget, EntityPageSummary, EntityPages, FetchRequestedUpdate,
+    CatalogueDataPort, CharacterFetchTarget, DEFAULT_ANIDB_DAILY_BUDGET,
+    DEFAULT_BROWSER_ACTIVITY_SLOTS, EntityPageSummary, EntityPages, FetchRequestedUpdate,
     MAX_ABORTED_RETRIES_PER_ATTEMPT, MAX_PAGE_RETRY_BACKOFF_HOURS, MergeAttemptOutcome,
-    MergeEntityOutput, PortError, ProviderActivities, RefreshAnimeInput, RefreshAnimeOutcome,
-    RefreshAnimeWorkflow, RefreshCharacterWorkflow, RefreshEntityInput, RefreshEntityOutcome,
-    RefreshEpisodeWorkflow, RefreshOutcome, RefreshPageInput, RefreshPageOutput, RefreshSettings,
-    RefreshTrigger, StartEntityWorkflowsInput, UPDATE_SERVICE_TASK_QUEUE, UpdateServiceActivities,
-    UpdateServicePorts, UpdateServiceWorkerConfig, WorkerQueueSpec, WorkflowStarterPort,
-    WriteSynopsisWorkflow, build_priority, build_refresh_anime_workflow_id,
-    build_refresh_character_workflow_id, build_refresh_entity_workflow_id,
-    build_refresh_episode_workflow_id, build_update_service_worker_options, build_worker_options,
-    build_write_synopsis_workflow_id, compute_page_backoff_seconds, encode_workflow_input,
-    find_providers_without_page_fetcher, has_page_fetcher, is_page_due, matches_fetch_request,
-    merge_priority, select_pages_to_refresh,
+    MergeEntityOutput, PAGE_FETCH_PROVIDERS, PortError, ProviderActivities, RefreshAnimeInput,
+    RefreshAnimeOutcome, RefreshAnimeWorkflow, RefreshCharacterWorkflow, RefreshEntityInput,
+    RefreshEntityOutcome, RefreshEpisodeWorkflow, RefreshOutcome, RefreshPageInput,
+    RefreshPageOutput, RefreshSettings, RefreshTrigger, StartEntityWorkflowsInput,
+    UPDATE_SERVICE_TASK_QUEUE, UpdateServiceActivities, UpdateServicePorts,
+    UpdateServiceWorkerConfig, WorkerQueueSpec, WorkflowStarterPort, WriteSynopsisWorkflow,
+    build_priority, build_refresh_anime_workflow_id, build_refresh_character_workflow_id,
+    build_refresh_entity_workflow_id, build_refresh_episode_workflow_id,
+    build_update_service_worker_options, build_worker_options, build_write_synopsis_workflow_id,
+    compute_page_backoff_seconds, encode_workflow_input, find_providers_without_page_fetcher,
+    has_page_fetcher, is_page_due, matches_fetch_request, merge_priority,
+    resolve_provider_worker_policy, select_pages_to_refresh,
 };
 use temporalio_client::{
     Client, NamespacedClient as _, WorkflowCancelOptions, WorkflowDescribeOptions,
@@ -438,6 +440,7 @@ where
         graceful_shutdown_period: Some(Duration::from_secs(2)),
         ports: ports.clone(),
         refresh_settings,
+        anidb_daily_budget: DEFAULT_ANIDB_DAILY_BUDGET,
     };
 
     let mut workers = Vec::with_capacity(1 + providers.len());
@@ -517,6 +520,7 @@ fn scheduling_helpers_compute_backoff_priority_and_parse_slugs() {
     let remerge_priority = build_priority(None, RefreshTrigger::Remerge);
     assert_eq!(remerge_priority.priority_key, Some(4));
     assert_eq!(remerge_priority.fairness_key.as_deref(), Some("remerge"));
+    assert_eq!(remerge_priority.fairness_weight, None);
 
     for provider in Provider::ALL {
         assert_eq!(Provider::from_str(provider.as_str()).ok(), Some(provider));
@@ -576,6 +580,99 @@ fn scheduling_helpers_compute_backoff_priority_and_parse_slugs() {
         RefreshTrigger::Seed.child_fanout_priority(NonZeroU32::new(3)),
         NonZeroU32::new(3)
     );
+}
+
+#[test]
+fn priority_ordering_and_fairness_weights_match_trigger_tiers() {
+    // Priority ordering: User < Episode == Review < Fanout == Sweep == Seed < Remerge.
+    assert!(
+        build_priority(None, RefreshTrigger::User).priority_key
+            < build_priority(None, RefreshTrigger::Episode).priority_key
+    );
+    assert_eq!(
+        build_priority(None, RefreshTrigger::Episode).priority_key,
+        build_priority(None, RefreshTrigger::Review).priority_key
+    );
+    assert!(
+        build_priority(None, RefreshTrigger::Review).priority_key
+            < build_priority(None, RefreshTrigger::Sweep).priority_key
+    );
+    assert!(
+        build_priority(None, RefreshTrigger::Sweep).priority_key
+            < build_priority(None, RefreshTrigger::Remerge).priority_key
+    );
+    for trigger in RefreshTrigger::ALL {
+        let built = build_priority(None, trigger);
+        assert_eq!(built.fairness_key.as_deref(), Some(trigger.as_str()));
+        if built.priority_key == Some(3) {
+            assert_eq!(built.fairness_weight, Some(1.0));
+        } else {
+            assert_eq!(built.fairness_weight, None);
+        }
+    }
+}
+
+#[test]
+fn provider_worker_policies_wire_fallback_rps_and_browser_activity_caps() {
+    let config = UpdateServiceWorkerConfig {
+        deployment_version: build_deployment("policy"),
+        versioning_behavior: None,
+        graceful_shutdown_period: None,
+        ports: UpdateServicePorts::noop(),
+        refresh_settings: RefreshSettings::default(),
+        anidb_daily_budget: DEFAULT_ANIDB_DAILY_BUDGET,
+    };
+    let update_opts = build_update_service_worker_options(WorkerQueueSpec::UpdateService, &config)
+        .expect("update-service worker options");
+    assert!(update_opts.max_task_queue_activities_per_second.is_none());
+
+    for provider in Provider::ALL {
+        let policy = resolve_provider_worker_policy(provider, DEFAULT_ANIDB_DAILY_BUDGET);
+        assert!(policy.queue_rps_limit.is_finite() && policy.queue_rps_limit > 0.0);
+        assert_ne!(policy.rate_limit_reason, "");
+    }
+    let doubled_anidb = resolve_provider_worker_policy(
+        Provider::AniDb,
+        NonZeroU32::new(300).expect("non-zero budget"),
+    );
+    let default_anidb = resolve_provider_worker_policy(Provider::AniDb, DEFAULT_ANIDB_DAILY_BUDGET);
+    assert!((doubled_anidb.queue_rps_limit - 2.0 * default_anidb.queue_rps_limit).abs() < 1e-12);
+    assert_eq!(
+        default_anidb.max_concurrent_activities,
+        NonZeroUsize::new(1)
+    );
+
+    for provider in PAGE_FETCH_PROVIDERS {
+        let expected_policy = resolve_provider_worker_policy(provider, DEFAULT_ANIDB_DAILY_BUDGET);
+        let provider_opts =
+            build_update_service_worker_options(WorkerQueueSpec::Provider(provider), &config)
+                .expect("provider worker options");
+        assert_eq!(
+            provider_opts.max_task_queue_activities_per_second,
+            Some(expected_policy.queue_rps_limit)
+        );
+        let temporalio_sdk::runtime::worker_tuner::WorkerTuner::TunerHolder(holder) =
+            provider_opts.tuner
+        else {
+            panic!("expected TunerHolder for {provider:?}");
+        };
+        let expected_slots = expected_policy
+            .max_concurrent_activities
+            .map_or(100, NonZeroUsize::get);
+        assert!(
+            format!("{:?}", holder.activity_task_slot_supplier)
+                .contains(&format!("num_slots: {expected_slots}")),
+            "unexpected activity slot supplier for {provider:?}: {:?}",
+            holder.activity_task_slot_supplier
+        );
+    }
+    for browser_provider in [Provider::Mal, Provider::AnimePlanet, Provider::AniSearch] {
+        assert_eq!(
+            resolve_provider_worker_policy(browser_provider, DEFAULT_ANIDB_DAILY_BUDGET)
+                .max_concurrent_activities,
+            Some(DEFAULT_BROWSER_ACTIVITY_SLOTS)
+        );
+    }
 }
 
 #[test]
@@ -676,11 +773,13 @@ fn scheduling_helpers_format_errors_worker_options_and_workflow_ids() {
         graceful_shutdown_period: None,
         ports: noop_ports,
         refresh_settings: RefreshSettings::default(),
+        anidb_daily_budget: DEFAULT_ANIDB_DAILY_BUDGET,
     };
     let agent_opts =
         build_update_service_worker_options(WorkerQueueSpec::AgentService, &agent_config)
             .expect("agent worker options");
     assert_eq!(agent_opts.task_queue, "agent-service");
+    assert!(agent_opts.max_task_queue_activities_per_second.is_none());
 
     let sample_id = Uuid::nil();
     assert_eq!(

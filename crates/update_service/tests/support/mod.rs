@@ -80,6 +80,8 @@ pub struct MockCatalogueState {
     pub saved_merge_versions: Vec<i32>,
     pub stored_pages: Vec<StoredPage>,
     pub recorded: Vec<(i32, String, i32)>,
+    pub fetch_page_calls: usize,
+    pub merge_calls: usize,
 }
 
 impl Default for MockCatalogueState {
@@ -108,6 +110,8 @@ impl Default for MockCatalogueState {
             saved_merge_versions: Vec::new(),
             stored_pages: Vec::new(),
             recorded: Vec::new(),
+            fetch_page_calls: 0,
+            merge_calls: 0,
         }
     }
 }
@@ -440,7 +444,8 @@ impl EnrichmentService for ConfigurableCatalogueMock {
         _request: Request<FetchPageRequest>,
     ) -> Result<Response<FetchPageResponse>, Status> {
         let (fail_transient, fail_blocked, empty_fetch_page) = {
-            let guard = self.state.lock().expect("lock");
+            let mut guard = self.state.lock().expect("lock");
+            guard.fetch_page_calls += 1;
             (
                 guard.fail_fetch_page_transient,
                 guard.fail_fetch_page_blocked,
@@ -484,9 +489,12 @@ impl EnrichmentService for ConfigurableCatalogueMock {
         &self,
         _request: Request<MergeAnimeRequest>,
     ) -> Result<Response<MergeAnimeResponse>, Status> {
-        if self.state.lock().expect("lock").fail_enrichment_invalid {
+        let mut guard = self.state.lock().expect("lock");
+        guard.merge_calls += 1;
+        if guard.fail_enrichment_invalid {
             return Err(Status::invalid_argument("bad merge"));
         }
+        drop(guard);
         Ok(Response::new(MergeAnimeResponse {
             anime: None,
             episodes: Vec::new(),
@@ -523,6 +531,7 @@ impl EnrichmentService for ConfigurableCatalogueMock {
         request: Request<MergeEpisodeRequest>,
     ) -> Result<Response<MergeEpisodeResponse>, Status> {
         let mut guard = self.state.lock().expect("lock");
+        guard.merge_calls += 1;
         if guard.fail_enrichment_invalid {
             return Err(Status::invalid_argument("bad episode merge"));
         }
@@ -547,9 +556,12 @@ impl EnrichmentService for ConfigurableCatalogueMock {
         &self,
         _request: Request<MergeCharacterRequest>,
     ) -> Result<Response<MergeCharacterResponse>, Status> {
-        if self.state.lock().expect("lock").fail_enrichment_invalid {
+        let mut guard = self.state.lock().expect("lock");
+        guard.merge_calls += 1;
+        if guard.fail_enrichment_invalid {
             return Err(Status::invalid_argument("bad character merge"));
         }
+        drop(guard);
         Ok(Response::new(MergeCharacterResponse {
             character: None,
             page_sources: vec![PageSource {

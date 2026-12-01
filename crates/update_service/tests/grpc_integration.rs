@@ -20,13 +20,13 @@ use futures::future::BoxFuture;
 use support::{MockCatalogueState, start_configurable_mock_grpc_server};
 use temporal_workflows::testing::start_local_environment;
 use temporal_workflows::{
-    CatalogueDataPort, CharacterFetchTarget, EntityPages, FetchRequestedUpdate,
-    MergeAttemptOutcome, MergeEntityOutput, PortError, RefreshCharacterWorkflow,
-    RefreshEpisodeWorkflow, RefreshOutcome, RefreshPageOutput, RefreshSettings, RefreshTrigger,
-    StartEntityWorkflowsInput, UpdateServicePorts, UpdateServiceWorkerConfig, WorkerQueueSpec,
-    WorkflowStarterPort, WriteSynopsisWorkflow, build_refresh_character_workflow_id,
-    build_refresh_episode_workflow_id, build_update_service_worker_options,
-    build_write_synopsis_workflow_id,
+    CatalogueDataPort, CharacterFetchTarget, DEFAULT_ANIDB_DAILY_BUDGET, EntityPages,
+    FetchRequestedUpdate, MergeAttemptOutcome, MergeEntityOutput, PortError,
+    RefreshCharacterWorkflow, RefreshEpisodeWorkflow, RefreshOutcome, RefreshPageOutput,
+    RefreshSettings, RefreshTrigger, StartEntityWorkflowsInput, UpdateServicePorts,
+    UpdateServiceWorkerConfig, WorkerQueueSpec, WorkflowStarterPort, WriteSynopsisWorkflow,
+    build_refresh_character_workflow_id, build_refresh_episode_workflow_id,
+    build_update_service_worker_options, build_write_synopsis_workflow_id,
 };
 use temporalio_client::errors::{
     WorkflowStartError, WorkflowUpdateError, WorkflowUpdateWithStartError,
@@ -534,6 +534,52 @@ async fn fetch_run_id<W: temporalio_common::HasWorkflowDefinition>(
 }
 
 #[tokio::test]
+async fn grpc_catalogue_adapter_routes_split_fetch_and_merge_endpoints() -> anyhow::Result<()> {
+    let pg_state = Arc::new(Mutex::new(MockCatalogueState::default()));
+    let fetch_state = Arc::new(Mutex::new(MockCatalogueState::default()));
+    let merge_state = Arc::new(Mutex::new(MockCatalogueState::default()));
+
+    let pg_url = start_configurable_mock_grpc_server(pg_state.clone()).await?;
+    let fetch_url = start_configurable_mock_grpc_server(fetch_state.clone()).await?;
+    let merge_url = start_configurable_mock_grpc_server(merge_state.clone()).await?;
+
+    let adapter = GrpcCatalogueAdapter::with_split_enrichment(
+        build_postgres_client(Channel::from_shared(pg_url)?.connect().await?),
+        build_enrichment_client(Channel::from_shared(fetch_url)?.connect().await?),
+        build_enrichment_client(Channel::from_shared(merge_url)?.connect().await?),
+    );
+
+    let page_key = PageKey::new(Provider::Mal, EntityType::Anime, "1").expect("valid key");
+    let page_out = adapter
+        .fetch_and_store_page(page_key, Duration::ZERO)
+        .await?;
+    assert!(page_out.has_changed);
+
+    for entity_type in [
+        EntityType::Anime,
+        EntityType::Episode,
+        EntityType::Character,
+    ] {
+        let merge_out = adapter
+            .merge_entity_attempt(entity_type, Uuid::now_v7(), 1)
+            .await?;
+        assert!(matches!(merge_out, MergeAttemptOutcome::Saved(_)));
+    }
+
+    let fetch_guard = fetch_state.lock().expect("lock fetch state");
+    assert_eq!(fetch_guard.fetch_page_calls, 1);
+    assert_eq!(fetch_guard.merge_calls, 0);
+    drop(fetch_guard);
+
+    let merge_guard = merge_state.lock().expect("lock merge state");
+    assert_eq!(merge_guard.fetch_page_calls, 0);
+    assert_eq!(merge_guard.merge_calls, 3);
+    drop(merge_guard);
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn temporal_workflow_starter_starts_and_deduplicates_downstream_workflows()
 -> anyhow::Result<()> {
     let environment = start_local_environment(None).await?;
@@ -555,6 +601,7 @@ async fn temporal_workflow_starter_starts_and_deduplicates_downstream_workflows(
         graceful_shutdown_period: None,
         ports,
         refresh_settings: RefreshSettings::default(),
+        anidb_daily_budget: DEFAULT_ANIDB_DAILY_BUDGET,
     };
     let mut worker = Worker::new(
         &runtime,

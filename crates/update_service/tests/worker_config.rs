@@ -3,6 +3,7 @@
 mod support;
 
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 use std::time::Duration;
 
 use anyhow::{Context as _, ensure};
@@ -11,20 +12,23 @@ use echora_domain::{EntityType, Provider};
 use support::{complete_refresh_workflow, find_free_port, start_mock_grpc_server};
 use temporal_workflows::testing::start_local_environment;
 use temporal_workflows::{
-    DEFAULT_TEMPORAL_NAMESPACE, PAGE_FETCH_PROVIDERS, REFRESH_TRIGGER_SEARCH_ATTRIBUTE,
-    UpdateServicePorts, WorkerQueueSpec, has_page_fetcher,
+    DEFAULT_ANIDB_DAILY_BUDGET, DEFAULT_TEMPORAL_NAMESPACE, PAGE_FETCH_PROVIDERS,
+    REFRESH_TRIGGER_SEARCH_ATTRIBUTE, UpdateServicePorts, WorkerQueueSpec, has_page_fetcher,
+    resolve_provider_worker_policy,
 };
 use temporalio_client::tonic::Request;
 use temporalio_client::{Client, ClientOptions};
-use temporalio_common::protos::temporal::api::enums::v1::IndexedValueType;
+use temporalio_common::protos::temporal::api::enums::v1::{IndexedValueType, TaskQueueType};
 use temporalio_common::protos::temporal::api::operatorservice::v1::{
     AddSearchAttributesRequest, ListSearchAttributesRequest,
 };
+use temporalio_common::protos::temporal::api::taskqueue::v1::TaskQueue;
+use temporalio_common::protos::temporal::api::workflowservice::v1::DescribeTaskQueueRequest;
 use temporalio_common::worker::VersioningBehavior;
 use temporalio_sdk::testing::{LocalServer, LocalWorkflowEnvironmentOptions, WorkflowEnvironment};
 use update_service::{
     UpdateServiceSettings, build_all_worker_options, build_runtime_options,
-    list_worker_queue_specs, run_workers,
+    configure_provider_queues_with_client, list_worker_queue_specs, run_workers,
 };
 use uuid::Uuid;
 
@@ -121,9 +125,18 @@ fn settings_from_vars_no_vars_uses_defaults() -> anyhow::Result<()> {
         settings.enrichment_service_address.as_str(),
         "http://localhost:8002/"
     );
+    assert_eq!(
+        settings.enrichment_fetch_service_address.as_str(),
+        "http://localhost:8002/"
+    );
+    assert_eq!(
+        settings.enrichment_merge_service_address.as_str(),
+        "http://localhost:8002/"
+    );
     assert_eq!(settings.refresh_after_days, 7);
     assert_eq!(settings.merge_version, 1);
     assert_eq!(settings.merge_first_wait_minutes, 10);
+    assert_eq!(settings.anidb_daily_budget, DEFAULT_ANIDB_DAILY_BUDGET);
     assert_eq!(settings.graceful_shutdown_period, Duration::from_secs(20));
     Ok(())
 }
@@ -135,9 +148,15 @@ fn settings_from_vars_overrides_replace_defaults() -> anyhow::Result<()> {
         ("TEMPORAL_NAMESPACE", "echora"),
         ("POSTGRES_SERVICE_ADDRESS", "postgres-service:8004"),
         ("ENRICHMENT_SERVICE_ADDRESS", "https://enrichment:8002"),
+        ("ENRICHMENT_FETCH_SERVICE_ADDRESS", "enrichment-fetch:8002"),
+        (
+            "ENRICHMENT_MERGE_SERVICE_ADDRESS",
+            "https://enrichment-merge:8002",
+        ),
         ("REFRESH_AFTER_DAYS", "14"),
         ("MERGE_VERSION", "3"),
         ("MERGE_FIRST_WAIT_MINUTES", "5"),
+        ("ANIDB_DAILY_BUDGET", "120"),
         ("WORKER_GRACEFUL_SHUTDOWN_SECONDS", "25"),
         ("WORKER_DEPLOYMENT_NAME", "custom-worker"),
         ("WORKER_BUILD_ID", "build-42"),
@@ -153,9 +172,18 @@ fn settings_from_vars_overrides_replace_defaults() -> anyhow::Result<()> {
         settings.enrichment_service_address.as_str(),
         "https://enrichment:8002/"
     );
+    assert_eq!(
+        settings.enrichment_fetch_service_address.as_str(),
+        "http://enrichment-fetch:8002/"
+    );
+    assert_eq!(
+        settings.enrichment_merge_service_address.as_str(),
+        "https://enrichment-merge:8002/"
+    );
     assert_eq!(settings.refresh_after_days, 14);
     assert_eq!(settings.merge_version, 3);
     assert_eq!(settings.merge_first_wait_minutes, 5);
+    assert_eq!(settings.anidb_daily_budget.get(), 120);
     assert_eq!(settings.graceful_shutdown_period, Duration::from_secs(25));
     assert_eq!(settings.deployment_version.deployment_name, "custom-worker");
     assert_eq!(settings.deployment_version.build_id, "build-42");
@@ -226,9 +254,12 @@ fn settings_from_vars_invalid_address_fails() {
         ("POSTGRES_SERVICE_ADDRESS", "postgres:8004/path"),
         ("POSTGRES_SERVICE_ADDRESS", "http://[::1"),
         ("ENRICHMENT_SERVICE_ADDRESS", "ftp://enrichment:8002"),
+        ("ENRICHMENT_FETCH_SERVICE_ADDRESS", "fetch:8002/path"),
+        ("ENRICHMENT_MERGE_SERVICE_ADDRESS", "ftp://merge:8002"),
         ("REFRESH_AFTER_DAYS", "0"),
         ("MERGE_VERSION", "-1"),
         ("MERGE_FIRST_WAIT_MINUTES", "abc"),
+        ("ANIDB_DAILY_BUDGET", "0"),
         ("WORKER_GRACEFUL_SHUTDOWN_SECONDS", "-5"),
     ] {
         let settings_error = load_settings_error(&[(var, bad_value)]);
@@ -627,5 +658,71 @@ async fn run_workers_shutdown_during_startup_returns_promptly() -> anyhow::Resul
     .context("startup ignored shutdown while Temporal did not answer")?;
     run_outcome?;
     held_connections.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn configure_provider_queues_applies_rate_limits_and_updates_idempotently()
+-> anyhow::Result<()> {
+    let environment = start_local_environment(None).await?;
+    let client = environment.client().clone();
+
+    let custom_budget = NonZeroU32::new(200).context("non-zero budget")?;
+    let first_pass =
+        configure_provider_queues_with_client(&client, DEFAULT_TEMPORAL_NAMESPACE, custom_budget)
+            .await?;
+    assert_eq!(first_pass.len(), PAGE_FETCH_PROVIDERS.len());
+
+    let second_pass = configure_provider_queues_with_client(
+        &client,
+        DEFAULT_TEMPORAL_NAMESPACE,
+        DEFAULT_ANIDB_DAILY_BUDGET,
+    )
+    .await?;
+    assert_eq!(second_pass.len(), PAGE_FETCH_PROVIDERS.len());
+
+    let mut workflow_service = client.connection().workflow_service();
+    for entry in &second_pass {
+        let expected = resolve_provider_worker_policy(entry.provider, DEFAULT_ANIDB_DAILY_BUDGET);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "comparing against Temporal RateLimit f32 proto"
+        )]
+        let expected_rps = expected.queue_rps_limit as f32;
+        assert!(
+            (entry.queue_rps_limit - expected_rps).abs() < 1e-6,
+            "mismatch on {}: got {}, expected {}",
+            entry.task_queue,
+            entry.queue_rps_limit,
+            expected_rps
+        );
+
+        let described = workflow_service
+            .describe_task_queue(Request::new(DescribeTaskQueueRequest {
+                namespace: DEFAULT_TEMPORAL_NAMESPACE.to_owned(),
+                task_queue: Some(TaskQueue {
+                    name: entry.task_queue.to_owned(),
+                    ..TaskQueue::default()
+                }),
+                task_queue_type: i32::from(TaskQueueType::Activity),
+                report_config: true,
+                ..DescribeTaskQueueRequest::default()
+            }))
+            .await?
+            .into_inner();
+        let stored_rps = described
+            .config
+            .and_then(|cfg| cfg.queue_rate_limit)
+            .and_then(|limit_cfg| limit_cfg.rate_limit)
+            .map(|limit| limit.requests_per_second)
+            .context("DescribeTaskQueue must report stored queue_rate_limit")?;
+        assert!(
+            (stored_rps - expected_rps).abs() < 1e-6,
+            "stored rate limit mismatch on {}: got {stored_rps}, expected {expected_rps}",
+            entry.task_queue
+        );
+    }
+
+    environment.shutdown().await?;
     Ok(())
 }
