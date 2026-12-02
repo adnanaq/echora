@@ -1,0 +1,47 @@
+# Temporal dynamic configuration for Echora Update Service queues.
+#
+# - Enables task queue fairness balancing across triggers within each priority key.
+# - Pins every provider-<name> queue to 1 read and 1 write partition so priority
+#   and fairness ordering are exact (Temporal defaults to 4 partitions).
+# - Omits a namespace constraint so both production (`echora`) and development
+#   (`echora-dev`) namespaces receive single-partition ordering on provider queues
+#   while `update-service` and `agent-service` keep Temporal's default partitions.
+
+matching.enableFairness:
+  - value: true
+
+matching.numTaskqueueReadPartitions:
+  - constraints: { taskQueueName: "provider-anidb" }
+    value: 1
+  - constraints: { taskQueueName: "provider-anilist" }
+    value: 1
+  - constraints: { taskQueueName: "provider-anime_planet" }
+    value: 1
+  - constraints: { taskQueueName: "provider-animeschedule" }
+    value: 1
+  - constraints: { taskQueueName: "provider-anisearch" }
+    value: 1
+  - constraints: { taskQueueName: "provider-kitsu" }
+    value: 1
+  - constraints: { taskQueueName: "provider-mal" }
+    value: 1
+  - constraints: { taskQueueName: "provider-syoboi" }
+    value: 1
+
+matching.numTaskqueueWritePartitions:
+  - constraints: { taskQueueName: "provider-anidb" }
+    value: 1
+  - constraints: { taskQueueName: "provider-anilist" }
+    value: 1
+  - constraints: { taskQueueName: "provider-anime_planet" }
+    value: 1
+  - constraints: { taskQueueName: "provider-animeschedule" }
+    value: 1
+  - constraints: { taskQueueName: "provider-anisearch" }
+    value: 1
+  - constraints: { taskQueueName: "provider-kitsu" }
+    value: 1
+  - constraints: { taskQueueName: "provider-mal" }
+    value: 1
+  - constraints: { taskQueueName: "provider-syoboi" }
+    value: 1

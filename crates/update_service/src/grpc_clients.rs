@@ -78,7 +78,7 @@ const MAX_CONCURRENT_WORKFLOW_STARTS: usize = 16;
 ///
 /// Python's `timedelta` overflows above `999_999_999` days (~`8.64e13` seconds); clamping cache
 /// `max_age` at 100 years prevents `FetchPage` `INVALID_ARGUMENT` overflows on huge durations.
-const MAX_PROTO_DURATION_SECONDS: u64 = 100 * 365 * 86_400;
+const MAX_PROTO_DURATION_SECONDS: u64 = 100 * 365 * (SECONDS_PER_DAY as u64);
 
 /// Builds a `PostgresServiceClient` configured with gzip compression and 64 MiB limits.
 ///
@@ -262,20 +262,55 @@ fn map_workflow_update_error(err: WorkflowUpdateError) -> PortError {
 }
 
 /// gRPC-backed [`CatalogueDataPort`] talking to `postgres_service` and `enrichment_service`.
+///
+/// Supports either one shared Enrichment endpoint ([`Self::new`]) or separate fetch and merge
+/// endpoints ([`Self::with_split_enrichment`]) so single-process fetch pacing stays isolated
+/// from horizontally scaled merge deployments.
 #[derive(Clone)]
 pub struct GrpcCatalogueAdapter {
     postgres: PostgresServiceClient<Channel>,
-    enrichment: EnrichmentServiceClient<Channel>,
+    fetch_enrichment: EnrichmentServiceClient<Channel>,
+    merge_enrichment: EnrichmentServiceClient<Channel>,
     max_message_bytes_seen: Arc<AtomicU64>,
     max_message_gauge: Gauge<u64>,
 }
 
 impl GrpcCatalogueAdapter {
-    /// Creates an adapter from pre-configured `postgres` and `enrichment` gRPC clients.
+    /// Creates an adapter using one shared `enrichment` client for both fetches and merges.
     #[must_use]
     pub fn new(
         postgres: PostgresServiceClient<Channel>,
         enrichment: EnrichmentServiceClient<Channel>,
+    ) -> Self {
+        Self::with_split_enrichment(postgres, enrichment.clone(), enrichment)
+    }
+
+    /// Creates an adapter with independent `fetch_enrichment` and `merge_enrichment` clients.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # use tonic::transport::Channel;
+    /// # use update_service::{
+    /// #     GrpcCatalogueAdapter, build_enrichment_client, build_postgres_client,
+    /// # };
+    /// # async fn example() -> Result<(), tonic::transport::Error> {
+    /// let postgres_channel = Channel::from_static("http://localhost:8004").connect_lazy();
+    /// let fetch_channel = Channel::from_static("http://enrichment-fetch:8002").connect_lazy();
+    /// let merge_channel = Channel::from_static("http://enrichment-merge:8002").connect_lazy();
+    /// let _adapter = GrpcCatalogueAdapter::with_split_enrichment(
+    ///     build_postgres_client(postgres_channel),
+    ///     build_enrichment_client(fetch_channel),
+    ///     build_enrichment_client(merge_channel),
+    /// );
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn with_split_enrichment(
+        postgres: PostgresServiceClient<Channel>,
+        fetch_enrichment: EnrichmentServiceClient<Channel>,
+        merge_enrichment: EnrichmentServiceClient<Channel>,
     ) -> Self {
         let meter = global::meter("update-service");
         let max_message_gauge = meter
@@ -284,7 +319,8 @@ impl GrpcCatalogueAdapter {
             .build();
         Self {
             postgres,
-            enrichment,
+            fetch_enrichment,
+            merge_enrichment,
             max_message_bytes_seen: Arc::new(AtomicU64::new(0)),
             max_message_gauge,
         }
@@ -556,7 +592,7 @@ impl CatalogueDataPort for GrpcCatalogueAdapter {
         page_key: PageKey,
         max_age: Duration,
     ) -> BoxFuture<'_, Result<RefreshPageOutput, PortError>> {
-        let mut enrichment = self.enrichment.clone();
+        let mut enrichment = self.fetch_enrichment.clone();
         let mut postgres = self.postgres.clone();
         let adapter = self.clone();
         Box::pin(async move {
@@ -622,7 +658,7 @@ impl CatalogueDataPort for GrpcCatalogueAdapter {
         merge_version: i32,
     ) -> BoxFuture<'_, Result<MergeAttemptOutcome, PortError>> {
         let postgres = self.postgres.clone();
-        let enrichment = self.enrichment.clone();
+        let enrichment = self.merge_enrichment.clone();
         let adapter = self.clone();
         Box::pin(async move {
             match entity_type {

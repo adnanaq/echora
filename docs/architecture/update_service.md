@@ -211,9 +211,9 @@ Only an entity's own refresh workflow merges and saves it. Temporal allows at mo
 
 ### Provider rate limits
 
-> **Linear:** ECHO-113
+> **Linear:** ~~ECHO-113~~
 
-Every provider has its own Temporal task queue for `refresh_page`, and each queue has a rate limit on activities per second, set on the queue itself with `temporal task-queue config set --queue-rps-limit` (see [[temporal_infrastructure#Rate limits|Temporal Infrastructure]]). Temporal enforces that limit on the server, across every worker polling the queue, so adding workers never raises a provider's request rate. A limit set on the queue takes precedence over the workers' own `max_task_queue_activities_per_second`, so differently configured workers cannot fight over it.
+Every provider has its own Temporal task queue for `refresh_page`, and each queue has a rate limit on activities per second, applied on the queue itself via Temporal's `UpdateTaskQueueConfig` RPC by running the one-shot `update_service configure-queues` command during deployment (using the same server API as `temporal task-queue config set --queue-rps-limit`; see [[temporal_infrastructure#Rate limits|Temporal Infrastructure]]). Temporal enforces that limit on the server, across every worker polling the queue, so adding workers never raises a provider's request rate. A limit set on the queue takes precedence over the workers' own `max_task_queue_activities_per_second`, so differently configured workers cannot fight over it, and normal worker restarts never overwrite live operator overrides.
 
 Only providers whose pages the Enrichment Service fetches have a worker on their queue (`PAGE_FETCH_PROVIDERS` in `temporal_workflows`). Because some providers only support a subset of entity types (for example AniDB fetches anime and character pages, not episode pages, while AnimeSchedule and Syoboi fetch anime pages only), refreshes check the two-dimensional `has_page_fetcher(provider, entity_type)` matrix matching `libs/enrichment`, and skip and log any unsupported `(provider, entity_type)` pair. Simkl, LiveChart and Anime News Network join the list with ECHO-80, ECHO-81 and ECHO-82.
 
@@ -239,7 +239,7 @@ So budgeted providers are fetched apart from work refreshes:
 
 - **Refreshes skip them.** A work's refresh fetches every due page except those of budgeted providers (`BUDGETED_PROVIDERS`, `anidb`), and merges with what the store already holds for them. (ECHO-117)
 - **One budgeted fetcher per provider.** A long-running `FetchBudgetedPagesWorkflow` (`budgeted-fetch-anidb`) takes pages in due order from `ListDuePages`, fetches them through `refresh_page` on the provider's queue, and sends the page's work `merge_requested` when a page changed. It continues as new between batches. (ECHO-119)
-- **An even pace, not a burst.** The `provider-anidb` queue's rate limit is 150 a day, one request about every 10 minutes. Pages beyond the budget wait in the queue for the next free slot, and a day of bursts is what gets an IP banned. (ECHO-113)
+- **An even pace, not a burst.** The `provider-anidb` queue's rate limit is 150 a day (`ANIDB_DAILY_BUDGET / 86_400` ≈ `0.00174` RPS), one request about every 10 minutes. Pages beyond the budget wait in the queue for the next free slot, and a day of bursts is what gets an IP banned. (~~ECHO-113~~)
 - **Visits first.**
   - When a user opens a work whose AniDB page is due, the backend's refresh request reaches the fetcher as a `page_requested` signal. (P-ECHO-16)
   - The fetcher moves that page to the front of its queue. (ECHO-119)
@@ -248,9 +248,24 @@ In practice each AniDB page refreshes about every 110 days, which is what the bu
 
 ### One fetch process per provider
 
-> **Linear:** ECHO-113, ECHO-99
+> **Linear:** ~~ECHO-113~~, ~~ECHO-99~~
 
-Request pacing in `libs/enrichment` (`polite_http.py`) holds requests to a site apart across one process, not across processes, and a queue's rate limit counts pages, while one MAL page can be several requests. So each provider's pages are fetched by exactly one Enrichment process, and the queue's limit is set from that provider's pace divided by its requests per page. Merging holds no provider pacing, so merge processes scale freely. Fetching and merging run as two deployments of the Enrichment image: merges are CPU-heavy and would otherwise block the fetches' event loop, stalling heartbeats and health checks. The workers for browser-crawled providers (`provider-mal`, `provider-anime_planet`, `provider-anisearch`) cap how many activities they run at once, and the Enrichment Service sets its browser pool limit at startup, so slow crawls cannot pile up browsers until the process runs out of memory.
+Request pacing in `libs/enrichment` (`polite_http.py`) holds requests to a site apart across one process, not across processes, and a queue's rate limit counts pages, while one MAL page can be several requests. So each provider's pages are fetched by exactly one Enrichment process, and the queue's limit is set from that provider's pace divided by its requests per page. Merging holds no provider pacing, so merge processes scale freely. Fetching and merging run as two deployments of the Enrichment image when load warrants it: `update_service` reads `ENRICHMENT_FETCH_SERVICE_ADDRESS` and `ENRICHMENT_MERGE_SERVICE_ADDRESS` (both defaulting to `ENRICHMENT_SERVICE_ADDRESS` so single-container deployments require no extra setup). The workers for browser-crawled and strict-pacing providers (`provider-mal`, `provider-anime_planet`, `provider-anisearch` at 2 slots; `provider-anidb` at 1 slot) cap how many activities they run at once via `WorkerTuner` / `FixedSizeSlotSupplier`, and the Enrichment Service calls `configure_browser_pool(enrichment_max_concurrent_browsers)` at startup, so slow crawls cannot pile up browsers until the process runs out of memory.
+
+#### Provider RPS derivation and Python intra-page pacing
+
+Temporal limits **pages per second** (`refresh_page` activities), whereas a single `FetchPage` call often issues multiple HTTP or browser requests (for example overview + episodes/characters, or paginated API pages). The Python delays in `libs/enrichment` stay active to prevent bursts inside a single page fetch and during standalone runs, while each Temporal queue RPS limit in `resolve_provider_worker_policy` is derived from `provider request pace ÷ requests per page` (or `ANIDB_DAILY_BUDGET ÷ 86_400` for AniDB):
+
+| Provider | Python Intra-Page Pacing & Module | Browser Pool | Block / 429 Handling | RPS Derivation | Temporal Queue Limit & Worker Cap |
+| --- | --- | --- | --- | --- | --- |
+| `anidb` | `anidb_fetcher.py` (`2.0s` / `anidb_min_request_interval`), `anidb_character_crawler.py` (`_INTER_REQUEST_DELAY = 2.5s`) | Characters (`zendriver`) | 555 ban cooldown (`300s`) / `ServiceRateLimitedError` | `ANIDB_DAILY_BUDGET (150) / 86_400s` (stays below ~200/day ban threshold, ~1 req / 9.6 min) | `0.00174` RPS (`150/day`), max `1` activity slot |
+| `mal` | `mal_fetcher.py`, `mal_anime_crawler.py`, `mal_character_crawler.py` (`3.0s`), `mal_episode_crawler.py` (`1.5s`) | Yes (`zendriver`) | `ServiceBlockedError` / `ServiceNetworkError` | `1 req / 3s` (`0.333` req/s) ÷ ~4 requests per page (`main`, `pics`, `characters`, `episodes_page_1` after ECHO-138) ≈ `0.083` -> `0.08` | `0.08` RPS (1 page / 12.5s), max `2` activity slots |
+| `anisearch` | `anisearch_http.py` via `PoliteHttpClient(min_interval = 3.0s)` | No | HTTP `403`/`423`/`429` or refused connection trips process block (`ServiceBlockedError`) | `1 req / 3s` (`0.333` req/s) ÷ ~4 requests per anime page (`main`, `relations`, `episodes`, `characters`; 3 per character) ≈ `0.083` -> `0.08` | `0.08` RPS (1 page / 12.5s), max `2` activity slots |
+| `anime_planet` | `anime_planet_character_crawler.py` (`_INTER_REQUEST_DELAY = 1.5s`) | Yes (`zendriver`) | `ServiceBlockedError` / `ServiceNetworkError` | `1 req / 1.5s` (`0.667` req/s) ÷ ~2 requests per page ≈ `0.333` -> `0.33` | `0.33` RPS (1 page / 3s), max `2` activity slots |
+| `anilist` | `anilist_fetcher.py` (`_INTER_PAGE_SLEEP_S = 0.5s`) | No | Checks `RateLimit-Remaining < 5`, sleeps `60s` (`Retry-After`) up to 3x -> `ServiceRateLimitedError` | Published limit `90 req/min` (`1.5` req/s) ÷ ~2-3 paginated queries with headroom -> `0.50` | `0.50` RPS (uncapped slots) |
+| `kitsu` | `kitsu_fetcher.py` (`_INTER_PAGE_SLEEP_S = 0.1s`, `Semaphore` for voices, `asyncio.gather` over 6 sub-endpoints) | No | HTTP error -> `ServiceNetworkError` | 1 main request + 6 concurrent paginated sub-endpoints (≥ 7 HTTP requests/page) -> conservative `0.50` pages/s (~3.5+ req/s, tunable live) | `0.50` RPS (uncapped slots) |
+| `animeschedule` | `animeschedule_fetcher.py` (no fixed sleep; Redis HTTP cache) | No | HTTP error -> `ServiceNetworkError` | Lightweight REST API, 1 request per page -> conservative `1.0` | `1.0` RPS (uncapped slots) |
+| `syoboi` | `syoboi_fetcher.py` (no fixed sleep; Redis HTTP cache) | No | HTTP error -> `ServiceNetworkError` | XML API (`db.php` `TitleLookup` + `ProgLookup` = 2 requests per page) -> conservative `1.0` | `1.0` RPS (uncapped slots) |
 
 ### Activity timeouts
 
@@ -269,7 +284,7 @@ Starting values, tuned once real runs are measured:
   - ~~`refresh_page`, `merge_anime`, `merge_episode`, `merge_character` (across their `ABORTED` retry loops), and `start_entity_workflows` run this loop. (ECHO-111, ECHO-112)~~
   - `write_synopsis` runs this loop. (ECHO-115)
 - **`ABORTED` inside the merge.** A Temporal retry policy has one attempt limit for every error, so a version conflict cannot get its own limit there. The merge activity therefore loads, merges and saves again itself when `SaveAnime`, `SaveEpisode`, or `SaveCharacter` returns `ABORTED`, up to 10 times in one attempt. Conflicts last only as long as the other change, so this ends quickly, and the policy's 5 attempts count only other failures. (~~ECHO-111~~, ~~ECHO-112~~)
-- **Bans fail fast.** After a block, `polite_http` sends nothing more to that site from the process. `EnrichmentService.FetchPage` returns `UNAVAILABLE` with trailing metadata `x-echora-fetch-error: provider_blocked`, which `refresh_page` maps to a non-retryable failure on attempt 1; the workflow then records the page failure with backoff via `record_page_failure`, so a ban is never pressed further. (~~ECHO-111~~) Workers also set their own `max_task_queue_activities_per_second` from the provider's pace, which applies when a queue has no limit set, such as in a new environment before the limit script ran. (ECHO-113)
+- **Bans fail fast.** After a block, `polite_http` sends nothing more to that site from the process. `EnrichmentService.FetchPage` returns `UNAVAILABLE` with trailing metadata `x-echora-fetch-error: provider_blocked`, which `refresh_page` maps to a non-retryable failure on attempt 1; the workflow then records the page failure with backoff via `record_page_failure`, so a ban is never pressed further. (~~ECHO-111~~) Workers also set their own `max_task_queue_activities_per_second` from `resolve_provider_worker_policy`, which applies when a queue has no server-side limit set yet, such as in a new environment before `update_service configure-queues` runs. (~~ECHO-113~~)
 - **Permanent errors are not retried.** An activity returns `ApplicationFailure::non_retryable` for a gRPC status that a retry cannot fix: `INVALID_ARGUMENT`, `NOT_FOUND`, `FAILED_PRECONDITION`, `PERMISSION_DENIED`, `UNIMPLEMENTED`, and `RESOURCE_EXHAUSTED`, which our services return only for a message over the 64 MB limit. `UNAVAILABLE`, `DEADLINE_EXCEEDED` and `INTERNAL` stay retryable, and a provider's throttling arrives as `UNAVAILABLE`. (~~ECHO-111~~)
 
 ---
@@ -432,8 +447,8 @@ The workflows publish nothing themselves. After a save commits, the PostgreSQL S
 | Search attribute | `RefreshTrigger` (keyword: `user`, `episode`, `review`, `fanout`, `sweep`, `seed`, `remerge`), set on each refresh start, used to count the refreshes a sweep or seed load still has running (~~ECHO-111~~, ~~ECHO-112~~, ECHO-117, ECHO-120) |
 | Workflow types | `RefreshAnimeWorkflow`, `RefreshEpisodeWorkflow`, `RefreshCharacterWorkflow`, `SweepCatalogueWorkflow` (weekly sweep, daily scores), `TrackEpisodesWorkflow` (daily) with one `track-episode` workflow per episode, `WriteSynopsisWorkflow`, `LoadSeedReleaseWorkflow` (loads a cleaned seed, see [[ingestion_pipeline|Ingestion Pipeline]]), `FetchBudgetedPagesWorkflow` (one per budgeted provider) (~~ECHO-111~~, ~~ECHO-112~~, ECHO-115, ECHO-117 to ECHO-120) |
 | Workflow IDs | `refresh-anime-<id>`, `refresh-episode-<id>`, `refresh-character-<id>`, `track-episode-<anime_id>-<episode_number>`, `synopsis-anime-<id>`, `budgeted-fetch-<provider>`, all with conflict policy `USE_EXISTING`; `seed-release` with conflict policy `FAIL`, so a second seed load is refused while one runs (~~ECHO-111~~, ~~ECHO-112~~, ECHO-115, ECHO-118 to ECHO-120) |
-| Rate limit | A queue rate limit per provider queue, set with `temporal task-queue config set` from that provider's pacing (ECHO-113) |
-| Priority and fairness | Priority keys 1 to 4 and fairness keys as in [[#Provider rate limits]] (ECHO-113) |
+| ~~Rate limit~~ | ~~A queue rate limit per provider queue, applied via `update_service configure-queues` (`UpdateTaskQueueConfig`, equivalent to `temporal task-queue config set`) from `resolve_provider_worker_policy`, with worker `max_task_queue_activities_per_second` fallback (ECHO-113)~~ |
+| ~~Priority and fairness~~ | ~~Priority keys 1 to 4 and fairness keys (`fanout`/`sweep`/`seed` weight 1.0) as in [[#Provider rate limits]] (ECHO-113)~~ |
 | ~~Temporal namespace~~ | ~~`echora` in production, `echora-dev` in development (ECHO-95)~~ |
 
 ~~The workflows and activities live in `crates/temporal_workflows/`, and `crates/update_service/` runs them as a Temporal worker. See [[temporal_infrastructure|Temporal Infrastructure]] for server setup, and its [[temporal_infrastructure#Writing Workflow Code|Writing Workflow Code]] section for the Temporal Developer Skill to use when building these workflows. (ECHO-95)~~
@@ -451,8 +466,10 @@ The workflows publish nothing themselves. After a save commits, the PostgreSQL S
 | ~~`DEAD_PAGE_REVIEW`~~ | ~~`true` per provider~~ | ~~Missing pages go to review before they are marked dead; turned off for a provider once reviews keep confirming (ECHO-97)~~ |
 | ~~`MERGE_FIRST_WAIT_MINUTES`~~ | ~~`10`~~ | ~~How long a refresh waits after its first stored page before merging without the pages still in flight (ECHO-111)~~ |
 | ~~`WORKER_GRACEFUL_SHUTDOWN_SECONDS`~~ | ~~`20`~~ | ~~Grace period before Temporal cancels in-flight activities during worker drain (ECHO-111)~~ |
+| ~~`ENRICHMENT_FETCH_SERVICE_ADDRESS`~~ | ~~`ENRICHMENT_SERVICE_ADDRESS`~~ | ~~Optional dedicated Enrichment URL for `FetchPage` (one fetch process per provider) (ECHO-113)~~ |
+| ~~`ENRICHMENT_MERGE_SERVICE_ADDRESS`~~ | ~~`ENRICHMENT_SERVICE_ADDRESS`~~ | ~~Optional dedicated Enrichment URL for scalable `Merge*` RPCs (ECHO-113)~~ |
 | `BUDGETED_PROVIDERS` | `anidb` | Providers fetched by a budgeted fetcher instead of by work refreshes (ECHO-119) |
-| `ANIDB_DAILY_BUDGET` | `150` | AniDB requests a day; the `provider-anidb` queue's rate limit is set from it (ECHO-113) |
+| ~~`ANIDB_DAILY_BUDGET`~~ | ~~`150`~~ | ~~AniDB requests a day; the `provider-anidb` queue's rate limit is set from it (ECHO-113)~~ |
 | `ON_DEMAND_REFRESH_AGE_YEARS` | `30` | Works first aired longer ago than this, with their episodes and characters, refresh only when opened (ECHO-117) |
 | `EPISODE_TRACKING_WINDOW_DAYS` | `7` | How far ahead episode tracking starts (ECHO-118) |
 | `EPISODE_FOLLOW_UP_DAYS` | `1,3,7` | Days after airing that an episode is refreshed again (ECHO-118) |

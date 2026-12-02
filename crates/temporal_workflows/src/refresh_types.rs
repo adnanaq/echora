@@ -16,7 +16,7 @@ use temporalio_common::{HasWorkflowDefinition, WorkflowDefinition};
 use uuid::Uuid;
 
 /// Seconds in one minute, used to convert wait-minute settings into seconds.
-const SECONDS_PER_MINUTE: u64 = 60;
+pub const SECONDS_PER_MINUTE: u64 = 60;
 
 /// Seconds in one day, shared across due-page calculations and gRPC duration conversions.
 pub const SECONDS_PER_DAY: i64 = 86_400;
@@ -53,6 +53,12 @@ pub const MIN_PRIORITY_KEY: u32 = 1;
 
 /// Lowest Temporal priority key accepted by refresh workflows (`5` = lowest urgency).
 pub const MAX_PRIORITY_KEY: u32 = 5;
+
+/// Temporal fairness weight shared equally by priority-3 background triggers (`fanout`, `sweep`, `seed`).
+///
+/// Matches `docs/architecture/update_service.md` so concurrent bulk queues split provider
+/// capacity evenly without starving higher-priority user or episode refreshes.
+const PRIORITY_3_FAIRNESS_WEIGHT: f32 = 1.0;
 
 mod duration_seconds {
     use std::time::Duration;
@@ -331,6 +337,30 @@ impl RefreshTrigger {
         self.as_str()
     }
 
+    /// Returns the Temporal fairness weight for this trigger, if explicitly balanced.
+    ///
+    /// Priority-3 triggers (`fanout`, `sweep`, and `seed`) each carry weight `1.0` so
+    /// background traffic shares provider capacity evenly when queues back up. Other
+    /// priorities omit an explicit weight and inherit Temporal's default (`1.0`).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use temporal_workflows::RefreshTrigger;
+    ///
+    /// assert_eq!(RefreshTrigger::Fanout.fairness_weight(), Some(1.0));
+    /// assert_eq!(RefreshTrigger::Sweep.fairness_weight(), Some(1.0));
+    /// assert_eq!(RefreshTrigger::Seed.fairness_weight(), Some(1.0));
+    /// assert_eq!(RefreshTrigger::User.fairness_weight(), None);
+    /// ```
+    #[must_use]
+    pub const fn fairness_weight(self) -> Option<f32> {
+        match self {
+            Self::Fanout | Self::Sweep | Self::Seed => Some(PRIORITY_3_FAIRNESS_WEIGHT),
+            Self::User | Self::Episode | Self::Review | Self::Remerge => None,
+        }
+    }
+
     /// Returns the trigger used for child entity fan-out started by a work refresh.
     ///
     /// Demotes `User` to `Fanout` (priority 3, fairness `"fanout"`) so a user opening a
@@ -351,8 +381,15 @@ impl RefreshTrigger {
     }
 
     /// Returns the priority key passed to child entity fan-out started by a work refresh.
+    ///
+    /// Never propagates a higher urgency than `self.default_priority_key()` so a user
+    /// escalating an in-flight `Sweep` or `Seed` work refresh to priority `1` cannot launch
+    /// hundreds of child episode refreshes at priority `1` and starve interactive opens.
     #[must_use]
-    pub const fn child_fanout_priority(self, current: Option<NonZeroU32>) -> Option<NonZeroU32> {
+    pub const fn child_fanout_priority(
+        self,
+        current_priority: Option<NonZeroU32>,
+    ) -> Option<NonZeroU32> {
         match self {
             Self::User => None,
             Self::Episode
@@ -360,7 +397,17 @@ impl RefreshTrigger {
             | Self::Fanout
             | Self::Sweep
             | Self::Seed
-            | Self::Remerge => current,
+            | Self::Remerge => match current_priority {
+                Some(priority_key) => {
+                    let default_priority_key = self.default_priority_key();
+                    if priority_key.get() < default_priority_key {
+                        NonZeroU32::new(default_priority_key)
+                    } else {
+                        Some(priority_key)
+                    }
+                }
+                None => None,
+            },
         }
     }
 }

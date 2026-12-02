@@ -12,7 +12,8 @@ import logging
 import signal
 
 import grpc
-from common.config import get_settings
+from common.config import Settings, get_settings
+from enrichment.sources.base.browser import configure_browser_pool
 from enrichment_proto.v1 import enrichment_service_pb2_grpc
 from grpc_health.v1 import health, health_pb2, health_pb2_grpc
 from http_cache import close_cache
@@ -91,6 +92,19 @@ async def _close_page_fetchers(runtime: EnrichmentRuntime) -> None:
         await page_fetcher.close()
 
 
+def _configure_browser_pool(settings: Settings) -> None:
+    """Apply the configured concurrent browser cap to the enrichment browser pool.
+
+    Args:
+        settings: Application settings containing the enrichment browser pool limit.
+    """
+    max_browsers = settings.enrichment.enrichment_max_concurrent_browsers
+    configure_browser_pool(max_browsers)
+    logger.info(
+        "Configured browser pool limit: max_concurrent_browsers=%d", max_browsers
+    )
+
+
 async def serve() -> None:
     """Start the enrichment_service gRPC server.
 
@@ -103,6 +117,7 @@ async def serve() -> None:
     settings = get_settings()
     # 1. Initialize Telemetry (MUST BE FIRST)
     _setup_observability(settings)
+    _configure_browser_pool(settings)
 
     runtime = await build_runtime(settings)
 

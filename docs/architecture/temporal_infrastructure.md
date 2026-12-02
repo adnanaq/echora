@@ -61,7 +61,7 @@ The Update Service, a Rust process built with the [Temporal Rust SDK](https://te
 
 - **Task queues:** see [[update_service#Temporal Worker Configuration|Update Service]].
   - `update-service` for workflows and merges, and `agent-service` for AI activities. (ECHO-95)
-  - One `provider-<name>` queue per provider. (ECHO-113)
+  - One `provider-<name>` queue per provider. (~~ECHO-113~~)
 - **Scaling:** add worker replicas. Temporal spreads tasks across every worker polling a queue, and the rate limits below stay the same however many workers there are. (ECHO-95)
 
 ---
@@ -96,28 +96,28 @@ The Update Service, a Rust process built with the [Temporal Rust SDK](https://te
 
 ### Priority and fairness
 
-> **Linear:** ECHO-113
+> **Linear:** ~~ECHO-113~~
 
 [Task Queue Priority and Fairness](https://docs.temporal.io/develop/task-queue-priority-fairness) are generally available from server [1.31.0](https://github.com/temporalio/temporal/releases/tag/v1.31.0), for self-hosted servers too. That release turns on the new matcher by default, so priority keys are respected without extra configuration.
 
 - **Priority** is on by default. Each workflow or activity sets a priority key from 1 (first) to 5, and a task without one gets 3. Activities inherit their workflow's priority unless they set their own.
-- **Fairness** must be turned on in the dynamic config with `matching.enableFairness: true`, for the namespace or for the provider queues. Tasks then carry a fairness key and weight, and tasks of one priority are dispatched in proportion to their keys' weights.
+- **Fairness** must be turned on in the dynamic config (`docker/temporal/dynamic_config.yaml`) with `matching.enableFairness: true`, for the namespace or for the provider queues. Tasks then carry a fairness key and weight, and tasks of one priority are dispatched in proportion to their keys' weights.
 
 The keys the Update Service uses are listed in [[update_service#Provider rate limits|Update Service]].
 
 ### Partitions
 
-> **Linear:** ECHO-113
+> **Linear:** ~~ECHO-113~~
 
-A task queue has 4 partitions by default, and tasks are spread across them at random. Priority and fairness are exact only within one partition, so with several partitions a sweep task on a lightly loaded partition can go ahead of a user's task on a busy one. The provider queues carry less than one task a second, far below the roughly 400 a second that needs more than one partition, so each runs on a single partition:
+A task queue has 4 partitions by default, and tasks are spread across them at random. Priority and fairness are exact only within one partition, so with several partitions a sweep task on a lightly loaded partition can go ahead of a user's task on a busy one. The provider queues carry less than one task a second, far below the roughly 400 a second that needs more than one partition, so `docker/temporal/dynamic_config.yaml` pins each `provider-<name>` queue to a single partition across both `echora` (prod) and `echora-dev` (dev):
 
 ```yaml
-# dynamic config, one entry per provider queue
+# docker/temporal/dynamic_config.yaml, one entry per provider queue
 matching.numTaskqueueReadPartitions:
-  - constraints: { namespace: 'echora', taskQueueName: 'provider-anidb' }
+  - constraints: { taskQueueName: 'provider-anidb' }
     value: 1
 matching.numTaskqueueWritePartitions:
-  - constraints: { namespace: 'echora', taskQueueName: 'provider-anidb' }
+  - constraints: { taskQueueName: 'provider-anidb' }
     value: 1
 ```
 
@@ -125,9 +125,9 @@ Read and write partitions are set to the same value. On a running server, loweri
 
 ### Rate limits
 
-> **Linear:** ECHO-113
+> **Linear:** ~~ECHO-113~~
 
-Each provider queue's rate limit is set on the queue itself, not in each worker:
+Each provider queue's rate limit is set on the queue itself via Temporal's `UpdateTaskQueueConfig` RPC, not by worker polls alone. During deployment, run the one-shot `update_service configure-queues` subcommand, which reads the single-source-of-truth limits from `temporal_workflows::resolve_provider_worker_policy` (and `ANIDB_DAILY_BUDGET`) and applies them idempotently to all `provider-*` activity queues. Operators can also adjust any queue live without a deploy using the Temporal CLI:
 
 ```bash
 temporal task-queue config set \
@@ -138,7 +138,7 @@ temporal task-queue config set \
   --queue-rps-limit-reason "AniDB daily budget: 150 a day"
 ```
 
-A limit set this way takes precedence over `max_task_queue_activities_per_second` in the workers' options, so workers deployed with different values cannot fight over it. A per-fairness-key limit (`fairness-key-rps-limit-default`) can also cap the seed load's share of a provider. The limits live in a script beside the deployment, so they are versioned with it.
+A limit set this way takes precedence over `max_task_queue_activities_per_second` in the workers' options, so workers deployed with different values cannot fight over it, and normal worker restarts (`update_service` without `configure-queues`) never overwrite live operator overrides. A per-fairness-key limit (`fairness-key-rps-limit-default`) can also cap the seed load's share of a provider.
 
 ### Worker Versioning
 
