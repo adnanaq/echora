@@ -22,7 +22,7 @@ use crate::{Error, to_proto_timestamp};
 /// An unpublished outbox row a relay claimed, with what it needs to publish it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaimedOutboxRow {
-    /// The row's ID, a version 7 UUID, which is also the event's ID and its `Nats-Msg-Id`.
+    /// Row ID (`UUIDv7`), also used as `Nats-Msg-Id`.
     pub outbox_id: Uuid,
     /// The NATS subject, such as `anime.updated`.
     pub subject: String,
@@ -30,6 +30,8 @@ pub struct ClaimedOutboxRow {
     pub payload: Vec<u8>,
     /// The W3C `traceparent` of the save that wrote the row, when it had one.
     pub traceparent: Option<String>,
+    /// Lease timestamp set by the claim, passed back to fence failure and release updates.
+    pub claimed_until: DateTime<Utc>,
 }
 
 /// An outbox row parked after too many refused sends.
@@ -43,12 +45,34 @@ pub struct ParkedOutboxRow {
     pub publish_failures: i32,
 }
 
+/// Validates that `claim_duration` is positive and fits PostgreSQL's microsecond `INTERVAL`.
+fn validate_claim_duration(claim_duration: Duration) -> Result<(), Error> {
+    if claim_duration.is_zero() {
+        return Err(Error::invalid_argument(
+            "claim_duration must be greater than zero, got 0s",
+        ));
+    }
+    if i64::try_from(claim_duration.as_micros()).is_err() {
+        return Err(Error::invalid_argument(format!(
+            "claim_duration {claim_duration:?} exceeds PostgreSQL INTERVAL microsecond range (max {} us)",
+            i64::MAX
+        )));
+    }
+    if !claim_duration.subsec_nanos().is_multiple_of(1_000) {
+        return Err(Error::invalid_argument(format!(
+            "claim_duration {claim_duration:?} has sub-microsecond precision, which PostgreSQL INTERVAL does not support"
+        )));
+    }
+    Ok(())
+}
+
 /// Claims up to `row_limit` unpublished rows for `claim_duration` and returns them in ID order.
 ///
 /// A row is due when it is neither published nor parked and no claim on it is running.
 /// `FOR UPDATE SKIP LOCKED` lets several relays claim at once without taking the same row.
-/// The claim ends on its own, so a relay that stops mid-batch leaves its rows to the next
-/// claim.
+/// Every row claimed in one call receives the same `claimed_until` lease timestamp, which
+/// the caller passes back to [`record_outbox_publish_failures`] and [`release_outbox_claims`]
+/// so a stalled relay cannot overwrite a newer claim.
 ///
 /// # Examples
 ///
@@ -64,12 +88,18 @@ pub struct ParkedOutboxRow {
 ///
 /// # Errors
 ///
-/// Returns a database error when the statement fails.
+/// Returns an invalid-argument error when `claim_duration` is zero, has sub-microsecond
+/// precision, or exceeds PostgreSQL's `INTERVAL` microsecond range. Returns a database error
+/// when the statement fails.
 pub async fn claim_outbox_rows(
     pool: &PgPool,
     row_limit: u32,
     claim_duration: Duration,
 ) -> Result<Vec<ClaimedOutboxRow>, Error> {
+    validate_claim_duration(claim_duration)?;
+    if row_limit == 0 {
+        return Ok(Vec::new());
+    }
     let claimed_rows = sqlx::query_as!(
         ClaimedOutboxRow,
         r#"
@@ -83,9 +113,10 @@ pub async fn claim_outbox_rows(
                 LIMIT $1
                 FOR UPDATE SKIP LOCKED
             )
-            RETURNING id, subject, payload, traceparent
+            RETURNING id, subject, payload, traceparent, claimed_until
         )
-        SELECT id AS outbox_id, subject, payload, traceparent FROM claimed ORDER BY id
+        SELECT id AS outbox_id, subject, payload, traceparent, claimed_until AS "claimed_until!"
+        FROM claimed ORDER BY id
         "#,
         i64::from(row_limit),
         claim_duration as _,
@@ -95,7 +126,9 @@ pub async fn claim_outbox_rows(
     Ok(claimed_rows)
 }
 
-/// Records that NATS confirmed each row of `outbox_ids`.
+/// Records that NATS confirmed each unpublished row of `outbox_ids`.
+///
+/// Rows that were already marked published keep their original `published_at` timestamp.
 ///
 /// # Examples
 ///
@@ -114,7 +147,9 @@ pub async fn mark_outbox_rows_published(pool: &PgPool, outbox_ids: &[Uuid]) -> R
         return Ok(());
     }
     sqlx::query!(
-        "UPDATE outbox SET published_at = now(), claimed_until = NULL WHERE id = ANY($1)",
+        "UPDATE outbox
+         SET published_at = now(), claimed_until = NULL, parked_at = NULL
+         WHERE id = ANY($1) AND published_at IS NULL",
         outbox_ids,
     )
     .execute(pool)
@@ -122,17 +157,23 @@ pub async fn mark_outbox_rows_published(pool: &PgPool, outbox_ids: &[Uuid]) -> R
     Ok(())
 }
 
-/// Counts one refused send per row, and parks rows that reach `max_failures`.
+/// Counts one refused send per claimed row, and parks rows that reach `max_failures`.
 ///
-/// A refused row keeps its claim, so it is tried again once the claim runs out. A parked
-/// row leaves the queue for good, so it never blocks the rows behind it, until someone
-/// clears `parked_at` and `publish_failures` by hand.
+/// Only unpublished, unparked rows still holding `claimed_until` are updated, so a stalled
+/// relay cannot park an already-published row, double-park a row, or corrupt a newer claim.
+/// A refused row below `max_failures` keeps its claim until expiry; a parked row clears
+/// `claimed_until` so clearing `parked_at` and `publish_failures` makes it claimable at once.
 ///
 /// # Examples
 ///
 /// ```no_run
-/// # async fn example(pool: &sqlx::PgPool, outbox_id: uuid::Uuid) -> Result<(), postgres_db::Error> {
-/// let parked_rows = postgres_db::record_outbox_publish_failures(pool, &[outbox_id], 10).await?;
+/// # async fn example(
+/// #     pool: &sqlx::PgPool,
+/// #     outbox_id: uuid::Uuid,
+/// #     claimed_until: chrono::DateTime<chrono::Utc>,
+/// # ) -> Result<(), postgres_db::Error> {
+/// let parked_rows =
+///     postgres_db::record_outbox_publish_failures(pool, &[outbox_id], claimed_until, 10).await?;
 /// for parked_row in parked_rows {
 ///     assert!(parked_row.publish_failures >= 10);
 /// }
@@ -142,12 +183,19 @@ pub async fn mark_outbox_rows_published(pool: &PgPool, outbox_ids: &[Uuid]) -> R
 ///
 /// # Errors
 ///
-/// Returns a database error when the statement fails.
+/// Returns an invalid-argument error when `max_failures` is less than 1, or a database error
+/// when the statement fails.
 pub async fn record_outbox_publish_failures(
     pool: &PgPool,
     outbox_ids: &[Uuid],
+    claimed_until: DateTime<Utc>,
     max_failures: i32,
 ) -> Result<Vec<ParkedOutboxRow>, Error> {
+    if max_failures < 1 {
+        return Err(Error::invalid_argument(format!(
+            "max_failures must be at least 1, got {max_failures}"
+        )));
+    }
     if outbox_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -157,8 +205,12 @@ pub async fn record_outbox_publish_failures(
         WITH failed AS (
             UPDATE outbox
             SET publish_failures = publish_failures + 1,
-                parked_at = CASE WHEN publish_failures + 1 >= $2 THEN now() END
+                parked_at = CASE WHEN publish_failures + 1 >= $2 THEN now() END,
+                claimed_until = CASE WHEN publish_failures + 1 >= $2 THEN NULL ELSE claimed_until END
             WHERE id = ANY($1)
+              AND published_at IS NULL
+              AND parked_at IS NULL
+              AND claimed_until = $3
             RETURNING id, subject, publish_failures, parked_at
         )
         SELECT id AS outbox_id, subject, publish_failures FROM failed
@@ -167,22 +219,27 @@ pub async fn record_outbox_publish_failures(
         "#,
         outbox_ids,
         max_failures,
+        claimed_until,
     )
     .fetch_all(pool)
     .await?;
     Ok(parked_rows)
 }
 
-/// Ends the claim on each row of `outbox_ids`, so the next claim takes it at once.
+/// Ends the claim `claimed_until` on each row of `outbox_ids`, so the next claim takes it at once.
 ///
-/// For rows that NATS could not be reached for. Nothing is wrong with them, so they are not
-/// counted as failures.
+/// For rows that NATS could not be reached for. Only unpublished, unparked rows still holding
+/// `claimed_until` are cleared, so a stalled relay cannot wipe another relay's active lease.
 ///
 /// # Examples
 ///
 /// ```no_run
-/// # async fn example(pool: &sqlx::PgPool, outbox_id: uuid::Uuid) -> Result<(), postgres_db::Error> {
-/// postgres_db::release_outbox_claims(pool, &[outbox_id]).await?;
+/// # async fn example(
+/// #     pool: &sqlx::PgPool,
+/// #     outbox_id: uuid::Uuid,
+/// #     claimed_until: chrono::DateTime<chrono::Utc>,
+/// # ) -> Result<(), postgres_db::Error> {
+/// postgres_db::release_outbox_claims(pool, &[outbox_id], claimed_until).await?;
 /// # Ok(())
 /// # }
 /// ```
@@ -190,13 +247,22 @@ pub async fn record_outbox_publish_failures(
 /// # Errors
 ///
 /// Returns a database error when the statement fails.
-pub async fn release_outbox_claims(pool: &PgPool, outbox_ids: &[Uuid]) -> Result<(), Error> {
+pub async fn release_outbox_claims(
+    pool: &PgPool,
+    outbox_ids: &[Uuid],
+    claimed_until: DateTime<Utc>,
+) -> Result<(), Error> {
     if outbox_ids.is_empty() {
         return Ok(());
     }
     sqlx::query!(
-        "UPDATE outbox SET claimed_until = NULL WHERE id = ANY($1) AND published_at IS NULL",
+        "UPDATE outbox SET claimed_until = NULL
+         WHERE id = ANY($1)
+           AND published_at IS NULL
+           AND parked_at IS NULL
+           AND claimed_until = $2",
         outbox_ids,
+        claimed_until,
     )
     .execute(pool)
     .await?;
@@ -283,21 +349,21 @@ pub async fn read_outbox_row_state(
     pool: &PgPool,
     outbox_id: Uuid,
 ) -> Result<OutboxRowState, Error> {
-    let (is_claimed, is_published, is_parked, publish_failures) =
-        sqlx::query_as::<_, (bool, bool, bool, i32)>(
-            "SELECT coalesce(claimed_until > now(), false), published_at IS NOT NULL,
-                    parked_at IS NOT NULL, publish_failures
-             FROM outbox WHERE id = $1",
-        )
-        .bind(outbox_id)
-        .fetch_one(pool)
-        .await?;
-    Ok(OutboxRowState {
-        is_claimed,
-        is_published,
-        is_parked,
-        publish_failures,
-    })
+    let row_state = sqlx::query_as!(
+        OutboxRowState,
+        r#"
+        SELECT coalesce(claimed_until > now(), false) AS "is_claimed!",
+               published_at IS NOT NULL AS "is_published!",
+               parked_at IS NOT NULL AS "is_parked!",
+               publish_failures
+        FROM outbox
+        WHERE id = $1
+        "#,
+        outbox_id,
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(row_state)
 }
 
 /// Inserts one outbox row with its payload and trace context.

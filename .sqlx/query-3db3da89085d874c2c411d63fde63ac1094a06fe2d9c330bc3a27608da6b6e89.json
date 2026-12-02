@@ -1,0 +1,36 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        WITH failed AS (\n            UPDATE outbox\n            SET publish_failures = publish_failures + 1,\n                parked_at = CASE WHEN publish_failures + 1 >= $2 THEN now() END,\n                claimed_until = CASE WHEN publish_failures + 1 >= $2 THEN NULL ELSE claimed_until END\n            WHERE id = ANY($1)\n              AND published_at IS NULL\n              AND parked_at IS NULL\n              AND claimed_until = $3\n            RETURNING id, subject, publish_failures, parked_at\n        )\n        SELECT id AS outbox_id, subject, publish_failures FROM failed\n        WHERE parked_at IS NOT NULL\n        ORDER BY id\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "outbox_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "subject",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "publish_failures",
+        "type_info": "Int4"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "Int4",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "3db3da89085d874c2c411d63fde63ac1094a06fe2d9c330bc3a27608da6b6e89"
+}

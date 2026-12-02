@@ -1,0 +1,738 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use async_nats::header::{
+    HeaderMap, HeaderName, NATS_EXPECTED_STREAM, NATS_MESSAGE_ID, NATS_MESSAGE_TTL,
+};
+use chrono::Utc;
+use event_bus::{EventBus, StreamReplicas, delete_streams, ensure_streams, read_nats_test_url};
+use opentelemetry::metrics::MeterProvider as _;
+use opentelemetry_sdk::metrics::data::{
+    AggregatedMetrics, MetricData, ResourceMetrics, ScopeMetrics, SumDataPoint,
+};
+use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMeterProvider};
+use postgres_db::{OutboxRowState, insert_test_outbox_row, read_outbox_row_state};
+use tokio::sync::{Notify, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use tracing_test::traced_test;
+
+use super::*;
+
+/// Coordinates tests that share the test NATS server's fixed stream names.
+static STREAM_LOCK: RwLock<()> = RwLock::const_new(());
+
+struct ParkedRowsMetric {
+    meter_provider: SdkMeterProvider,
+    exporter: InMemoryMetricExporter,
+}
+
+impl ParkedRowsMetric {
+    fn new() -> Self {
+        let exporter = InMemoryMetricExporter::default();
+        let meter_provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        Self {
+            meter_provider,
+            exporter,
+        }
+    }
+
+    fn meter(&self) -> Meter {
+        self.meter_provider.meter(crate::SERVICE_NAME)
+    }
+
+    fn read_total(&self) -> Option<u64> {
+        self.meter_provider.force_flush().expect("flush metrics");
+        let resource_metrics = self.exporter.get_finished_metrics().expect("read metrics");
+        let parked_rows_metric = resource_metrics
+            .iter()
+            .flat_map(ResourceMetrics::scope_metrics)
+            .flat_map(ScopeMetrics::metrics)
+            .find(|metric| metric.name() == ROWS_PARKED_METRIC)?;
+        #[rustfmt::skip]
+        let AggregatedMetrics::U64(MetricData::Sum(sum)) = parked_rows_metric.data() else { panic!("not a sum") };
+        Some(sum.data_points().map(SumDataPoint::value).sum())
+    }
+}
+
+struct DropSignal(Arc<Notify>);
+
+impl Drop for DropSignal {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
+async fn connect_test_jetstream() -> (jetstream::Context, RwLockReadGuard<'static, ()>) {
+    let stream_guard = STREAM_LOCK.read().await;
+    let event_bus = EventBus::connect(&read_nats_test_url(), "outbox-relay-tests")
+        .await
+        .expect("connect to the test NATS");
+    ensure_streams(event_bus.jetstream(), StreamReplicas::SINGLE_SERVER)
+        .await
+        .expect("set up the streams");
+    (event_bus.jetstream().clone(), stream_guard)
+}
+
+async fn connect_empty_test_jetstream() -> (jetstream::Context, RwLockWriteGuard<'static, ()>) {
+    let stream_guard = STREAM_LOCK.write().await;
+    let event_bus = EventBus::connect(&read_nats_test_url(), "outbox-relay-tests")
+        .await
+        .expect("connect to the test NATS");
+    delete_streams(event_bus.jetstream())
+        .await
+        .expect("delete streams to simulate post-restart recovery");
+    (event_bus.jetstream().clone(), stream_guard)
+}
+
+async fn connect_unreachable_jetstream() -> jetstream::Context {
+    let event_bus = EventBus::connect("nats://127.0.0.1:1", "outbox-relay-tests")
+        .await
+        .expect("a well-formed URL is accepted while the server is down");
+    event_bus.jetstream().clone()
+}
+
+const fn build_row_state(
+    is_claimed: bool,
+    is_published: bool,
+    is_parked: bool,
+    publish_failures: i32,
+) -> OutboxRowState {
+    OutboxRowState {
+        is_claimed,
+        is_published,
+        is_parked,
+        publish_failures,
+    }
+}
+
+async fn read_stored_message(
+    jetstream: &jetstream::Context,
+    event_stream: EventStream,
+    subject: &str,
+) -> async_nats::jetstream::message::StreamMessage {
+    jetstream
+        .get_stream(event_stream.name())
+        .await
+        .expect("stream exists")
+        .get_last_raw_message_by_subject(subject)
+        .await
+        .expect("message stored")
+}
+
+fn read_header(headers: &HeaderMap, name: HeaderName) -> Option<&str> {
+    headers.get(name).map(async_nats::HeaderValue::as_str)
+}
+
+fn build_claimed_row(subject: &str, traceparent: Option<&str>) -> ClaimedOutboxRow {
+    ClaimedOutboxRow {
+        outbox_id: Uuid::now_v7(),
+        subject: subject.to_owned(),
+        payload: vec![0x0a, 0x01],
+        traceparent: traceparent.map(str::to_owned),
+        claimed_until: Utc::now() + chrono::Duration::seconds(30),
+    }
+}
+
+fn build_jetstream_publish_error(code: usize, err_code: ErrorCode) -> PublishError {
+    let jetstream_error: jetstream::Error = serde_json::from_value(serde_json::json!({
+        "code": code,
+        "err_code": err_code.0,
+        "description": "simulated jetstream error",
+    }))
+    .expect("deserialize jetstream error");
+    PublishError::with_source(PublishErrorKind::Other, jetstream_error)
+}
+
+#[test]
+fn relay_claim_shorter_than_every_duplicate_window() {
+    for event_stream in EventStream::ALL {
+        if let Some(duplicate_window) = event_stream.duplicate_window() {
+            assert!(duplicate_window > RELAY_CLAIM, "{event_stream}");
+        }
+    }
+}
+
+#[test]
+fn build_outbox_message_notification_row_sets_ttl_and_traceparent() {
+    let outbox_id = Uuid::now_v7();
+    let expected_id = outbox_id.to_string();
+
+    let outbound_message = build_outbox_message(
+        outbox_id,
+        vec![0x0a, 0x01],
+        Some("00-trace-01".to_owned()),
+        EventStream::NotificationEvents,
+    )
+    .outbound_message(event_bus::EPISODE_AIRED_SUBJECT);
+    let headers = outbound_message
+        .headers
+        .as_ref()
+        .expect("notification headers");
+
+    assert_eq!(
+        read_header(headers, NATS_MESSAGE_ID),
+        Some(expected_id.as_str())
+    );
+    assert_eq!(
+        read_header(headers, NATS_EXPECTED_STREAM),
+        Some(EventStream::NotificationEvents.name())
+    );
+    assert_eq!(read_header(headers, NATS_MESSAGE_TTL), Some("86400"));
+    assert_eq!(
+        read_header(headers, TRACEPARENT_NATS_HEADER),
+        Some("00-trace-01")
+    );
+    assert_eq!(outbound_message.payload.as_ref(), [0x0a, 0x01]);
+}
+
+#[test]
+fn build_outbox_message_catalogue_row_without_trace_sets_no_ttl_or_traceparent() {
+    let outbound_message = build_outbox_message(
+        Uuid::now_v7(),
+        vec![0x0a, 0x01],
+        None,
+        EventStream::AnimeEvents,
+    )
+    .outbound_message("anime.updated");
+    let headers = outbound_message
+        .headers
+        .as_ref()
+        .expect("catalogue headers");
+
+    assert_eq!(
+        read_header(headers, NATS_EXPECTED_STREAM),
+        Some(EventStream::AnimeEvents.name())
+    );
+    assert_eq!(read_header(headers, NATS_MESSAGE_TTL), None);
+    assert_eq!(read_header(headers, TRACEPARENT_NATS_HEADER), None);
+}
+
+#[test]
+fn publish_failure_from_sorts_every_kind_without_source() {
+    let cases = [
+        (
+            PublishErrorKind::StreamNotFound,
+            PublishFailure::Unavailable,
+        ),
+        (PublishErrorKind::TimedOut, PublishFailure::Unavailable),
+        (PublishErrorKind::BrokenPipe, PublishFailure::Unavailable),
+        (PublishErrorKind::MaxAckPending, PublishFailure::Unavailable),
+        (PublishErrorKind::Other, PublishFailure::Unavailable),
+        (
+            PublishErrorKind::WrongLastMessageId,
+            PublishFailure::Refused,
+        ),
+        (PublishErrorKind::WrongLastSequence, PublishFailure::Refused),
+        (
+            PublishErrorKind::MaxPayloadExceeded,
+            PublishFailure::Refused,
+        ),
+    ];
+
+    for (publish_error_kind, publish_failure) in cases {
+        let publish_error = PublishError::new(publish_error_kind);
+        assert_eq!(
+            PublishFailure::from(&publish_error),
+            publish_failure,
+            "{publish_error_kind:?}"
+        );
+    }
+}
+
+#[test]
+fn publish_failure_from_sorts_transient_and_permanent_jetstream_errors() {
+    let transient_cases = [
+        (503, ErrorCode::CLUSTER_NOT_AVAILABLE),
+        (503, ErrorCode::CLUSTER_NOT_LEADER),
+        (503, ErrorCode::CLUSTER_NO_PEERS),
+        (503, ErrorCode::CLUSTER_INCOMPLETE),
+        (503, ErrorCode::RAFT_GENERAL),
+        (503, ErrorCode::STREAM_OFFLINE),
+        (503, ErrorCode::STREAM_OFFLINE_REASON),
+        (500, ErrorCode::STREAM_STORE_FAILED),
+        (500, ErrorCode::INSUFFICIENT_RESOURCES),
+        (500, ErrorCode::STORAGE_RESOURCES_EXCEEDED),
+        (500, ErrorCode::MEMORY_RESOURCES_EXCEEDED),
+        (500, ErrorCode::ACCOUNT_RESOURCES_EXCEEDED),
+        (429, ErrorCode::STREAM_TOO_MANY_REQUESTS),
+        (408, ErrorCode::BAD_REQUEST),
+        (404, ErrorCode::STREAM_NOT_FOUND),
+        (400, ErrorCode::CLUSTER_NOT_AVAILABLE),
+    ];
+    for (code, err_code) in transient_cases {
+        let publish_error = build_jetstream_publish_error(code, err_code);
+        assert_eq!(
+            PublishFailure::from(&publish_error),
+            PublishFailure::Unavailable,
+            "code={code}, err_code={err_code:?}"
+        );
+    }
+
+    let permanent_cases = [
+        (400, ErrorCode::STREAM_NOT_MATCH),
+        (400, ErrorCode::MESSAGE_TTL_DISABLED),
+        (400, ErrorCode::MESSAGE_TTL_INVALID),
+        (400, ErrorCode::STREAM_MESSAGE_EXCEEDS_MAXIMUM),
+        (400, ErrorCode::STREAM_HEADER_EXCEEDS_MAXIMUM),
+        (400, ErrorCode::BAD_REQUEST),
+    ];
+    for (code, err_code) in permanent_cases {
+        let publish_error = build_jetstream_publish_error(code, err_code);
+        assert_eq!(
+            PublishFailure::from(&publish_error),
+            PublishFailure::Refused,
+            "code={code}, err_code={err_code:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn publish_failure_from_live_jetstream_wrong_stream_is_refused() {
+    let (jetstream, _stream_guard) = connect_test_jetstream().await;
+    let wrong_stream_message = PublishMessage::build()
+        .payload("notice".into())
+        .expected_stream(EventStream::NotificationEvents.name());
+
+    let publish_error = jetstream
+        .send_publish("episode.updated", wrong_stream_message)
+        .await
+        .expect("send the message")
+        .await
+        .expect_err("ANIME_EVENTS holds episode.updated, not NOTIFICATION_EVENTS");
+
+    assert_eq!(publish_error.kind(), PublishErrorKind::Other);
+    assert_eq!(
+        PublishFailure::from(&publish_error),
+        PublishFailure::Refused
+    );
+}
+
+#[test]
+fn into_result_unavailable_rows_name_count_and_first_failure() {
+    let mut batch_outcome = BatchOutcome::default();
+    let first_id = Uuid::now_v7();
+    batch_outcome.record_publish_error(
+        first_id,
+        "anime.updated",
+        &PublishError::new(PublishErrorKind::TimedOut),
+    );
+    batch_outcome.record_publish_error(
+        Uuid::now_v7(),
+        "anime.created",
+        &PublishError::new(PublishErrorKind::BrokenPipe),
+    );
+
+    let batch_error = batch_outcome
+        .into_result(5)
+        .expect_err("two rows were unavailable");
+
+    let batch_text = batch_error.to_string();
+    assert!(
+        batch_text.starts_with("NATS did not answer for 2 of 5 outbox rows"),
+        "{batch_text}"
+    );
+    assert!(
+        batch_text.contains(&format!(
+            "first failure: row {first_id} on anime.updated: timed out"
+        )),
+        "{batch_text}"
+    );
+}
+
+#[sqlx::test(migrations = "../postgres_db/migrations")]
+async fn publish_claimed_rows_aborts_remaining_sends_when_channel_times_out(pool: PgPool) {
+    let client = async_nats::ConnectOptions::new()
+        .retry_on_initial_connect()
+        .client_capacity(1)
+        .connect("nats://127.0.0.1:1")
+        .await
+        .expect("connect in background with 1-slot channel");
+    let mut jetstream = jetstream::new(client);
+    jetstream.set_timeout(Duration::from_millis(20));
+    let relay = OutboxRelay::new(pool, jetstream, &ParkedRowsMetric::new().meter());
+    let rows = vec![
+        build_claimed_row("anime.updated", None),
+        build_claimed_row("anime.created", None),
+        build_claimed_row("anime.deleted", None),
+    ];
+    let expected_ids: Vec<Uuid> = rows.iter().map(|row| row.outbox_id).collect();
+
+    let batch_outcome = relay.publish_claimed_rows(rows).await;
+
+    assert_eq!(batch_outcome.published_ids, Vec::<Uuid>::new());
+    assert_eq!(batch_outcome.refused_ids, Vec::<Uuid>::new());
+    assert_eq!(batch_outcome.unavailable_ids.len(), 3);
+    for expected_id in expected_ids {
+        assert!(batch_outcome.unavailable_ids.contains(&expected_id));
+    }
+    let batch_error = batch_outcome
+        .into_result(3)
+        .expect_err("all rows unavailable");
+    assert!(
+        batch_error
+            .to_string()
+            .starts_with("NATS did not answer for 3 of 3 outbox rows"),
+        "{batch_error}"
+    );
+}
+
+#[sqlx::test(migrations = "../postgres_db/migrations")]
+async fn relay_batch_publishes_rows_with_headers_and_marks_them(pool: PgPool) {
+    let (jetstream, _stream_guard) = connect_test_jetstream().await;
+    let metric = ParkedRowsMetric::new();
+    let relay = OutboxRelay::new(pool.clone(), jetstream.clone(), &metric.meter());
+    let catalogue_id = insert_test_outbox_row(
+        &pool,
+        "character.created",
+        b"catalogue",
+        Some("00-trace-01"),
+    )
+    .await
+    .expect("insert catalogue outbox row");
+    let notification_id = insert_test_outbox_row(
+        &pool,
+        event_bus::ANIME_STATUS_CHANGED_SUBJECT,
+        b"notification",
+        None,
+    )
+    .await
+    .expect("insert notification outbox row");
+
+    let claimed_count = relay.relay_batch().await.expect("publish the batch");
+    let idle_count = relay.relay_batch().await.expect("nothing left to publish");
+
+    assert_eq!((claimed_count, idle_count), (2, 0));
+    assert_eq!(
+        read_outbox_row_state(&pool, catalogue_id)
+            .await
+            .expect("read catalogue row"),
+        build_row_state(false, true, false, 0)
+    );
+    assert_eq!(
+        read_outbox_row_state(&pool, notification_id)
+            .await
+            .expect("read notification row"),
+        build_row_state(false, true, false, 0)
+    );
+    let catalogue_message =
+        read_stored_message(&jetstream, EventStream::AnimeEvents, "character.created").await;
+    assert_eq!(catalogue_message.payload.as_ref(), b"catalogue");
+    assert_eq!(
+        read_header(&catalogue_message.headers, NATS_MESSAGE_ID),
+        Some(catalogue_id.to_string().as_str())
+    );
+    assert_eq!(
+        read_header(&catalogue_message.headers, TRACEPARENT_NATS_HEADER),
+        Some("00-trace-01")
+    );
+    let notification_message = read_stored_message(
+        &jetstream,
+        EventStream::NotificationEvents,
+        event_bus::ANIME_STATUS_CHANGED_SUBJECT,
+    )
+    .await;
+    assert_eq!(
+        read_header(&notification_message.headers, NATS_MESSAGE_TTL),
+        Some("86400")
+    );
+    assert_eq!(metric.read_total(), Some(0));
+}
+
+#[sqlx::test(migrations = "../postgres_db/migrations")]
+#[traced_test]
+async fn relay_batch_unknown_subject_parks_row_at_limit_and_counts_it(pool: PgPool) {
+    let (jetstream, _stream_guard) = connect_test_jetstream().await;
+    let metric = ParkedRowsMetric::new();
+    let relay = OutboxRelay::new(pool.clone(), jetstream, &metric.meter());
+    let outbox_id = insert_test_outbox_row(&pool, "anime.renamed", b"notice", None)
+        .await
+        .expect("insert outbox row");
+    sqlx::query("UPDATE outbox SET publish_failures = $2 - 1 WHERE id = $1")
+        .bind(outbox_id)
+        .bind(RELAY_MAX_FAILURES)
+        .execute(&pool)
+        .await
+        .expect("set earlier failures");
+
+    let claimed_count = relay
+        .relay_batch()
+        .await
+        .expect("a refused row does not fail the batch");
+
+    assert_eq!(claimed_count, 1);
+    assert_eq!(
+        read_outbox_row_state(&pool, outbox_id)
+            .await
+            .expect("read outbox row"),
+        build_row_state(false, false, true, RELAY_MAX_FAILURES)
+    );
+    assert_eq!(metric.read_total(), Some(1));
+    assert!(logs_contain("no JetStream stream holds this subject"));
+    assert!(logs_contain("was parked after"));
+    assert!(logs_contain(&format!("outbox.id={outbox_id}")));
+    assert!(logs_contain("outbox.publish_failures=10"));
+}
+
+#[sqlx::test(migrations = "../postgres_db/migrations")]
+#[traced_test]
+async fn relay_batch_oversized_payload_counts_refusal_without_parking(pool: PgPool) {
+    let (jetstream, _stream_guard) = connect_test_jetstream().await;
+    let relay = OutboxRelay::new(pool.clone(), jetstream, &ParkedRowsMetric::new().meter());
+    let oversized_payload = vec![0_u8; 2 * 1024 * 1024];
+    let outbox_id = insert_test_outbox_row(&pool, "anime.deleted", &oversized_payload, None)
+        .await
+        .expect("insert outbox row");
+
+    let claimed_count = relay
+        .relay_batch()
+        .await
+        .expect("a refused row does not fail the batch");
+
+    assert_eq!(claimed_count, 1);
+    assert_eq!(
+        read_outbox_row_state(&pool, outbox_id)
+            .await
+            .expect("read outbox row"),
+        build_row_state(true, false, false, 1)
+    );
+    assert!(logs_contain("max payload size exceeded"));
+}
+
+#[sqlx::test(migrations = "../postgres_db/migrations")]
+async fn relay_batch_disconnected_nats_skips_claiming_rows(pool: PgPool) {
+    let relay = OutboxRelay::new(
+        pool.clone(),
+        connect_unreachable_jetstream().await,
+        &ParkedRowsMetric::new().meter(),
+    );
+    let outbox_id = insert_test_outbox_row(&pool, "anime.updated", b"notice", None)
+        .await
+        .expect("insert outbox row");
+
+    let batch_error = relay.relay_batch().await.expect_err("NATS is down");
+
+    let batch_text = format!("{batch_error:#}");
+    assert!(
+        batch_text.starts_with("NATS connection is not ready"),
+        "{batch_text}"
+    );
+    assert_eq!(
+        read_outbox_row_state(&pool, outbox_id)
+            .await
+            .expect("read outbox row"),
+        build_row_state(false, false, false, 0)
+    );
+}
+
+#[sqlx::test(migrations = "../postgres_db/migrations")]
+async fn relay_batch_missing_stream_on_connected_nats_releases_rows_without_counting(pool: PgPool) {
+    let (jetstream, _stream_guard) = connect_empty_test_jetstream().await;
+    let relay = OutboxRelay::new(
+        pool.clone(),
+        jetstream.clone(),
+        &ParkedRowsMetric::new().meter(),
+    );
+    let outbox_id = insert_test_outbox_row(&pool, "anime.updated", b"notice", None)
+        .await
+        .expect("insert outbox row");
+
+    let batch_outcome = relay.relay_batch().await;
+    ensure_streams(&jetstream, StreamReplicas::SINGLE_SERVER)
+        .await
+        .expect("restore streams for other tests");
+
+    let batch_error = batch_outcome.expect_err("stream is missing");
+    let batch_text = format!("{batch_error:#}");
+    assert!(
+        batch_text.starts_with("NATS did not answer for 1 of 1 outbox rows"),
+        "{batch_text}"
+    );
+    assert_eq!(
+        read_outbox_row_state(&pool, outbox_id)
+            .await
+            .expect("read outbox row"),
+        build_row_state(false, false, false, 0)
+    );
+}
+
+#[sqlx::test(migrations = "../postgres_db/migrations")]
+async fn relay_batch_closed_pool_names_claim_step(pool: PgPool) {
+    let (jetstream, _stream_guard) = connect_test_jetstream().await;
+    let relay = OutboxRelay::new(pool.clone(), jetstream, &ParkedRowsMetric::new().meter());
+    pool.close().await;
+
+    let batch_error = relay.relay_batch().await.expect_err("the pool is closed");
+
+    let batch_text = format!("{batch_error:#}");
+    assert!(
+        batch_text.starts_with("cannot claim outbox rows to publish: database error: "),
+        "{batch_text}"
+    );
+}
+
+#[sqlx::test(migrations = "../postgres_db/migrations")]
+async fn record_batch_outcome_closed_pool_names_failed_statement(pool: PgPool) {
+    let relay = OutboxRelay::new(
+        pool.clone(),
+        connect_unreachable_jetstream().await,
+        &ParkedRowsMetric::new().meter(),
+    );
+    let claimed_until = Utc::now();
+    pool.close().await;
+    let cases = [
+        (
+            BatchOutcome {
+                published_ids: vec![Uuid::now_v7()],
+                ..BatchOutcome::default()
+            },
+            "cannot mark 1 confirmed outbox rows as published",
+        ),
+        (
+            BatchOutcome {
+                refused_ids: vec![Uuid::now_v7()],
+                ..BatchOutcome::default()
+            },
+            "cannot record refused sends for 1 outbox rows",
+        ),
+        (
+            BatchOutcome {
+                unavailable_ids: vec![Uuid::now_v7()],
+                ..BatchOutcome::default()
+            },
+            "cannot release claims on 1 outbox rows NATS did not answer for",
+        ),
+    ];
+
+    for (batch_outcome, expected_context) in cases {
+        let record_error = relay
+            .record_batch_outcome(&batch_outcome, claimed_until)
+            .await
+            .expect_err("the pool is closed");
+        assert_eq!(record_error.to_string(), expected_context);
+    }
+}
+
+#[sqlx::test(migrations = "../postgres_db/migrations")]
+async fn run_publishes_rows_then_waits_while_idle(pool: PgPool) {
+    let (jetstream, _stream_guard) = connect_test_jetstream().await;
+    let relay = OutboxRelay::new(
+        pool.clone(),
+        jetstream.clone(),
+        &ParkedRowsMetric::new().meter(),
+    );
+    let outbox_id = insert_test_outbox_row(&pool, "episode.deleted", b"run", None)
+        .await
+        .expect("insert outbox row");
+
+    let run_outcome = tokio::time::timeout(Duration::from_secs(3), relay.run()).await;
+
+    assert!(run_outcome.is_err(), "the relay runs until it is stopped");
+    assert_eq!(
+        read_outbox_row_state(&pool, outbox_id)
+            .await
+            .expect("read outbox row"),
+        build_row_state(false, true, false, 0)
+    );
+}
+
+#[sqlx::test(migrations = "../postgres_db/migrations")]
+#[traced_test]
+async fn run_failed_batch_logs_and_keeps_running(pool: PgPool) {
+    let relay = OutboxRelay::new(
+        pool.clone(),
+        connect_unreachable_jetstream().await,
+        &ParkedRowsMetric::new().meter(),
+    );
+
+    let run_outcome = tokio::time::timeout(Duration::from_secs(1), relay.run()).await;
+
+    assert!(run_outcome.is_err(), "a failed batch never stops the relay");
+    assert!(logs_contain("outbox batch failed"));
+    assert!(logs_contain("NATS connection is not ready"));
+}
+
+#[tokio::test(start_paused = true)]
+#[traced_test]
+async fn supervise_outbox_relay_panicked_task_restarts_after_wait() {
+    let start_count = Arc::new(AtomicUsize::new(0));
+    let task_starts = Arc::clone(&start_count);
+    let start_relay = move || {
+        let start_number = task_starts.fetch_add(1, Ordering::SeqCst);
+        async move {
+            assert!(start_number > 0, "the first relay task fails");
+            std::future::pending::<Infallible>().await
+        }
+    };
+
+    let restart_outcome =
+        tokio::time::timeout(RELAY_FAILURE_WAIT * 3, supervise_outbox_relay(start_relay)).await;
+
+    assert!(
+        restart_outcome.is_err(),
+        "the supervisor runs until it is stopped"
+    );
+    assert_eq!(start_count.load(Ordering::SeqCst), 2);
+    assert!(logs_contain(
+        "outbox relay stopped (panicked: {task.panicked}) and restarts"
+    ));
+    assert!(logs_contain(
+        "panicked with message \"the first relay task fails\""
+    ));
+    assert!(logs_contain("retry.wait_seconds=5.0"));
+    assert!(logs_contain("task.panicked=true"));
+}
+
+#[tokio::test]
+async fn supervise_outbox_relay_dropping_supervisor_aborts_child_task() {
+    let child_dropped = Arc::new(Notify::new());
+    let child_started = Arc::new(Notify::new());
+    let dropped_signal = Arc::clone(&child_dropped);
+    let started_notify = Arc::clone(&child_started);
+
+    let supervisor = tokio::spawn(supervise_outbox_relay(move || {
+        let drop_guard = DropSignal(Arc::clone(&dropped_signal));
+        let notify = Arc::clone(&started_notify);
+        async move {
+            let _guard = drop_guard;
+            notify.notify_one();
+            std::future::pending::<Infallible>().await
+        }
+    }));
+
+    child_started.notified().await;
+    supervisor.abort();
+    let _ = supervisor.await;
+
+    tokio::time::timeout(Duration::from_secs(1), child_dropped.notified())
+        .await
+        .expect("dropping the supervisor must abort its child task");
+}
+
+#[sqlx::test(migrations = "../postgres_db/migrations")]
+async fn supervise_outbox_relay_runs_relay_which_records_zero_parked_rows(pool: PgPool) {
+    let (jetstream, _stream_guard) = connect_test_jetstream().await;
+    let metric = ParkedRowsMetric::new();
+    let relay = OutboxRelay::new(pool.clone(), jetstream, &metric.meter());
+    let outbox_id = insert_test_outbox_row(&pool, "character.deleted", b"supervised", None)
+        .await
+        .expect("insert outbox row");
+
+    let supervise_outcome = tokio::time::timeout(
+        Duration::from_secs(3),
+        supervise_outbox_relay(move || relay.clone().run()),
+    )
+    .await;
+
+    assert!(
+        supervise_outcome.is_err(),
+        "the supervisor runs until it is stopped"
+    );
+    assert_eq!(metric.read_total(), Some(0));
+    assert_eq!(
+        read_outbox_row_state(&pool, outbox_id)
+            .await
+            .expect("read outbox row"),
+        build_row_state(false, true, false, 0)
+    );
+}
