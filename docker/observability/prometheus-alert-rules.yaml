@@ -255,9 +255,12 @@ groups:
       # subject no stream holds, so it stops blocking the rows behind it. A parked row is never
       # sent until someone fixes the cause and clears parked_at, so every one needs a look. The
       # relay records the counter as 0 when it is created, so increase() sees the first park after a
-      # restart, and reads a restart's reset to 0 as a reset rather than a fall.
+      # restart, and reads a restart's reset to 0 as a reset rather than a fall. Note: the default
+      # 60s OTel PeriodicReader interval (plus the 15s Prometheus scrape interval) leaves a brief
+      # startup window before 0 is scraped, and running multiple replicas without instance labels
+      # shares one counter series; ECHO-122's standing SQL gauge closes both gaps.
       - alert: OutboxRowParked
-        expr: sum by (exported_job) (increase(outbox_relay_rows_parked_total[5m])) > 0
+        expr: sum by (exported_job, deployment_environment) (increase(outbox_relay_rows_parked_total[5m])) > 0
         labels:
           severity: warning
           component: postgres-service

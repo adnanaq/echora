@@ -14,10 +14,10 @@ rule_files:
 evaluation_interval: 15s
 
 tests:
-  # A park after the relay recorded 0 at startup fires.
+  # A park after the relay recorded 0 at startup fires and preserves deployment_environment.
   - interval: 15s
     input_series:
-      - series: 'outbox_relay_rows_parked_total{exported_job="postgres-service"}'
+      - series: 'outbox_relay_rows_parked_total{exported_job="postgres-service",deployment_environment="dev"}'
         values: "0 0 0 1 1 1 1"
     alert_rule_test:
       - eval_time: 75s
@@ -25,6 +25,7 @@ tests:
         exp_alerts:
           - exp_labels:
               exported_job: postgres-service
+              deployment_environment: dev
               severity: warning
               component: postgres-service
             exp_annotations:
@@ -34,7 +35,7 @@ tests:
   # A park soon after a restart, whose counter fell back to 0, still fires.
   - interval: 15s
     input_series:
-      - series: 'outbox_relay_rows_parked_total{exported_job="postgres-service"}'
+      - series: 'outbox_relay_rows_parked_total{exported_job="postgres-service",deployment_environment="dev"}'
         values: "3 3 0 0 1 1"
     alert_rule_test:
       - eval_time: 75s
@@ -42,16 +43,37 @@ tests:
         exp_alerts:
           - exp_labels:
               exported_job: postgres-service
+              deployment_environment: dev
               severity: warning
               component: postgres-service
             exp_annotations:
               summary: "An outbox row was parked"
               description: "Outbox rows were parked in the last 5 minutes (1.1), and they will not be published. Find them in the postgres-service log as outbox.row.parked, or as the outbox rows whose parked_at is set. Fix the cause, then clear parked_at and publish_failures to send them again.\n"
 
+  # Separate environments stay isolated so a park in dev only alerts for dev.
+  - interval: 15s
+    input_series:
+      - series: 'outbox_relay_rows_parked_total{exported_job="postgres-service",deployment_environment="dev"}'
+        values: "0 0 1 1 1 1"
+      - series: 'outbox_relay_rows_parked_total{exported_job="postgres-service",deployment_environment="prod"}'
+        values: "0 0 0 0 0 0"
+    alert_rule_test:
+      - eval_time: 75s
+        alertname: OutboxRowParked
+        exp_alerts:
+          - exp_labels:
+              exported_job: postgres-service
+              deployment_environment: dev
+              severity: warning
+              component: postgres-service
+            exp_annotations:
+              summary: "An outbox row was parked"
+              description: "Outbox rows were parked in the last 5 minutes (1), and they will not be published. Find them in the postgres-service log as outbox.row.parked, or as the outbox rows whose parked_at is set. Fix the cause, then clear parked_at and publish_failures to send them again.\n"
+
   # The alert resolves once no row was parked for 5 minutes.
   - interval: 15s
     input_series:
-      - series: 'outbox_relay_rows_parked_total{exported_job="postgres-service"}'
+      - series: 'outbox_relay_rows_parked_total{exported_job="postgres-service",deployment_environment="dev"}'
         values: "0 1 1x30"
     alert_rule_test:
       - eval_time: 7m
@@ -61,7 +83,7 @@ tests:
   # A relay that never parks a row stays quiet.
   - interval: 15s
     input_series:
-      - series: 'outbox_relay_rows_parked_total{exported_job="postgres-service"}'
+      - series: 'outbox_relay_rows_parked_total{exported_job="postgres-service",deployment_environment="dev"}'
         values: "0x20"
     alert_rule_test:
       - eval_time: 4m
@@ -72,7 +94,7 @@ tests:
   # when it is created. This case documents the limit of increase(), so it expects no alert.
   - interval: 15s
     input_series:
-      - series: 'outbox_relay_rows_parked_total{exported_job="postgres-service"}'
+      - series: 'outbox_relay_rows_parked_total{exported_job="postgres-service",deployment_environment="dev"}'
         values: "1 1 1 1"
     alert_rule_test:
       - eval_time: 45s
