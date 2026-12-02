@@ -28,6 +28,8 @@ A migration that builds an index with `CREATE INDEX CONCURRENTLY` starts with `-
 | `connect_pool`, `run_migrations` | Open a pool and bring the schema up to date |
 | `record_page_observation` | Store one fetch of a provider page: a success, the provider's "not found", or a failure |
 | `load_anime`, `save_anime` | Read a work's pages, corrections, known episodes and version; save its merged record |
+| `find_entities_by_pages` | Batch-lookup undeleted anime, episode and character owners of provider pages with their roles and current versions |
+| `create_anime`, `relink_pages`, `delete_anime` | Create unmerged works with caller-assigned IDs and page links, move or promote source and partial-source pages between works, and soft-delete works while updating graph edges, versions and outbox events |
 | `link_anime_source_page` | Link a page to a work as its source, and tell the works whose relations, and the characters whose appearances, now reach it |
 | `load_episode`, `save_episode` | The same for an episode |
 | `mark_episode_aired` | Write the aired notification once, after the episode's air time has passed |
@@ -58,6 +60,7 @@ A migration that builds an index with `CREATE INDEX CONCURRENTLY` starts with `-
 - `is_not_found()` for a missing or deleted entity;
 - `is_version_conflict()` for a stale `expected_version`, or a serialization failure;
 - `is_invalid_argument()` for input that breaks a rule, or text PostgreSQL cannot store, such as a NUL byte;
+- `is_precondition_failed()` for stored state conflicts, such as a page already owned by another work or a work already deleted with a different merge target;
 - `is_unique_violation()` and `is_foreign_key_violation()` for constraints PostgreSQL enforced;
 - `is_migration()` and `is_database()` for everything else.
 
@@ -68,6 +71,7 @@ When `RUST_BACKTRACE` is set, the error also captures a backtrace and prints it 
 - `postgres_db.migrations.applied`
 - `postgres_db.provider_page.recorded`, with the page key and whether it changed
 - `postgres_db.anime.saved`, `postgres_db.episode.saved` and `postgres_db.character.saved`, with the ID, version and event subject
+- `postgres_db.anime.created`, `postgres_db.anime.pages_relinked` and `postgres_db.anime.deleted`, for work creation, page relinking and soft deletion
 
 ## Features
 

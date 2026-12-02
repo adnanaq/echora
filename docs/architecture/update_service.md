@@ -155,7 +155,7 @@ An episode's or a character's refresh shares the same parameterized workflow eng
   - A pass every 15 minutes finds the entities still marked, so the change is merged even when the `merge_requested` signal was lost. (ECHO-117)
 - **Merge version.** A refresh also merges, without fetching, when the entity was last merged by older mapping or merge code (`merge_version`), so a mapping fix reaches every entity, including those the sweep otherwise leaves alone. (~~ECHO-111~~)
 - **A page the provider says is gone stays.**
-  - Seed releases never remove pages. (ECHO-107)
+  - ~~Seed releases never remove pages. (ECHO-107)~~
   - `FetchPage` reports the provider's own "not found" as `is_not_found`. (ECHO-99)
   - ~~`StorePage` marks the page missing, keeps its last data in the merge, and after two answers a day apart sends it for review as a `dead_page`. With the provider's `DEAD_PAGE_REVIEW` setting turned off, once reviews keep confirming, it marks the page dead directly. (ECHO-97)~~
   - Otherwise only an approval marks it dead. (P-ECHO-15)
@@ -195,7 +195,7 @@ The same workflow serves two other cases:
 
 - **First enrichment of a new work.** Every page is due, so every page is fetched, then the work is merged once, and each episode it lists starts its own first refresh. Its characters come from the character list and refresh on their own. (~~ECHO-111~~) (ECHO-135)
 - **A page moving between works**, after a seed release or a review answer.
-  - The links change in PostgreSQL. (ECHO-107)
+  - ~~The links change in PostgreSQL. (ECHO-107)~~
   - Each affected work is merged again from its stored pages, and only a page new to the catalogue is fetched. (~~ECHO-111~~)
 
 ### One door per entity
