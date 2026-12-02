@@ -28,16 +28,18 @@ use echora_protos::postgres_service_proto::v1::postgres_service_server::{
     PostgresService, PostgresServiceServer,
 };
 use echora_protos::postgres_service_proto::v1::{
-    EntityPage, GetAnimeRequest, GetAnimeResponse, GetCharacterRequest, GetCharacterResponse,
-    GetEpisodeRequest, GetEpisodeResponse, ListDueAnimeRequest, ListDueAnimeResponse,
-    ListDueCharactersRequest, ListDueCharactersResponse, ListDueEpisodesRequest,
-    ListDueEpisodesResponse, ListDuePagesRequest, ListDuePagesResponse, ListEntityPagesRequest,
-    ListEntityPagesResponse, ListEntityVersionsRequest, ListEntityVersionsResponse,
-    ListEpisodesRequest, ListEpisodesResponse, ListRequestedMergesRequest,
-    ListRequestedMergesResponse, ListScoreAnimeRequest, ListScoreAnimeResponse,
-    ListUpcomingEpisodesRequest, ListUpcomingEpisodesResponse, LoadAnimeRequest, LoadAnimeResponse,
-    LoadCharacterRequest, LoadCharacterResponse, LoadEpisodeRequest, LoadEpisodeResponse,
-    MarkEpisodeAiredRequest, MarkEpisodeAiredResponse, RecordRefreshRequest, RecordRefreshResponse,
+    CreateAnimeRequest, CreateAnimeResponse, DeleteAnimeRequest, DeleteAnimeResponse, EntityPage,
+    FindEntitiesByPagesRequest, FindEntitiesByPagesResponse, GetAnimeRequest, GetAnimeResponse,
+    GetCharacterRequest, GetCharacterResponse, GetEpisodeRequest, GetEpisodeResponse,
+    ListDueAnimeRequest, ListDueAnimeResponse, ListDueCharactersRequest, ListDueCharactersResponse,
+    ListDueEpisodesRequest, ListDueEpisodesResponse, ListDuePagesRequest, ListDuePagesResponse,
+    ListEntityPagesRequest, ListEntityPagesResponse, ListEntityVersionsRequest,
+    ListEntityVersionsResponse, ListEpisodesRequest, ListEpisodesResponse,
+    ListRequestedMergesRequest, ListRequestedMergesResponse, ListScoreAnimeRequest,
+    ListScoreAnimeResponse, ListUpcomingEpisodesRequest, ListUpcomingEpisodesResponse,
+    LoadAnimeRequest, LoadAnimeResponse, LoadCharacterRequest, LoadCharacterResponse,
+    LoadEpisodeRequest, LoadEpisodeResponse, MarkEpisodeAiredRequest, MarkEpisodeAiredResponse,
+    RecordRefreshRequest, RecordRefreshResponse, RelinkPagesRequest, RelinkPagesResponse,
     SaveAnimeRequest, SaveAnimeResponse, SaveCharacterRequest, SaveCharacterResponse,
     SaveEpisodeRequest, SaveEpisodeResponse, StorePageRequest, StorePageResponse,
 };
@@ -433,6 +435,34 @@ impl PostgresService for ConfigurableCatalogueMock {
         &self,
         _request: Request<ListDuePagesRequest>,
     ) -> Result<Response<ListDuePagesResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn find_entities_by_pages(
+        &self,
+        _request: Request<FindEntitiesByPagesRequest>,
+    ) -> Result<Response<FindEntitiesByPagesResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn create_anime(
+        &self,
+        _request: Request<CreateAnimeRequest>,
+    ) -> Result<Response<CreateAnimeResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn relink_pages(
+        &self,
+        _request: Request<RelinkPagesRequest>,
+    ) -> Result<Response<RelinkPagesResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn delete_anime(
+        &self,
+        _request: Request<DeleteAnimeRequest>,
+    ) -> Result<Response<DeleteAnimeResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
 }

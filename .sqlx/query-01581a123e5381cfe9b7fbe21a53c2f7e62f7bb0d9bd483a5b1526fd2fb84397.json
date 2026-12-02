@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO anime_source (anime_id, provider, entity_type, address)\n             SELECT anime_id, provider_name, 'anime', page_address\n             FROM UNNEST($1::uuid[], $2::text[], $3::text[])\n                  AS entry(anime_id, provider_name, page_address)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "01581a123e5381cfe9b7fbe21a53c2f7e62f7bb0d9bd483a5b1526fd2fb84397"
+}

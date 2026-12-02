@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        -- reached_anime holds every (character, anime) pair the characters reach, once each.\n        WITH reached_anime AS (\n            SELECT DISTINCT appearance.character_id, anime_page.anime_id\n            FROM character_animeography appearance\n            JOIN anime_source anime_page\n              ON anime_page.provider = appearance.anime_page_provider\n             AND anime_page.address = appearance.anime_page_address\n            JOIN anime ON anime.id = anime_page.anime_id AND anime.deleted_at IS NULL\n            WHERE appearance.character_id = ANY($1)\n        )\n        INSERT INTO graph_edge (from_id, from_node_type, to_id, to_node_type, edge_type)\n        SELECT anime_id, 'anime', character_id, 'character', 'FEATURES' FROM reached_anime\n        UNION ALL\n        SELECT character_id, 'character', anime_id, 'anime', 'APPEARS_IN' FROM reached_anime\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5a912bb2876cd075effde7fec7ba06e645c3c7697f3e9f39b1b5cadc9e6302c7"
+}

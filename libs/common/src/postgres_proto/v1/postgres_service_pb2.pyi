@@ -180,6 +180,94 @@ class SaveCharacterResponse(_message.Message):
     version: int
     def __init__(self, has_changed: _Optional[bool] = ..., version: _Optional[int] = ...) -> None: ...
 
+class FindEntitiesByPagesRequest(_message.Message):
+    __slots__ = ("page_keys",)
+    PAGE_KEYS_FIELD_NUMBER: _ClassVar[int]
+    page_keys: _containers.RepeatedCompositeFieldContainer[_merge_pb2.PageKey]
+    def __init__(self, page_keys: _Optional[_Iterable[_Union[_merge_pb2.PageKey, _Mapping]]] = ...) -> None: ...
+
+class FindEntitiesByPagesResponse(_message.Message):
+    __slots__ = ("page_owners",)
+    PAGE_OWNERS_FIELD_NUMBER: _ClassVar[int]
+    page_owners: _containers.RepeatedCompositeFieldContainer[PageOwner]
+    def __init__(self, page_owners: _Optional[_Iterable[_Union[PageOwner, _Mapping]]] = ...) -> None: ...
+
+class PageOwner(_message.Message):
+    __slots__ = ("page_key", "entity_id", "is_partial_source", "version")
+    PAGE_KEY_FIELD_NUMBER: _ClassVar[int]
+    ENTITY_ID_FIELD_NUMBER: _ClassVar[int]
+    IS_PARTIAL_SOURCE_FIELD_NUMBER: _ClassVar[int]
+    VERSION_FIELD_NUMBER: _ClassVar[int]
+    page_key: _merge_pb2.PageKey
+    entity_id: str
+    is_partial_source: bool
+    version: int
+    def __init__(self, page_key: _Optional[_Union[_merge_pb2.PageKey, _Mapping]] = ..., entity_id: _Optional[str] = ..., is_partial_source: _Optional[bool] = ..., version: _Optional[int] = ...) -> None: ...
+
+class CreateAnimeRequest(_message.Message):
+    __slots__ = ("new_works",)
+    NEW_WORKS_FIELD_NUMBER: _ClassVar[int]
+    new_works: _containers.RepeatedCompositeFieldContainer[NewAnime]
+    def __init__(self, new_works: _Optional[_Iterable[_Union[NewAnime, _Mapping]]] = ...) -> None: ...
+
+class NewAnime(_message.Message):
+    __slots__ = ("anime_id", "source_pages", "partial_source_pages")
+    ANIME_ID_FIELD_NUMBER: _ClassVar[int]
+    SOURCE_PAGES_FIELD_NUMBER: _ClassVar[int]
+    PARTIAL_SOURCE_PAGES_FIELD_NUMBER: _ClassVar[int]
+    anime_id: str
+    source_pages: _containers.RepeatedCompositeFieldContainer[_merge_pb2.PageKey]
+    partial_source_pages: _containers.RepeatedCompositeFieldContainer[_merge_pb2.PageKey]
+    def __init__(self, anime_id: _Optional[str] = ..., source_pages: _Optional[_Iterable[_Union[_merge_pb2.PageKey, _Mapping]]] = ..., partial_source_pages: _Optional[_Iterable[_Union[_merge_pb2.PageKey, _Mapping]]] = ...) -> None: ...
+
+class CreateAnimeResponse(_message.Message):
+    __slots__ = ("created_anime_ids",)
+    CREATED_ANIME_IDS_FIELD_NUMBER: _ClassVar[int]
+    created_anime_ids: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, created_anime_ids: _Optional[_Iterable[str]] = ...) -> None: ...
+
+class RelinkPagesRequest(_message.Message):
+    __slots__ = ("page_moves",)
+    PAGE_MOVES_FIELD_NUMBER: _ClassVar[int]
+    page_moves: _containers.RepeatedCompositeFieldContainer[PageMove]
+    def __init__(self, page_moves: _Optional[_Iterable[_Union[PageMove, _Mapping]]] = ...) -> None: ...
+
+class PageMove(_message.Message):
+    __slots__ = ("page_key", "from_anime_id", "to_anime_id", "is_partial_source")
+    PAGE_KEY_FIELD_NUMBER: _ClassVar[int]
+    FROM_ANIME_ID_FIELD_NUMBER: _ClassVar[int]
+    TO_ANIME_ID_FIELD_NUMBER: _ClassVar[int]
+    IS_PARTIAL_SOURCE_FIELD_NUMBER: _ClassVar[int]
+    page_key: _merge_pb2.PageKey
+    from_anime_id: str
+    to_anime_id: str
+    is_partial_source: bool
+    def __init__(self, page_key: _Optional[_Union[_merge_pb2.PageKey, _Mapping]] = ..., from_anime_id: _Optional[str] = ..., to_anime_id: _Optional[str] = ..., is_partial_source: _Optional[bool] = ...) -> None: ...
+
+class RelinkPagesResponse(_message.Message):
+    __slots__ = ("affected_anime_ids",)
+    AFFECTED_ANIME_IDS_FIELD_NUMBER: _ClassVar[int]
+    affected_anime_ids: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, affected_anime_ids: _Optional[_Iterable[str]] = ...) -> None: ...
+
+class DeleteAnimeRequest(_message.Message):
+    __slots__ = ("anime_id", "expected_version", "merged_into_anime_id")
+    ANIME_ID_FIELD_NUMBER: _ClassVar[int]
+    EXPECTED_VERSION_FIELD_NUMBER: _ClassVar[int]
+    MERGED_INTO_ANIME_ID_FIELD_NUMBER: _ClassVar[int]
+    anime_id: str
+    expected_version: int
+    merged_into_anime_id: str
+    def __init__(self, anime_id: _Optional[str] = ..., expected_version: _Optional[int] = ..., merged_into_anime_id: _Optional[str] = ...) -> None: ...
+
+class DeleteAnimeResponse(_message.Message):
+    __slots__ = ("has_changed", "version")
+    HAS_CHANGED_FIELD_NUMBER: _ClassVar[int]
+    VERSION_FIELD_NUMBER: _ClassVar[int]
+    has_changed: bool
+    version: int
+    def __init__(self, has_changed: _Optional[bool] = ..., version: _Optional[int] = ...) -> None: ...
+
 class ListEntityPagesRequest(_message.Message):
     __slots__ = ("entity_type", "entity_id")
     ENTITY_TYPE_FIELD_NUMBER: _ClassVar[int]

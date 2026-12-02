@@ -12,9 +12,10 @@ pub struct Error {
 
 #[derive(Debug)]
 enum ErrorKind {
-    NotFound,
+    NotFound(Option<String>),
     InvalidArgument(String),
     InvalidKey(Box<echora_domain::KeyError>),
+    PreconditionFailed(String),
     VersionConflict(String),
     UniqueViolation(String),
     ForeignKeyViolation(String),
@@ -45,7 +46,40 @@ impl Error {
     /// ```
     #[must_use]
     pub fn not_found() -> Self {
-        Self::from_kind(ErrorKind::NotFound)
+        Self::from_kind(ErrorKind::NotFound(None))
+    }
+
+    /// Creates a not-found error carrying contextual `message`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use postgres_db::Error;
+    ///
+    /// let missing_anime_error = Error::not_found_with_message("anime 0195 not found");
+    /// assert!(missing_anime_error.is_not_found());
+    /// assert!(missing_anime_error.to_string().starts_with("record not found: anime 0195 not found"));
+    /// ```
+    #[must_use]
+    pub fn not_found_with_message(message: impl Into<String>) -> Self {
+        Self::from_kind(ErrorKind::NotFound(Some(message.into())))
+    }
+
+    /// Creates a precondition-failed error with `message`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use postgres_db::Error;
+    ///
+    /// let ownership_error = Error::precondition_failed("page already owned by another work");
+    /// assert!(ownership_error.is_precondition_failed());
+    /// assert!(!ownership_error.is_invalid_argument());
+    /// assert!(ownership_error.to_string().starts_with("precondition failed: page already owned by another work"));
+    /// ```
+    #[must_use]
+    pub fn precondition_failed(message: impl Into<String>) -> Self {
+        Self::from_kind(ErrorKind::PreconditionFailed(message.into()))
     }
 
     /// Creates an invalid-argument error with `message`.
@@ -141,7 +175,25 @@ impl Error {
     /// ```
     #[must_use]
     pub fn is_not_found(&self) -> bool {
-        matches!(self.kind, ErrorKind::NotFound)
+        matches!(self.kind, ErrorKind::NotFound(_))
+    }
+
+    /// Returns `true` when stored state prevented the operation from proceeding.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use postgres_db::Error;
+    ///
+    /// let err = Error::precondition_failed("page belongs to another work");
+    /// assert!(err.is_precondition_failed());
+    ///
+    /// let missing_row = Error::not_found();
+    /// assert!(!missing_row.is_precondition_failed());
+    /// ```
+    #[must_use]
+    pub fn is_precondition_failed(&self) -> bool {
+        matches!(self.kind, ErrorKind::PreconditionFailed(_))
     }
 
     /// Returns `true` when the caller passed an invalid argument.
@@ -259,9 +311,13 @@ impl Error {
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
-            ErrorKind::NotFound => write!(formatter, "record not found"),
+            ErrorKind::NotFound(None) => write!(formatter, "record not found"),
+            ErrorKind::NotFound(Some(message)) => write!(formatter, "record not found: {message}"),
             ErrorKind::InvalidArgument(message) => write!(formatter, "invalid argument: {message}"),
             ErrorKind::InvalidKey(err) => write!(formatter, "invalid argument: {err}"),
+            ErrorKind::PreconditionFailed(message) => {
+                write!(formatter, "precondition failed: {message}")
+            }
             ErrorKind::VersionConflict(message) => write!(formatter, "version conflict: {message}"),
             ErrorKind::UniqueViolation(message) => {
                 write!(formatter, "unique constraint violation: {message}")
@@ -288,8 +344,9 @@ impl std::error::Error for Error {
             ErrorKind::Migration(err) => Some(err),
             ErrorKind::Database(err) => Some(err),
             ErrorKind::InvalidKey(err) => Some(err.as_ref()),
-            ErrorKind::NotFound
+            ErrorKind::NotFound(_)
             | ErrorKind::InvalidArgument(_)
+            | ErrorKind::PreconditionFailed(_)
             | ErrorKind::VersionConflict(_)
             | ErrorKind::UniqueViolation(_)
             | ErrorKind::ForeignKeyViolation(_) => None,
@@ -300,7 +357,7 @@ impl std::error::Error for Error {
 impl From<sqlx::Error> for Error {
     fn from(err: sqlx::Error) -> Self {
         match &err {
-            sqlx::Error::RowNotFound => Self::from_kind(ErrorKind::NotFound),
+            sqlx::Error::RowNotFound => Self::from_kind(ErrorKind::NotFound(None)),
             sqlx::Error::Database(db_err) => {
                 /// PostgreSQL SQLSTATE for `unique_violation`.
                 const PG_UNIQUE_VIOLATION: &str = "23505";
@@ -380,6 +437,23 @@ mod tests {
         assert!(not_found.source().is_none());
         assert_eq!(not_found.to_string(), "record not found");
 
+        let not_found_detail = Error::not_found_with_message("anime missing");
+        assert!(not_found_detail.is_not_found());
+        assert_eq!(
+            not_found_detail.to_string(),
+            "record not found: anime missing"
+        );
+        assert!(not_found_detail.source().is_none());
+
+        let precondition = Error::precondition_failed("already owned");
+        assert!(precondition.is_precondition_failed());
+        assert!(!precondition.is_not_found());
+        assert_eq!(
+            precondition.to_string(),
+            "precondition failed: already owned"
+        );
+        assert!(precondition.source().is_none());
+
         let conflict = Error::version_conflict("expected version 2, found 3");
         assert!(conflict.is_version_conflict());
         assert!(!conflict.is_not_found());
@@ -450,11 +524,11 @@ mod tests {
     #[test]
     fn display_captured_backtrace_follows_summary() {
         let traced_error = Error {
-            kind: ErrorKind::NotFound,
+            kind: ErrorKind::NotFound(None),
             backtrace: Backtrace::force_capture(),
         };
         let untraced_error = Error {
-            kind: ErrorKind::NotFound,
+            kind: ErrorKind::NotFound(None),
             backtrace: Backtrace::disabled(),
         };
 
