@@ -206,6 +206,7 @@ services:
       - ENRICHMENT_SERVICE_PORT=8002
       - ENRICHMENT_DEFAULT_FILE_PATH=/app/assets/seed_data/anime-offline-database.json
       - ENRICHMENT_OUTPUT_DIR=/app/assets/seed_data
+      - ENRICHMENT_MAX_CONCURRENT_BROWSERS=${ENRICHMENT_MAX_CONCURRENT_BROWSERS:-4}
       # AniDB HTTP API client registration; AniDB refuses requests without it.
       - ANIDB_CLIENT=${ANIDB_CLIENT:?set ANIDB_CLIENT in .env}
       - ANIDB_CLIENTVER=${ANIDB_CLIENTVER:?set ANIDB_CLIENTVER in .env}
@@ -412,6 +413,9 @@ services:
       - TEMPORAL_NAMESPACE=echora-dev
       - POSTGRES_SERVICE_ADDRESS=http://postgres-service:8004
       - ENRICHMENT_SERVICE_ADDRESS=http://enrichment-service:8002
+      - ENRICHMENT_FETCH_SERVICE_ADDRESS=${ENRICHMENT_FETCH_SERVICE_ADDRESS:-}
+      - ENRICHMENT_MERGE_SERVICE_ADDRESS=${ENRICHMENT_MERGE_SERVICE_ADDRESS:-}
+      - ANIDB_DAILY_BUDGET=${ANIDB_DAILY_BUDGET:-150}
       - OTEL_ENABLED=${OTEL_ENABLED:-false}
       - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}
       - OTEL_ENABLE_TRACING=true

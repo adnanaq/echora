@@ -72,7 +72,7 @@ Run `update_service configure-queues` once per deploy (for example as a pre-depl
 ## Layout
 
 - `src/main.rs` sets `MiMalloc` as the allocator, parses the optional `configure-queues` subcommand, starts telemetry, loads the settings, and runs either queue configuration or the worker fleet until `SIGINT` or `SIGTERM`.
-- `src/lib.rs` defines `UpdateServiceSettings`, `ConfiguredProviderQueue`, `configure_provider_queues`, `configure_provider_queues_with_client`, `build_runtime_options`, `list_worker_queue_specs`, `build_all_worker_options`, and `run_workers`.
+- `src/lib.rs` defines `QueueConfigSettings`, `UpdateServiceSettings`, `ConfiguredProviderQueue`, `configure_provider_queues`, `configure_provider_queues_with_client`, `build_runtime_options`, `list_worker_queue_specs`, `build_all_worker_options`, and `run_workers`.
 - `src/grpc_clients.rs` defines `GrpcCatalogueAdapter`, `TemporalWorkflowStarter` (with batch target deduplication and `execute_update_with_start_workflow` for `fetch_requested` updates), gzip/64 MiB tonic client builders, and exhaustive gRPC and Temporal client error mapping (`map_workflow_start_error`, `map_workflow_update_with_start_error`) using shared protobuf stubs from `crates/echora_protos`.
 - `tests/support/mod.rs` holds the shared in-process gRPC mock server and workflow-completion helpers.
 - `tests/worker_config.rs` covers settings, worker options, OpenTelemetry runtime options, and `run_workers` against a local dev server.
