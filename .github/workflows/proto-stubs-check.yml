@@ -15,6 +15,7 @@ on:
       - "pyproject.toml"
       - "uv.lock"
       - "buf.yaml"
+      - ".github/workflows/proto-stubs-check.yml"
   push:
     branches: ["main"]
     paths:
@@ -30,6 +31,7 @@ on:
       - "pyproject.toml"
       - "uv.lock"
       - "buf.yaml"
+      - ".github/workflows/proto-stubs-check.yml"
 
 jobs:
   proto-stubs-check:

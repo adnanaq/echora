@@ -9,7 +9,7 @@ python_sources(
         "//libs/work_matching/src/work_matching",
         "//:reqs0#grpcio-tools",
     ],
-    # The proto scripts take only what they import, so CI runs them without the ML libraries.
+    # The proto scripts take only what they import when run through Pants; CI runs them directly with uv.
     overrides={
         "generate-proto.py": {
             "run_goal_use_sandbox": False,
