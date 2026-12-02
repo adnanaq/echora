@@ -10,7 +10,7 @@ publish.workspace = true
 workspace = true
 
 [features]
-# `delete_streams`, for tests in this and other crates that need a server without the streams.
+# `delete_streams` and `read_nats_test_url`, for tests against a dedicated NATS server.
 test-util = []
 
 [dependencies]

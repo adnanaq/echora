@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_nats::Event;
+use async_nats::connection::State;
 use async_nats::jetstream;
 use tokio::sync::Notify;
 use tracing::Level;
@@ -99,6 +100,26 @@ impl EventBus {
     #[must_use]
     pub fn jetstream(&self) -> &jetstream::Context {
         &self.jetstream
+    }
+
+    /// Returns whether the underlying NATS connection is currently connected.
+    ///
+    /// Publishers can check this before claiming work so an outage does not queue stale
+    /// requests inside the client's bounded send channel.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// # #[tokio::main(flavor = "current_thread")]
+    /// # async fn main() -> Result<(), event_bus::ConnectError> {
+    /// let event_bus = event_bus::EventBus::connect("nats://localhost:4222", "docs").await?;
+    /// let _connected = event_bus.is_connected();
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn is_connected(&self) -> bool {
+        self.jetstream.client().connection_state() == State::Connected
     }
 
     /// Sets up the streams after every successful connect, for the service's lifetime.
@@ -221,5 +242,12 @@ mod tests {
                     .ok_or(format!("no {level} line containing {text:?}"))
             });
         }
+    }
+
+    #[tokio::test]
+    async fn is_connected_unreachable_server_returns_false() {
+        let connect_outcome = EventBus::connect("nats://127.0.0.1:1", "event-bus-unit-tests").await;
+
+        assert!(connect_outcome.is_ok_and(|event_bus| !event_bus.is_connected()));
     }
 }

@@ -159,7 +159,8 @@ impl EventStream {
     /// assert_eq!(EventStream::for_subject("anime.renamed"), None);
     /// ```
     #[must_use]
-    pub fn for_subject(subject: &str) -> Option<Self> {
+    pub fn for_subject(subject: impl AsRef<str>) -> Option<Self> {
+        let subject = subject.as_ref();
         if catalogue_subjects().any(|catalogue| catalogue == subject) {
             Some(Self::AnimeEvents)
         } else if NOTIFICATION_SUBJECTS.contains(&subject) {

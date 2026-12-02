@@ -39,6 +39,7 @@ async fn connect_to_empty_server() -> (EventBus, MutexGuard<'static, ()>) {
     delete_streams(event_bus.jetstream())
         .await
         .expect("delete the streams left by an earlier test");
+    assert!(event_bus.is_connected());
     (event_bus, stream_guard)
 }
 
@@ -294,27 +295,35 @@ async fn publish_every_event_subject_lands_in_its_stream() {
         let publish_ack = publish_with(
             jetstream,
             subject,
-            PublishMessage::build().expected_stream("ANIME_EVENTS"),
+            PublishMessage::build().expected_stream(EventStream::AnimeEvents.name()),
         )
         .await
         .expect("catalogue subject is held by ANIME_EVENTS");
-        assert_eq!(publish_ack.stream, "ANIME_EVENTS", "{subject}");
+        assert_eq!(
+            publish_ack.stream,
+            EventStream::AnimeEvents.name(),
+            "{subject}"
+        );
     }
     for subject in NOTIFICATION_SUBJECTS {
         let publish_ack = publish_with(
             jetstream,
             subject,
-            PublishMessage::build().expected_stream("NOTIFICATION_EVENTS"),
+            PublishMessage::build().expected_stream(EventStream::NotificationEvents.name()),
         )
         .await
         .expect("notification subject is held by NOTIFICATION_EVENTS");
-        assert_eq!(publish_ack.stream, "NOTIFICATION_EVENTS", "{subject}");
+        assert_eq!(
+            publish_ack.stream,
+            EventStream::NotificationEvents.name(),
+            "{subject}"
+        );
     }
 
     let wrong_stream = publish_with(
         jetstream,
         "anime.created",
-        PublishMessage::build().expected_stream("NOTIFICATION_EVENTS"),
+        PublishMessage::build().expected_stream(EventStream::NotificationEvents.name()),
     )
     .await;
     assert!(
