@@ -2782,6 +2782,20 @@ mod tests {
             },
             CreateAnimeRequest {
                 new_works: vec![postgres_service_proto::v1::NewAnime {
+                    anime_id: Uuid::nil().to_string(),
+                    source_pages: Vec::new(),
+                    partial_source_pages: Vec::new(),
+                }],
+            },
+            CreateAnimeRequest {
+                new_works: vec![postgres_service_proto::v1::NewAnime {
+                    anime_id: "550e8400-e29b-41d4-a716-446655440000".to_owned(),
+                    source_pages: Vec::new(),
+                    partial_source_pages: Vec::new(),
+                }],
+            },
+            CreateAnimeRequest {
+                new_works: vec![postgres_service_proto::v1::NewAnime {
                     anime_id: valid_uuid.clone(),
                     source_pages: vec![invalid_page.clone()],
                     partial_source_pages: Vec::new(),

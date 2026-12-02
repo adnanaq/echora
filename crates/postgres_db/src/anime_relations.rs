@@ -1,7 +1,8 @@
 //! Persistence helpers for work relations, claims, source material, and companies.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use chrono::{DateTime, Utc};
 use echora_domain::{EntityType, PageKey, Provider};
 use event_bus::{CatalogueChange, catalogue_subject};
 use sqlx::{PgPool, Postgres, Transaction};
@@ -266,6 +267,146 @@ pub async fn link_anime_source_page(
     Ok(resolved_count)
 }
 
+/// One undeleted work whose `anime_related_anime` row targets a tracked anime page.
+pub(crate) struct RelatingAnimePage {
+    pub(crate) from_anime_id: Uuid,
+    pub(crate) to_page_provider: Provider,
+    pub(crate) to_page_address: String,
+}
+
+/// Ensures every `(provider, address)` anime page exists in `provider_page`.
+///
+/// # Errors
+///
+/// Returns a database error when the upsert query fails.
+pub(crate) async fn ensure_anime_provider_pages(
+    tx: &mut Transaction<'_, Postgres>,
+    anime_pages: &BTreeSet<(Provider, &str)>,
+) -> Result<(), Error> {
+    if anime_pages.is_empty() {
+        return Ok(());
+    }
+    let (provider_names, page_addresses): (Vec<&str>, Vec<&str>) = anime_pages
+        .iter()
+        .map(|(provider, address)| (provider.as_str(), *address))
+        .unzip();
+    sqlx::query!(
+        "INSERT INTO provider_page (provider, entity_type, address)
+         SELECT provider_name, 'anime', page_address
+         FROM UNNEST($1::text[], $2::text[]) AS entry(provider_name, page_address)
+         ON CONFLICT (provider, entity_type, address) DO NOTHING",
+        &provider_names as &[&str],
+        &page_addresses as &[&str],
+    )
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Reads every undeleted work whose `anime_related_anime` targets any page in `anime_pages`.
+///
+/// Callers must hold exclusive advisory locks on `anime_pages` and call this before locking any
+/// `anime` rows so all affected works can be locked together in ascending UUID order.
+///
+/// # Errors
+///
+/// Returns a database error when the query fails.
+pub(crate) async fn read_relating_anime_for_pages(
+    tx: &mut Transaction<'_, Postgres>,
+    anime_pages: &BTreeSet<(Provider, &str)>,
+) -> Result<Vec<RelatingAnimePage>, Error> {
+    if anime_pages.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (provider_names, page_addresses): (Vec<&str>, Vec<&str>) = anime_pages
+        .iter()
+        .map(|(provider, address)| (provider.as_str(), *address))
+        .unzip();
+    let relating_rows = sqlx::query!(
+        r#"
+        SELECT DISTINCT
+            relation.from_anime_id,
+            relation.to_page_provider AS "to_page_provider!: Provider",
+            relation.to_page_address
+        FROM anime_related_anime relation
+        JOIN UNNEST($1::text[], $2::text[]) AS target(provider, address)
+          ON relation.to_page_provider = target.provider
+         AND relation.to_page_address = target.address
+        JOIN anime work
+          ON work.id = relation.from_anime_id
+         AND work.deleted_at IS NULL
+        "#,
+        &provider_names as &[&str],
+        &page_addresses as &[&str],
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(relating_rows
+        .into_iter()
+        .map(|row| RelatingAnimePage {
+            from_anime_id: row.from_anime_id,
+            to_page_provider: row.to_page_provider,
+            to_page_address: row.to_page_address,
+        })
+        .collect())
+}
+
+/// Bumps `version` and `merge_requested_at` on already-locked works and emits `anime.updated` for merged targets.
+///
+/// Every ID in `anime_ids_to_bump` must already be locked `FOR NO KEY UPDATE` in ascending UUID
+/// order within `tx`. Merged works present in `outbox_anime_ids` receive an `anime.updated`
+/// outbox event carrying `traceparent`.
+///
+/// # Errors
+///
+/// Returns a database error when the update or outbox insert fails.
+pub(crate) async fn bump_anime_versions_and_notify(
+    tx: &mut Transaction<'_, Postgres>,
+    anime_ids_to_bump: &[Uuid],
+    outbox_anime_ids: &BTreeSet<Uuid>,
+    transaction_time: DateTime<Utc>,
+    traceparent: Option<&str>,
+) -> Result<(), Error> {
+    if anime_ids_to_bump.is_empty() {
+        return Ok(());
+    }
+    let updated_anime_rows = sqlx::query!(
+        r#"
+        UPDATE anime
+        SET version = version + 1,
+            merge_requested_at = COALESCE(merge_requested_at, $2)
+        WHERE id = ANY($1)
+          AND deleted_at IS NULL
+        RETURNING id, version, merged_at IS NOT NULL AS "is_merged!"
+        "#,
+        anime_ids_to_bump,
+        transaction_time,
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let mut outbox_events: Vec<(Uuid, i64)> = updated_anime_rows
+        .into_iter()
+        .filter(|row| row.is_merged && outbox_anime_ids.contains(&row.id))
+        .map(|row| (row.id, row.version))
+        .collect();
+    outbox_events.sort_unstable_by_key(|(anime_id, _)| *anime_id);
+
+    for (anime_id, version) in outbox_events {
+        crate::outbox::insert_catalogue_outbox_event(
+            tx,
+            catalogue_subject(EntityType::Anime, CatalogueChange::Updated),
+            anime_id,
+            version,
+            None,
+            transaction_time,
+            traceparent,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// Links `page_key` to a work as a source page, so relations pointing at the page now reach the work.
 ///
 /// - A page the work already holds as a partial source becomes its source.
@@ -287,34 +428,34 @@ pub(crate) async fn link_anime_source_page_in_tx(
     anime_id: Uuid,
     page_key: &PageKey,
 ) -> Result<u64, Error> {
-    // Serialize page linking with every save that names the page before locking any anime row.
-    lock_anime_pages_exclusive(
-        tx,
-        &BTreeSet::from([(page_key.provider().as_str(), page_key.address().as_str())]),
-    )
-    .await?;
+    let locked_pages = BTreeSet::from([(page_key.provider(), page_key.address().as_str())]);
+    // Lock the page exclusively and discover relating works before locking any anime row.
+    lock_anime_pages_exclusive(tx, &locked_pages).await?;
+    let relating_rows = read_relating_anime_for_pages(tx, &locked_pages).await?;
 
-    let anime_exists = sqlx::query_scalar!(
-        "SELECT 1 FROM anime WHERE id = $1 AND deleted_at IS NULL FOR NO KEY UPDATE",
-        anime_id,
+    let mut anime_ids_to_lock = BTreeSet::from([anime_id]);
+    for relating_row in &relating_rows {
+        anime_ids_to_lock.insert(relating_row.from_anime_id);
+    }
+    let ordered_lock_ids: Vec<Uuid> = anime_ids_to_lock.into_iter().collect();
+    let locked_active_ids: HashSet<Uuid> = sqlx::query_scalar!(
+        "SELECT id
+         FROM anime
+         WHERE id = ANY($1)
+           AND deleted_at IS NULL
+         ORDER BY id
+         FOR NO KEY UPDATE",
+        &ordered_lock_ids,
     )
-    .fetch_optional(&mut **tx)
+    .fetch_all(&mut **tx)
     .await?
-    .is_some();
-    if !anime_exists {
+    .into_iter()
+    .collect();
+    if !locked_active_ids.contains(&anime_id) {
         return Err(Error::not_found());
     }
 
-    sqlx::query!(
-        "INSERT INTO provider_page (provider, entity_type, address)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (provider, entity_type, address) DO NOTHING",
-        page_key.provider().as_str(),
-        page_key.entity_type().as_str(),
-        page_key.address().as_str(),
-    )
-    .execute(&mut **tx)
-    .await?;
+    ensure_anime_provider_pages(tx, &locked_pages).await?;
 
     let source_owner_id: Option<Uuid> = sqlx::query_scalar!(
         "SELECT anime_id
@@ -358,18 +499,26 @@ pub(crate) async fn link_anime_source_page_in_tx(
     )
     .execute(&mut **tx)
     .await?;
-    sqlx::query!(
-        "UPDATE anime
-         SET version = version + 1,
-             merge_requested_at = COALESCE(merge_requested_at, now())
-         WHERE id = $1",
-        anime_id,
+
+    let relating_anime_ids: BTreeSet<Uuid> = relating_rows
+        .into_iter()
+        .map(|row| row.from_anime_id)
+        .filter(|&from_id| from_id != anime_id && locked_active_ids.contains(&from_id))
+        .collect();
+    let mut anime_ids_to_bump = Vec::with_capacity(relating_anime_ids.len() + 1);
+    anime_ids_to_bump.push(anime_id);
+    anime_ids_to_bump.extend(relating_anime_ids.iter().copied());
+    let transaction_time = crate::read_transaction_time(tx).await?;
+    bump_anime_versions_and_notify(
+        tx,
+        &anime_ids_to_bump,
+        &relating_anime_ids,
+        transaction_time,
+        None,
     )
-    .execute(&mut **tx)
     .await?;
 
-    let relating_anime_ids = notify_anime_relating_to_page(tx, anime_id, page_key).await?;
-    crate::character::notify_characters_naming_anime_page(tx, page_key).await?;
+    crate::character::notify_characters_naming_anime_pages(tx, &locked_pages, None).await?;
     let relating_count = u64::try_from(relating_anime_ids.len()).unwrap_or(u64::MAX);
     let affected_pairs: BTreeSet<(Uuid, Uuid)> = relating_anime_ids
         .into_iter()
@@ -380,75 +529,6 @@ pub(crate) async fn link_anime_source_page_in_tx(
     }
 
     Ok(relating_count)
-}
-
-/// Tells every other work with a relation to `page_key` that the relation now reaches a work.
-///
-/// `anime` in the name means several anime: every other anime with a relation to the page.
-///
-/// Each such work gets a new version and a merge request, in ascending ID order so two links
-/// at once lock the rows in the same order. A merged, undeleted work also gets an
-/// `anime.updated` event, so caches and search points stop showing the relation as pending.
-/// The result lists the works, in ascending ID order.
-///
-/// # Errors
-///
-/// Returns a database error when a query fails.
-async fn notify_anime_relating_to_page(
-    tx: &mut Transaction<'_, Postgres>,
-    linked_anime_id: Uuid,
-    page_key: &PageKey,
-) -> Result<Vec<Uuid>, Error> {
-    // An UPDATE locks rows in no set order, so the rows are locked in ID order first.
-    let relating_ids: Vec<Uuid> = sqlx::query_scalar!(
-        "SELECT id
-         FROM anime
-         WHERE id IN (
-             SELECT from_anime_id
-             FROM anime_related_anime
-             WHERE to_page_provider = $1 AND to_page_address = $2 AND from_anime_id <> $3
-         )
-           AND deleted_at IS NULL
-         ORDER BY id
-         FOR NO KEY UPDATE",
-        page_key.provider().as_str(),
-        page_key.address().as_str(),
-        linked_anime_id,
-    )
-    .fetch_all(&mut **tx)
-    .await?;
-    let relating_anime_rows = sqlx::query!(
-        r#"
-        UPDATE anime
-        SET version = version + 1,
-            merge_requested_at = COALESCE(merge_requested_at, now())
-        WHERE id = ANY($1)
-        RETURNING id, version, merged_at IS NOT NULL AS "is_merged!"
-        "#,
-        &relating_ids,
-    )
-    .fetch_all(&mut **tx)
-    .await?;
-
-    let transaction_time = crate::read_transaction_time(tx).await?;
-    let mut relating_anime_ids = Vec::with_capacity(relating_anime_rows.len());
-    for relating_anime_row in relating_anime_rows {
-        if relating_anime_row.is_merged {
-            crate::outbox::insert_catalogue_outbox_event(
-                tx,
-                catalogue_subject(EntityType::Anime, CatalogueChange::Updated),
-                relating_anime_row.id,
-                relating_anime_row.version,
-                None,
-                transaction_time,
-                None,
-            )
-            .await?;
-        }
-        relating_anime_ids.push(relating_anime_row.id);
-    }
-    relating_anime_ids.sort_unstable();
-    Ok(relating_anime_ids)
 }
 
 /// Replaces a work's relations, claims, source material and companies, with their graph edges.
@@ -491,12 +571,12 @@ pub(crate) async fn lock_relation_target_pages(
     tx: &mut Transaction<'_, Postgres>,
     relations: &[AnimeRelationInput],
 ) -> Result<(), Error> {
-    let target_pages: BTreeSet<(&str, &str)> = relations
+    let target_pages: BTreeSet<(Provider, &str)> = relations
         .iter()
         .map(|relation| {
             let target_page_key = &relation.target_page_source.page_key;
             (
-                target_page_key.provider().as_str(),
+                target_page_key.provider(),
                 target_page_key.address().as_str(),
             )
         })
@@ -504,54 +584,76 @@ pub(crate) async fn lock_relation_target_pages(
     lock_anime_pages_shared(tx, &target_pages).await
 }
 
-/// Locks work pages, given as `(provider, address)`, exclusively for the rest of the transaction.
+/// Locks work pages, given as `(provider, address)`, exclusively in ascending hash order.
 ///
 /// Linking a work page takes this lock, which waits for every save holding the page shared
-/// through [`lock_anime_pages_shared`], and makes later ones wait. A sorted set fixes the order, so
-/// two transactions locking several pages always take them in the same order.
+/// through [`lock_anime_pages_shared`], and makes later ones wait. Acquiring locks in one batched
+/// query sorted by ascending hashed lock key avoids per-page round-trips and prevents deadlocks.
 ///
 /// # Errors
 ///
 /// Returns a database error when a lock query fails.
 pub(crate) async fn lock_anime_pages_exclusive(
     tx: &mut Transaction<'_, Postgres>,
-    anime_pages: &BTreeSet<(&str, &str)>,
+    anime_pages: &BTreeSet<(Provider, &str)>,
 ) -> Result<(), Error> {
-    for (provider, address) in anime_pages {
-        sqlx::query!(
-            "SELECT pg_advisory_xact_lock(hashtextextended($1 || ':anime:' || $2, 0))",
-            provider,
-            address,
-        )
-        .execute(&mut **tx)
-        .await?;
+    if anime_pages.is_empty() {
+        return Ok(());
     }
+    let (provider_names, page_addresses): (Vec<&str>, Vec<&str>) = anime_pages
+        .iter()
+        .map(|(provider, address)| (provider.as_str(), *address))
+        .unzip();
+    sqlx::query!(
+        "WITH ordered_locks AS MATERIALIZED (
+             SELECT DISTINCT hashtextextended(page.provider || ':anime:' || page.address, 0) AS lock_key
+             FROM UNNEST($1::text[], $2::text[]) AS page(provider, address)
+             ORDER BY lock_key
+         )
+         SELECT pg_advisory_xact_lock(lock_key)
+         FROM ordered_locks",
+        &provider_names as &[&str],
+        &page_addresses as &[&str],
+    )
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
-/// Locks work pages, given as `(provider, address)`, shared for the rest of the transaction.
+/// Locks work pages, given as `(provider, address)`, shared in ascending hash order.
 ///
 /// A save that names work pages takes this lock. Saves naming the same page do not wait for
 /// each other, since none of them changes which work holds it, but they wait for a link of
-/// the page, which takes the lock exclusively through [`lock_anime_pages_exclusive`]. A sorted set
-/// fixes the order, as for the exclusive lock.
+/// the page, which takes the lock exclusively through [`lock_anime_pages_exclusive`]. Both lock
+/// modes sort by the same ascending hashed lock key so concurrent transactions cannot deadlock.
 ///
 /// # Errors
 ///
 /// Returns a database error when a lock query fails.
 pub(crate) async fn lock_anime_pages_shared(
     tx: &mut Transaction<'_, Postgres>,
-    anime_pages: &BTreeSet<(&str, &str)>,
+    anime_pages: &BTreeSet<(Provider, &str)>,
 ) -> Result<(), Error> {
-    for (provider, address) in anime_pages {
-        sqlx::query!(
-            "SELECT pg_advisory_xact_lock_shared(hashtextextended($1 || ':anime:' || $2, 0))",
-            provider,
-            address,
-        )
-        .execute(&mut **tx)
-        .await?;
+    if anime_pages.is_empty() {
+        return Ok(());
     }
+    let (provider_names, page_addresses): (Vec<&str>, Vec<&str>) = anime_pages
+        .iter()
+        .map(|(provider, address)| (provider.as_str(), *address))
+        .unzip();
+    sqlx::query!(
+        "WITH ordered_locks AS MATERIALIZED (
+             SELECT DISTINCT hashtextextended(page.provider || ':anime:' || page.address, 0) AS lock_key
+             FROM UNNEST($1::text[], $2::text[]) AS page(provider, address)
+             ORDER BY lock_key
+         )
+         SELECT pg_advisory_xact_lock_shared(lock_key)
+         FROM ordered_locks",
+        &provider_names as &[&str],
+        &page_addresses as &[&str],
+    )
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
@@ -630,7 +732,7 @@ async fn replace_anime_relations(
     Ok(affected_pairs)
 }
 
-/// Reads the works `graph_edge` links a work to, whichever work's relation the edge came from.
+/// Reads every anime connected to `anime_id` by an outbound or inbound `graph_edge` row.
 ///
 /// # Errors
 ///
@@ -640,9 +742,15 @@ pub(crate) async fn read_graph_neighbor_anime_ids(
     anime_id: Uuid,
 ) -> Result<Vec<Uuid>, Error> {
     let neighbor_ids = sqlx::query_scalar!(
-        "SELECT DISTINCT to_id
-         FROM graph_edge
-         WHERE from_id = $1 AND from_node_type = 'anime' AND to_node_type = 'anime' AND to_id <> $1",
+        r#"
+        SELECT to_id AS "neighbor_id!"
+        FROM graph_edge
+        WHERE from_id = $1 AND from_node_type = 'anime' AND to_node_type = 'anime' AND to_id <> $1
+        UNION
+        SELECT from_id AS "neighbor_id!"
+        FROM graph_edge
+        WHERE to_id = $1 AND from_node_type = 'anime' AND to_node_type = 'anime' AND from_id <> $1
+        "#,
         anime_id,
     )
     .fetch_all(&mut **tx)

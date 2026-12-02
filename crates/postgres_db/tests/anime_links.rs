@@ -10,18 +10,22 @@
 mod support;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use chrono::{Duration, Utc};
 use echora_domain::{EntityType, PageKey, Provider};
 use postgres_db::{
     AnimeCompanyInput, AnimeRelationClaimInput, AnimeRelationInput, AnimeRelationsAndGraphInput,
     AnimeSourceMaterialInput, CHARACTER_HASH_FORMAT, CharacterAppearanceInput, CompanyXrefInput,
-    DeleteAnimeOutcome, FetchOutcome, NewAnimeInput, PageMoveInput, PageObservation,
-    PageOwnerRecord, PageResponse, PageSource, SaveCharacterInput, SourceMaterialXrefInput,
-    create_anime, delete_anime, delete_episode, find_entities_by_pages, list_character_anime,
-    read_visible_anime, record_page_observation, relink_pages, save_anime, save_character,
+    DeleteAnimeOutcome, EPISODE_HASH_FORMAT, EpisodeReferenceInput, FetchOutcome, NewAnimeInput,
+    PageMoveInput, PageObservation, PageOwnerRecord, PageResponse, PageSource, SaveCharacterInput,
+    SaveEpisodeInput, SourceMaterialXrefInput, create_anime, delete_anime, delete_episode,
+    find_entities_by_pages, link_anime_source_page, list_character_anime, read_visible_anime,
+    read_visible_episode, record_page_observation, relink_pages, save_anime, save_character,
+    save_episode,
 };
 use sqlx::PgPool;
+use tokio::sync::Barrier;
 use url::Url;
 use uuid::Uuid;
 
@@ -1728,4 +1732,900 @@ async fn delete_anime_concurrent_with_saves_never_deadlocks(pool: PgPool) {
         );
         assert_eq!(read_character_edges(&pool, character_id).await, Vec::new());
     }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn concurrent_delete_anime_on_mutually_related_works_never_deadlocks(pool: PgPool) {
+    for iteration in 0..25 {
+        let first_work_id = Uuid::now_v7();
+        let second_work_id = Uuid::now_v7();
+        let first_address = format!("{}", 4100 + iteration * 2);
+        let second_address = format!("{}", 4101 + iteration * 2);
+
+        create_anime(
+            &pool,
+            &[
+                NewAnimeInput {
+                    anime_id: first_work_id,
+                    source_pages: vec![build_page_key(
+                        Provider::Mal,
+                        EntityType::Anime,
+                        &first_address,
+                    )],
+                    partial_source_pages: Vec::new(),
+                },
+                NewAnimeInput {
+                    anime_id: second_work_id,
+                    source_pages: vec![build_page_key(
+                        Provider::Mal,
+                        EntityType::Anime,
+                        &second_address,
+                    )],
+                    partial_source_pages: Vec::new(),
+                },
+            ],
+            None,
+        )
+        .await
+        .expect("create mutually related works");
+
+        let mut first_save =
+            build_anime_save(first_work_id, 1, &format!("del-a-{iteration}"), Vec::new());
+        first_save.relations_and_graph = AnimeRelationsAndGraphInput {
+            relations: vec![build_anime_relation(
+                "SEQUEL",
+                Provider::Mal,
+                &second_address,
+            )],
+            ..AnimeRelationsAndGraphInput::default()
+        };
+        let mut second_save =
+            build_anime_save(second_work_id, 1, &format!("del-b-{iteration}"), Vec::new());
+        second_save.relations_and_graph = AnimeRelationsAndGraphInput {
+            relations: vec![build_anime_relation(
+                "PREQUEL",
+                Provider::Mal,
+                &first_address,
+            )],
+            ..AnimeRelationsAndGraphInput::default()
+        };
+        save_anime(&pool, &first_save).await.expect("save first");
+        save_anime(&pool, &second_save).await.expect("save second");
+
+        let barrier = Arc::new(Barrier::new(2));
+        let first_pool = pool.clone();
+        let second_pool = pool.clone();
+        let first_barrier = Arc::clone(&barrier);
+        let second_barrier = Arc::clone(&barrier);
+
+        let first_task = tokio::spawn(async move {
+            first_barrier.wait().await;
+            delete_anime(&first_pool, first_work_id, 2, None, None).await
+        });
+        let second_task = tokio::spawn(async move {
+            second_barrier.wait().await;
+            delete_anime(&second_pool, second_work_id, 2, None, None).await
+        });
+
+        let (first_outcome, second_outcome) = tokio::join!(first_task, second_task);
+        let first_result = first_outcome.expect("join first delete");
+        let second_result = second_outcome.expect("join second delete");
+
+        let mut succeeded_count = 0usize;
+        for outcome in [first_result, second_result] {
+            match outcome {
+                Ok(delete_outcome) => {
+                    assert!(delete_outcome.has_changed);
+                    succeeded_count += 1;
+                }
+                Err(error) => {
+                    assert!(
+                        error.is_version_conflict(),
+                        "iteration {iteration}: expected version conflict or success, got: {error}"
+                    );
+                }
+            }
+        }
+        assert!(
+            succeeded_count >= 1,
+            "iteration {iteration}: at least one delete must succeed"
+        );
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn concurrent_relink_pages_on_mutually_related_works_never_deadlocks(pool: PgPool) {
+    for iteration in 0..25 {
+        let first_work_id = Uuid::now_v7();
+        let second_work_id = Uuid::now_v7();
+        let third_work_id = Uuid::now_v7();
+        let fourth_work_id = Uuid::now_v7();
+        let first_address = format!("{}", 4300 + iteration * 2);
+        let second_address = format!("{}", 4301 + iteration * 2);
+        let first_page = build_page_key(Provider::Mal, EntityType::Anime, &first_address);
+        let second_page = build_page_key(Provider::Mal, EntityType::Anime, &second_address);
+
+        create_anime(
+            &pool,
+            &[
+                NewAnimeInput {
+                    anime_id: first_work_id,
+                    source_pages: vec![first_page.clone()],
+                    partial_source_pages: Vec::new(),
+                },
+                NewAnimeInput {
+                    anime_id: second_work_id,
+                    source_pages: vec![second_page.clone()],
+                    partial_source_pages: Vec::new(),
+                },
+                NewAnimeInput {
+                    anime_id: third_work_id,
+                    source_pages: Vec::new(),
+                    partial_source_pages: Vec::new(),
+                },
+                NewAnimeInput {
+                    anime_id: fourth_work_id,
+                    source_pages: Vec::new(),
+                    partial_source_pages: Vec::new(),
+                },
+            ],
+            None,
+        )
+        .await
+        .expect("create works");
+
+        let mut first_save =
+            build_anime_save(first_work_id, 1, &format!("rel-a-{iteration}"), Vec::new());
+        first_save.relations_and_graph = AnimeRelationsAndGraphInput {
+            relations: vec![build_anime_relation(
+                "SEQUEL",
+                Provider::Mal,
+                &second_address,
+            )],
+            ..AnimeRelationsAndGraphInput::default()
+        };
+        let mut second_save =
+            build_anime_save(second_work_id, 1, &format!("rel-b-{iteration}"), Vec::new());
+        second_save.relations_and_graph = AnimeRelationsAndGraphInput {
+            relations: vec![build_anime_relation(
+                "PREQUEL",
+                Provider::Mal,
+                &first_address,
+            )],
+            ..AnimeRelationsAndGraphInput::default()
+        };
+        save_anime(&pool, &first_save).await.expect("save first");
+        save_anime(&pool, &second_save).await.expect("save second");
+
+        let barrier = Arc::new(Barrier::new(2));
+        let first_pool = pool.clone();
+        let second_pool = pool.clone();
+        let first_barrier = Arc::clone(&barrier);
+        let second_barrier = Arc::clone(&barrier);
+        let first_page_clone = first_page.clone();
+        let second_page_clone = second_page.clone();
+
+        let first_task = tokio::spawn(async move {
+            first_barrier.wait().await;
+            relink_pages(
+                &first_pool,
+                &[PageMoveInput {
+                    page_key: first_page_clone,
+                    from_anime_id: Some(first_work_id),
+                    to_anime_id: third_work_id,
+                    is_partial_source: false,
+                }],
+                None,
+            )
+            .await
+        });
+        let second_task = tokio::spawn(async move {
+            second_barrier.wait().await;
+            relink_pages(
+                &second_pool,
+                &[PageMoveInput {
+                    page_key: second_page_clone,
+                    from_anime_id: Some(second_work_id),
+                    to_anime_id: fourth_work_id,
+                    is_partial_source: false,
+                }],
+                None,
+            )
+            .await
+        });
+
+        let (first_outcome, second_outcome) = tokio::join!(first_task, second_task);
+        first_outcome
+            .expect("join first relink")
+            .unwrap_or_else(|error| panic!("iteration {iteration}: first relink failed: {error}"));
+        second_outcome
+            .expect("join second relink")
+            .unwrap_or_else(|error| panic!("iteration {iteration}: second relink failed: {error}"));
+
+        let owners = find_entities_by_pages(&pool, &[first_page, second_page])
+            .await
+            .expect("verify owners");
+        assert_eq!(owners.len(), 2);
+        assert!(owners.iter().any(|owner| owner.entity_id == third_work_id));
+        assert!(owners.iter().any(|owner| owner.entity_id == fourth_work_id));
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn concurrent_link_anime_source_page_on_mutually_related_works_never_deadlocks(pool: PgPool) {
+    for iteration in 0..25 {
+        let first_work_id = Uuid::now_v7();
+        let second_work_id = Uuid::now_v7();
+        let first_address = format!("{}", 4500 + iteration * 2);
+        let second_address = format!("{}", 4501 + iteration * 2);
+        let first_page = build_page_key(Provider::Mal, EntityType::Anime, &first_address);
+        let second_page = build_page_key(Provider::Mal, EntityType::Anime, &second_address);
+
+        create_anime(
+            &pool,
+            &[
+                NewAnimeInput {
+                    anime_id: first_work_id,
+                    source_pages: Vec::new(),
+                    partial_source_pages: Vec::new(),
+                },
+                NewAnimeInput {
+                    anime_id: second_work_id,
+                    source_pages: Vec::new(),
+                    partial_source_pages: Vec::new(),
+                },
+            ],
+            None,
+        )
+        .await
+        .expect("create works");
+
+        let mut first_save =
+            build_anime_save(first_work_id, 1, &format!("link-a-{iteration}"), Vec::new());
+        first_save.relations_and_graph = AnimeRelationsAndGraphInput {
+            relations: vec![build_anime_relation(
+                "SEQUEL",
+                Provider::Mal,
+                &second_address,
+            )],
+            ..AnimeRelationsAndGraphInput::default()
+        };
+        let mut second_save = build_anime_save(
+            second_work_id,
+            1,
+            &format!("link-b-{iteration}"),
+            Vec::new(),
+        );
+        second_save.relations_and_graph = AnimeRelationsAndGraphInput {
+            relations: vec![build_anime_relation(
+                "PREQUEL",
+                Provider::Mal,
+                &first_address,
+            )],
+            ..AnimeRelationsAndGraphInput::default()
+        };
+        save_anime(&pool, &first_save).await.expect("save first");
+        save_anime(&pool, &second_save).await.expect("save second");
+
+        let barrier = Arc::new(Barrier::new(2));
+        let first_pool = pool.clone();
+        let second_pool = pool.clone();
+        let first_barrier = Arc::clone(&barrier);
+        let second_barrier = Arc::clone(&barrier);
+
+        let first_task = tokio::spawn(async move {
+            first_barrier.wait().await;
+            link_anime_source_page(&first_pool, first_work_id, &first_page).await
+        });
+        let second_task = tokio::spawn(async move {
+            second_barrier.wait().await;
+            link_anime_source_page(&second_pool, second_work_id, &second_page).await
+        });
+
+        let (first_outcome, second_outcome) = tokio::join!(first_task, second_task);
+        assert_eq!(
+            first_outcome
+                .expect("join first link")
+                .unwrap_or_else(|error| panic!(
+                    "iteration {iteration}: first link failed: {error}"
+                )),
+            1
+        );
+        assert_eq!(
+            second_outcome
+                .expect("join second link")
+                .unwrap_or_else(|error| panic!(
+                    "iteration {iteration}: second link failed: {error}"
+                )),
+            1
+        );
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn delete_anime_soft_deletes_child_episodes_and_allows_survivor_to_reclaim_pages(
+    pool: PgPool,
+) {
+    let removed_work_id = Uuid::now_v7();
+    let survivor_work_id = Uuid::now_v7();
+    let merged_episode_id = Uuid::now_v7();
+    let unmerged_episode_id = Uuid::now_v7();
+    let survivor_episode_id = Uuid::now_v7();
+    let anime_page = build_page_key(Provider::Mal, EntityType::Anime, "49001");
+    let first_episode_page = build_page_key(Provider::Mal, EntityType::Episode, "49001:1");
+    let second_episode_page = build_page_key(Provider::Mal, EntityType::Episode, "49001:2");
+    let traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+    create_anime(
+        &pool,
+        &[
+            NewAnimeInput {
+                anime_id: removed_work_id,
+                source_pages: vec![anime_page.clone()],
+                partial_source_pages: Vec::new(),
+            },
+            NewAnimeInput {
+                anime_id: survivor_work_id,
+                source_pages: Vec::new(),
+                partial_source_pages: Vec::new(),
+            },
+        ],
+        None,
+    )
+    .await
+    .expect("create works");
+
+    let save_removed = build_anime_save(
+        removed_work_id,
+        1,
+        "removed-with-episodes",
+        vec![
+            EpisodeReferenceInput {
+                episode_id: merged_episode_id,
+                episode_number: 1,
+                title: "Episode 1".to_owned(),
+                page_sources: vec![PageSource {
+                    page_key: first_episode_page.clone(),
+                    source: Some(
+                        Url::parse("https://mal.test/anime/49001/episode/1").expect("valid url"),
+                    ),
+                    title: None,
+                }],
+                list_entries: Vec::new(),
+            },
+            EpisodeReferenceInput {
+                episode_id: unmerged_episode_id,
+                episode_number: 2,
+                title: "Episode 2".to_owned(),
+                page_sources: vec![PageSource {
+                    page_key: second_episode_page.clone(),
+                    source: Some(
+                        Url::parse("https://mal.test/anime/49001/episode/2").expect("valid url"),
+                    ),
+                    title: None,
+                }],
+                list_entries: Vec::new(),
+            },
+        ],
+    );
+    save_anime(&pool, &save_removed)
+        .await
+        .expect("save removed work");
+
+    save_episode(
+        &pool,
+        &SaveEpisodeInput {
+            episode_id: merged_episode_id,
+            expected_version: 1,
+            episode_number: 1,
+            season_number: Some(1),
+            title: "Episode 1 Merged".to_owned(),
+            title_japanese: None,
+            title_romaji: None,
+            synopsis: None,
+            description: None,
+            aired_at: None,
+            duration_seconds: None,
+            is_filler: false,
+            is_recap: false,
+            score: None,
+            titles: Vec::new(),
+            images: Vec::new(),
+            streaming: Vec::new(),
+            characters: Vec::new(),
+            merged_record_hash: "merged-ep-1".to_owned(),
+            hash_format: EPISODE_HASH_FORMAT,
+            merge_version: 1,
+            traceparent: None,
+            page_sources: Vec::new(),
+        },
+    )
+    .await
+    .expect("merge first episode");
+    assert!(read_visible_episode(&pool, merged_episode_id).await.is_ok());
+
+    let delete_outcome = delete_anime(
+        &pool,
+        removed_work_id,
+        2,
+        Some(survivor_work_id),
+        Some(traceparent),
+    )
+    .await
+    .expect("delete removed work");
+    assert_eq!(
+        delete_outcome,
+        DeleteAnimeOutcome {
+            has_changed: true,
+            version: 3,
+        }
+    );
+
+    assert!(
+        read_visible_episode(&pool, merged_episode_id)
+            .await
+            .expect_err("deleted child episode must not be visible")
+            .is_not_found()
+    );
+
+    let remaining_episode_sources: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM episode_source WHERE episode_id = ANY($1)")
+            .bind(vec![merged_episode_id, unmerged_episode_id])
+            .fetch_one(&pool)
+            .await
+            .expect("count remaining episode_source rows");
+    assert_eq!(remaining_episode_sources, 0);
+
+    let merged_ep_outbox = read_outbox_entries(&pool, merged_episode_id).await;
+    assert!(merged_ep_outbox.contains(&(
+        "episode.deleted".to_owned(),
+        3,
+        Some(traceparent.to_owned()),
+    )));
+    let unmerged_ep_outbox = read_outbox_entries(&pool, unmerged_episode_id).await;
+    assert_eq!(
+        unmerged_ep_outbox,
+        vec![(
+            "episode.deleted".to_owned(),
+            2,
+            Some(traceparent.to_owned())
+        )]
+    );
+
+    relink_pages(
+        &pool,
+        &[PageMoveInput {
+            page_key: anime_page,
+            from_anime_id: None,
+            to_anime_id: survivor_work_id,
+            is_partial_source: false,
+        }],
+        None,
+    )
+    .await
+    .expect("relink anime page to survivor");
+
+    let save_survivor = build_anime_save(
+        survivor_work_id,
+        2,
+        "survivor-reclaiming-episodes",
+        vec![EpisodeReferenceInput {
+            episode_id: survivor_episode_id,
+            episode_number: 1,
+            title: "Episode 1 Reclaimed".to_owned(),
+            page_sources: vec![PageSource {
+                page_key: first_episode_page,
+                source: Some(
+                    Url::parse("https://mal.test/anime/49001/episode/1").expect("valid url"),
+                ),
+                title: None,
+            }],
+            list_entries: Vec::new(),
+        }],
+    );
+    let survivor_outcome = save_anime(&pool, &save_survivor)
+        .await
+        .expect("survivor work must reclaim freed episode page");
+    assert!(survivor_outcome.has_changed);
+    assert_eq!(
+        survivor_outcome.created_episode_ids,
+        vec![survivor_episode_id]
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn delete_anime_rechecks_source_pages_under_concurrent_relink(pool: PgPool) {
+    for iteration in 0..10 {
+        let target_work_id = Uuid::now_v7();
+        let relating_work_id = Uuid::now_v7();
+        let character_id = insert_unmerged_character(&pool, "Race Character").await;
+        let initial_address = format!("{}", 4700 + iteration * 2);
+        let added_address = format!("{}", 4701 + iteration * 2);
+        let initial_page = build_page_key(Provider::Mal, EntityType::Anime, &initial_address);
+        let added_page = build_page_key(Provider::AniList, EntityType::Anime, &added_address);
+
+        create_anime(
+            &pool,
+            &[
+                NewAnimeInput {
+                    anime_id: target_work_id,
+                    source_pages: vec![initial_page],
+                    partial_source_pages: Vec::new(),
+                },
+                NewAnimeInput {
+                    anime_id: relating_work_id,
+                    source_pages: Vec::new(),
+                    partial_source_pages: Vec::new(),
+                },
+            ],
+            None,
+        )
+        .await
+        .expect("create works");
+
+        let mut relating_save = build_anime_save(
+            relating_work_id,
+            1,
+            &format!("toctou-rel-{iteration}"),
+            Vec::new(),
+        );
+        relating_save.relations_and_graph = AnimeRelationsAndGraphInput {
+            relations: vec![build_anime_relation(
+                "SEQUEL",
+                Provider::AniList,
+                &added_address,
+            )],
+            ..AnimeRelationsAndGraphInput::default()
+        };
+        save_anime(&pool, &relating_save)
+            .await
+            .expect("save relating work");
+        save_character(
+            &pool,
+            &build_character_save(
+                character_id,
+                1,
+                &format!("toctou-char-{iteration}"),
+                vec![build_character_appearance(
+                    Provider::AniList,
+                    &added_address,
+                    "MAIN",
+                )],
+            ),
+        )
+        .await
+        .expect("save character");
+
+        let barrier = Arc::new(Barrier::new(2));
+        let relink_pool = pool.clone();
+        let delete_pool = pool.clone();
+        let relink_barrier = Arc::clone(&barrier);
+        let delete_barrier = Arc::clone(&barrier);
+        let added_page_for_relink = added_page.clone();
+
+        let relink_task = tokio::spawn(async move {
+            relink_barrier.wait().await;
+            relink_pages(
+                &relink_pool,
+                &[PageMoveInput {
+                    page_key: added_page_for_relink,
+                    from_anime_id: None,
+                    to_anime_id: target_work_id,
+                    is_partial_source: false,
+                }],
+                None,
+            )
+            .await
+        });
+        let delete_task = tokio::spawn(async move {
+            delete_barrier.wait().await;
+            delete_anime(&delete_pool, target_work_id, 2, None, None).await
+        });
+
+        let (relink_outcome, delete_outcome) = tokio::join!(relink_task, delete_task);
+        relink_outcome
+            .expect("join relink")
+            .expect("relink linking added page must succeed");
+        match delete_outcome.expect("join delete") {
+            Ok(outcome) => {
+                assert!(outcome.has_changed);
+                assert_eq!(outcome.version, 3);
+                // When delete ran after relink, both relating work and character must have been
+                // notified twice (once on relink gain, once on delete removal) and have zero edges.
+                assert_eq!(
+                    find_entities_by_pages(&pool, &[added_page])
+                        .await
+                        .expect("check freed page"),
+                    Vec::new()
+                );
+                assert_eq!(
+                    read_anime_version_and_merge_flag(&pool, relating_work_id)
+                        .await
+                        .0,
+                    4
+                );
+                assert_eq!(read_character_version(&pool, character_id).await, 4);
+                assert_eq!(read_character_edges(&pool, character_id).await, Vec::new());
+            }
+            Err(error) => {
+                assert!(
+                    error.is_version_conflict(),
+                    "iteration {iteration}: expected version conflict when delete ran before relink, got: {error}"
+                );
+            }
+        }
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn relink_pages_enforces_from_ownership_when_from_equals_to_and_rejects_partial_cloning(
+    pool: PgPool,
+) {
+    let work_a = Uuid::now_v7();
+    let work_b = Uuid::now_v7();
+    let work_c = Uuid::now_v7();
+    let page_owned_by_b = build_page_key(Provider::Mal, EntityType::Anime, "48101");
+    let page_unowned = build_page_key(Provider::AniList, EntityType::Anime, "48102");
+    let partial_page = build_page_key(Provider::AniDb, EntityType::Anime, "48103");
+
+    create_anime(
+        &pool,
+        &[
+            NewAnimeInput {
+                anime_id: work_a,
+                source_pages: Vec::new(),
+                partial_source_pages: vec![partial_page.clone()],
+            },
+            NewAnimeInput {
+                anime_id: work_b,
+                source_pages: vec![page_owned_by_b.clone()],
+                partial_source_pages: Vec::new(),
+            },
+            NewAnimeInput {
+                anime_id: work_c,
+                source_pages: Vec::new(),
+                partial_source_pages: Vec::new(),
+            },
+        ],
+        None,
+    )
+    .await
+    .expect("create works");
+
+    // H1 probe 1: demote with from == to when work_c does not own the page.
+    let invalid_demote = relink_pages(
+        &pool,
+        &[PageMoveInput {
+            page_key: page_owned_by_b.clone(),
+            from_anime_id: Some(work_c),
+            to_anime_id: work_c,
+            is_partial_source: true,
+        }],
+        None,
+    )
+    .await
+    .expect_err("from == to demote on unowned page must fail");
+    assert!(invalid_demote.is_precondition_failed());
+
+    // H1 probe 2: promote with from == to when work_c has no link to the page.
+    let invalid_promote = relink_pages(
+        &pool,
+        &[PageMoveInput {
+            page_key: page_unowned.clone(),
+            from_anime_id: Some(work_c),
+            to_anime_id: work_c,
+            is_partial_source: false,
+        }],
+        None,
+    )
+    .await
+    .expect_err("from == to promote on unowned page must fail");
+    assert!(invalid_promote.is_precondition_failed());
+
+    // Valid in-place promotion (partial -> source) and idempotent retry.
+    relink_pages(
+        &pool,
+        &[PageMoveInput {
+            page_key: page_unowned.clone(),
+            from_anime_id: None,
+            to_anime_id: work_c,
+            is_partial_source: true,
+        }],
+        None,
+    )
+    .await
+    .expect("link partial to work_c");
+    assert_eq!(
+        relink_pages(
+            &pool,
+            &[PageMoveInput {
+                page_key: page_unowned.clone(),
+                from_anime_id: Some(work_c),
+                to_anime_id: work_c,
+                is_partial_source: false,
+            }],
+            None,
+        )
+        .await
+        .expect("in-place promote"),
+        vec![work_c]
+    );
+    assert_eq!(
+        relink_pages(
+            &pool,
+            &[PageMoveInput {
+                page_key: page_unowned.clone(),
+                from_anime_id: Some(work_c),
+                to_anime_id: work_c,
+                is_partial_source: false,
+            }],
+            None,
+        )
+        .await
+        .expect("idempotent retry of in-place promote"),
+        Vec::<Uuid>::new()
+    );
+
+    // Valid in-place demotion (source -> partial) and idempotent retry.
+    assert_eq!(
+        relink_pages(
+            &pool,
+            &[PageMoveInput {
+                page_key: page_unowned.clone(),
+                from_anime_id: Some(work_c),
+                to_anime_id: work_c,
+                is_partial_source: true,
+            }],
+            None,
+        )
+        .await
+        .expect("in-place demote"),
+        vec![work_c]
+    );
+    assert_eq!(
+        relink_pages(
+            &pool,
+            &[PageMoveInput {
+                page_key: page_unowned,
+                from_anime_id: Some(work_c),
+                to_anime_id: work_c,
+                is_partial_source: true,
+            }],
+            None,
+        )
+        .await
+        .expect("idempotent retry of in-place demote"),
+        Vec::<Uuid>::new()
+    );
+
+    // H2: moving one partial link to multiple destinations in one batch is rejected.
+    let clone_error = relink_pages(
+        &pool,
+        &[
+            PageMoveInput {
+                page_key: partial_page.clone(),
+                from_anime_id: Some(work_a),
+                to_anime_id: work_b,
+                is_partial_source: true,
+            },
+            PageMoveInput {
+                page_key: partial_page.clone(),
+                from_anime_id: Some(work_a),
+                to_anime_id: work_c,
+                is_partial_source: true,
+            },
+        ],
+        None,
+    )
+    .await
+    .expect_err("partial link cloning must be rejected");
+    assert!(clone_error.is_invalid_argument());
+
+    let remaining_owners = find_entities_by_pages(&pool, &[partial_page])
+        .await
+        .expect("check original partial link intact");
+    assert_eq!(remaining_owners.len(), 1);
+    assert_eq!(remaining_owners[0].entity_id, work_a);
+    assert!(remaining_owners[0].is_partial_source);
+
+    // M2: duplicate provider source moves targeting the same work return invalid_argument.
+    let dup_provider_error = relink_pages(
+        &pool,
+        &[
+            PageMoveInput {
+                page_key: build_page_key(Provider::Mal, EntityType::Anime, "48201"),
+                from_anime_id: None,
+                to_anime_id: work_a,
+                is_partial_source: false,
+            },
+            PageMoveInput {
+                page_key: build_page_key(Provider::Mal, EntityType::Anime, "48202"),
+                from_anime_id: None,
+                to_anime_id: work_a,
+                is_partial_source: false,
+            },
+        ],
+        None,
+    )
+    .await
+    .expect_err("duplicate provider source move rejected up front");
+    assert!(dup_provider_error.is_invalid_argument());
+
+    // Ensure work_b still exclusively owns page_owned_by_b.
+    let b_owners = find_entities_by_pages(&pool, &[page_owned_by_b])
+        .await
+        .expect("check page_owned_by_b");
+    assert_eq!(b_owners.len(), 1);
+    assert_eq!(b_owners[0].entity_id, work_b);
+    assert!(!b_owners[0].is_partial_source);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn delete_anime_handles_i64_max_version_and_inbound_one_way_graph_edges(pool: PgPool) {
+    // M1: deleted row at i64::MAX must return version_conflict when called with expected_version = i64::MAX.
+    let max_work_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO anime (id, version, deleted_at, created_at, updated_at)
+         VALUES ($1, $2, now(), now(), now())",
+    )
+    .bind(max_work_id)
+    .bind(i64::MAX)
+    .execute(&pool)
+    .await
+    .expect("insert deleted max-version anime");
+    let max_retry_error = delete_anime(&pool, max_work_id, i64::MAX, None, None)
+        .await
+        .expect_err("i64::MAX expected_version must not falsely match i64::MAX stored version");
+    assert!(max_retry_error.is_version_conflict());
+
+    // M6: inbound one-way ADAPTATION edge (other -> target, no reverse edge) is cleaned cleanly.
+    let target_work_id = Uuid::now_v7();
+    let other_work_id = Uuid::now_v7();
+    let target_page = build_page_key(Provider::Mal, EntityType::Anime, "48301");
+    create_anime(
+        &pool,
+        &[
+            NewAnimeInput {
+                anime_id: target_work_id,
+                source_pages: vec![target_page],
+                partial_source_pages: Vec::new(),
+            },
+            NewAnimeInput {
+                anime_id: other_work_id,
+                source_pages: Vec::new(),
+                partial_source_pages: Vec::new(),
+            },
+        ],
+        None,
+    )
+    .await
+    .expect("create works");
+
+    let mut other_save = build_anime_save(other_work_id, 1, "one-way-adaptation", Vec::new());
+    other_save.relations_and_graph = AnimeRelationsAndGraphInput {
+        relations: vec![build_anime_relation("ADAPTATION", Provider::Mal, "48301")],
+        ..AnimeRelationsAndGraphInput::default()
+    };
+    save_anime(&pool, &other_save)
+        .await
+        .expect("save work with one-way ADAPTATION relation");
+    assert_eq!(
+        count_anime_pair_edges(&pool, other_work_id, target_work_id).await,
+        1
+    );
+
+    let outcome = delete_anime(&pool, target_work_id, 1, None, None)
+        .await
+        .expect("delete target work");
+    assert!(outcome.has_changed);
+    assert_eq!(
+        count_anime_pair_edges(&pool, other_work_id, target_work_id).await,
+        0
+    );
+    assert_eq!(
+        read_anime_version_and_merge_flag(&pool, other_work_id)
+            .await
+            .0,
+        3
+    );
 }

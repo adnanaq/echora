@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, version, deleted_at, merged_into_anime_id\n        FROM anime\n        WHERE id = ANY($1)\n        ORDER BY id\n        FOR UPDATE\n        ",
+  "query": "\n        SELECT id, version, deleted_at, merged_into_anime_id\n        FROM anime\n        WHERE id = ANY($1)\n        ORDER BY id\n        FOR NO KEY UPDATE\n        ",
   "describe": {
     "columns": [
       {
@@ -36,5 +36,5 @@
       true
     ]
   },
-  "hash": "9ed895e811361d71b7d00a149a5831c9ed4fdce5ac9e25c2099e999764d7aabf"
+  "hash": "823c025d2309d7fca4f7a518d2b972ea574d42b0c5273c5b3afcee8087e1f845"
 }

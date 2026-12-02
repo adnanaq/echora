@@ -5,7 +5,7 @@
 //! that page to `anime_source`, the way a relation finds its target. A work stored after the
 //! character, or a page that moves between works, therefore needs no change to the
 //! character's rows: linking the page reaches the character through
-//! [`notify_characters_naming_anime_page`].
+//! [`notify_characters_naming_anime_pages`].
 //!
 //! The graph keeps one `FEATURES` edge from each work to the character and one `APPEARS_IN`
 //! edge back, recomputed from that join whenever either side changes.
@@ -323,15 +323,12 @@ async fn record_character_save_pages(
     tx: &mut Transaction<'_, Postgres>,
     input: &SaveCharacterInput,
 ) -> Result<(), Error> {
-    let anime_pages: BTreeSet<(&str, &str)> = input
+    let anime_pages: BTreeSet<(Provider, &str)> = input
         .animeography
         .iter()
         .map(|appearance| {
             let anime_page_key = &appearance.anime_page_source.page_key;
-            (
-                anime_page_key.provider().as_str(),
-                anime_page_key.address().as_str(),
-            )
+            (anime_page_key.provider(), anime_page_key.address().as_str())
         })
         .collect();
     lock_anime_pages_shared(tx, &anime_pages).await?;
@@ -1053,14 +1050,16 @@ pub(crate) async fn recompute_character_graph_edges(
 /// Returns a database error when a query fails.
 pub(crate) async fn notify_characters_naming_anime_pages(
     tx: &mut Transaction<'_, Postgres>,
-    anime_pages: &BTreeSet<(&str, &str)>,
+    anime_pages: &BTreeSet<(Provider, &str)>,
     traceparent: Option<&str>,
 ) -> Result<u64, Error> {
     if anime_pages.is_empty() {
         return Ok(0);
     }
-    let providers: Vec<&str> = anime_pages.iter().map(|(provider, _)| *provider).collect();
-    let addresses: Vec<&str> = anime_pages.iter().map(|(_, address)| *address).collect();
+    let (providers, addresses): (Vec<&str>, Vec<&str>) = anime_pages
+        .iter()
+        .map(|(provider, address)| (provider.as_str(), *address))
+        .unzip();
 
     // An UPDATE locks rows in no set order, so the rows are locked in ID order first.
     let character_ids: Vec<Uuid> = sqlx::query_scalar!(
@@ -1115,19 +1114,6 @@ pub(crate) async fn notify_characters_naming_anime_pages(
         }
     }
     Ok(u64::try_from(updated_characters.len()).unwrap_or(u64::MAX))
-}
-
-/// Updates every character whose appearances name one work page that just changed owner.
-///
-/// # Errors
-///
-/// Returns a database error when a query fails.
-pub(crate) async fn notify_characters_naming_anime_page(
-    tx: &mut Transaction<'_, Postgres>,
-    page_key: &PageKey,
-) -> Result<u64, Error> {
-    let anime_pages = BTreeSet::from([(page_key.provider().as_str(), page_key.address().as_str())]);
-    notify_characters_naming_anime_pages(tx, &anime_pages, None).await
 }
 
 /// Lists the works a character appears in, each with its strongest role.

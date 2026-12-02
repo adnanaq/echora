@@ -50,22 +50,18 @@ impl Error {
     }
 
     /// Creates a not-found error carrying contextual `message`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use postgres_db::Error;
-    ///
-    /// let missing_anime_error = Error::not_found_with_message("anime 0195 not found");
-    /// assert!(missing_anime_error.is_not_found());
-    /// assert!(missing_anime_error.to_string().starts_with("record not found: anime 0195 not found"));
-    /// ```
     #[must_use]
-    pub fn not_found_with_message(message: impl Into<String>) -> Self {
+    pub(crate) fn not_found_with_message(message: impl Into<String>) -> Self {
         Self::from_kind(ErrorKind::NotFound(Some(message.into())))
     }
 
-    /// Creates a precondition-failed error with `message`.
+    /// Creates a precondition-failed error with `message` for internal crate callers.
+    #[must_use]
+    pub(crate) fn new_precondition_failed(message: impl Into<String>) -> Self {
+        Self::from_kind(ErrorKind::PreconditionFailed(message.into()))
+    }
+
+    /// Creates a precondition-failed error with `message`, for callers' tests.
     ///
     /// # Examples
     ///
@@ -77,9 +73,10 @@ impl Error {
     /// assert!(!ownership_error.is_invalid_argument());
     /// assert!(ownership_error.to_string().starts_with("precondition failed: page already owned by another work"));
     /// ```
+    #[cfg(feature = "test-util")]
     #[must_use]
     pub fn precondition_failed(message: impl Into<String>) -> Self {
-        Self::from_kind(ErrorKind::PreconditionFailed(message.into()))
+        Self::new_precondition_failed(message)
     }
 
     /// Creates an invalid-argument error with `message`.
@@ -185,11 +182,11 @@ impl Error {
     /// ```
     /// use postgres_db::Error;
     ///
-    /// let err = Error::precondition_failed("page belongs to another work");
-    /// assert!(err.is_precondition_failed());
-    ///
     /// let missing_row = Error::not_found();
     /// assert!(!missing_row.is_precondition_failed());
+    ///
+    /// let bad_input = Error::invalid_argument("bad input");
+    /// assert!(!bad_input.is_precondition_failed());
     /// ```
     #[must_use]
     pub fn is_precondition_failed(&self) -> bool {
@@ -359,31 +356,26 @@ impl From<sqlx::Error> for Error {
         match &err {
             sqlx::Error::RowNotFound => Self::from_kind(ErrorKind::NotFound(None)),
             sqlx::Error::Database(db_err) => {
-                /// PostgreSQL SQLSTATE for `unique_violation`.
-                const PG_UNIQUE_VIOLATION: &str = "23505";
-                /// PostgreSQL SQLSTATE for `foreign_key_violation`.
-                const PG_FOREIGN_KEY_VIOLATION: &str = "23503";
                 /// PostgreSQL SQLSTATE for `serialization_failure` (REPEATABLE READ / SERIALIZABLE).
                 const PG_SERIALIZATION_FAILURE: &str = "40001";
                 /// PostgreSQL SQLSTATE for `character_not_in_repertoire`, such as a NUL byte in
                 /// text. The same input always fails, so it is the caller's to fix, not to retry.
                 const PG_CHARACTER_NOT_IN_REPERTOIRE: &str = "22021";
 
-                let code = db_err.code();
-                let kind = match code.as_deref() {
-                    Some(PG_UNIQUE_VIOLATION) => {
-                        ErrorKind::UniqueViolation(db_err.message().to_owned())
+                let kind = if db_err.is_unique_violation() {
+                    ErrorKind::UniqueViolation(db_err.message().to_owned())
+                } else if db_err.is_foreign_key_violation() {
+                    ErrorKind::ForeignKeyViolation(db_err.message().to_owned())
+                } else {
+                    match db_err.code().as_deref() {
+                        Some(PG_SERIALIZATION_FAILURE) => {
+                            ErrorKind::VersionConflict(db_err.message().to_owned())
+                        }
+                        Some(PG_CHARACTER_NOT_IN_REPERTOIRE) => {
+                            ErrorKind::InvalidArgument(db_err.message().to_owned())
+                        }
+                        _ => ErrorKind::Database(err),
                     }
-                    Some(PG_FOREIGN_KEY_VIOLATION) => {
-                        ErrorKind::ForeignKeyViolation(db_err.message().to_owned())
-                    }
-                    Some(PG_SERIALIZATION_FAILURE) => {
-                        ErrorKind::VersionConflict(db_err.message().to_owned())
-                    }
-                    Some(PG_CHARACTER_NOT_IN_REPERTOIRE) => {
-                        ErrorKind::InvalidArgument(db_err.message().to_owned())
-                    }
-                    _ => ErrorKind::Database(err),
                 };
                 Self::from_kind(kind)
             }
@@ -445,7 +437,7 @@ mod tests {
         );
         assert!(not_found_detail.source().is_none());
 
-        let precondition = Error::precondition_failed("already owned");
+        let precondition = Error::new_precondition_failed("already owned");
         assert!(precondition.is_precondition_failed());
         assert!(!precondition.is_not_found());
         assert_eq!(

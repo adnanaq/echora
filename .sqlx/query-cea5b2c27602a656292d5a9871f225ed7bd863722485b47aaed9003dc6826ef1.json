@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT to_id AS \"neighbor_id!\"\n        FROM graph_edge\n        WHERE from_id = $1 AND from_node_type = 'anime' AND to_node_type = 'anime' AND to_id <> $1\n        UNION\n        SELECT from_id AS \"neighbor_id!\"\n        FROM graph_edge\n        WHERE to_id = $1 AND from_node_type = 'anime' AND to_node_type = 'anime' AND from_id <> $1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "neighbor_id!",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "cea5b2c27602a656292d5a9871f225ed7bd863722485b47aaed9003dc6826ef1"
+}

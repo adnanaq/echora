@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT id\n             FROM anime\n             WHERE id = ANY($1)\n               AND deleted_at IS NULL\n             ORDER BY id\n             FOR NO KEY UPDATE",
+  "query": "SELECT id\n         FROM anime\n         WHERE id = ANY($1)\n           AND deleted_at IS NULL\n         ORDER BY id\n         FOR NO KEY UPDATE",
   "describe": {
     "columns": [
       {
@@ -18,5 +18,5 @@
       false
     ]
   },
-  "hash": "d66b49832b1bc142447a53cedce87b35f7d166b8c7233a2d8f5c0ed5228e88cf"
+  "hash": "90d3aaf70cec6c65d08ae45a5b0b6fe29552ab6712450d9d470b8ca638e94ee0"
 }

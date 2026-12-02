@@ -3,12 +3,13 @@
 //! Every write in this module obeys the crate's global lock order so concurrent merges,
 //! page observations, and link changes cannot deadlock:
 //!
-//! 1. Exclusive advisory locks on every touched anime page in sorted `(provider, address)` order.
-//! 2. Entity row locks in ascending UUID order (`anime`, then `character`).
+//! 1. Exclusive advisory locks on every touched anime page in ascending hashed lock-key order.
+//! 2. Entity row locks in ascending UUID order (`anime`, then `episode`, then `character`).
 //! 3. Pairwise `graph_edge` advisory locks in ascending 64-bit hash order.
 
 // Rust guideline compliant 2026-10-09
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
@@ -16,13 +17,19 @@ use echora_domain::{EntityType, PageKey, Provider};
 use event_bus::{CatalogueChange, catalogue_subject};
 use sqlx::{PgPool, Postgres, Transaction};
 use tracing::Level;
-use uuid::Uuid;
+use uuid::{Uuid, Version};
 
-use crate::anime_relations::{lock_anime_pages_exclusive, read_graph_neighbor_anime_ids};
+use crate::anime_relations::{
+    RelatingAnimePage, bump_anime_versions_and_notify, ensure_anime_provider_pages,
+    lock_anime_pages_exclusive, read_graph_neighbor_anime_ids, read_relating_anime_for_pages,
+};
 use crate::character::notify_characters_naming_anime_pages;
 use crate::graph_projection::recompute_anime_pair_graph_edges;
 use crate::outbox::insert_catalogue_outbox_event;
 use crate::{Error, begin_read_snapshot, read_transaction_time};
+
+/// Maximum retry attempts when a work's source pages change concurrently before delete locks settle.
+const MAX_DELETE_LOCK_ATTEMPTS: usize = 3;
 
 /// One link between a provider page and an undeleted entity, returned by [`find_entities_by_pages`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,7 +85,13 @@ struct SourceOwnerChange {
 }
 
 /// Map from `(provider, address)` to its `anime_source` owner transition.
-type SourceOwnerChanges<'a> = BTreeMap<(&'a str, &'a str), SourceOwnerChange>;
+type SourceOwnerChanges<'a> = BTreeMap<(Provider, &'a str), SourceOwnerChange>;
+
+/// Lookup table from `Provider` and page address to its current `anime_source` owner.
+type SourceOwnerMap = HashMap<Provider, HashMap<String, Uuid>>;
+
+/// Lookup table from `(anime_id, Provider)` to its current `anime_partial_source` page addresses.
+type PartialLinkMap = HashMap<(Uuid, Provider), HashSet<String>>;
 
 /// Validated, deduplicated representation of one new work to insert in [`create_anime`].
 struct ValidatedNewWork<'a> {
@@ -88,14 +101,27 @@ struct ValidatedNewWork<'a> {
 }
 
 /// Planned database mutations computed from a batch of [`PageMoveInput`] values.
-#[derive(Default)]
 struct RelinkMutationPlan<'a> {
-    removed_source_pages: Vec<(&'a str, &'a str)>,
-    added_source_links: Vec<(Uuid, &'a str, &'a str)>,
-    removed_partial_links: Vec<(Uuid, &'a str, &'a str)>,
-    added_partial_links: Vec<(Uuid, &'a str, &'a str)>,
+    removed_source_pages: Vec<(Provider, &'a str)>,
+    added_source_links: Vec<(Uuid, Provider, &'a str)>,
+    removed_partial_links: Vec<(Uuid, Provider, &'a str)>,
+    added_partial_links: Vec<(Uuid, Provider, &'a str)>,
     affected_anime_ids: BTreeSet<Uuid>,
     source_owner_changes: SourceOwnerChanges<'a>,
+}
+
+impl RelinkMutationPlan<'_> {
+    /// Allocates mutation buffers sized for `move_count` page moves.
+    fn with_capacity(move_count: usize) -> Self {
+        Self {
+            removed_source_pages: Vec::with_capacity(move_count),
+            added_source_links: Vec::with_capacity(move_count),
+            removed_partial_links: Vec::with_capacity(move_count),
+            added_partial_links: Vec::with_capacity(move_count),
+            affected_anime_ids: BTreeSet::new(),
+            source_owner_changes: BTreeMap::new(),
+        }
+    }
 }
 
 /// Locked row fields read before soft-deleting a work.
@@ -104,6 +130,24 @@ struct LockedAnimeRow {
     version: i64,
     deleted_at: Option<DateTime<Utc>>,
     merged_into_anime_id: Option<Uuid>,
+}
+
+/// Outcome of checking whether a locked anime row should be deleted or treated as a retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeleteDecision {
+    Proceed { next_version: i64 },
+    AlreadyDeleted { version: i64 },
+}
+
+/// Inputs required to propagate source-page ownership transitions within an open transaction.
+struct SourceChangeNotification<'a> {
+    source_owner_changes: &'a SourceOwnerChanges<'a>,
+    relating_rows: &'a [RelatingAnimePage],
+    active_locked_anime_ids: &'a HashSet<Uuid>,
+    page_affected_anime_ids: &'a BTreeSet<Uuid>,
+    extra_graph_pairs: BTreeSet<(Uuid, Uuid)>,
+    transaction_time: DateTime<Utc>,
+    traceparent: Option<&'a str>,
 }
 
 /// Finds which of `page_keys` already belong to undeleted entities, with each entity's version.
@@ -182,41 +226,45 @@ async fn query_page_owner_records(
                 link.anime_id AS entity_id, false AS is_partial_source, work.version
             FROM anime_source link
             JOIN requested_pages requested
-              ON requested.provider = link.provider
-             AND requested.entity_type = link.entity_type
+              ON requested.entity_type = 'anime'
+             AND requested.provider = link.provider
              AND requested.address = link.address
             JOIN anime work ON work.id = link.anime_id AND work.deleted_at IS NULL
+            WHERE link.entity_type = 'anime'
             UNION ALL
             SELECT
                 link.provider, link.entity_type, link.address,
                 link.anime_id AS entity_id, true AS is_partial_source, work.version
             FROM anime_partial_source link
             JOIN requested_pages requested
-              ON requested.provider = link.provider
-             AND requested.entity_type = link.entity_type
+              ON requested.entity_type = 'anime'
+             AND requested.provider = link.provider
              AND requested.address = link.address
             JOIN anime work ON work.id = link.anime_id AND work.deleted_at IS NULL
+            WHERE link.entity_type = 'anime'
             UNION ALL
             SELECT
                 link.provider, link.entity_type, link.address,
                 link.episode_id AS entity_id, false AS is_partial_source, episode.version
             FROM episode_source link
             JOIN requested_pages requested
-              ON requested.provider = link.provider
-             AND requested.entity_type = link.entity_type
+              ON requested.entity_type = 'episode'
+             AND requested.provider = link.provider
              AND requested.address = link.address
             JOIN episode ON episode.id = link.episode_id AND episode.deleted_at IS NULL
             JOIN anime work ON work.id = episode.anime_id AND work.deleted_at IS NULL
+            WHERE link.entity_type = 'episode'
             UNION ALL
             SELECT
                 link.provider, link.entity_type, link.address,
                 link.character_id AS entity_id, false AS is_partial_source, character.version
             FROM character_source link
             JOIN requested_pages requested
-              ON requested.provider = link.provider
-             AND requested.entity_type = link.entity_type
+              ON requested.entity_type = 'character'
+             AND requested.provider = link.provider
              AND requested.address = link.address
             JOIN character ON character.id = link.character_id AND character.deleted_at IS NULL
+            WHERE link.entity_type = 'character'
         )
         SELECT
             provider AS "provider!: Provider",
@@ -282,10 +330,10 @@ async fn query_page_owner_records(
 ///
 /// # Errors
 ///
-/// Returns [`Error::is_invalid_argument`] for non-anime page keys, duplicate work IDs, duplicate
-/// source providers on one work, or two works claiming the same source page in one request;
-/// [`Error::is_precondition_failed`] if a source page already belongs to another stored work; or
-/// a database error when any query fails.
+/// Returns [`Error::is_invalid_argument`] for non-`UUIDv7` work IDs, non-anime page keys,
+/// duplicate work IDs, duplicate source providers on one work, or two works claiming the same
+/// source page in one request; [`Error::is_precondition_failed`] if a source page already belongs
+/// to another stored work; or a database error when any query fails.
 pub async fn create_anime(
     pool: &PgPool,
     new_works: &[NewAnimeInput],
@@ -299,8 +347,9 @@ pub async fn create_anime(
     let mut transaction = pool.begin().await?;
     let transaction_time = read_transaction_time(&mut transaction).await?;
 
-    let all_pages = collect_new_work_pages(&validated_works);
+    let all_pages = collect_work_pages(&validated_works);
     lock_anime_pages_exclusive(&mut transaction, &all_pages).await?;
+    let relating_rows = read_relating_anime_for_pages(&mut transaction, &all_pages).await?;
 
     let sorted_anime_ids: Vec<Uuid> = validated_works
         .iter()
@@ -331,16 +380,30 @@ pub async fn create_anime(
         .filter(|validated_work| inserted_id_set.contains(&validated_work.anime_id))
         .collect();
 
-    let created_pages = collect_created_work_pages(&created_works);
+    let created_pages = collect_work_pages(&created_works);
     ensure_anime_provider_pages(&mut transaction, &created_pages).await?;
 
     let source_owner_changes = insert_created_work_links(&mut transaction, &created_works).await?;
-    propagate_source_owner_changes(
+    let relating_lock_ids: Vec<Uuid> = relating_rows
+        .iter()
+        .map(|row| row.from_anime_id)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let active_locked_anime_ids =
+        lock_active_existing_anime_rows(&mut transaction, &relating_lock_ids).await?;
+
+    apply_source_owner_changes(
         &mut transaction,
-        &source_owner_changes,
-        &BTreeSet::new(),
-        transaction_time,
-        traceparent,
+        SourceChangeNotification {
+            source_owner_changes: &source_owner_changes,
+            relating_rows: &relating_rows,
+            active_locked_anime_ids: &active_locked_anime_ids,
+            page_affected_anime_ids: &BTreeSet::new(),
+            extra_graph_pairs: BTreeSet::new(),
+            transaction_time,
+            traceparent,
+        },
     )
     .await?;
 
@@ -413,19 +476,21 @@ pub async fn relink_pages(
     let mut transaction = pool.begin().await?;
     let transaction_time = read_transaction_time(&mut transaction).await?;
 
-    let touched_pages: BTreeSet<(&str, &str)> = page_moves
+    let touched_pages: BTreeSet<(Provider, &str)> = page_moves
         .iter()
         .map(|page_move| {
             (
-                page_move.page_key.provider().as_str(),
+                page_move.page_key.provider(),
                 page_move.page_key.address().as_str(),
             )
         })
         .collect();
     lock_anime_pages_exclusive(&mut transaction, &touched_pages).await?;
+    let relating_rows = read_relating_anime_for_pages(&mut transaction, &touched_pages).await?;
 
     let referenced_anime_ids = collect_move_anime_ids(page_moves);
-    lock_active_anime_rows(&mut transaction, &referenced_anime_ids).await?;
+    let active_locked_anime_ids =
+        lock_anime_rows_for_relink(&mut transaction, &referenced_anime_ids, &relating_rows).await?;
 
     ensure_anime_provider_pages(&mut transaction, &touched_pages).await?;
 
@@ -444,12 +509,17 @@ pub async fn relink_pages(
 
     delete_relinked_rows(&mut transaction, &mutation_plan).await?;
     insert_relinked_rows(&mut transaction, &mutation_plan).await?;
-    propagate_source_owner_changes(
+    apply_source_owner_changes(
         &mut transaction,
-        &mutation_plan.source_owner_changes,
-        &mutation_plan.affected_anime_ids,
-        transaction_time,
-        traceparent,
+        SourceChangeNotification {
+            source_owner_changes: &mutation_plan.source_owner_changes,
+            relating_rows: &relating_rows,
+            active_locked_anime_ids: &active_locked_anime_ids,
+            page_affected_anime_ids: &mutation_plan.affected_anime_ids,
+            extra_graph_pairs: BTreeSet::new(),
+            transaction_time,
+            traceparent,
+        },
     )
     .await?;
 
@@ -465,16 +535,17 @@ pub async fn relink_pages(
     Ok(affected_anime_ids)
 }
 
-/// Soft-deletes a work when `expected_version` matches, cleans its links and graph edges, and emits `anime.deleted`.
+/// Soft-deletes a work, clears its links, child episodes, and edges, and emits delete events.
 ///
-/// In the same transaction, removes the work's `anime_source` and `anime_partial_source` links so
-/// a surviving work can claim them, deletes its own `anime_related_anime` and claim rows, removes
-/// every `graph_edge` row from or to it, and updates every other work whose relations or character
-/// whose appearances named its source pages.
+/// In the same transaction, soft-deletes every undeleted child episode (clearing its
+/// `episode_source` and `graph_edge` rows and writing `episode.deleted`), removes the work's
+/// `anime_source` and `anime_partial_source` links so a surviving work can claim them, deletes its
+/// own `anime_related_anime` and claim rows, removes every `graph_edge` row touching it, and
+/// updates every other work whose relations or character whose appearances named its source pages.
 ///
 /// Retrying a delete whose response was lost (matching `merged_into_anime_id` and
-/// `stored_version == expected_version + 1`) returns `Ok(DeleteAnimeOutcome { has_changed: false, version })`
-/// without writing a duplicate outbox event.
+/// `stored_version == expected_version + 1`) returns
+/// `Ok(DeleteAnimeOutcome { has_changed: false, version })` without writing duplicate events.
 ///
 /// # Examples
 ///
@@ -497,9 +568,9 @@ pub async fn relink_pages(
 ///
 /// Returns [`Error::is_invalid_argument`] when `merged_into_anime_id` equals `anime_id`, does not
 /// exist, or is already deleted; [`Error::is_not_found`] when `anime_id` does not exist;
-/// [`Error::is_version_conflict`] when `expected_version` does not match;
-/// [`Error::is_precondition_failed`] when `anime_id` was already deleted with a different
-/// `merged_into_anime_id`; or a database error when any query fails.
+/// [`Error::is_version_conflict`] when `expected_version` does not match or source pages changed
+/// concurrently; [`Error::is_precondition_failed`] when `anime_id` was already deleted with a
+/// different `merged_into_anime_id`; or a database error when any query fails.
 pub async fn delete_anime(
     pool: &PgPool,
     anime_id: Uuid,
@@ -513,70 +584,103 @@ pub async fn delete_anime(
         )));
     }
 
-    let mut transaction = pool.begin().await?;
+    for _attempt in 0..MAX_DELETE_LOCK_ATTEMPTS {
+        let mut transaction = pool.begin().await?;
 
-    // Lock the work's source pages before locking the anime row to preserve global lock order.
-    let owned_source_pages = read_anime_source_pages(&mut transaction, anime_id).await?;
-    let owned_page_refs: BTreeSet<(&str, &str)> = owned_source_pages
-        .iter()
-        .map(|(provider_name, page_address)| (provider_name.as_str(), page_address.as_str()))
-        .collect();
-    lock_anime_pages_exclusive(&mut transaction, &owned_page_refs).await?;
+        // Lock source pages and discover relating works before locking any anime row.
+        let owned_source_pages = read_anime_source_pages(&mut transaction, anime_id).await?;
+        let owned_page_refs: BTreeSet<(Provider, &str)> = owned_source_pages
+            .iter()
+            .map(|(provider, address)| (*provider, address.as_str()))
+            .collect();
+        lock_anime_pages_exclusive(&mut transaction, &owned_page_refs).await?;
+        let relating_rows =
+            read_relating_anime_for_pages(&mut transaction, &owned_page_refs).await?;
 
-    let locked_by_id =
-        lock_anime_for_delete(&mut transaction, anime_id, merged_into_anime_id).await?;
-    let Some(next_version) = validate_delete_state(
-        &locked_by_id,
-        anime_id,
-        expected_version,
-        merged_into_anime_id,
-    )?
-    else {
-        let existing_version = locked_by_id[&anime_id].version;
+        let locked_by_id = lock_anime_for_delete(
+            &mut transaction,
+            anime_id,
+            merged_into_anime_id,
+            &relating_rows,
+        )
+        .await?;
+
+        let next_version = match validate_delete_state(
+            &locked_by_id,
+            anime_id,
+            expected_version,
+            merged_into_anime_id,
+        )? {
+            DeleteDecision::AlreadyDeleted { version } => {
+                transaction.commit().await?;
+                return Ok(DeleteAnimeOutcome {
+                    has_changed: false,
+                    version,
+                });
+            }
+            DeleteDecision::Proceed { next_version } => next_version,
+        };
+
+        // Re-verify anime_source under the anime row lock so no page was added or moved mid-lock.
+        let verified_source_pages = read_anime_source_pages(&mut transaction, anime_id).await?;
+        if verified_source_pages != owned_source_pages {
+            transaction.rollback().await?;
+            continue;
+        }
+
+        let active_locked_anime_ids: HashSet<Uuid> = locked_by_id
+            .values()
+            .filter(|row| row.deleted_at.is_none() && row.id != anime_id)
+            .map(|row| row.id)
+            .collect();
+        let transaction_time = read_transaction_time(&mut transaction).await?;
+        execute_anime_soft_delete(
+            &mut transaction,
+            anime_id,
+            merged_into_anime_id,
+            next_version,
+            &owned_page_refs,
+            &relating_rows,
+            &active_locked_anime_ids,
+            transaction_time,
+            traceparent,
+        )
+        .await?;
+
         transaction.commit().await?;
+
+        tracing::event!(
+            name: "postgres_db.anime.deleted",
+            Level::INFO,
+            anime.id = %anime_id,
+            anime.version = next_version,
+            "deleted anime {{anime.id}} at version {{anime.version}}",
+        );
+
         return Ok(DeleteAnimeOutcome {
-            has_changed: false,
-            version: existing_version,
+            has_changed: true,
+            version: next_version,
         });
-    };
+    }
 
-    let transaction_time = read_transaction_time(&mut transaction).await?;
-    execute_anime_soft_delete(
-        &mut transaction,
-        anime_id,
-        merged_into_anime_id,
-        next_version,
-        &owned_page_refs,
-        transaction_time,
-        traceparent,
-    )
-    .await?;
-
-    transaction.commit().await?;
-
-    tracing::event!(
-        name: "postgres_db.anime.deleted",
-        Level::INFO,
-        anime.id = %anime_id,
-        anime.version = next_version,
-        "deleted anime {{anime.id}} at version {{anime.version}}",
-    );
-
-    Ok(DeleteAnimeOutcome {
-        has_changed: true,
-        version: next_version,
-    })
+    Err(Error::version_conflict(format!(
+        "source pages of anime {anime_id} changed concurrently during delete"
+    )))
 }
 
-/// Locks `anime_id` (and optional `merged_into_anime_id`) in ascending ID order `FOR UPDATE`.
+/// Locks `anime_id`, optional `merged_into_anime_id`, and all relating works in ascending ID order.
 async fn lock_anime_for_delete(
     transaction: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
     merged_into_anime_id: Option<Uuid>,
+    relating_rows: &[RelatingAnimePage],
 ) -> Result<HashMap<Uuid, LockedAnimeRow>, Error> {
     let mut ids_to_lock = BTreeSet::from([anime_id]);
     if let Some(target_id) = merged_into_anime_id {
         ids_to_lock.insert(target_id);
+    }
+    for relating_row in relating_rows {
+        ids_to_lock.insert(relating_row.from_anime_id);
     }
     let ordered_lock_ids: Vec<Uuid> = ids_to_lock.into_iter().collect();
     let locked_rows = sqlx::query_as!(
@@ -586,26 +690,27 @@ async fn lock_anime_for_delete(
         FROM anime
         WHERE id = ANY($1)
         ORDER BY id
-        FOR UPDATE
+        FOR NO KEY UPDATE
         "#,
         &ordered_lock_ids,
     )
     .fetch_all(&mut **transaction)
     .await?;
 
-    Ok(locked_rows
-        .into_iter()
-        .map(|anime_row| (anime_row.id, anime_row))
-        .collect())
+    let mut locked_by_id = HashMap::with_capacity(locked_rows.len());
+    for anime_row in locked_rows {
+        locked_by_id.insert(anime_row.id, anime_row);
+    }
+    Ok(locked_by_id)
 }
 
-/// Checks whether `anime_id` can be deleted, returning `Ok(Some(next_version))` or `Ok(None)` on retry.
+/// Checks whether `anime_id` can be deleted or matches an idempotent retry.
 fn validate_delete_state(
     locked_by_id: &HashMap<Uuid, LockedAnimeRow>,
     anime_id: Uuid,
     expected_version: i64,
     merged_into_anime_id: Option<Uuid>,
-) -> Result<Option<i64>, Error> {
+) -> Result<DeleteDecision, Error> {
     let Some(target_row) = locked_by_id.get(&anime_id) else {
         return Err(Error::not_found_with_message(format!(
             "anime {anime_id} not found"
@@ -614,13 +719,15 @@ fn validate_delete_state(
 
     if target_row.deleted_at.is_some() {
         if target_row.merged_into_anime_id != merged_into_anime_id {
-            return Err(Error::precondition_failed(format!(
+            return Err(Error::new_precondition_failed(format!(
                 "anime {anime_id} is already deleted with merged_into_anime_id {:?}, cannot delete with {:?}",
                 target_row.merged_into_anime_id, merged_into_anime_id
             )));
         }
-        if target_row.version == expected_version.saturating_add(1) {
-            return Ok(None);
+        if expected_version.checked_add(1) == Some(target_row.version) {
+            return Ok(DeleteDecision::AlreadyDeleted {
+                version: target_row.version,
+            });
         }
         return Err(Error::version_conflict(format!(
             "anime {anime_id} is already deleted at version {}, expected version {expected_version}",
@@ -648,16 +755,28 @@ fn validate_delete_state(
         }
     }
 
-    Ok(Some(target_row.version + 1))
+    let next_version = target_row.version.checked_add(1).ok_or_else(|| {
+        Error::invalid_argument(format!(
+            "anime {anime_id} version {} cannot be incremented",
+            target_row.version
+        ))
+    })?;
+    Ok(DeleteDecision::Proceed { next_version })
 }
 
-/// Applies the soft-delete mutations, removes links and edges, notifies dependents, and emits `anime.deleted`.
+/// Applies the soft-delete mutations, removes child episodes, links, and edges, and emits delete events.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper passing transaction, locked state, and audit metadata without an extra wrapper struct"
+)]
 async fn execute_anime_soft_delete(
     transaction: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
     merged_into_anime_id: Option<Uuid>,
     next_version: i64,
-    owned_page_refs: &BTreeSet<(&str, &str)>,
+    owned_page_refs: &BTreeSet<(Provider, &str)>,
+    relating_rows: &[RelatingAnimePage],
+    active_locked_anime_ids: &HashSet<Uuid>,
     transaction_time: DateTime<Utc>,
     traceparent: Option<&str>,
 ) -> Result<(), Error> {
@@ -678,6 +797,8 @@ async fn execute_anime_soft_delete(
     )
     .execute(&mut **transaction)
     .await?;
+
+    soft_delete_child_episodes(transaction, anime_id, transaction_time, traceparent).await?;
 
     let existing_graph_neighbors = read_graph_neighbor_anime_ids(transaction, anime_id).await?;
 
@@ -715,22 +836,23 @@ async fn execute_anime_soft_delete(
             )
         })
         .collect();
-    let mut affected_pairs: BTreeSet<(Uuid, Uuid)> = existing_graph_neighbors
+    let extra_graph_pairs: BTreeSet<(Uuid, Uuid)> = existing_graph_neighbors
         .into_iter()
         .map(|neighbor_id| (anime_id, neighbor_id))
         .collect();
-    let relating_pairs = propagate_source_owner_changes_with_extra_pairs(
+    apply_source_owner_changes(
         transaction,
-        &source_owner_changes,
-        &BTreeSet::new(),
-        &mut affected_pairs,
-        transaction_time,
-        traceparent,
+        SourceChangeNotification {
+            source_owner_changes: &source_owner_changes,
+            relating_rows,
+            active_locked_anime_ids,
+            page_affected_anime_ids: &BTreeSet::new(),
+            extra_graph_pairs,
+            transaction_time,
+            traceparent,
+        },
     )
     .await?;
-    if !relating_pairs.is_empty() {
-        recompute_anime_pair_graph_edges(transaction, relating_pairs).await?;
-    }
 
     sqlx::query!(
         "DELETE FROM graph_edge WHERE from_id = $1 OR to_id = $1",
@@ -751,17 +873,93 @@ async fn execute_anime_soft_delete(
     .await
 }
 
+/// Soft-deletes every undeleted child episode of `anime_id`, frees its `episode_source` rows, and writes `episode.deleted`.
+async fn soft_delete_child_episodes(
+    transaction: &mut Transaction<'_, Postgres>,
+    anime_id: Uuid,
+    transaction_time: DateTime<Utc>,
+    traceparent: Option<&str>,
+) -> Result<(), Error> {
+    let locked_episode_ids: Vec<Uuid> = sqlx::query_scalar!(
+        "SELECT id
+         FROM episode
+         WHERE anime_id = $1 AND deleted_at IS NULL
+         ORDER BY id
+         FOR NO KEY UPDATE",
+        anime_id,
+    )
+    .fetch_all(&mut **transaction)
+    .await?;
+
+    if locked_episode_ids.is_empty() {
+        return Ok(());
+    }
+
+    let mut deleted_episodes = sqlx::query!(
+        r#"
+        UPDATE episode
+        SET deleted_at = $2,
+            version = version + 1,
+            merge_requested_at = NULL,
+            updated_at = $2
+        WHERE id = ANY($1)
+        RETURNING id, version
+        "#,
+        &locked_episode_ids,
+        transaction_time,
+    )
+    .fetch_all(&mut **transaction)
+    .await?;
+    deleted_episodes.sort_unstable_by_key(|row| row.id);
+
+    sqlx::query!(
+        "DELETE FROM episode_source WHERE episode_id = ANY($1)",
+        &locked_episode_ids,
+    )
+    .execute(&mut **transaction)
+    .await?;
+
+    sqlx::query!(
+        "DELETE FROM graph_edge WHERE from_id = ANY($1) OR to_id = ANY($1)",
+        &locked_episode_ids,
+    )
+    .execute(&mut **transaction)
+    .await?;
+
+    for deleted_episode in deleted_episodes {
+        insert_catalogue_outbox_event(
+            transaction,
+            catalogue_subject(EntityType::Episode, CatalogueChange::Deleted),
+            deleted_episode.id,
+            deleted_episode.version,
+            Some(anime_id),
+            transaction_time,
+            traceparent,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 /// Validates a batch of new works before opening a transaction.
 ///
-/// Rejects non-anime page keys, duplicate work IDs, duplicate source providers within a work,
-/// and source pages claimed by multiple works in the same batch. A page listed as both a source
-/// and partial source on the same work is kept only as a source.
+/// Rejects non-`UUIDv7` work IDs, non-anime page keys, duplicate work IDs, duplicate source
+/// providers within a work, and source pages claimed by multiple works in the same batch. A page
+/// listed as both a source and partial source on the same work is kept only as a source.
 fn validate_new_works(new_works: &[NewAnimeInput]) -> Result<Vec<ValidatedNewWork<'_>>, Error> {
     let mut seen_anime_ids = HashSet::with_capacity(new_works.len());
-    let mut claimed_source_pages: HashMap<&PageKey, Uuid> = HashMap::new();
+    let total_source_pages: usize = new_works.iter().map(|work| work.source_pages.len()).sum();
+    let mut claimed_source_pages: HashMap<&PageKey, Uuid> =
+        HashMap::with_capacity(total_source_pages);
     let mut validated_works = Vec::with_capacity(new_works.len());
 
     for new_work in new_works {
+        if new_work.anime_id.get_version() != Some(Version::SortRand) {
+            return Err(Error::invalid_argument(format!(
+                "anime_id {} must be a UUIDv7",
+                new_work.anime_id
+            )));
+        }
         if !seen_anime_ids.insert(new_work.anime_id) {
             return Err(Error::invalid_argument(format!(
                 "duplicate anime_id {} in create_anime request",
@@ -829,13 +1027,26 @@ fn validate_new_works(new_works: &[NewAnimeInput]) -> Result<Vec<ValidatedNewWor
 
 /// Validates a batch of page moves before opening a transaction.
 fn validate_page_moves(page_moves: &[PageMoveInput]) -> Result<(), Error> {
-    let mut source_move_targets: HashMap<&PageKey, Uuid> = HashMap::new();
-    let mut partial_move_destinations: HashSet<(&PageKey, Uuid)> = HashSet::new();
+    let mut source_move_targets: HashMap<&PageKey, Uuid> = HashMap::with_capacity(page_moves.len());
+    let mut source_target_providers: HashMap<(Uuid, Provider), &PageKey> =
+        HashMap::with_capacity(page_moves.len());
+    let mut partial_move_destinations: HashSet<(&PageKey, Uuid)> =
+        HashSet::with_capacity(page_moves.len());
+    let mut claimed_outgoing_links: HashSet<(&PageKey, Uuid)> =
+        HashSet::with_capacity(page_moves.len());
 
     for page_move in page_moves {
         if page_move.page_key.entity_type() != EntityType::Anime {
             return Err(Error::invalid_argument(format!(
                 "page move key {} must have EntityType::Anime",
+                page_move.page_key
+            )));
+        }
+        if let Some(from_id) = page_move.from_anime_id
+            && !claimed_outgoing_links.insert((&page_move.page_key, from_id))
+        {
+            return Err(Error::invalid_argument(format!(
+                "duplicate outgoing move for page {} from anime {from_id}",
                 page_move.page_key
             )));
         }
@@ -846,13 +1057,26 @@ fn validate_page_moves(page_moves: &[PageMoveInput]) -> Result<(), Error> {
                     page_move.page_key, page_move.to_anime_id
                 )));
             }
-        } else if let Some(previous_target) =
-            source_move_targets.insert(&page_move.page_key, page_move.to_anime_id)
-        {
-            return Err(Error::invalid_argument(format!(
-                "duplicate source move for page {} (targets {previous_target} and {})",
-                page_move.page_key, page_move.to_anime_id
-            )));
+        } else {
+            if let Some(previous_target) =
+                source_move_targets.insert(&page_move.page_key, page_move.to_anime_id)
+            {
+                return Err(Error::invalid_argument(format!(
+                    "duplicate source move for page {} (targets {previous_target} and {})",
+                    page_move.page_key, page_move.to_anime_id
+                )));
+            }
+            if let Some(previous_page) = source_target_providers.insert(
+                (page_move.to_anime_id, page_move.page_key.provider()),
+                &page_move.page_key,
+            ) {
+                return Err(Error::invalid_argument(format!(
+                    "anime {} cannot receive multiple source pages for provider {}: {previous_page} and {}",
+                    page_move.to_anime_id,
+                    page_move.page_key.provider(),
+                    page_move.page_key
+                )));
+            }
         }
     }
 
@@ -867,35 +1091,20 @@ fn validate_page_moves(page_moves: &[PageMoveInput]) -> Result<(), Error> {
     Ok(())
 }
 
-/// Collects every `(provider, address)` referenced by `validated_works` in sorted order.
-fn collect_new_work_pages<'a>(
-    validated_works: &[ValidatedNewWork<'a>],
-) -> BTreeSet<(&'a str, &'a str)> {
-    validated_works
+/// Collects every `(provider, address)` referenced by `works` in sorted order.
+fn collect_work_pages<'a, W: Borrow<ValidatedNewWork<'a>>>(
+    works: &[W],
+) -> BTreeSet<(Provider, &'a str)> {
+    works
         .iter()
+        .map(Borrow::borrow)
         .flat_map(|validated_work| {
             validated_work
                 .source_pages
                 .iter()
                 .chain(&validated_work.partial_source_pages)
         })
-        .map(|page_key| (page_key.provider().as_str(), page_key.address().as_str()))
-        .collect()
-}
-
-/// Collects every `(provider, address)` referenced by the newly inserted works in sorted order.
-fn collect_created_work_pages<'a>(
-    created_works: &[&ValidatedNewWork<'a>],
-) -> BTreeSet<(&'a str, &'a str)> {
-    created_works
-        .iter()
-        .flat_map(|created_work| {
-            created_work
-                .source_pages
-                .iter()
-                .chain(&created_work.partial_source_pages)
-        })
-        .map(|page_key| (page_key.provider().as_str(), page_key.address().as_str()))
+        .map(|page_key| (page_key.provider(), page_key.address().as_str()))
         .collect()
 }
 
@@ -911,27 +1120,60 @@ fn collect_move_anime_ids(page_moves: &[PageMoveInput]) -> Vec<Uuid> {
     anime_ids.into_iter().collect()
 }
 
-/// Ensures every `(provider, address)` anime page exists in `provider_page`.
-async fn ensure_anime_provider_pages(
+/// Splits `(anime_id, provider, address)` triples into three parallel vectors in a single pass.
+fn unzip_anime_page_links<'a>(
+    page_links: &[(Uuid, Provider, &'a str)],
+) -> (Vec<Uuid>, Vec<&'static str>, Vec<&'a str>) {
+    let mut anime_ids = Vec::with_capacity(page_links.len());
+    let mut provider_names = Vec::with_capacity(page_links.len());
+    let mut page_addresses = Vec::with_capacity(page_links.len());
+    for &(anime_id, provider, address) in page_links {
+        anime_ids.push(anime_id);
+        provider_names.push(provider.as_str());
+        page_addresses.push(address);
+    }
+    (anime_ids, provider_names, page_addresses)
+}
+
+/// Inserts batched `anime_source` rows from `(anime_id, provider, address)` triples.
+async fn insert_anime_source_links(
     transaction: &mut Transaction<'_, Postgres>,
-    anime_pages: &BTreeSet<(&str, &str)>,
+    source_links: &[(Uuid, Provider, &str)],
 ) -> Result<(), Error> {
-    if anime_pages.is_empty() {
+    if source_links.is_empty() {
         return Ok(());
     }
-    let provider_names: Vec<&str> = anime_pages
-        .iter()
-        .map(|(provider_name, _)| *provider_name)
-        .collect();
-    let page_addresses: Vec<&str> = anime_pages
-        .iter()
-        .map(|(_, page_address)| *page_address)
-        .collect();
+    let (anime_ids, provider_names, page_addresses) = unzip_anime_page_links(source_links);
     sqlx::query!(
-        "INSERT INTO provider_page (provider, entity_type, address)
-         SELECT provider_name, 'anime', page_address
-         FROM UNNEST($1::text[], $2::text[]) AS entry(provider_name, page_address)
-         ON CONFLICT (provider, entity_type, address) DO NOTHING",
+        "INSERT INTO anime_source (anime_id, provider, entity_type, address)
+         SELECT anime_id, provider_name, 'anime', page_address
+         FROM UNNEST($1::uuid[], $2::text[], $3::text[])
+              AS entry(anime_id, provider_name, page_address)",
+        &anime_ids,
+        &provider_names as &[&str],
+        &page_addresses as &[&str],
+    )
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
+/// Inserts batched `anime_partial_source` rows, ignoring links that already exist.
+async fn insert_anime_partial_source_links(
+    transaction: &mut Transaction<'_, Postgres>,
+    partial_links: &[(Uuid, Provider, &str)],
+) -> Result<(), Error> {
+    if partial_links.is_empty() {
+        return Ok(());
+    }
+    let (anime_ids, provider_names, page_addresses) = unzip_anime_page_links(partial_links);
+    sqlx::query!(
+        "INSERT INTO anime_partial_source (anime_id, provider, entity_type, address)
+         SELECT anime_id, provider_name, 'anime', page_address
+         FROM UNNEST($1::uuid[], $2::text[], $3::text[])
+              AS entry(anime_id, provider_name, page_address)
+         ON CONFLICT (anime_id, provider, entity_type, address) DO NOTHING",
+        &anime_ids,
         &provider_names as &[&str],
         &page_addresses as &[&str],
     )
@@ -945,24 +1187,25 @@ async fn insert_created_work_links<'a>(
     transaction: &mut Transaction<'_, Postgres>,
     created_works: &[&ValidatedNewWork<'a>],
 ) -> Result<SourceOwnerChanges<'a>, Error> {
-    let mut source_anime_ids = Vec::new();
-    let mut source_providers: Vec<&'a str> = Vec::new();
-    let mut source_addresses: Vec<&'a str> = Vec::new();
+    let source_capacity: usize = created_works
+        .iter()
+        .map(|work| work.source_pages.len())
+        .sum();
+    let partial_capacity: usize = created_works
+        .iter()
+        .map(|work| work.partial_source_pages.len())
+        .sum();
+    let mut source_links = Vec::with_capacity(source_capacity);
+    let mut partial_links = Vec::with_capacity(partial_capacity);
     let mut source_owner_changes: SourceOwnerChanges<'a> = BTreeMap::new();
-
-    let mut partial_anime_ids = Vec::new();
-    let mut partial_providers: Vec<&'a str> = Vec::new();
-    let mut partial_addresses: Vec<&'a str> = Vec::new();
 
     for created_work in created_works {
         for source_page in &created_work.source_pages {
-            let provider_name = source_page.provider().as_str();
+            let provider = source_page.provider();
             let page_address = source_page.address().as_str();
-            source_anime_ids.push(created_work.anime_id);
-            source_providers.push(provider_name);
-            source_addresses.push(page_address);
+            source_links.push((created_work.anime_id, provider, page_address));
             source_owner_changes.insert(
-                (provider_name, page_address),
+                (provider, page_address),
                 SourceOwnerChange {
                     previous_owner_id: None,
                     next_owner_id: Some(created_work.anime_id),
@@ -970,13 +1213,19 @@ async fn insert_created_work_links<'a>(
             );
         }
         for partial_page in &created_work.partial_source_pages {
-            partial_anime_ids.push(created_work.anime_id);
-            partial_providers.push(partial_page.provider().as_str());
-            partial_addresses.push(partial_page.address().as_str());
+            partial_links.push((
+                created_work.anime_id,
+                partial_page.provider(),
+                partial_page.address().as_str(),
+            ));
         }
     }
 
-    if !source_anime_ids.is_empty() {
+    if !source_links.is_empty() {
+        let (source_providers, source_addresses): (Vec<&str>, Vec<&str>) = source_links
+            .iter()
+            .map(|&(_, provider, address)| (provider.as_str(), address))
+            .unzip();
         let existing_conflict = sqlx::query!(
             r#"
             SELECT existing.anime_id, existing.provider, existing.address
@@ -994,65 +1243,73 @@ async fn insert_created_work_links<'a>(
         .fetch_optional(&mut **transaction)
         .await?;
         if let Some(conflict_row) = existing_conflict {
-            return Err(Error::precondition_failed(format!(
+            return Err(Error::new_precondition_failed(format!(
                 "source page {}:anime:{} is already owned by anime {}",
                 conflict_row.provider, conflict_row.address, conflict_row.anime_id
             )));
         }
-
-        sqlx::query!(
-            "INSERT INTO anime_source (anime_id, provider, entity_type, address)
-             SELECT anime_id, provider_name, 'anime', page_address
-             FROM UNNEST($1::uuid[], $2::text[], $3::text[])
-                  AS entry(anime_id, provider_name, page_address)",
-            &source_anime_ids,
-            &source_providers as &[&str],
-            &source_addresses as &[&str],
-        )
-        .execute(&mut **transaction)
-        .await?;
+        insert_anime_source_links(transaction, &source_links).await?;
     }
 
-    if !partial_anime_ids.is_empty() {
-        sqlx::query!(
-            "INSERT INTO anime_partial_source (anime_id, provider, entity_type, address)
-             SELECT anime_id, provider_name, 'anime', page_address
-             FROM UNNEST($1::uuid[], $2::text[], $3::text[])
-                  AS entry(anime_id, provider_name, page_address)
-             ON CONFLICT (anime_id, provider, entity_type, address) DO NOTHING",
-            &partial_anime_ids,
-            &partial_providers as &[&str],
-            &partial_addresses as &[&str],
-        )
-        .execute(&mut **transaction)
-        .await?;
-    }
+    insert_anime_partial_source_links(transaction, &partial_links).await?;
 
     Ok(source_owner_changes)
 }
 
-/// Locks every work in `sorted_anime_ids` in ascending ID order and verifies each exists and is active.
-async fn lock_active_anime_rows(
+/// Locks existing undeleted works in `sorted_anime_ids` in ascending ID order.
+async fn lock_active_existing_anime_rows(
     transaction: &mut Transaction<'_, Postgres>,
     sorted_anime_ids: &[Uuid],
-) -> Result<(), Error> {
-    let locked_rows = sqlx::query!(
-        "SELECT id, deleted_at
+) -> Result<HashSet<Uuid>, Error> {
+    if sorted_anime_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let locked_ids = sqlx::query_scalar!(
+        "SELECT id
          FROM anime
          WHERE id = ANY($1)
+           AND deleted_at IS NULL
          ORDER BY id
          FOR NO KEY UPDATE",
         sorted_anime_ids,
     )
     .fetch_all(&mut **transaction)
     .await?;
+    Ok(locked_ids.into_iter().collect())
+}
 
-    let status_by_id: HashMap<Uuid, Option<DateTime<Utc>>> = locked_rows
-        .into_iter()
-        .map(|anime_row| (anime_row.id, anime_row.deleted_at))
-        .collect();
+/// Locks referenced and relating works together in ascending ID order and verifies referenced works are active.
+async fn lock_anime_rows_for_relink(
+    transaction: &mut Transaction<'_, Postgres>,
+    referenced_anime_ids: &[Uuid],
+    relating_rows: &[RelatingAnimePage],
+) -> Result<HashSet<Uuid>, Error> {
+    let mut ids_to_lock: BTreeSet<Uuid> = referenced_anime_ids.iter().copied().collect();
+    for relating_row in relating_rows {
+        ids_to_lock.insert(relating_row.from_anime_id);
+    }
+    let ordered_lock_ids: Vec<Uuid> = ids_to_lock.into_iter().collect();
+    let locked_rows = sqlx::query!(
+        "SELECT id, deleted_at
+         FROM anime
+         WHERE id = ANY($1)
+         ORDER BY id
+         FOR NO KEY UPDATE",
+        &ordered_lock_ids,
+    )
+    .fetch_all(&mut **transaction)
+    .await?;
 
-    for &anime_id in sorted_anime_ids {
+    let mut status_by_id = HashMap::with_capacity(locked_rows.len());
+    let mut active_locked_ids = HashSet::with_capacity(locked_rows.len());
+    for anime_row in locked_rows {
+        if anime_row.deleted_at.is_none() {
+            active_locked_ids.insert(anime_row.id);
+        }
+        status_by_id.insert(anime_row.id, anime_row.deleted_at);
+    }
+
+    for &anime_id in referenced_anime_ids {
         match status_by_id.get(&anime_id) {
             None => {
                 return Err(Error::not_found_with_message(format!(
@@ -1060,99 +1317,117 @@ async fn lock_active_anime_rows(
                 )));
             }
             Some(Some(_)) => {
-                return Err(Error::precondition_failed(format!(
+                return Err(Error::new_precondition_failed(format!(
                     "anime {anime_id} is already deleted"
                 )));
             }
             Some(None) => {}
         }
     }
-    Ok(())
+    Ok(active_locked_ids)
 }
 
 /// Reads the current `anime_source` owner of each page in `anime_pages`.
 async fn read_current_source_owners(
     transaction: &mut Transaction<'_, Postgres>,
-    anime_pages: &BTreeSet<(&str, &str)>,
-) -> Result<HashMap<(String, String), Uuid>, Error> {
-    let provider_names: Vec<&str> = anime_pages
+    anime_pages: &BTreeSet<(Provider, &str)>,
+) -> Result<SourceOwnerMap, Error> {
+    let (provider_names, page_addresses): (Vec<&str>, Vec<&str>) = anime_pages
         .iter()
-        .map(|(provider_name, _)| *provider_name)
-        .collect();
-    let page_addresses: Vec<&str> = anime_pages
-        .iter()
-        .map(|(_, page_address)| *page_address)
-        .collect();
+        .map(|(provider, address)| (provider.as_str(), *address))
+        .unzip();
     let source_rows = sqlx::query!(
-        "SELECT link.provider, link.address, link.anime_id
-         FROM anime_source link
-         JOIN UNNEST($1::text[], $2::text[]) AS target(provider, address)
-           ON link.provider = target.provider
-          AND link.entity_type = 'anime'
-          AND link.address = target.address",
+        r#"
+        SELECT link.provider AS "provider!: Provider", link.address, link.anime_id
+        FROM anime_source link
+        JOIN UNNEST($1::text[], $2::text[]) AS target(provider, address)
+          ON link.provider = target.provider
+         AND link.entity_type = 'anime'
+         AND link.address = target.address
+        "#,
         &provider_names as &[&str],
         &page_addresses as &[&str],
     )
     .fetch_all(&mut **transaction)
     .await?;
 
-    Ok(source_rows
-        .into_iter()
-        .map(|source_row| {
-            (
-                (source_row.provider, source_row.address),
-                source_row.anime_id,
-            )
-        })
-        .collect())
+    let mut owners_by_provider: SourceOwnerMap = HashMap::new();
+    for source_row in source_rows {
+        owners_by_provider
+            .entry(source_row.provider)
+            .or_default()
+            .insert(source_row.address, source_row.anime_id);
+    }
+    Ok(owners_by_provider)
 }
 
-/// Reads all current `anime_partial_source` `(anime_id, provider, address)` links for `anime_pages`.
+/// Reads all current `anime_partial_source` links for `anime_pages`.
 async fn read_current_partial_links(
     transaction: &mut Transaction<'_, Postgres>,
-    anime_pages: &BTreeSet<(&str, &str)>,
-) -> Result<HashSet<(Uuid, String, String)>, Error> {
-    let provider_names: Vec<&str> = anime_pages
+    anime_pages: &BTreeSet<(Provider, &str)>,
+) -> Result<PartialLinkMap, Error> {
+    let (provider_names, page_addresses): (Vec<&str>, Vec<&str>) = anime_pages
         .iter()
-        .map(|(provider_name, _)| *provider_name)
-        .collect();
-    let page_addresses: Vec<&str> = anime_pages
-        .iter()
-        .map(|(_, page_address)| *page_address)
-        .collect();
+        .map(|(provider, address)| (provider.as_str(), *address))
+        .unzip();
     let partial_rows = sqlx::query!(
-        "SELECT link.anime_id, link.provider, link.address
-         FROM anime_partial_source link
-         JOIN UNNEST($1::text[], $2::text[]) AS target(provider, address)
-           ON link.provider = target.provider
-          AND link.entity_type = 'anime'
-          AND link.address = target.address",
+        r#"
+        SELECT link.anime_id, link.provider AS "provider!: Provider", link.address
+        FROM anime_partial_source link
+        JOIN UNNEST($1::text[], $2::text[]) AS target(provider, address)
+          ON link.provider = target.provider
+         AND link.entity_type = 'anime'
+         AND link.address = target.address
+        "#,
         &provider_names as &[&str],
         &page_addresses as &[&str],
     )
     .fetch_all(&mut **transaction)
     .await?;
 
-    Ok(partial_rows
-        .into_iter()
-        .map(|partial_row| {
-            (
-                partial_row.anime_id,
-                partial_row.provider,
-                partial_row.address,
-            )
-        })
-        .collect())
+    let mut links_by_work: PartialLinkMap = HashMap::new();
+    for partial_row in partial_rows {
+        links_by_work
+            .entry((partial_row.anime_id, partial_row.provider))
+            .or_default()
+            .insert(partial_row.address);
+    }
+    Ok(links_by_work)
+}
+
+/// Looks up the current `anime_source` owner without allocating.
+fn find_source_owner(
+    current_source_owners: &SourceOwnerMap,
+    provider: Provider,
+    address: &str,
+) -> Option<Uuid> {
+    current_source_owners
+        .get(&provider)
+        .and_then(|by_address| by_address.get(address))
+        .copied()
+}
+
+/// Checks whether `anime_id` holds `(provider, address)` as a partial source without allocating.
+fn has_partial_link(
+    current_partial_links: &PartialLinkMap,
+    anime_id: Uuid,
+    provider: Provider,
+    address: &str,
+) -> bool {
+    current_partial_links
+        .get(&(anime_id, provider))
+        .is_some_and(|addresses| addresses.contains(address))
 }
 
 /// Computes the exact source and partial-source mutations for `page_moves`.
 fn build_relink_mutation_plan<'a>(
     page_moves: &'a [PageMoveInput],
-    current_source_owners: &HashMap<(String, String), Uuid>,
-    current_partial_links: &HashSet<(Uuid, String, String)>,
+    current_source_owners: &SourceOwnerMap,
+    current_partial_links: &PartialLinkMap,
 ) -> Result<RelinkMutationPlan<'a>, Error> {
-    let mut mutation_plan = RelinkMutationPlan::default();
-    let mut post_batch_source_owners: HashMap<(&'a str, &'a str), Option<Uuid>> = HashMap::new();
+    let mut mutation_plan = RelinkMutationPlan::with_capacity(page_moves.len());
+    let mut post_batch_source_owners: HashMap<(Provider, &'a str), Option<Uuid>> =
+        HashMap::with_capacity(page_moves.len());
 
     plan_source_moves(
         page_moves,
@@ -1175,25 +1450,26 @@ fn build_relink_mutation_plan<'a>(
 /// Plans every source-page link, move, or partial-to-source promotion in `page_moves`.
 fn plan_source_moves<'a>(
     page_moves: &'a [PageMoveInput],
-    current_source_owners: &HashMap<(String, String), Uuid>,
-    current_partial_links: &HashSet<(Uuid, String, String)>,
+    current_source_owners: &SourceOwnerMap,
+    current_partial_links: &PartialLinkMap,
     mutation_plan: &mut RelinkMutationPlan<'a>,
-    post_batch_source_owners: &mut HashMap<(&'a str, &'a str), Option<Uuid>>,
+    post_batch_source_owners: &mut HashMap<(Provider, &'a str), Option<Uuid>>,
 ) -> Result<(), Error> {
     for page_move in page_moves.iter().filter(|entry| !entry.is_partial_source) {
-        let provider_name = page_move.page_key.provider().as_str();
+        let provider = page_move.page_key.provider();
         let page_address = page_move.page_key.address().as_str();
-        let lookup_key = (provider_name.to_owned(), page_address.to_owned());
-        let current_owner = current_source_owners.get(&lookup_key).copied();
-        let destination_holds_partial = current_partial_links.contains(&(
+        let current_owner = find_source_owner(current_source_owners, provider, page_address);
+        let destination_holds_partial = has_partial_link(
+            current_partial_links,
             page_move.to_anime_id,
-            provider_name.to_owned(),
-            page_address.to_owned(),
-        ));
+            provider,
+            page_address,
+        );
+        let mut destination_partial_already_removed = false;
 
         match current_owner {
             Some(owner_id) if owner_id == page_move.to_anime_id => {
-                post_batch_source_owners.insert((provider_name, page_address), Some(owner_id));
+                post_batch_source_owners.insert((provider, page_address), Some(owner_id));
                 continue;
             }
             Some(actual_owner) => {
@@ -1202,62 +1478,58 @@ fn plan_source_moves<'a>(
                         || "unowned".to_owned(),
                         |from_id| format!("anime {from_id}"),
                     );
-                    return Err(Error::precondition_failed(format!(
+                    return Err(Error::new_precondition_failed(format!(
                         "source page {} is owned by anime {actual_owner}, expected {expected_description}",
                         page_move.page_key
                     )));
                 }
                 mutation_plan
                     .removed_source_pages
-                    .push((provider_name, page_address));
+                    .push((provider, page_address));
                 mutation_plan.affected_anime_ids.insert(actual_owner);
             }
             None => {
-                if let Some(from_id) = page_move.from_anime_id
-                    && from_id != page_move.to_anime_id
-                {
-                    let source_holds_partial = current_partial_links.contains(&(
-                        from_id,
-                        provider_name.to_owned(),
-                        page_address.to_owned(),
-                    ));
+                if let Some(from_id) = page_move.from_anime_id {
+                    let source_holds_partial =
+                        has_partial_link(current_partial_links, from_id, provider, page_address);
                     if !source_holds_partial {
-                        return Err(Error::precondition_failed(format!(
+                        return Err(Error::new_precondition_failed(format!(
                             "page {} is not linked to anime {from_id}",
                             page_move.page_key
                         )));
                     }
-                    mutation_plan.removed_partial_links.push((
-                        from_id,
-                        provider_name,
-                        page_address,
-                    ));
+                    mutation_plan
+                        .removed_partial_links
+                        .push((from_id, provider, page_address));
                     mutation_plan.affected_anime_ids.insert(from_id);
+                    if from_id == page_move.to_anime_id {
+                        destination_partial_already_removed = true;
+                    }
                 }
             }
         }
 
-        if destination_holds_partial {
+        if destination_holds_partial && !destination_partial_already_removed {
             mutation_plan.removed_partial_links.push((
                 page_move.to_anime_id,
-                provider_name,
+                provider,
                 page_address,
             ));
         }
         mutation_plan
             .added_source_links
-            .push((page_move.to_anime_id, provider_name, page_address));
+            .push((page_move.to_anime_id, provider, page_address));
         mutation_plan
             .affected_anime_ids
             .insert(page_move.to_anime_id);
         mutation_plan.source_owner_changes.insert(
-            (provider_name, page_address),
+            (provider, page_address),
             SourceOwnerChange {
                 previous_owner_id: current_owner,
                 next_owner_id: Some(page_move.to_anime_id),
             },
         );
-        post_batch_source_owners.insert((provider_name, page_address), Some(page_move.to_anime_id));
+        post_batch_source_owners.insert((provider, page_address), Some(page_move.to_anime_id));
     }
     Ok(())
 }
@@ -1265,48 +1537,46 @@ fn plan_source_moves<'a>(
 /// Plans every partial-source link, move, or source-to-partial demotion in `page_moves`.
 fn plan_partial_moves<'a>(
     page_moves: &'a [PageMoveInput],
-    current_source_owners: &HashMap<(String, String), Uuid>,
-    current_partial_links: &HashSet<(Uuid, String, String)>,
+    current_source_owners: &SourceOwnerMap,
+    current_partial_links: &PartialLinkMap,
     mutation_plan: &mut RelinkMutationPlan<'a>,
-    post_batch_source_owners: &mut HashMap<(&'a str, &'a str), Option<Uuid>>,
+    post_batch_source_owners: &mut HashMap<(Provider, &'a str), Option<Uuid>>,
 ) -> Result<(), Error> {
     for page_move in page_moves.iter().filter(|entry| entry.is_partial_source) {
-        let provider_name = page_move.page_key.provider().as_str();
+        let provider = page_move.page_key.provider();
         let page_address = page_move.page_key.address().as_str();
-        let lookup_key = (provider_name.to_owned(), page_address.to_owned());
-        let current_owner = current_source_owners.get(&lookup_key).copied();
+        let current_owner = find_source_owner(current_source_owners, provider, page_address);
         let planned_owner = post_batch_source_owners
-            .get(&(provider_name, page_address))
+            .get(&(provider, page_address))
             .copied()
             .unwrap_or(current_owner);
-        let destination_holds_partial = current_partial_links.contains(&(
+        let destination_holds_partial = has_partial_link(
+            current_partial_links,
             page_move.to_anime_id,
-            provider_name.to_owned(),
-            page_address.to_owned(),
-        ));
+            provider,
+            page_address,
+        );
 
-        let is_demoting_source = page_move.from_anime_id.is_some()
-            && page_move.from_anime_id == current_owner
-            && !post_batch_source_owners.contains_key(&(provider_name, page_address));
-
-        if is_demoting_source {
-            let demoted_from_id = current_owner.unwrap_or(page_move.to_anime_id);
+        if let Some(demoted_from_id) = current_owner
+            && page_move.from_anime_id == Some(demoted_from_id)
+            && !post_batch_source_owners.contains_key(&(provider, page_address))
+        {
             mutation_plan
                 .removed_source_pages
-                .push((provider_name, page_address));
+                .push((provider, page_address));
             mutation_plan.source_owner_changes.insert(
-                (provider_name, page_address),
+                (provider, page_address),
                 SourceOwnerChange {
                     previous_owner_id: Some(demoted_from_id),
                     next_owner_id: None,
                 },
             );
-            post_batch_source_owners.insert((provider_name, page_address), None);
+            post_batch_source_owners.insert((provider, page_address), None);
             mutation_plan.affected_anime_ids.insert(demoted_from_id);
             if !destination_holds_partial {
                 mutation_plan.added_partial_links.push((
                     page_move.to_anime_id,
-                    provider_name,
+                    provider,
                     page_address,
                 ));
                 mutation_plan
@@ -1317,29 +1587,33 @@ fn plan_partial_moves<'a>(
         }
 
         if planned_owner == Some(page_move.to_anime_id) {
-            return Err(Error::precondition_failed(format!(
+            return Err(Error::new_precondition_failed(format!(
                 "page {} is already a source page of anime {} and cannot also be its partial source",
                 page_move.page_key, page_move.to_anime_id
             )));
         }
 
-        if let Some(from_id) = page_move.from_anime_id
-            && from_id != page_move.to_anime_id
-        {
-            let source_holds_partial = current_partial_links.contains(&(
-                from_id,
-                provider_name.to_owned(),
-                page_address.to_owned(),
-            ));
+        if let Some(from_id) = page_move.from_anime_id {
+            if from_id == page_move.to_anime_id {
+                if destination_holds_partial {
+                    continue;
+                }
+                return Err(Error::new_precondition_failed(format!(
+                    "page {} is not linked to anime {from_id}",
+                    page_move.page_key
+                )));
+            }
+            let source_holds_partial =
+                has_partial_link(current_partial_links, from_id, provider, page_address);
             if source_holds_partial {
                 mutation_plan
                     .removed_partial_links
-                    .push((from_id, provider_name, page_address));
+                    .push((from_id, provider, page_address));
                 mutation_plan.affected_anime_ids.insert(from_id);
             } else if destination_holds_partial {
                 continue;
             } else {
-                return Err(Error::precondition_failed(format!(
+                return Err(Error::new_precondition_failed(format!(
                     "partial-source page {} is not linked to anime {from_id}",
                     page_move.page_key
                 )));
@@ -1347,11 +1621,9 @@ fn plan_partial_moves<'a>(
         }
 
         if !destination_holds_partial {
-            mutation_plan.added_partial_links.push((
-                page_move.to_anime_id,
-                provider_name,
-                page_address,
-            ));
+            mutation_plan
+                .added_partial_links
+                .push((page_move.to_anime_id, provider, page_address));
             mutation_plan
                 .affected_anime_ids
                 .insert(page_move.to_anime_id);
@@ -1366,16 +1638,11 @@ async fn delete_relinked_rows(
     mutation_plan: &RelinkMutationPlan<'_>,
 ) -> Result<(), Error> {
     if !mutation_plan.removed_source_pages.is_empty() {
-        let provider_names: Vec<&str> = mutation_plan
+        let (provider_names, page_addresses): (Vec<&str>, Vec<&str>) = mutation_plan
             .removed_source_pages
             .iter()
-            .map(|(provider_name, _)| *provider_name)
-            .collect();
-        let page_addresses: Vec<&str> = mutation_plan
-            .removed_source_pages
-            .iter()
-            .map(|(_, page_address)| *page_address)
-            .collect();
+            .map(|&(provider, address)| (provider.as_str(), address))
+            .unzip();
         sqlx::query!(
             "DELETE FROM anime_source link
              USING UNNEST($1::text[], $2::text[]) AS target(provider, address)
@@ -1390,21 +1657,8 @@ async fn delete_relinked_rows(
     }
 
     if !mutation_plan.removed_partial_links.is_empty() {
-        let anime_ids: Vec<Uuid> = mutation_plan
-            .removed_partial_links
-            .iter()
-            .map(|(anime_id, _, _)| *anime_id)
-            .collect();
-        let provider_names: Vec<&str> = mutation_plan
-            .removed_partial_links
-            .iter()
-            .map(|(_, provider_name, _)| *provider_name)
-            .collect();
-        let page_addresses: Vec<&str> = mutation_plan
-            .removed_partial_links
-            .iter()
-            .map(|(_, _, page_address)| *page_address)
-            .collect();
+        let (anime_ids, provider_names, page_addresses) =
+            unzip_anime_page_links(&mutation_plan.removed_partial_links);
         sqlx::query!(
             "DELETE FROM anime_partial_source link
              USING UNNEST($1::uuid[], $2::text[], $3::text[])
@@ -1429,219 +1683,89 @@ async fn insert_relinked_rows(
     transaction: &mut Transaction<'_, Postgres>,
     mutation_plan: &RelinkMutationPlan<'_>,
 ) -> Result<(), Error> {
-    if !mutation_plan.added_source_links.is_empty() {
-        let anime_ids: Vec<Uuid> = mutation_plan
-            .added_source_links
-            .iter()
-            .map(|(anime_id, _, _)| *anime_id)
-            .collect();
-        let provider_names: Vec<&str> = mutation_plan
-            .added_source_links
-            .iter()
-            .map(|(_, provider_name, _)| *provider_name)
-            .collect();
-        let page_addresses: Vec<&str> = mutation_plan
-            .added_source_links
-            .iter()
-            .map(|(_, _, page_address)| *page_address)
-            .collect();
-        sqlx::query!(
-            "INSERT INTO anime_source (anime_id, provider, entity_type, address)
-             SELECT anime_id, provider_name, 'anime', page_address
-             FROM UNNEST($1::uuid[], $2::text[], $3::text[])
-                  AS entry(anime_id, provider_name, page_address)",
-            &anime_ids,
-            &provider_names as &[&str],
-            &page_addresses as &[&str],
-        )
-        .execute(&mut **transaction)
-        .await?;
-    }
-
-    if !mutation_plan.added_partial_links.is_empty() {
-        let anime_ids: Vec<Uuid> = mutation_plan
-            .added_partial_links
-            .iter()
-            .map(|(anime_id, _, _)| *anime_id)
-            .collect();
-        let provider_names: Vec<&str> = mutation_plan
-            .added_partial_links
-            .iter()
-            .map(|(_, provider_name, _)| *provider_name)
-            .collect();
-        let page_addresses: Vec<&str> = mutation_plan
-            .added_partial_links
-            .iter()
-            .map(|(_, _, page_address)| *page_address)
-            .collect();
-        sqlx::query!(
-            "INSERT INTO anime_partial_source (anime_id, provider, entity_type, address)
-             SELECT anime_id, provider_name, 'anime', page_address
-             FROM UNNEST($1::uuid[], $2::text[], $3::text[])
-                  AS entry(anime_id, provider_name, page_address)
-             ON CONFLICT (anime_id, provider, entity_type, address) DO NOTHING",
-            &anime_ids,
-            &provider_names as &[&str],
-            &page_addresses as &[&str],
-        )
-        .execute(&mut **transaction)
-        .await?;
-    }
-
-    Ok(())
+    insert_anime_source_links(transaction, &mutation_plan.added_source_links).await?;
+    insert_anime_partial_source_links(transaction, &mutation_plan.added_partial_links).await
 }
 
-/// Propagates source-page ownership changes to works, characters, outbox events, and `graph_edge`.
-async fn propagate_source_owner_changes(
+/// Updates versions, outbox events, character edges, and anime graph pairs for source-page changes.
+async fn apply_source_owner_changes(
     transaction: &mut Transaction<'_, Postgres>,
-    source_owner_changes: &SourceOwnerChanges<'_>,
-    page_affected_anime_ids: &BTreeSet<Uuid>,
-    transaction_time: DateTime<Utc>,
-    traceparent: Option<&str>,
+    notification: SourceChangeNotification<'_>,
 ) -> Result<(), Error> {
-    let mut affected_pairs = BTreeSet::new();
-    let pairs_to_recompute = propagate_source_owner_changes_with_extra_pairs(
-        transaction,
-        source_owner_changes,
-        page_affected_anime_ids,
-        &mut affected_pairs,
-        transaction_time,
-        traceparent,
-    )
-    .await?;
-    if !pairs_to_recompute.is_empty() {
-        recompute_anime_pair_graph_edges(transaction, pairs_to_recompute).await?;
-    }
-    Ok(())
-}
-
-/// Updates versions, outbox events, and character edges for changed source pages, returning touched anime pairs.
-async fn propagate_source_owner_changes_with_extra_pairs(
-    transaction: &mut Transaction<'_, Postgres>,
-    source_owner_changes: &SourceOwnerChanges<'_>,
-    page_affected_anime_ids: &BTreeSet<Uuid>,
-    extra_pairs: &mut BTreeSet<(Uuid, Uuid)>,
-    transaction_time: DateTime<Utc>,
-    traceparent: Option<&str>,
-) -> Result<BTreeSet<(Uuid, Uuid)>, Error> {
     let mut relating_anime_ids = BTreeSet::new();
-    let mut affected_pairs = std::mem::take(extra_pairs);
+    let mut affected_pairs = notification.extra_graph_pairs;
 
-    if !source_owner_changes.is_empty() {
-        let provider_names: Vec<&str> = source_owner_changes
-            .keys()
-            .map(|(provider_name, _)| *provider_name)
-            .collect();
-        let page_addresses: Vec<&str> = source_owner_changes
-            .keys()
-            .map(|(_, page_address)| *page_address)
-            .collect();
-
-        let relating_rows = sqlx::query!(
-            "SELECT DISTINCT relation.from_anime_id, relation.to_page_provider, relation.to_page_address
-             FROM anime_related_anime relation
-             JOIN UNNEST($1::text[], $2::text[]) AS changed(provider, address)
-               ON relation.to_page_provider = changed.provider
-              AND relation.to_page_address = changed.address
-             JOIN anime work
-               ON work.id = relation.from_anime_id
-              AND work.deleted_at IS NULL",
-            &provider_names as &[&str],
-            &page_addresses as &[&str],
-        )
-        .fetch_all(&mut **transaction)
-        .await?;
-
-        for relating_row in relating_rows {
-            if let Some(&owner_change) = source_owner_changes.get(&(
-                relating_row.to_page_provider.as_str(),
-                relating_row.to_page_address.as_str(),
-            )) {
-                let old_target = owner_change
-                    .previous_owner_id
-                    .filter(|&owner_id| owner_id != relating_row.from_anime_id);
-                let new_target = owner_change
-                    .next_owner_id
-                    .filter(|&owner_id| owner_id != relating_row.from_anime_id);
-                if old_target != new_target {
-                    relating_anime_ids.insert(relating_row.from_anime_id);
-                    if let Some(old_target_id) = old_target {
-                        affected_pairs.insert((relating_row.from_anime_id, old_target_id));
-                    }
-                    if let Some(new_target_id) = new_target {
-                        affected_pairs.insert((relating_row.from_anime_id, new_target_id));
-                    }
+    for relating_row in notification.relating_rows {
+        if !notification
+            .active_locked_anime_ids
+            .contains(&relating_row.from_anime_id)
+        {
+            continue;
+        }
+        if let Some(&owner_change) = notification.source_owner_changes.get(&(
+            relating_row.to_page_provider,
+            relating_row.to_page_address.as_str(),
+        )) {
+            let old_target = owner_change
+                .previous_owner_id
+                .filter(|&owner_id| owner_id != relating_row.from_anime_id);
+            let new_target = owner_change
+                .next_owner_id
+                .filter(|&owner_id| owner_id != relating_row.from_anime_id);
+            if old_target != new_target {
+                relating_anime_ids.insert(relating_row.from_anime_id);
+                if let Some(old_target_id) = old_target {
+                    affected_pairs.insert((relating_row.from_anime_id, old_target_id));
+                }
+                if let Some(new_target_id) = new_target {
+                    affected_pairs.insert((relating_row.from_anime_id, new_target_id));
                 }
             }
         }
     }
 
-    let anime_ids_to_bump: Vec<Uuid> = page_affected_anime_ids
+    let anime_ids_to_bump: Vec<Uuid> = notification
+        .page_affected_anime_ids
         .union(&relating_anime_ids)
         .copied()
         .collect();
+    bump_anime_versions_and_notify(
+        transaction,
+        &anime_ids_to_bump,
+        &relating_anime_ids,
+        notification.transaction_time,
+        notification.traceparent,
+    )
+    .await?;
 
-    if !anime_ids_to_bump.is_empty() {
-        // Lock every work row to bump in ascending ID order so concurrent updates cannot deadlock.
-        let locked_ids: Vec<Uuid> = sqlx::query_scalar!(
-            "SELECT id
-             FROM anime
-             WHERE id = ANY($1)
-               AND deleted_at IS NULL
-             ORDER BY id
-             FOR NO KEY UPDATE",
-            &anime_ids_to_bump,
-        )
-        .fetch_all(&mut **transaction)
-        .await?;
+    let changed_source_pages: BTreeSet<(Provider, &str)> =
+        notification.source_owner_changes.keys().copied().collect();
+    notify_characters_naming_anime_pages(
+        transaction,
+        &changed_source_pages,
+        notification.traceparent,
+    )
+    .await?;
 
-        let updated_anime_rows = sqlx::query!(
-            r#"
-            UPDATE anime
-            SET version = version + 1,
-                merge_requested_at = COALESCE(merge_requested_at, $2)
-            WHERE id = ANY($1)
-            RETURNING id, version, merged_at IS NOT NULL AS "is_merged!"
-            "#,
-            &locked_ids,
-            transaction_time,
-        )
-        .fetch_all(&mut **transaction)
-        .await?;
-
-        for updated_anime_row in updated_anime_rows {
-            if updated_anime_row.is_merged && relating_anime_ids.contains(&updated_anime_row.id) {
-                insert_catalogue_outbox_event(
-                    transaction,
-                    catalogue_subject(EntityType::Anime, CatalogueChange::Updated),
-                    updated_anime_row.id,
-                    updated_anime_row.version,
-                    None,
-                    transaction_time,
-                    traceparent,
-                )
-                .await?;
-            }
-        }
+    if !affected_pairs.is_empty() {
+        recompute_anime_pair_graph_edges(transaction, affected_pairs).await?;
     }
 
-    let changed_source_pages: BTreeSet<(&str, &str)> =
-        source_owner_changes.keys().copied().collect();
-    notify_characters_naming_anime_pages(transaction, &changed_source_pages, traceparent).await?;
-
-    Ok(affected_pairs)
+    Ok(())
 }
 
 /// Reads all `(provider, address)` source pages currently held by `anime_id` in sorted order.
 async fn read_anime_source_pages(
     transaction: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-) -> Result<Vec<(String, String)>, Error> {
+) -> Result<Vec<(Provider, String)>, Error> {
     let source_rows = sqlx::query!(
-        "SELECT provider, address
-         FROM anime_source
-         WHERE anime_id = $1
-         ORDER BY provider, address",
+        r#"
+        SELECT provider AS "provider!: Provider", address
+        FROM anime_source
+        WHERE anime_id = $1
+        ORDER BY provider, address
+        "#,
         anime_id,
     )
     .fetch_all(&mut **transaction)
@@ -1661,12 +1785,26 @@ mod tests {
     }
 
     #[test]
-    fn validate_new_works_rejects_duplicate_ids_and_invalid_pages() {
+    fn validate_new_works_rejects_invalid_ids_and_pages() {
         let first_id = Uuid::now_v7();
         let second_id = Uuid::now_v7();
         let mal_page = build_page_key(Provider::Mal, EntityType::Anime, "21");
         let second_mal_page = build_page_key(Provider::Mal, EntityType::Anime, "22");
         let episode_page = build_page_key(Provider::Mal, EntityType::Episode, "21:1");
+
+        let random_uuid =
+            Uuid::parse_str("550e8400-e29b-41d4-a716-446655440000").expect("valid UUID");
+        for invalid_id in [Uuid::nil(), random_uuid] {
+            let uuid_version_error = validate_new_works(&[NewAnimeInput {
+                anime_id: invalid_id,
+                source_pages: vec![mal_page.clone()],
+                partial_source_pages: Vec::new(),
+            }])
+            .err()
+            .expect("non-UUIDv7 anime_id rejected");
+            assert!(uuid_version_error.is_invalid_argument());
+            assert!(uuid_version_error.to_string().contains("UUIDv7"));
+        }
 
         let duplicate_id_error = validate_new_works(&[
             NewAnimeInput {
@@ -1762,10 +1900,11 @@ mod tests {
     }
 
     #[test]
-    fn validate_page_moves_rejects_non_anime_and_conflicting_duplicates() {
+    fn validate_page_moves_rejects_non_anime_and_duplicate_targets() {
         let first_id = Uuid::now_v7();
         let second_id = Uuid::now_v7();
         let mal_page = build_page_key(Provider::Mal, EntityType::Anime, "21");
+        let second_mal_page = build_page_key(Provider::Mal, EntityType::Anime, "22");
         let character_page = build_page_key(Provider::Mal, EntityType::Character, "40");
 
         let wrong_entity_error = validate_page_moves(&[PageMoveInput {
@@ -1794,6 +1933,28 @@ mod tests {
         .unwrap_err();
         assert!(duplicate_source_error.is_invalid_argument());
 
+        let duplicate_provider_target_error = validate_page_moves(&[
+            PageMoveInput {
+                page_key: mal_page.clone(),
+                from_anime_id: None,
+                to_anime_id: first_id,
+                is_partial_source: false,
+            },
+            PageMoveInput {
+                page_key: second_mal_page,
+                from_anime_id: None,
+                to_anime_id: first_id,
+                is_partial_source: false,
+            },
+        ])
+        .unwrap_err();
+        assert!(duplicate_provider_target_error.is_invalid_argument());
+        assert!(
+            duplicate_provider_target_error
+                .to_string()
+                .contains("multiple source pages for provider mal")
+        );
+
         let duplicate_partial_error = validate_page_moves(&[
             PageMoveInput {
                 page_key: mal_page.clone(),
@@ -1802,7 +1963,7 @@ mod tests {
                 is_partial_source: true,
             },
             PageMoveInput {
-                page_key: mal_page.clone(),
+                page_key: mal_page,
                 from_anime_id: None,
                 to_anime_id: first_id,
                 is_partial_source: true,
@@ -1810,6 +1971,36 @@ mod tests {
         ])
         .unwrap_err();
         assert!(duplicate_partial_error.is_invalid_argument());
+    }
+
+    #[test]
+    fn validate_page_moves_rejects_duplicate_outgoing_and_mixed_roles() {
+        let first_id = Uuid::now_v7();
+        let second_id = Uuid::now_v7();
+        let third_id = Uuid::now_v7();
+        let mal_page = build_page_key(Provider::Mal, EntityType::Anime, "21");
+
+        let duplicate_outgoing_partial_error = validate_page_moves(&[
+            PageMoveInput {
+                page_key: mal_page.clone(),
+                from_anime_id: Some(first_id),
+                to_anime_id: second_id,
+                is_partial_source: true,
+            },
+            PageMoveInput {
+                page_key: mal_page.clone(),
+                from_anime_id: Some(first_id),
+                to_anime_id: third_id,
+                is_partial_source: true,
+            },
+        ])
+        .unwrap_err();
+        assert!(duplicate_outgoing_partial_error.is_invalid_argument());
+        assert!(
+            duplicate_outgoing_partial_error
+                .to_string()
+                .contains("duplicate outgoing move")
+        );
 
         let mixed_role_same_work = validate_page_moves(&[
             PageMoveInput {
@@ -1827,5 +2018,36 @@ mod tests {
         ])
         .unwrap_err();
         assert!(mixed_role_same_work.is_invalid_argument());
+    }
+
+    #[test]
+    fn validate_delete_state_handles_version_overflow_and_decisions() {
+        let anime_id = Uuid::now_v7();
+        let active_max_rows = HashMap::from([(
+            anime_id,
+            LockedAnimeRow {
+                id: anime_id,
+                version: i64::MAX,
+                deleted_at: None,
+                merged_into_anime_id: None,
+            },
+        )]);
+        let overflow_error = validate_delete_state(&active_max_rows, anime_id, i64::MAX, None)
+            .expect_err("i64::MAX version cannot be incremented");
+        assert!(overflow_error.is_invalid_argument());
+        assert!(overflow_error.to_string().contains("cannot be incremented"));
+
+        let deleted_max_rows = HashMap::from([(
+            anime_id,
+            LockedAnimeRow {
+                id: anime_id,
+                version: i64::MAX,
+                deleted_at: Some(Utc::now()),
+                merged_into_anime_id: None,
+            },
+        )]);
+        let retry_conflict = validate_delete_state(&deleted_max_rows, anime_id, i64::MAX, None)
+            .expect_err("expected_version i64::MAX must not saturate to match stored i64::MAX");
+        assert!(retry_conflict.is_version_conflict());
     }
 }
