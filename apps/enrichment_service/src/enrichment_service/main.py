@@ -12,7 +12,7 @@ import logging
 import signal
 
 import grpc
-from common.config import get_settings
+from common.config import Settings, get_settings
 from enrichment.sources.base.browser import configure_browser_pool
 from enrichment_proto.v1 import enrichment_service_pb2_grpc
 from grpc_health.v1 import health, health_pb2, health_pb2_grpc
@@ -92,7 +92,7 @@ async def _close_page_fetchers(runtime: EnrichmentRuntime) -> None:
         await page_fetcher.close()
 
 
-def _configure_browser_pool(settings) -> None:
+def _configure_browser_pool(settings: Settings) -> None:
     """Apply the configured concurrent browser cap to the enrichment browser pool.
 
     Args:

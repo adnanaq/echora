@@ -16,7 +16,7 @@ use temporalio_common::{HasWorkflowDefinition, WorkflowDefinition};
 use uuid::Uuid;
 
 /// Seconds in one minute, used to convert wait-minute settings into seconds.
-const SECONDS_PER_MINUTE: u64 = 60;
+pub const SECONDS_PER_MINUTE: u64 = 60;
 
 /// Seconds in one day, shared across due-page calculations and gRPC duration conversions.
 pub const SECONDS_PER_DAY: i64 = 86_400;
@@ -381,6 +381,10 @@ impl RefreshTrigger {
     }
 
     /// Returns the priority key passed to child entity fan-out started by a work refresh.
+    ///
+    /// Never propagates a higher urgency than `self.default_priority_key()` so a user
+    /// escalating an in-flight `Sweep` or `Seed` work refresh to priority `1` cannot launch
+    /// hundreds of child episode refreshes at priority `1` and starve interactive opens.
     #[must_use]
     pub const fn child_fanout_priority(self, current: Option<NonZeroU32>) -> Option<NonZeroU32> {
         match self {
@@ -390,7 +394,17 @@ impl RefreshTrigger {
             | Self::Fanout
             | Self::Sweep
             | Self::Seed
-            | Self::Remerge => current,
+            | Self::Remerge => match current {
+                Some(priority_key) => {
+                    let min_key = self.default_priority_key();
+                    if priority_key.get() < min_key {
+                        NonZeroU32::new(min_key)
+                    } else {
+                        Some(priority_key)
+                    }
+                }
+                None => None,
+            },
         }
     }
 }

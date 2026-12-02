@@ -50,8 +50,8 @@ pub use grpc_clients::{
 use temporal_workflows::{
     DEFAULT_ANIDB_DAILY_BUDGET, DEFAULT_MERGE_FIRST_WAIT_MINUTES, DEFAULT_MERGE_VERSION,
     DEFAULT_REFRESH_AFTER_DAYS, DEFAULT_TEMPORAL_NAMESPACE, PAGE_FETCH_PROVIDERS,
-    REFRESH_TRIGGER_SEARCH_ATTRIBUTE, RefreshSettings, UPDATE_SERVICE_TASK_QUEUE,
-    UpdateServicePorts, UpdateServiceWorkerConfig, WorkerQueueSpec,
+    REFRESH_TRIGGER_SEARCH_ATTRIBUTE, RefreshSettings, SECONDS_PER_MINUTE,
+    UPDATE_SERVICE_TASK_QUEUE, UpdateServicePorts, UpdateServiceWorkerConfig, WorkerQueueSpec,
     build_update_service_worker_options, resolve_provider_worker_policy,
 };
 use temporalio_client::tonic::{Code, Request};
@@ -89,13 +89,121 @@ const DEFAULT_ENRICHMENT_SERVICE_ADDRESS: &str = "http://localhost:8002";
 /// so cancelled `refresh_page` activities unwind cleanly before `SIGKILL`.
 const DEFAULT_GRACEFUL_SHUTDOWN_SECONDS: u64 = 20;
 
-/// Seconds in one minute, used to convert `MERGE_FIRST_WAIT_MINUTES` into seconds.
-const SECONDS_PER_MINUTE: u64 = 60;
-
 /// Interval at which Temporal Core pushes OTLP metrics to the collector.
 ///
 /// Matches Prometheus's 15-second scrape interval in `docker/observability/prometheus.yaml`.
 const TEMPORAL_OTEL_METRIC_PERIODICITY: Duration = Duration::from_secs(15);
+
+/// Minimal settings required by `update_service configure-queues` to update Temporal queue limits.
+///
+/// Decoupled from worker-only environment variables (`WORKER_VERSIONING_*`,
+/// `POSTGRES_SERVICE_ADDRESS`, `ENRICHMENT_*`) so deployment jobs and operator runs only need
+/// Temporal connection settings, `TEMPORAL_NAMESPACE`, and `ANIDB_DAILY_BUDGET`. `Debug` output
+/// redacts the Temporal API key.
+#[derive(Clone)]
+pub struct QueueConfigSettings {
+    /// Temporal server connection, including TLS and API key when configured.
+    pub connection: ConnectionOptions,
+    /// Temporal namespace whose provider task queues are configured.
+    pub namespace: String,
+    /// Daily `AniDB` request budget used to pace `provider-anidb` (`ANIDB_DAILY_BUDGET`, default `150`).
+    pub anidb_daily_budget: NonZeroU32,
+}
+
+impl QueueConfigSettings {
+    /// Loads Temporal queue-configuration settings from the Temporal config file and process env.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Temporal connection settings or `ANIDB_DAILY_BUDGET` are invalid.
+    pub fn from_env() -> anyhow::Result<Self> {
+        Self::load(LoadClientConfigProfileOptions::default(), None, |key| {
+            std::env::var(key).ok()
+        })
+    }
+
+    /// Loads Temporal queue-configuration settings from `vars` alone, ignoring config files.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Temporal connection settings or `ANIDB_DAILY_BUDGET` are invalid.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::collections::HashMap;
+    ///
+    /// use update_service::QueueConfigSettings;
+    ///
+    /// let vars = HashMap::from([
+    ///     ("TEMPORAL_ADDRESS".to_owned(), "temporal:7233".to_owned()),
+    ///     ("WORKER_VERSIONING_ENABLED".to_owned(), "true".to_owned()),
+    /// ]);
+    /// let settings = QueueConfigSettings::from_vars(&vars)?;
+    /// assert_eq!(settings.connection.target.as_str(), "http://temporal:7233/");
+    /// assert_eq!(settings.namespace, "echora-dev");
+    /// assert_eq!(settings.anidb_daily_budget.get(), 150);
+    /// # Ok::<(), anyhow::Error>(())
+    /// ```
+    pub fn from_vars(vars: &HashMap<String, String>) -> anyhow::Result<Self> {
+        let profile_options = LoadClientConfigProfileOptions::builder()
+            .disable_file(true)
+            .build();
+        Self::load(profile_options, Some(vars), |key| vars.get(key).cloned())
+    }
+
+    fn load(
+        profile_options: LoadClientConfigProfileOptions,
+        env_vars: Option<&HashMap<String, String>>,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> anyhow::Result<Self> {
+        let mut profile =
+            load_client_config_profile(profile_options, env_vars).map_err(|config_error| {
+                anyhow!("failed to load Temporal client configuration: {config_error}")
+            })?;
+        let namespace = profile
+            .namespace
+            .take()
+            .filter(|namespace| !namespace.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_TEMPORAL_NAMESPACE.to_owned());
+        let connection = ConnectionOptions::try_from(profile).map_err(|config_error| {
+            anyhow!("invalid Temporal connection settings: {config_error}")
+        })?;
+        // The SDK retries an address it cannot parse with `http://` in front, which turns
+        // input such as `http://` into a target with a path. A gRPC target has no path.
+        ensure!(
+            connection.target.path() == "/",
+            "invalid Temporal connection settings: TEMPORAL_ADDRESS must be host:port or a URL \
+             without a path, got {}",
+            connection.target
+        );
+        let anidb_daily_budget = parse_non_zero_u32(
+            "ANIDB_DAILY_BUDGET",
+            find_non_blank(&lookup, "ANIDB_DAILY_BUDGET"),
+            DEFAULT_ANIDB_DAILY_BUDGET,
+        )?;
+        Ok(Self {
+            connection,
+            namespace,
+            anidb_daily_budget,
+        })
+    }
+}
+
+impl fmt::Debug for QueueConfigSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QueueConfigSettings")
+            .field("target", &self.connection.target.as_str())
+            .field("tls", &self.connection.tls_options.is_some())
+            .field(
+                "api_key",
+                &self.connection.api_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("namespace", &self.namespace)
+            .field("anidb_daily_budget", &self.anidb_daily_budget)
+            .finish_non_exhaustive()
+    }
+}
 
 /// Settings for connecting Update Service workers to Temporal and downstream gRPC services.
 ///
@@ -193,27 +301,7 @@ impl UpdateServiceSettings {
         env_vars: Option<&HashMap<String, String>>,
         lookup: impl Fn(&str) -> Option<String>,
     ) -> anyhow::Result<Self> {
-        let mut profile =
-            load_client_config_profile(profile_options, env_vars).map_err(|config_error| {
-                anyhow!("failed to load Temporal client configuration: {config_error}")
-            })?;
-        let namespace = profile
-            .namespace
-            .take()
-            .filter(|namespace| !namespace.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_TEMPORAL_NAMESPACE.to_owned());
-        let connection = ConnectionOptions::try_from(profile).map_err(|config_error| {
-            anyhow!("invalid Temporal connection settings: {config_error}")
-        })?;
-        // The SDK retries an address it cannot parse with `http://` in front, which turns
-        // input such as `http://` into a target with a path. A gRPC target has no path.
-        ensure!(
-            connection.target.path() == "/",
-            "invalid Temporal connection settings: TEMPORAL_ADDRESS must be host:port or a URL \
-             without a path, got {}",
-            connection.target
-        );
-
+        let queue_settings = QueueConfigSettings::load(profile_options, env_vars, &lookup)?;
         let (deployment_version, versioning_behavior) = load_worker_versioning(&lookup)?;
 
         let postgres_service_address = parse_grpc_endpoint_url(
@@ -257,14 +345,6 @@ impl UpdateServiceSettings {
             DEFAULT_MERGE_FIRST_WAIT_MINUTES,
             0,
         )?;
-        let raw_anidb_daily_budget = parse_min_int(
-            "ANIDB_DAILY_BUDGET",
-            find_non_blank(&lookup, "ANIDB_DAILY_BUDGET"),
-            DEFAULT_ANIDB_DAILY_BUDGET.get(),
-            1,
-        )?;
-        let anidb_daily_budget = NonZeroU32::new(raw_anidb_daily_budget)
-            .ok_or_else(|| anyhow!("invalid ANIDB_DAILY_BUDGET: must be at least 1"))?;
         let graceful_shutdown_seconds = parse_min_int(
             "WORKER_GRACEFUL_SHUTDOWN_SECONDS",
             find_non_blank(&lookup, "WORKER_GRACEFUL_SHUTDOWN_SECONDS"),
@@ -273,8 +353,8 @@ impl UpdateServiceSettings {
         )?;
 
         Ok(Self {
-            connection,
-            namespace,
+            connection: queue_settings.connection,
+            namespace: queue_settings.namespace,
             deployment_version,
             versioning_behavior,
             postgres_service_address,
@@ -284,9 +364,19 @@ impl UpdateServiceSettings {
             refresh_after_days,
             merge_version,
             merge_first_wait_minutes,
-            anidb_daily_budget,
+            anidb_daily_budget: queue_settings.anidb_daily_budget,
             graceful_shutdown_period: Duration::from_secs(graceful_shutdown_seconds),
         })
+    }
+
+    /// Returns the Temporal queue-configuration subset of these settings.
+    #[must_use]
+    pub fn queue_config_settings(&self) -> QueueConfigSettings {
+        QueueConfigSettings {
+            connection: self.connection.clone(),
+            namespace: self.namespace.clone(),
+            anidb_daily_budget: self.anidb_daily_budget,
+        }
     }
 
     /// Returns the worker refresh policy settings passed into Update Service activities.
@@ -596,19 +686,19 @@ impl fmt::Display for ConfiguredProviderQueue {
 /// # Examples
 ///
 /// ```no_run
-/// use update_service::{UpdateServiceSettings, configure_provider_queues};
+/// use update_service::{QueueConfigSettings, configure_provider_queues};
 ///
 /// # async fn example() -> anyhow::Result<()> {
-/// let settings = UpdateServiceSettings::from_env()?;
+/// let settings = QueueConfigSettings::from_env()?;
 /// let configured = configure_provider_queues(&settings).await?;
 /// assert!(!configured.is_empty());
 /// # Ok(())
 /// # }
 /// ```
 pub async fn configure_provider_queues(
-    settings: &UpdateServiceSettings,
+    settings: &QueueConfigSettings,
 ) -> anyhow::Result<Vec<ConfiguredProviderQueue>> {
-    let client = connect_temporal_client(settings).await?;
+    let client = connect_temporal_client(&settings.connection, &settings.namespace).await?;
     configure_provider_queues_with_client(&client, &settings.namespace, settings.anidb_daily_budget)
         .await
 }
@@ -642,9 +732,10 @@ pub async fn configure_provider_queues(
 /// ```
 pub async fn configure_provider_queues_with_client(
     client: &Client,
-    namespace: &str,
+    namespace: impl AsRef<str>,
     anidb_daily_budget: NonZeroU32,
 ) -> anyhow::Result<Vec<ConfiguredProviderQueue>> {
+    let namespace = namespace.as_ref();
     let mut workflow_service = client.connection().workflow_service();
     let identity = format!(
         "update-service-configure-queues@{}",
@@ -660,11 +751,7 @@ pub async fn configure_provider_queues_with_client(
             reason = "Temporal RateLimit proto represents requests_per_second as f32"
         )]
         let requests_per_second = policy.queue_rps_limit as f32;
-        let reason = if provider == Provider::AniDb {
-            format!("AniDB daily budget: {anidb_daily_budget} requests/day")
-        } else {
-            policy.rate_limit_reason.to_owned()
-        };
+        let reason = policy.rate_limit_reason.into_owned();
 
         let response = workflow_service
             .update_task_queue_config(Request::new(UpdateTaskQueueConfigRequest {
@@ -710,6 +797,7 @@ pub async fn configure_provider_queues_with_client(
             queue.rps_limit = f64::from(applied_rps),
             queue.rate_limit_reason = reason.as_str(),
             "configured Temporal activity rate limit on {{temporal.task_queue}} \
+             in {{temporal.namespace}} for {{provider}} \
              ({{queue.rps_limit}} rps: {{queue.rate_limit_reason}})",
         );
 
@@ -726,36 +814,35 @@ pub async fn configure_provider_queues_with_client(
         temporal.namespace = namespace,
         provider_queue.count = configured.len(),
         anidb.daily_budget = anidb_daily_budget.get(),
-        "configured {{provider_queue.count}} provider activity queues in {{temporal.namespace}}",
+        "configured {{provider_queue.count}} provider activity queues in {{temporal.namespace}} \
+         (anidb daily budget {{anidb.daily_budget}})",
     );
 
     Ok(configured)
 }
 
-/// Connects to Temporal and verifies that `settings.namespace` exists.
-async fn connect_temporal_client(settings: &UpdateServiceSettings) -> anyhow::Result<Client> {
+/// Connects to Temporal and verifies that `namespace` exists.
+async fn connect_temporal_client(
+    connection: &ConnectionOptions,
+    namespace: &str,
+) -> anyhow::Result<Client> {
     let client = Client::connect(
-        settings.connection.clone(),
-        ClientOptions::new(settings.namespace.clone()).build(),
+        connection.clone(),
+        ClientOptions::new(namespace.to_owned()).build(),
     )
     .await
-    .with_context(|| {
-        format!(
-            "failed to connect to Temporal at {}",
-            settings.connection.target
-        )
-    })?;
+    .with_context(|| format!("failed to connect to Temporal at {}", connection.target))?;
     // Verify the namespace up front before listing search attributes, creating workers,
     // or configuring queues so a misspelled namespace fails fast with a clear message.
     client
         .connection()
         .workflow_service()
         .describe_namespace(Request::new(DescribeNamespaceRequest {
-            namespace: settings.namespace.clone(),
+            namespace: namespace.to_owned(),
             ..DescribeNamespaceRequest::default()
         }))
         .await
-        .with_context(|| format!("Temporal namespace {} is not available", settings.namespace))?;
+        .with_context(|| format!("Temporal namespace {namespace} is not available"))?;
     Ok(client)
 }
 
@@ -764,7 +851,7 @@ async fn start_workers(
     settings: &UpdateServiceSettings,
     runtime: &Runtime,
 ) -> anyhow::Result<Vec<Worker>> {
-    let client = connect_temporal_client(settings).await?;
+    let client = connect_temporal_client(&settings.connection, &settings.namespace).await?;
     register_refresh_trigger_attribute(&client, &settings.namespace).await?;
 
     let postgres_channel = Endpoint::from_shared(settings.postgres_service_address.to_string())
@@ -927,6 +1014,19 @@ where
     Ok(parsed)
 }
 
+fn parse_non_zero_u32(
+    name: &str,
+    raw_value: Option<String>,
+    default_value: NonZeroU32,
+) -> anyhow::Result<NonZeroU32> {
+    let Some(value) = raw_value else {
+        return Ok(default_value);
+    };
+    value
+        .parse::<NonZeroU32>()
+        .with_context(|| format!("invalid {name}: {value:?} must be a positive integer (>= 1)"))
+}
+
 fn load_worker_versioning(
     lookup: &impl Fn(&str) -> Option<String>,
 ) -> anyhow::Result<(WorkerDeploymentVersion, Option<VersioningBehavior>)> {
@@ -976,9 +1076,23 @@ fn resolve_versioning_behavior(
     }
 }
 
-// Compile-time check ensuring primary public types stay Send + Sync across async tasks.
+// Compile-time checks ensuring public types stay Send + Sync and public async futures stay Send.
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
+    fn assert_future_send<F: Future + Send>(_: F) {}
+    fn assert_public_futures_send(
+        settings: &QueueConfigSettings,
+        client: &Client,
+        budget: NonZeroU32,
+    ) {
+        assert_future_send(configure_provider_queues(settings));
+        assert_future_send(configure_provider_queues_with_client(
+            client, "echora", budget,
+        ));
+    }
+
+    assert_send_sync::<QueueConfigSettings>();
     assert_send_sync::<UpdateServiceSettings>();
     assert_send_sync::<ConfiguredProviderQueue>();
+    let _: fn(&QueueConfigSettings, &Client, NonZeroU32) = assert_public_futures_send;
 };

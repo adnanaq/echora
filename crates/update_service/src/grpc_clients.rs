@@ -78,7 +78,7 @@ const MAX_CONCURRENT_WORKFLOW_STARTS: usize = 16;
 ///
 /// Python's `timedelta` overflows above `999_999_999` days (~`8.64e13` seconds); clamping cache
 /// `max_age` at 100 years prevents `FetchPage` `INVALID_ARGUMENT` overflows on huge durations.
-const MAX_PROTO_DURATION_SECONDS: u64 = 100 * 365 * 86_400;
+const MAX_PROTO_DURATION_SECONDS: u64 = 100 * 365 * (SECONDS_PER_DAY as u64);
 
 /// Builds a `PostgresServiceClient` configured with gzip compression and 64 MiB limits.
 ///
