@@ -1815,14 +1815,14 @@ CREATE TABLE outbox (  -- (ECHO-98)
   version        bigint NOT NULL,
   payload        bytea NOT NULL,             -- serialized protobuf event
   created_at     timestamptz NOT NULL DEFAULT now(),
-  claimed_until  timestamptz,                -- a relay is publishing the row until then (ECHO-106)
-  published_at   timestamptz,                -- (ECHO-106)
-  publish_failures int NOT NULL DEFAULT 0,   -- sends JetStream refused; an outage does not count; parked after RELAY_MAX_FAILURES (ECHO-106)
-  parked_at      timestamptz,                -- taken out of the queue; alerted on, and sent again by hand once fixed (ECHO-106)
-  traceparent    text                        -- the save's trace context, sent as a NATS header (ECHO-106)
+  claimed_until  timestamptz,                -- a relay is publishing the row until then ~~(ECHO-106)~~
+  published_at   timestamptz,                -- ~~(ECHO-106)~~
+  publish_failures int NOT NULL DEFAULT 0,   -- sends JetStream refused; an outage does not count; parked after RELAY_MAX_FAILURES ~~(ECHO-106)~~
+  parked_at      timestamptz,                -- taken out of the queue; alerted on, and sent again by hand once fixed ~~(ECHO-106)~~
+  traceparent    text                        -- the save's trace context, sent as a NATS header ~~(ECHO-106)~~
 );
 
-CREATE INDEX outbox_unpublished_idx ON outbox(id) WHERE published_at IS NULL AND parked_at IS NULL;  -- (ECHO-106)
+CREATE INDEX outbox_unpublished_idx ON outbox(id) WHERE published_at IS NULL AND parked_at IS NULL;  -- ~~(ECHO-106)~~
 ```
 
 - ~~A correction holds one field's approved value. The load methods return an entity's corrections with its pages. (ECHO-98)~~

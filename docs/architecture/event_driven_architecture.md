@@ -277,7 +277,7 @@ fn map_db_error(error: &postgres_db::Error) -> Status {
 
 ### 2. The outbox relay publishes
 
-A background task in the PostgreSQL Service publishes unpublished rows. It never holds a database transaction open while talking to NATS:
+~~A background task in the PostgreSQL Service publishes unpublished rows. It never holds a database transaction open while talking to NATS:~~
 
 1. ~~**Claim.** When NATS is connected (`State::Connected`), a short statement marks up to 100 unpublished rows as claimed for 30 seconds and returns them along with their `claimed_until` lease timestamp. `FOR UPDATE SKIP LOCKED` lets more than one relay run without claiming the same row; when NATS is disconnected, claiming is skipped so outages neither churn PostgreSQL nor fill the client's send channel. (ECHO-106)~~
 2. ~~**Publish.** Outside any transaction, the relay publishes every claimed row asynchronously (aborting remaining sends on the first send-stage timeout or broken pipe) and waits for NATS to answer each one. (ECHO-106)~~
@@ -286,7 +286,7 @@ A background task in the PostgreSQL Service publishes unpublished rows. It never
 ~~The SQL of each step lives in `postgres_db` (`src/outbox.rs`), next to the statements that write the rows. The loop, its constants and its restarts live in `postgres_service` (`src/outbox_relay.rs`), which owns the NATS connection. (ECHO-106)~~
 
 ```rust
-// crates/postgres_service/src/outbox_relay.rs (ECHO-106)
+// crates/postgres_service/src/outbox_relay.rs ~~(ECHO-106)~~
 
 /// Rows claimed per batch, few enough to publish well within one claim.
 const RELAY_BATCH_SIZE: u32 = 100;
@@ -342,14 +342,14 @@ async fn relay_batch(&self) -> anyhow::Result<usize> {
 }
 ```
 
-`build_outbox_message` uses `async-nats`'s own `PublishMessage` builder, so no header name but `traceparent` is written by hand:
+~~`build_outbox_message` uses `async-nats`'s own `PublishMessage` builder, so no header name but `traceparent` is written by hand:~~
 
 - ~~**`Nats-Msg-Id`** is the outbox row ID. If the relay stops after publishing but before marking a row, the row is published again once its claim runs out, and JetStream drops the copy within the duplicate window. The ID is a UUIDv7, never a sequence number, so a database restored to an earlier moment cannot reuse an ID that JetStream would drop as a duplicate. (ECHO-106)~~
 - ~~**`Nats-Expected-Stream`** is the stream `EventStream::for_subject` names for the row's subject. JetStream refuses a publish whose subject is bound to another stream, instead of storing it in the wrong place. (ECHO-106)~~
 - ~~**`Nats-TTL`** is set only for a stream that allows per-message expiry, which is `NOTIFICATION_EVENTS`. `EventStream::message_ttl` gives the value, 24 hours, so a notification the notification service could not deliver within a day expires. JetStream refuses a TTL on `ANIME_EVENTS`, so catalogue rows never carry one. (ECHO-106)~~
 - ~~**`traceparent`** is the save's trace context, stored on the row, so one trace runs from the save to the vector service's write. It is sent only when the row has one. (ECHO-106)~~
 
-Each row NATS did not confirm is sorted by why:
+~~Each row NATS did not confirm is sorted by why:~~
 
 - ~~**NATS unavailable.** A publish that timed out, lost its connection, waited on too many unconfirmed publishes, found no stream for a subject that `EventStream` places in one (the streams are being set up again after a NATS restart), received a transient JetStream server/cluster/storage/rate-limit error (`5xx`, `429`, `408`, or `STREAM_NOT_FOUND`), or failed in the client without any answer from JetStream. Nothing is wrong with the row, so it does not count toward parking. While NATS is disconnected the relay skips claiming rows so `async-nats`'s bounded send channel cannot fill; if a send times out or breaks mid-batch, remaining rows are aborted and marked unavailable at once. Claims are released with lease fencing (`claimed_until`), so a stalled relay cannot wipe another relay's active claim. The batch is logged as `outbox.relay.failed`. A timed-out publish can still reach JetStream once the connection comes back, and its retry is then dropped as a duplicate. (ECHO-106)~~
 - ~~**Row refused.** JetStream answered with a permanent `4xx` contract or size rejection, the message is larger than the server accepts, or the row's subject belongs to no stream. The row's `publish_failures` goes up (fenced on `claimed_until`, unpublished and unparked) and it stays claimed until its claim runs out. After `RELAY_MAX_FAILURES` it is parked (`parked_at`) and its `claimed_until` is cleared, so it never blocks the rows behind it and becomes immediately claimable once unparked. Each refused row is logged as `outbox.publish.failed`. (ECHO-106)~~

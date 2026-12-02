@@ -432,7 +432,7 @@ A scheduled `CheckFranchiseLinksWorkflow` looks for franchise links a reviewer s
 
 ## Events
 
-The workflows publish nothing themselves. After a save commits, the PostgreSQL Service's outbox sends the entity's `created`, `updated` or `deleted` event on NATS, as a thin notice that the vector service and notifications read back from. The episode-aired and status notifications go out the same way. See [[event_driven_architecture|Event-Driven Architecture]] and [[event_schema_specification|Event Schema Specification]]. (ECHO-106)
+~~The workflows publish nothing themselves. After a save commits, the PostgreSQL Service's outbox sends the entity's `created`, `updated` or `deleted` event on NATS, as a thin notice that the vector service and notifications read back from. The episode-aired and status notifications go out the same way. See [[event_driven_architecture|Event-Driven Architecture]] and [[event_schema_specification|Event Schema Specification]]. (ECHO-106)~~
 
 ---
 
