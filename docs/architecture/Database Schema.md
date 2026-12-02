@@ -699,6 +699,8 @@ WHERE r.from_anime_id = 'uuid-a';
 
 ~~The workflow passes `REFRESH_AFTER_DAYS` with the call, since the setting belongs to the Update Service. (ECHO-108)~~
 
+When a refresh only fetches a subset of providers (`fetch_requested`) or only merges (`merge_requested`), the workflow — not `RecordRefresh` SQL — computes the `refresh_after` duration passed to `RecordRefresh` from the earliest remaining due (`fetched_at + REFRESH_AFTER_DAYS`) or retry (`fetch_failed_at + backoff`) time across live, fetchable, non-budgeted source pages, clamped to `(0, REFRESH_AFTER_DAYS]` (and passes `PagesFailed` when any such page still has an unresolved failure). `RecordRefresh` SQL must **not** compute `min(page.fetched_at)` across all linked rows directly, because `postgres_db` does not own `has_page_fetcher(provider, entity_type)` or `BUDGETED_PROVIDERS` and unfetchable (`fetched_at IS NULL`) or budgeted (`anidb`) pages would otherwise pin `next_refresh_at` in the past. (ECHO-117)
+
 ~~A page that fails every fetch attempt records `fetch_failed_at` and `fetch_failures` through `StorePage`, and the refresh goes on without it. (ECHO-97)~~
 
 **Visible rows.** Reads for consumers and the backend go through the `anime_visible`, `episode_visible` and `character_visible` views, which hold only merged, undeleted rows.

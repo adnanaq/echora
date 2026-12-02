@@ -902,6 +902,18 @@ fn parse_page_key(proto_key: ProtoPageKey) -> Result<PageKey, Status> {
     })
 }
 
+/// Validates that a save request carries a positive `merge_version`.
+///
+/// # Errors
+///
+/// Returns `INVALID_ARGUMENT` when `merge_version` is zero or negative.
+pub(crate) fn validate_merge_version(merge_version: i32) -> Result<i32, Status> {
+    if merge_version <= 0 {
+        return Err(Status::invalid_argument("merge_version must be positive"));
+    }
+    Ok(merge_version)
+}
+
 /// Converts a save request's page URLs into validated [`PageSource`]s.
 ///
 /// # Errors
