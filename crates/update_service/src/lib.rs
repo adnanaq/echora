@@ -177,7 +177,7 @@ impl QueueConfigSettings {
              without a path, got {}",
             connection.target
         );
-        let anidb_daily_budget = parse_non_zero_u32(
+        let anidb_daily_budget = parse_positive_budget(
             "ANIDB_DAILY_BUDGET",
             find_non_blank(&lookup, "ANIDB_DAILY_BUDGET"),
             DEFAULT_ANIDB_DAILY_BUDGET,
@@ -371,7 +371,7 @@ impl UpdateServiceSettings {
 
     /// Returns the Temporal queue-configuration subset of these settings.
     #[must_use]
-    pub fn queue_config_settings(&self) -> QueueConfigSettings {
+    pub fn to_queue_config_settings(&self) -> QueueConfigSettings {
         QueueConfigSettings {
             connection: self.connection.clone(),
             namespace: self.namespace.clone(),
@@ -741,7 +741,7 @@ pub async fn configure_provider_queues_with_client(
         "update-service-configure-queues@{}",
         env!("CARGO_PKG_VERSION")
     );
-    let mut configured = Vec::with_capacity(PAGE_FETCH_PROVIDERS.len());
+    let mut configured_queues = Vec::with_capacity(PAGE_FETCH_PROVIDERS.len());
 
     for provider in PAGE_FETCH_PROVIDERS {
         let task_queue = WorkerQueueSpec::Provider(provider).task_queue();
@@ -751,9 +751,9 @@ pub async fn configure_provider_queues_with_client(
             reason = "Temporal RateLimit proto represents requests_per_second as f32"
         )]
         let requests_per_second = policy.queue_rps_limit as f32;
-        let reason = policy.rate_limit_reason.into_owned();
+        let rate_limit_reason = policy.rate_limit_reason.into_owned();
 
-        let response = workflow_service
+        let update_response = workflow_service
             .update_task_queue_config(Request::new(UpdateTaskQueueConfigRequest {
                 namespace: namespace.to_owned(),
                 identity: identity.clone(),
@@ -763,7 +763,7 @@ pub async fn configure_provider_queues_with_client(
                     rate_limit: Some(RateLimit {
                         requests_per_second,
                     }),
-                    reason: reason.clone(),
+                    reason: rate_limit_reason.clone(),
                 }),
                 ..UpdateTaskQueueConfigRequest::default()
             }))
@@ -776,11 +776,11 @@ pub async fn configure_provider_queues_with_client(
             })?
             .into_inner();
 
-        let applied_rps = response
+        let applied_rps = update_response
             .config
-            .and_then(|config| config.queue_rate_limit)
-            .and_then(|limit_config| limit_config.rate_limit)
-            .map(|limit| limit.requests_per_second)
+            .and_then(|queue_config| queue_config.queue_rate_limit)
+            .and_then(|rate_limit_config| rate_limit_config.rate_limit)
+            .map(|rate_limit| rate_limit.requests_per_second)
             .ok_or_else(|| {
                 anyhow!(
                     "Temporal UpdateTaskQueueConfig response for {task_queue} in namespace \
@@ -795,13 +795,13 @@ pub async fn configure_provider_queues_with_client(
             temporal.task_queue = task_queue,
             provider = provider.as_str(),
             queue.rps_limit = f64::from(applied_rps),
-            queue.rate_limit_reason = reason.as_str(),
+            queue.rate_limit_reason = rate_limit_reason.as_str(),
             "configured Temporal activity rate limit on {{temporal.task_queue}} \
              in {{temporal.namespace}} for {{provider}} \
              ({{queue.rps_limit}} rps: {{queue.rate_limit_reason}})",
         );
 
-        configured.push(ConfiguredProviderQueue {
+        configured_queues.push(ConfiguredProviderQueue {
             provider,
             task_queue,
             queue_rps_limit: applied_rps,
@@ -812,13 +812,13 @@ pub async fn configure_provider_queues_with_client(
         name: "update_service.provider_queues.configured",
         Level::INFO,
         temporal.namespace = namespace,
-        provider_queue.count = configured.len(),
+        provider_queue.count = configured_queues.len(),
         anidb.daily_budget = anidb_daily_budget.get(),
         "configured {{provider_queue.count}} provider activity queues in {{temporal.namespace}} \
          (anidb daily budget {{anidb.daily_budget}})",
     );
 
-    Ok(configured)
+    Ok(configured_queues)
 }
 
 /// Connects to Temporal and verifies that `namespace` exists.
@@ -966,11 +966,11 @@ fn parse_bool_flag(
 
 fn parse_optional_grpc_endpoint_url(
     lookup: &impl Fn(&str) -> Option<String>,
-    name: &str,
+    setting_name: &str,
     default_url: &Url,
 ) -> anyhow::Result<Url> {
-    match find_non_blank(lookup, name) {
-        Some(raw) => parse_grpc_endpoint_url(name, &raw),
+    match find_non_blank(lookup, setting_name) {
+        Some(raw_endpoint) => parse_grpc_endpoint_url(setting_name, &raw_endpoint),
         None => Ok(default_url.clone()),
     }
 }
@@ -1014,17 +1014,17 @@ where
     Ok(parsed)
 }
 
-fn parse_non_zero_u32(
-    name: &str,
-    raw_value: Option<String>,
-    default_value: NonZeroU32,
+fn parse_positive_budget(
+    setting_name: &str,
+    raw_budget: Option<String>,
+    default_budget: NonZeroU32,
 ) -> anyhow::Result<NonZeroU32> {
-    let Some(value) = raw_value else {
-        return Ok(default_value);
+    let Some(budget_text) = raw_budget else {
+        return Ok(default_budget);
     };
-    value
-        .parse::<NonZeroU32>()
-        .with_context(|| format!("invalid {name}: {value:?} must be a positive integer (>= 1)"))
+    budget_text.parse::<NonZeroU32>().with_context(|| {
+        format!("invalid {setting_name}: {budget_text:?} must be a positive integer (>= 1)")
+    })
 }
 
 fn load_worker_versioning(

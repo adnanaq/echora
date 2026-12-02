@@ -695,49 +695,53 @@ async fn configure_provider_queues_applies_rate_limits_and_updates_idempotently(
     let client = environment.client().clone();
 
     let custom_budget = NonZeroU32::new(200).context("non-zero budget")?;
-    let first_pass =
+    let first_configured_queues =
         configure_provider_queues_with_client(&client, DEFAULT_TEMPORAL_NAMESPACE, custom_budget)
             .await?;
-    assert_eq!(first_pass.len(), PAGE_FETCH_PROVIDERS.len());
-    let first_anidb = first_pass
+    assert_eq!(first_configured_queues.len(), PAGE_FETCH_PROVIDERS.len());
+    let first_anidb_queue = first_configured_queues
         .iter()
-        .find(|entry| entry.provider == Provider::AniDb)
+        .find(|configured_queue| configured_queue.provider == Provider::AniDb)
         .context("first pass includes AniDB")?;
     assert_eq!(
-        first_anidb.to_string(),
+        first_anidb_queue.to_string(),
         format!(
             "{}: {} rps",
-            first_anidb.task_queue, first_anidb.queue_rps_limit
+            first_anidb_queue.task_queue, first_anidb_queue.queue_rps_limit
         )
     );
 
-    let second_pass = configure_provider_queues_with_client(
+    let second_configured_queues = configure_provider_queues_with_client(
         &client,
         DEFAULT_TEMPORAL_NAMESPACE.to_owned(),
         DEFAULT_ANIDB_DAILY_BUDGET,
     )
     .await?;
-    assert_eq!(second_pass.len(), PAGE_FETCH_PROVIDERS.len());
+    assert_eq!(second_configured_queues.len(), PAGE_FETCH_PROVIDERS.len());
 
     let mut workflow_service = client.connection().workflow_service();
-    for entry in &second_pass {
-        let expected = resolve_provider_worker_policy(entry.provider, DEFAULT_ANIDB_DAILY_BUDGET);
+    for configured_queue in &second_configured_queues {
+        let expected_policy =
+            resolve_provider_worker_policy(configured_queue.provider, DEFAULT_ANIDB_DAILY_BUDGET);
         #[expect(
             clippy::cast_possible_truncation,
             reason = "comparing against Temporal RateLimit f32 proto"
         )]
-        let expected_rps = expected.queue_rps_limit as f32;
-        assert!((entry.queue_rps_limit - expected_rps).abs() < 1e-6);
+        let expected_rps = expected_policy.queue_rps_limit as f32;
+        assert!((configured_queue.queue_rps_limit - expected_rps).abs() < 1e-6);
         assert_eq!(
-            entry.to_string(),
-            format!("{}: {} rps", entry.task_queue, entry.queue_rps_limit)
+            configured_queue.to_string(),
+            format!(
+                "{}: {} rps",
+                configured_queue.task_queue, configured_queue.queue_rps_limit
+            )
         );
 
-        let described = workflow_service
+        let described_queue = workflow_service
             .describe_task_queue(Request::new(DescribeTaskQueueRequest {
                 namespace: DEFAULT_TEMPORAL_NAMESPACE.to_owned(),
                 task_queue: Some(TaskQueue {
-                    name: entry.task_queue.to_owned(),
+                    name: configured_queue.task_queue.to_owned(),
                     ..TaskQueue::default()
                 }),
                 task_queue_type: i32::from(TaskQueueType::Activity),
@@ -746,28 +750,28 @@ async fn configure_provider_queues_applies_rate_limits_and_updates_idempotently(
             }))
             .await?
             .into_inner();
-        let queue_config = described
+        let queue_config = described_queue
             .config
             .context("DescribeTaskQueue must report config")?;
         assert!(
             queue_config.fairness_weight_overrides.is_empty(),
             "configure-queues must leave server-side fairness overrides unset on {}",
-            entry.task_queue
+            configured_queue.task_queue
         );
         let rate_limit_config = queue_config
             .queue_rate_limit
             .context("DescribeTaskQueue must report stored queue_rate_limit")?;
         let stored_rps = rate_limit_config
             .rate_limit
-            .map(|limit| limit.requests_per_second)
+            .map(|rate_limit| rate_limit.requests_per_second)
             .context("queue_rate_limit must include rate_limit")?;
         assert!((stored_rps - expected_rps).abs() < 1e-6);
 
         let stored_reason = rate_limit_config
             .metadata
-            .map(|meta| meta.reason)
+            .map(|metadata| metadata.reason)
             .unwrap_or_default();
-        assert_eq!(stored_reason, expected.rate_limit_reason);
+        assert_eq!(stored_reason, expected_policy.rate_limit_reason);
     }
 
     environment.shutdown().await?;
@@ -776,7 +780,7 @@ async fn configure_provider_queues_applies_rate_limits_and_updates_idempotently(
 
 #[test]
 fn queue_config_settings_ignores_worker_only_vars_and_redacts_api_key() -> anyhow::Result<()> {
-    let settings = QueueConfigSettings::from_vars(&build_vars(&[
+    let queue_settings = QueueConfigSettings::from_vars(&build_vars(&[
         ("TEMPORAL_ADDRESS", "temporal.internal:7233"),
         ("TEMPORAL_NAMESPACE", "echora"),
         ("TEMPORAL_API_KEY", "super-secret-token"),
@@ -787,28 +791,31 @@ fn queue_config_settings_ignores_worker_only_vars_and_redacts_api_key() -> anyho
         ("ENRICHMENT_SERVICE_ADDRESS", "ftp://invalid/path"),
     ]))?;
     assert_eq!(
-        settings.connection.target.as_str(),
+        queue_settings.connection.target.as_str(),
         "https://temporal.internal:7233/"
     );
-    assert_eq!(settings.namespace, "echora");
-    assert_eq!(settings.anidb_daily_budget.get(), 180);
-    let debug_output = format!("{settings:?}");
+    assert_eq!(queue_settings.namespace, "echora");
+    assert_eq!(queue_settings.anidb_daily_budget.get(), 180);
+    let debug_output = format!("{queue_settings:?}");
     assert!(!debug_output.contains("super-secret-token"));
     assert!(debug_output.contains("<redacted>"));
     assert!(debug_output.contains("anidb_daily_budget"));
 
-    for bad_budget in ["0", "-5", "abc"] {
-        let err =
-            QueueConfigSettings::from_vars(&build_vars(&[("ANIDB_DAILY_BUDGET", bad_budget)]))
+    for invalid_budget in ["0", "-5", "abc"] {
+        let budget_error =
+            QueueConfigSettings::from_vars(&build_vars(&[("ANIDB_DAILY_BUDGET", invalid_budget)]))
                 .expect_err("invalid budget must fail");
-        assert!(format!("{err:#}").contains("ANIDB_DAILY_BUDGET"), "{err:#}");
+        assert!(
+            format!("{budget_error:#}").contains("ANIDB_DAILY_BUDGET"),
+            "{budget_error:#}"
+        );
     }
-    let bad_addr =
+    let address_error =
         QueueConfigSettings::from_vars(&build_vars(&[("TEMPORAL_ADDRESS", "temporal:7233/path")]))
             .expect_err("path in address must fail");
     assert!(
-        format!("{bad_addr:#}").contains("invalid Temporal connection settings"),
-        "{bad_addr:#}"
+        format!("{address_error:#}").contains("invalid Temporal connection settings"),
+        "{address_error:#}"
     );
     Ok(())
 }
@@ -824,33 +831,34 @@ async fn configure_provider_queues_end_to_end_and_error_paths() -> anyhow::Resul
         ("TEMPORAL_NAMESPACE", DEFAULT_TEMPORAL_NAMESPACE),
         ("ANIDB_DAILY_BUDGET", "180"),
     ])?;
-    let configured = configure_provider_queues(&valid_settings.queue_config_settings()).await?;
-    assert_eq!(configured.len(), PAGE_FETCH_PROVIDERS.len());
+    let configured_queues =
+        configure_provider_queues(&valid_settings.to_queue_config_settings()).await?;
+    assert_eq!(configured_queues.len(), PAGE_FETCH_PROVIDERS.len());
 
-    let missing_ns_settings = QueueConfigSettings::from_vars(&build_vars(&[
+    let missing_namespace_settings = QueueConfigSettings::from_vars(&build_vars(&[
         ("TEMPORAL_ADDRESS", address.as_str()),
         ("TEMPORAL_NAMESPACE", "missing-namespace"),
     ]))?;
-    let missing_ns_err = configure_provider_queues(&missing_ns_settings)
+    let missing_namespace_error = configure_provider_queues(&missing_namespace_settings)
         .await
         .expect_err("missing namespace must fail");
     assert!(
-        format!("{missing_ns_err:#}")
+        format!("{missing_namespace_error:#}")
             .contains("Temporal namespace missing-namespace is not available"),
-        "{missing_ns_err:#}"
+        "{missing_namespace_error:#}"
     );
 
     let unreachable_settings =
         QueueConfigSettings::from_vars(&build_vars(&[("TEMPORAL_ADDRESS", "127.0.0.1:1")]))?;
-    let unreachable_err = configure_provider_queues(&unreachable_settings)
+    let unreachable_error = configure_provider_queues(&unreachable_settings)
         .await
         .expect_err("unreachable Temporal must fail");
     assert!(
-        format!("{unreachable_err:#}").contains("failed to connect to Temporal"),
-        "{unreachable_err:#}"
+        format!("{unreachable_error:#}").contains("failed to connect to Temporal"),
+        "{unreachable_error:#}"
     );
 
-    let rpc_err = configure_provider_queues_with_client(
+    let rpc_error = configure_provider_queues_with_client(
         environment.client(),
         "missing-namespace",
         DEFAULT_ANIDB_DAILY_BUDGET,
@@ -858,8 +866,8 @@ async fn configure_provider_queues_end_to_end_and_error_paths() -> anyhow::Resul
     .await
     .expect_err("UpdateTaskQueueConfig on missing namespace must fail");
     assert!(
-        format!("{rpc_err:#}").contains("failed to configure Temporal activity rate limit"),
-        "{rpc_err:#}"
+        format!("{rpc_error:#}").contains("failed to configure Temporal activity rate limit"),
+        "{rpc_error:#}"
     );
 
     environment.shutdown().await?;
@@ -871,7 +879,7 @@ async fn run_workers_split_enrichment_addresses_route_fetch_and_merge_separately
 -> anyhow::Result<()> {
     let port = find_free_port()?;
     let environment = start_local_environment(Some(port)).await?;
-    let pg_state = Arc::new(Mutex::new(MockCatalogueState {
+    let postgres_state = Arc::new(Mutex::new(MockCatalogueState {
         pages: vec![EntityPage {
             page_key: Some(ProtoPageKey {
                 provider: Provider::AniList.as_str().to_owned(),
@@ -884,14 +892,14 @@ async fn run_workers_split_enrichment_addresses_route_fetch_and_merge_separately
     }));
     let fetch_state = Arc::new(Mutex::new(MockCatalogueState::default()));
     let merge_state = Arc::new(Mutex::new(MockCatalogueState::default()));
-    let pg_url = start_configurable_mock_grpc_server(pg_state).await?;
+    let postgres_url = start_configurable_mock_grpc_server(postgres_state).await?;
     let fetch_url = start_configurable_mock_grpc_server(fetch_state.clone()).await?;
     let merge_url = start_configurable_mock_grpc_server(merge_state.clone()).await?;
 
     let address = format!("127.0.0.1:{port}");
     let settings = load_settings(&[
         ("TEMPORAL_ADDRESS", address.as_str()),
-        ("POSTGRES_SERVICE_ADDRESS", pg_url.as_str()),
+        ("POSTGRES_SERVICE_ADDRESS", postgres_url.as_str()),
         ("ENRICHMENT_FETCH_SERVICE_ADDRESS", fetch_url.as_str()),
         ("ENRICHMENT_MERGE_SERVICE_ADDRESS", merge_url.as_str()),
         ("MERGE_FIRST_WAIT_MINUTES", "0"),
@@ -934,43 +942,46 @@ struct ParsedDynamicConfig {
     write_partitions: BTreeMap<String, u32>,
 }
 
-fn unquote_yaml_scalar(raw: &str) -> &str {
-    let trimmed = raw.trim();
-    trimmed
+fn unquote_yaml_scalar(raw_scalar: &str) -> &str {
+    let trimmed_scalar = raw_scalar.trim();
+    trimmed_scalar
         .strip_prefix('"')
-        .and_then(|value| value.strip_suffix('"'))
+        .and_then(|scalar_body| scalar_body.strip_suffix('"'))
         .or_else(|| {
-            trimmed
+            trimmed_scalar
                 .strip_prefix('\'')
-                .and_then(|value| value.strip_suffix('\''))
+                .and_then(|scalar_body| scalar_body.strip_suffix('\''))
         })
-        .unwrap_or(trimmed)
+        .unwrap_or(trimmed_scalar)
 }
 
-fn parse_task_queue_from_inline_map(rest: &str) -> anyhow::Result<String> {
+fn parse_task_queue_from_inline_map(inline_constraints: &str) -> anyhow::Result<String> {
     ensure!(
-        !rest.contains("namespace"),
-        "provider partition rules must apply to all namespaces: {rest}"
+        !inline_constraints.contains("namespace"),
+        "provider partition rules must apply to all namespaces: {inline_constraints}"
     );
-    let inner = rest
+    let map_body = inline_constraints
         .trim()
         .strip_prefix('{')
-        .and_then(|value| value.strip_suffix('}'))
-        .with_context(|| format!("expected inline YAML map in {rest:?}"))?;
-    for entry in inner.split(',') {
-        let (key, value) = entry
+        .and_then(|stripped| stripped.strip_suffix('}'))
+        .with_context(|| format!("expected inline YAML map in {inline_constraints:?}"))?;
+    for constraint_entry in map_body.split(',') {
+        let (constraint_key, constraint_value) = constraint_entry
             .split_once(':')
-            .with_context(|| format!("expected key: value pair in {entry:?}"))?;
-        if key.trim() == "taskQueueName" {
-            let queue_name = unquote_yaml_scalar(value);
-            ensure!(!queue_name.is_empty(), "empty taskQueueName in {rest:?}");
+            .with_context(|| format!("expected key: value pair in {constraint_entry:?}"))?;
+        if constraint_key.trim() == "taskQueueName" {
+            let queue_name = unquote_yaml_scalar(constraint_value);
+            ensure!(
+                !queue_name.is_empty(),
+                "empty taskQueueName in {inline_constraints:?}"
+            );
             return Ok(queue_name.to_owned());
         }
     }
-    anyhow::bail!("missing taskQueueName constraint in {rest:?}")
+    anyhow::bail!("missing taskQueueName constraint in {inline_constraints:?}")
 }
 
-fn parse_temporal_dynamic_config(raw: &str) -> anyhow::Result<ParsedDynamicConfig> {
+fn parse_temporal_dynamic_config(raw_yaml: &str) -> anyhow::Result<ParsedDynamicConfig> {
     let mut current_section = "";
     let mut in_constraints_block = false;
     let mut fairness_enabled = false;
@@ -978,52 +989,54 @@ fn parse_temporal_dynamic_config(raw: &str) -> anyhow::Result<ParsedDynamicConfi
     let mut read_partitions = BTreeMap::<String, u32>::new();
     let mut write_partitions = BTreeMap::<String, u32>::new();
 
-    for line in raw.lines() {
-        let without_comment = line.split('#').next().unwrap_or("");
-        let trimmed = without_comment.trim();
-        if trimmed.is_empty() {
+    for yaml_line in raw_yaml.lines() {
+        let line_without_comment = yaml_line.split('#').next().unwrap_or("");
+        let trimmed_line = line_without_comment.trim();
+        if trimmed_line.is_empty() {
             continue;
         }
-        if !without_comment.starts_with(' ') && trimmed.ends_with(':') {
-            current_section = trimmed.trim_end_matches(':');
+        if !line_without_comment.starts_with(' ') && trimmed_line.ends_with(':') {
+            current_section = trimmed_line.trim_end_matches(':');
             in_constraints_block = false;
             pending_queue = None;
             continue;
         }
         if current_section == "matching.enableFairness"
-            && trimmed
+            && trimmed_line
                 .strip_prefix("- value:")
-                .is_some_and(|val| val.trim() == "true")
+                .is_some_and(|raw_flag| raw_flag.trim() == "true")
         {
             fairness_enabled = true;
-        } else if let Some(rest) = trimmed.strip_prefix("- constraints:") {
-            let rest = rest.trim();
-            if rest.is_empty() {
+        } else if let Some(inline_constraints) = trimmed_line.strip_prefix("- constraints:") {
+            let trimmed_constraints = inline_constraints.trim();
+            if trimmed_constraints.is_empty() {
                 in_constraints_block = true;
             } else {
                 in_constraints_block = false;
-                pending_queue = Some(parse_task_queue_from_inline_map(rest)?);
+                pending_queue = Some(parse_task_queue_from_inline_map(trimmed_constraints)?);
             }
-        } else if in_constraints_block && let Some((key, value)) = trimmed.split_once(':') {
-            match key.trim() {
+        } else if in_constraints_block
+            && let Some((constraint_key, constraint_value)) = trimmed_line.split_once(':')
+        {
+            match constraint_key.trim() {
                 "namespace" => {
                     anyhow::bail!(
-                        "provider partition rules must apply to all namespaces: {trimmed}"
+                        "provider partition rules must apply to all namespaces: {trimmed_line}"
                     );
                 }
                 "taskQueueName" => {
-                    pending_queue = Some(unquote_yaml_scalar(value).to_owned());
+                    pending_queue = Some(unquote_yaml_scalar(constraint_value).to_owned());
                 }
                 "value" => {
                     in_constraints_block = false;
-                    if let Some(queue) = pending_queue.take() {
-                        let parsed: u32 = value.trim().parse()?;
+                    if let Some(task_queue) = pending_queue.take() {
+                        let partition_count: u32 = constraint_value.trim().parse()?;
                         match current_section {
                             "matching.numTaskqueueReadPartitions" => {
-                                read_partitions.insert(queue, parsed);
+                                read_partitions.insert(task_queue, partition_count);
                             }
                             "matching.numTaskqueueWritePartitions" => {
-                                write_partitions.insert(queue, parsed);
+                                write_partitions.insert(task_queue, partition_count);
                             }
                             _ => {}
                         }
@@ -1031,17 +1044,17 @@ fn parse_temporal_dynamic_config(raw: &str) -> anyhow::Result<ParsedDynamicConfi
                 }
                 _ => {}
             }
-        } else if let Some(val_str) = trimmed.strip_prefix("value:")
-            && let Some(queue) = pending_queue.take()
+        } else if let Some(raw_partition_count) = trimmed_line.strip_prefix("value:")
+            && let Some(task_queue) = pending_queue.take()
         {
             in_constraints_block = false;
-            let parsed: u32 = val_str.trim().parse()?;
+            let partition_count: u32 = raw_partition_count.trim().parse()?;
             match current_section {
                 "matching.numTaskqueueReadPartitions" => {
-                    read_partitions.insert(queue, parsed);
+                    read_partitions.insert(task_queue, partition_count);
                 }
                 "matching.numTaskqueueWritePartitions" => {
-                    write_partitions.insert(queue, parsed);
+                    write_partitions.insert(task_queue, partition_count);
                 }
                 _ => {}
             }
@@ -1059,12 +1072,12 @@ fn parse_temporal_dynamic_config(raw: &str) -> anyhow::Result<ParsedDynamicConfi
 fn temporal_dynamic_config_pins_every_provider_queue_to_single_partition() -> anyhow::Result<()> {
     let config_path =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docker/temporal/dynamic_config.yaml");
-    let raw = std::fs::read_to_string(&config_path)
+    let dynamic_config_yaml = std::fs::read_to_string(&config_path)
         .with_context(|| format!("read {}", config_path.display()))?;
-    let parsed = parse_temporal_dynamic_config(&raw)?;
+    let parsed_config = parse_temporal_dynamic_config(&dynamic_config_yaml)?;
 
     assert!(
-        parsed.fairness_enabled,
+        parsed_config.fairness_enabled,
         "matching.enableFairness must be true in dynamic_config.yaml"
     );
     let expected_queues: BTreeMap<String, u32> = PAGE_FETCH_PROVIDERS
@@ -1076,8 +1089,8 @@ fn temporal_dynamic_config_pins_every_provider_queue_to_single_partition() -> an
             )
         })
         .collect();
-    assert_eq!(parsed.read_partitions, expected_queues);
-    assert_eq!(parsed.write_partitions, expected_queues);
+    assert_eq!(parsed_config.read_partitions, expected_queues);
+    assert_eq!(parsed_config.write_partitions, expected_queues);
 
     // Exercise single-quoted, unquoted, and multiline YAML constraint styles in the parser.
     let sample_yaml = "\
@@ -1092,10 +1105,10 @@ matching.numTaskqueueReadPartitions:
       taskQueueName: \"provider-anidb\"
     value: 1
 ";
-    let sample = parse_temporal_dynamic_config(sample_yaml)?;
-    assert!(sample.fairness_enabled);
+    let sample_config = parse_temporal_dynamic_config(sample_yaml)?;
+    assert!(sample_config.fairness_enabled);
     assert_eq!(
-        sample.read_partitions,
+        sample_config.read_partitions,
         BTreeMap::from([
             ("provider-anidb".to_owned(), 1),
             ("provider-kitsu".to_owned(), 1),

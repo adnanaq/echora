@@ -31,15 +31,15 @@ enum CliAction {
 /// queue configuration, worker initialization, or worker execution fails.
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let action = match args.as_slice() {
+    let command_args: Vec<String> = std::env::args().skip(1).collect();
+    let cli_action = match command_args.as_slice() {
         [] => CliAction::RunWorkers,
-        [command] if command == "configure-queues" => CliAction::ConfigureQueues,
-        [flag] if flag == "-h" || flag == "--help" => CliAction::ShowHelp,
-        _ => bail!("unexpected command-line arguments {args:?}; {CLI_USAGE}"),
+        [subcommand] if subcommand == "configure-queues" => CliAction::ConfigureQueues,
+        [help_flag] if help_flag == "-h" || help_flag == "--help" => CliAction::ShowHelp,
+        _ => bail!("unexpected command-line arguments {command_args:?}; {CLI_USAGE}"),
     };
 
-    match action {
+    match cli_action {
         CliAction::ShowHelp => {
             let mut stdout = std::io::stdout().lock();
             writeln!(
@@ -54,19 +54,19 @@ async fn main() -> anyhow::Result<()> {
         CliAction::ConfigureQueues => {
             let common_settings = CommonSettings::from_env()?;
             let _telemetry_guard = init_telemetry("update-service", &common_settings)?;
-            let settings = QueueConfigSettings::from_env()?;
-            let _configured = configure_provider_queues(&settings).await?;
+            let queue_settings = QueueConfigSettings::from_env()?;
+            let _configured_queues = configure_provider_queues(&queue_settings).await?;
             Ok(())
         }
         CliAction::RunWorkers => {
             let common_settings = CommonSettings::from_env()?;
             let _telemetry_guard = init_telemetry("update-service", &common_settings)?;
-            let settings = UpdateServiceSettings::from_env()?;
+            let worker_settings = UpdateServiceSettings::from_env()?;
             let interrupt_signal = signal(SignalKind::interrupt())?;
             let terminate_signal = signal(SignalKind::terminate())?;
 
             run_workers(
-                &settings,
+                &worker_settings,
                 &common_settings,
                 wait_for_shutdown(interrupt_signal, terminate_signal),
             )

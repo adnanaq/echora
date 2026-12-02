@@ -295,13 +295,13 @@ impl GrpcCatalogueAdapter {
     /// #     GrpcCatalogueAdapter, build_enrichment_client, build_postgres_client,
     /// # };
     /// # async fn example() -> Result<(), tonic::transport::Error> {
-    /// let pg = Channel::from_static("http://localhost:8004").connect_lazy();
-    /// let fetch = Channel::from_static("http://enrichment-fetch:8002").connect_lazy();
-    /// let merge = Channel::from_static("http://enrichment-merge:8002").connect_lazy();
+    /// let postgres_channel = Channel::from_static("http://localhost:8004").connect_lazy();
+    /// let fetch_channel = Channel::from_static("http://enrichment-fetch:8002").connect_lazy();
+    /// let merge_channel = Channel::from_static("http://enrichment-merge:8002").connect_lazy();
     /// let _adapter = GrpcCatalogueAdapter::with_split_enrichment(
-    ///     build_postgres_client(pg),
-    ///     build_enrichment_client(fetch),
-    ///     build_enrichment_client(merge),
+    ///     build_postgres_client(postgres_channel),
+    ///     build_enrichment_client(fetch_channel),
+    ///     build_enrichment_client(merge_channel),
     /// );
     /// # Ok(())
     /// # }

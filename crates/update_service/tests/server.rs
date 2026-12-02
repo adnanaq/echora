@@ -190,7 +190,7 @@ async fn update_service_configure_queues_subcommand_applies_limits_and_exits_zer
         "configure-queues exit {exit_status}: {stderr_text}"
     );
 
-    let described = environment
+    let described_queue = environment
         .client()
         .connection()
         .workflow_service()
@@ -206,11 +206,11 @@ async fn update_service_configure_queues_subcommand_applies_limits_and_exits_zer
         }))
         .await?
         .into_inner();
-    let stored_rps = described
+    let stored_rps = described_queue
         .config
-        .and_then(|cfg| cfg.queue_rate_limit)
-        .and_then(|limit_cfg| limit_cfg.rate_limit)
-        .map(|limit| limit.requests_per_second)
+        .and_then(|queue_config| queue_config.queue_rate_limit)
+        .and_then(|rate_limit_config| rate_limit_config.rate_limit)
+        .map(|rate_limit| rate_limit.requests_per_second)
         .context("DescribeTaskQueue must report provider-anidb rate limit")?;
     #[expect(
         clippy::cast_possible_truncation,
@@ -269,11 +269,11 @@ async fn update_service_configure_queues_missing_namespace_exits_nonzero() -> an
 
 #[tokio::test]
 async fn update_service_unknown_cli_arg_exits_nonzero() -> anyhow::Result<()> {
-    for args in [
+    for command_args in [
         &["unknown-subcommand"][..],
         &["configure-queues", "extra"][..],
     ] {
-        let mut process = start_update_service_process(args, &[])?;
+        let mut process = start_update_service_process(command_args, &[])?;
         let exit_status = wait_for_exit(&mut process.child).await?;
         let stderr_text = read_stderr(&mut process.child)?;
         ensure!(!exit_status.success());

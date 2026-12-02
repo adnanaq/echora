@@ -535,35 +535,35 @@ async fn fetch_run_id<W: temporalio_common::HasWorkflowDefinition>(
 
 #[tokio::test]
 async fn grpc_catalogue_adapter_routes_split_fetch_and_merge_endpoints() -> anyhow::Result<()> {
-    let pg_state = Arc::new(Mutex::new(MockCatalogueState::default()));
+    let postgres_state = Arc::new(Mutex::new(MockCatalogueState::default()));
     let fetch_state = Arc::new(Mutex::new(MockCatalogueState::default()));
     let merge_state = Arc::new(Mutex::new(MockCatalogueState::default()));
 
-    let pg_url = start_configurable_mock_grpc_server(pg_state.clone()).await?;
+    let postgres_url = start_configurable_mock_grpc_server(postgres_state.clone()).await?;
     let fetch_url = start_configurable_mock_grpc_server(fetch_state.clone()).await?;
     let merge_url = start_configurable_mock_grpc_server(merge_state.clone()).await?;
 
     let adapter = GrpcCatalogueAdapter::with_split_enrichment(
-        build_postgres_client(Channel::from_shared(pg_url)?.connect().await?),
+        build_postgres_client(Channel::from_shared(postgres_url)?.connect().await?),
         build_enrichment_client(Channel::from_shared(fetch_url)?.connect().await?),
         build_enrichment_client(Channel::from_shared(merge_url)?.connect().await?),
     );
 
     let page_key = PageKey::new(Provider::Mal, EntityType::Anime, "1").expect("valid key");
-    let page_out = adapter
+    let page_output = adapter
         .fetch_and_store_page(page_key, Duration::ZERO)
         .await?;
-    assert!(page_out.has_changed);
+    assert!(page_output.has_changed);
 
     for entity_type in [
         EntityType::Anime,
         EntityType::Episode,
         EntityType::Character,
     ] {
-        let merge_out = adapter
+        let merge_outcome = adapter
             .merge_entity_attempt(entity_type, Uuid::now_v7(), 1)
             .await?;
-        assert!(matches!(merge_out, MergeAttemptOutcome::Saved(_)));
+        assert!(matches!(merge_outcome, MergeAttemptOutcome::Saved(_)));
     }
 
     let fetch_guard = fetch_state.lock().expect("lock fetch state");

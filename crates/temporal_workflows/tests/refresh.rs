@@ -588,7 +588,7 @@ fn scheduling_helpers_compute_backoff_priority_and_parse_slugs() {
 #[test]
 fn child_fanout_priority_caps_escalated_bulk_triggers() {
     // Escalating a bulk or lower-priority parent to P1 never leaks P1 into child fan-out.
-    for (trigger, escalated, expected) in [
+    for (trigger, escalated_priority, expected_priority) in [
         (RefreshTrigger::User, NonZeroU32::new(1), None),
         (
             RefreshTrigger::Episode,
@@ -624,9 +624,9 @@ fn child_fanout_priority_caps_escalated_bulk_triggers() {
         (RefreshTrigger::Sweep, None, None),
     ] {
         assert_eq!(
-            trigger.child_fanout_priority(escalated),
-            expected,
-            "child_fanout_priority({trigger:?}, {escalated:?})"
+            trigger.child_fanout_priority(escalated_priority),
+            expected_priority,
+            "child_fanout_priority({trigger:?}, {escalated_priority:?})"
         );
     }
 }
@@ -651,19 +651,22 @@ fn priority_ordering_and_fairness_weights_match_trigger_tiers() {
             < build_priority(None, RefreshTrigger::Remerge).priority_key
     );
     for trigger in RefreshTrigger::ALL {
-        let built = build_priority(None, trigger);
-        assert_eq!(built.fairness_key.as_deref(), Some(trigger.as_str()));
-        if built.priority_key == Some(3) {
-            assert_eq!(built.fairness_weight, Some(1.0));
+        let built_priority = build_priority(None, trigger);
+        assert_eq!(
+            built_priority.fairness_key.as_deref(),
+            Some(trigger.as_str())
+        );
+        if built_priority.priority_key == Some(3) {
+            assert_eq!(built_priority.fairness_weight, Some(1.0));
         } else {
-            assert_eq!(built.fairness_weight, None);
+            assert_eq!(built_priority.fairness_weight, None);
         }
     }
 }
 
 #[test]
-fn provider_worker_policies_wire_fallback_rps_and_browser_activity_caps() {
-    let config = UpdateServiceWorkerConfig {
+fn provider_worker_policies_wire_fallback_rps_and_activity_slot_caps() {
+    let worker_config = UpdateServiceWorkerConfig {
         deployment_version: build_deployment("policy"),
         versioning_behavior: None,
         graceful_shutdown_period: None,
@@ -671,36 +674,47 @@ fn provider_worker_policies_wire_fallback_rps_and_browser_activity_caps() {
         refresh_settings: RefreshSettings::default(),
         anidb_daily_budget: DEFAULT_ANIDB_DAILY_BUDGET,
     };
-    let update_opts = build_update_service_worker_options(WorkerQueueSpec::UpdateService, &config)
-        .expect("update-service worker options");
-    assert!(update_opts.max_task_queue_activities_per_second.is_none());
+    let update_worker_options =
+        build_update_service_worker_options(WorkerQueueSpec::UpdateService, &worker_config)
+            .expect("update-service worker options");
+    assert!(
+        update_worker_options
+            .max_task_queue_activities_per_second
+            .is_none()
+    );
 
     for provider in Provider::ALL {
         let policy = resolve_provider_worker_policy(provider, DEFAULT_ANIDB_DAILY_BUDGET);
         assert!(policy.queue_rps_limit.is_finite() && policy.queue_rps_limit > 0.0);
         assert_ne!(policy.rate_limit_reason, "");
     }
-    let doubled_anidb = resolve_provider_worker_policy(
+    let doubled_anidb_policy = resolve_provider_worker_policy(
         Provider::AniDb,
         NonZeroU32::new(300).expect("non-zero budget"),
     );
-    let default_anidb = resolve_provider_worker_policy(Provider::AniDb, DEFAULT_ANIDB_DAILY_BUDGET);
-    assert!((doubled_anidb.queue_rps_limit - 2.0 * default_anidb.queue_rps_limit).abs() < 1e-12);
+    let default_anidb_policy =
+        resolve_provider_worker_policy(Provider::AniDb, DEFAULT_ANIDB_DAILY_BUDGET);
+    assert!(
+        (doubled_anidb_policy.queue_rps_limit - 2.0 * default_anidb_policy.queue_rps_limit).abs()
+            < 1e-12
+    );
     assert_eq!(
-        default_anidb.max_concurrent_activities,
+        default_anidb_policy.max_concurrent_activities,
         NonZeroUsize::new(1)
     );
 
     for provider in PAGE_FETCH_PROVIDERS {
         let expected_policy = resolve_provider_worker_policy(provider, DEFAULT_ANIDB_DAILY_BUDGET);
-        let provider_opts =
-            build_update_service_worker_options(WorkerQueueSpec::Provider(provider), &config)
-                .expect("provider worker options");
+        let provider_worker_options = build_update_service_worker_options(
+            WorkerQueueSpec::Provider(provider),
+            &worker_config,
+        )
+        .expect("provider worker options");
         assert_eq!(
-            provider_opts.max_task_queue_activities_per_second,
+            provider_worker_options.max_task_queue_activities_per_second,
             Some(expected_policy.queue_rps_limit)
         );
-        let WorkerTuner::TunerHolder(holder) = provider_opts.tuner else {
+        let WorkerTuner::TunerHolder(tuner_holder) = provider_worker_options.tuner else {
             panic!("expected TunerHolder for {provider:?}");
         };
         let expected_slots = expected_policy
@@ -708,11 +722,11 @@ fn provider_worker_policies_wire_fallback_rps_and_browser_activity_caps() {
             .map_or(100, NonZeroUsize::get);
         assert!(
             matches!(
-                holder.activity_task_slot_supplier,
-                SlotSupplier::FixedSize(supplier) if supplier.num_slots == expected_slots
+                tuner_holder.activity_task_slot_supplier,
+                SlotSupplier::FixedSize(slot_supplier) if slot_supplier.num_slots == expected_slots
             ),
             "unexpected activity slot supplier for {provider:?}: {:?}",
-            holder.activity_task_slot_supplier
+            tuner_holder.activity_task_slot_supplier
         );
     }
     for capped_provider in [Provider::Mal, Provider::AnimePlanet, Provider::AniSearch] {
@@ -3680,7 +3694,7 @@ async fn refresh_workflow_records_activity_priority_and_fairness_weight_in_histo
         &[Provider::AniList],
         None,
         |client| async move {
-            let mut recorded = Vec::new();
+            let mut recorded_priorities = Vec::new();
             for (entity_id, trigger, priority) in [
                 (sweep_id, RefreshTrigger::Sweep, None),
                 (user_id, RefreshTrigger::User, NonZeroU32::new(1)),
@@ -3704,39 +3718,47 @@ async fn refresh_workflow_records_activity_priority_and_fairness_weight_in_histo
                         .build(),
                     )
                     .await?;
-                let out: RefreshEntityOutcome = tokio::time::timeout(
+                let refresh_outcome: RefreshEntityOutcome = tokio::time::timeout(
                     TEST_WAIT,
                     handle.get_result(WorkflowGetResultOptions::default()),
                 )
                 .await??;
-                ensure!(out.final_outcome == RefreshOutcome::Succeeded);
+                ensure!(refresh_outcome.final_outcome == RefreshOutcome::Succeeded);
 
-                let events = handle
+                let history_events = handle
                     .fetch_history(WorkflowFetchHistoryOptions::default())
                     .into_events()
                     .await?;
-                let refresh_page_priority = events
+                let refresh_page_priority = history_events
                     .iter()
-                    .find_map(|event| {
+                    .find_map(|history_event| {
                         if let Some(
-                            history_event::Attributes::ActivityTaskScheduledEventAttributes(attrs),
-                        ) = event.attributes.as_ref()
-                            && attrs.task_queue.as_ref().map(|tq| tq.name.as_str())
+                            history_event::Attributes::ActivityTaskScheduledEventAttributes(
+                                scheduled_attributes,
+                            ),
+                        ) = history_event.attributes.as_ref()
+                            && scheduled_attributes
+                                .task_queue
+                                .as_ref()
+                                .map(|task_queue| task_queue.name.as_str())
                                 == Some("provider-anilist")
                         {
-                            attrs.priority.clone()
+                            scheduled_attributes.priority.clone()
                         } else {
                             None
                         }
                     })
                     .expect("provider-anilist ActivityTaskScheduled priority");
-                recorded.push((
+                recorded_priorities.push((
                     refresh_page_priority.priority_key,
                     refresh_page_priority.fairness_key,
                     refresh_page_priority.fairness_weight,
                 ));
             }
-            Ok((recorded[0].clone(), recorded[1].clone()))
+            Ok((
+                recorded_priorities[0].clone(),
+                recorded_priorities[1].clone(),
+            ))
         },
     )
     .await?;
@@ -3823,8 +3845,8 @@ async fn escalated_sweep_work_refresh_does_not_leak_priority_one_to_episode_fano
     )
     .await?;
 
-    let state = fake_ports.state.lock().expect("lock");
-    let episode_batch = state
+    let fake_state = fake_ports.state.lock().expect("lock");
+    let episode_batch = fake_state
         .started_batches
         .iter()
         .find(|batch| batch.created_episode_ids.contains(&created_episode_id))

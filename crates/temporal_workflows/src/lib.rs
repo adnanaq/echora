@@ -196,24 +196,24 @@ impl fmt::Display for WorkerQueueSpec {
 ///
 /// `AniDB` bans on daily volume near 200 requests/day; 150/day paces `provider-anidb` at
 /// roughly one request every 10 minutes (~0.00174 RPS) with headroom against bans.
-pub const DEFAULT_ANIDB_DAILY_BUDGET: NonZeroU32 = non_zero_u32(150);
+pub const DEFAULT_ANIDB_DAILY_BUDGET: NonZeroU32 = require_non_zero_budget(150);
 
 /// Default concurrent `refresh_page` activity cap for browser-crawled and strictly paced providers.
 ///
 /// Caps concurrent activity execution on `provider-mal` and `provider-anime_planet` (Chrome
 /// browser crawlers) and `provider-anisearch` (strictly serialized `PoliteHttpClient` waits)
 /// so slow page fetches cannot exhaust worker memory or pile up behind in-process locks.
-pub const DEFAULT_CAPPED_PROVIDER_ACTIVITY_SLOTS: NonZeroUsize = non_zero_usize(2);
+pub const DEFAULT_CAPPED_PROVIDER_ACTIVITY_SLOTS: NonZeroUsize = require_non_zero_slots(2);
 
-/// Seconds in one day as `f64`, derived from [`SECONDS_PER_DAY`] for daily-budget RPS math.
+/// Seconds in one day as floating-point, derived from [`SECONDS_PER_DAY`] for daily-budget RPS math.
 #[expect(
     clippy::cast_precision_loss,
     reason = "SECONDS_PER_DAY (86_400) fits losslessly in an IEEE-754 f64 significand"
 )]
-const SECONDS_PER_DAY_F64: f64 = SECONDS_PER_DAY as f64;
+const SECONDS_PER_DAY_FOR_RPS: f64 = SECONDS_PER_DAY as f64;
 
 /// Strict single-slot concurrency cap for `provider-anidb` so requests never burst concurrently.
-const ANIDB_ACTIVITY_SLOTS: NonZeroUsize = non_zero_usize(1);
+const ANIDB_ACTIVITY_SLOTS: NonZeroUsize = require_non_zero_slots(1);
 
 /// MAL page fetch pace (`1 req / 3s` across ~4 requests per page after ECHO-138 episode lists).
 const MAL_QUEUE_RPS_LIMIT: f64 = 0.08;
@@ -233,17 +233,17 @@ const KITSU_QUEUE_RPS_LIMIT: f64 = 0.50;
 /// Conservative default page fetch pace for lightweight APIs (`animeschedule`, `syoboi`, future providers).
 const DEFAULT_PROVIDER_QUEUE_RPS_LIMIT: f64 = 1.0;
 
-const fn non_zero_u32(value: u32) -> NonZeroU32 {
-    match NonZeroU32::new(value) {
-        Some(non_zero) => non_zero,
-        None => panic!("expected non-zero u32 constant"),
+const fn require_non_zero_budget(raw_budget: u32) -> NonZeroU32 {
+    match NonZeroU32::new(raw_budget) {
+        Some(daily_budget) => daily_budget,
+        None => panic!("expected non-zero daily budget constant"),
     }
 }
 
-const fn non_zero_usize(value: usize) -> NonZeroUsize {
-    match NonZeroUsize::new(value) {
-        Some(non_zero) => non_zero,
-        None => panic!("expected non-zero usize constant"),
+const fn require_non_zero_slots(raw_slots: usize) -> NonZeroUsize {
+    match NonZeroUsize::new(raw_slots) {
+        Some(slot_cap) => slot_cap,
+        None => panic!("expected non-zero activity slot cap constant"),
     }
 }
 
@@ -275,17 +275,20 @@ pub struct ProviderWorkerPolicy {
 /// use echora_domain::Provider;
 /// use temporal_workflows::{DEFAULT_ANIDB_DAILY_BUDGET, resolve_provider_worker_policy};
 ///
-/// let anidb = resolve_provider_worker_policy(Provider::AniDb, DEFAULT_ANIDB_DAILY_BUDGET);
-/// assert!((anidb.queue_rps_limit * 86_400.0 - 150.0).abs() < 1e-9);
-/// assert_eq!(anidb.rate_limit_reason, "AniDB daily budget: 150 requests/day");
-/// assert_eq!(anidb.max_concurrent_activities, NonZeroUsize::new(1));
+/// let anidb_policy = resolve_provider_worker_policy(Provider::AniDb, DEFAULT_ANIDB_DAILY_BUDGET);
+/// assert!((anidb_policy.queue_rps_limit * 86_400.0 - 150.0).abs() < 1e-9);
+/// assert_eq!(
+///     anidb_policy.rate_limit_reason,
+///     "AniDB daily budget: 150 requests/day"
+/// );
+/// assert_eq!(anidb_policy.max_concurrent_activities, NonZeroUsize::new(1));
 ///
-/// let mal = resolve_provider_worker_policy(Provider::Mal, DEFAULT_ANIDB_DAILY_BUDGET);
-/// assert!((mal.queue_rps_limit - 0.08).abs() < 1e-12);
-/// assert_eq!(mal.max_concurrent_activities, NonZeroUsize::new(2));
+/// let mal_policy = resolve_provider_worker_policy(Provider::Mal, DEFAULT_ANIDB_DAILY_BUDGET);
+/// assert!((mal_policy.queue_rps_limit - 0.08).abs() < 1e-12);
+/// assert_eq!(mal_policy.max_concurrent_activities, NonZeroUsize::new(2));
 ///
-/// let kitsu = resolve_provider_worker_policy(Provider::Kitsu, DEFAULT_ANIDB_DAILY_BUDGET);
-/// assert!(kitsu.max_concurrent_activities.is_none());
+/// let kitsu_policy = resolve_provider_worker_policy(Provider::Kitsu, DEFAULT_ANIDB_DAILY_BUDGET);
+/// assert!(kitsu_policy.max_concurrent_activities.is_none());
 /// ```
 #[must_use]
 pub fn resolve_provider_worker_policy(
@@ -294,7 +297,7 @@ pub fn resolve_provider_worker_policy(
 ) -> ProviderWorkerPolicy {
     match provider {
         Provider::AniDb => ProviderWorkerPolicy {
-            queue_rps_limit: f64::from(anidb_daily_budget.get()) / SECONDS_PER_DAY_F64,
+            queue_rps_limit: f64::from(anidb_daily_budget.get()) / SECONDS_PER_DAY_FOR_RPS,
             rate_limit_reason: Cow::Owned(format!(
                 "AniDB daily budget: {anidb_daily_budget} requests/day"
             )),
@@ -414,8 +417,8 @@ pub fn build_worker_options(
 /// [`RefreshCharacterWorkflow`], and [`UpdateServiceActivities`]. `Provider(provider)`
 /// registers [`ProviderActivities`], sets `max_task_queue_activities_per_second` from
 /// [`resolve_provider_worker_policy`] as a fallback rate limit, and caps activity task slots
-/// on browser-crawled providers. `AgentService` leaves registration empty because
-/// `agent_service` owns that queue. Setting `graceful_shutdown_period` causes the SDK to
+/// on browser-crawled and strictly paced providers. `AgentService` leaves registration empty
+/// because `agent_service` owns that queue. Setting `graceful_shutdown_period` causes the SDK to
 /// cancel in-flight activities after that duration during worker drain.
 ///
 /// # Errors
@@ -503,9 +506,9 @@ fn build_provider_worker_tuner(max_concurrent_activities: Option<NonZeroUsize>) 
                  cannot apply max_concurrent_activities={max_slots}"
             );
         }
-        other => {
+        unexpected_tuner => {
             unreachable!(
-                "WorkerTuner::default() returned unexpected variant {other:?}; \
+                "WorkerTuner::default() returned unexpected variant {unexpected_tuner:?}; \
                  cannot apply max_concurrent_activities={max_slots}"
             );
         }

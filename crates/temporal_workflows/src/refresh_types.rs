@@ -386,7 +386,10 @@ impl RefreshTrigger {
     /// escalating an in-flight `Sweep` or `Seed` work refresh to priority `1` cannot launch
     /// hundreds of child episode refreshes at priority `1` and starve interactive opens.
     #[must_use]
-    pub const fn child_fanout_priority(self, current: Option<NonZeroU32>) -> Option<NonZeroU32> {
+    pub const fn child_fanout_priority(
+        self,
+        current_priority: Option<NonZeroU32>,
+    ) -> Option<NonZeroU32> {
         match self {
             Self::User => None,
             Self::Episode
@@ -394,11 +397,11 @@ impl RefreshTrigger {
             | Self::Fanout
             | Self::Sweep
             | Self::Seed
-            | Self::Remerge => match current {
+            | Self::Remerge => match current_priority {
                 Some(priority_key) => {
-                    let min_key = self.default_priority_key();
-                    if priority_key.get() < min_key {
-                        NonZeroU32::new(min_key)
+                    let default_priority_key = self.default_priority_key();
+                    if priority_key.get() < default_priority_key {
+                        NonZeroU32::new(default_priority_key)
                     } else {
                         Some(priority_key)
                     }
