@@ -7,6 +7,8 @@ on:
       - "crates/postgres_db/migrations/**"
       - "scripts/check_postgres_schema.py"
       - "tests/scripts/test_check_postgres_schema.py"
+      - "pyproject.toml"
+      - "uv.lock"
       - ".github/workflows/postgres-schema-check.yml"
   push:
     branches: ["main"]
@@ -15,6 +17,8 @@ on:
       - "crates/postgres_db/migrations/**"
       - "scripts/check_postgres_schema.py"
       - "tests/scripts/test_check_postgres_schema.py"
+      - "pyproject.toml"
+      - "uv.lock"
       - ".github/workflows/postgres-schema-check.yml"
 
 jobs:
@@ -31,4 +35,4 @@ jobs:
         uses: astral-sh/setup-uv@v5
 
       - name: Check lookup tables and stored field names match anime.py
-        run: PYTHONPATH=libs/common/src uv run python scripts/check_postgres_schema.py
+        run: PYTHONPATH=libs/common/src uv run --locked --only-group model-checks python scripts/check_postgres_schema.py

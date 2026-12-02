@@ -12,10 +12,8 @@ use tracing::Level;
 use url::Url;
 use uuid::Uuid;
 
-use crate::anime::{
-    FieldCorrectionRecord, LoadedSourcePage, decompress_body, insert_catalogue_outbox_event,
-    insert_outbox_row, to_proto_timestamp,
-};
+use crate::anime::{FieldCorrectionRecord, LoadedSourcePage, decompress_body, to_proto_timestamp};
+use crate::outbox::{insert_catalogue_outbox_event, insert_outbox_row};
 use crate::provider_page::{record_page_sources, record_referenced_page_sources};
 use crate::{Error, PageResponse, PageSource};
 use crate::{begin_read_snapshot, read_transaction_time};

@@ -33,7 +33,7 @@ The catalogue database is owned by one service, the **PostgreSQL Service**, writ
   - ~~Characters, with their pages and merged records. (ECHO-104)~~
 - **Writes events through an outbox.** See [[event_driven_architecture|Event-Driven Architecture]].
   - ~~A change and its outbox row commit in one transaction. (ECHO-98)~~
-  - A relay task in the same process publishes the rows to NATS. (ECHO-106)
+  - ~~A relay task in the same process publishes the rows to NATS, and parked rows raise an alert. (ECHO-106)~~
 - ~~**Answers reads** for the vector service, the backend and the update service's sweep. (ECHO-108)~~
 
 ## What the Service Does Not Do
@@ -91,7 +91,7 @@ Nodes, edges, provenance, franchises and the SQL for each read are in [[Database
 | ~~Database access and migrations~~ | ~~`sqlx` (Postgres, compile-time checked queries, `sqlx migrate`) (ECHO-93)~~ |
 | ~~gRPC server and generated code~~ | ~~`tonic` and `prost` (ECHO-97)~~ |
 | ~~Async runtime~~ | ~~`tokio` (ECHO-87)~~ |
-| ~~NATS~~ | ~~`async-nats`, through the shared `event_bus` crate (ECHO-90)~~; the relay publishes with it (ECHO-106) |
+| ~~NATS~~ | ~~`async-nats`, through the shared `event_bus` crate (ECHO-90)~~; ~~the relay publishes with it (ECHO-106)~~ |
 | ~~Errors in libraries~~ | ~~Error structs with a private kind, `is_…` methods such as `is_version_conflict()`, and `From` conversions so `?` works (ECHO-87)~~ |
 | ~~Errors in apps~~ | ~~`anyhow`, and `postgres_service` turns library errors into gRPC statuses in one function (ECHO-97)~~ |
 | ~~Logs and traces~~ | ~~`tracing` with named events (`outbox.publish.failed`) and message templates, exported through OpenTelemetry like the other services (ECHO-87)~~ |
@@ -118,9 +118,10 @@ echora/
     ├── event_bus/                   # NATS subjects, stream definitions and connecting, shared by every service (ECHO-90)
     ├── postgres_db/                 # all SQL: pages, works, episodes, characters, corrections, approvals (ECHO-93)
     │   ├── migrations/              # sqlx migrations, the only schema source (ECHO-93)
-    │   └── src/outbox.rs            # relay task that publishes outbox rows to NATS (ECHO-106)
+    │   └── src/outbox.rs            # ~~writes outbox rows, and claims, marks and parks them for the relay (ECHO-106)~~
     ├── temporal_workflows/          # ~~workflows and activities, see Update Service (ECHO-95)~~
     ├── postgres_service/            # main.rs and gRPC handlers over postgres_db (ECHO-87)
+    │   └── src/outbox_relay.rs      # ~~relay task that publishes outbox rows to NATS, restarted if it exits (ECHO-106)~~
     └── update_service/              # ~~main.rs: Temporal worker running temporal_workflows (ECHO-95)~~
 ```
 
@@ -157,7 +158,7 @@ Restore PostgreSQL first, then start the services, then run the vector compariso
 
 After a restore to an earlier moment, Qdrant may hold versions newer than PostgreSQL. The comparison job repairs every point whose version differs, not only older ones. (ECHO-121)
 
-Outbox IDs are UUIDv7, so rows written after a restore never reuse an ID that NATS's deduplication would drop. (ECHO-106)
+~~Outbox IDs are UUIDv7, so rows written after a restore never reuse an ID that NATS's deduplication would drop. (ECHO-106)~~
 
 ## Database Layout
 

@@ -598,6 +598,11 @@ dev = [
     { name = "ty" },
     { name = "types-requests" },
 ]
+model-checks = [
+    { name = "grpcio-tools" },
+    { name = "langcodes", extra = ["data"] },
+    { name = "pydantic" },
+]
 
 [package.metadata]
 requires-dist = [
@@ -664,6 +669,11 @@ dev = [
     { name = "scikit-learn-stubs", specifier = ">=0.0.3" },
     { name = "ty", specifier = ">=0.0.84" },
     { name = "types-requests", specifier = ">=2.33.0.20260906" },
+]
+model-checks = [
+    { name = "grpcio-tools" },
+    { name = "langcodes", extras = ["data"] },
+    { name = "pydantic" },
 ]
 
 [[package]]

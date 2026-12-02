@@ -27,7 +27,8 @@ The messages are generated from `protos/events/v1/events.proto` in `echora_proto
 | `NOTIFICATION_EVENTS` | `notification.>` | File | 3 days | Duplicate window 1 hour, per-message TTL allowed |
 
 - **The code is the only source of the settings.** Every setup sends each stream's full definition, so a setting changed by hand on the server is put back at the next setup. The replica count is part of the definition and comes from the service's `NATS_STREAM_REPLICAS` setting: 1 for a single server, 3 for the production cluster. The stream functions take it as a `StreamReplicas`, which can only hold a count JetStream allows (1 to 5), so a caller that skips the setting cannot send JetStream a count out of range.
-- **Duplicate window.** The outbox relay sends a row again only after its 30-second claim runs out, so 10 minutes covers a relay restart. JetStream keeps every message ID of the window in memory, so a longer window costs memory during a seed load for no gain.
+- **Duplicate window.** The outbox relay sends a row again only after its 30-second claim runs out, so 10 minutes covers a relay restart. JetStream keeps every message ID of the window in memory, so a longer window costs memory during a seed load for no gain. The relay's tests check that every window outlasts its claim.
+- **Publishing.** `EventStream::for_subject` names the stream that holds a subject, and `None` for a subject this crate does not define, so a publisher can set `Nats-Expected-Stream` and catch a misspelled subject before sending it. `EventStream::duplicate_window` and `EventStream::message_ttl` give the stream's settings, and only `NOTIFICATION_EVENTS` has a message TTL, 24 hours, which JetStream refuses on the other streams.
 - **Dead letters.** JetStream has no dead-letter queue of its own. It sends an advisory when a consumer gives up on a message or terminates it, and `ANIME_DLQ` keeps those advisories longer than `ANIME_EVENTS` keeps the messages they name.
 - **Settings JetStream refuses.** A stored stream with another storage type cannot be updated. `StreamSetupError::is_refused` tells this apart from a timeout, the failure is logged as an error naming the stream, and the stream must be deleted by hand. The `NatsEventStreamMissing` alert fires while a stream stays missing.
 
@@ -47,7 +48,7 @@ Connecting, stream setup and the replica count fail in different ways, so each h
 
 ## Tests
 
-The integration tests need a NATS server with JetStream in `NATS_TEST_URL`. They delete and recreate the three streams, so they must not use the dev NATS. They use `delete_streams`, which the `test-util` feature provides to this and other crates' tests:
+The integration tests need a NATS server with JetStream in `NATS_TEST_URL`. They delete and recreate the three streams, so they must not use the dev NATS. They use `delete_streams` and `read_nats_test_url`, which the `test-util` feature provides to this and other crates' tests:
 
 ```bash
 docker run -d --rm --name echora-nats-test -p 127.0.0.1:4223:4222 nats:2.15.3-alpine -js

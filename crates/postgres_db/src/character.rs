@@ -19,11 +19,10 @@ use sqlx::{PgPool, Postgres, Transaction};
 use tracing::Level;
 use uuid::Uuid;
 
-use crate::anime::{
-    FieldCorrectionRecord, LoadedSourcePage, decompress_body, insert_catalogue_outbox_event,
-};
+use crate::anime::{FieldCorrectionRecord, LoadedSourcePage, decompress_body};
 use crate::anime_relations::{SourceMaterialXrefInput, lock_anime_pages_shared};
 use crate::begin_read_snapshot;
+use crate::outbox::insert_catalogue_outbox_event;
 use crate::provider_page::{
     NamedPageDetails, collect_named_page_details, record_page_sources,
     record_referenced_page_sources,

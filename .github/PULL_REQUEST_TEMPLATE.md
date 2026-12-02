@@ -46,9 +46,26 @@ N/A
 
 ## Checklist
 
+<!-- Tick the groups that apply to what this PR changes. -->
+
 - [ ] Code follows conventional commit format
-- [ ] Type checks pass (`uv run mypy --strict src/`)
+- [ ] Documentation updated (if needed)
+
+Python:
+
+- [ ] Type checks pass (`uv run ty check scripts/ libs/ apps/`)
 - [ ] Code formatted with ruff (`uv run ruff format --check .`)
 - [ ] Linting passes (`uv run ruff check .`)
-- [ ] Tests pass (`uv run pytest`)
-- [ ] Documentation updated (if needed)
+- [ ] Tests pass (`./pants test ::`)
+
+Rust:
+
+- [ ] Code formatted (`cargo fmt --all -- --check`)
+- [ ] Clippy passes (`SQLX_OFFLINE=true cargo clippy --workspace --all-targets -- -D warnings`)
+- [ ] Tests pass with coverage of at least 99% (`cargo llvm-cov --workspace`, then `cargo llvm-cov report --fail-under-lines 99`, with `DATABASE_URL` and `NATS_TEST_URL` set)
+- [ ] Doc tests pass (`SQLX_OFFLINE=true cargo test --workspace --doc`)
+- [ ] Query data updated after any SQL change (`cargo sqlx prepare --workspace -- --all-targets`)
+
+Observability:
+
+- [ ] Alert rules checked and tested after any rule change (see `docs/observability.md`, Smoke Checks)

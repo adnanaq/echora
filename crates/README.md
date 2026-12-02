@@ -78,7 +78,7 @@ cargo sqlx prepare --workspace --check -- --all-targets
 
 ## Coverage
 
-Coverage uses `cargo-llvm-cov`, which needs the `llvm-tools-preview` component of rustup. It also counts the `postgres_service` binary that the server tests start. The arguments of a `tracing::event!` call show as uncovered even when the event runs, so those lines are expected in the report. Doc tests are not counted, since their coverage needs a nightly compiler.
+Coverage uses `cargo-llvm-cov`, which needs the `llvm-tools-preview` component of rustup. It also counts the `postgres_service` binary that the server tests start. The arguments of a `tracing::event!` call show as uncovered even when the event runs, so those lines are expected in the report. Doc tests are not counted, since their coverage needs a nightly compiler. CI runs the tests after `source <(cargo llvm-cov show-env --sh)`, so one `cargo test --workspace` runs the unit, integration and doc tests on a single build, and `Swatinem/rust-cache` keeps the dependencies' builds between runs, failed ones included.
 
 ```bash
 # Run the tests and list every uncovered line

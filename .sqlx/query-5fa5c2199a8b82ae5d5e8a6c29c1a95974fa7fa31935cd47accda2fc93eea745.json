@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT coalesce(claimed_until > now(), false) AS \"is_claimed!\",\n               published_at IS NOT NULL AS \"is_published!\",\n               parked_at IS NOT NULL AS \"is_parked!\",\n               publish_failures\n        FROM outbox\n        WHERE id = $1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "is_claimed!",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 1,
+        "name": "is_published!",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 2,
+        "name": "is_parked!",
+        "type_info": "Bool"
+      },
+      {
+        "ordinal": 3,
+        "name": "publish_failures",
+        "type_info": "Int4"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      false
+    ]
+  },
+  "hash": "5fa5c2199a8b82ae5d5e8a6c29c1a95974fa7fa31935cd47accda2fc93eea745"
+}

@@ -52,11 +52,37 @@ The server also answers `grpc.health.v1.Health`.
 
 Methods that carry page bodies accept and send messages up to 64 MB, compressed with gzip. Only a larger message gets `RESOURCE_EXHAUSTED`. The largest message seen is recorded as the `postgres_service.grpc.max_message_bytes` metric.
 
+## Outbox Relay
+
+`src/outbox_relay.rs` publishes the outbox rows the saves write to NATS JetStream, in a background task started at startup. It never holds a database transaction open while NATS answers:
+
+1. **Claim.** Up to 100 unpublished rows are claimed for 30 seconds in one statement (`claim_outbox_rows`). Several relays can run at once without taking the same row.
+2. **Publish.** Every claimed row is sent, then the relay waits for JetStream to answer them all together.
+3. **Mark.** Confirmed rows are marked published in one statement, whatever happened to the rest of the batch.
+
+Each message carries the row ID as `Nats-Msg-Id`, so JetStream drops a row published twice, and the stream `EventStream::for_subject` names for its subject as `Nats-Expected-Stream`. A notification also carries the 24-hour `Nats-TTL` of `NOTIFICATION_EVENTS`, and a row with a stored `traceparent` sends it as a header.
+
+A row NATS did not confirm is handled by why:
+
+- **NATS unavailable** (a timeout, a lost connection, too many unconfirmed publishes, or no stream yet for a known subject after a NATS restart). The row's claim is released and it is sent again after the 5-second pause. It does not count as a failure, so an outage never parks rows.
+- **Row refused** (JetStream refused it, it is larger than the server accepts, or no stream holds its subject). Its `publish_failures` goes up and it is tried again when its claim runs out. After 10 refusals it is parked.
+
+Parked rows stay in the table until someone fixes the cause and clears `parked_at` and `publish_failures`. Each is logged as an error and counted in `outbox.relay.rows_parked` (`outbox_relay_rows_parked_total` in Prometheus), which the relay records as 0 when it starts so the `OutboxRowParked` alert sees the first park after a restart.
+
+The relay runs under `supervise_outbox_relay`, which starts it again 5 seconds after it exits, panic included. When the service stops, the relay stops wherever it is. A row published but not yet marked is claimed again after its claim and dropped by JetStream as a duplicate.
+
+| Log event | Level | When |
+| --- | --- | --- |
+| `outbox.publish.failed` | Warning | A row was refused, with the reason JetStream or the relay gave |
+| `outbox.relay.failed` | Warning | A batch failed: a database statement, or NATS unavailable for some rows, with how many and the first failure |
+| `outbox.row.parked` | Error | A row reached 10 refusals and was parked |
+| `outbox.relay.restarted` | Error | The relay task exited or panicked, and restarts after 5 seconds |
+
 ## Configuration
 
 `DATABASE_URL` is required. The service also reads the shared settings described in [`common`](../common/README.md), such as `POSTGRES_SERVICE_HOST`, `POSTGRES_SERVICE_PORT`, `NATS_URL`, `LOG_LEVEL` and the `OTEL_*` switches.
 
-At startup the service connects to NATS through [`event_bus`](../event_bus/README.md) and keeps that connection for its whole run. After every successful connect it sets up the `ANIME_EVENTS`, `ANIME_DLQ` and `NOTIFICATION_EVENTS` streams with `NATS_STREAM_REPLICAS` copies, retrying every 5 seconds until JetStream accepts them, so reads and saves never wait for NATS and a NATS restart gets its streams back. A malformed or blank `NATS_URL`, or a replica count outside 1 to 5, stops the service at startup.
+At startup the service connects to NATS through [`event_bus`](../event_bus/README.md) and keeps that connection for its whole run. After every successful connect it sets up the `ANIME_EVENTS`, `ANIME_DLQ` and `NOTIFICATION_EVENTS` streams with `NATS_STREAM_REPLICAS` copies, retrying every 5 seconds until JetStream accepts them, so reads and saves never wait for NATS and a NATS restart gets its streams back. Saved events wait in the outbox until the relay can publish them. A malformed or blank `NATS_URL`, or a replica count outside 1 to 5, stops the service at startup.
 
 `DEAD_PAGE_REVIEW_<PROVIDER>`, such as `DEAD_PAGE_REVIEW_MAL`, turns off the review of missing pages for one provider when set to `0`, `false` or `no`. That provider's pages are then marked dead directly after two "not found" answers a day apart. Review is on for every provider by default.
 
@@ -93,14 +119,15 @@ Pants builds the production image:
 - `src/anime_mapping.rs`, `src/anime_relations_mapping.rs`, `src/anime_schedule_and_stats_mapping.rs`, `src/episode_mapping.rs` and `src/character_mapping.rs` turn proto messages into `postgres_db` inputs.
 - `src/read_mapping.rs` turns stored entities back into proto messages for the reads.
 - `src/lookup_text.rs` holds the lookup text stored for each proto enum value, used by saves and reads.
+- `src/outbox_relay.rs` publishes the outbox rows to NATS and restarts itself if it exits.
 - `tests/server.rs` starts the built binary and checks how it starts and stops.
 
 ## Tests
 
-The handler tests call each method against a fresh database. The server tests need `DATABASE_URL` too.
+The handler tests call each method against a fresh database. The server tests need `DATABASE_URL` too. The relay tests and the server tests also need a NATS server with JetStream in `NATS_TEST_URL`, apart from the dev NATS, since the server tests delete the streams (see [`event_bus`](../event_bus/README.md#tests)).
 
 ```bash
-cargo test -p postgres_service
+NATS_TEST_URL=nats://127.0.0.1:4223 cargo test -p postgres_service
 cargo clippy -p postgres_service --all-targets -- -D warnings
 ```
 

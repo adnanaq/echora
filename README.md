@@ -249,6 +249,8 @@ curl "http://localhost:8222/healthz?js-enabled-only=true"
 docker exec echora-dev-nats-box nats stream ls
 ```
 
+The `Messages` column of `ANIME_EVENTS` grows as the outbox relay publishes the events saves wrote. A row the relay cannot publish is parked and raises the `OutboxRowParked` alert, and `crates/postgres_service/README.md` explains how to send it again.
+
 ```bash
 docker compose -f docker/docker-compose.dev.yml ps       # health status
 docker compose -f docker/docker-compose.dev.yml logs -f vector-service
@@ -349,8 +351,8 @@ The canonical model in `libs/common/src/common/models/anime.py` is the one sourc
   - every stored field of `Anime`, `Episode` and `Character` has the table or column the naming rule in `docs/architecture/Database Schema.md` (Naming Rule) gives it. Fields the rule cannot derive, or that are not stored yet, are listed with their reason in the script's `FIELD_EXCEPTIONS`.
 
 ```bash
-PYTHONPATH=libs/common/src uv run python scripts/check_anime_model_proto_contract.py
-PYTHONPATH=libs/common/src uv run python scripts/check_postgres_schema.py
+PYTHONPATH=libs/common/src uv run --only-group model-checks python scripts/check_anime_model_proto_contract.py
+PYTHONPATH=libs/common/src uv run --only-group model-checks python scripts/check_postgres_schema.py
 ```
 
 `.github/workflows/postgres-schema-check.yml` runs the schema check whenever the model, the migrations or the script change.
@@ -517,7 +519,7 @@ uv run python script.py
   - `apps/vector_service` (gRPC on `:8001`)
   - `apps/enrichment_service` (gRPC on `:8002`)
   - `apps/review_page` (HTTP on `127.0.0.1:8003`)
-  - `crates/postgres_service` (gRPC on `:8004`; sets up the NATS JetStream streams at startup)
+  - `crates/postgres_service` (gRPC on `:8004`; sets up the NATS JetStream streams at startup, and its outbox relay publishes saved events to them)
   - `crates/event_bus` (NATS JetStream subjects, stream definitions and connecting, shared by the services)
   - `crates/temporal_workflows` (Temporal workflow and activity definitions: `RefreshAnimeWorkflow`, `RefreshEpisodeWorkflow`, `RefreshCharacterWorkflow`)
   - `crates/update_service` (Temporal Rust worker process with provider queue rate limits via `configure-queues`, fallback RPS/browser activity caps, priority/fairness weights, and split-ready fetch/merge `enrichment_service` routing)

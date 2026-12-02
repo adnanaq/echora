@@ -57,16 +57,13 @@ jobs:
         with:
           tool: cargo-llvm-cov
 
-      - name: Cache Cargo registry and target
-        uses: actions/cache@v5
+      # Caches the registry and the dependencies' build artifacts, keyed on the toolchain, the
+      # Cargo files and the Rust environment, so it comes after the toolchain is installed.
+      # cache-on-failure saves it even when a later step fails, which actions/cache does not.
+      - name: Cache Cargo registry and dependency builds
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
+          cache-on-failure: true
 
       # A service container cannot pass the -js flag JetStream needs, so NATS starts here.
       - name: Start NATS with JetStream
@@ -82,26 +79,27 @@ jobs:
           SQLX_OFFLINE: "true"
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      # cargo-llvm-cov runs every test except doc tests, whose coverage needs nightly.
-      # Cleaning first keeps coverage data from a cached earlier run out of the report.
+      # show-env makes plain cargo commands build the workspace crates with coverage into
+      # target/, so one cargo test runs the unit, integration and doc tests on a single build.
+      # Doc tests run but are not counted, since their coverage needs nightly. Cleaning first
+      # keeps coverage data from a cached earlier run out of the report.
       - name: Run tests against PostgreSQL 18 with coverage
         env:
           SQLX_OFFLINE: "true"
           DATABASE_URL: postgres://echora:echora_ci_password@localhost:5432/echora
           NATS_TEST_URL: nats://localhost:4222
         run: |
+          source <(cargo llvm-cov show-env --sh)
           cargo llvm-cov clean --workspace
-          cargo llvm-cov --workspace --locked --no-report
-
-      - name: Run doc tests
-        env:
-          SQLX_OFFLINE: "true"
-        run: cargo test --workspace --doc --locked
+          cargo test --workspace --locked
 
       # The only lines left uncovered are the arguments of tracing events, which
       # llvm-cov reports as uncovered even when the event runs.
+      # The tests wrote their coverage data where show-env pointed them, so the report reads
+      # it through the same environment.
       - name: Check coverage and write the report
         run: |
+          source <(cargo llvm-cov show-env --sh)
           cargo llvm-cov report --lcov --output-path lcov.info --fail-under-lines 99
           {
             echo '### Rust coverage'

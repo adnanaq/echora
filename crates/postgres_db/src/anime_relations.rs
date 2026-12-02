@@ -434,7 +434,7 @@ async fn notify_anime_relating_to_page(
     let mut relating_anime_ids = Vec::with_capacity(relating_anime_rows.len());
     for relating_anime_row in relating_anime_rows {
         if relating_anime_row.is_merged {
-            crate::anime::insert_catalogue_outbox_event(
+            crate::outbox::insert_catalogue_outbox_event(
                 tx,
                 catalogue_subject(EntityType::Anime, CatalogueChange::Updated),
                 relating_anime_row.id,

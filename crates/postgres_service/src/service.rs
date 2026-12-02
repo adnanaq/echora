@@ -99,7 +99,7 @@ impl PostgresGrpcService {
     /// "not found" answers a day apart reach the threshold.
     #[must_use]
     pub fn new(pool: PgPool, providers_without_review: HashSet<Provider>) -> Self {
-        let meter = global::meter("postgres-service");
+        let meter = global::meter(crate::SERVICE_NAME);
         let max_message_gauge = meter
             .u64_gauge("postgres_service.grpc.max_message_bytes")
             .with_description("Largest encoded gRPC message carrying page bodies, in bytes")
@@ -754,7 +754,7 @@ fn build_due_entities(records: Vec<postgres_db::DueEntityRecord>) -> Vec<ProtoDu
 fn extract_traceparent<T>(request: &Request<T>) -> Option<String> {
     request
         .metadata()
-        .get("traceparent")
+        .get(crate::TRACEPARENT_HEADER)
         .and_then(|val| val.to_str().ok())
         .map(str::to_owned)
 }
@@ -1405,9 +1405,10 @@ mod tests {
         let (_, episode_id) = create_listed_episode(&service, &pool).await;
         let traceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
         let mut episode_save = Request::new(build_episode_save_request(episode_id, 1_600_000_000));
-        episode_save
-            .metadata_mut()
-            .insert("traceparent", MetadataValue::from_static(traceparent));
+        episode_save.metadata_mut().insert(
+            crate::TRACEPARENT_HEADER,
+            MetadataValue::from_static(traceparent),
+        );
 
         let save_response = service
             .save_episode(episode_save)
@@ -1516,9 +1517,10 @@ mod tests {
         let character_id = insert_character_with_page(&pool, "40").await;
         let traceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
         let mut character_save = Request::new(build_character_save_request(character_id));
-        character_save
-            .metadata_mut()
-            .insert("traceparent", MetadataValue::from_static(traceparent));
+        character_save.metadata_mut().insert(
+            crate::TRACEPARENT_HEADER,
+            MetadataValue::from_static(traceparent),
+        );
 
         let save_response = service
             .save_character(character_save)

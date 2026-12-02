@@ -15,7 +15,7 @@ use async_nats::jetstream::message::PublishMessage;
 use async_nats::jetstream::{self, AckKind, stream};
 use event_bus::{
     EventBus, EventStream, NOTIFICATION_SUBJECTS, StreamReplicas, catalogue_subjects,
-    delete_streams, ensure_streams, ensure_streams_until_ready,
+    delete_streams, ensure_streams, ensure_streams_until_ready, read_nats_test_url,
 };
 use futures::StreamExt as _;
 use tokio::sync::{Mutex, MutexGuard};
@@ -30,11 +30,6 @@ const BACKGROUND_WAIT: Duration = Duration::from_secs(15);
 /// Pause between checks while waiting on NATS.
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
-fn read_nats_test_url() -> String {
-    std::env::var("NATS_TEST_URL")
-        .expect("NATS_TEST_URL is set to a NATS server with JetStream for the tests")
-}
-
 /// Returns a connection to the test server with none of the three streams in it.
 async fn connect_to_empty_server() -> (EventBus, MutexGuard<'static, ()>) {
     let stream_guard = STREAM_LOCK.lock().await;
@@ -44,6 +39,7 @@ async fn connect_to_empty_server() -> (EventBus, MutexGuard<'static, ()>) {
     delete_streams(event_bus.jetstream())
         .await
         .expect("delete the streams left by an earlier test");
+    assert!(event_bus.is_connected());
     (event_bus, stream_guard)
 }
 
@@ -299,27 +295,35 @@ async fn publish_every_event_subject_lands_in_its_stream() {
         let publish_ack = publish_with(
             jetstream,
             subject,
-            PublishMessage::build().expected_stream("ANIME_EVENTS"),
+            PublishMessage::build().expected_stream(EventStream::AnimeEvents.name()),
         )
         .await
         .expect("catalogue subject is held by ANIME_EVENTS");
-        assert_eq!(publish_ack.stream, "ANIME_EVENTS", "{subject}");
+        assert_eq!(
+            publish_ack.stream,
+            EventStream::AnimeEvents.name(),
+            "{subject}"
+        );
     }
     for subject in NOTIFICATION_SUBJECTS {
         let publish_ack = publish_with(
             jetstream,
             subject,
-            PublishMessage::build().expected_stream("NOTIFICATION_EVENTS"),
+            PublishMessage::build().expected_stream(EventStream::NotificationEvents.name()),
         )
         .await
         .expect("notification subject is held by NOTIFICATION_EVENTS");
-        assert_eq!(publish_ack.stream, "NOTIFICATION_EVENTS", "{subject}");
+        assert_eq!(
+            publish_ack.stream,
+            EventStream::NotificationEvents.name(),
+            "{subject}"
+        );
     }
 
     let wrong_stream = publish_with(
         jetstream,
         "anime.created",
-        PublishMessage::build().expected_stream("NOTIFICATION_EVENTS"),
+        PublishMessage::build().expected_stream(EventStream::NotificationEvents.name()),
     )
     .await;
     assert!(

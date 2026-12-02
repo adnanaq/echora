@@ -33,6 +33,7 @@ A migration that builds an index with `CREATE INDEX CONCURRENTLY` starts with `-
 | `mark_episode_aired` | Write the aired notification once, after the episode's air time has passed |
 | `load_character`, `save_character` | The same for a character; its save stores the works it appears in by each work's page, with their graph edges |
 | `list_character_anime` | List the stored works a character appears in, with the strongest role its pages give in each |
+| `claim_outbox_rows`, `mark_outbox_rows_published`, `record_outbox_publish_failures`, `release_outbox_claims` | The outbox relay's statements: claim a batch of due rows, mark the confirmed ones, count refusals and park a row at the limit, and hand back rows NATS was unavailable for |
 | `delete_episode` | Remove an episode, its page links and its graph edges, and send `episode.deleted` |
 | `compute_responses_hash` | Hash a page's responses the way `record_page_observation` compares them |
 | `list_entity_pages`, `record_refresh` | List an entity's linked pages with fetch metadata, and record refresh outcomes onto `next_refresh_at` |
@@ -70,7 +71,7 @@ When `RUST_BACKTRACE` is set, the error also captures a backtrace and prints it 
 
 ## Features
 
-- `test-util` adds `Error::unique_violation` and `Error::foreign_key_violation`, so other crates' tests can build those errors. It is never turned on outside tests.
+- `test-util` adds `Error::unique_violation` and `Error::foreign_key_violation`, so other crates' tests can build those errors, and `insert_test_outbox_row` and `read_outbox_row_state`, which the outbox tests here and the relay's tests in `postgres_service` share. It is never turned on outside tests.
 
 ## Tests
 
@@ -82,6 +83,7 @@ Unit tests sit beside the code they test. Integration tests are in `tests/`, one
 ```bash
 cargo test -p postgres_db
 cargo test -p postgres_db --test provider_page
+cargo test -p postgres_db --test outbox
 cargo clippy -p postgres_db --all-targets -- -D warnings
 cargo sqlx prepare --workspace -- --all-targets
 ```
