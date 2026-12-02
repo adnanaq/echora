@@ -29,7 +29,7 @@ A migration that builds an index with `CREATE INDEX CONCURRENTLY` starts with `-
 | `record_page_observation` | Store one fetch of a provider page: a success, the provider's "not found", or a failure |
 | `load_anime`, `save_anime` | Read a work's pages, corrections, known episodes and version; save its merged record |
 | `find_entities_by_pages` | Batch-lookup undeleted anime, episode and character owners of provider pages with their roles and current versions |
-| `create_anime`, `relink_pages`, `delete_anime` | Create unmerged works with caller-assigned IDs and page links, move or promote source and partial-source pages between works, and soft-delete works while updating graph edges, versions and outbox events |
+| `create_anime`, `relink_pages`, `delete_anime` | Create unmerged works with caller-assigned UUIDv7 IDs and page links, move or promote source and partial-source pages between works, and soft-delete works (along with undeleted child episodes and their page links) while updating graph edges, versions and outbox events |
 | `link_anime_source_page` | Link a page to a work as its source, and tell the works whose relations, and the characters whose appearances, now reach it |
 | `load_episode`, `save_episode` | The same for an episode |
 | `mark_episode_aired` | Write the aired notification once, after the episode's air time has passed |

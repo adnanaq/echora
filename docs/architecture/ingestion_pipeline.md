@@ -112,7 +112,7 @@ The load runs in two passes, so the order of lines in the file cannot change the
    Each line is decided this way:
    - **Every source page belongs to one stored work** → that work. Partial-source pages the line adds are linked to it. (ECHO-120)
    - **No source page is stored** → a new work, with a UUIDv7 and its page links. (ECHO-120)
-   - **Source pages belong to different stored works, or a stored page moved** → a move to the work seed cleaning placed it in. A work left with no source page by the moves was merged into another, and is deleted with `merged_into_anime_id` and the version from the plan. (ECHO-120)
+   - **Source pages belong to different stored works, or a stored page moved** → a move to the work seed cleaning placed it in. A work left with no source page by the moves was merged into another, and is deleted with `merged_into_anime_id` and its post-relink version (`plan_version + 1` per `RelinkPages` batch that moved a page off it, or re-read after `RelinkPages`, since `RelinkPages` bumps every work that loses a page). (ECHO-120)
    - **A page the line no longer lists** stays with its work. (ECHO-120)
 2. **Apply, in a fixed order.** The workflow applies the plan in the order below, so no page is ever linked as a source of two works at once. (ECHO-120)
    - ~~`CreateAnime` creates the new works with `merged_at` empty, their pages linked before they are fetched, hidden from reads until their first merge. (ECHO-107)~~
