@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail, ensure};
 use support::{complete_refresh_workflow, find_free_port, start_mock_grpc_server};
-use temporal_workflows::DEFAULT_TEMPORAL_NAMESPACE;
 use temporal_workflows::testing::start_local_environment;
+use temporal_workflows::{DEFAULT_TEMPORAL_NAMESPACE, SECONDS_PER_DAY};
 use temporalio_client::tonic::Request;
 use temporalio_common::protos::temporal::api::enums::v1::TaskQueueType;
 use temporalio_common::protos::temporal::api::taskqueue::v1::TaskQueue;
@@ -67,7 +67,7 @@ fn start_update_service_process(
         .env_clear()
         .env("TEMPORAL_CONFIG_FILE", missing_config_file)
         .env("OTEL_ENABLED", "false")
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Ok(profile_file) = std::env::var("LLVM_PROFILE_FILE") {
         command.env("LLVM_PROFILE_FILE", profile_file);
@@ -92,6 +92,14 @@ async fn wait_for_exit(worker: &mut Child) -> anyhow::Result<ExitStatus> {
         }
         tokio::time::sleep(POLL_INTERVAL).await;
     }
+}
+
+fn read_stdout(worker: &mut Child) -> anyhow::Result<String> {
+    let mut stdout_text = String::new();
+    if let Some(mut stdout) = worker.stdout.take() {
+        std::io::Read::read_to_string(&mut stdout, &mut stdout_text)?;
+    }
+    Ok(stdout_text)
 }
 
 fn read_stderr(worker: &mut Child) -> anyhow::Result<String> {
@@ -170,6 +178,9 @@ async fn update_service_configure_queues_subcommand_applies_limits_and_exits_zer
         &[
             ("TEMPORAL_ADDRESS", address.as_str()),
             ("ANIDB_DAILY_BUDGET", "180"),
+            // Worker-only settings must not break configure-queues.
+            ("WORKER_VERSIONING_ENABLED", "true"),
+            ("POSTGRES_SERVICE_ADDRESS", "ftp://invalid/path"),
         ],
     )?;
     let exit_status = wait_for_exit(&mut process.child).await?;
@@ -203,15 +214,35 @@ async fn update_service_configure_queues_subcommand_applies_limits_and_exits_zer
         .context("DescribeTaskQueue must report provider-anidb rate limit")?;
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "comparing against Temporal RateLimit f32 proto"
+        clippy::cast_precision_loss,
+        reason = "comparing against Temporal RateLimit f32 proto using SECONDS_PER_DAY"
     )]
-    let expected_rps = (180.0_f64 / 86_400.0_f64) as f32;
+    let expected_rps = (180.0_f64 / (SECONDS_PER_DAY as f64)) as f32;
     ensure!(
         (stored_rps - expected_rps).abs() < 1e-6,
         "provider-anidb stored {stored_rps}, expected {expected_rps}"
     );
 
     environment.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn update_service_help_flag_prints_usage_and_exits_zero() -> anyhow::Result<()> {
+    for flag in ["-h", "--help"] {
+        let mut process = start_update_service_process(&[flag], &[])?;
+        let exit_status = wait_for_exit(&mut process.child).await?;
+        let stdout_text = read_stdout(&mut process.child)?;
+        let stderr_text = read_stderr(&mut process.child)?;
+        ensure!(
+            exit_status.success(),
+            "{flag} exit {exit_status}: {stderr_text}"
+        );
+        ensure!(
+            stdout_text.contains("usage: update_service [configure-queues | --help]"),
+            "{stdout_text}"
+        );
+    }
     Ok(())
 }
 
@@ -247,7 +278,7 @@ async fn update_service_unknown_cli_arg_exits_nonzero() -> anyhow::Result<()> {
         let stderr_text = read_stderr(&mut process.child)?;
         ensure!(!exit_status.success());
         ensure!(
-            stderr_text.contains("usage: update_service [configure-queues]"),
+            stderr_text.contains("usage: update_service [configure-queues | --help]"),
             "{stderr_text}"
         );
     }

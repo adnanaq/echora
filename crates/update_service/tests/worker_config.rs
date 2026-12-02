@@ -34,7 +34,7 @@ use temporalio_common::protos::temporal::api::workflowservice::v1::DescribeTaskQ
 use temporalio_common::worker::VersioningBehavior;
 use temporalio_sdk::testing::{LocalServer, LocalWorkflowEnvironmentOptions, WorkflowEnvironment};
 use update_service::{
-    UpdateServiceSettings, build_all_worker_options, build_runtime_options,
+    QueueConfigSettings, UpdateServiceSettings, build_all_worker_options, build_runtime_options,
     configure_provider_queues, configure_provider_queues_with_client, list_worker_queue_specs,
     run_workers,
 };
@@ -713,7 +713,7 @@ async fn configure_provider_queues_applies_rate_limits_and_updates_idempotently(
 
     let second_pass = configure_provider_queues_with_client(
         &client,
-        DEFAULT_TEMPORAL_NAMESPACE,
+        DEFAULT_TEMPORAL_NAMESPACE.to_owned(),
         DEFAULT_ANIDB_DAILY_BUDGET,
     )
     .await?;
@@ -767,15 +767,49 @@ async fn configure_provider_queues_applies_rate_limits_and_updates_idempotently(
             .metadata
             .map(|meta| meta.reason)
             .unwrap_or_default();
-        let expected_reason = if entry.provider == Provider::AniDb {
-            format!("AniDB daily budget: {DEFAULT_ANIDB_DAILY_BUDGET} requests/day")
-        } else {
-            expected.rate_limit_reason.to_owned()
-        };
-        assert_eq!(stored_reason, expected_reason);
+        assert_eq!(stored_reason, expected.rate_limit_reason);
     }
 
     environment.shutdown().await?;
+    Ok(())
+}
+
+#[test]
+fn queue_config_settings_ignores_worker_only_vars_and_redacts_api_key() -> anyhow::Result<()> {
+    let settings = QueueConfigSettings::from_vars(&build_vars(&[
+        ("TEMPORAL_ADDRESS", "temporal.internal:7233"),
+        ("TEMPORAL_NAMESPACE", "echora"),
+        ("TEMPORAL_API_KEY", "super-secret-token"),
+        ("ANIDB_DAILY_BUDGET", "180"),
+        // Invalid/incomplete worker-only env vars must be ignored by configure-queues.
+        ("WORKER_VERSIONING_ENABLED", "true"),
+        ("POSTGRES_SERVICE_ADDRESS", "not-a-valid-url://[::1"),
+        ("ENRICHMENT_SERVICE_ADDRESS", "ftp://invalid/path"),
+    ]))?;
+    assert_eq!(
+        settings.connection.target.as_str(),
+        "https://temporal.internal:7233/"
+    );
+    assert_eq!(settings.namespace, "echora");
+    assert_eq!(settings.anidb_daily_budget.get(), 180);
+    let debug_output = format!("{settings:?}");
+    assert!(!debug_output.contains("super-secret-token"));
+    assert!(debug_output.contains("<redacted>"));
+    assert!(debug_output.contains("anidb_daily_budget"));
+
+    for bad_budget in ["0", "-5", "abc"] {
+        let err =
+            QueueConfigSettings::from_vars(&build_vars(&[("ANIDB_DAILY_BUDGET", bad_budget)]))
+                .expect_err("invalid budget must fail");
+        assert!(format!("{err:#}").contains("ANIDB_DAILY_BUDGET"), "{err:#}");
+    }
+    let bad_addr =
+        QueueConfigSettings::from_vars(&build_vars(&[("TEMPORAL_ADDRESS", "temporal:7233/path")]))
+            .expect_err("path in address must fail");
+    assert!(
+        format!("{bad_addr:#}").contains("invalid Temporal connection settings"),
+        "{bad_addr:#}"
+    );
     Ok(())
 }
 
@@ -790,13 +824,13 @@ async fn configure_provider_queues_end_to_end_and_error_paths() -> anyhow::Resul
         ("TEMPORAL_NAMESPACE", DEFAULT_TEMPORAL_NAMESPACE),
         ("ANIDB_DAILY_BUDGET", "180"),
     ])?;
-    let configured = configure_provider_queues(&valid_settings).await?;
+    let configured = configure_provider_queues(&valid_settings.queue_config_settings()).await?;
     assert_eq!(configured.len(), PAGE_FETCH_PROVIDERS.len());
 
-    let missing_ns_settings = load_settings(&[
+    let missing_ns_settings = QueueConfigSettings::from_vars(&build_vars(&[
         ("TEMPORAL_ADDRESS", address.as_str()),
         ("TEMPORAL_NAMESPACE", "missing-namespace"),
-    ])?;
+    ]))?;
     let missing_ns_err = configure_provider_queues(&missing_ns_settings)
         .await
         .expect_err("missing namespace must fail");
@@ -806,7 +840,8 @@ async fn configure_provider_queues_end_to_end_and_error_paths() -> anyhow::Resul
         "{missing_ns_err:#}"
     );
 
-    let unreachable_settings = load_settings(&[("TEMPORAL_ADDRESS", "127.0.0.1:1")])?;
+    let unreachable_settings =
+        QueueConfigSettings::from_vars(&build_vars(&[("TEMPORAL_ADDRESS", "127.0.0.1:1")]))?;
     let unreachable_err = configure_provider_queues(&unreachable_settings)
         .await
         .expect_err("unreachable Temporal must fail");
@@ -893,60 +928,143 @@ async fn run_workers_split_enrichment_addresses_route_fetch_and_merge_separately
     Ok(())
 }
 
-#[test]
-fn temporal_dynamic_config_pins_every_provider_queue_to_single_partition() -> anyhow::Result<()> {
-    let config_path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docker/temporal/dynamic_config.yaml");
-    let raw = std::fs::read_to_string(&config_path)
-        .with_context(|| format!("read {}", config_path.display()))?;
+struct ParsedDynamicConfig {
+    fairness_enabled: bool,
+    read_partitions: BTreeMap<String, u32>,
+    write_partitions: BTreeMap<String, u32>,
+}
 
+fn unquote_yaml_scalar(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+        .or_else(|| {
+            trimmed
+                .strip_prefix('\'')
+                .and_then(|value| value.strip_suffix('\''))
+        })
+        .unwrap_or(trimmed)
+}
+
+fn parse_task_queue_from_inline_map(rest: &str) -> anyhow::Result<String> {
+    ensure!(
+        !rest.contains("namespace"),
+        "provider partition rules must apply to all namespaces: {rest}"
+    );
+    let inner = rest
+        .trim()
+        .strip_prefix('{')
+        .and_then(|value| value.strip_suffix('}'))
+        .with_context(|| format!("expected inline YAML map in {rest:?}"))?;
+    for entry in inner.split(',') {
+        let (key, value) = entry
+            .split_once(':')
+            .with_context(|| format!("expected key: value pair in {entry:?}"))?;
+        if key.trim() == "taskQueueName" {
+            let queue_name = unquote_yaml_scalar(value);
+            ensure!(!queue_name.is_empty(), "empty taskQueueName in {rest:?}");
+            return Ok(queue_name.to_owned());
+        }
+    }
+    anyhow::bail!("missing taskQueueName constraint in {rest:?}")
+}
+
+fn parse_temporal_dynamic_config(raw: &str) -> anyhow::Result<ParsedDynamicConfig> {
     let mut current_section = "";
+    let mut in_constraints_block = false;
     let mut fairness_enabled = false;
     let mut pending_queue: Option<String> = None;
     let mut read_partitions = BTreeMap::<String, u32>::new();
     let mut write_partitions = BTreeMap::<String, u32>::new();
 
     for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+        let without_comment = line.split('#').next().unwrap_or("");
+        let trimmed = without_comment.trim();
+        if trimmed.is_empty() {
             continue;
         }
-        if !line.starts_with(' ') && trimmed.ends_with(':') {
+        if !without_comment.starts_with(' ') && trimmed.ends_with(':') {
             current_section = trimmed.trim_end_matches(':');
+            in_constraints_block = false;
             pending_queue = None;
             continue;
         }
-        if current_section == "matching.enableFairness" && trimmed == "- value: true" {
+        if current_section == "matching.enableFairness"
+            && trimmed
+                .strip_prefix("- value:")
+                .is_some_and(|val| val.trim() == "true")
+        {
             fairness_enabled = true;
         } else if let Some(rest) = trimmed.strip_prefix("- constraints:") {
-            assert!(
-                !rest.contains("namespace"),
-                "provider partition rules must apply to all namespaces: {trimmed}"
-            );
-            let start = rest.find('"').context("opening quote for taskQueueName")? + 1;
-            let end = rest[start..]
-                .find('"')
-                .context("closing quote for taskQueueName")?
-                + start;
-            pending_queue = Some(rest[start..end].to_owned());
+            let rest = rest.trim();
+            if rest.is_empty() {
+                in_constraints_block = true;
+            } else {
+                in_constraints_block = false;
+                pending_queue = Some(parse_task_queue_from_inline_map(rest)?);
+            }
+        } else if in_constraints_block && let Some((key, value)) = trimmed.split_once(':') {
+            match key.trim() {
+                "namespace" => {
+                    anyhow::bail!(
+                        "provider partition rules must apply to all namespaces: {trimmed}"
+                    );
+                }
+                "taskQueueName" => {
+                    pending_queue = Some(unquote_yaml_scalar(value).to_owned());
+                }
+                "value" => {
+                    in_constraints_block = false;
+                    if let Some(queue) = pending_queue.take() {
+                        let parsed: u32 = value.trim().parse()?;
+                        match current_section {
+                            "matching.numTaskqueueReadPartitions" => {
+                                read_partitions.insert(queue, parsed);
+                            }
+                            "matching.numTaskqueueWritePartitions" => {
+                                write_partitions.insert(queue, parsed);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
         } else if let Some(val_str) = trimmed.strip_prefix("value:")
             && let Some(queue) = pending_queue.take()
         {
-            let value: u32 = val_str.trim().parse()?;
+            in_constraints_block = false;
+            let parsed: u32 = val_str.trim().parse()?;
             match current_section {
                 "matching.numTaskqueueReadPartitions" => {
-                    read_partitions.insert(queue, value);
+                    read_partitions.insert(queue, parsed);
                 }
                 "matching.numTaskqueueWritePartitions" => {
-                    write_partitions.insert(queue, value);
+                    write_partitions.insert(queue, parsed);
                 }
                 _ => {}
             }
         }
     }
 
-    assert!(
+    Ok(ParsedDynamicConfig {
         fairness_enabled,
+        read_partitions,
+        write_partitions,
+    })
+}
+
+#[test]
+fn temporal_dynamic_config_pins_every_provider_queue_to_single_partition() -> anyhow::Result<()> {
+    let config_path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docker/temporal/dynamic_config.yaml");
+    let raw = std::fs::read_to_string(&config_path)
+        .with_context(|| format!("read {}", config_path.display()))?;
+    let parsed = parse_temporal_dynamic_config(&raw)?;
+
+    assert!(
+        parsed.fairness_enabled,
         "matching.enableFairness must be true in dynamic_config.yaml"
     );
     let expected_queues: BTreeMap<String, u32> = PAGE_FETCH_PROVIDERS
@@ -958,7 +1076,37 @@ fn temporal_dynamic_config_pins_every_provider_queue_to_single_partition() -> an
             )
         })
         .collect();
-    assert_eq!(read_partitions, expected_queues);
-    assert_eq!(write_partitions, expected_queues);
+    assert_eq!(parsed.read_partitions, expected_queues);
+    assert_eq!(parsed.write_partitions, expected_queues);
+
+    // Exercise single-quoted, unquoted, and multiline YAML constraint styles in the parser.
+    let sample_yaml = "\
+matching.enableFairness:
+  - value: true
+matching.numTaskqueueReadPartitions:
+  - constraints: { taskQueueName: 'provider-mal' }
+    value: 1
+  - constraints: { taskQueueName: provider-kitsu }
+    value: 1
+  - constraints:
+      taskQueueName: \"provider-anidb\"
+    value: 1
+";
+    let sample = parse_temporal_dynamic_config(sample_yaml)?;
+    assert!(sample.fairness_enabled);
+    assert_eq!(
+        sample.read_partitions,
+        BTreeMap::from([
+            ("provider-anidb".to_owned(), 1),
+            ("provider-kitsu".to_owned(), 1),
+            ("provider-mal".to_owned(), 1),
+        ])
+    );
+    let namespaced_yaml = "\
+matching.numTaskqueueReadPartitions:
+  - constraints: { namespace: 'echora', taskQueueName: 'provider-mal' }
+    value: 1
+";
+    assert!(parse_temporal_dynamic_config(namespaced_yaml).is_err());
     Ok(())
 }

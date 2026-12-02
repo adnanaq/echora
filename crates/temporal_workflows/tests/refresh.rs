@@ -21,7 +21,7 @@ use futures::future::{BoxFuture, join_all};
 use temporal_workflows::testing::start_local_environment;
 use temporal_workflows::{
     CatalogueDataPort, CharacterFetchTarget, DEFAULT_ANIDB_DAILY_BUDGET,
-    DEFAULT_BROWSER_ACTIVITY_SLOTS, EntityPageSummary, EntityPages, FetchRequestedUpdate,
+    DEFAULT_CAPPED_PROVIDER_ACTIVITY_SLOTS, EntityPageSummary, EntityPages, FetchRequestedUpdate,
     MAX_ABORTED_RETRIES_PER_ATTEMPT, MAX_PAGE_RETRY_BACKOFF_HOURS, MergeAttemptOutcome,
     MergeEntityOutput, PAGE_FETCH_PROVIDERS, PortError, ProviderActivities, RefreshAnimeInput,
     RefreshAnimeOutcome, RefreshAnimeWorkflow, RefreshCharacterWorkflow, RefreshEntityInput,
@@ -53,6 +53,7 @@ use temporalio_common::protos::temporal::api::history::v1::history_event;
 use temporalio_common::worker::WorkerDeploymentVersion;
 use temporalio_sdk::Worker;
 use temporalio_sdk::activities::ActivityError;
+use temporalio_sdk::runtime::worker_tuner::{SlotSupplier, WorkerTuner};
 use temporalio_sdk::runtime::{Runtime, RuntimeOptions};
 use temporalio_sdk::testing::{ActivityEnvironment, ActivityEnvironmentError};
 use tokio::sync::{Notify, watch};
@@ -585,6 +586,52 @@ fn scheduling_helpers_compute_backoff_priority_and_parse_slugs() {
 }
 
 #[test]
+fn child_fanout_priority_caps_escalated_bulk_triggers() {
+    // Escalating a bulk or lower-priority parent to P1 never leaks P1 into child fan-out.
+    for (trigger, escalated, expected) in [
+        (RefreshTrigger::User, NonZeroU32::new(1), None),
+        (
+            RefreshTrigger::Episode,
+            NonZeroU32::new(1),
+            NonZeroU32::new(2),
+        ),
+        (
+            RefreshTrigger::Review,
+            NonZeroU32::new(1),
+            NonZeroU32::new(2),
+        ),
+        (
+            RefreshTrigger::Fanout,
+            NonZeroU32::new(1),
+            NonZeroU32::new(3),
+        ),
+        (
+            RefreshTrigger::Sweep,
+            NonZeroU32::new(1),
+            NonZeroU32::new(3),
+        ),
+        (RefreshTrigger::Seed, NonZeroU32::new(1), NonZeroU32::new(3)),
+        (
+            RefreshTrigger::Remerge,
+            NonZeroU32::new(1),
+            NonZeroU32::new(4),
+        ),
+        (
+            RefreshTrigger::Sweep,
+            NonZeroU32::new(4),
+            NonZeroU32::new(4),
+        ),
+        (RefreshTrigger::Sweep, None, None),
+    ] {
+        assert_eq!(
+            trigger.child_fanout_priority(escalated),
+            expected,
+            "child_fanout_priority({trigger:?}, {escalated:?})"
+        );
+    }
+}
+
+#[test]
 fn priority_ordering_and_fairness_weights_match_trigger_tiers() {
     // Priority ordering: User < Episode == Review < Fanout == Sweep == Seed < Remerge.
     assert!(
@@ -653,26 +700,26 @@ fn provider_worker_policies_wire_fallback_rps_and_browser_activity_caps() {
             provider_opts.max_task_queue_activities_per_second,
             Some(expected_policy.queue_rps_limit)
         );
-        let temporalio_sdk::runtime::worker_tuner::WorkerTuner::TunerHolder(holder) =
-            provider_opts.tuner
-        else {
+        let WorkerTuner::TunerHolder(holder) = provider_opts.tuner else {
             panic!("expected TunerHolder for {provider:?}");
         };
         let expected_slots = expected_policy
             .max_concurrent_activities
             .map_or(100, NonZeroUsize::get);
         assert!(
-            format!("{:?}", holder.activity_task_slot_supplier)
-                .contains(&format!("num_slots: {expected_slots}")),
+            matches!(
+                holder.activity_task_slot_supplier,
+                SlotSupplier::FixedSize(supplier) if supplier.num_slots == expected_slots
+            ),
             "unexpected activity slot supplier for {provider:?}: {:?}",
             holder.activity_task_slot_supplier
         );
     }
-    for browser_provider in [Provider::Mal, Provider::AnimePlanet, Provider::AniSearch] {
+    for capped_provider in [Provider::Mal, Provider::AnimePlanet, Provider::AniSearch] {
         assert_eq!(
-            resolve_provider_worker_policy(browser_provider, DEFAULT_ANIDB_DAILY_BUDGET)
+            resolve_provider_worker_policy(capped_provider, DEFAULT_ANIDB_DAILY_BUDGET)
                 .max_concurrent_activities,
-            Some(DEFAULT_BROWSER_ACTIVITY_SLOTS)
+            Some(DEFAULT_CAPPED_PROVIDER_ACTIVITY_SLOTS)
         );
     }
 }
@@ -681,33 +728,83 @@ fn provider_worker_policies_wire_fallback_rps_and_browser_activity_caps() {
 fn provider_worker_policies_pin_exact_rps_and_concurrency_caps() {
     let custom_budget = NonZeroU32::new(180).expect("non-zero budget");
     let expected_policies = [
-        (Provider::AniDb, 150.0 / 86_400.0, NonZeroUsize::new(1)),
-        (Provider::Mal, 0.10, NonZeroUsize::new(2)),
-        (Provider::AniSearch, 0.16, NonZeroUsize::new(2)),
-        (Provider::AnimePlanet, 0.33, NonZeroUsize::new(2)),
-        (Provider::AniList, 0.50, None),
-        (Provider::Kitsu, 2.0, None),
-        (Provider::AnimeSchedule, 1.0, None),
-        (Provider::Syoboi, 1.0, None),
-        (Provider::Ann, 1.0, None),
-        (Provider::LiveChart, 1.0, None),
-        (Provider::Simkl, 1.0, None),
-        (Provider::AnimeCountdown, 1.0, None),
+        (
+            Provider::AniDb,
+            150.0 / 86_400.0,
+            "AniDB daily budget: 150 requests/day",
+            NonZeroUsize::new(1),
+        ),
+        (
+            Provider::Mal,
+            0.08,
+            "MAL: 1 req / 3s across ~4 requests per page",
+            NonZeroUsize::new(2),
+        ),
+        (
+            Provider::AniSearch,
+            0.08,
+            "aniSearch: 1 req / 3s across ~4 requests per page",
+            NonZeroUsize::new(2),
+        ),
+        (
+            Provider::AnimePlanet,
+            0.33,
+            "Anime-Planet: 1 req / 1.5s across ~2 requests per page",
+            NonZeroUsize::new(2),
+        ),
+        (
+            Provider::AniList,
+            0.50,
+            "AniList: GraphQL pacing below 90 req/min limit",
+            None,
+        ),
+        (
+            Provider::Kitsu,
+            0.50,
+            "Kitsu: REST API with ~7 concurrent sub-requests per page",
+            None,
+        ),
+        (
+            Provider::AnimeSchedule,
+            1.0,
+            "AnimeSchedule: REST API pacing",
+            None,
+        ),
+        (
+            Provider::Syoboi,
+            1.0,
+            "Syoboi: XML API pacing (2 requests per page)",
+            None,
+        ),
+        (Provider::Ann, 1.0, "Default provider pacing", None),
+        (Provider::LiveChart, 1.0, "Default provider pacing", None),
+        (Provider::Simkl, 1.0, "Default provider pacing", None),
+        (
+            Provider::AnimeCountdown,
+            1.0,
+            "Default provider pacing",
+            None,
+        ),
     ];
     assert_eq!(expected_policies.len(), Provider::ALL.len());
 
-    for (provider, expected_rps, expected_slots) in expected_policies {
+    for (provider, expected_rps, expected_reason, expected_slots) in expected_policies {
         let default_policy = resolve_provider_worker_policy(provider, DEFAULT_ANIDB_DAILY_BUDGET);
         assert!(
             (default_policy.queue_rps_limit - expected_rps).abs() < 1e-12,
             "unexpected default RPS for {provider:?}: got {}, expected {expected_rps}",
             default_policy.queue_rps_limit
         );
+        assert_eq!(default_policy.rate_limit_reason, expected_reason);
         assert_eq!(default_policy.max_concurrent_activities, expected_slots);
 
         let custom_policy = resolve_provider_worker_policy(provider, custom_budget);
         if provider == Provider::AniDb {
             assert!((custom_policy.queue_rps_limit - 180.0 / 86_400.0).abs() < 1e-12);
+            assert_eq!(
+                custom_policy.rate_limit_reason,
+                "AniDB daily budget: 180 requests/day"
+            );
         } else {
             assert_eq!(custom_policy, default_policy);
         }
@@ -3646,5 +3743,93 @@ async fn refresh_workflow_records_activity_priority_and_fairness_weight_in_histo
 
     assert_eq!(sweep_priority, (3, "sweep".to_owned(), 1.0));
     assert_eq!(user_priority, (1, "user".to_owned(), 0.0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn escalated_sweep_work_refresh_does_not_leak_priority_one_to_episode_fanout()
+-> anyhow::Result<()> {
+    let page_started = Arc::new(Notify::new());
+    let page_release = Arc::new(Notify::new());
+    let created_episode_id = Uuid::now_v7();
+    let fake_ports = FakePorts::default();
+    {
+        let mut guard = fake_ports.state.lock().expect("lock");
+        guard.pages = EntityPages {
+            pages: vec![build_page_summary(Provider::AniList, "1", false, None)],
+            entity_merge_version: Some(1),
+        };
+        guard.created_episode_ids = vec![created_episode_id];
+        guard
+            .page_started
+            .insert(Provider::AniList, page_started.clone());
+        guard
+            .page_release
+            .insert(Provider::AniList, page_release.clone());
+    }
+    let anime_id = Uuid::now_v7();
+    let release_state = fake_ports.state.clone();
+    run_with_workers(
+        "test-escalated-sweep-fanout",
+        fake_ports.clone(),
+        fast_refresh_settings(1),
+        &[Provider::AniList],
+        None,
+        |client| async move {
+            let handle = client
+                .start_workflow(
+                    RefreshAnimeWorkflow::run,
+                    encode_raw(
+                        &client,
+                        &RefreshAnimeInput {
+                            anime_id,
+                            trigger: RefreshTrigger::Sweep,
+                            ..RefreshAnimeInput::default()
+                        },
+                    ),
+                    WorkflowStartOptions::new(
+                        UPDATE_SERVICE_TASK_QUEUE,
+                        build_refresh_anime_workflow_id(anime_id),
+                    )
+                    .build(),
+                )
+                .await?;
+            page_started.notified().await;
+            handle
+                .execute_update(
+                    RefreshAnimeWorkflow::fetch_requested,
+                    FetchRequestedUpdate {
+                        providers: vec![Provider::AniList],
+                        max_age: Duration::ZERO,
+                        priority: NonZeroU32::new(1),
+                    },
+                    WorkflowExecuteUpdateOptions::default(),
+                )
+                .await?;
+            release_state
+                .lock()
+                .expect("lock")
+                .page_release
+                .remove(&Provider::AniList);
+            page_release.notify_waiters();
+            let outcome: RefreshAnimeOutcome = tokio::time::timeout(
+                TEST_WAIT,
+                handle.get_result(WorkflowGetResultOptions::default()),
+            )
+            .await??;
+            ensure!(outcome.final_outcome == RefreshOutcome::Succeeded);
+            Ok(())
+        },
+    )
+    .await?;
+
+    let state = fake_ports.state.lock().expect("lock");
+    let episode_batch = state
+        .started_batches
+        .iter()
+        .find(|batch| batch.created_episode_ids.contains(&created_episode_id))
+        .expect("episode fan-out batch dispatched");
+    assert_eq!(episode_batch.trigger, RefreshTrigger::Sweep);
+    assert_eq!(episode_batch.priority, NonZeroU32::new(3));
     Ok(())
 }
