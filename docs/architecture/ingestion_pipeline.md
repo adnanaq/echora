@@ -101,13 +101,13 @@ A `LoadSeedReleaseWorkflow`, with the workflow ID `seed-release`, loads one clea
 **A release only adds and moves.**
 
 - The load keeps a work or a page missing from a new release as it is, since the seed is one source among several. A page is found to be gone only when a refresh hears so from its provider (see [[update_service#How a Refresh Runs|Update Service]]). (ECHO-120)
-- The seed-load methods of the PostgreSQL Service never remove a page because a release no longer lists it. A page leaves a work only by a move, or by being confirmed dead. (ECHO-107)
+- ~~The seed-load methods of the PostgreSQL Service never remove a page because a release no longer lists it. A page leaves a work only by a move, or by being confirmed dead. (ECHO-107)~~
 - A release adds new works and pages, and moves a page when seed cleaning and its review answers place it in a different work. (ECHO-120)
 
 The load runs in two passes, so the order of lines in the file cannot change the result:
 
 1. **Plan.** One activity reads the whole file, decides per line and writes the plan to a file beside the cleaned seed. A plan for tens of thousands of works is far past Temporal's 2 MB payload limit, so only the plan's path and hash pass through Temporal, and the apply pass checks the hash. (ECHO-120)
-   - The stored work of every page key comes from `PostgresService.FindEntitiesByPages`, which returns each stored page's work, its role and the work's version. (ECHO-107)
+   - ~~The stored work of every page key comes from `PostgresService.FindEntitiesByPages`, which returns each stored page's entity, its role and the entity's version. (ECHO-107)~~
 
    Each line is decided this way:
    - **Every source page belongs to one stored work** → that work. Partial-source pages the line adds are linked to it. (ECHO-120)
@@ -115,9 +115,9 @@ The load runs in two passes, so the order of lines in the file cannot change the
    - **Source pages belong to different stored works, or a stored page moved** → a move to the work seed cleaning placed it in. A work left with no source page by the moves was merged into another, and is deleted with `merged_into_anime_id` and the version from the plan. (ECHO-120)
    - **A page the line no longer lists** stays with its work. (ECHO-120)
 2. **Apply, in a fixed order.** The workflow applies the plan in the order below, so no page is ever linked as a source of two works at once. (ECHO-120)
-   - `CreateAnime` creates the new works with `merged_at` empty, their pages linked before they are fetched, hidden from reads until their first merge. (ECHO-107)
-   - `RelinkPages` then applies the moves in page-key order. (ECHO-107)
-   - `DeleteAnime` removes the works the moves emptied. (ECHO-107)
+   - ~~`CreateAnime` creates the new works with `merged_at` empty, their pages linked before they are fetched, hidden from reads until their first merge. (ECHO-107)~~
+   - ~~`RelinkPages` then applies the moves in page-key order. (ECHO-107)~~
+   - ~~`DeleteAnime` removes the works the moves emptied. (ECHO-107)~~
 3. **Refresh.** The workflow starts a `RefreshAnimeWorkflow` through `start_entity_workflows` for every work that is new, gained or lost a page, **or is still unmerged**. The last case catches works an earlier, interrupted attempt created without starting their refresh. See [[update_service#Starting other workflows|Update Service]]. (ECHO-120)
 
 The load leaves unchanged works alone. (ECHO-120)
@@ -128,7 +128,7 @@ The weekly sweep keeps them current. (ECHO-117)
 - **Shares the providers fairly.** Its refreshes run with priority 3 and the fairness key `seed`. (ECHO-120)
   - The provider queues order work by priority and fairness, so works users open still go first, and the weekly sweep keeps its share of every provider. See [[update_service#Provider rate limits|Update Service]]. (~~ECHO-113~~)
 - **Safe to run again.** A retried or repeated load changes nothing the second time. (ECHO-120)
-  - `CreateAnime` skips a work an earlier attempt already created, and the other seed-load writes are safe to repeat. (ECHO-107)
+  - ~~`CreateAnime` skips a work an earlier attempt already created, and the other seed-load writes are safe to repeat. (ECHO-107)~~
 
 ---
 

@@ -2,6 +2,7 @@
 
 mod anime;
 mod anime_details;
+mod anime_links;
 mod anime_reads;
 mod anime_relations;
 mod anime_schedule_and_stats;
@@ -24,6 +25,11 @@ pub use anime::{
 };
 #[doc(inline)]
 pub use anime_details::{AnimeDetailsInput, AnimeImageInput, AnimeThemeInput, AnimeTitleInput};
+#[doc(inline)]
+pub use anime_links::{
+    DeleteAnimeOutcome, NewAnimeInput, PageMoveInput, PageOwnerRecord, create_anime, delete_anime,
+    find_entities_by_pages, relink_pages,
+};
 #[doc(inline)]
 pub use anime_reads::{
     RelatedAnimeSummary, VisibleAnimeRecord, VisibleAnimeRelation, read_visible_anime,

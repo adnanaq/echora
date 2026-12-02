@@ -287,6 +287,13 @@ pub(crate) async fn link_anime_source_page_in_tx(
     anime_id: Uuid,
     page_key: &PageKey,
 ) -> Result<u64, Error> {
+    // Serialize page linking with every save that names the page before locking any anime row.
+    lock_anime_pages_exclusive(
+        tx,
+        &BTreeSet::from([(page_key.provider().as_str(), page_key.address().as_str())]),
+    )
+    .await?;
+
     let anime_exists = sqlx::query_scalar!(
         "SELECT 1 FROM anime WHERE id = $1 AND deleted_at IS NULL FOR NO KEY UPDATE",
         anime_id,
@@ -297,13 +304,6 @@ pub(crate) async fn link_anime_source_page_in_tx(
     if !anime_exists {
         return Err(Error::not_found());
     }
-
-    // Serialize page linking with every save that names the page.
-    lock_anime_pages_exclusive(
-        tx,
-        &BTreeSet::from([(page_key.provider().as_str(), page_key.address().as_str())]),
-    )
-    .await?;
 
     sqlx::query!(
         "INSERT INTO provider_page (provider, entity_type, address)
@@ -635,7 +635,7 @@ async fn replace_anime_relations(
 /// # Errors
 ///
 /// Returns a database error when the query fails.
-async fn read_graph_neighbor_anime_ids(
+pub(crate) async fn read_graph_neighbor_anime_ids(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
 ) -> Result<Vec<Uuid>, Error> {

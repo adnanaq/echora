@@ -75,6 +75,26 @@ class PostgresServiceStub:
                 request_serializer=v1_dot_postgres__service__pb2.SaveCharacterRequest.SerializeToString,
                 response_deserializer=v1_dot_postgres__service__pb2.SaveCharacterResponse.FromString,
                 _registered_method=True)
+        self.FindEntitiesByPages = channel.unary_unary(
+                '/postgres_service.v1.PostgresService/FindEntitiesByPages',
+                request_serializer=v1_dot_postgres__service__pb2.FindEntitiesByPagesRequest.SerializeToString,
+                response_deserializer=v1_dot_postgres__service__pb2.FindEntitiesByPagesResponse.FromString,
+                _registered_method=True)
+        self.CreateAnime = channel.unary_unary(
+                '/postgres_service.v1.PostgresService/CreateAnime',
+                request_serializer=v1_dot_postgres__service__pb2.CreateAnimeRequest.SerializeToString,
+                response_deserializer=v1_dot_postgres__service__pb2.CreateAnimeResponse.FromString,
+                _registered_method=True)
+        self.RelinkPages = channel.unary_unary(
+                '/postgres_service.v1.PostgresService/RelinkPages',
+                request_serializer=v1_dot_postgres__service__pb2.RelinkPagesRequest.SerializeToString,
+                response_deserializer=v1_dot_postgres__service__pb2.RelinkPagesResponse.FromString,
+                _registered_method=True)
+        self.DeleteAnime = channel.unary_unary(
+                '/postgres_service.v1.PostgresService/DeleteAnime',
+                request_serializer=v1_dot_postgres__service__pb2.DeleteAnimeRequest.SerializeToString,
+                response_deserializer=v1_dot_postgres__service__pb2.DeleteAnimeResponse.FromString,
+                _registered_method=True)
         self.ListEntityPages = channel.unary_unary(
                 '/postgres_service.v1.PostgresService/ListEntityPages',
                 request_serializer=v1_dot_postgres__service__pb2.ListEntityPagesRequest.SerializeToString,
@@ -202,6 +222,34 @@ class PostgresServiceServicer:
 
     def SaveCharacter(self, request, context):
         """Save a merged character with optimistic version checking and transactional outbox.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def FindEntitiesByPages(self, request, context):
+        """Find which of the given provider pages belong to an undeleted entity, with its version.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def CreateAnime(self, request, context):
+        """Create unmerged works with caller-assigned IDs and page links, skipping existing works.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def RelinkPages(self, request, context):
+        """Link or move provider pages between works and return affected work IDs to merge again.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def DeleteAnime(self, request, context):
+        """Soft-delete a work with version checking, remove its links and graph edges, and emit anime.deleted.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -347,6 +395,26 @@ def add_PostgresServiceServicer_to_server(servicer, server):
                     servicer.SaveCharacter,
                     request_deserializer=v1_dot_postgres__service__pb2.SaveCharacterRequest.FromString,
                     response_serializer=v1_dot_postgres__service__pb2.SaveCharacterResponse.SerializeToString,
+            ),
+            'FindEntitiesByPages': grpc.unary_unary_rpc_method_handler(
+                    servicer.FindEntitiesByPages,
+                    request_deserializer=v1_dot_postgres__service__pb2.FindEntitiesByPagesRequest.FromString,
+                    response_serializer=v1_dot_postgres__service__pb2.FindEntitiesByPagesResponse.SerializeToString,
+            ),
+            'CreateAnime': grpc.unary_unary_rpc_method_handler(
+                    servicer.CreateAnime,
+                    request_deserializer=v1_dot_postgres__service__pb2.CreateAnimeRequest.FromString,
+                    response_serializer=v1_dot_postgres__service__pb2.CreateAnimeResponse.SerializeToString,
+            ),
+            'RelinkPages': grpc.unary_unary_rpc_method_handler(
+                    servicer.RelinkPages,
+                    request_deserializer=v1_dot_postgres__service__pb2.RelinkPagesRequest.FromString,
+                    response_serializer=v1_dot_postgres__service__pb2.RelinkPagesResponse.SerializeToString,
+            ),
+            'DeleteAnime': grpc.unary_unary_rpc_method_handler(
+                    servicer.DeleteAnime,
+                    request_deserializer=v1_dot_postgres__service__pb2.DeleteAnimeRequest.FromString,
+                    response_serializer=v1_dot_postgres__service__pb2.DeleteAnimeResponse.SerializeToString,
             ),
             'ListEntityPages': grpc.unary_unary_rpc_method_handler(
                     servicer.ListEntityPages,
@@ -636,6 +704,114 @@ class PostgresService:
             '/postgres_service.v1.PostgresService/SaveCharacter',
             v1_dot_postgres__service__pb2.SaveCharacterRequest.SerializeToString,
             v1_dot_postgres__service__pb2.SaveCharacterResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def FindEntitiesByPages(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/postgres_service.v1.PostgresService/FindEntitiesByPages',
+            v1_dot_postgres__service__pb2.FindEntitiesByPagesRequest.SerializeToString,
+            v1_dot_postgres__service__pb2.FindEntitiesByPagesResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def CreateAnime(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/postgres_service.v1.PostgresService/CreateAnime',
+            v1_dot_postgres__service__pb2.CreateAnimeRequest.SerializeToString,
+            v1_dot_postgres__service__pb2.CreateAnimeResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def RelinkPages(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/postgres_service.v1.PostgresService/RelinkPages',
+            v1_dot_postgres__service__pb2.RelinkPagesRequest.SerializeToString,
+            v1_dot_postgres__service__pb2.RelinkPagesResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def DeleteAnime(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/postgres_service.v1.PostgresService/DeleteAnime',
+            v1_dot_postgres__service__pb2.DeleteAnimeRequest.SerializeToString,
+            v1_dot_postgres__service__pb2.DeleteAnimeResponse.FromString,
             options,
             channel_credentials,
             insecure,

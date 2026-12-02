@@ -265,7 +265,7 @@ impl OutboxRelay {
     ///
     /// Returns an error when NATS is disconnected, when a database statement fails (naming the
     /// step), or when NATS was unavailable for any row in the batch after releasing its claim.
-    async fn relay_batch(&self) -> anyhow::Result<usize> {
+    pub(crate) async fn relay_batch(&self) -> anyhow::Result<usize> {
         let connection_state = self.jetstream.client().connection_state();
         if connection_state != ConnectionState::Connected {
             anyhow::bail!(

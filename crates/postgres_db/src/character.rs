@@ -982,11 +982,54 @@ async fn replace_character_mangaography(
     Ok(())
 }
 
-/// Recomputes a character's `FEATURES` and `APPEARS_IN` edges from the works it reaches.
+/// Recomputes `FEATURES` and `APPEARS_IN` edges for one or more characters in one pass.
 ///
-/// A work is reached when one of the character's `character_animeography` pages is that
-/// undeleted work's source page. Each work gets one edge each way, however many of its
-/// pages the character names.
+/// A work is reached when one of a character's `character_animeography` pages is that
+/// undeleted work's source page. Each `(character, anime)` pair gets one edge each way,
+/// however many of the work's pages the character names.
+///
+/// # Errors
+///
+/// Returns a database error when a query fails.
+pub(crate) async fn recompute_characters_graph_edges(
+    tx: &mut Transaction<'_, Postgres>,
+    character_ids: &[Uuid],
+) -> Result<(), Error> {
+    sqlx::query!(
+        r#"
+        DELETE FROM graph_edge
+        WHERE (from_id = ANY($1) AND from_node_type = 'character' AND edge_type = 'APPEARS_IN')
+           OR (to_id = ANY($1) AND to_node_type = 'character' AND edge_type = 'FEATURES')
+        "#,
+        character_ids
+    )
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query!(
+        r#"
+        -- reached_anime holds every (character, anime) pair the characters reach, once each.
+        WITH reached_anime AS (
+            SELECT DISTINCT appearance.character_id, anime_page.anime_id
+            FROM character_animeography appearance
+            JOIN anime_source anime_page
+              ON anime_page.provider = appearance.anime_page_provider
+             AND anime_page.address = appearance.anime_page_address
+            JOIN anime ON anime.id = anime_page.anime_id AND anime.deleted_at IS NULL
+            WHERE appearance.character_id = ANY($1)
+        )
+        INSERT INTO graph_edge (from_id, from_node_type, to_id, to_node_type, edge_type)
+        SELECT anime_id, 'anime', character_id, 'character', 'FEATURES' FROM reached_anime
+        UNION ALL
+        SELECT character_id, 'character', anime_id, 'anime', 'APPEARS_IN' FROM reached_anime
+        "#,
+        character_ids
+    )
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Recomputes a single character's `FEATURES` and `APPEARS_IN` edges.
 ///
 /// # Errors
 ///
@@ -995,68 +1038,46 @@ pub(crate) async fn recompute_character_graph_edges(
     tx: &mut Transaction<'_, Postgres>,
     character_id: Uuid,
 ) -> Result<(), Error> {
-    sqlx::query!(
-        r#"
-        DELETE FROM graph_edge
-        WHERE (from_id = $1 AND from_node_type = 'character' AND edge_type = 'APPEARS_IN')
-           OR (to_id = $1 AND to_node_type = 'character' AND edge_type = 'FEATURES')
-        "#,
-        character_id
-    )
-    .execute(&mut **tx)
-    .await?;
-    sqlx::query!(
-        r#"
-        -- reached_anime holds several anime: every anime the character reaches, once each.
-        WITH reached_anime AS (
-            SELECT DISTINCT anime_page.anime_id
-            FROM character_animeography appearance
-            JOIN anime_source anime_page
-              ON anime_page.provider = appearance.anime_page_provider
-             AND anime_page.address = appearance.anime_page_address
-            JOIN anime ON anime.id = anime_page.anime_id AND anime.deleted_at IS NULL
-            WHERE appearance.character_id = $1
-        )
-        INSERT INTO graph_edge (from_id, from_node_type, to_id, to_node_type, edge_type)
-        SELECT anime_id, 'anime', $1, 'character', 'FEATURES' FROM reached_anime
-        UNION ALL
-        SELECT $1, 'character', anime_id, 'anime', 'APPEARS_IN' FROM reached_anime
-        "#,
-        character_id
-    )
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
+    recompute_characters_graph_edges(tx, &[character_id]).await
 }
 
-/// Updates every character whose appearances name a work page that just changed owner.
+/// Updates every character whose appearances name any work page in `anime_pages`.
 ///
-/// Each such character gets a new version and its graph edges recomputed, in ascending ID
-/// order so two page links at once lock the rows in the same order. A merged, undeleted
-/// character also gets `character.updated`, since the works it reaches changed. The caller
-/// holds the page's lock. The result counts the characters.
+/// Each affected undeleted character is locked once in ascending ID order, gets a single
+/// version bump, has its `FEATURES`/`APPEARS_IN` graph edges recomputed, and—once merged—gets
+/// one `character.updated` outbox event carrying `traceparent`. The caller must hold exclusive
+/// advisory locks on every page in `anime_pages`.
 ///
 /// # Errors
 ///
 /// Returns a database error when a query fails.
-pub(crate) async fn notify_characters_naming_anime_page(
+pub(crate) async fn notify_characters_naming_anime_pages(
     tx: &mut Transaction<'_, Postgres>,
-    page_key: &PageKey,
+    anime_pages: &BTreeSet<(&str, &str)>,
+    traceparent: Option<&str>,
 ) -> Result<u64, Error> {
+    if anime_pages.is_empty() {
+        return Ok(0);
+    }
+    let providers: Vec<&str> = anime_pages.iter().map(|(provider, _)| *provider).collect();
+    let addresses: Vec<&str> = anime_pages.iter().map(|(_, address)| *address).collect();
+
     // An UPDATE locks rows in no set order, so the rows are locked in ID order first.
     let character_ids: Vec<Uuid> = sqlx::query_scalar!(
         "SELECT id
          FROM character
          WHERE id IN (
-             SELECT character_id
-             FROM character_animeography
-             WHERE anime_page_provider = $1 AND anime_page_address = $2
+             SELECT appearance.character_id
+             FROM character_animeography appearance
+             JOIN UNNEST($1::text[], $2::text[]) AS page(provider, address)
+               ON appearance.anime_page_provider = page.provider
+              AND appearance.anime_page_address = page.address
          )
            AND deleted_at IS NULL
          ORDER BY id
          FOR NO KEY UPDATE",
-        page_key.provider().as_str(),
-        page_key.address().as_str(),
+        &providers as &[&str],
+        &addresses as &[&str],
     )
     .fetch_all(&mut **tx)
     .await?;
@@ -1076,9 +1097,10 @@ pub(crate) async fn notify_characters_naming_anime_page(
     .fetch_all(&mut **tx)
     .await?;
 
+    recompute_characters_graph_edges(tx, &character_ids).await?;
+
     let transaction_time = crate::read_transaction_time(tx).await?;
     for updated_character in &updated_characters {
-        recompute_character_graph_edges(tx, updated_character.id).await?;
         if updated_character.is_merged {
             insert_catalogue_outbox_event(
                 tx,
@@ -1087,12 +1109,25 @@ pub(crate) async fn notify_characters_naming_anime_page(
                 updated_character.version,
                 None,
                 transaction_time,
-                None,
+                traceparent,
             )
             .await?;
         }
     }
     Ok(u64::try_from(updated_characters.len()).unwrap_or(u64::MAX))
+}
+
+/// Updates every character whose appearances name one work page that just changed owner.
+///
+/// # Errors
+///
+/// Returns a database error when a query fails.
+pub(crate) async fn notify_characters_naming_anime_page(
+    tx: &mut Transaction<'_, Postgres>,
+    page_key: &PageKey,
+) -> Result<u64, Error> {
+    let anime_pages = BTreeSet::from([(page_key.provider().as_str(), page_key.address().as_str())]);
+    notify_characters_naming_anime_pages(tx, &anime_pages, None).await
 }
 
 /// Lists the works a character appears in, each with its strongest role.

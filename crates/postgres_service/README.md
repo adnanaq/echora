@@ -16,6 +16,8 @@ The service is defined in `protos/postgres_service/v1/postgres_service.proto`.
 | `MarkEpisodeAired` | Writes the episode's aired notification once |
 | `LoadCharacter` | Returns a character's pages, corrections and version |
 | `SaveCharacter` | Saves a merged character, with the works its `animeography` names, each by its work page |
+| `FindEntitiesByPages` | Batch-looks up undeleted anime, episode and character owners of provider pages with their roles and versions |
+| `CreateAnime`, `RelinkPages`, `DeleteAnime` | Creates unmerged works with page links, links or moves pages between works, and soft-deletes works with optimistic version checking and idempotent retries |
 | `ListEntityPages`, `RecordRefresh` | Lists linked provider pages for an entity, and records refresh outcomes |
 | `ListDueAnime`, `ListDueEpisodes`, `ListDueCharacters` | Pages through due works, ongoing/upcoming episodes, and characters |
 | `ListUpcomingEpisodes`, `ListScoreAnime`, `ListRequestedMerges`, `ListDuePages` | Lists upcoming episodes, daily score works, pending merges, and budgeted provider due pages |
@@ -45,7 +47,7 @@ The server also answers `grpc.health.v1.Health`.
 | Version conflict | `ABORTED` | Yes, after a fresh load |
 | Not found | `NOT_FOUND` | No |
 | Invalid argument, foreign-key violation | `INVALID_ARGUMENT` | No |
-| Unique violation | `FAILED_PRECONDITION` | No |
+| Unique violation, precondition failed | `FAILED_PRECONDITION` | No |
 | Anything else | `INTERNAL` | Yes |
 
 ## Messages
@@ -116,7 +118,7 @@ Pants builds the production image:
 
 - `src/main.rs` starts the server and waits for a stop signal.
 - `src/service.rs` holds the gRPC handlers, the status mapping and the dead-page review setting.
-- `src/anime_mapping.rs`, `src/anime_relations_mapping.rs`, `src/anime_schedule_and_stats_mapping.rs`, `src/episode_mapping.rs` and `src/character_mapping.rs` turn proto messages into `postgres_db` inputs.
+- `src/anime_links_mapping.rs`, `src/anime_mapping.rs`, `src/anime_relations_mapping.rs`, `src/anime_schedule_and_stats_mapping.rs`, `src/episode_mapping.rs` and `src/character_mapping.rs` turn proto messages into `postgres_db` inputs.
 - `src/read_mapping.rs` turns stored entities back into proto messages for the reads.
 - `src/lookup_text.rs` holds the lookup text stored for each proto enum value, used by saves and reads.
 - `src/outbox_relay.rs` publishes the outbox rows to NATS and restarts itself if it exits.

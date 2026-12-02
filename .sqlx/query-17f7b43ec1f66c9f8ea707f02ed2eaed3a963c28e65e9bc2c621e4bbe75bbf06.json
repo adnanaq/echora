@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT DISTINCT relation.from_anime_id, relation.to_page_provider, relation.to_page_address\n             FROM anime_related_anime relation\n             JOIN UNNEST($1::text[], $2::text[]) AS changed(provider, address)\n               ON relation.to_page_provider = changed.provider\n              AND relation.to_page_address = changed.address\n             JOIN anime work\n               ON work.id = relation.from_anime_id\n              AND work.deleted_at IS NULL",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "from_anime_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "to_page_provider",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "to_page_address",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "17f7b43ec1f66c9f8ea707f02ed2eaed3a963c28e65e9bc2c621e4bbe75bbf06"
+}

@@ -9,12 +9,13 @@ use opentelemetry::global;
 use opentelemetry::metrics::Gauge;
 use postgres_db::{
     DueEntitiesQuery, EpisodeListEntryInput, FetchOutcome, FieldCorrectionRecord, LoadedSourcePage,
-    PageObservation, PageResponse, PageSource, RefreshOutcome, list_due_anime, list_due_characters,
-    list_due_episodes, list_due_pages, list_entity_pages, list_entity_versions,
-    list_requested_merges, list_score_anime, list_upcoming_episodes, list_visible_episodes,
-    load_anime, load_character, load_episode, mark_episode_aired, read_visible_anime,
-    read_visible_character, read_visible_episode, record_page_observation, record_refresh,
-    save_anime, save_character, save_episode, to_proto_timestamp,
+    PageObservation, PageResponse, PageSource, RefreshOutcome, create_anime, delete_anime,
+    find_entities_by_pages, list_due_anime, list_due_characters, list_due_episodes, list_due_pages,
+    list_entity_pages, list_entity_versions, list_requested_merges, list_score_anime,
+    list_upcoming_episodes, list_visible_episodes, load_anime, load_character, load_episode,
+    mark_episode_aired, read_visible_anime, read_visible_character, read_visible_episode,
+    record_page_observation, record_refresh, relink_pages, save_anime, save_character,
+    save_episode, to_proto_timestamp,
 };
 use prost::Message as _;
 use sqlx::PgPool;
@@ -22,6 +23,11 @@ use tonic::{Request, Response, Status};
 use url::Url;
 use uuid::Uuid;
 
+use crate::anime_links_mapping::{
+    build_create_anime_response, build_delete_anime_response, build_find_entities_response,
+    build_relink_pages_response, parse_create_anime_request, parse_delete_anime_request,
+    parse_find_entities_request, parse_relink_pages_request,
+};
 use crate::anime_mapping::{build_save_anime_input, parse_proto_timestamp};
 use crate::anime_relations_mapping::map_entity_type;
 use crate::character_mapping::build_save_character_input;
@@ -35,19 +41,21 @@ pub use echora_protos::{postgres_service_proto, shared_proto};
 
 use postgres_service_proto::v1::postgres_service_server::PostgresService;
 use postgres_service_proto::v1::{
+    CreateAnimeRequest, CreateAnimeResponse, DeleteAnimeRequest, DeleteAnimeResponse,
     DueEntitiesQuery as ProtoDueEntitiesQuery, DueEntity as ProtoDueEntity,
     DuePage as ProtoDuePage, EntityPage as ProtoEntityPage, EntityVersion as ProtoEntityVersion,
-    GetAnimeRequest, GetAnimeResponse, GetCharacterRequest, GetCharacterResponse,
-    GetEpisodeRequest, GetEpisodeResponse, ListDueAnimeRequest, ListDueAnimeResponse,
-    ListDueCharactersRequest, ListDueCharactersResponse, ListDueEpisodesRequest,
-    ListDueEpisodesResponse, ListDuePagesRequest, ListDuePagesResponse, ListEntityPagesRequest,
-    ListEntityPagesResponse, ListEntityVersionsRequest, ListEntityVersionsResponse,
-    ListEpisodesRequest, ListEpisodesResponse, ListRequestedMergesRequest,
-    ListRequestedMergesResponse, ListScoreAnimeRequest, ListScoreAnimeResponse,
-    ListUpcomingEpisodesRequest, ListUpcomingEpisodesResponse, LoadAnimeRequest, LoadAnimeResponse,
-    LoadCharacterRequest, LoadCharacterResponse, LoadEpisodeRequest, LoadEpisodeResponse,
-    MarkEpisodeAiredRequest, MarkEpisodeAiredResponse, RecordRefreshRequest, RecordRefreshResponse,
-    RefreshOutcome as ProtoRefreshOutcome, SaveAnimeRequest, SaveAnimeResponse,
+    FindEntitiesByPagesRequest, FindEntitiesByPagesResponse, GetAnimeRequest, GetAnimeResponse,
+    GetCharacterRequest, GetCharacterResponse, GetEpisodeRequest, GetEpisodeResponse,
+    ListDueAnimeRequest, ListDueAnimeResponse, ListDueCharactersRequest, ListDueCharactersResponse,
+    ListDueEpisodesRequest, ListDueEpisodesResponse, ListDuePagesRequest, ListDuePagesResponse,
+    ListEntityPagesRequest, ListEntityPagesResponse, ListEntityVersionsRequest,
+    ListEntityVersionsResponse, ListEpisodesRequest, ListEpisodesResponse,
+    ListRequestedMergesRequest, ListRequestedMergesResponse, ListScoreAnimeRequest,
+    ListScoreAnimeResponse, ListUpcomingEpisodesRequest, ListUpcomingEpisodesResponse,
+    LoadAnimeRequest, LoadAnimeResponse, LoadCharacterRequest, LoadCharacterResponse,
+    LoadEpisodeRequest, LoadEpisodeResponse, MarkEpisodeAiredRequest, MarkEpisodeAiredResponse,
+    RecordRefreshRequest, RecordRefreshResponse, RefreshOutcome as ProtoRefreshOutcome,
+    RelinkPagesRequest, RelinkPagesResponse, SaveAnimeRequest, SaveAnimeResponse,
     SaveCharacterRequest, SaveCharacterResponse, SaveEpisodeRequest, SaveEpisodeResponse,
     StorePageRequest, StorePageResponse, UpcomingEpisode as ProtoUpcomingEpisode,
 };
@@ -76,7 +84,7 @@ pub fn map_db_error(err: &postgres_db::Error) -> Status {
         Status::not_found(err.to_string())
     } else if err.is_invalid_argument() || err.is_foreign_key_violation() {
         Status::invalid_argument(err.to_string())
-    } else if err.is_unique_violation() {
+    } else if err.is_unique_violation() || err.is_precondition_failed() {
         Status::failed_precondition(err.to_string())
     } else {
         Status::internal(err.to_string())
@@ -355,6 +363,90 @@ impl PostgresService for PostgresGrpcService {
             has_changed: outcome.has_changed,
             version: outcome.version,
         }))
+    }
+
+    /// Looks up undeleted entity owners and versions for the requested provider pages.
+    ///
+    /// # Errors
+    ///
+    /// Returns `INVALID_ARGUMENT` for an invalid page key, or the mapped status of a database
+    /// error.
+    async fn find_entities_by_pages(
+        &self,
+        request: Request<FindEntitiesByPagesRequest>,
+    ) -> Result<Response<FindEntitiesByPagesResponse>, Status> {
+        let page_keys = parse_find_entities_request(request.into_inner())?;
+        let page_owners = find_entities_by_pages(&self.pool, &page_keys)
+            .await
+            .map_err(|database_error| map_db_error(&database_error))?;
+        Ok(Response::new(build_find_entities_response(page_owners)))
+    }
+
+    /// Creates unmerged works with caller-assigned IDs and page links, skipping existing works.
+    ///
+    /// # Errors
+    ///
+    /// Returns `INVALID_ARGUMENT` for invalid IDs or page keys, `FAILED_PRECONDITION` when a
+    /// source page is already owned by another work, or the mapped status of a database error.
+    async fn create_anime(
+        &self,
+        request: Request<CreateAnimeRequest>,
+    ) -> Result<Response<CreateAnimeResponse>, Status> {
+        let traceparent = extract_traceparent(&request);
+        let new_works = parse_create_anime_request(request.into_inner())?;
+        let created_anime_ids = create_anime(&self.pool, &new_works, traceparent.as_deref())
+            .await
+            .map_err(|database_error| map_db_error(&database_error))?;
+        Ok(Response::new(build_create_anime_response(
+            created_anime_ids,
+        )))
+    }
+
+    /// Links or moves provider pages between works and returns affected work IDs to merge again.
+    ///
+    /// # Errors
+    ///
+    /// Returns `INVALID_ARGUMENT` for malformed inputs, `NOT_FOUND` for missing works,
+    /// `FAILED_PRECONDITION` for ownership or uniqueness conflicts, or the mapped status of a
+    /// database error.
+    async fn relink_pages(
+        &self,
+        request: Request<RelinkPagesRequest>,
+    ) -> Result<Response<RelinkPagesResponse>, Status> {
+        let traceparent = extract_traceparent(&request);
+        let page_moves = parse_relink_pages_request(request.into_inner())?;
+        let affected_anime_ids = relink_pages(&self.pool, &page_moves, traceparent.as_deref())
+            .await
+            .map_err(|database_error| map_db_error(&database_error))?;
+        Ok(Response::new(build_relink_pages_response(
+            affected_anime_ids,
+        )))
+    }
+
+    /// Soft-deletes a work with version checking, cleans its links and edges, and emits `anime.deleted`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `INVALID_ARGUMENT` for malformed UUIDs or invalid `merged_into_anime_id`,
+    /// `NOT_FOUND` when the work does not exist, `ABORTED` on version mismatch,
+    /// `FAILED_PRECONDITION` if already deleted with a different merge target, or the mapped
+    /// status of a database error.
+    async fn delete_anime(
+        &self,
+        request: Request<DeleteAnimeRequest>,
+    ) -> Result<Response<DeleteAnimeResponse>, Status> {
+        let traceparent = extract_traceparent(&request);
+        let delete_args = parse_delete_anime_request(request.into_inner())?;
+        let delete_outcome = delete_anime(
+            &self.pool,
+            delete_args.anime_id,
+            delete_args.expected_version,
+            delete_args.merged_into_anime_id,
+            traceparent.as_deref(),
+        )
+        .await
+        .map_err(|database_error| map_db_error(&database_error))?;
+        Ok(Response::new(build_delete_anime_response(delete_outcome)))
     }
 
     /// Lists an entity's linked provider pages and their last fetch state.
@@ -674,7 +766,7 @@ impl PostgresService for PostgresGrpcService {
 }
 
 /// Parses a UUID string argument for an RPC field, returning `INVALID_ARGUMENT` on failure.
-fn parse_uuid_arg(raw: &str, field_name: &str) -> Result<Uuid, Status> {
+pub(crate) fn parse_uuid_arg(raw: &str, field_name: &str) -> Result<Uuid, Status> {
     Uuid::parse_str(raw)
         .map_err(|err| Status::invalid_argument(format!("invalid {field_name} UUID: {err}")))
 }
@@ -889,7 +981,7 @@ fn build_page_observation(
 /// Returns `INVALID_ARGUMENT` for an unknown provider, an unspecified or unknown entity type,
 /// or an address the provider's pattern does not allow. The message for a provider or entity
 /// type lists the values that are accepted.
-fn parse_page_key(proto_key: ProtoPageKey) -> Result<PageKey, Status> {
+pub(crate) fn parse_page_key(proto_key: ProtoPageKey) -> Result<PageKey, Status> {
     PageKey::try_from(proto_key).map_err(|err| {
         if err.is_unspecified_entity_type() {
             Status::invalid_argument(format!(
@@ -2499,12 +2591,50 @@ mod tests {
                 }))
                 .await
                 .map(|_| ()),
+            service
+                .find_entities_by_pages(Request::new(FindEntitiesByPagesRequest {
+                    page_keys: vec![build_page_key(ProtoEntityType::Anime, WORK_PAGE_ADDRESS)],
+                }))
+                .await
+                .map(|_| ()),
+            service
+                .create_anime(Request::new(CreateAnimeRequest {
+                    new_works: vec![postgres_service_proto::v1::NewAnime {
+                        anime_id: entity_id.clone(),
+                        source_pages: vec![build_page_key(
+                            ProtoEntityType::Anime,
+                            WORK_PAGE_ADDRESS,
+                        )],
+                        partial_source_pages: Vec::new(),
+                    }],
+                }))
+                .await
+                .map(|_| ()),
+            service
+                .relink_pages(Request::new(RelinkPagesRequest {
+                    page_moves: vec![postgres_service_proto::v1::PageMove {
+                        page_key: Some(build_page_key(ProtoEntityType::Anime, WORK_PAGE_ADDRESS)),
+                        from_anime_id: String::new(),
+                        to_anime_id: entity_id.clone(),
+                        is_partial_source: false,
+                    }],
+                }))
+                .await
+                .map(|_| ()),
+            service
+                .delete_anime(Request::new(DeleteAnimeRequest {
+                    anime_id: entity_id,
+                    expected_version: 1,
+                    merged_into_anime_id: None,
+                }))
+                .await
+                .map(|_| ()),
         ];
         let status_codes: Vec<tonic::Code> = statuses
             .into_iter()
             .map(|rpc_result| rpc_result.map_or_else(|status| status.code(), |()| tonic::Code::Ok))
             .collect();
-        assert_eq!(status_codes, vec![tonic::Code::Internal; 22]);
+        assert_eq!(status_codes, vec![tonic::Code::Internal; 26]);
     }
 
     #[test]
@@ -2605,5 +2735,434 @@ mod tests {
                 status.message()
             );
         }
+    }
+
+    #[test]
+    fn map_db_error_maps_precondition_failed_to_failed_precondition() {
+        let precondition_status = map_db_error(&postgres_db::Error::precondition_failed(
+            "page already owned by another work",
+        ));
+        assert_eq!(precondition_status.code(), tonic::Code::FailedPrecondition);
+        assert!(
+            precondition_status
+                .message()
+                .contains("page already owned by another work")
+        );
+    }
+
+    #[sqlx::test(migrations = "../postgres_db/migrations")]
+    async fn anime_links_rpcs_reject_invalid_proto_arguments(pool: PgPool) {
+        let service = build_service(pool);
+        let valid_uuid = Uuid::now_v7().to_string();
+        let valid_page = build_page_key(ProtoEntityType::Anime, "21");
+        let invalid_page = ProtoPageKey {
+            provider: "mal".to_owned(),
+            entity_type: ProtoEntityType::Anime as i32,
+            address: "not-numeric".to_owned(),
+        };
+
+        assert_eq!(
+            service
+                .find_entities_by_pages(Request::new(FindEntitiesByPagesRequest {
+                    page_keys: vec![invalid_page.clone()],
+                }))
+                .await
+                .expect_err("invalid page key in find")
+                .code(),
+            tonic::Code::InvalidArgument
+        );
+
+        for invalid_create in [
+            CreateAnimeRequest {
+                new_works: vec![postgres_service_proto::v1::NewAnime {
+                    anime_id: "bad-uuid".to_owned(),
+                    source_pages: Vec::new(),
+                    partial_source_pages: Vec::new(),
+                }],
+            },
+            CreateAnimeRequest {
+                new_works: vec![postgres_service_proto::v1::NewAnime {
+                    anime_id: valid_uuid.clone(),
+                    source_pages: vec![invalid_page.clone()],
+                    partial_source_pages: Vec::new(),
+                }],
+            },
+            CreateAnimeRequest {
+                new_works: vec![postgres_service_proto::v1::NewAnime {
+                    anime_id: valid_uuid.clone(),
+                    source_pages: Vec::new(),
+                    partial_source_pages: vec![invalid_page.clone()],
+                }],
+            },
+        ] {
+            assert_eq!(
+                service
+                    .create_anime(Request::new(invalid_create))
+                    .await
+                    .expect_err("invalid create request")
+                    .code(),
+                tonic::Code::InvalidArgument
+            );
+        }
+
+        for invalid_relink in [
+            RelinkPagesRequest {
+                page_moves: vec![postgres_service_proto::v1::PageMove {
+                    page_key: None,
+                    from_anime_id: String::new(),
+                    to_anime_id: valid_uuid.clone(),
+                    is_partial_source: false,
+                }],
+            },
+            RelinkPagesRequest {
+                page_moves: vec![postgres_service_proto::v1::PageMove {
+                    page_key: Some(invalid_page),
+                    from_anime_id: String::new(),
+                    to_anime_id: valid_uuid.clone(),
+                    is_partial_source: false,
+                }],
+            },
+            RelinkPagesRequest {
+                page_moves: vec![postgres_service_proto::v1::PageMove {
+                    page_key: Some(valid_page.clone()),
+                    from_anime_id: "bad-from".to_owned(),
+                    to_anime_id: valid_uuid.clone(),
+                    is_partial_source: false,
+                }],
+            },
+            RelinkPagesRequest {
+                page_moves: vec![postgres_service_proto::v1::PageMove {
+                    page_key: Some(valid_page),
+                    from_anime_id: valid_uuid.clone(),
+                    to_anime_id: "bad-to".to_owned(),
+                    is_partial_source: false,
+                }],
+            },
+        ] {
+            assert_eq!(
+                service
+                    .relink_pages(Request::new(invalid_relink))
+                    .await
+                    .expect_err("invalid relink request")
+                    .code(),
+                tonic::Code::InvalidArgument
+            );
+        }
+
+        for invalid_delete in [
+            DeleteAnimeRequest {
+                anime_id: "bad-id".to_owned(),
+                expected_version: 1,
+                merged_into_anime_id: None,
+            },
+            DeleteAnimeRequest {
+                anime_id: valid_uuid,
+                expected_version: 1,
+                merged_into_anime_id: Some("bad-target".to_owned()),
+            },
+        ] {
+            assert_eq!(
+                service
+                    .delete_anime(Request::new(invalid_delete))
+                    .await
+                    .expect_err("invalid delete request")
+                    .code(),
+                tonic::Code::InvalidArgument
+            );
+        }
+    }
+
+    #[sqlx::test(migrations = "../postgres_db/migrations")]
+    async fn anime_links_end_to_end_grpc_and_nats_outbox_lifecycle(pool: PgPool) {
+        use std::collections::BTreeMap;
+        use std::net::SocketAddr;
+        use std::time::Duration;
+
+        use echora_protos::events_proto::v1::CatalogueEvent;
+        use event_bus::{
+            EventBus, EventStream, StreamReplicas, ensure_streams, read_nats_test_url,
+        };
+        use futures::StreamExt as _;
+        use postgres_service_proto::v1::postgres_service_client::PostgresServiceClient;
+        use postgres_service_proto::v1::postgres_service_server::PostgresServiceServer;
+        use shared_proto::v1::{CharacterRole, Ography, RelatedAnime, RelatedAnimeList};
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+        use tonic::transport::{Endpoint, Server};
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral gRPC test port");
+        let server_addr: SocketAddr = listener.local_addr().expect("read bound address");
+        let incoming = tonic::transport::server::TcpIncoming::from(listener);
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+
+        let grpc_service = build_service(pool.clone());
+        let server_task = tokio::spawn(async move {
+            Server::builder()
+                .add_service(PostgresServiceServer::new(grpc_service))
+                .serve_with_incoming_shutdown(incoming, async {
+                    let _ = shutdown_rx.await;
+                })
+                .await
+                .expect("run test gRPC server");
+        });
+
+        let endpoint = format!("http://{server_addr}");
+        let channel = Endpoint::from_shared(endpoint)
+            .expect("valid gRPC endpoint")
+            .connect()
+            .await
+            .expect("connect gRPC channel");
+        let mut client = PostgresServiceClient::new(channel);
+
+        let first_work_id = Uuid::now_v7();
+        let second_work_id = Uuid::now_v7();
+        let relating_work_id = Uuid::now_v7();
+        let moved_page = build_page_key(ProtoEntityType::Anime, "3101");
+        let partial_page = build_page_key(ProtoEntityType::Anime, "3102");
+
+        // 1. CreateAnime + idempotent retry.
+        let create_response = client
+            .create_anime(CreateAnimeRequest {
+                new_works: vec![
+                    postgres_service_proto::v1::NewAnime {
+                        anime_id: first_work_id.to_string(),
+                        source_pages: vec![moved_page.clone()],
+                        partial_source_pages: vec![partial_page.clone()],
+                    },
+                    postgres_service_proto::v1::NewAnime {
+                        anime_id: second_work_id.to_string(),
+                        source_pages: Vec::new(),
+                        partial_source_pages: vec![partial_page.clone()],
+                    },
+                    postgres_service_proto::v1::NewAnime {
+                        anime_id: relating_work_id.to_string(),
+                        source_pages: Vec::new(),
+                        partial_source_pages: Vec::new(),
+                    },
+                ],
+            })
+            .await
+            .expect("CreateAnime succeeds")
+            .into_inner();
+        assert_eq!(
+            create_response.created_anime_ids,
+            vec![
+                first_work_id.to_string(),
+                second_work_id.to_string(),
+                relating_work_id.to_string(),
+            ]
+        );
+        let retry_create = client
+            .create_anime(CreateAnimeRequest {
+                new_works: vec![postgres_service_proto::v1::NewAnime {
+                    anime_id: first_work_id.to_string(),
+                    source_pages: vec![moved_page.clone()],
+                    partial_source_pages: Vec::new(),
+                }],
+            })
+            .await
+            .expect("CreateAnime retry succeeds")
+            .into_inner();
+        assert_eq!(retry_create.created_anime_ids, Vec::<String>::new());
+
+        // 2. FindEntitiesByPages returns owners, roles, and versions.
+        let found_owners = client
+            .find_entities_by_pages(FindEntitiesByPagesRequest {
+                page_keys: vec![moved_page.clone(), partial_page.clone()],
+            })
+            .await
+            .expect("FindEntitiesByPages succeeds")
+            .into_inner()
+            .page_owners;
+        assert_eq!(found_owners.len(), 3);
+        assert!(found_owners.iter().any(|owner| {
+            owner.entity_id == first_work_id.to_string()
+                && !owner.is_partial_source
+                && owner.version == 1
+        }));
+        assert!(found_owners.iter().any(|owner| {
+            owner.entity_id == second_work_id.to_string()
+                && owner.is_partial_source
+                && owner.version == 1
+        }));
+
+        // 3. Save a relating work and a character referencing the moved page.
+        let mut relating_save = build_anime_save_request(relating_work_id, 1);
+        relating_save.anime = Some(Anime {
+            title: "Relating Work".to_owned(),
+            r#type: AnimeType::Tv as i32,
+            status: AnimeStatus::Finished as i32,
+            related_anime: BTreeMap::from([(
+                "SEQUEL".to_owned(),
+                RelatedAnimeList {
+                    items: vec![RelatedAnime {
+                        title: "Target Work".to_owned(),
+                        sources: vec!["https://myanimelist.net/anime/3101".to_owned()],
+                        ..RelatedAnime::default()
+                    }],
+                },
+            )]),
+            ..Anime::default()
+        });
+        client
+            .save_anime(relating_save)
+            .await
+            .expect("SaveAnime for relating work");
+
+        let character_id = insert_character_with_page(&pool, "3101").await;
+        let mut character_save = build_character_save_request(character_id);
+        character_save.character = Some(Character {
+            name: "E2E Hero".to_owned(),
+            animeography: vec![Ography {
+                title: "Target Work".to_owned(),
+                role: CharacterRole::Main as i32,
+                sources: vec!["https://myanimelist.net/anime/3101".to_owned()],
+            }],
+            ..Character::default()
+        });
+        client
+            .save_character(character_save)
+            .await
+            .expect("SaveCharacter");
+
+        // 4. RelinkPages moves moved_page from first_work -> second_work.
+        let relink_response = client
+            .relink_pages(RelinkPagesRequest {
+                page_moves: vec![postgres_service_proto::v1::PageMove {
+                    page_key: Some(moved_page.clone()),
+                    from_anime_id: first_work_id.to_string(),
+                    to_anime_id: second_work_id.to_string(),
+                    is_partial_source: false,
+                }],
+            })
+            .await
+            .expect("RelinkPages succeeds")
+            .into_inner();
+        assert_eq!(relink_response.affected_anime_ids.len(), 2);
+        assert!(
+            relink_response
+                .affected_anime_ids
+                .contains(&first_work_id.to_string())
+        );
+        assert!(
+            relink_response
+                .affected_anime_ids
+                .contains(&second_work_id.to_string())
+        );
+
+        // 5. DeleteAnime removes the emptied work (version bumped to 2 by RelinkPages) and merges into second_work.
+        let delete_response = client
+            .delete_anime(DeleteAnimeRequest {
+                anime_id: first_work_id.to_string(),
+                expected_version: 2,
+                merged_into_anime_id: Some(second_work_id.to_string()),
+            })
+            .await
+            .expect("DeleteAnime succeeds")
+            .into_inner();
+        assert!(delete_response.has_changed);
+        assert_eq!(delete_response.version, 3);
+
+        let retry_delete = client
+            .delete_anime(DeleteAnimeRequest {
+                anime_id: first_work_id.to_string(),
+                expected_version: 2,
+                merged_into_anime_id: Some(second_work_id.to_string()),
+            })
+            .await
+            .expect("DeleteAnime idempotent retry succeeds")
+            .into_inner();
+        assert!(!retry_delete.has_changed);
+        assert_eq!(retry_delete.version, 3);
+
+        assert_eq!(
+            client
+                .get_anime(GetAnimeRequest {
+                    anime_id: first_work_id.to_string(),
+                })
+                .await
+                .expect_err("deleted work not visible")
+                .code(),
+            tonic::Code::NotFound
+        );
+
+        // 6. Relay outbox rows to NATS JetStream and confirm events are published and readable.
+        let event_bus = EventBus::connect(&read_nats_test_url(), "postgres-service-e2e")
+            .await
+            .expect("connect to test NATS");
+        ensure_streams(
+            event_bus.jetstream(),
+            StreamReplicas::new(1).expect("valid replica count"),
+        )
+        .await
+        .expect("ensure NATS streams exist");
+
+        let relay_meter = global::meter("postgres-service-e2e");
+        let outbox_relay = crate::outbox_relay::OutboxRelay::new(
+            pool.clone(),
+            event_bus.jetstream().clone(),
+            &relay_meter,
+        );
+        let published_count = outbox_relay
+            .relay_batch()
+            .await
+            .expect("relay outbox batch to NATS");
+        assert!(published_count >= 5);
+
+        let anime_events_stream = event_bus
+            .jetstream()
+            .get_stream(EventStream::AnimeEvents.name())
+            .await
+            .expect("read ANIME_EVENTS stream");
+        let mut deleted_event_seen = false;
+        let mut relating_update_seen = false;
+        let mut character_update_seen = false;
+
+        let consumer = anime_events_stream
+            .create_consumer(async_nats::jetstream::consumer::pull::Config {
+                deliver_policy: async_nats::jetstream::consumer::DeliverPolicy::All,
+                ..Default::default()
+            })
+            .await
+            .expect("create ephemeral pull consumer");
+        let mut messages = consumer
+            .fetch()
+            .max_messages(500)
+            .expires(Duration::from_secs(2))
+            .messages()
+            .await
+            .expect("fetch stream messages");
+        while let Some(Ok(message)) = messages.next().await {
+            if let Ok(event) = CatalogueEvent::decode(message.payload.as_ref()) {
+                if message.subject.as_str() == "anime.deleted"
+                    && event.entity_id == first_work_id.to_string()
+                    && event.version == 3
+                {
+                    deleted_event_seen = true;
+                }
+                if message.subject.as_str() == "anime.updated"
+                    && event.entity_id == relating_work_id.to_string()
+                    && event.version == 3
+                {
+                    relating_update_seen = true;
+                }
+                if message.subject.as_str() == "character.updated"
+                    && event.entity_id == character_id.to_string()
+                    && event.version == 3
+                {
+                    character_update_seen = true;
+                }
+            }
+        }
+        assert!(deleted_event_seen, "anime.deleted published to NATS");
+        assert!(relating_update_seen, "anime.updated published to NATS");
+        assert!(character_update_seen, "character.updated published to NATS");
+
+        let _ = shutdown_tx.send(());
+        server_task
+            .await
+            .expect("gRPC test server shut down cleanly");
     }
 }
