@@ -279,9 +279,9 @@ fn map_db_error(error: &postgres_db::Error) -> Status {
 
 A background task in the PostgreSQL Service publishes unpublished rows. It never holds a database transaction open while talking to NATS:
 
-1. ~~**Claim.** A short statement marks up to 100 unpublished rows as claimed for 30 seconds and returns them. `FOR UPDATE SKIP LOCKED` lets more than one relay run without claiming the same row. (ECHO-106)~~
-2. ~~**Publish.** Outside any transaction, the relay publishes every claimed row and waits for NATS to answer each one. (ECHO-106)~~
-3. ~~**Mark.** One short statement sets `published_at` on every row NATS confirmed. The rows that failed are handled by why they failed, as described below. (ECHO-106)~~
+1. ~~**Claim.** When NATS is connected (`State::Connected`), a short statement marks up to 100 unpublished rows as claimed for 30 seconds and returns them along with their `claimed_until` lease timestamp. `FOR UPDATE SKIP LOCKED` lets more than one relay run without claiming the same row; when NATS is disconnected, claiming is skipped so outages neither churn PostgreSQL nor fill the client's send channel. (ECHO-106)~~
+2. ~~**Publish.** Outside any transaction, the relay publishes every claimed row asynchronously (aborting remaining sends on the first send-stage timeout or broken pipe) and waits for NATS to answer each one. (ECHO-106)~~
+3. ~~**Mark.** One short statement sets `published_at` on every row NATS confirmed (`WHERE published_at IS NULL`). Failed rows are handled by why they failed using lease-fenced updates (`claimed_until`, unpublished and unparked), as described below. (ECHO-106)~~
 
 ~~The SQL of each step lives in `postgres_db` (`src/outbox.rs`), next to the statements that write the rows. The loop, its constants and its restarts live in `postgres_service` (`src/outbox_relay.rs`), which owns the NATS connection. (ECHO-106)~~
 
@@ -293,8 +293,9 @@ const RELAY_BATCH_SIZE: u32 = 100;
 
 /// How long a claim lasts.
 ///
-/// Longer than one batch takes to publish, even while NATS is down, when every publish in the
-/// batch times out together after about 5 seconds. A relay that stops mid-batch leaves its
+/// Longer than one batch takes to publish, even when NATS drops mid-batch: the relay skips
+/// claiming while disconnected and aborts remaining sends on the first timeout or broken pipe,
+/// so every batch finishes within about 5 seconds. A relay that stops mid-batch leaves its
 /// rows to be claimed again once this runs out, and JetStream drops the copies by
 /// `Nats-Msg-Id`, so each stream's duplicate window must outlast it.
 const RELAY_CLAIM: Duration = Duration::from_secs(30);
@@ -313,61 +314,30 @@ const RELAY_MAX_FAILURES: i32 = 10;
 
 /// Claims, publishes and marks one batch of outbox rows, returning how many were claimed.
 ///
-/// Rows confirmed in the batch are marked even when others failed.
-///
-/// # Errors
-///
-/// Returns an error naming the step when a database statement fails, or naming how many
-/// rows NATS was unavailable for, after their claims were released.
+/// Skips claiming while NATS is disconnected so outages do not queue stale requests into
+/// the client's bounded send channel. Rows confirmed in a batch are always marked even
+/// when other rows fail.
 async fn relay_batch(&self) -> anyhow::Result<usize> {
+    let connection_state = self.jetstream.client().connection_state();
+    if connection_state != ConnectionState::Connected {
+        anyhow::bail!(
+            "NATS connection is not ready (state: {connection_state:?}); skipping outbox \
+             batch until reconnect so rows stay unclaimed"
+        );
+    }
+
     let claimed_rows = claim_outbox_rows(&self.pool, RELAY_BATCH_SIZE, RELAY_CLAIM)
         .await
         .context("cannot claim outbox rows to publish")?;
+    let Some(first_row) = claimed_rows.first() else {
+        return Ok(0);
+    };
+    let claimed_until = first_row.claimed_until;
     let claimed_count = claimed_rows.len();
 
-    let mut batch_outcome = BatchOutcome {
-        published_ids: Vec::with_capacity(claimed_count),
-        ..BatchOutcome::default()
-    };
-    let mut confirmations = Vec::with_capacity(claimed_count);
-    for claimed_row in claimed_rows {
-        let Some(event_stream) = EventStream::for_subject(&claimed_row.subject) else {
-            log_refused_row(
-                claimed_row.outbox_id,
-                &claimed_row.subject,
-                "no JetStream stream holds this subject, so only a subject event_bus defines can be published",
-            );
-            batch_outcome.refused_ids.push(claimed_row.outbox_id);
-            continue;
-        };
-        let outbox_id = claimed_row.outbox_id;
-        let subject = claimed_row.subject.clone();
-        let message = build_outbox_message(claimed_row, event_stream);
-        match self.jetstream.send_publish(subject.clone(), message).await {
-            Ok(confirmation) => confirmations.push((outbox_id, subject, confirmation)),
-            Err(publish_error) => {
-                batch_outcome.record_publish_error(outbox_id, &subject, &publish_error);
-            }
-        }
-    }
-
-    let answers =
-        join_all(confirmations.into_iter().map(
-            |(outbox_id, subject, confirmation)| async move {
-                (outbox_id, subject, confirmation.await)
-            },
-        ))
-        .await;
-    for (outbox_id, subject, answer) in answers {
-        match answer {
-            Ok(_) => batch_outcome.published_ids.push(outbox_id),
-            Err(publish_error) => {
-                batch_outcome.record_publish_error(outbox_id, &subject, &publish_error);
-            }
-        }
-    }
-
-    self.record_batch_outcome(&batch_outcome).await?;
+    let batch_outcome = self.publish_claimed_rows(claimed_rows).await;
+    self.record_batch_outcome(&batch_outcome, claimed_until)
+        .await?;
     batch_outcome.into_result(claimed_count)
 }
 ```
@@ -381,13 +351,13 @@ async fn relay_batch(&self) -> anyhow::Result<usize> {
 
 Each row NATS did not confirm is sorted by why:
 
-- ~~**NATS unavailable.** A publish that timed out, lost its connection, waited on too many unconfirmed publishes, found no stream for a subject that `EventStream` places in one (the streams are being set up again after a NATS restart), or failed in the client without any answer from JetStream. Nothing is wrong with the row, so it does not count toward parking. Its claim is released, so it is sent again after the batch's pause rather than after its claim runs out. The batch is logged as `outbox.relay.failed`. A timed-out publish can still reach JetStream once the connection comes back, and its retry is then dropped as a duplicate. (ECHO-106)~~
-- ~~**Row refused.** JetStream answered and refused the message, the message is larger than the server accepts, or the row's subject belongs to no stream. The row's `publish_failures` goes up and it stays claimed until its claim runs out. After `RELAY_MAX_FAILURES` it is parked (`parked_at`), so it never blocks the rows behind it. Each refused row is logged as `outbox.publish.failed`. (ECHO-106)~~
+- ~~**NATS unavailable.** A publish that timed out, lost its connection, waited on too many unconfirmed publishes, found no stream for a subject that `EventStream` places in one (the streams are being set up again after a NATS restart), received a transient JetStream server/cluster/storage/rate-limit error (`5xx`, `429`, `408`, or `STREAM_NOT_FOUND`), or failed in the client without any answer from JetStream. Nothing is wrong with the row, so it does not count toward parking. While NATS is disconnected the relay skips claiming rows so `async-nats`'s bounded send channel cannot fill; if a send times out or breaks mid-batch, remaining rows are aborted and marked unavailable at once. Claims are released with lease fencing (`claimed_until`), so a stalled relay cannot wipe another relay's active claim. The batch is logged as `outbox.relay.failed`. A timed-out publish can still reach JetStream once the connection comes back, and its retry is then dropped as a duplicate. (ECHO-106)~~
+- ~~**Row refused.** JetStream answered with a permanent `4xx` contract or size rejection, the message is larger than the server accepts, or the row's subject belongs to no stream. The row's `publish_failures` goes up (fenced on `claimed_until`, unpublished and unparked) and it stays claimed until its claim runs out. After `RELAY_MAX_FAILURES` it is parked (`parked_at`) and its `claimed_until` is cleared, so it never blocks the rows behind it and becomes immediately claimable once unparked. Each refused row is logged as `outbox.publish.failed`. (ECHO-106)~~
 
 ~~Rows already confirmed in the same batch are always marked, whatever happened to the others. (ECHO-106)~~
 
-- ~~**Parked rows are alerted on.** Each parked row is logged as the error `outbox.row.parked` with its ID, subject and failure count. The relay also counts parked rows in the metric `outbox.relay.rows_parked`, which Prometheus reads as `outbox_relay_rows_parked_total`, and the `OutboxRowParked` alert fires on any increase. The counter is recorded as 0 when the relay is created, because Prometheus cannot see an increase in a series whose first value it reads is already 1. A parked row is sent again by hand, once its cause is fixed, by clearing `parked_at` and `publish_failures`. (ECHO-106)~~
-- ~~**The relay restarts.** The PostgreSQL Service runs the relay under `supervise_outbox_relay`, which runs each relay task on its own Tokio task and starts a new one after `RELAY_FAILURE_WAIT` if it ever exits, panic included. Each restart is logged as the error `outbox.relay.restarted`, so publishing never stops silently. (ECHO-106)~~
+- ~~**Parked rows are alerted on.** Each parked row is logged as the error `outbox.row.parked` with its ID, subject and failure count. The relay also counts parked rows in the metric `outbox.relay.rows_parked`, which Prometheus reads as `outbox_relay_rows_parked_total`, and the `OutboxRowParked` alert fires on any increase (grouped by `exported_job` and `deployment_environment`). The counter is recorded as 0 when the relay is created, because Prometheus cannot see an increase in a series whose first value it reads is already 1 (a standing SQL gauge in ECHO-122 closes the brief startup/scrape window and multi-replica gap). A parked row is sent again by hand, once its cause is fixed, by clearing `parked_at` and `publish_failures`. (ECHO-106)~~
+- ~~**The relay restarts.** The PostgreSQL Service runs the relay under `supervise_outbox_relay`, which runs each relay task inside a Tokio `JoinSet` (so cancellation aborts the child cleanly) and starts a new one after `RELAY_FAILURE_WAIT` if it ever exits, panic included. Each restart is logged as the error `outbox.relay.restarted`, so publishing never stops silently. (ECHO-106)~~
 - ~~**Shutdown needs no step of its own.** When the service stops, the relay stops wherever it is. A row published but not yet marked is claimed again after its claim runs out and dropped by JetStream as a duplicate, and a row not yet published is simply sent later. (ECHO-106)~~
 - ~~**Order.** Rows are published in `id` order within a batch, but a retried row can arrive after newer ones. Consumers do not rely on order, since every event carries a version. (ECHO-106)~~
 - Published rows older than the stream's retention are deleted by a daily job. (ECHO-116)

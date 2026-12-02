@@ -83,7 +83,7 @@ Unit tests sit beside the code they test. Integration tests are in `tests/`, one
 ```bash
 cargo test -p postgres_db
 cargo test -p postgres_db --test provider_page
-cargo test -p postgres_db --features test-util --test outbox
+cargo test -p postgres_db --test outbox
 cargo clippy -p postgres_db --all-targets -- -D warnings
 cargo sqlx prepare --workspace -- --all-targets
 ```
