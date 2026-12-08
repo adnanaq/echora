@@ -28,9 +28,9 @@ Every stage of enrichment is stored, so nothing has to be fetched again to rebui
 | Stage | Where it is stored | Written by |
 |---|---|---|
 | ~~Each provider page, as received~~ | ~~`provider_page`, `provider_page_response`~~ | ~~`StorePage` (ECHO-97)~~ |
-| Which pages make up an entity | `anime_source`, `anime_partial_source`, `episode_source` | Merges, which link the pages they read (ECHO-97) (ECHO-107, ECHO-133) |
+| ~~Which pages make up an entity~~ | ~~`anime_source`, `anime_partial_source`, `episode_source`~~ | ~~Merges, which link the pages they read (ECHO-97) (ECHO-107, ECHO-133)~~ |
 | Which pages make up a character | `character_source` | The character load, from the character list built from works' character lists (ECHO-135) |
-| Which pages make up an entity | `anime_source`, `anime_partial_source` | Seed load and review answers, which create works and move pages (ECHO-107) |
+| ~~Which pages make up an entity~~ | ~~`anime_source`, `anime_partial_source`~~ | ~~Seed load and review answers, which create works and move pages (ECHO-107)~~ |
 | Approved corrections | `anime_field_correction` and the episode and character ones | Approval queue (P-ECHO-15) |
 | AI-written text | `anime_generated_text` | `WriteSynopsisWorkflow` (ECHO-115) |
 | ~~The merged work, as users see it~~ | ~~`anime` and its detail tables~~ | ~~`SaveAnime` (ECHO-98)~~ |
@@ -579,14 +579,14 @@ Each entity is stored **once** under a UUIDv7 ID:
 **IDs are assigned once,** when the entity is first created, and never change, so nothing is derived from provider URLs.
 
 - ~~IDs are UUIDv7, from `uuid.uuid7()` through `generate_entity_id` in `libs/common`. (ECHO-88)~~
-- A work from the seed gets its ID when the seed load creates it. (ECHO-107)
+- ~~A work from the seed gets its ID when the seed load creates it. (ECHO-107)~~
 - ~~An episode or character gets its ID from the merge of the work that first lists it, and every later merge receives that ID and keeps it. (ECHO-105)~~
 - ~~Rows the PostgreSQL Service creates by itself, `source_material` and `company`, get `DEFAULT uuidv7()`. (ECHO-102)~~
 
 **Pages identify what arrives from outside.** Inside the system, only the UUID is used.
 
 - ~~A provider page is stored once under its page key: provider, entity type and address, such as `mal`, `anime`, `21`. (ECHO-97)~~
-- When a seed release or discovery brings page keys, a key already linked as a source belongs to that entity. A key never seen before is a new entity, unless the matching rules or a review answer place it elsewhere. (ECHO-107)
+- ~~When a seed release or discovery brings page keys, a key already linked as a source belongs to that entity. A key never seen before is a new entity, unless the matching rules or a review answer place it elsewhere. (ECHO-107)~~
 
 A work page is linked to a work in one of two tables, one per model field:
 - ~~**`anime_source`** (`Anime.sources`): the page lists this work. The page is merged into the work. A work has at most one source page per provider, and a page is the source of at most one work; both are plain unique constraints. (ECHO-97) (ECHO-133)~~
@@ -594,7 +594,7 @@ A work page is linked to a work in one of two tables, one per model field:
 
 A page can be a source of one work and a partial source of several, but never both for the same work: linking a work's partial source as its source moves the row from one table to the other in one transaction. The works that share a page are partial sources of each other both ways, found by joining the two tables, never stored. Episode and character pages have one table each, `episode_source` and `character_source`: each page belongs to exactly one episode or character. (ECHO-97) (ECHO-107) (ECHO-133)
 
-- Partial-source links are written by `CreateAnime` and `RelinkPages` from the cleaned seed, and `SaveAnime` never writes them. (ECHO-107)
+- ~~Partial-source links are written by `CreateAnime` and `RelinkPages` from the cleaned seed, and `SaveAnime` never writes them. (ECHO-107)~~
 - What discovery does with a partial-source page it finds is decided with discovery. (P-ECHO-8)
 - A refresh fetches only a work's source pages, so a partial-source page that no work holds as a source is never fetched and cannot be found dead. Whether such pages are fetched is decided with the refresh workflow. (~~ECHO-111~~)
 - Whether works sharing a partial-source page are linked in the graph is decided with the knowledge graph. (P-ECHO-22)
@@ -650,9 +650,9 @@ WHERE r.from_anime_id = 'uuid-a';
 - Any transaction that changes which work holds a page as its source recomputes the `graph_edge` rows of every pair the change touches: the pairs of the work that gains the page and, when the page moves, the pairs of the work that loses it.
   - ~~A save recomputes them when it links a page. (ECHO-102)~~
   - ~~Linking a page also raises the version, sets `merge_requested_at` and writes `anime.updated` for every work whose relation now points at the new owner, so caches and vector points do not keep the unresolved relation. (ECHO-133)~~
-  - `CreateAnime`, `RelinkPages` and `DeleteAnime` recompute both sides when they link, move or remove a page. (ECHO-107)
+  - ~~`CreateAnime`, `RelinkPages` and `DeleteAnime` recompute both sides when they link, move or remove a page. (ECHO-107)~~
   - ~~Linking a page as a work's source, in `link_anime_source_page`, recomputes the `FEATURES` and `APPEARS_IN` edges of the characters whose `character_animeography` rows name the page, gives them a new version and, once merged, `character.updated`. (ECHO-104)~~
-  - Moving or removing the page does the same for those characters, in `RelinkPages` and `DeleteAnime`. (ECHO-107)
+  - ~~Moving or removing the page does the same for those characters, in `RelinkPages` and `DeleteAnime`. (ECHO-107)~~
   - ~~A save that names a work page holds the page's advisory lock shared and a page link holds it exclusively, so saves naming one page run side by side and a link waits for them, and they for it. (ECHO-104)~~
 
 ---
@@ -666,14 +666,14 @@ WHERE r.from_anime_id = 'uuid-a';
 **Version.** An entity's `version` increases with every change to the entity or to what its merge reads. A merge that loaded before such a change then fails its version check and starts again from a fresh load. Versions only need to grow, so a version without an event of its own is fine.
 
 - A save that changes the entity increases it, and so does a new correction. (ECHO-98) (ECHO-132)
-- A page relinked to or from a work, by `CreateAnime` or `RelinkPages`, increases the work's version. (ECHO-107)
+- ~~A page relinked to or from a work, by `CreateAnime` or `RelinkPages`, increases the work's version. (ECHO-107)~~
 - A new AI-written text, saved by `SaveGeneratedText`, increases the work's version. (ECHO-115)
 
 **Characters the character load creates.** `CreateCharacter` creates a character with its name and page links, from the character list built from works' character lists. Before linking, it takes an advisory lock on each page key in sorted order. When a page already belongs to a character, it links the entry's other pages to that character instead, so a repeated or concurrent load never creates a second one. (ECHO-135)
 
 **Not yet merged.** A work exists before its first merge. Episodes a work's save creates, and characters the character load creates, follow the same rule: they exist from a list, and their own first merge sets `merged_at`. (ECHO-103) (ECHO-135)
 
-- The seed load creates the work with its ID and page links, and nothing has been fetched. A linked page that was never fetched has a NULL `fetched_at` and `responses_hash`, which also makes it due. (ECHO-107)
+- ~~The seed load creates the work with its ID and page links, and nothing has been fetched. A linked page that was never fetched has a NULL `fetched_at` and `responses_hash`, which also makes it due. (ECHO-107)~~
 - ~~An episode's number is the one its work's episode list assigned. `LoadEpisode` returns it and the episode merge keeps it; `SaveEpisode` refuses a different number, so only the work's save renumbers. (ECHO-108)~~
 - ~~The work's `merged_at` is NULL, so `title`, `type` and `status` may be empty, and a check constraint requires all three once `merged_at` is set. The save that first sets `merged_at` writes the `created` event; every later changing save writes `updated`. (ECHO-98)~~
 - ~~Every read for consumers and the backend (`Get*`, `ListEpisodes`, `ListScoreAnime`, `ListUpcomingEpisodes`, the graph primitives) reads the `*_visible` views, which skip rows whose `merged_at` is NULL. The due queries do not: an unmerged work has never been refreshed, so it is due. (ECHO-108)~~
@@ -740,8 +740,8 @@ When a refresh only fetches a subset of providers (`fetch_requested`) or only me
 
 **Deleting an entity.** An entity is removed by setting `deleted_at`, never by deleting its row, so consumers can still read its version. Foreign keys with `ON DELETE CASCADE` do not fire on a soft delete, so the deleting transaction removes what hangs off the entity itself:
 
-- **A work** (`DeleteAnime`, such as when merged into another): its page links are removed, so the surviving work can claim those pages as sources; its own `anime_related_anime` rows are deleted; and every `graph_edge` row from or to it is deleted. Relations other works assert towards it keep their page key and need no change: once the page leaves the deleted work, the join finds no target, or the work that holds the page next. (ECHO-107) (ECHO-133)
-  - Characters whose `character_animeography` rows reach the work through those pages get a new version and `character.updated`, since their `anime_ids` change. (ECHO-107)
+- ~~**A work** (`DeleteAnime`, such as when merged into another): its page links are removed, so the surviving work can claim those pages as sources; its own `anime_related_anime` rows are deleted; and every `graph_edge` row from or to it is deleted. Relations other works assert towards it keep their page key and need no change: once the page leaves the deleted work, the join finds no target, or the work that holds the page next. (ECHO-107) (ECHO-133)~~
+  - ~~Characters whose `character_animeography` rows reach the work through those pages get a new version and `character.updated`, since their `anime_ids` change. (ECHO-107)~~
 - ~~**An episode**: its page links and every `graph_edge` row from or to it are deleted. (ECHO-103)~~
 - **A character** (by the character merge or the cleanup job): its page links, its `character_animeography` rows and every `graph_edge` row from or to it are deleted. (P-ECHO-23) (ECHO-116)
 - In every case the version increases once more, and the `deleted` event is written to the outbox, by the method that deletes the entity.
@@ -1462,7 +1462,7 @@ CREATE INDEX character_mangaography_source_material_idx
 
 - ~~When several of a character's rows reach one work, through that work's pages on different providers, the strongest role is shown, by the `character_role` rank: `MAIN`, then `SUPPORTING`, `BACKGROUND` and `UNKNOWN`. (ECHO-104)~~
 - ~~The `FEATURES` edge from a work to a character and the `APPEARS_IN` edge back are recomputed from the join when the character's appearances change, and when a page they name becomes a work's source page. Linking such a page also raises the character's version and, once it is merged, writes `character.updated`, since its `anime_ids` changed. (ECHO-104)~~
-- When a page they name stops being a work's source page, by a move or a delete, the edges, version and event follow the same way. (ECHO-107)
+- ~~When a page they name stops being a work's source page, by a move or a delete, the edges, version and event follow the same way. (ECHO-107)~~
 - Characters are created by the character load, from the character list built from works' character lists, not by a work's save. (ECHO-135)
 - A character no stored work's pages reach any more keeps its row until the cleanup job removes it. (ECHO-116)
 - ~~`StorePage` raises the version and sets `merge_requested_at` on the character that owns a changed character page, as it does for work and episode pages. (ECHO-104)~~

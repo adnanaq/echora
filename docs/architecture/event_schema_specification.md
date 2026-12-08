@@ -63,7 +63,7 @@ message CatalogueEvent {  // (ECHO-90)
 | ------------------- | --------------------------------------------------- | ---------------------------------------------------------------------------- |
 | ~~`anime.created`~~ | ~~A work is saved for the first time~~ | ~~Vector Service, later "recently added" and new-anime notifications (ECHO-98)~~ |
 | ~~`anime.updated`~~ | ~~An existing work is saved with changes~~ | ~~Vector Service (ECHO-98)~~ |
-| `anime.deleted`     | A work is removed, such as when merged into another | Vector Service (ECHO-107)                                                    |
+| ~~`anime.deleted`~~ | ~~A work is removed, such as when merged into another~~ | ~~Vector Service (ECHO-107)~~ |
 | ~~`episode.created`~~ | ~~An episode is saved for the first time~~ | ~~Vector Service (ECHO-103)~~ |
 | ~~`episode.updated`~~ | ~~An existing episode is saved with changes~~ | ~~Vector Service (ECHO-103)~~ |
 | ~~`episode.deleted`~~ | ~~An episode is removed~~ | ~~Vector Service (ECHO-103)~~ |
@@ -74,7 +74,7 @@ message CatalogueEvent {  // (ECHO-90)
 
 - ~~**Version.** Each save that changes an entity increases its `version` in the same transaction. A consumer stores the version it last handled and skips any event whose version is not newer. (ECHO-98)~~
 - **Deletes.** A removed entity keeps its row with `deleted_at` set, and its `version` increases once more, so the delete event's version is newer than every update before it.
-  - `DeleteAnime` removes works this way. (ECHO-107)
+  - ~~`DeleteAnime` removes works this way. (ECHO-107)~~
   - ~~Episodes are removed this way. (ECHO-103)~~
   - Characters are removed this way, by the character merge and the cleanup job. (P-ECHO-23) (ECHO-116)
   - A consumer reads a deleted entity back like any other, and `Get*` answers `NOT_FOUND`, which confirms the delete. (ECHO-114)
@@ -358,11 +358,11 @@ service PostgresService {
   rpc SaveCharacter(SaveCharacterRequest) returns (SaveCharacterResponse);  // (ECHO-104)
   rpc CreateCharacter(CreateCharacterRequest) returns (CreateCharacterResponse);  // (ECHO-135)
 
-  // Seed load and review answers
-  rpc FindEntitiesByPages(FindEntitiesByPagesRequest) returns (FindEntitiesByPagesResponse);  // (ECHO-107)
-  rpc CreateAnime(CreateAnimeRequest) returns (CreateAnimeResponse);  // (ECHO-107)
-  rpc RelinkPages(RelinkPagesRequest) returns (RelinkPagesResponse);  // (ECHO-107)
-  rpc DeleteAnime(DeleteAnimeRequest) returns (DeleteAnimeResponse);  // (ECHO-107)
+  // Work creation, page links and soft-deletion
+  rpc FindEntitiesByPages(FindEntitiesByPagesRequest) returns (FindEntitiesByPagesResponse);  // ~~(ECHO-107)~~
+  rpc CreateAnime(CreateAnimeRequest) returns (CreateAnimeResponse);  // ~~(ECHO-107)~~
+  rpc RelinkPages(RelinkPagesRequest) returns (RelinkPagesResponse);  // ~~(ECHO-107)~~
+  rpc DeleteAnime(DeleteAnimeRequest) returns (DeleteAnimeResponse);  // ~~(ECHO-107)~~
 
   // What is due
   rpc ListEntityPages(ListEntityPagesRequest) returns (ListEntityPagesResponse);  // ~~(ECHO-108)~~
@@ -505,55 +505,56 @@ message CreateCharacterResponse {  // (ECHO-135)
   bool is_created = 2;
 }
 
-message DeleteAnimeResponse {  // (ECHO-107)
-  bool has_changed = 1;
+message DeleteAnimeResponse {  // ~~(ECHO-107)~~
+  bool has_changed = 1;                      // false on an idempotent retry (same merged_into_anime_id and stored version == expected_version + 1)
   int64 version = 2;
 }
 
-message FindEntitiesByPagesRequest {  // (ECHO-107)
+message FindEntitiesByPagesRequest {  // ~~(ECHO-107)~~
   repeated shared_proto.v1.PageKey page_keys = 1;
 }
 
-message FindEntitiesByPagesResponse {  // (ECHO-107)
-  repeated PageOwner page_owners = 1;        // only the pages already linked
+message FindEntitiesByPagesResponse {  // ~~(ECHO-107)~~
+  repeated PageOwner page_owners = 1;        // only the pages already linked to undeleted anime, episode or character entities
 }
 
-message PageOwner {  // (ECHO-107)
+message PageOwner {  // ~~(ECHO-107)~~
   shared_proto.v1.PageKey page_key = 1;
   string entity_id = 2;
   bool is_partial_source = 3;
+  int64 version = 4;                         // the entity's current version, which DeleteAnime needs as expected_version
 }
 
-message CreateAnimeRequest {  // (ECHO-107)
-  repeated NewAnime works = 1;
+message CreateAnimeRequest {  // ~~(ECHO-107)~~
+  repeated NewAnime new_works = 1;
 }
 
-message NewAnime {  // (ECHO-107)
-  string anime_id = 1;                       // a new UUIDv7, assigned by the seed load
+message NewAnime {  // ~~(ECHO-107)~~
+  string anime_id = 1;                       // a new UUIDv7, assigned by the caller
   repeated shared_proto.v1.PageKey source_pages = 2;
   repeated shared_proto.v1.PageKey partial_source_pages = 3;
 }
 
-message CreateAnimeResponse {  // (ECHO-107)
+message CreateAnimeResponse {  // ~~(ECHO-107)~~
   repeated string created_anime_ids = 1;     // works already created by an earlier attempt are left out
 }
 
-message RelinkPagesRequest {  // (ECHO-107)
-  repeated PageMove moves = 1;
+message RelinkPagesRequest {  // ~~(ECHO-107)~~
+  repeated PageMove page_moves = 1;
 }
 
-message PageMove {  // (ECHO-107)
+message PageMove {  // ~~(ECHO-107)~~
   shared_proto.v1.PageKey page_key = 1;
-  string from_anime_id = 2;
+  string from_anime_id = 2;                  // empty when linking an unowned page to to_anime_id
   string to_anime_id = 3;
   bool is_partial_source = 4;
 }
 
-message RelinkPagesResponse {  // (ECHO-107)
+message RelinkPagesResponse {  // ~~(ECHO-107)~~
   repeated string affected_anime_ids = 1;    // works to merge again
 }
 
-message DeleteAnimeRequest {  // (ECHO-107)
+message DeleteAnimeRequest {  // ~~(ECHO-107)~~
   string anime_id = 1;
   int64 expected_version = 2;
   optional string merged_into_anime_id = 3;
@@ -747,7 +748,7 @@ message DuePage {  // (ECHO-108)
   - ~~`SaveAnime` checks it. (ECHO-98)~~
   - ~~`SaveEpisode` checks it. (ECHO-103)~~
   - ~~`SaveCharacter` checks it. (ECHO-104)~~
-  - `DeleteAnime` checks it. (ECHO-107)
+  - ~~`DeleteAnime` checks it. (ECHO-107)~~
   - On `ABORTED`, the merge activity loads, merges and saves again within the same attempt. (~~ECHO-111~~)
   - ~~A save that changes nothing writes nothing and sends nothing. (ECHO-98)~~
   - `RecordRefresh`, the refresh's last call, records that it finished. (ECHO-108)
@@ -756,8 +757,8 @@ message DuePage {  // (ECHO-108)
 - ~~**`SaveCharacter` stores where the character appears.** It replaces the character's `character_animeography` rows with the works its merged `animeography` names, each by the work's page, so a work not stored yet is linked once its page becomes a work's source. `Character.roles` and `anime_ids` are read through that join, and a work's save writes nothing about characters. (ECHO-104)~~
 - **`CreateCharacter`** creates a character from the character list with its page links, or returns the character that already holds one of the pages. (ECHO-135)
 - ~~**`StorePage`** stores a page and its responses only when its `fetched_at` is newer than the stored one, so a retried or late fetch never replaces newer data. It reports the page as changed when the hash of the responses differs, without reading the stored bodies. (ECHO-97)~~
-- **`CreateAnime` and `RelinkPages`** recompute, in the same transaction, the `graph_edge` rows of every pair a linked or moved page touches: the pairs of the work that gains the page and those of the work that loses it. A relation stores only its target page, so it follows the page with no update. They also increase the version of every work that gains or loses a page, and of every work whose relation now points at a different work, so a merge that loaded before the move starts again. (ECHO-107) (ECHO-133)
-- **`CreateAnime` writes partial-source links** from the cleaned seed. `SaveAnime` never writes them. (ECHO-107)
+- ~~**`CreateAnime` and `RelinkPages`** recompute, in the same transaction, the `graph_edge` rows of every pair a linked or moved page touches: the pairs of the work that gains the page and those of the work that loses it. A relation stores only its target page, so it follows the page with no update. They also increase the version of every work that gains or loses a page, and of every work whose relation now points at a different work, so a merge that loaded before the move starts again. (ECHO-107) (ECHO-133)~~
+- ~~**`CreateAnime` writes partial-source links** from the cleaned seed. `SaveAnime` never writes them. (ECHO-107)~~
 - **`Get*` answers `NOT_FOUND`** for an entity that is deleted or not merged yet, so consumers confirm deletes by reading back. Otherwise they return the entity with its version, which the vector service stores in the point. (ECHO-108)
 - **`ListEntityVersions`** pages through the visible entities of one kind with their versions, for the vector service's comparison job. (ECHO-108)
 - ~~**`StorePage` records a missing page instead of deleting it.** A fetch with `is_not_found` sets `missing_since` and counts the answer, and keeps the stored responses. Two answers a day apart create a `dead_page` review item, or, once the provider is trusted, set `is_dead`. Seed releases never remove pages. See [[Database Schema#4. Writes and Deletes|Database Schema]]. (ECHO-97)~~
@@ -773,7 +774,7 @@ message DuePage {  // (ECHO-108)
 - ~~**`SaveAnime` stores each episode's list entries** in `episode_list_entry`.~~
   - ~~An existing episode whose entries changed is made due at once and returned in `updated_episode_ids`, so the refresh starts it. (ECHO-103)~~
 - **Works exist before their first merge.** See [[Database Schema#4. Writes and Deletes|Database Schema]].
-  - `CreateAnime` writes the work's ID and page links with `merged_at` unset, and links pages that were never fetched. (ECHO-107)
+  - ~~`CreateAnime` writes the work's ID and page links with `merged_at` unset, and links pages that were never fetched. (ECHO-107)~~
   - The `Get*` and listing methods skip such works. (ECHO-108)
   - ~~The save that first sets `merged_at` writes `anime.created`. (ECHO-98)~~
 - **`ListEntityPages` and `RecordRefresh`** give a refresh its due pages and record its outcome, including a refresh that changed nothing, one that left pages failed, and one that failed. (ECHO-108)
@@ -781,7 +782,7 @@ message DuePage {  // (ECHO-108)
   - ~~The PostgreSQL Service sets the limit and compression on its server. It returns `RESOURCE_EXHAUSTED` only for a message over the limit, never for a passing condition, so it is not retried. (ECHO-97)~~
   - The Enrichment Service sets them on its server, and returns a provider's throttling as `UNAVAILABLE`. (ECHO-99)
   - ~~The Update Service sets them on its clients. (ECHO-111)~~
-- **`DeleteAnime`** removes the work's page links, its own relations and every `graph_edge` row from or to it, all in one transaction. Relations other works assert towards it keep their target page and need no change, since the target is found by the page's current owner. (ECHO-133) A work merged into another keeps `merged_into_anime_id`, so its old links can redirect. See [[Database Schema#4. Writes and Deletes|Database Schema]]. (ECHO-107)
+- ~~**`DeleteAnime`** soft-deletes the work and every undeleted child episode (clearing their `episode_source` and `graph_edge` rows and writing `episode.deleted` events), removes the work's page links, its own relations and every `graph_edge` row from or to it, all in one transaction. Relations other works assert towards it keep their target page and need no change, since the target is found by the page's current owner. (ECHO-133) A work merged into another keeps `merged_into_anime_id`, so its old links can redirect. An exact retry of an already-applied delete (same `merged_into_anime_id` and `stored_version == expected_version + 1`) returns `has_changed = false` without writing a second event. See [[Database Schema#4. Writes and Deletes|Database Schema]]. (ECHO-107)~~
 - **A page view writes nothing.** The backend decides from `next_refresh_at` in the `Get*` response whether an opened entity is due, so a view costs one read, and a cached one none. (ECHO-108)
 - **`ListRequestedMerges`** returns the entities whose `merge_requested_at` is set, through a partial index. The sweep starts their refreshes before paging the due queries. (ECHO-108)
 - **`DecideApproval`** (planned with the approval queue) records a reviewer's decision and, when approved, applies it in the same transaction: a correction, a page move, a dead page or a character merge. It sets `merge_requested_at` on every entity it touched, and refuses a correction whose field path the model does not have. (P-ECHO-15)

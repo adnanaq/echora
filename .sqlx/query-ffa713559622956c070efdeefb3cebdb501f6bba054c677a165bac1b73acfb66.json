@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "DELETE FROM anime_source link\n             USING UNNEST($1::text[], $2::text[]) AS target(provider, address)\n             WHERE link.provider = target.provider\n               AND link.entity_type = 'anime'\n               AND link.address = target.address",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ffa713559622956c070efdeefb3cebdb501f6bba054c677a165bac1b73acfb66"
+}

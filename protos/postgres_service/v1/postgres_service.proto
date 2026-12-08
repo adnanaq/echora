@@ -33,6 +33,18 @@ service PostgresService {
   // Save a merged character with optimistic version checking and transactional outbox.
   rpc SaveCharacter(SaveCharacterRequest) returns (SaveCharacterResponse);
 
+  // Find which of the given provider pages belong to an undeleted entity, with its version.
+  rpc FindEntitiesByPages(FindEntitiesByPagesRequest) returns (FindEntitiesByPagesResponse);
+
+  // Create unmerged works with caller-assigned IDs and page links, skipping existing works.
+  rpc CreateAnime(CreateAnimeRequest) returns (CreateAnimeResponse);
+
+  // Link or move provider pages between works and return affected work IDs to merge again.
+  rpc RelinkPages(RelinkPagesRequest) returns (RelinkPagesResponse);
+
+  // Soft-delete a work with version checking, remove its links and graph edges, and emit anime.deleted.
+  rpc DeleteAnime(DeleteAnimeRequest) returns (DeleteAnimeResponse);
+
   // List an entity's linked provider pages and their last fetch state.
   rpc ListEntityPages(ListEntityPagesRequest) returns (ListEntityPagesResponse);
 
@@ -184,6 +196,72 @@ message SaveCharacterRequest {
 
 // Result of saving a merged character.
 message SaveCharacterResponse {
+  bool has_changed = 1;
+  int64 version = 2;
+}
+
+// Request listing provider pages whose current entity owners to look up.
+message FindEntitiesByPagesRequest {
+  repeated shared_proto.v1.PageKey page_keys = 1;
+}
+
+// Owners of the requested provider pages that are linked to undeleted entities.
+message FindEntitiesByPagesResponse {
+  repeated PageOwner page_owners = 1;
+}
+
+// One provider page link to an undeleted entity, with the entity's current version.
+message PageOwner {
+  shared_proto.v1.PageKey page_key = 1;
+  string entity_id = 2;
+  bool is_partial_source = 3;
+  int64 version = 4;
+}
+
+// Request to create one or more unmerged works with their initial page links.
+message CreateAnimeRequest {
+  repeated NewAnime new_works = 1;
+}
+
+// One new work's caller-assigned UUIDv7 and its initial source and partial-source page keys.
+message NewAnime {
+  string anime_id = 1;
+  repeated shared_proto.v1.PageKey source_pages = 2;
+  repeated shared_proto.v1.PageKey partial_source_pages = 3;
+}
+
+// IDs of the works newly created by CreateAnime; works already stored are omitted.
+message CreateAnimeResponse {
+  repeated string created_anime_ids = 1;
+}
+
+// Request carrying page links or moves to apply atomically.
+message RelinkPagesRequest {
+  repeated PageMove page_moves = 1;
+}
+
+// One page link or move between works; empty from_anime_id links an unowned page to to_anime_id.
+message PageMove {
+  shared_proto.v1.PageKey page_key = 1;
+  string from_anime_id = 2;
+  string to_anime_id = 3;
+  bool is_partial_source = 4;
+}
+
+// Work IDs that gained or lost a page and need a fresh merge.
+message RelinkPagesResponse {
+  repeated string affected_anime_ids = 1;
+}
+
+// Request to soft-delete a work when stored version matches expected_version.
+message DeleteAnimeRequest {
+  string anime_id = 1;
+  int64 expected_version = 2;
+  optional string merged_into_anime_id = 3;
+}
+
+// Result of soft-deleting a work; has_changed is false on an idempotent retry.
+message DeleteAnimeResponse {
   bool has_changed = 1;
   int64 version = 2;
 }

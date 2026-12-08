@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT id\n         FROM character\n         WHERE id IN (\n             SELECT appearance.character_id\n             FROM character_animeography appearance\n             JOIN UNNEST($1::text[], $2::text[]) AS page(provider, address)\n               ON appearance.anime_page_provider = page.provider\n              AND appearance.anime_page_address = page.address\n         )\n           AND deleted_at IS NULL\n         ORDER BY id\n         FOR NO KEY UPDATE",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "af6b0851202c17cb8c3f52978fd26c6dd9c6b5d19f6405830bba5822b6e98c43"
+}

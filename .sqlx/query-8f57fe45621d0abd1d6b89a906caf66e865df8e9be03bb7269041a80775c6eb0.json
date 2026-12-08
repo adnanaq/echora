@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO provider_page (provider, entity_type, address)\n         SELECT provider_name, 'anime', page_address\n         FROM UNNEST($1::text[], $2::text[]) AS entry(provider_name, page_address)\n         ON CONFLICT (provider, entity_type, address) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8f57fe45621d0abd1d6b89a906caf66e865df8e9be03bb7269041a80775c6eb0"
+}

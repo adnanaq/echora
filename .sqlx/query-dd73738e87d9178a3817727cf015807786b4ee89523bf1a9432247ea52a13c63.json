@@ -1,0 +1,29 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE episode\n        SET deleted_at = $2,\n            version = version + 1,\n            merge_requested_at = NULL,\n            updated_at = $2\n        WHERE id = ANY($1)\n        RETURNING id, version\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "version",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "dd73738e87d9178a3817727cf015807786b4ee89523bf1a9432247ea52a13c63"
+}

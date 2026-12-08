@@ -158,18 +158,18 @@ The `version` is a counter on each entity that its save increases in the transac
   - ~~An episode's save sends `episode.updated`. (ECHO-103)~~
   - ~~A character's save sends `character.updated`. (ECHO-104)~~
   - ~~Linking a work page sends `character.updated` for each merged character whose appearances name that page, since its `anime_ids` change. (ECHO-104)~~
-  - Moving or removing a work page sends `character.updated` for those characters the same way. (ECHO-107)
+  - ~~Moving or removing a work page sends `character.updated` for those characters the same way. (ECHO-107)~~
 - **`deleted`** means the entity was removed. The row stays with `deleted_at` set, and the version increases once more.
-  - A work merged into another is removed by `DeleteAnime`. (ECHO-107)
+  - ~~A work merged into another is removed by `DeleteAnime`. (ECHO-107)~~
   - A character merged into another is removed by the character merge. (P-ECHO-23)
   - A character no work links to any more is removed by the cleanup job. (ECHO-116)
 - ~~A save that changes nothing sends no event. (ECHO-98)~~
 
 A page moving between works sends one event per affected work:
 
-- **A page split off into its own new work** sends `anime.created` for the new work and `anime.updated` for the work it left. (ECHO-107)
-- **Two works merged into one** send `anime.updated` for the work that stays and `anime.deleted` for the one removed. (ECHO-107)
-- **A page moving between two existing works** sends `anime.updated` for both. (ECHO-107)
+- ~~**A page split off into its own new work** sends `anime.created` for the new work and `anime.updated` for the work it left. (ECHO-107)~~
+- ~~**Two works merged into one** send `anime.updated` for the work that stays and `anime.deleted` for the one removed. (ECHO-107)~~
+- ~~**A page moving between two existing works** sends `anime.updated` for both. (ECHO-107)~~
 
 Consumers that only index the current state, such as the vector service, handle `created` and `updated` the same way. Consumers that care about new entities, such as a "recently added" list, read `created` alone. Because every consumer reads the current state back, an `updated` that arrives before its `created` is still handled correctly, and the late `created` is skipped by its version. (ECHO-114)
 
