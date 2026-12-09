@@ -23,6 +23,7 @@ from enrichment.sources.mal.mal_anime_crawler import (
     fetch_mal_anime,
     main,
 )
+from enrichment.sources.mal.mal_mapper import anime_from_mal
 
 ONE_PIECE_URL = "https://myanimelist.net/anime/21"
 ONE_PIECE_CANONICAL_URL = "https://myanimelist.net/anime/21/One_Piece"
@@ -302,12 +303,13 @@ def test_build_anime_from_raw_one_piece_page_separates_external_and_streaming_li
     assert external_names.isdisjoint(streaming_names)
 
 
-def test_build_anime_from_raw_one_piece_page_reads_synopsis_and_pictures(
+def test_build_anime_from_raw_one_piece_page_reads_synopsis_and_pictures_without_background(
     mal_anime_extracted,
 ) -> None:
     anime = _build(mal_anime_extracted)
     assert anime.synopsis is not None and "Luffy" in anime.synopsis
     assert len(anime.picture_urls) >= 1
+    assert "background" not in anime_from_mal(anime)
 
 
 def test_build_anime_from_raw_one_piece_page_reads_theme_songs_without_platform_links(
