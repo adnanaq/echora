@@ -56,7 +56,7 @@ class AnimeFieldMapper:
         return " || ".join(filter(None, sections))
 
     def _extract_anime_core_section(self, anime: Anime) -> str:
-        """Extract core title, synopsis, and background text for an anime.
+        """Extract core title and synopsis text for an anime.
 
         Args:
             anime: Anime model instance to extract core text from.
@@ -70,7 +70,6 @@ class AnimeFieldMapper:
             f"Japanese: {anime.title_japanese}" if anime.title_japanese else "",
             f"Synonyms: {', '.join(anime.synonyms)}" if anime.synonyms else "",
             f"Story: {anime.synopsis}" if anime.synopsis else "",
-            f"Production Background: {anime.background}" if anime.background else "",
         ]
         return " | ".join(filter(None, title_parts))
 

@@ -44,7 +44,6 @@ fn build_episode_save(
         title_japanese: None,
         title_romaji: None,
         synopsis: None,
-        description: None,
         aired_at: None,
         duration_seconds: None,
         is_filler: false,

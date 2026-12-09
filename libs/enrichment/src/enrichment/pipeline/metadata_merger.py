@@ -17,7 +17,7 @@ Three mechanisms cover the whole model:
     carrying the evidence for its own rule.
   * **union** - list fields, deduplicated on a per-field key.
 
-Single-source fields (`background`, `titles`, `hiatus`, ...) need no special
+Single-source fields (`titles`, `hiatus`, ...) need no special
 case: first-signal over one candidate is a passthrough.
 
 `id` is assigned here rather than by a provider. It is derived from the work's
@@ -109,10 +109,7 @@ _FIRST_SIGNAL: tuple[str, ...] = (
 
 # Single-source fields. Kept apart from _FIRST_SIGNAL only so that a second
 # provider appearing later is noticed rather than silently absorbed.
-_SINGLE_SOURCE: tuple[str, ...] = (
-    "background",
-    "hiatus",
-)
+_SINGLE_SOURCE: tuple[str, ...] = ("hiatus",)
 
 
 def _ranked(records: dict[str, dict[str, Any]]) -> Ranked:

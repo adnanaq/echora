@@ -137,17 +137,6 @@ def test_anime_from_mal_without_rating_gives_unknown_rating() -> None:
     assert anime_from_mal(_anime())["rating"] == "UNKNOWN"
 
 
-def test_anime_from_mal_background_kept() -> None:
-    assert anime_from_mal(_anime(background="Began in 1997."))["background"] == (
-        "Began in 1997."
-    )
-
-
-def test_anime_from_mal_placeholder_background_omitted() -> None:
-    anime = _anime(background="No background information has been added to this title.")
-    assert "background" not in anime_from_mal(anime)
-
-
 def test_anime_from_mal_statistics_kept_as_stated() -> None:
     statistics = anime_from_mal(_one_piece())["statistics"]["mal"]
     assert statistics == {

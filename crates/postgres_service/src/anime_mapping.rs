@@ -71,7 +71,6 @@ pub fn build_save_anime_input(
     let mapped_episodes = build_episode_references(episodes)?;
 
     let Anime {
-        background,
         country_of_origin,
         duration_seconds,
         episode_count,
@@ -219,7 +218,6 @@ pub fn build_save_anime_input(
         is_nsfw,
         country_of_origin,
         synopsis,
-        background,
         aired_from,
         aired_to,
         score_weighted,

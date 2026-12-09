@@ -85,7 +85,6 @@ pub(crate) fn build_get_anime_response(
         is_nsfw: record.is_nsfw,
         country_of_origin: record.country_of_origin,
         synopsis: record.synopsis,
-        background: record.background,
         titles: record
             .titles
             .into_iter()
@@ -151,7 +150,6 @@ pub(crate) fn build_get_episode_response(
     let episode = Episode {
         aired_at: record.aired_at.map(to_proto_timestamp),
         anime_id: Some(record.anime_id.to_string()),
-        description: record.description,
         duration_seconds: record.duration_seconds,
         episode_number: record.episode_number,
         is_filler: record.is_filler,
@@ -599,7 +597,6 @@ mod tests {
             is_nsfw: None,
             country_of_origin: None,
             synopsis: None,
-            background: None,
             aired_from: None,
             aired_to: None,
             score_weighted: None,
@@ -783,7 +780,6 @@ mod tests {
             title_japanese: None,
             title_romaji: None,
             synopsis: None,
-            description: None,
             aired_at: None,
             duration_seconds: None,
             is_filler: false,
@@ -1256,7 +1252,6 @@ mod tests {
             title_japanese: None,
             title_romaji: None,
             synopsis: None,
-            description: None,
             aired_at: None,
             duration_seconds: None,
             is_filler: false,

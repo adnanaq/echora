@@ -134,18 +134,6 @@ def _aired_and_premiered(aired: object, premiered: object) -> dict[str, Any]:
     }
 
 
-def _background_text(value: object) -> object:
-    """Strip the background; MAL's placeholder for a missing one becomes None.
-
-    >>> _background_text("No background information has been added to this title.") is None
-    True
-    """
-    value = strip_text_or_none(value)
-    if isinstance(value, str) and "no background information" in value.lower():
-        return None
-    return value
-
-
 def _ranked_or_none(value: int | None) -> int | None:
     """Treat rank 0 as not ranked; MAL shows #0 for an anime it has not ranked."""
     return value or None
@@ -270,7 +258,6 @@ class MalAnime(BaseModel):
 
     # Text
     synopsis: str | None = None
-    background: Annotated[str | None, BeforeValidator(_background_text)] = None
 
     # Arrays
     genres: list[str] = []

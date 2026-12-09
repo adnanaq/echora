@@ -95,7 +95,6 @@ def test_build_anime_proto_populates_all_fields_and_sorts() -> None:
         "title": "Full Test Anime",
         "title_english": "Full Test",
         "title_japanese": "テスト",
-        "background": "Original work.",
         "country_of_origin": "JP",
         "synopsis": "A summary.",
         "duration_seconds": 1440,

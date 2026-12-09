@@ -99,8 +99,6 @@ _XPATHS: dict[str, str] = {
     "canonical_url": "//link[@rel='canonical']/@href",
     "synopsis": "//p[@itemprop='description']",
     "cover_image_src": "//img[@itemprop='image']/@data-src",
-    # Background (outer HTML of the containing <td>; regex in _build extracts text)
-    "background_raw": "//h2[@id='background']/parent::div/parent::td",
     # Related entries
     "related_tile_entries": "//div[contains(@class,'entries-tile')]/div[contains(@class,'entry')]",
     "related_table_rows": "//table[contains(@class,'entries-table')]//tr[td[2]]",
@@ -273,7 +271,6 @@ def _extract_anime_from_html(html_text: str) -> dict[str, Any] | None:
         "producers": _company_list("producers"),
         "licensors": _company_list("licensors"),
         "studios": _company_list("studios"),
-        "background_raw": _html("background_raw"),
         "related_tile_entries": tile_entries,
         "related_table_entries": table_entries,
         "external_sources_raw": external_sources_raw,
@@ -592,15 +589,6 @@ def _build_anime_from_raw(
         if item.get("name") and item.get("source")
     ]
 
-    bg_html = raw.get("background_raw") or ""
-    background: str | None = None
-    if bg_html:
-        bg_match = re.search(
-            r'id="background".*?</h2>(.*?)(?:<div|<!--|$)', bg_html, re.DOTALL
-        )
-        if bg_match:
-            background = re.sub(r"<[^>]+>", "", bg_match.group(1))
-
     related_entries = _parse_all_related_entries(raw)
 
     canonical = raw.get("canonical_url")
@@ -627,7 +615,6 @@ def _build_anime_from_raw(
             "members": raw.get("members"),
             "favorites": raw.get("favorites"),
             "synopsis": raw.get("synopsis"),
-            "background": background,
             "genres": genres,
             "themes": themes,
             "demographics": demographics,
