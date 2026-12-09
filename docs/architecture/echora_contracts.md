@@ -60,8 +60,8 @@ The hand-written Pydantic models in `libs/common/src/common/models/anime.py` are
 | `shared_proto/v1/` | `libs/common/src/shared_proto/` |
 | `postgres_service/v1/` | `libs/common/src/postgres_proto/` |
 | `events/v1/` | `libs/common/src/events_proto/` (~~ECHO-90~~) |
-| `vector_service/v1/` | `apps/vector_service/src/vector_proto/` |
-| `enrichment_service/v1/` | `apps/enrichment_service/src/enrichment_proto/` |
+| `vector_service/v1/` | `apps/vector_service/src/vector_proto/`; in the agent design `libs/common/src/vector_proto/`, see [[agent_service#Changes to the Current Code\|Agent Service]] (ECHO-115) |
+| `enrichment_service/v1/` | `apps/enrichment_service/src/enrichment_proto/`; in the agent design `libs/common/src/enrichment_proto/`, see [[agent_service#Changes to the Current Code\|Agent Service]] (ECHO-115) |
 
 ```python
 from shared_proto.v1 import anime_pb2

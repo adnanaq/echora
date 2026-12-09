@@ -41,7 +41,7 @@ Temporal is the **durable execution engine** that runs the [[update_service|Upda
 
 The Temporal Server keeps workflow state, timers and task queues, and dispatches tasks. It never runs workflow code; the workers do.
 
-- **Image:** `temporalio/server`, 1.31 or later, the first release with task queue priority and fairness generally available. Pin the release current at setup time from the [release page](https://github.com/temporalio/temporal/releases), and use the `temporalio/admin-tools` image of the same version. (P-ECHO-21)
+- **Image:** `temporalio/server`, 1.32 or later: task queue priority and fairness are generally available from 1.31, and the Agent Service's searches run as standalone activities, which need 1.32. Pin the release current at setup time from the [release page](https://github.com/temporalio/temporal/releases), and use the `temporalio/admin-tools` image of the same version. (P-ECHO-21)
 - **Databases:** PostgreSQL, with two databases of its own, `temporal` (executions and history) and `temporal_visibility` (what the UI lists and filters). No Elasticsearch is needed at this size.
   - ~~In development the CLI dev server keeps its own file database instead, see [[#Local Development]]. (ECHO-95)~~
   - In production they get a cluster of their own, or at least their own connection budget, since Temporal writes and vacuums heavily. (P-ECHO-21)
@@ -57,10 +57,14 @@ The Temporal Server keeps workflow state, timers and task queues, and dispatches
 
 ### Temporal Worker
 
-The Update Service, a Rust process built with the [Temporal Rust SDK](https://temporal.io/blog/build-durable-applications-rust-temporal-rust-sdk-now-generally-available), registers the workflow and activity implementations and polls the Temporal Server for tasks. Its activities call the Enrichment Service, the Agent Service and the PostgreSQL Service over gRPC with `tonic`. (~~ECHO-111~~, ECHO-115)
+The Update Service, a Rust process built with the [Temporal Rust SDK](https://temporal.io/blog/build-durable-applications-rust-temporal-rust-sdk-now-generally-available), registers the workflow and activity implementations and polls the Temporal Server for tasks. Its activities call the Enrichment Service and the PostgreSQL Service over gRPC with `tonic`. (~~ECHO-111~~)
+
+The Agent Service is a second worker, written in Python with the [Temporal Python SDK](https://docs.temporal.io/develop/python). It polls the `agent-service` queue and runs `RunAgentBranchWorkflow` and `FillBlankFieldsWorkflow` from `libs/agent_workflows` and their activities. Pydantic AI runs inside the activities, one per writer attempt and one per judge run. A Rust refresh starts `RunAgentBranchWorkflow` by its type name on that queue, so the two workers share only the workflow's type name and its JSON input. See [[agent_service|Agent Service]].
 
 - **Task queues:** see [[update_service#Temporal Worker Configuration|Update Service]].
-  - `update-service` for workflows and merges, and `agent-service` for AI activities. (ECHO-95)
+  - `update-service` for workflows and merges, and `agent-service` for the Agent Service's workflows and activities. (ECHO-95)
+  - `agent-model` for the Agent Service's writer attempts and judge runs, whose slots follow the vLLM servers. (ECHO-115)
+  - `agent-search` for the Agent Service's web searches, run as standalone activities, whose rate limit follows what the search engines accept. (ECHO-115)
   - One `provider-<name>` queue per provider. (~~ECHO-113~~)
 - **Scaling:** add worker replicas. Temporal spreads tasks across every worker polling a queue, and the rate limits below stay the same however many workers there are. (ECHO-95)
 
@@ -70,11 +74,11 @@ The Update Service, a Rust process built with the [Temporal Rust SDK](https://te
 
 | Concept | Usage |
 |---------|-------|
-| **Workflow** | A durable, resumable run: one refresh of a work, an episode or a character, a sweep, a seed load, or one tracked episode. |
+| **Workflow** | A durable, resumable run: one refresh of a work, an episode or a character, a sweep, a seed load, one tracked episode, or an agent branch run or fill pass. |
 | **Activity** | One step of a workflow, a gRPC call to another service. Retried on its own when it fails. |
 | **Timer** | A durable wait, such as a tracked episode sleeping until its air time. |
-| **Schedule** | A recurring start: the weekly sweep, the daily score refresh and the daily episode tracking, each with the `Skip` overlap policy so a run still going is never started twice. |
-| **Signal** | A fire-and-forget message to a running workflow, such as `merge_requested` sent to a work's refresh after a synopsis is written. |
+| **Schedule** | A recurring start: the weekly sweep, the daily score refresh, the daily episode tracking, and the 15-minute requested merges, each with the `Skip` overlap policy so a run still going is never started twice. |
+| **Signal** | A fire-and-forget message to a running workflow, such as `merge_requested` sent to a work's refresh after an agent branch run saves a value. |
 | **Update** | A validated request to a running workflow, such as `fetch_requested` (rejected before history if its payload is malformed). |
 | **Priority and fairness** | The order tasks leave a queue: user requests first, then episode tracking, then the sweep and the seed load sharing what is left. |
 | **Namespace** | Echora workflows run in the `echora` namespace in production and in `echora-dev` in development. |
@@ -88,6 +92,7 @@ The Update Service, a Rust process built with the [Temporal Rust SDK](https://te
 | ~~Namespace~~ | ~~`echora` in production, `echora-dev` in development (ECHO-95)~~ |
 | Retention | 7 days. A week of refreshes is hundreds of thousands of closed workflows, and a longer retention multiplies what the visibility database holds and what its count queries scan; measured at full volume before production. Set on `echora` by the deployed `admin-tools` step; the dev server keeps Temporal's default (P-ECHO-21) |
 | Archival | Disabled; enable for long-term audit if needed |
+| Search attribute | `AgentBranch`, a keyword, created the same way as `RefreshTrigger`, filters the Agent Service's runs by agent branch (ECHO-115) |
 | ~~Search attribute~~ | ~~`RefreshTrigger`, a keyword, created with `temporal operator search-attribute create --namespace echora --name RefreshTrigger --type Keyword`, and with `--search-attribute RefreshTrigger=Keyword` on the dev server (ECHO-95)~~ |
 
 ---
@@ -121,7 +126,7 @@ matching.numTaskqueueWritePartitions:
     value: 1
 ```
 
-Read and write partitions are set to the same value. On a running server, lowering them changes the write partitions first and the read partitions after, so no task is left on a partition nobody reads. The `update-service` queue keeps the default.
+Read and write partitions are set to the same value. On a running server, lowering them changes the write partitions first and the read partitions after, so no task is left on a partition nobody reads. The `update-service` queue keeps the default. The `agent-service`, `agent-model` and `agent-search` queues are pinned to one partition too, since a work a user opens must go ahead of a seed load there, and all three stay far below 400 tasks a second. (ECHO-115)
 
 ### Rate limits
 
@@ -146,8 +151,8 @@ A limit set this way takes precedence over `max_task_queue_activities_per_second
 
 [Worker Versioning](https://temporal.io/blog/replay-2026-product-announcements) is generally available and replaces the older build-ID versioning. A running workflow stays on the worker version that started it, so a deploy never breaks a workflow in flight, and workflow code needs no patching branches for every change. Each workflow type picks its behaviour by how long it runs:
 
-- **Pinned:** refreshes and `WriteSynopsisWorkflow`, which finish in minutes, so an old worker version drains quickly.
-- **Moves to new code:** `SweepCatalogueWorkflow`, `LoadSeedReleaseWorkflow` and `FetchBudgetedPagesWorkflow` continue as new between batches and take the new version there. Episode trackers, which live up to two weeks, use auto-upgrade, with patching where their steps change.
+- **Pinned:** refreshes and `RunAgentBranchWorkflow`, which finish in minutes, so an old worker version drains quickly. The Python worker sets this through `WorkerDeploymentConfig`.
+- **Moves to new code:** `SweepCatalogueWorkflow`, `LoadSeedReleaseWorkflow`, `FetchBudgetedPagesWorkflow` and the Agent Service's `FillBlankFieldsWorkflow` continue as new between batches and take the new version there. Episode trackers, which live up to two weeks, use auto-upgrade, with patching where their steps change.
 
 ~~A one-day spike with the Rust SDK proves each feature the workflows use before the Update Service is built: the `USE_EXISTING` conflict policy, signal-with-start, schedules, search attributes and visibility counts, priority and fairness keys, and Worker Versioning. The Rust SDK's worker options take deployment-based versioning through `WorkerDeploymentOptions`. (ECHO-95)~~
 
@@ -244,7 +249,7 @@ The rules these workflows follow, each explained in [[update_service|Update Serv
 - Other workflows are started through the client in an activity, never as child workflows. (~~ECHO-111~~)
 - An activity waiting on a long gRPC call heartbeats while it waits.
   - `refresh_page`, `merge_anime`, `merge_episode`, `merge_character`, and `start_entity_workflows` heartbeat every 20 seconds and watch cancellation. (~~ECHO-111~~, ~~ECHO-112~~)
-  - `write_synopsis` heartbeats while `WriteSynopsis` runs. (ECHO-115)
+  - The Agent Service's `run_writer_attempt` and `run_judge` heartbeat every 20 seconds from a background task while the agent runs. See [[agent_service#The attempt activities|Agent Service]].
 - A gRPC status a retry cannot fix is returned as a non-retryable failure. (~~ECHO-111~~)
 - A workflow checks for pending `merge_requested` signals or `fetch_requested` updates after every final activity (`start_entity_workflows` and `record_refresh`), right before it returns. (~~ECHO-111~~, ~~ECHO-112~~)
 
