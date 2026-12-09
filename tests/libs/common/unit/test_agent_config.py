@@ -4,12 +4,12 @@ from unittest.mock import patch
 from common.config import AgentConfig, Settings
 
 
-def test_agent_config_defaults_read_seed_cleaning_data() -> None:
+def test_agent_config_defaults_read_agent_data_dir() -> None:
     with patch.dict("os.environ", {}, clear=True):
         config = AgentConfig()
     assert (config.typesafe_api_key, config.agent_data_dir) == (
         None,
-        Path("data/seed_cleaning"),
+        Path("data/agent"),
     )
 
 
@@ -18,7 +18,7 @@ def test_agent_config_reads_environment_variables() -> None:
         "os.environ",
         {
             "TYPESAFE_API_KEY": "typesafe-key",
-            "AGENT_DATA_DIR": "/app/data/seed_cleaning",
+            "AGENT_DATA_DIR": "/app/data/agent",
         },
         clear=True,
     ):
@@ -27,7 +27,7 @@ def test_agent_config_reads_environment_variables() -> None:
     assert (
         config.typesafe_api_key.get_secret_value(),
         config.agent_data_dir,
-    ) == ("typesafe-key", Path("/app/data/seed_cleaning"))
+    ) == ("typesafe-key", Path("/app/data/agent"))
 
 
 def test_settings_holds_agent_config() -> None:

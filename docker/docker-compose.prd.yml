@@ -266,7 +266,7 @@ services:
     init: true
     shm_size: 1gb
     volumes:
-      - ../data:/app/data:ro
+      - ../data/seed_cleaning:/app/data/seed_cleaning
       - ../assets/seed_data:/app/assets/seed_data
       - enrichment-temp:/app/temp
     networks:
@@ -295,8 +295,10 @@ services:
       - AGENT_SERVICE_PORT=8005
       - AGENT_DATA_DIR=/app/data/agent
       - TYPESAFE_API_KEY=${TYPESAFE_API_KEY:-}
+      # Off until a production collector exists (see vector-service).
+      - OTEL_ENABLED=false
     volumes:
-      - ../data:/app/data:ro
+      - ../data/agent:/app/data/agent
     networks:
       - echora-network
     healthcheck:

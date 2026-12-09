@@ -1,14 +1,17 @@
-"""Unit tests for AgentService gRPC handlers and health check setup."""
-
 import asyncio
 import socket
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
+from types import SimpleNamespace
+from unittest.mock import create_autospec, patch
 
 import grpc
+import httpx2
 import pytest
 from agent_proto.v1 import agent_service_pb2, agent_service_pb2_grpc
+from agent_service import main as agent_main_module
+from agent_service.agents import review_cases as review_cases_module
 from agent_service.agents.review_cases import (
     ReviewCasesAgent,
     build_default_typesafe_client,
@@ -18,6 +21,7 @@ from common.config import AgentConfig, ServiceConfig, Settings
 from common.config.settings import Environment
 from grpc_health.v1 import health_pb2, health_pb2_grpc
 from match_suggestions import (
+    JEV_MODEL,
     PAIR_JUDGMENTS_FILE_NAME,
     QUESTION_VERSION,
     JsonlPairJudgmentStore,
@@ -26,6 +30,11 @@ from match_suggestions import (
 from pydantic import SecretStr
 from review_page.agent_suggestions_client import GrpcAgentSuggestionsClient
 from shared_proto.v1 import review_cases_pb2
+from typesafe_sdk import (
+    AsyncTypeSafeClient,
+    TypeSafeAuthenticationError,
+    TypeSafePermissionDeniedError,
+)
 from work_matching import (
     ProviderPage,
     ReviewCase,
@@ -81,7 +90,6 @@ def _build_open_split_case() -> ReviewCase:
 
 @pytest.mark.asyncio
 async def test_suggest_page_answers_returns_stored_suggestions(tmp_path: Path) -> None:
-    """Verify SuggestPageAnswers returns confident suggestions from stored judgments."""
     store = JsonlPairJudgmentStore(tmp_path / PAIR_JUDGMENTS_FILE_NAME)
     store.add_judgments(
         [
@@ -103,7 +111,7 @@ async def test_suggest_page_answers_returns_stored_suggestions(tmp_path: Path) -
     request = agent_service_pb2.SuggestPageAnswersRequest(
         review_case=convert_case_to_message(review_case)
     )
-    context = MagicMock(spec=grpc.aio.ServicerContext)
+    context = create_autospec(grpc.aio.ServicerContext, instance=True)
 
     response = await handler.suggest_page_answers(request, context)
 
@@ -114,10 +122,9 @@ async def test_suggest_page_answers_returns_stored_suggestions(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
-async def test_suggest_page_answers_returns_empty_for_answered_case(
+async def test_suggest_page_answers_answered_case_returns_empty(
     tmp_path: Path,
 ) -> None:
-    """Verify SuggestPageAnswers returns no suggestions when a case already has an answer."""
     store = JsonlPairJudgmentStore(tmp_path / PAIR_JUDGMENTS_FILE_NAME)
     handler = ReviewCasesAgent(store)
     answered_case = _build_open_split_case().model_copy(
@@ -126,7 +133,7 @@ async def test_suggest_page_answers_returns_empty_for_answered_case(
     request = agent_service_pb2.SuggestPageAnswersRequest(
         review_case=convert_case_to_message(answered_case)
     )
-    context = MagicMock(spec=grpc.aio.ServicerContext)
+    context = create_autospec(grpc.aio.ServicerContext, instance=True)
 
     response = await handler.suggest_page_answers(request, context)
 
@@ -134,15 +141,14 @@ async def test_suggest_page_answers_returns_empty_for_answered_case(
 
 
 @pytest.mark.asyncio
-async def test_suggest_page_answers_aborts_when_review_case_missing(
+async def test_suggest_page_answers_missing_review_case_aborts(
     tmp_path: Path,
 ) -> None:
-    """Verify SuggestPageAnswers rejects requests missing review_case."""
     store = JsonlPairJudgmentStore(tmp_path / PAIR_JUDGMENTS_FILE_NAME)
     handler = ReviewCasesAgent(store)
     request = agent_service_pb2.SuggestPageAnswersRequest()
-    context = MagicMock(spec=grpc.aio.ServicerContext)
-    context.abort = AsyncMock(side_effect=RuntimeError("aborted"))
+    context = create_autospec(grpc.aio.ServicerContext, instance=True)
+    context.abort.side_effect = RuntimeError("aborted")
 
     with pytest.raises(RuntimeError, match="aborted"):
         await handler.suggest_page_answers(request, context)
@@ -154,16 +160,15 @@ async def test_suggest_page_answers_aborts_when_review_case_missing(
 
 
 @pytest.mark.asyncio
-async def test_suggest_page_answers_aborts_on_invalid_review_case(
+async def test_suggest_page_answers_empty_entries_aborts(
     tmp_path: Path,
 ) -> None:
-    """Verify SuggestPageAnswers rejects malformed review_case payloads."""
     store = JsonlPairJudgmentStore(tmp_path / PAIR_JUDGMENTS_FILE_NAME)
     handler = ReviewCasesAgent(store)
     invalid_message = review_cases_pb2.ReviewCase(case_name="bad")
     request = agent_service_pb2.SuggestPageAnswersRequest(review_case=invalid_message)
-    context = MagicMock(spec=grpc.aio.ServicerContext)
-    context.abort = AsyncMock(side_effect=RuntimeError("aborted"))
+    context = create_autospec(grpc.aio.ServicerContext, instance=True)
+    context.abort.side_effect = RuntimeError("aborted")
 
     with pytest.raises(RuntimeError, match="aborted"):
         await handler.suggest_page_answers(request, context)
@@ -172,10 +177,9 @@ async def test_suggest_page_answers_aborts_on_invalid_review_case(
 
 
 @pytest.mark.asyncio
-async def test_suggest_page_answers_rejects_invalid_review_case_message(
+async def test_suggest_page_answers_invalid_review_case_aborts(
     tmp_path: Path,
 ) -> None:
-    """Verify SuggestPageAnswers rejects protobuf review cases that fail validation."""
     store = JsonlPairJudgmentStore(tmp_path / PAIR_JUDGMENTS_FILE_NAME)
     handler = ReviewCasesAgent(store)
     invalid_message = review_cases_pb2.ReviewCase(
@@ -188,8 +192,8 @@ async def test_suggest_page_answers_rejects_invalid_review_case_message(
         ],
     )
     request = agent_service_pb2.SuggestPageAnswersRequest(review_case=invalid_message)
-    context = MagicMock(spec=grpc.aio.ServicerContext)
-    context.abort = AsyncMock(side_effect=RuntimeError("aborted"))
+    context = create_autospec(grpc.aio.ServicerContext, instance=True)
+    context.abort.side_effect = RuntimeError("aborted")
 
     with pytest.raises(RuntimeError, match="aborted"):
         await handler.suggest_page_answers(request, context)
@@ -205,10 +209,9 @@ def _pick_free_port() -> int:
 
 
 @pytest.mark.asyncio
-async def test_grpc_end_to_end_suggest_page_answers_and_health_check(
+async def test_grpc_suggest_page_answers_and_health_check_succeed(
     tmp_path: Path,
 ) -> None:
-    """Verify AgentService serves SuggestPageAnswers and gRPC health checks end to end."""
     store = JsonlPairJudgmentStore(tmp_path / PAIR_JUDGMENTS_FILE_NAME)
     store.add_judgments(
         [
@@ -242,11 +245,21 @@ async def test_grpc_end_to_end_suggest_page_answers_and_health_check(
             )
             assert health_response.status == health_pb2.HealthCheckResponse.SERVING
 
-        client = GrpcAgentSuggestionsClient(listen_address)
-        suggestions = await asyncio.to_thread(
-            client.suggest_page_answers, _build_open_split_case()
-        )
+        with (
+            patch.object(
+                grpc, "insecure_channel", wraps=grpc.insecure_channel
+            ) as open_channel,
+            GrpcAgentSuggestionsClient(listen_address) as client,
+        ):
+            suggestions = await asyncio.to_thread(
+                client.suggest_page_answers, _build_open_split_case()
+            )
+            repeated_suggestions = await asyncio.to_thread(
+                client.suggest_page_answers, _build_open_split_case()
+            )
+        assert open_channel.call_count == 1
         assert len(suggestions) == 1
+        assert repeated_suggestions == suggestions
         assert suggestions[0].page_key == "anilist:anime:19"
         assert suggestions[0].answer_word == "work 1"
         assert suggestions[0].score == pytest.approx(0.92)
@@ -254,87 +267,96 @@ async def test_grpc_end_to_end_suggest_page_answers_and_health_check(
         await server.stop(grace=0)
 
 
-def test_grpc_agent_suggestions_client_returns_empty_when_unreachable() -> None:
-    """Verify GrpcAgentSuggestionsClient degrades gracefully when server is unreachable."""
+def test_grpc_agent_suggestions_client_unreachable_returns_empty() -> None:
     closed_port = _pick_free_port()
-    client = GrpcAgentSuggestionsClient(f"127.0.0.1:{closed_port}", timeout_seconds=0.2)
-    assert client.suggest_page_answers(_build_open_split_case()) == ()
+    with GrpcAgentSuggestionsClient(
+        f"127.0.0.1:{closed_port}", timeout_seconds=0.2
+    ) as client:
+        assert client.suggest_page_answers(_build_open_split_case()) == ()
+
+
+def test_grpc_agent_suggestions_client_close_channel_reopens_on_next_call() -> None:
+    closed_port = _pick_free_port()
+    with patch.object(
+        grpc, "insecure_channel", wraps=grpc.insecure_channel
+    ) as open_channel:
+        client = GrpcAgentSuggestionsClient(
+            f"127.0.0.1:{closed_port}", timeout_seconds=0.1
+        )
+        client.close_channel()
+        assert open_channel.call_count == 0
+        assert client.suggest_page_answers(_build_open_split_case()) == ()
+        assert client.suggest_page_answers(_build_open_split_case()) == ()
+        assert open_channel.call_count == 1
+        client.close_channel()
+        assert client.suggest_page_answers(_build_open_split_case()) == ()
+        assert open_channel.call_count == 2
+        client.close_channel()
 
 
 @pytest.mark.asyncio
-async def test_serve_and_sigterm_shutdown(tmp_path: Path) -> None:
-    """Verify serve starts the server and SIGTERM registration stops it."""
+async def test_serve_and_sigterm_shutdown_stop_server(tmp_path: Path) -> None:
     port = _pick_free_port()
     settings = Settings(
         environment=Environment.DEVELOPMENT,
         service=ServiceConfig(agent_service_host="127.0.0.1", agent_service_port=port),
         agent=AgentConfig(agent_data_dir=tmp_path),
     )
-    fake_server = MagicMock(spec=grpc.aio.Server)
-    fake_server.start = AsyncMock()
-    fake_server.wait_for_termination = AsyncMock()
-    fake_server.stop = AsyncMock()
+    server = create_autospec(grpc.aio.Server, instance=True)
 
     with (
-        patch("agent_service.main.get_settings", return_value=settings),
-        patch(
-            "agent_service.main.build_grpc_server",
-            AsyncMock(return_value=(fake_server, f"127.0.0.1:{port}")),
+        patch.object(
+            agent_main_module, "get_settings", return_value=settings, autospec=True
         ),
+        patch.object(
+            agent_main_module,
+            "build_grpc_server",
+            return_value=(server, f"127.0.0.1:{port}"),
+            autospec=True,
+        ),
+        patch.object(agent_main_module, "stop_logging", autospec=True) as stop_log,
     ):
         await serve()
 
-    fake_server.start.assert_awaited_once()
-    fake_server.wait_for_termination.assert_awaited_once()
+    server.start.assert_awaited_once()
+    server.wait_for_termination.assert_awaited_once()
+    server.stop.assert_awaited_once_with(grace=5)
+    stop_log.assert_called_once()
 
-    mock_loop = MagicMock()
-    with patch("asyncio.get_running_loop", return_value=mock_loop):
-        _register_sigterm_shutdown(fake_server, grace=0)
-    handle_sigterm = mock_loop.add_signal_handler.call_args.args[1]
+    server.stop.reset_mock()
+    event_loop = create_autospec(asyncio.AbstractEventLoop, instance=True)
+    with patch.object(asyncio, "get_running_loop", return_value=event_loop):
+        _register_sigterm_shutdown(server, grace=0)
+    handle_sigterm = event_loop.add_signal_handler.call_args.args[1]
     assert callable(handle_sigterm)
     handle_sigterm()
     await asyncio.sleep(0)
-    fake_server.stop.assert_awaited_once_with(grace=0)
+    server.stop.assert_awaited_once_with(grace=0)
 
 
-def test_register_sigterm_shutdown_handles_unsupported_platform() -> None:
-    """Verify SIGTERM registration logs a warning instead of raising on unsupported loops."""
-    fake_server = MagicMock(spec=grpc.aio.Server)
-    mock_loop = MagicMock()
-    mock_loop.add_signal_handler.side_effect = NotImplementedError
+def test_register_sigterm_shutdown_unsupported_platform_logs_warning() -> None:
+    server = create_autospec(grpc.aio.Server, instance=True)
+    event_loop = create_autospec(asyncio.AbstractEventLoop, instance=True)
+    event_loop.add_signal_handler.side_effect = NotImplementedError
 
-    with patch("asyncio.get_running_loop", return_value=mock_loop):
-        _register_sigterm_shutdown(fake_server)
+    with patch.object(asyncio, "get_running_loop", return_value=event_loop):
+        _register_sigterm_shutdown(server)
 
 
 def test_main_invokes_asyncio_run() -> None:
-    """Verify main delegates to asyncio.run(serve())."""
-    from agent_service import main as main_module
-
-    async def _noop() -> None:
-        return None
-
-    coro = _noop()
-    try:
-        with (
-            patch.object(main_module, "serve", new=MagicMock(return_value=coro)),
-            patch("asyncio.run") as run_mock,
-        ):
-            main_module.main()
-        run_mock.assert_called_once_with(coro)
-    finally:
-        coro.close()
+    with patch.object(agent_main_module, "serve", autospec=True) as serve_fn:
+        agent_main_module.main()
+    serve_fn.assert_awaited_once_with()
 
 
 @pytest.mark.asyncio
-async def test_judge_open_cases_returns_empty_without_api_key(tmp_path: Path) -> None:
-    """Verify JudgeOpenCases returns zeros when TYPESAFE_API_KEY is unset."""
+async def test_judge_open_cases_missing_api_key_returns_empty(tmp_path: Path) -> None:
     store = JsonlPairJudgmentStore(tmp_path / PAIR_JUDGMENTS_FILE_NAME)
     handler = ReviewCasesAgent(store, typesafe_api_key=None)
     request = agent_service_pb2.JudgeOpenCasesRequest(
         review_cases=[convert_case_to_message(_build_open_split_case())]
     )
-    context = MagicMock(spec=grpc.aio.ServicerContext)
+    context = create_autospec(grpc.aio.ServicerContext, instance=True)
 
     response = await handler.judge_open_cases(request, context)
 
@@ -344,8 +366,7 @@ async def test_judge_open_cases_returns_empty_without_api_key(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
-async def test_judge_open_cases_rejects_invalid_review_case(tmp_path: Path) -> None:
-    """Verify JudgeOpenCases aborts with INVALID_ARGUMENT on malformed cases."""
+async def test_judge_open_cases_invalid_review_case_aborts(tmp_path: Path) -> None:
     store = JsonlPairJudgmentStore(tmp_path / PAIR_JUDGMENTS_FILE_NAME)
     handler = ReviewCasesAgent(store, typesafe_api_key="test-key")
     invalid_message = review_cases_pb2.ReviewCase(
@@ -358,8 +379,8 @@ async def test_judge_open_cases_rejects_invalid_review_case(tmp_path: Path) -> N
         ],
     )
     request = agent_service_pb2.JudgeOpenCasesRequest(review_cases=[invalid_message])
-    context = MagicMock(spec=grpc.aio.ServicerContext)
-    context.abort = AsyncMock(side_effect=RuntimeError("aborted"))
+    context = create_autospec(grpc.aio.ServicerContext, instance=True)
+    context.abort.side_effect = RuntimeError("aborted")
 
     with pytest.raises(RuntimeError, match="aborted"):
         await handler.judge_open_cases(request, context)
@@ -368,85 +389,137 @@ async def test_judge_open_cases_rejects_invalid_review_case(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
-async def test_judge_open_cases_skips_when_no_pair_requests_needed(
+async def test_judge_open_cases_no_pair_requests_skips_client(
     tmp_path: Path,
 ) -> None:
-    """Verify JudgeOpenCases does not open a TypeSafe client when pairs are stored."""
     store = JsonlPairJudgmentStore(tmp_path / PAIR_JUDGMENTS_FILE_NAME)
     case = _build_open_split_case()
-    client_factory = MagicMock()
+    client_factory_called = False
+
+    @asynccontextmanager
+    async def _client_factory(api_key: str):
+        nonlocal client_factory_called
+        client_factory_called = True
+        yield create_autospec(AsyncTypeSafeClient, instance=True)
+
     handler = ReviewCasesAgent(
-        store, typesafe_api_key="test-key", client_factory=client_factory
+        store, typesafe_api_key="test-key", client_factory=_client_factory
     )
-    # Mark case as answered so list_pair_requests returns nothing.
     answered_case = case.model_copy(update={"answer": {"anilist:anime:19": "work 1"}})
     request = agent_service_pb2.JudgeOpenCasesRequest(
         review_cases=[convert_case_to_message(answered_case)]
     )
-    context = MagicMock(spec=grpc.aio.ServicerContext)
+    context = create_autospec(grpc.aio.ServicerContext, instance=True)
 
     response = await handler.judge_open_cases(request, context)
 
     assert response.judged_pair_count == 0
-    client_factory.assert_not_called()
+    assert client_factory_called is False
 
 
 @pytest.mark.asyncio
 async def test_judge_open_cases_judges_pairs_with_synopses_and_persists(
     tmp_path: Path,
 ) -> None:
-    """Verify JudgeOpenCases passes synopses, judges unstored pairs, and returns counts."""
-    from contextlib import asynccontextmanager
-    from types import SimpleNamespace
-
     store = JsonlPairJudgmentStore(tmp_path / PAIR_JUDGMENTS_FILE_NAME)
-    fake_client = object()
+    client = create_autospec(AsyncTypeSafeClient, instance=True)
 
     @asynccontextmanager
-    async def _fake_client_factory(api_key: str):
+    async def _client_factory(api_key: str):
         assert api_key == "test-key"
-        yield fake_client
+        yield client
 
     handler = ReviewCasesAgent(
-        store, typesafe_api_key="test-key", client_factory=_fake_client_factory
+        store, typesafe_api_key="test-key", client_factory=_client_factory
     )
     request = agent_service_pb2.JudgeOpenCasesRequest(
         review_cases=[convert_case_to_message(_build_open_split_case())],
         synopses_by_page_key={"anilist:anime:19": "A great story."},
     )
-    context = MagicMock(spec=grpc.aio.ServicerContext)
+    context = create_autospec(grpc.aio.ServicerContext, instance=True)
 
-    with patch(
-        "agent_service.agents.review_cases.judge_pair_requests",
-        AsyncMock(
-            return_value=SimpleNamespace(
-                judged_pair_count=1,
-                failed_pair_count=0,
-                input_token_count=321,
-            )
+    with patch.object(
+        review_cases_module,
+        "judge_pair_requests",
+        return_value=SimpleNamespace(
+            judged_pair_count=1,
+            failed_pair_count=0,
+            input_token_count=321,
         ),
-    ) as judge_mock:
+        autospec=True,
+    ) as judge_fn:
         response = await handler.judge_open_cases(request, context)
 
     assert response.judged_pair_count == 1
     assert response.failed_pair_count == 0
     assert response.input_token_count == 321
-    pair_requests = judge_mock.await_args.args[0]
+    pair_requests = judge_fn.await_args.args[0]
     assert len(pair_requests) == 1
     assert pair_requests[0].pair_state["page_a"]["synopsis"] == "A great story."
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error", "expected_code"),
+    [
+        (
+            TypeSafeAuthenticationError(401, {"error": "bad key"}, httpx2.Headers()),
+            grpc.StatusCode.UNAUTHENTICATED,
+        ),
+        (
+            TypeSafePermissionDeniedError(
+                403, {"error": "forbidden"}, httpx2.Headers()
+            ),
+            grpc.StatusCode.PERMISSION_DENIED,
+        ),
+    ],
+)
+async def test_judge_open_cases_auth_errors_abort_with_status(
+    tmp_path: Path,
+    error: Exception,
+    expected_code: grpc.StatusCode,
+) -> None:
+    store = JsonlPairJudgmentStore(tmp_path / PAIR_JUDGMENTS_FILE_NAME)
+    client = create_autospec(AsyncTypeSafeClient, instance=True)
+
+    @asynccontextmanager
+    async def _client_factory(api_key: str):
+        yield client
+
+    handler = ReviewCasesAgent(
+        store, typesafe_api_key="test-key", client_factory=_client_factory
+    )
+    request = agent_service_pb2.JudgeOpenCasesRequest(
+        review_cases=[convert_case_to_message(_build_open_split_case())]
+    )
+    context = create_autospec(grpc.aio.ServicerContext, instance=True)
+    context.abort.side_effect = RuntimeError("aborted")
+
+    with (
+        patch.object(
+            review_cases_module,
+            "judge_pair_requests",
+            side_effect=error,
+            autospec=True,
+        ),
+        pytest.raises(RuntimeError, match="aborted"),
+    ):
+        await handler.judge_open_cases(request, context)
+
+    assert context.abort.await_args.args[0] == expected_code
+
+
 def test_build_default_typesafe_client_returns_client() -> None:
-    """Verify build_default_typesafe_client constructs an AsyncTypeSafeClient."""
-    with patch("agent_service.agents.review_cases.AsyncTypeSafeClient") as client_cls:
+    with patch.object(
+        review_cases_module, "AsyncTypeSafeClient", autospec=True
+    ) as client_cls:
         client = build_default_typesafe_client("secret-key")
-    client_cls.assert_called_once_with(api_key="secret-key")
+    client_cls.assert_called_once_with(api_key="secret-key", model=JEV_MODEL)
     assert client is client_cls.return_value
 
 
 @pytest.mark.asyncio
-async def test_grpc_end_to_end_judge_open_cases_via_adapter(tmp_path: Path) -> None:
-    """Verify AgentRoutes delegates JudgeOpenCases over gRPC."""
+async def test_grpc_judge_open_cases_via_adapter_succeeds(tmp_path: Path) -> None:
     port = _pick_free_port()
     settings = Settings(
         environment=Environment.DEVELOPMENT,

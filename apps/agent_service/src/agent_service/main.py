@@ -10,8 +10,44 @@ from agent_service.routes import AgentRoutes
 from agent_service.runtime import build_runtime
 from common.config import Settings, get_settings
 from grpc_health.v1 import health, health_pb2, health_pb2_grpc
+from observability import setup_telemetry, stop_logging
 
 logger = logging.getLogger(__name__)
+
+_MAX_GRPC_MESSAGE_BYTES = 64 * 1024 * 1024
+
+
+def _setup_observability(settings: Settings) -> None:
+    """Configure OpenTelemetry tracing, metrics, and logging when enabled.
+
+    Args:
+        settings: Resolved application settings.
+    """
+    if not settings.observability.otel_enabled:
+        logging.basicConfig(
+            level=getattr(logging, settings.service.log_level.upper(), logging.INFO),
+            format=settings.service.log_format,
+        )
+        return
+    setup_telemetry(
+        service_name="echora-agent-service",
+        version=settings.service.api_version,
+        environment=settings.environment.value,
+        endpoint=settings.observability.otel_exporter_otlp_endpoint,
+        log_level=settings.service.log_level,
+        enable_logging=settings.observability.otel_enable_logging,
+        enable_tracing=settings.observability.otel_enable_tracing,
+        enable_metrics=settings.observability.otel_enable_metrics,
+        enable_grpc_client_instrumentation=(
+            settings.observability.otel_enable_grpc_client_instrumentation
+        ),
+        enable_aiohttp_client_instrumentation=(
+            settings.observability.otel_enable_aiohttp_client_instrumentation
+        ),
+        enable_redis_instrumentation=(
+            settings.observability.otel_enable_redis_instrumentation
+        ),
+    )
 
 
 def _register_sigterm_shutdown(server: grpc.aio.Server, *, grace: int = 5) -> None:
@@ -44,7 +80,23 @@ async def build_grpc_server(settings: Settings) -> tuple[grpc.aio.Server, str]:
     Returns:
         The unstarted ``grpc.aio.Server`` and its ``host:port`` listen address.
     """
-    server = grpc.aio.server()
+    interceptors = []
+    if (
+        settings.observability.otel_enabled
+        and settings.observability.otel_enable_grpc_server_instrumentation
+    ):
+        from observability import AioServerInterceptor
+
+        interceptors.append(AioServerInterceptor())
+
+    server = grpc.aio.server(
+        interceptors=interceptors,
+        options=[
+            ("grpc.max_send_message_length", _MAX_GRPC_MESSAGE_BYTES),
+            ("grpc.max_receive_message_length", _MAX_GRPC_MESSAGE_BYTES),
+        ],
+        compression=grpc.Compression.Gzip,
+    )
     runtime = build_runtime(settings)
     agent_service_pb2_grpc.add_AgentServiceServicer_to_server(
         AgentRoutes(runtime),
@@ -69,14 +121,17 @@ async def build_grpc_server(settings: Settings) -> tuple[grpc.aio.Server, str]:
 async def serve() -> None:
     """Start the agent_service gRPC server and block until termination."""
     settings = get_settings()
-    logging.basicConfig(
-        level=getattr(logging, settings.service.log_level, logging.INFO)
-    )
+    _setup_observability(settings)
     server, listen_address = await build_grpc_server(settings)
-    await server.start()
-    _register_sigterm_shutdown(server)
-    logger.info("agent_service listening on %s", listen_address)
-    await server.wait_for_termination()
+    try:
+        await server.start()
+        _register_sigterm_shutdown(server)
+        logger.info("agent_service listening on %s", listen_address)
+        await server.wait_for_termination()
+    finally:
+        logger.info("Shutting down agent_service gRPC server")
+        await server.stop(grace=5)
+        stop_logging()
 
 
 def main() -> None:

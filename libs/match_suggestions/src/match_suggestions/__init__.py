@@ -2,6 +2,7 @@
 
 from match_suggestions.case_judging import (
     JudgingSummary,
+    PairJudgmentResponse,
     PairRequest,
     SynopsisReader,
     estimate_input_tokens,
@@ -36,6 +37,7 @@ __all__ = [
     "JudgingSummary",
     "PageSuggestion",
     "PairJudgment",
+    "PairJudgmentResponse",
     "PairJudgmentStore",
     "PairRelation",
     "PairRequest",

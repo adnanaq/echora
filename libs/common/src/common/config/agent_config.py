@@ -17,9 +17,8 @@ class AgentConfig(EnvSettings):
         default=None, description="TypeSafe API key Jev is asked with"
     )
     agent_data_dir: Path = Field(
-        default=Path("data/seed_cleaning"),
+        default=Path("data/agent"),
         description=(
-            "Seed cleaning's data folder, which holds the review file and "
-            "Jev's answers about page pairs"
+            "Agent service data folder holding Jev's stored page-pair judgments"
         ),
     )

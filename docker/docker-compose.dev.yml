@@ -230,7 +230,7 @@ services:
     init: true
     shm_size: 1gb
     volumes:
-      - ../data:/app/data:ro
+      - ../data/seed_cleaning:/app/data/seed_cleaning
       - ../assets/seed_data:/app/assets/seed_data
     networks:
       - echora-network
@@ -260,8 +260,15 @@ services:
       - AGENT_SERVICE_PORT=8005
       - AGENT_DATA_DIR=/app/data/agent
       - TYPESAFE_API_KEY=${TYPESAFE_API_KEY:-}
+      # Observability — OFF by default; see the vector-service block above.
+      - OTEL_ENABLED=${OTEL_ENABLED:-false}
+      - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}
+      - OTEL_ENABLE_TRACING=true
+      - OTEL_ENABLE_METRICS=true
+      - OTEL_ENABLE_LOGGING=true
+      - OTEL_ENABLE_GRPC_SERVER_INSTRUMENTATION=true
     volumes:
-      - ../data:/app/data:ro
+      - ../data/agent:/app/data/agent
     networks:
       - echora-network
     healthcheck:

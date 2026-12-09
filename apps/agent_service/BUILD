@@ -5,6 +5,7 @@ target(
     dependencies=[
         "//libs/common/src/common",
         "//libs/match_suggestions/src/match_suggestions",
+        "//libs/observability/src/observability",
         "//libs/work_matching/src/work_matching",
         "//:reqs0#grpcio",
         "//:reqs0#grpcio-health-checking",

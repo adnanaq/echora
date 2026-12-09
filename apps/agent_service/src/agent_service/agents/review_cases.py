@@ -9,6 +9,7 @@ from typing import Any
 import grpc
 from agent_proto.v1 import agent_service_pb2
 from match_suggestions import (
+    JEV_MODEL,
     PAIR_JUDGMENTS_FILE_NAME,
     JsonlPairJudgmentStore,
     PairJudgmentStore,
@@ -17,7 +18,11 @@ from match_suggestions import (
     suggest_stored_page_answers,
 )
 from pydantic import ValidationError
-from typesafe_sdk import AsyncTypeSafeClient
+from typesafe_sdk import (
+    AsyncTypeSafeClient,
+    TypeSafeAuthenticationError,
+    TypeSafePermissionDeniedError,
+)
 from work_matching import ProviderPage, ReviewCaseKind
 from work_matching.review_case_messages import convert_message_to_case
 
@@ -37,7 +42,7 @@ def build_default_typesafe_client(
     Returns:
         Async context manager yielding an ``AsyncTypeSafeClient``.
     """
-    return AsyncTypeSafeClient(api_key=api_key)
+    return AsyncTypeSafeClient(api_key=api_key, model=JEV_MODEL)
 
 
 def build_default_judgment_store(agent_data_dir: Path) -> JsonlPairJudgmentStore:
@@ -159,10 +164,15 @@ class ReviewCasesAgent:
         )
         if not pair_requests:
             return agent_service_pb2.JudgeOpenCasesResponse()
-        async with self._client_factory(self._typesafe_api_key) as client:
-            judging_summary = await judge_pair_requests(
-                pair_requests, self._judgment_store, client
-            )
+        try:
+            async with self._client_factory(self._typesafe_api_key) as client:
+                judging_summary = await judge_pair_requests(
+                    pair_requests, self._judgment_store, client
+                )
+        except TypeSafeAuthenticationError as error:
+            await context.abort(grpc.StatusCode.UNAUTHENTICATED, str(error))
+        except TypeSafePermissionDeniedError as error:
+            await context.abort(grpc.StatusCode.PERMISSION_DENIED, str(error))
         return agent_service_pb2.JudgeOpenCasesResponse(
             judged_pair_count=judging_summary.judged_pair_count,
             failed_pair_count=judging_summary.failed_pair_count,

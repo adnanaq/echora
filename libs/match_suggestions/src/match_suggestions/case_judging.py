@@ -33,7 +33,14 @@ from match_suggestions.pair_questions import (
     build_pair_state,
     build_request_fingerprint,
 )
-from typesafe_sdk import AsyncTypeSafeClient, TypeSafeError
+from typesafe_sdk import (
+    AsyncTypeSafeClient,
+    NoulAnswer,
+    SystemOneResponse,
+    TypeSafeAuthenticationError,
+    TypeSafeError,
+    TypeSafePermissionDeniedError,
+)
 from work_matching import ProviderPage, ReviewCase, ReviewCaseKind
 
 logger = logging.getLogger(__name__)
@@ -59,6 +66,15 @@ class PairRequest:
 # Characters of JSON per input token TypeSafe bills, from the measurement: the
 # labelled pairs averaged about 1,100 tokens for 2,900 characters.
 _CHARACTERS_PER_INPUT_TOKEN = 2.6
+
+
+class PairJudgmentResponse(SystemOneResponse):
+    """Hold Jev's typed Noul answers for the four pairwise page questions."""
+
+    is_same_franchise: NoulAnswer
+    is_same_work: NoulAnswer
+    is_first_work_part_of_second_work: NoulAnswer
+    is_second_work_part_of_first_work: NoulAnswer
 
 
 @dataclass(frozen=True, slots=True)
@@ -171,30 +187,21 @@ async def judge_pair_requests(
     async def judge_pair(pair_request: PairRequest) -> int | None:
         async with request_slots:
             try:
-                system_one_response = await client.system_one(
-                    pair_request.pair_state, PAIR_QUESTIONS, model=JEV_MODEL
+                judgment_response = await client.system_one(
+                    pair_request.pair_state,
+                    PAIR_QUESTIONS,
+                    model=JEV_MODEL,
+                    response_model=PairJudgmentResponse,
                 )
+            except TypeSafeAuthenticationError, TypeSafePermissionDeniedError:
+                raise
             except TypeSafeError as error:
                 logger.warning(
                     f"Jev gave no answer for {pair_request.page_key_pair}: {error}"
                 )
                 return None
-        probabilities = {
-            name: answer.noul for name, answer in system_one_response.nouls.items()
-        }
-        store.add_judgments(
-            [
-                PairJudgment(
-                    first_page_key=pair_request.first_page.key,
-                    second_page_key=pair_request.second_page.key,
-                    question_version=QUESTION_VERSION,
-                    request_fingerprint=pair_request.request_fingerprint,
-                    judged_at=datetime.now(UTC),
-                    **probabilities,
-                )
-            ]
-        )
-        return system_one_response.usage.input_tokens or 0
+        store.add_judgments([_build_pair_judgment(pair_request, judgment_response)])
+        return judgment_response.usage.input_tokens or 0
 
     input_tokens_by_request = await asyncio.gather(*map(judge_pair, pair_requests))
     billed_input_tokens = [
@@ -206,6 +213,35 @@ async def judge_pair_requests(
         len(billed_input_tokens),
         len(input_tokens_by_request) - len(billed_input_tokens),
         sum(billed_input_tokens),
+    )
+
+
+def _build_pair_judgment(
+    pair_request: PairRequest, judgment_response: PairJudgmentResponse
+) -> PairJudgment:
+    """Build a ``PairJudgment`` record from a validated TypeSafe response.
+
+    Args:
+        pair_request: The page pair request that was sent to Jev.
+        judgment_response: Typed TypeSafe response carrying all four Noul answers.
+
+    Returns:
+        The persisted ``PairJudgment`` entry timestamped in UTC.
+    """
+    return PairJudgment(
+        first_page_key=pair_request.first_page.key,
+        second_page_key=pair_request.second_page.key,
+        question_version=QUESTION_VERSION,
+        request_fingerprint=pair_request.request_fingerprint,
+        is_same_franchise=judgment_response.is_same_franchise.noul,
+        is_same_work=judgment_response.is_same_work.noul,
+        is_first_work_part_of_second_work=(
+            judgment_response.is_first_work_part_of_second_work.noul
+        ),
+        is_second_work_part_of_first_work=(
+            judgment_response.is_second_work_part_of_first_work.noul
+        ),
+        judged_at=datetime.now(UTC),
     )
 
 

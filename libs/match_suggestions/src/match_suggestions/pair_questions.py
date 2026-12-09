@@ -27,7 +27,7 @@ from datetime import datetime
 from typing import Any, Final
 from urllib.parse import urlsplit
 
-from typesafe_sdk import Noul
+from typesafe_sdk import Noul, NoulCriteria
 from work_matching import ProviderPage, read_page_provider
 from work_matching.page_details_comparison import (
     is_air_date_matching,
@@ -48,7 +48,7 @@ _SITE_NAMES: Final = {
     "anilist": "AniList",
     "kitsu": "Kitsu",
     "anidb": "AniDB",
-    "animeplanet": "Anime-Planet",
+    "anime_planet": "Anime-Planet",
     "anisearch": "aniSearch",
     "animeschedule": "AnimeSchedule",
 }
@@ -56,31 +56,31 @@ _SITE_NAMES: Final = {
 PAIR_QUESTIONS: Final[dict[str, Noul]] = {
     "is_same_franchise": Noul(
         instructions="Are `page_a` and `page_b` about the same story or franchise?",
-        criteria={
-            "true": "Both pages are about one story, such as two seasons of one series.",
-            "false": "The pages are about unrelated stories that only share words in their titles.",
-        },
+        criteria=NoulCriteria(
+            true="Both pages are about one story, such as two seasons of one series.",
+            false="The pages are about unrelated stories that only share words in their titles.",
+        ),
     ),
     "is_same_work": Noul(
         instructions="Do `page_a` and `page_b` list the same release?",
-        criteria={
-            "true": "Both pages list one release, such as one TV season, one film or one OVA, on two different sites.",
-            "false": "The pages list different releases, such as season 1 and season 2, a TV series and its film, or a series and its recap.",
-        },
+        criteria=NoulCriteria(
+            true="Both pages list one release, such as one TV season, one film or one OVA, on two different sites.",
+            false="The pages list different releases, such as season 1 and season 2, a TV series and its film, or a series and its recap.",
+        ),
     ),
     "is_first_work_part_of_second_work": Noul(
         instructions="Does `page_a` list only one part of the release that `page_b` lists?",
-        criteria={
-            "true": "The release on `page_b` contains `page_a`, such as `page_a` listing one cour of a two-cour season on `page_b`.",
-            "false": "The release on `page_b` does not contain `page_a`, such as both pages listing the whole season.",
-        },
+        criteria=NoulCriteria(
+            true="The release on `page_b` contains `page_a`, such as `page_a` listing one cour of a two-cour season on `page_b`.",
+            false="The release on `page_b` does not contain `page_a`, such as both pages listing the whole season.",
+        ),
     ),
     "is_second_work_part_of_first_work": Noul(
         instructions="Does `page_b` list only one part of the release that `page_a` lists?",
-        criteria={
-            "true": "The release on `page_a` contains `page_b`, such as `page_b` listing one cour of a two-cour season on `page_a`.",
-            "false": "The release on `page_a` does not contain `page_b`, such as both pages listing the whole season.",
-        },
+        criteria=NoulCriteria(
+            true="The release on `page_a` contains `page_b`, such as `page_b` listing one cour of a two-cour season on `page_a`.",
+            false="The release on `page_a` does not contain `page_b`, such as both pages listing the whole season.",
+        ),
     ),
 }
 
