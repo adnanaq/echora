@@ -363,8 +363,8 @@ services:
     restart: unless-stopped
 
   temporal:
-    # Temporal CLI 1.10.1 bundles Temporal Server 1.32.2 and UI 2.56.4.
-    image: temporalio/temporal:1.10.1
+    # Temporal CLI 1.10.2 bundles Temporal Server 1.32.3 and UI 2.56.4.
+    image: temporalio/temporal:1.10.2
     container_name: echora-dev-temporal
     user: "0:0"
     command:

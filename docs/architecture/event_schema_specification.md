@@ -173,17 +173,41 @@ message StoredPage {  // (ECHO-97)
 
 // An approved change to one field, applied after every merge.
 message FieldCorrection {  // (ECHO-98)
-  string field_path = 1;                     // e.g. 'episode_count', 'broadcast.jp_time'
+  string field_path = 1;                     // e.g. 'episode_count', 'broadcast.jp_time'; renamed field_name with the Agent Service work, see agent_service.md
   google.protobuf.Any value = 2;             // the value as its own protobuf message
   string approved_by = 3;
   google.protobuf.Timestamp approved_at = 4;
 }
 
-// Text the Agent Service wrote for a field, such as the synopsis.
-message GeneratedText {  // (ECHO-115)
+// Text the Agent Service wrote for a field, such as the synopsis. Always empty, and removed in the agent
+// design, since the merge no longer writes AI-only fields, see agent_service.md.
+message GeneratedText {  // (ECHO-161)
   string field_path = 1;
   string text = 2;
   google.protobuf.Timestamp written_at = 3;
+}
+
+// A list of terms, such as an AI value for atmosphere or mood, since protobuf has no list of its own.
+message StringList {  // (ECHO-160)
+  repeated string values = 1;
+}
+
+// What an ai_draft approval item shows the reviewer: every attempt of one field.
+message AiDraftProposal {  // (ECHO-162)
+  repeated AiDraftAttempt attempts = 1;      // the last only when the review policy sent it; every one when refused
+}
+
+message AiDraftAttempt {  // (ECHO-162)
+  google.protobuf.Any value = 1;
+  repeated string source_urls = 2;
+  repeated string proposed_terms = 3;       // atmosphere and mood only
+  repeated CriterionFailure criterion_failures = 4;  // the judge's failures in this attempt
+}
+
+message CriterionFailure {  // (ECHO-162)
+  string criterion = 1;                      // e.g. 'unsupported_claims'
+  string failing_text = 2;
+  string failure_reason = 3;
 }
 
 // An episode a work lists, with its ID once assigned.
@@ -217,7 +241,7 @@ message RelationClaim {  // (ECHO-102)
 
 ~~`PageKey` holds the same three parts as the page key string `libs/work_matching` uses, `provider:kind:id` such as `mal:anime:21`, with `kind` named `entity_type` and `id` named `address`. Manga pages (`mal:manga:13`) are not fetched as provider pages; they identify source material through `source_material_xref`. (ECHO-97)~~
 
-~~`FieldCorrection.value` is a `google.protobuf.Any`: the type URL names the value's message and the bytes hold it. PostgreSQL stores the two as `value_message` and `value` (see [[Database Schema#Approval, Corrections, AI Text and Outbox|Database Schema]]). (ECHO-98)~~
+~~`FieldCorrection.value` is a `google.protobuf.Any`: the type URL names the value's message and the bytes hold it. PostgreSQL stores the two as `value_message` and `value` (see [[Database Schema#Approval, Corrections, AI Values and Outbox|Database Schema]]). (ECHO-98)~~
 
 ### EnrichmentService (planned methods)
 
@@ -235,6 +259,8 @@ service EnrichmentService {
   rpc MergeAnime(MergeAnimeRequest) returns (MergeAnimeResponse);  // (ECHO-105)
   rpc MergeEpisode(MergeEpisodeRequest) returns (MergeEpisodeResponse);  // (ECHO-109)
   rpc MergeCharacter(MergeCharacterRequest) returns (MergeCharacterResponse);  // (ECHO-110)
+  // Read the provider texts stored pages hold, for the Agent Service. Nothing is fetched or stored.
+  rpc ReadProviderTexts(ReadProviderTextsRequest) returns (ReadProviderTextsResponse);  // (ECHO-164)
   // Find franchise links worth a reviewer's look. The links stream in; the candidates come back.
   // Messages are defined with the knowledge graph project.
   rpc FindFranchiseLinkCandidates(stream FindFranchiseLinkCandidatesRequest) returns (FindFranchiseLinkCandidatesResponse);  // (P-ECHO-22)
@@ -254,7 +280,7 @@ message MergeAnimeRequest {  // (ECHO-105)
   repeated shared_proto.v1.StoredPage source_pages = 2;
   repeated shared_proto.v1.PageKey partial_source_pages = 3;  // linked, not merged
   repeated shared_proto.v1.FieldCorrection corrections = 4;
-  repeated shared_proto.v1.GeneratedText generated_texts = 5;
+  repeated shared_proto.v1.GeneratedText generated_texts = 5;   // removed in the agent design, with the later fields renumbered
   repeated shared_proto.v1.EpisodeReference known_episodes = 6;
 }
 
@@ -290,6 +316,22 @@ message MergeCharacterResponse {  // (ECHO-110)
   shared_proto.v1.Character character = 1;
   repeated shared_proto.v1.PageSource page_sources = 2;  // canonical URL of each linked page (ECHO-108)
 }
+
+message ReadProviderTextsRequest {  // (ECHO-164)
+  shared_proto.v1.EntityType entity_type = 1;
+  repeated shared_proto.v1.StoredPage pages = 2;           // the main responses ListEntityPageResponses returns
+}
+
+message ReadProviderTextsResponse {  // (ECHO-164)
+  repeated ProviderText provider_texts = 1;
+}
+
+// One text a provider's page holds, which the copy check and the judge read and the writer never sees.
+message ProviderText {  // (ECHO-164)
+  string provider = 1;                       // e.g. 'mal', as the page key names it
+  string field_name = 2;                     // the canonical field it maps to: 'synopsis', 'description', 'spoilers'
+  string text = 3;
+}
 ```
 
 - ~~**Mapping happens in the merge.** `MergeAnime` runs each provider's mapper on the stored responses, merges the results with `merge_provider_records` from `libs/enrichment`, then applies the corrections and the generated text. (ECHO-105)~~
@@ -297,45 +339,12 @@ message MergeCharacterResponse {  // (ECHO-110)
   - ~~MAL, Anime-Planet and aniSearch follow. (ECHO-94)~~
   - ~~AniDB, AnimeSchedule and Syoboi follow. (ECHO-99)~~
 - ~~**IDs are assigned at the merge.** The work's ID is passed in. An episode the pages list keeps its ID when `known_episodes` already has it, matched by page key or episode number. One the work has never listed gets a new UUIDv7. (ECHO-105)~~ A work's merge lists no characters: a character comes from the character list and is created by `CreateCharacter`. (ECHO-135)
-- ~~**The merge keeps no provider synopsis.** `Anime.synopsis` comes from a correction, else the latest generated text, else stays empty. (ECHO-105)~~
+- ~~**The merge keeps no provider synopsis.** `Anime.synopsis` comes from a correction, else the latest generated text, else stays empty. (ECHO-105)~~ In the agent design, every AI-only field comes from a correction, else its AI value, see [[agent_service|Agent Service]].
 - ~~The work's `sources` and `partial_sources` come from the page links, so the merge no longer reads the offline database entry. (ECHO-105)~~
 
 ### AgentService (planned methods)
 
-The agent service holds every AI call. It stores nothing. A caller passes in the sources and stores the result. (ECHO-91)
-
-```protobuf
-service AgentService {
-  // Write a work's synopsis from its provider synopses and a web search.
-  rpc WriteSynopsis(shared_proto.v1.WriteSynopsisRequest) returns (shared_proto.v1.WriteSynopsisResponse);  // (ECHO-96)
-}
-
-// The two messages below live in shared_proto.v1, since the PostgreSQL Service also uses them,
-// and no service proto imports another service's proto.
-
-message WriteSynopsisRequest {  // (ECHO-96)
-  string anime_id = 1;
-  string title = 2;
-  shared_proto.v1.AnimeType type = 3;
-  optional int32 year = 4;
-  shared_proto.v1.AnimeStatus status = 5;
-  repeated ProviderSynopsis provider_synopses = 6;
-}
-
-message ProviderSynopsis {  // (ECHO-96)
-  shared_proto.v1.PageKey page_key = 1;
-  string synopsis = 2;
-}
-
-message WriteSynopsisResponse {  // (ECHO-96)
-  string synopsis = 1;
-  repeated string source_urls = 2;           // web pages used
-  string model_name = 3;
-  string prompt_version = 4;
-}
-```
-
-A method for extracting character attributes follows the same shape and is defined when that work starts. (P-ECHO-19)
+The Agent Service has no method for writing a field. A refresh starts `RunAgentBranchWorkflow` on the `agent-service` queue, and the workflows read their input and save their output through the PostgreSQL Service, so nothing calls the Agent Service to fill a field. It serves gRPC health now, and natural-language search later. Character attributes come as more agent branches. See [[agent_service|Agent Service]]. (ECHO-91)
 
 ### PostgresService (planned)
 
@@ -375,9 +384,17 @@ service PostgresService {
   rpc ListRequestedMerges(ListRequestedMergesRequest) returns (ListRequestedMergesResponse);  // ~~(ECHO-108)~~
   rpc MarkEpisodeAired(MarkEpisodeAiredRequest) returns (MarkEpisodeAiredResponse);  // (ECHO-103)
 
-  // AI-written text
-  rpc LoadSynopsisSources(LoadSynopsisSourcesRequest) returns (LoadSynopsisSourcesResponse);  // (ECHO-115)
-  rpc SaveGeneratedText(SaveGeneratedTextRequest) returns (SaveGeneratedTextResponse);  // (ECHO-115)
+  // AI values and feel terms, for the Agent Service's workflows
+  rpc GetEntityFieldStates(GetEntityFieldStatesRequest) returns (GetEntityFieldStatesResponse);  // (ECHO-162)
+  rpc ListCharacterWorks(ListCharacterWorksRequest) returns (ListCharacterWorksResponse);  // (ECHO-162)
+  rpc ListEntityPageResponses(ListEntityPageResponsesRequest) returns (ListEntityPageResponsesResponse);  // (ECHO-162)
+  rpc ListFeelTerms(ListFeelTermsRequest) returns (ListFeelTermsResponse);  // (ECHO-162)
+  rpc SaveAiFieldOutcomes(SaveAiFieldOutcomesRequest) returns (SaveAiFieldOutcomesResponse);  // (ECHO-162)
+  rpc ListFeelProposals(ListFeelProposalsRequest) returns (ListFeelProposalsResponse);  // (ECHO-163)
+  rpc AssignFeelTerms(AssignFeelTermsRequest) returns (AssignFeelTermsResponse);  // (ECHO-163)
+  rpc CreateFeelTermReviews(CreateFeelTermReviewsRequest) returns (CreateFeelTermReviewsResponse);  // (ECHO-163)
+  rpc AddFeelTerms(AddFeelTermsRequest) returns (AddFeelTermsResponse);  // (ECHO-163)
+  rpc ListBlankFieldEntities(ListBlankFieldEntitiesRequest) returns (ListBlankFieldEntitiesResponse);  // (ECHO-162)
 
   // Reads, for event consumers and the backend
   rpc GetAnime(GetAnimeRequest) returns (GetAnimeResponse);  // ~~(ECHO-108)~~
@@ -422,7 +439,6 @@ message LoadAnimeResponse {  // (ECHO-98)
   repeated shared_proto.v1.PageKey partial_source_pages = 3;
   repeated shared_proto.v1.FieldCorrection corrections = 4;
   repeated shared_proto.v1.EpisodeReference known_episodes = 5;      // undeleted episodes, so the merge keeps their IDs (ECHO-103)
-  repeated shared_proto.v1.GeneratedText generated_texts = 6;  // the latest per field (ECHO-115)
 }
 
 message SaveAnimeRequest {  // (ECHO-98)
@@ -651,28 +667,147 @@ message ListRequestedMergesResponse {  // (ECHO-108)
   repeated string entity_ids = 1;
 }
 
-message LoadSynopsisSourcesRequest {  // (ECHO-115)
+message GetEntityFieldStatesRequest {  // (ECHO-162)
+  shared_proto.v1.EntityType entity_type = 1;
+  string entity_id = 2;
+  repeated string field_names = 3;           // the fields the entity's agent branches fill
+}
+
+message GetEntityFieldStatesResponse {  // (ECHO-162)
+  shared_proto.v1.AnimeStatus entity_status = 1;  // an episode's or a character's as agent_service.md derives it
+  optional google.protobuf.Timestamp aired_from = 2;
+  optional google.protobuf.Timestamp aired_to = 3;
+  repeated FieldState field_states = 4;
+}
+
+message FieldState {  // (ECHO-162)
+  string field_name = 1;
+  bool has_value = 2;                        // the field holds an AI value or a correction
+  bool has_open_ai_draft = 3;
+  optional google.protobuf.Timestamp last_attempt_at = 4;
+  optional shared_proto.v1.AnimeStatus entity_status_at_attempt = 5;
+  optional string latest_rejection_reason = 6;  // the latest rejected ai_draft's decision_message
+}
+
+message ListEntityPageResponsesRequest {  // (ECHO-162)
+  shared_proto.v1.EntityType entity_type = 1;
+  string entity_id = 2;
+  repeated string request_names = 3;         // e.g. 'main'; partial sources and dead pages are left out
+}
+
+message ListEntityPageResponsesResponse {  // (ECHO-162)
+  repeated shared_proto.v1.StoredPage pages = 1;  // each holding only the named responses
+}
+
+message ListCharacterWorksRequest {  // (ECHO-162)
+  string character_id = 1;
+}
+
+message ListCharacterWorksResponse {  // (ECHO-162)
+  repeated AnimeSummary works = 1;
+}
+
+message AnimeSummary {  // (ECHO-162)
   string anime_id = 1;
+  map<string, string> titles = 2;            // by language code
+  optional int32 year = 3;
+  shared_proto.v1.AnimeType type = 4;
 }
 
-message LoadSynopsisSourcesResponse {  // (ECHO-115)
-  shared_proto.v1.WriteSynopsisRequest request = 1;  // ready to send to WriteSynopsis
-  string input_hash = 2;                     // hash of the provider synopses
+enum FeelType {  // (ECHO-162)
+  FEEL_TYPE_UNSPECIFIED = 0;
+  FEEL_TYPE_ATMOSPHERE = 1;
+  FEEL_TYPE_MOOD = 2;
 }
 
-message SaveGeneratedTextRequest {  // (ECHO-115)
-  string anime_id = 1;
-  string field_path = 2;                     // 'synopsis'
-  optional shared_proto.v1.WriteSynopsisResponse written_synopsis = 3;  // unset when nothing was written
-  string input_hash = 4;
-  GeneratedTextOutcome outcome = 5;          // recorded even when nothing was written
+message ListFeelTermsRequest {  // (ECHO-162)
+  FeelType feel_type = 1;
 }
 
-enum GeneratedTextOutcome {  // (ECHO-115)
-  GENERATED_TEXT_OUTCOME_UNSPECIFIED = 0;
-  GENERATED_TEXT_OUTCOME_WRITTEN = 1;
-  GENERATED_TEXT_OUTCOME_TOO_LITTLE_TEXT = 2;
-  GENERATED_TEXT_OUTCOME_REFUSED = 3;        // every attempt was too close to a source
+message ListFeelTermsResponse {  // (ECHO-162)
+  repeated string feel_terms = 1;
+}
+
+message SaveAiFieldOutcomesRequest {  // (ECHO-162)
+  shared_proto.v1.EntityType entity_type = 1;
+  string entity_id = 2;
+  repeated SavedAiValue saved_values = 3;    // saved directly
+  repeated AiDraft ai_drafts = 4;            // sent to review, or refused
+  repeated string attempted_fields = 5;      // nothing written
+}
+
+message SavedAiValue {  // (ECHO-162)
+  string field_name = 1;
+  google.protobuf.Any value = 2;             // the value as its own protobuf message
+  repeated string source_urls = 3;
+  string model_name = 4;
+  string prompt_version = 5;
+  repeated string proposed_terms = 6;        // atmosphere and mood: stored in anime_feel_proposal for the feel pass
+}
+
+message AiDraft {  // (ECHO-162)
+  string field_name = 1;
+  AiDraftProposal proposal = 2;              // stored as the approval item's proposal
+}
+
+message SaveAiFieldOutcomesResponse {  // (ECHO-162)
+  repeated string saved_field_names = 1;     // empty when a retry found every field already saved
+}
+
+message ListFeelProposalsRequest {  // (ECHO-163)
+  FeelType feel_type = 1;
+}
+
+message ListFeelProposalsResponse {  // (ECHO-163)
+  repeated FeelProposal feel_proposals = 1;  // proposed terms under open review are left out
+  repeated string rejected_terms = 2;        // the terms of rejected groups, which the feel pass skips close matches to
+}
+
+message FeelProposal {  // (ECHO-163)
+  string proposed_term = 1;
+  int32 work_count = 2;                      // the works that proposed it, counted in SQL
+}
+
+message AssignFeelTermsRequest {  // (ECHO-163)
+  FeelType feel_type = 1;
+  repeated FeelTermAssignment assignments = 2;
+}
+
+message FeelTermAssignment {  // (ECHO-163)
+  string feel_term = 1;                      // must already be in the list
+  repeated string proposed_terms = 2;        // a proposing work with that field's AI value and fewer than 7 terms gets the term
+}
+
+message AssignFeelTermsResponse {}  // (ECHO-163)
+
+message CreateFeelTermReviewsRequest {  // (ECHO-163)
+  FeelType feel_type = 1;
+  repeated FeelTermReview feel_term_reviews = 2;
+}
+
+message FeelTermReview {  // (ECHO-163)
+  string feel_term = 1;                      // the name the group would join the list under
+  repeated string proposed_terms = 2;
+}
+
+message CreateFeelTermReviewsResponse {}  // (ECHO-163)
+
+message AddFeelTermsRequest {  // (ECHO-163)
+  FeelType feel_type = 1;
+  repeated string feel_terms = 2;            // the exported list, loaded into a rebuilt database; a term already in the list is skipped
+}
+
+message AddFeelTermsResponse {}  // (ECHO-163)
+
+message ListBlankFieldEntitiesRequest {  // (ECHO-162)
+  shared_proto.v1.EntityType entity_type = 1;
+  repeated string field_names = 2;           // the fields the entity type's agent branch fills
+  optional string after_entity_id = 3;       // the last ID of the previous page; unset for the first
+  int32 page_size = 4;
+}
+
+message ListBlankFieldEntitiesResponse {  // (ECHO-162)
+  repeated string entity_ids = 1;            // in ID order, each with no AI value and no correction in at least one field
 }
 
 message MarkEpisodeAiredRequest {  // (ECHO-103)
@@ -681,10 +816,6 @@ message MarkEpisodeAiredRequest {  // (ECHO-103)
 
 message MarkEpisodeAiredResponse {  // (ECHO-103)
   bool has_notified = 1;                     // false when it was already written, or the episode has not aired
-}
-
-message SaveGeneratedTextResponse {  // (ECHO-115)
-  bool has_changed = 1;
 }
 
 message GetAnimeRequest { string anime_id = 1; }          // (ECHO-108) (ECHO-90)
@@ -769,7 +900,6 @@ message DuePage {  // (ECHO-108)
 - ~~**`LoadAnime` returns the work's known episodes.** `known_episodes` holds every undeleted episode with its page keys and list entries, so the merge keeps their IDs. (ECHO-103)~~
 - ~~**Rule violations are not retried.** A unique violation returns `FAILED_PRECONDITION`, such as a new episode ID for a number an undeleted episode holds, and a foreign-key violation returns `INVALID_ARGUMENT`, such as an unknown lookup value. Both are permanent, so the activity does not retry them, where `INTERNAL` would be retried. (ECHO-103)~~
 - ~~**`MarkEpisodeAired`** writes `notification.episode.aired` once, when the episode's `aired_at` has passed and `aired_notified_at` is unset. The tracker calls it at air time, so the notification does not depend on a save changing something. (ECHO-103)~~
-- **`SaveGeneratedText` records every attempt**, written or not, so the same provider synopses do not start the synopsis workflow again. (ECHO-115)
 - **`ListDuePages`** lists one budgeted provider's pages in due order with their work, for the budgeted fetcher. (ECHO-108)
 - ~~**`SaveAnime` stores each episode's list entries** in `episode_list_entry`.~~
   - ~~An existing episode whose entries changed is made due at once and returned in `updated_episode_ids`, so the refresh starts it. (ECHO-103)~~
@@ -785,12 +915,11 @@ message DuePage {  // (ECHO-108)
 - ~~**`DeleteAnime`** soft-deletes the work and every undeleted child episode (clearing their `episode_source` and `graph_edge` rows and writing `episode.deleted` events), removes the work's page links, its own relations and every `graph_edge` row from or to it, all in one transaction. Relations other works assert towards it keep their target page and need no change, since the target is found by the page's current owner. (ECHO-133) A work merged into another keeps `merged_into_anime_id`, so its old links can redirect. An exact retry of an already-applied delete (same `merged_into_anime_id` and `stored_version == expected_version + 1`) returns `has_changed = false` without writing a second event. See [[Database Schema#4. Writes and Deletes|Database Schema]]. (ECHO-107)~~
 - **A page view writes nothing.** The backend decides from `next_refresh_at` in the `Get*` response whether an opened entity is due, so a view costs one read, and a cached one none. (ECHO-108)
 - **`ListRequestedMerges`** returns the entities whose `merge_requested_at` is set, through a partial index. The sweep starts their refreshes before paging the due queries. (ECHO-108)
-- **`DecideApproval`** (planned with the approval queue) records a reviewer's decision and, when approved, applies it in the same transaction: a correction, a page move, a dead page or a character merge. It sets `merge_requested_at` on every entity it touched, and refuses a correction whose field path the model does not have. (P-ECHO-15)
+- **`DecideApproval`** (planned with the approval queue) records a reviewer's decision and, when approved, applies it in the same transaction: a correction, a page move, a dead page or a character merge. It sets `merge_requested_at` on every entity it touched, except for an AI-only field, which it writes into the visible field itself with the entity's version and outbox row, see [[agent_service#Who writes an AI-only field|Agent Service]]. It refuses a correction whose field name the model does not have. An approved `ai_draft` saves its AI value, and an approved feel term joins its list and is given to the works that proposed it by the same rule as `AssignFeelTerms`: only a work with that field's AI value, no correction of that field, and fewer than 7 terms in `anime_atmosphere` or `anime_mood`, in chunks of about 100 works, each its own transaction. (P-ECHO-15; ECHO-167 for AI drafts and feel terms, ECHO-132 for corrections)
 - **`ListDueAnime`, `ListDueEpisodes` and `ListDueCharacters`** page by `(next_refresh_at, id)` from a fixed cutoff. `RecordRefresh` sets `next_refresh_at` past the cutoff for every refresh that finishes, so a sweep never picks the same entity twice. (ECHO-108)
 - **`ListUpcomingEpisodes`** returns the listed episodes airing in the window, and also the next episode a work's broadcast announces before any provider lists it, with `episode_id` unset. (ECHO-108)
 - **`ListScoreAnime`** pages the works whose scores refresh daily, ongoing or finished within `lookback_days`. A finished work without an end date is left to the weekly sweep. (ECHO-108)
-- **`LoadSynopsisSources`** and **`SaveGeneratedText`** serve the `WriteSynopsisWorkflow`. A synopsis whose input hash already matches is not written again. A new synopsis increases the work's version. (ECHO-115)
-- **`WriteSynopsisRequest` and `WriteSynopsisResponse` live in `shared_proto.v1`**, since both the Agent Service and the PostgreSQL Service use them, so no service proto imports another's. (ECHO-91)
+- **`GetEntityFieldStates` to `AddFeelTerms`** serve the Agent Service's workflows (ECHO-162) and its feel pass (ECHO-163). What each reads and writes, and why, is in [[agent_service|Agent Service]]'s PostgreSQL Service methods. `SaveAiFieldOutcomes` writes a run's fields in one transaction and skips a field that already holds a value or an open draft, so a retried save writes nothing twice.
 - **`ListFranchiseLinks`** streams one row per pair of works joined by a franchise link, after the crossover rule, with whether a reviewer confirmed it. **`CreateLinkCheckApprovals`** writes a `link_check` approval request per candidate and skips a candidate that already has an open request. See [[Database Schema#Link check|Database Schema]]. (P-ECHO-22)
 - **`ExportCorrections`** streams every correction, crossover mark and confirmed link, for a file kept in the repository. **`ImportCorrections`** loads that file into a rebuilt database, skipping rows it already holds. (P-ECHO-15)
 - Approval-queue writes and the backend's reads are defined when those features are designed.

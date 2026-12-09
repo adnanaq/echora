@@ -11,7 +11,7 @@ Echora's Rust code is one Cargo workspace. The workspace file is `Cargo.toml` at
 | [`postgres_db`](postgres_db/README.md) | Library | The PostgreSQL schema as `sqlx` migrations, and every query the catalogue runs |
 | [`postgres_service`](postgres_service/README.md) | Binary | The PostgreSQL Service, a gRPC server over `postgres_db` |
 | [`temporal_workflows`](temporal_workflows/README.md) | Library | Temporal workflows, activities, task queues, and Worker Versioning helpers |
-| [`update_service`](update_service/README.md) | Binary | Temporal Rust worker process polling `update-service`, provider, and `agent-service` queues |
+| [`update_service`](update_service/README.md) | Binary | Temporal Rust worker process polling the `update-service` and provider queues; the Python Agent Service polls `agent-service` |
 
 `postgres_service` depends on `postgres_db` and `event_bus`. `postgres_db` depends only on `echora_domain`, `echora_protos` and `event_bus`, whose subjects it writes into the outbox, so it can be tested on its own.
 

@@ -115,6 +115,8 @@ then, through start_entity_workflows on the update-service queue:
   start WriteSynopsisWorkflow once every page has finished or failed,
   if any merge of this refresh reported changed provider synopses
   (keeping the work's trigger and priority)
+  [agent design: RunAgentBranchWorkflow at the same point,
+  with no provider synopsis check; see agent_service.md]
 
 record_refresh(entity_type, entity_id, outcome)
   PostgresService.RecordRefresh
@@ -147,10 +149,12 @@ An episode's or a character's refresh shares the same parameterized workflow eng
     - pages still in failure backoff (failed in this run or earlier and not yet recovered) are next due at `fetch_failed_at + backoff(fetch_failures)`;
     - untouched healthy pages are next due at `fetched_at + REFRESH_AFTER_DAYS`.
     The workflow passes the earliest remaining duration clamped to `(0, REFRESH_AFTER_DAYS]` (so a finished sweep refresh always moves `next_refresh_at` past the sweep cutoff) and reports `PagesFailed` whenever any fetchable non-budgeted live page still has an unresolved failure. Keeping this calculation in the workflow avoids computing `min(page.fetched_at)` blindly in SQL, where `postgres_db` does not know `has_page_fetcher(provider, entity_type)` or `BUDGETED_PROVIDERS` and would let unfetchable (`fetched_at IS NULL`) or budgeted (`anidb`, ~110-day cycle) pages keep an entity due on every sweep forever.
+    Until then, a run that only merges reports `Succeeded`, and `RecordRefresh` sets `next_refresh_at` to now plus `REFRESH_AFTER_DAYS` although its due pages were not fetched. Reproduced on the dev stack: a `remerge` of Cowboy Bebop whose Kitsu page was 30 days old left the page unfetched and moved the work's next refresh 7 days out. The Agent Service's saves start no refresh, so they do not add to it, see [[agent_service#Who writes an AI-only field|Agent Service]].
 - **Requested pages.** A page a `fetch_requested` Temporal Update names is fetched when its `fetched_at` is older than the request's `max_age`, whatever `REFRESH_AFTER_DAYS` says. A `max_age` of 0 always fetches, and an empty `providers` list targets all non-dead fetcher-supported source pages. Because `fetch_requested` is an Update with a validator (`#[update_validator]`), payloads with unknown fields, unknown providers, negative durations, or priorities outside `1..=5` are rejected by the worker before entering workflow history. (~~ECHO-111~~, ~~ECHO-112~~)
 - **The synopsis waits for the pages.** An early merge may hold only one or two fast providers, and the next merge, minutes later, would change the provider synopses again. `WriteSynopsisWorkflow` therefore starts once every page of the refresh has finished or failed, so one refresh asks for at most one synopsis. Episode and character refreshes start after each merge, since a repeated start joins the one already running. (~~ECHO-111~~)
+  - In the agent design, the refresh starts `RunAgentBranchWorkflow` at the same point, after every cycle except a remerge, for works, episodes and characters alike, and the run's first activity decides which fields are due. See [[agent_service#What starts a run|Agent Service]].
 - **The first merge does not wait for the slowest provider.** Every provider's page is valid input on its own, since every mapper sets a title, a type and a status, so the work can be saved with the pages that are in. Setting `MERGE_FIRST_WAIT_MINUTES=0` triggers that first merge immediately after the first page is stored. A page that is still waiting, such as an AniDB page behind AniDB's slow queue, merges when it arrives, while the workflow is still open. Most works still merge once, since the fast providers arrive well within the wait. An unmerged anime or character skips merging when zero non-dead source pages hold stored responses (for example when every initial fetch failed or returned `is_not_found`), so a missing provider page never fails the refresh with an empty title or character name. (~~ECHO-111~~, ~~ECHO-112~~)
-- **Requested merges.** A change made in the database, such as an approved correction, a page move or new AI-written text, needs a merge even when nothing is refreshing the entity.
+- **Requested merges.** A change made in the database, such as an approved correction of a provider field or a page move, needs a merge even when nothing is refreshing the entity. An AI-written text or a correction of an AI-only field needs none, since it writes the visible field itself (ECHO-162, ECHO-132).
   - ~~The change sets `merge_requested_at`, and the save that follows clears it. (ECHO-98)~~
   - A pass every 15 minutes finds the entities still marked, so the change is merged even when the `merge_requested` signal was lost. (ECHO-117)
 - **Merge version.** A refresh also merges, without fetching, when the entity was last merged by older mapping or merge code (`merge_version`), so a mapping fix reaches every entity, including those the sweep otherwise leaves alone. (~~ECHO-111~~)
@@ -202,11 +206,11 @@ The same workflow serves two other cases:
 
 > **Linear:** ~~ECHO-111~~
 
-Only an entity's own refresh workflow merges and saves it. Temporal allows at most one open run per workflow ID, so two merges of one entity never overlap.
+Only an entity's own refresh workflow merges and saves it. Temporal allows at most one open run per workflow ID, so two merges of one entity never overlap. The one exception is an AI-only field, such as a synopsis, which the merge never writes: the method that decides it, the Agent Service's save, an approval or the feel pass, writes it under the same version check, see [[agent_service#Who writes an AI-only field|Agent Service]].
 
 - **Starting.** Refreshes start with the `USE_EXISTING` conflict policy. A second start for an entity already refreshing gets the running refresh back instead of an error, so fifty users opening the same old work start one refresh, not fifty.
 - **Asking for specific pages.** A trigger that needs pages that are not due, such as episode tracking at air time or the daily score refresh, sends a `fetch_requested` Temporal Update with update-with-start (`execute_update_with_start_workflow`), naming the providers, a `max_age` and its priority. It starts the refresh when none is running, rejects invalid payloads in the update validator before writing to history, and adds valid requests to a running refresh's work instead of dropping them as a plain `USE_EXISTING` start would. Later activities run at the highest priority the refresh has received, so a user's request is not stuck behind a seed load's.
-- **Asking for another merge.** A workflow that changes a work's inputs without fetching, such as `WriteSynopsisWorkflow` after saving new text, sends the work's refresh a `merge_requested` signal with signal-with-start. If no refresh is running, the signal starts one. If one is running, the signal handler only sets a flag. After each merge, the workflow checks the flag and merges again while it is set, and checks it once more before it ends. A signal that arrives while the workflow is completing makes the server reject the completion and run the workflow again with the signal, so the final check sees it and no request is lost.
+- **Asking for another merge.** A workflow that changes a work's inputs without fetching, such as `WriteSynopsisWorkflow` after saving new text, sends the work's refresh a `merge_requested` signal with signal-with-start. If no refresh is running, the signal starts one, with the `review` trigger. In the agent design an AI save asks for no merge, since it writes the visible field itself; see [[agent_service#Who writes an AI-only field|Agent Service]]. (ECHO-162) If one is running, the signal handler only sets a flag. After each merge, the workflow checks the flag and merges again while it is set, and checks it once more before it ends. A signal that arrives while the workflow is completing makes the server reject the completion and run the workflow again with the signal, so the final check sees it and no request is lost.
 - **The version check.** Every load returns the entity's version, and every save writes only if the version still matches. A save that finds another change in between returns `ABORTED`, and the merge activity loads, merges and saves again within the same attempt. This catches anything outside the workflow, such as a seed load relinking pages, a new AI-written synopsis or a new correction, since each of these increases the version.
 
 ### Provider rate limits
@@ -278,11 +282,9 @@ Starting values, tuned once real runs are measured:
 | `merge_anime` | 2 minutes | — | At most 5 attempts; `ABORTED` is retried up to 10 times inside the attempt (~~ECHO-111~~) |
 | `merge_episode`, `merge_character` | 2 minutes | — | At most 5 attempts; `ABORTED` is retried up to 10 times inside the attempt (~~ECHO-112~~) |
 | `start_entity_workflows` | 1 minute | — | Exponential backoff, at most 5 attempts (~~ECHO-111~~) |
-| `write_synopsis` | 10 minutes | 1 minute | 3 attempts (ECHO-115) |
 
-- **Heartbeats during a gRPC call.** Long-running activities record a heartbeat every 20 seconds and watch `ctx.cancelled()` (checking cancellation before starting each attempt), with `tokio::select!` over the call, a heartbeat interval and cancellation. Without this loop, Temporal would time `refresh_page` or `write_synopsis` out after the 1-minute heartbeat timeout. With it, a crashed worker is noticed within a minute instead of after 5 or 10, and a cancelled workflow or graceful worker shutdown stops the call promptly.
+- **Heartbeats during a gRPC call.** Long-running activities record a heartbeat every 20 seconds and watch `ctx.cancelled()` (checking cancellation before starting each attempt), with `tokio::select!` over the call, a heartbeat interval and cancellation. Without this loop, Temporal would time `refresh_page` out after the 1-minute heartbeat timeout. With it, a crashed worker is noticed within a minute instead of after 5, and a cancelled workflow or graceful worker shutdown stops the call promptly.
   - ~~`refresh_page`, `merge_anime`, `merge_episode`, `merge_character` (across their `ABORTED` retry loops), and `start_entity_workflows` run this loop. (ECHO-111, ECHO-112)~~
-  - `write_synopsis` runs this loop. (ECHO-115)
 - **`ABORTED` inside the merge.** A Temporal retry policy has one attempt limit for every error, so a version conflict cannot get its own limit there. The merge activity therefore loads, merges and saves again itself when `SaveAnime`, `SaveEpisode`, or `SaveCharacter` returns `ABORTED`, up to 10 times in one attempt. Conflicts last only as long as the other change, so this ends quickly, and the policy's 5 attempts count only other failures. (~~ECHO-111~~, ~~ECHO-112~~)
 - **Bans fail fast.** After a block, `polite_http` sends nothing more to that site from the process. `EnrichmentService.FetchPage` returns `UNAVAILABLE` with trailing metadata `x-echora-fetch-error: provider_blocked`, which `refresh_page` maps to a non-retryable failure on attempt 1; the workflow then records the page failure with backoff via `record_page_failure`, so a ban is never pressed further. (~~ECHO-111~~) Workers also set their own `max_task_queue_activities_per_second` from `resolve_provider_worker_policy`, which applies when a queue has no server-side limit set yet, such as in a new environment before `update_service configure-queues` runs. (~~ECHO-113~~)
 - **Permanent errors are not retried.** An activity returns `ApplicationFailure::non_retryable` for a gRPC status that a retry cannot fix: `INVALID_ARGUMENT`, `NOT_FOUND`, `FAILED_PRECONDITION`, `PERMISSION_DENIED`, `UNIMPLEMENTED`, and `RESOURCE_EXHAUSTED`, which our services return only for a message over the 64 MB limit. `UNAVAILABLE`, `DEADLINE_EXCEEDED` and `INTERNAL` stay retryable, and a provider's throttling arrives as `UNAVAILABLE`. (~~ECHO-111~~)
@@ -312,7 +314,7 @@ An entity a user opens is served from PostgreSQL at once, and its refresh runs b
 One scheduled `SweepCatalogueWorkflow` covers the whole catalogue, instead of one schedule per entity. For each kind, it asks the PostgreSQL Service for the entities due (`ListDueAnime`, `ListDueEpisodes`, `ListDueCharacters`), a page at a time, and starts a refresh for each.
 
 - **Fixed cutoff.** A sweep reads every entity whose `next_refresh_at` is before the time it started, paging by `(next_refresh_at, id)`. Every refresh that finishes, failed or not, moves `next_refresh_at` past that cutoff, so no entity is picked twice in one sweep.
-- **Bounded.** The sweep starts a page of refreshes with `start_entity_workflows`, each tagged with the search attribute `RefreshTrigger = 'sweep'`. Before the next page, it waits until fewer than `MAX_PENDING_BULK_REFRESHES` (500) of those are still running, counted with a visibility count query, so the queues never hold the whole catalogue at once. It continues as new between pages, so its own history stays small.
+- **Bounded.** The sweep starts a page of refreshes with `start_entity_workflows`, each tagged with the search attribute `RefreshTrigger = 'sweep'`. Before the next page, it waits until fewer than `MAX_PENDING_BULK_REFRESHES` (500) of those are still running, counted with a visibility count query, so the queues never hold the whole catalogue at once. In the agent design the agent runs carry `RefreshTrigger` too (ECHO-165), so the query names the refresh workflow types, and the sweep never waits on agent runs (ECHO-117). It continues as new between pages, so its own history stays small.
 - **One sweep at a time.** The schedules use the `Skip` overlap policy, Temporal's default, set explicitly. A sweep still running when the next one is due is not started a second time, and the next sweep picks up whatever is then due.
 
 Requested merges have their own schedule, every 15 minutes, since a reviewer's approval should not wait a week. It reads `ListRequestedMerges` for each kind and sends each entity's refresh `merge_requested` with signal-with-start (`USE_EXISTING`, priority 2, fairness key `review`). A caller that changed the entity usually sent the signal already, so this pass only catches signals that were lost, or changes no caller signals.
@@ -336,35 +338,20 @@ When the expected air time changes, as with a delay or a hiatus, the tracking wo
 
 ## AI-Written Synopsis
 
-Echora never shows a provider's synopsis. A work's synopsis is written by the Agent Service from every provider's synopsis and a web search, so the text is Echora's own. Until the Agent Service exists, works show no synopsis. (P-ECHO-14)
+Echora never shows a provider's synopsis. A work's synopsis is written by the Agent Service from the web pages it reads, never from a provider's synopsis, which only its copy check and judge see, so the text is Echora's own. Until the Agent Service exists, works show no synopsis. (P-ECHO-14)
 
-~~Provider synopses are still fetched and kept in the stored pages, as the input for writing. (ECHO-97)~~
+The design of the writing itself, its triggers, checks, review and storage, lives in [[agent_service|Agent Service]]. This section keeps only what the Update Service does and what is already built.
+
+~~Provider synopses are still fetched and kept in the stored pages, as the input for writing. (ECHO-97)~~ The Enrichment Service's read methods take them from those pages; see [[agent_service#Reading provider text|Agent Service]].
 
 ### When it is written
 
-A synopsis mostly changes before a work airs. An announced work has a line or two at most, and providers fill in a full synopsis around the first episodes. After that it rarely changes, so a work needs one or two writes over its life. (P-ECHO-14)
+Each field is written once, and a blank field is tried again on the weekly sweep or when the work's status changes. See [[agent_service#When Text Is Written|Agent Service]].
 
-- **Started by a merge.**
-  - ~~`merge_anime` reports when the provider synopses differ from the ones the current synopsis was written from (`MergeAnimeResponse.provider_synopses_hash`). (ECHO-105)~~
-  - The work's refresh then starts a `WriteSynopsisWorkflow`. (~~ECHO-111~~)
-  - The saved synopsis keeps a hash of its inputs, so a refresh that changes no provider synopsis calls no AI. (ECHO-115)
-- **Only with enough to go on.** Below a minimum amount of provider text, nothing is written, and the next change tries again. (ECHO-115)
-- **Every attempt is remembered.** `SaveGeneratedText` records the input hash and outcome even when nothing was written, so a merge with the same provider synopses does not start the workflow again. (ECHO-115)
-- **One run per work.** The workflow ID is `synopsis-anime-<anime_id>`, with the `USE_EXISTING` conflict policy. (ECHO-115)
-
-```
-WriteSynopsisWorkflow (ECHO-115)
-  write_synopsis, on the agent-service task queue:
-    PostgresService.LoadSynopsisSources
-      provider synopses, title, type, year, status
-    AgentService.WriteSynopsis
-      web search, then write the synopsis
-    PostgresService.SaveGeneratedText
-      text, sources, model, prompt version, input hash
-  signal-with-start refresh-anime-<anime_id> with merge_requested
-    the work's own refresh merges and saves it,
-    and SaveAnime sends anime.updated
-```
+- **Started by the refresh.**
+  - ~~`merge_anime` reports when the provider synopses differ from the ones the current synopsis was written from (`MergeAnimeResponse.provider_synopses_hash`). (ECHO-105)~~ The agent design no longer uses this hash as a trigger; see [[agent_service#When Text Is Written|Agent Service]].
+  - The work's refresh then starts a `WriteSynopsisWorkflow`. (~~ECHO-111~~) In the agent design it starts `RunAgentBranchWorkflow` instead, once every page has finished or failed; see [[agent_service#What starts a run|Agent Service]].
+- **Saved through the refresh.** The agent's workflows save with the PostgreSQL Service, then send the entity's refresh `merge_requested` with signal-with-start, so only the refresh merges and saves the entity. See [[agent_service#Python workflows for AI work|Agent Service]].
 
 ### What a work shows
 
@@ -378,19 +365,15 @@ WriteSynopsisWorkflow (ECHO-115)
 
 ~~The merge never falls back to a provider's synopsis.~~
 
-### Rules for the written text
-
-- **Written, not copied.** The Agent Service rejects text too close to any provider synopsis or fetched web page, and writes again. (ECHO-96)
-- **Sources kept.** The web pages used are stored with the text. (ECHO-115)
-- **Rate limited.** The agent-service task queue has its own activity rate limit, so a seed load does not exceed the model's or the search API's limits. (ECHO-115)
+In the agent design the merge no longer sets the synopsis or any other AI-only field (ECHO-161). The methods that decide one write it, a correction first, then the AI value, then nothing, and the merge still never falls back to a provider's text: the Agent Service's save (ECHO-162), the feel pass (ECHO-163), an approval (ECHO-167) and a person's correction (ECHO-132). See [[agent_service#Who writes an AI-only field|Agent Service]].
 
 ### Still open
 
-- Whether search may embed provider synopses internally while a work has no written one, or embeds no synopsis until then. (ECHO-115)
-- Whether every written synopsis goes to the approval queue, a sample does, or none. (ECHO-115)
-- How close to a source counts as copied. (ECHO-96)
-- The minimum amount of provider text. (ECHO-115)
-- ~~How `merge_anime` reports that the provider synopses changed: `MergeAnimeResponse.provider_synopses_hash` carries the SHA-256 hash of sorted non-empty provider synopses. (ECHO-105)~~
+- **A changed work's save rewrites every episode.** When a work's merged record changes, `SaveAnime` calls `sync_anime_episodes`, which takes each episode in turn: it locks the episode's row with `SELECT … FOR UPDATE`, then writes the episode, its page links and its list entries, whether or not they changed. Counted from PostgreSQL's statement log, one changed save was 354 statements for Cowboy Bebop (26 episodes) and 10,840 for One Piece (1,410 episodes), about 7.6 per episode, holding 1,410 row locks for its 3 to 5 seconds, so episode saves wait behind it. Every changed merge of a long series pays this; an AI save does not, since it writes its field without a merge. The change: read the work's episodes, page links and list entries in one query each without locks, compare them with the merge's output, then lock and write only the episodes that differ, with multi-row statements. A merge that changes no episode then writes none. Every other save measured runs a fixed number of statements: a work saved unchanged 14 to 15, an episode 11 to 12, a character 29, a fetched page 9.
+- **The size of a full load.** The merge loads every stored response of an entity. One Piece's `LoadAnime` measured 29.6 MB with 6 of its 9 providers stored, 73% of it character pages, against the clients' 64 MiB gRPC limit, so the largest long-running works can reach it as their character pages grow.
+- ~~How `merge_anime` reports that the provider synopses changed: `MergeAnimeResponse.provider_synopses_hash` carries the SHA-256 hash of sorted non-empty provider synopses. (ECHO-105)~~ The agent design does not use the hash; see [[agent_service#When Text Is Written|Agent Service]].
+
+The rules for the written text, the review of each kind of output, and what search embeds are decided in [[agent_service|Agent Service]], and its open items are listed in [[agent_service#Still Open|Agent Service]].
 
 Character attributes are planned the same way: the Agent Service extracts typed values from provider descriptions and web results, a disagreement it cannot settle becomes an approval item, and a value is extracted again only when its sources change. (P-ECHO-19)
 
@@ -441,12 +424,12 @@ A scheduled `CheckFranchiseLinksWorkflow` looks for franchise links a reviewer s
 | Setting | Value |
 |---|---|
 | ~~Task queues~~ | ~~`update-service` for workflows, merges and `start_entity_workflows`, one `provider-<name>` queue per provider for `refresh_page`, `agent-service` for AI activities (ECHO-95)~~ |
-| ~~Workers~~ | ~~A Rust SDK worker polls one task queue, so `crates/update_service` runs one worker per queue in one process, sharing one client. Each registers only what its queue runs: the `update-service` worker the workflows and the merge and start activities, each provider worker `refresh_page`, and the `agent-service` worker `write_synopsis`. Every replica runs the same set, so all workers polling a queue register the same types. (ECHO-95)~~ |
+| ~~Workers~~ | ~~A Rust SDK worker polls one task queue, so `crates/update_service` runs one worker per queue in one process, sharing one client. Each registers only what its queue runs: the `update-service` worker the workflows and the merge and start activities, each provider worker `refresh_page`, and the `agent-service` worker `write_synopsis`. Every replica runs the same set, so all workers polling a queue register the same types. (ECHO-95)~~ In the agent design, the `agent-service` queue is polled only by the Agent Service's Python worker, which runs the agent workflows and their activities; see [[agent_service#Python workflows for AI work|Agent Service]]. |
 | Schedules | Weekly sweep and daily scores, each with the `Skip` overlap policy (ECHO-117) |
 | Schedules | Daily episode tracking, with the `Skip` overlap policy (ECHO-118) |
 | Search attribute | `RefreshTrigger` (keyword: `user`, `episode`, `review`, `fanout`, `sweep`, `seed`, `remerge`), set on each refresh start, used to count the refreshes a sweep or seed load still has running (~~ECHO-111~~, ~~ECHO-112~~, ECHO-117, ECHO-120) |
-| Workflow types | `RefreshAnimeWorkflow`, `RefreshEpisodeWorkflow`, `RefreshCharacterWorkflow`, `SweepCatalogueWorkflow` (weekly sweep, daily scores), `TrackEpisodesWorkflow` (daily) with one `track-episode` workflow per episode, `WriteSynopsisWorkflow`, `LoadSeedReleaseWorkflow` (loads a cleaned seed, see [[ingestion_pipeline|Ingestion Pipeline]]), `FetchBudgetedPagesWorkflow` (one per budgeted provider) (~~ECHO-111~~, ~~ECHO-112~~, ECHO-115, ECHO-117 to ECHO-120) |
-| Workflow IDs | `refresh-anime-<id>`, `refresh-episode-<id>`, `refresh-character-<id>`, `track-episode-<anime_id>-<episode_number>`, `synopsis-anime-<id>`, `budgeted-fetch-<provider>`, all with conflict policy `USE_EXISTING`; `seed-release` with conflict policy `FAIL`, so a second seed load is refused while one runs (~~ECHO-111~~, ~~ECHO-112~~, ECHO-115, ECHO-118 to ECHO-120) |
+| Workflow types | `RefreshAnimeWorkflow`, `RefreshEpisodeWorkflow`, `RefreshCharacterWorkflow`, `SweepCatalogueWorkflow` (weekly sweep, daily scores), `TrackEpisodesWorkflow` (daily) with one `track-episode` workflow per episode, `WriteSynopsisWorkflow` (a stub the refresh starts; the agent design replaces it with the Python `RunAgentBranchWorkflow`, see [[agent_service#Python workflows for AI work|Agent Service]]), `LoadSeedReleaseWorkflow` (loads a cleaned seed, see [[ingestion_pipeline|Ingestion Pipeline]]), `FetchBudgetedPagesWorkflow` (one per budgeted provider) (~~ECHO-111~~, ~~ECHO-112~~, ECHO-165, ECHO-117 to ECHO-120) |
+| Workflow IDs | `refresh-anime-<id>`, `refresh-episode-<id>`, `refresh-character-<id>`, `track-episode-<anime_id>-<episode_number>`, `synopsis-anime-<id>` (in the agent design, `agent-<entity_type>-<entity_id>`), `budgeted-fetch-<provider>`, all with conflict policy `USE_EXISTING`; `seed-release` with conflict policy `FAIL`, so a second seed load is refused while one runs (~~ECHO-111~~, ~~ECHO-112~~, ECHO-165, ECHO-118 to ECHO-120) |
 | ~~Rate limit~~ | ~~A queue rate limit per provider queue, applied via `update_service configure-queues` (`UpdateTaskQueueConfig`, equivalent to `temporal task-queue config set`) from `resolve_provider_worker_policy`, with worker `max_task_queue_activities_per_second` fallback (ECHO-113)~~ |
 | ~~Priority and fairness~~ | ~~Priority keys 1 to 4 and fairness keys (`fanout`/`sweep`/`seed` weight 1.0) as in [[#Provider rate limits]] (ECHO-113)~~ |
 | ~~Temporal namespace~~ | ~~`echora` in production, `echora-dev` in development (ECHO-95)~~ |

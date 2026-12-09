@@ -294,40 +294,66 @@ All vectors for an entity live on the **same Qdrant point** (`id = entity_id`):
 |---|---|---|---|
 | **Anime** | `text_vector`, `text_sparse_vector` *(existing)* | `title`, `title_english`, `synonyms`, `synopsis`, `genres`, `tags` | General Phase 1–3 hybrid search |
 | **Anime** | `image_vector` *(existing, OpenCLIP)* | `images` (posters / covers) | Visual / key-art style similarity |
-| **Anime** | `story_vector` | `synopsis` + `background` | Plot, premise, narrative structure |
+| **Anime** | `story_vector` | `synopsis` + `plot`, both from the Agent Service (MAL's `background` prose is removed in the agent design) | Plot, premise, narrative structure |
 | **Anime** | `themes_vector` | `themes` (`ThemeEntry` names + descriptions) + `tags` + `genres` | Conceptual themes & motifs (combining `tags` avoids sparse `themes` coverage) |
 | **Anime** | `character_vector` | Aggregated `MAIN`/`SUPPORTING` `Character.description`, `traits`, `attributes` (non-spoiler) | Cast dynamics & protagonist archetypes |
 | **Anime** | `atmosphere_vector` | `AgentService`-extracted tone, mood, pacing | Stored in PostgreSQL; omitted cleanly if not yet extracted |
-| **Anime** | `setting_vector` | `AgentService`-extracted world, era, environment | Stored in PostgreSQL; omitted cleanly if not yet extracted |
-| **Character** *(Phase 3+)* | `text_vector`, `text_sparse_vector` | `name`, `name_variations`, `nicknames`, `description`, `traits`, `attributes` | **Exclude `Character.spoilers`** from default search vectors |
+| **Anime** | `setting_vector` | `Anime.setting`, the Agent Service's where and when: world, era, places | Stored in PostgreSQL; omitted cleanly if not yet written |
+| **Character** *(Phase 3+)* | `text_vector`, `text_sparse_vector` | `name`, `name_variations`, `nicknames`, `description`, `traits`, `attributes` | `spoilers` and `spoiler_attributes` left out, see below |
 | **Character** *(optional)* | `personality_vector` | `AgentService`-extracted personality/motivation from `description` + `traits` | Prevents trivia (`attributes`) from diluting personality queries |
-| **Episode** *(Phase 4)* | `text_vector`, `text_sparse_vector` | `title`, `title_romaji`, `synopsis`, `description` | Filter by `anime_id`, `episode_number`, `filler`, `recap` |
+| **Episode** *(Phase 4)* | `text_vector`, `text_sparse_vector` | `title`, `title_romaji`, `synopsis` | Filter by `anime_id`, `episode_number`, `filler`, `recap`; `spoilers` left out, see below |
 
 Exact metadata (`year`, `type`, `status`, `rating`, `nsfw`, `companies`) stays in PostgreSQL / Qdrant payload filters and Knowledge Graph edges—not vectors.
 
-#### 2. Two Distinct Slider Modes
+**Spoilers are in no vector.** A work's, an episode's and a character's `spoilers`, and a character's `spoiler_attributes`, are left out of every vector above, so a search never surfaces a work by its ending. Whether to index them, for example as a separate vector a user opts into, is decided once the Agent Service's fields exist and can be measured, see [[agent_service#Spoilers|Agent Service]].
 
-- **Similarity Weight Sliders (`0%` → `100%`, Base Required):**
+#### 2. Two Kinds of Slider, Both on an Anime Page
+
+Both kinds start from the anime the page shows, since a slider with no anime to start from has no meaning on its own: "40% Story" needs a base to be similar to, and "darker" needs a work to be darker than.
+
+- **Weight sliders (`0%` → `100%`): how much each kind of similarity counts.**
   - Sliders: **Story**, **Themes & Concepts**, **Characters**, **Atmosphere**, **Setting**, **Visuals** (show 4–6 in UI).
   - Meaning: `0%` = ignore that dimension; `100%` = prioritize matching it heavily.
-  - **Must be attached to a base:** a reference anime (Point-ID lookup), a natural-language prompt (`aiSearch`), or the user's taste profile (Phase 5). A bare *"40% Story"* slider has no query without a base.
-- **Standalone Spectrum / Vibe Sliders (No Base Required):**
-  - Polar sliders where both ends have concrete meaning, usable on `/discover` or `/search` with no anime selected:
-    - `Lighthearted / Cozy` ⟷ `Dark / Bleak`
-    - `Slow-burn` ⟷ `Fast-paced`
-    - `Grounded / Realistic` ⟷ `Fantastical / Surreal`
-    - `Episodic` ⟷ `Serialized`
+  - The base can also be a natural-language prompt (`aiSearch`) or, in Phase 5, the user's taste profile.
+- **Direction sliders (`−1` → `+1`): which way to move from this anime.**
+  - Sliders: `Lighthearted` ⟷ `Dark`, `Grounded` ⟷ `Fantastical` and `Slow-burn` ⟷ `Fast-paced`, each only once its values pass the check below. `Episodic` ⟷ `Serialized` is not a slider: it means little for a film or a one-episode OVA, and no source measures it well, so it may come back later as a filter.
+  - Meaning: the middle is the anime's own similar list; moving towards a pole asks for similar works further that way, and the further the handle moves, the further the results go.
+  - **Finer than buttons.** Movie Tuner, MovieLens's "like this, but less violent" ([Vig et al. 2012](https://files.grouplens.org/papers/tag_genome.pdf)), used only *less / ok / more* buttons to keep the effort low. Users given control rate their recommendations far higher and want very different amounts of it ([Harper et al. 2015](https://grouplens.org/blog/putting-users-in-control-of-their-recommendations/)), so Echora gives a continuous handle instead, with the middle as the default and a reset back to it, since finer control costs more effort and most users use it lightly ([Jin et al. 2017](https://ceur-ws.org/Vol-1884/paper7.pdf)).
 
-#### 3. How Qdrant Executes Both Modes
+#### 3. How Each Kind Runs
 
-- **Similarity Sliders (`query_points` + `Prefetch` + Weighted Fusion):**
+- **Weight sliders (`query_points` + `Prefetch` + Weighted Fusion):**
   - Run parallel `Prefetch(query=<base_anime_id_or_vector>, using="<dim>_vector", limit=50)` branches for every slider with `weight > 0` (Point-ID `query` auto-excludes the source anime).
   - **Weighted RRF (`RrfQuery(rrf=Rrf(k=60, weights=[...]))`, Qdrant `v1.17+`):** Preferred default when mixing different embedding spaces (e.g., BGE-M3 text dimensions + OpenCLIP `image_vector`), because rank fusion avoids raw cosine scale mismatches.
   - **Weighted Score Sum (`FormulaQuery`):** `SumExpression` of `MultExpression([weight_i, "$score[i]"])` with `defaults={"$score[i]": 0.0}` (and optional metadata payload boosts like `score_weighted`), used only after score calibration across dimensions.
-- **Standalone Spectrum Sliders (Two Options):**
-  - **Qdrant `RecommendInput` / `Context`:** Pre-embed pole anchor prompts (e.g., *dark/bleak* vs. *cozy/lighthearted*) and pass `positive` / `negative` vectors against `atmosphere_vector` or `story_vector`.
-  - **PostgreSQL / Qdrant Payload Scores:** Have `AgentService` score `0.0–1.0` attributes during enrichment for exact range filtering or `FormulaQuery` score boosting.
-- **Prerequisites:** Upgrade/verify Qdrant `v1.17+` for Weighted RRF, add the new named vectors to `qdrant_config.py` (requires collection schema update + re-index), and expose dimension weights in `VectorSearchService.Search`.
+- **Direction sliders: each work has a value per dimension, and the slider re-sorts a fixed set of similar works.**
+  - **Every work has a value from `−1` to `+1` on each dimension**, stored in the Qdrant payload. Every working system of this kind has one: Movie Tuner's per-film tag relevance, Spotify's per-track energy and valence behind its `target_` parameters, MoodPlay's mood map built from labelled moods ([Andjelkovic et al. 2016](https://dparra.sitios.ing.uc.cl/pdfs/Moodplay_UMAP_2016.pdf)). The values never come from the Agent Service: a number such as "0.3 dark" cannot be checked against any source, and a model gives a different one each run.
+  - **The candidates are fetched on the first slider move**, not when the page opens, since most visitors never move one: the 250 works most similar to the anime, Movie Tuner's number and a starting value, each as only its ID, its similarity and its slider values, about 10 KB. Moving a handle re-sorts that set with no new search, and card details are loaded only for the 12 to 20 works shown once the handle stops. How many candidates remain near each pole is measured, and the 250 changes if too few do.
+  - **Only works on the asked side count.** A candidate is kept only when its value lies beyond the anime's own in the direction asked, as Movie Tuner filters, so a slight move towards `Dark` never keeps a lighter work that is merely very similar. When few candidates lie beyond it, because the anime is already near that pole, the slider shows that the end is near and the list ends rather than refilling with works from the other side.
+  - **Sort:** overall similarity times how far the work moves in the asked direction, with the handle's position setting how much the distance counts. Several handles moved at once each add their own distance, and a work must lie on the asked side of every one.
+  - **A step means the same change on every page.** Values spread differently around each anime, so a fixed weight would change one page's list a lot and another's not at all. As MovieLens's popularity tuner does, which finds the blend that replaces 4 of the top 20 for each step ([Harper 2017](https://ceur-ws.org/Vol-1905/recsys2017_poster15.pdf)), each handle position is mapped to how many of the top 20 change, from a few near the middle to most at the end.
+- **Where the values come from: rated feel terms first, a calibrated fallback for the rest.**
+
+  | Slider | Main value | Fallback when the main value is blank |
+  |---|---|---|
+  | `Lighthearted` ⟷ `Dark` | The mean of the rated mood and atmosphere terms the work holds | A value learned from its story, setting and themes vectors and its genres, trained on the main values of the works that have them |
+  | `Grounded` ⟷ `Fantastical` | A value learned from `setting_vector` and the genres every provider gives, trained on AniList and AniDB tag weights | The genres alone |
+  | `Slow-burn` ⟷ `Fast-paced` | The mean of the rated pacing terms in its atmosphere | A value learned from its story, setting and themes vectors and its genres, trained on the main values of the works that have them |
+
+  - **The feel terms are rated, not the works.** Mood and atmosphere each hold a curated list of about 80 to 150 terms, so rating every term once on each slider's axis gives a value to every work that holds them. A work's value is the mean of its terms that have one; a term rated neutral on that axis, such as "nostalgic" on `Lighthearted` ⟷ `Dark`, is left out instead of pulling the mean to the middle. The value is explainable from the work's own terms, and art style or setting cannot cancel tone, as "Outdoor Activities" and "Chibi" cancelled "Survival" and "Cosmic Horror" when Made in Abyss was scored from AniList tags.
+  - **First, which terms are on the axis.** A rater marks each term as on or off each slider's axis, such as "bleak" on `Lighthearted` ⟷ `Dark` and "nostalgic" off it, since Best-Worst Scaling gives every term it sees a number. Only terms on the axis are scaled, and only they count in a work's mean, so this step is what leaves a neutral term out.
+  - **Then terms are rated by Best-Worst Scaling** ([Kiritchenko & Mohammad, ACL 2017](https://aclanthology.org/P17-2074.pdf)): a rater sees four terms at a time and picks the most and the least on the axis, and a term's value is the share of times it was picked most minus the share it was picked least, from `−1` to `+1`. About 2N groups of four, for N terms, give each term eight appearances. With the same number of judgements it is more reliable than a rating scale. The paper had ten people judge each group, so two or three people rate the terms, or one person rates them twice, and the two halves' values must agree before they are used.
+  - **New feel terms are placed when they are approved.** A term the feel pass adds is rated in a few groups of four with terms already rated, as a step of the feel pass's review, see [[agent_service#The feel pass|Agent Service]].
+  - **The fallback covers works with no feel terms.** A work gets mood and atmosphere only once it has aired and its sources say enough, so unaired and thin-source works have none, and so no atmosphere text and no `atmosphere_vector` either. Their value is learned from what they do have: `story_vector`, `setting_vector`, `themes_vector` and the genres and tags every provider gives. For `Lighthearted` ⟷ `Dark` and `Slow-burn` ⟷ `Fast-paced`, it is trained on the main values of every work that has rated terms, far more works than any provider's tags reach and with no lean towards popular titles. `Grounded` ⟷ `Fantastical` has no rated terms, so its value is trained on human tag weights: AniList's tag `rank` (0 to 100) and AniDB's tag `weight` (0 to 600, with a `localspoiler` flag), which reach 53% of seed works between them.
+  - **Every fallback is on the main value's scale**, so comparing a candidate with the anime stays consistent when the 250 candidates mix works with rated terms and works on the fallback. A fallback trained on the main values lands on that scale by construction; its spread is still checked on held-out works, and rescaled where it runs narrower, fitted on the works that have both.
+  - **Provider tags alone cannot be the values.** Half the seed works (20,282 of 40,448) have no AniList page, and AniList returns only the 0 to 100 `rank`, with no vote count, so a rank from two voters looks like one from hundreds. Measured on 399 random works that do have an AniList page, 18% had no tags at all, 34% among the less popular half, and the tags of each pole reached 39% of them for `Lighthearted` ⟷ `Dark`, 55% for `Grounded` ⟷ `Fantastical` and 5% for `Slow-burn` ⟷ `Fast-paced`, about half that across all works. The AniList fetch also does not ask for `rank` today.
+  - **Spoiler-flagged tags count as training labels** for `Grounded` ⟷ `Fantastical`, since a value is never shown. The explanation of a result names only its feel terms, never a tag.
+- **One check decides which sliders ship.** A check set of about 200 works mixes popular and obscure works, OVAs and specials, and known traps such as Made in Abyss, Madoka Magica, Gintama, Yuru Camp and Frieren. Each slider's values must agree with its order, as a starting bar a Spearman ρ of at least 0.75 overall and 0.65 on the less popular works, so a dimension that only works on popular titles is caught.
+  - **A model orders the works, since no person knows them all.** It sorts them with the same groups of four, which was the most reliable way to have a language model rate intensity, close to human ratings ([Bagdon et al., NAACL 2024](https://aclanthology.org/2024.naacl-long.439/)). Being cheap, it sees each work in 6 to 12 groups rather than 2, with each work's position in the group varied, since models favour some positions.
+  - **It reads only outside text, in the request, with no tools.** Each group comes with the four works' stored provider texts, the same ones `ReadProviderTexts` gives the judge, and their genres and tags, about 1,500 tokens for the four. It never sees Echora's own written fields, which are what the check grades, and it writes no text, so reading provider text carries no copy risk. A group whose works have too little text to judge is left out rather than guessed.
+  - **It is from another model family than the writer's**, so it does not agree with the writer's own judgement: the production judge when that is another family, otherwise any other open model run for this job alone, about 600 requests for 200 works.
+  - **People check the model on works they know.** People rate groups drawn only from 40 to 60 well-known anchor works, with a skip for any group holding a work they do not know, while the model's groups mix the anchors with every other work, so all sit on one scale. The model's order is trusted for the rest only when it agrees with the people's on the anchors, at a Spearman ρ of at least 0.80. Until it does, a slider is checked on the anchors alone, and its bar for less popular works cannot be judged yet.
+- **Prerequisites:** Upgrade/verify Qdrant `v1.17+` for Weighted RRF, add the new named vectors to `qdrant_config.py` (requires collection schema update + re-index), and expose dimension weights in `VectorSearchService.Search`. For direction sliders: the feel terms rated, the AniList fetch asking for tag `rank`, the fallbacks trained and calibrated, the hand-sorted check passed, and the values stored as payload.
 
 ---
 
