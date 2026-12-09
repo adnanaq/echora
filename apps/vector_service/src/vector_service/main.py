@@ -30,6 +30,10 @@ _SERVICE_NAMES = (
 
 def _setup_observability(settings) -> None:
     if not settings.observability.otel_enabled:
+        logging.basicConfig(
+            level=getattr(logging, settings.service.log_level.upper(), logging.INFO),
+            format=settings.service.log_format,
+        )
         return
 
     setup_telemetry(

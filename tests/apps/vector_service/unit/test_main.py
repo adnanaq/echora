@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from unittest.mock import create_autospec, patch
 
 import pytest
@@ -73,6 +74,23 @@ def test_setup_observability_otel_enabled_passes_settings_to_setup_telemetry() -
     assert arguments["enable_grpc_client_instrumentation"] is True
     assert arguments["enable_aiohttp_client_instrumentation"] is False
     assert arguments["enable_redis_instrumentation"] is True
+
+
+def test_setup_observability_otel_disabled_configures_basic_logging() -> None:
+    with patch.dict(
+        "os.environ",
+        {"ENVIRONMENT": "development", "OTEL_ENABLED": "false", "LOG_LEVEL": "INFO"},
+        clear=True,
+    ):
+        settings = Settings()
+
+    with patch.object(main.logging, "basicConfig", autospec=True) as basic_config:
+        main._setup_observability(settings)
+
+    basic_config.assert_called_once_with(
+        level=logging.INFO,
+        format=settings.service.log_format,
+    )
 
 
 @pytest.mark.asyncio

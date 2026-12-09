@@ -4,7 +4,7 @@ import asyncio
 import logging
 import signal
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, create_autospec
+from unittest.mock import AsyncMock, MagicMock, create_autospec, patch
 
 import pytest
 from common.config import EnrichmentConfig
@@ -45,6 +45,24 @@ def test_setup_observability_calls_telemetry_bootstrap(monkeypatch) -> None:
     assert captured["endpoint"] == "http://otel:4317"
     assert captured["enable_aiohttp_client_instrumentation"] is True
     assert "enable_grpc_server_instrumentation" not in captured
+
+
+def test_setup_observability_otel_disabled_configures_basic_logging() -> None:
+    settings = SimpleNamespace(
+        service=SimpleNamespace(
+            log_level="INFO",
+            log_format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+        ),
+        observability=SimpleNamespace(otel_enabled=False),
+    )
+
+    with patch.object(main.logging, "basicConfig", autospec=True) as basic_config:
+        main._setup_observability(settings)
+
+    basic_config.assert_called_once_with(
+        level=logging.INFO,
+        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    )
 
 
 class _FakeLoop:
@@ -102,6 +120,7 @@ async def test_serve_configures_browser_pool_from_settings(monkeypatch, caplog) 
             enrichment_service_host="127.0.0.1",
             enrichment_service_port=0,
             log_level="INFO",
+            log_format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
             api_version="0.1.0",
         ),
         enrichment=SimpleNamespace(enrichment_max_concurrent_browsers=3),
