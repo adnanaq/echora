@@ -40,18 +40,10 @@ curl -sf http://localhost:9093/-/ready  # Alertmanager
 curl -sf http://localhost:3100/ready    # Loki
 curl -sf http://localhost:3200/ready    # Tempo
 
-# Emit a test trace and metric for end-to-end verification
-uv run scripts/observability_smoke_check.py --endpoint http://localhost:4317
-
-# Check the alert rules, then run their unit tests (both run in the Observability Smoke workflow)
+# Check the alert rules
 docker compose -f docker/docker-compose.obs.yml run --rm --no-deps \
   --entrypoint promtool prometheus check rules /etc/prometheus/alert-rules.yml
-docker compose -f docker/docker-compose.obs.yml run --rm --no-deps \
-  -v "$PWD/docker/observability/prometheus-alert-rules.test.yaml:/etc/prometheus/alert-rules.test.yml:ro" \
-  --entrypoint promtool prometheus test rules /etc/prometheus/alert-rules.test.yml
 ```
-
-The alert rule tests in `docker/observability/prometheus-alert-rules.test.yaml` feed made-up metric values to the rules and state which alerts must fire. A new or changed rule gets a test there.
 
 ---
 
