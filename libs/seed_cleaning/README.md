@@ -52,8 +52,9 @@ doubled provider, split work, linked page, partial source) are defined in the
 
 ## The run
 
-`scripts/clean_seed.py` runs these steps in order: a fetch, then two passes.
-With `--no-fetch` it skips the fetch and works from the pages already stored.
+`EnrichmentService/StartSeedCleaning` runs these steps in order: a fetch, then
+two passes, followed by `AgentService/JudgeOpenCases` for open cases. With
+`no_fetch=true` it skips the fetch and works from the pages already stored.
 
 ```mermaid
 flowchart TD
@@ -641,52 +642,58 @@ The table lists every scenario, with a real example where one is known.
 
 ## Running it
 
+Seed cleaning is triggered through `EnrichmentService/StartSeedCleaning`
+(`enrichment-service` on `:8002`):
+
 ```bash
-uv run python scripts/clean_seed.py                  # fetch the seed's pages and linked pages, then correct the entries
-uv run python scripts/clean_seed.py --no-fetch       # correct the entries from the pages already stored
-uv run python scripts/clean_seed.py --refetch-stored # fetch stored pages again, so they gain new fields
-uv run python scripts/clean_seed.py path/to/seed.json --data-dir data/seed_cleaning
+# Fetch missing seed + linked pages, then clean entries and judge open cases
+grpcurl -plaintext -import-path protos \
+  -proto enrichment_service/v1/enrichment_service.proto \
+  -d '{"seed_file": "/app/assets/seed_data/anime-offline-database-minified.json", "data_dir": "/app/data/seed_cleaning"}' \
+  localhost:8002 enrichment_service.v1.EnrichmentService/StartSeedCleaning
+
+# Skip network fetches (offline pass over already-stored pages; used by review_page)
+grpcurl -plaintext -import-path protos \
+  -proto enrichment_service/v1/enrichment_service.proto \
+  -d '{"seed_file": "/app/assets/seed_data/anime-offline-database-minified.json", "data_dir": "/app/data/seed_cleaning", "no_fetch": true}' \
+  localhost:8002 enrichment_service.v1.EnrichmentService/StartSeedCleaning
+
+# Re-fetch stored pages as well (for example, when crawlers gain new fields)
+grpcurl -plaintext -import-path protos \
+  -proto enrichment_service/v1/enrichment_service.proto \
+  -d '{"seed_file": "/app/assets/seed_data/anime-offline-database-minified.json", "data_dir": "/app/data/seed_cleaning", "refetch_stored": true}' \
+  localhost:8002 enrichment_service.v1.EnrichmentService/StartSeedCleaning
 ```
 
 A fetch over a whole release takes days, mostly because of AniDB's daily cap.
-Each page is stored as soon as it is fetched, so a run can be stopped and run
-again: it fetches only what is not stored yet. A new release fetches only its
-new pages. The pacing options (`--seconds-between-requests`,
-`--failures-before-pausing`, `--seconds-between-probes`,
-`--hours-before-giving-up` (0 never gives up), `--seconds-before-mal-pictures`)
-are listed in the script's `--help`.
+Each page is stored as soon as it is fetched, so a run can be stopped and
+started again: it fetches only what is not stored yet. A new release fetches
+only its new pages.
 
 ### AniDB limits
 
 AniDB caps requests per day as well as per second, and a ban blocks every
 AniDB request from the address, enrichment included. After a ban the AniDB
-queue pauses like any other and probes every 30 minutes; AniDB's own
-stand-down (`ANIDB_BAN_COOLDOWN`) defaults to the same interval, so each probe
-reaches AniDB rather than being refused by the helper. A wider gap between
-AniDB requests lowers the chance of a ban:
-
-```bash
-ANIDB_MIN_REQUEST_INTERVAL=8 uv run python scripts/clean_seed.py
-```
+queue pauses like any other and probes every 30 minutes. A wider gap between
+AniDB requests (`ANIDB_MIN_REQUEST_INTERVAL` on `enrichment-service`) lowers
+the chance of a ban.
 
 ### Output files
 
-The run reports, to the terminal and to the release's log file, the fetch plan
-and progress per provider, a count per fetch outcome and the first failures,
-the entries found, the corrections by kind, the review cases open and
-answered, the open cases placed by a previous answer, and the linked pages waiting, not found, or held under another
-address.
+`enrichment-service` logs the fetch plan and progress per provider, a count per
+fetch outcome and the first failures, the entries found, the corrections by
+kind, the review cases open and answered, the open cases placed by a previous
+answer, and the linked pages waiting, not found, or held under another address.
 
-It writes to the data folder, `data/seed_cleaning/` unless `--data-dir` names
-another (git-ignored). The provider page store is `provider_pages.jsonl` in
-that folder unless `--store` names another file.
+Files are written to the `data_dir` passed in `StartSeedCleaningRequest`
+(typically `data/seed_cleaning/`, git-ignored). The provider page store is
+`provider_pages.jsonl` in that folder.
 
-| File                            | Written                                                                                                                                                               | Holds                                                                                                                                                                                                                                | Used for                                                                                                                                         |
-| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `provider_pages.jsonl`          | During the run, a line per page as each fetch returns (steps 1 and 2); never with `--no-fetch`. Added to across runs, never rewritten.                                | Every fetched page's details, one per line, dead pages included; see `ProviderPageStore`.                                                                                                                                            | Read by every step that decides: links, episode counts and air dates. Kept beyond the 7-day HTTP cache, so a rerun fetches only what is missing. |
-| `entries_to_check.json`         | At the end of the run (step 9). Rewritten each run.                                                                                                                   | The seed's `$schema` (its address names the release), the doubled-provider entries with their doubled pages, and the split-work candidate groups with their entries, their evidence and whether a tying page is linked from outside. | Read by people, to see what a release holds to check, and by the review page, for the titles of corrected entries.                               |
-| `review.jsonl`                  | At the end of the run (step 9), after both passes; read at the start of the next. Rewritten each run, answers kept.                                                   | One case per entry group the rules cannot place and per linked page they cannot add, with the evidence, reasons and suggested answer; see `ReviewFile`.                                                                              | A person writes each case's `answer`; the next run reads the answers back and turns the valid ones into corrections.                             |
-| `corrections.jsonl`             | At the end of the run (step 9). Rewritten each run.                                                                                                                   | Every `SeedCorrection` of both passes, merged, sorted by entry reference page and page key.                                                                                                                                          | Building the cleaned seed: the downloaded release plus these corrections, so the release is never edited. Nothing builds it yet.                 |
-| `review_run.json`               | At the end of the run (step 9). Rewritten each run.                                                                                                                   | What the run did (`SeedCleaningRunResult`): its seed file and times, the correction counts, the answers it rejected or found no case for, the case names and the new ones, and every answer as it wrote it.                          | The review page's run summary, each case's original value, and the seed file the page's Run reuses.                                              |
-| `not_listed_searches.jsonl`     | During the fetch, a line per AnimeSchedule search that finds nothing; never with `--no-fetch`. Rewritten without other releases' lines when a new release is fetched. | The page key each search was made by, and the release.                                                                                                                                                                               | Skipping those searches for the rest of the release.                                                                                             |
-| `logs/clean_seed_<release>.log` | Throughout the run, appended; one file per seed release, named after the release tag in the seed's `$schema`.                                                         | Everything the run reports, each run starting with a dated line naming the release and seed file.                                                                                                                                    | Reading what each release's runs did, and studying fetch failures to improve fetching. Earlier releases' logs are kept.                          |
+| File                        | Written                                                                                                                                                                     | Holds                                                                                                                                                                                                                                | Used for                                                                                                                                         |
+| --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `provider_pages.jsonl`      | During the run, a line per page as each fetch returns (steps 1 and 2); never when `no_fetch=true`. Added to across runs, never rewritten.                                   | Every fetched page's details, one per line, dead pages included; see `ProviderPageStore`.                                                                                                                                            | Read by every step that decides: links, episode counts and air dates. Kept beyond the 7-day HTTP cache, so a rerun fetches only what is missing. |
+| `entries_to_check.json`     | At the end of the run (step 9). Rewritten each run.                                                                                                                         | The seed's `$schema` (its address names the release), the doubled-provider entries with their doubled pages, and the split-work candidate groups with their entries, their evidence and whether a tying page is linked from outside. | Read by people, to see what a release holds to check, and by the review page, for the titles of corrected entries.                               |
+| `review.jsonl`              | At the end of the run (step 9), after both passes; read at the start of the next. Rewritten each run, answers kept.                                                         | One case per entry group the rules cannot place and per linked page they cannot add, with the evidence, reasons and suggested answer; see `ReviewFile`.                                                                              | A person writes each case's `answer`; the next run reads the answers back and turns the valid ones into corrections.                             |
+| `corrections.jsonl`         | At the end of the run (step 9). Rewritten each run.                                                                                                                         | Every `SeedCorrection` of both passes, merged, sorted by entry reference page and page key.                                                                                                                                          | Building the cleaned seed: the downloaded release plus these corrections, so the release is never edited. Nothing builds it yet.                 |
+| `review_run.json`           | At the end of the run (step 9). Rewritten each run.                                                                                                                         | What the run did (`SeedCleaningRunResult`): its seed file and times, the correction counts, the answers it rejected or found no case for, the case names and the new ones, and every answer as it wrote it.                          | The review page's run summary, each case's original value, and the seed file the page's Run reuses.                                              |
+| `not_listed_searches.jsonl` | During the fetch, a line per AnimeSchedule search that finds nothing; never when `no_fetch=true`. Rewritten without other releases' lines when a new release is fetched.    | The page key each search was made by, and the release.                                                                                                                                                                               | Skipping those searches for the rest of the release.                                                                                             |

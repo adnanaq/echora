@@ -6,15 +6,31 @@ import asyncio
 import json
 import logging
 import threading
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import grpc
 from agent_proto.v1 import agent_service_pb2, agent_service_pb2_grpc
 from common.config import EnrichmentConfig
+from enrichment.pipeline.api_fetcher import ApiFetcher
+from enrichment.pipeline.circuit_breaker_api_fetcher import CircuitBreakerApiFetcher
+from enrichment.pipeline.fetch_summary import describe_fetch_summary
+from enrichment.pipeline.page_synopsis_reader import PageSynopsisReader
+from enrichment.pipeline.provider_page_fetcher import ProviderPageFetcher
+from enrichment.sources.animeschedule.animeschedule_helper import require_app_token
 from http_cache import HTTPCacheManager
+from seed_cleaning import (
+    NotListedSearchFile,
+    fetch_seed_and_linked_pages,
+    read_seed_release_name,
+    run_seed_cleaning,
+)
+from seed_cleaning.models import SeedFetchSummary
 from shared_proto.v1 import review_cases_pb2
 from work_matching import (
     KnownWorkEntriesFromSeed,
+    ProviderPage,
     ProviderPageStore,
     ReviewCase,
     ReviewCaseKind,
@@ -27,7 +43,24 @@ logger = logging.getLogger(__name__)
 
 _EXIT_CODE_FILE_NAME = "review_run.exit_code"
 _REVIEW_FILE_NAME = "review.jsonl"
+_PROVIDER_PAGES_FILE_NAME = "provider_pages.jsonl"
+_NOT_LISTED_SEARCHES_FILE_NAME = "not_listed_searches.jsonl"
 _JUDGE_TIMEOUT_SECONDS = 600.0
+_MAX_GRPC_MESSAGE_BYTES = 64 * 1024 * 1024
+_MAX_CONCURRENT_SYNOPSIS_READS = 8
+_SECONDS_BETWEEN_PROBES = 30 * 60.0
+_SECONDS_BEFORE_GIVING_UP = 6 * 3600.0
+
+
+@dataclass(frozen=True)
+class SeedFetchPacing:
+    """Rate-limiting and circuit-breaker intervals for bulk seed-page fetches."""
+
+    seconds_between_requests: float = 2.0
+    failures_before_pausing: int = 10
+    seconds_between_probes: float = _SECONDS_BETWEEN_PROBES
+    seconds_before_giving_up: float | None = _SECONDS_BEFORE_GIVING_UP
+    max_listed_failed_pages: int = 20
 
 
 class SeedCleaningRunner:
@@ -39,26 +72,31 @@ class SeedCleaningRunner:
         enrichment: EnrichmentConfig,
         cache: HTTPCacheManager,
         agent_service_address: str,
+        fetch_pacing: SeedFetchPacing | None = None,
     ) -> None:
-        """Initialize shared enrichment, cache, and agent service settings.
+        """Initialize shared enrichment, cache, agent address, and fetch pacing.
 
         Args:
-            enrichment: Enrichment configuration used for reading page synopses.
-            cache: Shared HTTP cache manager for synopsis lookups.
+            enrichment: Enrichment configuration used for fetching pages and synopses.
+            cache: Shared HTTP cache manager for page fetches and synopsis lookups.
             agent_service_address: ``host:port`` address of ``agent_service``.
+            fetch_pacing: Optional bulk-fetch rate limits and circuit-breaker settings.
         """
         self._enrichment = enrichment
         self._cache = cache
         self._agent_service_address = agent_service_address
+        self._fetch_pacing = fetch_pacing or SeedFetchPacing()
         self._run_lock = threading.RLock()
         self._active_tasks: dict[Path, asyncio.Task[None]] = {}
+        self._active_fetch_count = 0
+        self._previous_pacer_interval: float | None = None
 
     def start_run(
         self,
         *,
         seed_file: Path,
         data_dir: Path,
-        no_fetch: bool = True,
+        no_fetch: bool = False,
         refetch_stored: bool = False,
     ) -> review_cases_pb2.RunState:
         """Start a background seed-cleaning run when none is active for ``data_dir``.
@@ -104,12 +142,6 @@ class SeedCleaningRunner:
                 return review_cases_pb2.RunState(is_running=False)
             return review_cases_pb2.RunState(is_running=False, last_exit_code=exit_code)
 
-    def _is_running(self, data_dir: Path) -> bool:
-        active_task = self._active_tasks.get(data_dir)
-        if active_task is not None and not active_task.done():
-            return True
-        return is_review_file_locked(data_dir / _REVIEW_FILE_NAME)
-
     async def _run_and_record(
         self,
         seed_file: Path,
@@ -142,12 +174,18 @@ class SeedCleaningRunner:
         no_fetch: bool,
         refetch_stored: bool,
     ) -> None:
-        from seed_cleaning import run_seed_cleaning
-
-        del no_fetch, refetch_stored
-        seed_document = json.loads(seed_file.read_text(encoding="utf-8"))
-        known_work_entries = KnownWorkEntriesFromSeed(seed_document["data"])
-        store = ProviderPageStore(data_dir / "provider_pages.jsonl")
+        seed_document, known_work_entries, store = await asyncio.to_thread(
+            _load_seed_inputs, seed_file, data_dir
+        )
+        if not no_fetch:
+            release_name = read_seed_release_name(seed_document)
+            await self._fetch_pages(
+                known_work_entries,
+                store,
+                release_name,
+                data_dir,
+                refetch_stored=refetch_stored,
+            )
         await asyncio.to_thread(
             run_seed_cleaning,
             seed_document,
@@ -158,20 +196,42 @@ class SeedCleaningRunner:
         )
         await self._judge_open_cases(data_dir)
 
+    async def _fetch_pages(
+        self,
+        known_work_entries: KnownWorkEntriesFromSeed,
+        store: ProviderPageStore,
+        release_name: str,
+        data_dir: Path,
+        *,
+        refetch_stored: bool,
+    ) -> None:
+        require_app_token(self._enrichment.animeschedule_token)
+        pacing = self._fetch_pacing
+        page_fetcher = ProviderPageFetcher(
+            lambda: CircuitBreakerApiFetcher(
+                self._enrichment,
+                self._cache,
+                failures_before_pausing=pacing.failures_before_pausing,
+                seconds_between_probes=pacing.seconds_between_probes,
+                seconds_before_giving_up=pacing.seconds_before_giving_up,
+            ),
+            store,
+            is_stored_page_fetched_again=refetch_stored,
+            not_listed_searches=NotListedSearchFile(
+                data_dir / _NOT_LISTED_SEARCHES_FILE_NAME, release_name
+            ),
+        )
+        self._acquire_bulk_fetch_pacing()
+        try:
+            seed_fetch_summary = await fetch_seed_and_linked_pages(
+                known_work_entries, store, page_fetcher
+            )
+        finally:
+            self._release_bulk_fetch_pacing()
+        _log_fetch_summaries(seed_fetch_summary, len(store), pacing)
+
     async def _judge_open_cases(self, data_dir: Path) -> None:
-        review_path = data_dir / _REVIEW_FILE_NAME
-        if not review_path.exists():
-            return
-        open_cases = [
-            ReviewCase.model_validate_json(line)
-            for line in review_path.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
-        target_cases = [
-            case
-            for case in open_cases
-            if case.answer is None and case.kind is not ReviewCaseKind.LINKED_PAGE
-        ]
+        target_cases = await asyncio.to_thread(_load_open_review_cases, data_dir)
         if not target_cases:
             return
         synopses = await self._read_case_synopses(target_cases)
@@ -179,22 +239,113 @@ class SeedCleaningRunner:
             review_cases=[convert_case_to_message(case) for case in target_cases],
             synopses_by_page_key=synopses,
         )
-        async with grpc.aio.insecure_channel(self._agent_service_address) as channel:
-            stub = agent_service_pb2_grpc.AgentServiceStub(channel)
-            await stub.JudgeOpenCases(request, timeout=_JUDGE_TIMEOUT_SECONDS)
+        try:
+            async with grpc.aio.insecure_channel(
+                self._agent_service_address,
+                options=[
+                    ("grpc.max_send_message_length", _MAX_GRPC_MESSAGE_BYTES),
+                    ("grpc.max_receive_message_length", _MAX_GRPC_MESSAGE_BYTES),
+                ],
+                compression=grpc.Compression.Gzip,
+            ) as channel:
+                stub = agent_service_pb2_grpc.AgentServiceStub(channel)
+                summary = await stub.JudgeOpenCases(
+                    request, timeout=_JUDGE_TIMEOUT_SECONDS
+                )
+            logger.info(
+                "Answer suggestions: %d pairs answered, %d failed, %d input tokens billed",
+                summary.judged_pair_count,
+                summary.failed_pair_count,
+                summary.input_token_count,
+            )
+        except grpc.RpcError as error:
+            logger.warning(
+                "Answer suggestions skipped: AgentService unavailable: %s", error
+            )
 
     async def _read_case_synopses(self, cases: list[ReviewCase]) -> dict[str, str]:
-        from enrichment.pipeline.api_fetcher import ApiFetcher
-        from enrichment.pipeline.page_synopsis_reader import PageSynopsisReader
-
-        synopsis_reader = PageSynopsisReader(ApiFetcher(self._enrichment, self._cache))
         pages_by_key = {page.key: page for case in cases for page in case.pages}
-        synopses: dict[str, str] = {}
-        for page_key, page in pages_by_key.items():
-            synopsis = await synopsis_reader.read_synopsis(page)
-            if synopsis:
-                synopses[page_key] = synopsis
-        return synopses
+        semaphore = asyncio.Semaphore(_MAX_CONCURRENT_SYNOPSIS_READS)
+
+        async def _read_one_page(
+            page_key: str, page: ProviderPage
+        ) -> tuple[str, str | None]:
+            async with semaphore:
+                reader = PageSynopsisReader(ApiFetcher(self._enrichment, self._cache))
+                return page_key, await reader.read_synopsis(page)
+
+        results = await asyncio.gather(
+            *(_read_one_page(page_key, page) for page_key, page in pages_by_key.items())
+        )
+        return {page_key: synopsis for page_key, synopsis in results if synopsis}
+
+    def _is_running(self, data_dir: Path) -> bool:
+        active_task = self._active_tasks.get(data_dir)
+        if active_task is not None and not active_task.done():
+            return True
+        return is_review_file_locked(data_dir / _REVIEW_FILE_NAME)
+
+    def _acquire_bulk_fetch_pacing(self) -> None:
+        with self._run_lock:
+            pacer = self._cache.network_request_pacer
+            if self._active_fetch_count == 0:
+                current_gap = pacer.get_seconds_between_requests("__bulk_default__")
+                self._previous_pacer_interval = current_gap
+                pacer.set_seconds_between_requests(
+                    max(current_gap, self._fetch_pacing.seconds_between_requests)
+                )
+            self._active_fetch_count += 1
+
+    def _release_bulk_fetch_pacing(self) -> None:
+        with self._run_lock:
+            self._active_fetch_count = max(0, self._active_fetch_count - 1)
+            if (
+                self._active_fetch_count == 0
+                and self._previous_pacer_interval is not None
+            ):
+                self._cache.network_request_pacer.set_seconds_between_requests(
+                    self._previous_pacer_interval
+                )
+                self._previous_pacer_interval = None
+
+
+def _load_seed_inputs(
+    seed_file: Path, data_dir: Path
+) -> tuple[dict[str, Any], KnownWorkEntriesFromSeed, ProviderPageStore]:
+    seed_document = json.loads(seed_file.read_text(encoding="utf-8"))
+    known_work_entries = KnownWorkEntriesFromSeed(seed_document["data"])
+    store = ProviderPageStore(data_dir / _PROVIDER_PAGES_FILE_NAME)
+    return seed_document, known_work_entries, store
+
+
+def _load_open_review_cases(data_dir: Path) -> list[ReviewCase]:
+    review_path = data_dir / _REVIEW_FILE_NAME
+    if not review_path.exists():
+        return []
+    return [
+        case
+        for line in review_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+        and (case := ReviewCase.model_validate_json(line)).answer is None
+        and case.kind is not ReviewCaseKind.LINKED_PAGE
+    ]
+
+
+def _log_fetch_summaries(
+    seed_fetch_summary: SeedFetchSummary,
+    stored_page_count: int,
+    pacing: SeedFetchPacing,
+) -> None:
+    for summary_label, fetch_summary in (
+        ("Seed pages", seed_fetch_summary.seed_page_summary),
+        ("Linked pages", seed_fetch_summary.linked_page_summary),
+        ("AnimeSchedule searches", seed_fetch_summary.animeschedule_search_summary),
+    ):
+        for report_line in describe_fetch_summary(
+            summary_label, fetch_summary, pacing.max_listed_failed_pages
+        ):
+            logger.info(report_line)
+    logger.info("Pages in the store: %d", stored_page_count)
 
 
 def _read_exit_code(exit_code_path: Path) -> int | None:

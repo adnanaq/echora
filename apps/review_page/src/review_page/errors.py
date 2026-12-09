@@ -15,7 +15,7 @@ class SeedFileUnavailableError(ReviewPageError):
         super().__init__(
             "The seed file that named entries are checked against is missing or "
             "unknown, so nothing was saved. Set REVIEW_PAGE_SEED_FILE, or run "
-            "scripts/clean_seed.py once so its result names the file."
+            "EnrichmentService/StartSeedCleaning once so its result names the file."
         )
 
 
@@ -26,7 +26,7 @@ class RunSeedFileUnknownError(ReviewPageError):
         """Initialize the error with instructions for configuring a seed file."""
         super().__init__(
             "No seed file to clean: set REVIEW_PAGE_SEED_FILE, or run "
-            "scripts/clean_seed.py once so its result names the file"
+            "EnrichmentService/StartSeedCleaning once so its result names the file"
         )
 
 
@@ -57,8 +57,8 @@ class UnreadableReviewFileError(ReviewPageError):
         """
         super().__init__(
             f"Line {line_number} of {review_file_path.name} is not a valid review "
-            "case. When the file comes from an older version, run "
-            "scripts/clean_seed.py --no-fetch from the terminal, which rebuilds "
+            "case. When the file comes from an older version, trigger "
+            "EnrichmentService/StartSeedCleaning with no_fetch=true, which rebuilds "
             "the file and keeps its saved answers. Otherwise fix or remove that "
             "line, then reload the page."
         )

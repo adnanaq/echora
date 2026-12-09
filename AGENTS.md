@@ -16,7 +16,7 @@ Echora is a polyglot Python and Rust monorepo orchestrated with Pants (`pants.to
   - `libs/match_suggestions/` — match suggestion helpers for review cases.
   - `libs/observability/` — shared OpenTelemetry traces, metrics, and structured logging bootstrap.
   - `libs/qdrant_db/` — Qdrant client and persistence layer.
-  - `libs/seed_cleaning/` — seed-entry inspection, fetching, and correction pipeline (`scripts/clean_seed.py`).
+  - `libs/seed_cleaning/` — seed-entry inspection, fetching, and correction pipeline (invoked via `EnrichmentService/StartSeedCleaning`).
   - `libs/vector_db_interface/` — abstract vector database interface.
   - `libs/vector_processing/` — text/image processors (`processors/`) and embedding models (`embedding_models/`: BGE-M3, OpenCLIP).
   - `libs/work_matching/` — work-entry matching rules and review answers (never imports from `enrichment`).

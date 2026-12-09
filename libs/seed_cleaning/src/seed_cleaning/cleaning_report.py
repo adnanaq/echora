@@ -1,6 +1,6 @@
 """Describe a seed-cleaning run: the entries it checks and what its corrections change.
 
-``scripts/clean_seed.py`` writes the entries to check to a file and prints the
+``run_seed_cleaning`` writes the entries to check to a file and prints the
 corrections' counts; both are built here so they can be tested without a run.
 """
 

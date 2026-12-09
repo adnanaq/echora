@@ -5,10 +5,10 @@
 # Build:  docker compose -f docker/docker-compose.dev.yml build review-page
 # Run:    docker compose -f docker/docker-compose.dev.yml up -d review-page
 #
-# The page serves seed cleaning's review cases and starts
-# `scripts/clean_seed.py --no-fetch` for Run, so the image holds that script
-# and the libraries it imports. A run fetches nothing, so the image needs no
-# browser, and it loads no embedding model, so it leaves the model stack out.
+# The page serves seed cleaning's review cases and delegates Run to
+# `EnrichmentService/StartSeedCleaning` over gRPC (`no_fetch=True`), so the
+# image holds only the UI, matching rules, and proto stubs. It needs no
+# browser and loads no embedding model, so it leaves the model stack out.
 # =============================================================================
 
 # -----------------------------------------------------------------------------

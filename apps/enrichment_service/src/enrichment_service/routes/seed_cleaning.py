@@ -36,6 +36,11 @@ async def start_seed_cleaning(
             grpc.StatusCode.INVALID_ARGUMENT,
             "data_dir must be provided",
         )
+    if request.no_fetch and request.refetch_stored:
+        await context.abort(
+            grpc.StatusCode.INVALID_ARGUMENT,
+            "no_fetch and refetch_stored cannot both be true",
+        )
     if runtime.seed_cleaning_runner is None:
         await context.abort(
             grpc.StatusCode.FAILED_PRECONDITION,

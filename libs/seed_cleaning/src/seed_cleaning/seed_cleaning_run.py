@@ -1,7 +1,8 @@
 """Run both seed-cleaning passes over the stored pages, and keep what the run did.
 
-``scripts/clean_seed.py`` fetches the pages and then calls ``run_seed_cleaning``;
-the review page starts the same script with ``--no-fetch``. The run:
+``EnrichmentService/StartSeedCleaning`` fetches pages when ``no_fetch`` is
+false and then calls ``run_seed_cleaning``; the review page triggers the same
+RPC with ``no_fetch=True``. The run:
 
 Each item gives the rule, then the reason for it.
 

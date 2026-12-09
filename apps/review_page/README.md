@@ -1,9 +1,9 @@
 # review_page
 
 A local web page for answering seed cleaning's review cases. Seed cleaning
-(`libs/seed_cleaning`, run by `scripts/clean_seed.py`) writes every decision its
-rules cannot settle to `data/seed_cleaning/review.jsonl`, one long JSON line per
-case. The page:
+(`libs/seed_cleaning`, run via `EnrichmentService/StartSeedCleaning`) writes
+every decision its rules cannot settle to `data/seed_cleaning/review.jsonl`,
+one long JSON line per case. The page:
 
 - lists those cases and shows each case's evidence;
 - offers only the choices the placement rules allow;
@@ -70,13 +70,12 @@ The container:
 - has a health check that calls `GET /health`.
 
 Both folders must exist before Compose starts. `data/seed_cleaning` appears
-after the first `scripts/clean_seed.py` run; on a fresh clone, create it with
-`mkdir -p data/seed_cleaning`. Compose refuses to start rather than create a
-missing folder, because Docker would create it owned by root, where the
-container's user cannot write.
+after the first `EnrichmentService/StartSeedCleaning` run; on a fresh clone,
+create it with `mkdir -p data/seed_cleaning`. Compose refuses to start rather
+than create a missing folder, because Docker would create it owned by root,
+where the container's user cannot write.
 
-Without Docker, from the repository root, so the default data folder and
-seed-cleaning script are found:
+Without Docker, from the repository root, so the default data folder resolves:
 
 ```bash
 ./pants run apps/review_page:review_page
@@ -135,18 +134,22 @@ relative to the repository (`assets/seed_data/…`), not a full path.
 ### A new seed release
 
 1. Place the new seed file in `assets/seed_data/`.
-2. Run seed cleaning from the terminal with the new seed file path:
+2. Start a fetch-enabled seed-cleaning run via `EnrichmentService/StartSeedCleaning`
+   with `no_fetch=false` (the default):
 
    ```bash
-   uv run python scripts/clean_seed.py assets/seed_data/anime-offline-database-minified.json
+   grpcurl -plaintext -import-path protos \
+     -proto enrichment_service/v1/enrichment_service.proto \
+     -d '{"seed_file": "/app/assets/seed_data/anime-offline-database-minified.json", "data_dir": "/app/data/seed_cleaning"}' \
+     localhost:8002 enrichment_service.v1.EnrichmentService/StartSeedCleaning
    ```
 
 3. Reload the review page. Because the server reads cases and run results on
    every request, no import or rebuild step is needed, and subsequent Runs
    automatically use the new seed file.
 
-The review page's Run button never fetches over the network; the initial run
-for a new seed release is always executed from the terminal.
+The review page's Run button never fetches over the network (`no_fetch=true`);
+the initial fetch for a new seed release is started with `no_fetch=false`.
 
 Saved answers carry over to the new seed release by case name:
 
