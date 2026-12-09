@@ -387,16 +387,16 @@ async def test_fetch_entry_pages_logs_plan_per_provider_before_fetching(
     )
 
 
-async def test_fetch_entry_pages_logs_progress_every_hundred_requests(
+async def test_fetch_entry_pages_logs_progress_every_twenty_five_requests(
     tmp_path, caplog
 ) -> None:
-    addresses = [f"https://kitsu.app/anime/{number}" for number in range(1, 201)]
+    addresses = [f"https://kitsu.app/anime/{number}" for number in range(1, 51)]
     fetcher, _ = _fetcher(tmp_path, {})
     with caplog.at_level(logging.INFO, logger=provider_page_fetcher.__name__):
         await fetcher.fetch_entry_pages([_one_piece(*addresses)])
     assert [message for message in caplog.messages if "requests made" in message] == [
-        "kitsu: 100/200 requests made",
-        "kitsu: 200/200 requests made",
+        "kitsu: 25/50 requests made",
+        "kitsu: 50/50 requests made",
     ]
 
 

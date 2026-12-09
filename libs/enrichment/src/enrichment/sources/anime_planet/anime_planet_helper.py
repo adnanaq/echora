@@ -181,7 +181,7 @@ class AnimePlanetHelper(BaseEnrichmentHelper):
         if not anime:
             logger.warning(f"Crawler returned no data for '{canonical_url}'")
             return None
-        logger.info(f"Successfully fetched anime data for '{canonical_url}'")
+        logger.debug(f"Successfully fetched anime data for '{canonical_url}'")
         return anime
 
 

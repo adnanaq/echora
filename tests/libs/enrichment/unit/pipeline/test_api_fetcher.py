@@ -339,7 +339,7 @@ async def test_gather_none_result_kept_without_error() -> None:
     assert fetcher.api_errors == {}
 
 
-def test_log_performance_metrics_logs_timings_errors_and_success_rate(
+def test_log_performance_metrics_logs_timings_and_errors_in_single_line(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     fetcher = ApiFetcher(EnrichmentConfig(), get_cache())
@@ -349,13 +349,11 @@ def test_log_performance_metrics_logs_timings_errors_and_success_rate(
     with caplog.at_level(logging.INFO, logger="enrichment.pipeline.api_fetcher"):
         fetcher._log_performance_metrics(3.5)
 
-    assert "Total Time: 3.50s" in caplog.text
-    assert "mal: 1.50s" in caplog.text
-    assert "anidb: timeout" in caplog.text
-    assert "Success Rate: 66.7%" in caplog.text
+    assert "Fetched 2/3 APIs in 3.50s (mal=1.50s, kitsu=2.00s)" in caplog.messages
+    assert "API errors: anidb=timeout" in caplog.messages
 
 
-def test_log_performance_metrics_no_services_logs_zero_success_rate(
+def test_log_performance_metrics_no_services_logs_zero_count(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     fetcher = ApiFetcher(EnrichmentConfig(), get_cache())
@@ -363,10 +361,10 @@ def test_log_performance_metrics_no_services_logs_zero_success_rate(
     with caplog.at_level(logging.INFO, logger="enrichment.pipeline.api_fetcher"):
         fetcher._log_performance_metrics(0.0)
 
-    assert "Success Rate: 0.0%" in caplog.text
+    assert "Fetched 0/0 APIs in 0.00s" in caplog.messages
 
 
-def test_log_performance_metrics_no_errors_logs_full_success_rate(
+def test_log_performance_metrics_no_errors_omits_error_warning(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     fetcher = ApiFetcher(EnrichmentConfig(), get_cache())
@@ -375,5 +373,22 @@ def test_log_performance_metrics_no_errors_logs_full_success_rate(
     with caplog.at_level(logging.INFO, logger="enrichment.pipeline.api_fetcher"):
         fetcher._log_performance_metrics(1.5)
 
-    assert "Success Rate: 100.0%" in caplog.text
-    assert "API Errors" not in caplog.text
+    assert "Fetched 2/2 APIs in 1.50s (mal=1.00s, kitsu=0.50s)" in caplog.messages
+    assert "API errors" not in caplog.text
+
+
+def test_log_performance_metrics_single_service_uses_debug_level(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fetcher = ApiFetcher(EnrichmentConfig(), get_cache())
+    fetcher.api_timings = {"kitsu": 2.0}
+
+    with caplog.at_level(logging.INFO, logger="enrichment.pipeline.api_fetcher"):
+        fetcher._log_performance_metrics(2.0, is_single_service=True)
+
+    assert caplog.messages == []
+
+    with caplog.at_level(logging.DEBUG, logger="enrichment.pipeline.api_fetcher"):
+        fetcher._log_performance_metrics(2.0, is_single_service=True)
+
+    assert "Fetched 1/1 APIs in 2.00s (kitsu=2.00s)" in caplog.messages

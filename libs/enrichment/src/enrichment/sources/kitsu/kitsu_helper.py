@@ -104,7 +104,7 @@ class KitsuHelper(BaseEnrichmentHelper):
             numeric_id = int(data["data"][0]["id"])
             logger.info(f"Resolved slug '{raw_id}' to ID {numeric_id}")
 
-        logger.info(f"Fetching Kitsu data for: {numeric_id}")
+        logger.debug(f"Fetching Kitsu data for: {numeric_id}")
         anime_path = os.path.join(temp_dir, "kitsu_anime.jsonl") if temp_dir else None
         episodes_path = (
             os.path.join(temp_dir, "kitsu_episodes.jsonl") if temp_dir else None
@@ -156,8 +156,12 @@ class KitsuHelper(BaseEnrichmentHelper):
                 f"{canonical_characters}"
             )
             canonical_characters = []
-        logger.info(f"Kitsu episodes fetched: {len(canonical_episodes)} episodes")
-        logger.info(f"Kitsu characters fetched: {len(canonical_characters)} characters")
+        if fetch_episodes:
+            logger.info(f"Kitsu episodes fetched: {len(canonical_episodes)} episodes")
+        if fetch_characters:
+            logger.info(
+                f"Kitsu characters fetched: {len(canonical_characters)} characters"
+            )
         return normalize_enrichment_payload(
             {
                 "anime": canonical_anime,
@@ -576,7 +580,7 @@ class KitsuHelper(BaseEnrichmentHelper):
         Returns:
             List of canonical episode dicts.
         """
-        logger.info(f"Fetching Kitsu episodes for: {anime_id}")
+        logger.debug(f"Fetching Kitsu episodes for: {anime_id}")
         raw_episodes = await self.get_anime_episodes(anime_id, session=session)
         total = len(raw_episodes)
         repo = FileRepository(output_path) if output_path else NullRepository()
@@ -611,7 +615,7 @@ class KitsuHelper(BaseEnrichmentHelper):
         Returns:
             List of canonical character dicts.
         """
-        logger.info(f"Fetching Kitsu characters for: {anime_id}")
+        logger.debug(f"Fetching Kitsu characters for: {anime_id}")
         media_chars = await self.get_anime_characters(anime_id, session=session)
         resolved = [
             (char, char.character) for char in media_chars if char.character is not None
@@ -692,7 +696,7 @@ class KitsuHelper(BaseEnrichmentHelper):
             ServiceNetworkError: If any of the anime's requests fails or is
                 cancelled.
         """
-        logger.info(f"Fetching Kitsu anime for: {anime_id}")
+        logger.debug(f"Fetching Kitsu anime for: {anime_id}")
         async with (
             self._cache.get_aiohttp_session(
                 "kitsu", timeout=aiohttp.ClientTimeout(total=30)

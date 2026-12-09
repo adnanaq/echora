@@ -451,7 +451,7 @@ async def _fetch_animeplanet_anime_data(
         ServiceParseError: If the page loads but its data cannot be read.
     """
     url = f"{BASE_ANIME_URL}{canonical_slug}"
-    logger.info(f"Fetching anime data: {url}")
+    logger.debug(f"Fetching anime data: {url}")
 
     html = await _fetch_anime_html(url)
     if html is None:
