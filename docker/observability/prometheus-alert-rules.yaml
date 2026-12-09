@@ -273,12 +273,14 @@ groups:
             publish_failures to send them again.
 
   # ---------------------------------------------------------------------------
-  # Update Service: Temporal workflow and activity health
+  # Update Service: Temporal workflow and activity health. Every Temporal
+  # worker exports the same metric names, so each rule selects only the Update
+  # Service's own task queues.
   # ---------------------------------------------------------------------------
   - name: echora.update_service
     rules:
       - alert: UpdateServiceWorkflowTaskFailures
-        expr: sum(rate(temporal_workflow_task_execution_failed_total[5m])) > 0
+        expr: sum(rate(temporal_workflow_task_execution_failed_total{task_queue=~"update-service|provider-.*"}[5m])) > 0
         for: 5m
         labels:
           severity: warning
@@ -292,8 +294,8 @@ groups:
       - alert: UpdateServiceActivityHighFailureRate
         expr: |
           (
-            sum(rate(temporal_activity_execution_failed_total[10m]))
-            / clamp_min(sum(rate(temporal_activity_task_received_total[10m])), 0.001)
+            sum(rate(temporal_activity_execution_failed_total{task_queue=~"update-service|provider-.*"}[10m]))
+            / clamp_min(sum(rate(temporal_activity_task_received_total{task_queue=~"update-service|provider-.*"}[10m])), 0.001)
           ) > 0.25
         for: 10m
         labels:
