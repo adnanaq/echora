@@ -1,7 +1,7 @@
 """Read and persist review cases in local seed-cleaning files and manage pipeline runs.
 
 Implements ``ReviewCaseSource`` over the local ``review.jsonl`` file, correction
-outputs, and the ``scripts/clean_seed.py`` subprocess.
+outputs, and ``EnrichmentService`` seed-cleaning RPCs.
 
 Each operational rule reads `<rule>: <reason>`:
 - File-backed reads: Cases come from ``review.jsonl`` through ``ReviewCaseLoader``,
@@ -22,16 +22,14 @@ Each operational rule reads `<rule>: <reason>`:
 - Provider conflict warnings: Linked-page answers that attach whole pages from
   the same provider to a single work entry are saved with a warning so the
   reviewer can resolve the conflict before running the pipeline.
-- Pipeline runs: Starting a run and reporting whether one is active belong to
-  ``SeedCleaningRunProcess``, which keeps the run process apart from the web
-  server.
+- Pipeline runs: Starting a run and reporting whether one is active are
+  delegated through ``SeedCleaningRunClient`` to ``EnrichmentService``.
 - Consistent seed release selection: Runs use the explicitly configured seed file
   or fall back to the seed file recorded by the previous run so releases never
   switch unexpectedly.
 """
 
 import json
-import sys
 import threading
 from collections.abc import Sequence
 from functools import lru_cache
@@ -85,23 +83,18 @@ class FileReviewCaseSource(ReviewCaseSource):
     def __init__(
         self,
         data_dir: Path,
-        clean_seed_script: Path | None = None,
         *,
         seed_file: Path | None = None,
-        python_executable: str = sys.executable,
         run_client: SeedCleaningRunClient | None = None,
     ) -> None:
         """Initialize the file-backed review case source with paths and run client.
 
         Args:
             data_dir: Directory containing ``review.jsonl`` and run outputs.
-            clean_seed_script: Unused legacy argument kept temporarily for callers.
             seed_file: Explicit seed release file path, or None to use the path
                 recorded by the previous pipeline run.
-            python_executable: Unused legacy argument kept temporarily for callers.
             run_client: gRPC client calling ``EnrichmentService`` for seed runs.
         """
-        del clean_seed_script, python_executable
         self._data_dir = data_dir
         self._seed_file = seed_file
         self._review_file_path = data_dir / REVIEW_FILE_NAME

@@ -1,5 +1,3 @@
-"""Unit tests for AgentService suggestion pre-selection and score display in review_page."""
-
 import re
 from typing import Any
 
@@ -10,15 +8,12 @@ from work_matching import ProviderPage, ReviewCase, ReviewCaseKind, WorkEntry
 
 
 class FakeAgentSuggestionsClient:
-    """Return fixed Jev suggestions keyed by case_name for unit tests."""
-
     def __init__(
         self, suggestions_by_case: dict[str, tuple[AgentPageSuggestion, ...]]
     ) -> None:
         self._suggestions_by_case = suggestions_by_case
 
     def suggest_page_answers(self, case: ReviewCase) -> tuple[AgentPageSuggestion, ...]:
-        """Return configured suggestions for the given case."""
         return self._suggestions_by_case.get(case.case_name, ())
 
 
@@ -71,7 +66,6 @@ def _build_split_case(answer: dict[str, Any] | None = None) -> ReviewCase:
 def test_review_page_preselects_agent_suggestion_and_shows_score(
     source: Any,
 ) -> None:
-    """Verify open cases pre-select Jev's confident placement and display its score."""
     case = _build_split_case()
     source.cases = {case.case_name: case}
     suggestions_client = FakeAgentSuggestionsClient(
@@ -108,7 +102,6 @@ def test_review_page_preselects_agent_suggestion_and_shows_score(
 def test_review_page_hides_score_after_reviewer_changes_choice(
     source: Any,
 ) -> None:
-    """Verify changing a page's dropdown hides Jev's confidence score for that page."""
     case = _build_split_case()
     source.cases = {case.case_name: case}
     suggestions_client = FakeAgentSuggestionsClient(
@@ -142,7 +135,6 @@ def test_review_page_hides_score_after_reviewer_changes_choice(
 
 
 def test_review_page_never_changes_saved_answer(source: Any) -> None:
-    """Verify saved answers are never overwritten or annotated by agent suggestions."""
     saved_case = _build_split_case(
         answer={"mal:anime:10": "work 1", "anilist:anime:19": "work 2"}
     )
@@ -179,7 +171,6 @@ def test_review_page_never_changes_saved_answer(source: Any) -> None:
 
 
 def test_review_page_accept_saves_preselected_agent_suggestion(source: Any) -> None:
-    """Verify Accept persists Jev's pre-selected placement for an open case."""
     case = _build_split_case()
     source.cases = {case.case_name: case}
     suggestions_client = FakeAgentSuggestionsClient(

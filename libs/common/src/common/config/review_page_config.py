@@ -36,7 +36,3 @@ class ReviewPageConfig(EnvSettings):
             "run, so a Run never switches releases by itself"
         ),
     )
-    review_page_clean_seed_script: Path = Field(
-        default=Path("scripts/clean_seed.py"),
-        description="The seed-cleaning script Run starts with --no-fetch",
-    )

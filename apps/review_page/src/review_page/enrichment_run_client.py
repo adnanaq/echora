@@ -1,8 +1,10 @@
 """Start seed-cleaning runs and read run status via EnrichmentService gRPC."""
 
 import logging
+import threading
 from pathlib import Path
-from typing import Protocol
+from types import TracebackType
+from typing import Protocol, Self
 
 import grpc
 from enrichment_proto.v1 import enrichment_service_pb2, enrichment_service_pb2_grpc
@@ -56,6 +58,9 @@ class GrpcSeedCleaningRunClient:
         """
         self._target_address = target_address
         self._timeout_seconds = timeout_seconds
+        self._channel_lock = threading.Lock()
+        self._channel: grpc.Channel | None = None
+        self._stub: enrichment_service_pb2_grpc.EnrichmentServiceStub | None = None
 
     def start_run(self, seed_file: Path, data_dir: Path) -> review_cases_pb2.RunState:
         """Request ``StartSeedCleaning`` with ``no_fetch=True`` over gRPC.
@@ -73,9 +78,9 @@ class GrpcSeedCleaningRunClient:
             no_fetch=True,
         )
         try:
-            with grpc.insecure_channel(self._target_address) as channel:
-                stub = enrichment_service_pb2_grpc.EnrichmentServiceStub(channel)
-                return stub.StartSeedCleaning(request, timeout=self._timeout_seconds)
+            return self._get_stub().StartSeedCleaning(
+                request, timeout=self._timeout_seconds
+            )
         except grpc.RpcError as error:
             logger.warning("EnrichmentService unavailable for start_run: %s", error)
             raise EnrichmentServiceUnavailableError(self._target_address) from error
@@ -93,11 +98,50 @@ class GrpcSeedCleaningRunClient:
             data_dir=str(data_dir)
         )
         try:
-            with grpc.insecure_channel(self._target_address) as channel:
-                stub = enrichment_service_pb2_grpc.EnrichmentServiceStub(channel)
-                return stub.GetSeedCleaningStatus(
-                    request, timeout=self._timeout_seconds
-                )
+            return self._get_stub().GetSeedCleaningStatus(
+                request, timeout=self._timeout_seconds
+            )
         except grpc.RpcError as error:
             logger.warning("EnrichmentService unavailable for run state: %s", error)
             return review_cases_pb2.RunState(is_running=False)
+
+    def close_channel(self) -> None:
+        """Close the underlying gRPC channel when the client has opened one."""
+        with self._channel_lock:
+            if self._channel is not None:
+                self._channel.close()
+                self._channel = None
+                self._stub = None
+
+    def _get_stub(self) -> enrichment_service_pb2_grpc.EnrichmentServiceStub:
+        with self._channel_lock:
+            if self._stub is None:
+                self._channel = grpc.insecure_channel(self._target_address)
+                self._stub = enrichment_service_pb2_grpc.EnrichmentServiceStub(
+                    self._channel
+                )
+            return self._stub
+
+    def __enter__(self) -> Self:
+        """Return the client for use in a context manager block.
+
+        Returns:
+            This ``GrpcSeedCleaningRunClient`` instance.
+        """
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Close the gRPC channel when leaving a context manager block.
+
+        Args:
+            exc_type: Exception class raised inside the block, if any.
+            exc_value: Exception instance raised inside the block, if any.
+            traceback: Traceback for the raised exception, if any.
+        """
+        del exc_type, exc_value, traceback
+        self.close_channel()

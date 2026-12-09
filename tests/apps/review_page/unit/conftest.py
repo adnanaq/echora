@@ -59,7 +59,7 @@ def fixture_source(tmp_path_factory, correction_lines, entries_to_check_text):
     (data_dir / "entries_to_check.json").write_text(
         entries_to_check_text, encoding="utf-8"
     )
-    return FileReviewCaseSource(data_dir, data_dir / "clean_seed.py")
+    return FileReviewCaseSource(data_dir)
 
 
 @pytest.fixture(scope="session")

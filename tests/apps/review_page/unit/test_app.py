@@ -1,6 +1,6 @@
 import json
 import re
-from types import SimpleNamespace
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -987,30 +987,55 @@ def test_choose_answers_to_save_unknown_case_keeps_staged_edit() -> None:
     }
 
 
-def test_main_launches_uvicorn_with_configured_source() -> None:
+def test_main_launches_uvicorn_with_configured_source(tmp_path: Path) -> None:
+    from common.config import ReviewPageConfig, ServiceConfig, Settings
+    from common.config.settings import Environment
     from review_page import main as main_module
 
-    fake_settings = SimpleNamespace(
-        review_page=SimpleNamespace(
-            review_page_data_dir="/tmp/data",
-            review_page_clean_seed_script="/tmp/clean_seed.py",
-            review_page_seed_file="/tmp/seed.json",
+    data_dir = tmp_path / "data"
+    seed_file = tmp_path / "seed.json"
+    configured_settings = Settings(
+        environment=Environment.DEVELOPMENT,
+        review_page=ReviewPageConfig(
+            review_page_data_dir=data_dir,
+            review_page_seed_file=seed_file,
             review_page_host="127.0.0.1",
             review_page_port=8003,
-        )
+        ),
+        service=ServiceConfig(
+            enrichment_service_host="0.0.0.0",  # noqa: S104
+            enrichment_service_port=8002,
+            agent_service_host="0.0.0.0",  # noqa: S104
+            agent_service_port=8005,
+        ),
     )
     with (
-        patch.object(main_module, "get_settings", return_value=fake_settings),
-        patch.object(main_module, "FileReviewCaseSource") as source_cls,
-        patch.object(main_module, "create_app") as create_app_fn,
-        patch.object(main_module.uvicorn, "run") as uvicorn_run,
+        patch.object(main_module, "get_settings", return_value=configured_settings),
+        patch.object(main_module, "FileReviewCaseSource", autospec=True) as source_cls,
+        patch.object(
+            main_module, "GrpcSeedCleaningRunClient", autospec=True
+        ) as run_client_cls,
+        patch.object(
+            main_module, "GrpcAgentSuggestionsClient", autospec=True
+        ) as suggestion_client_cls,
+        patch.object(main_module, "create_app", autospec=True) as create_app_fn,
+        patch.object(main_module.uvicorn, "run", autospec=True) as uvicorn_run,
     ):
         main_module.main()
 
+    run_client_cls.assert_called_once_with("127.0.0.1:8002")
+    suggestion_client_cls.assert_called_once_with("127.0.0.1:8005")
     source_cls.assert_called_once_with(
-        "/tmp/data", "/tmp/clean_seed.py", seed_file="/tmp/seed.json"
+        data_dir,
+        seed_file=seed_file,
+        run_client=run_client_cls.return_value,
     )
-    create_app_fn.assert_called_once_with(source_cls.return_value)
+    create_app_fn.assert_called_once_with(
+        source_cls.return_value,
+        suggestion_client=suggestion_client_cls.return_value,
+    )
     uvicorn_run.assert_called_once_with(
         create_app_fn.return_value, host="127.0.0.1", port=8003
     )
+    run_client_cls.return_value.close_channel.assert_called_once_with()
+    suggestion_client_cls.return_value.close_channel.assert_called_once_with()

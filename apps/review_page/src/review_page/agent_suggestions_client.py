@@ -1,7 +1,9 @@
 """Read page answer suggestions from the AgentService gRPC server."""
 
 import logging
-from typing import Protocol
+import threading
+from types import TracebackType
+from typing import Protocol, Self
 
 import grpc
 from agent_proto.v1 import agent_service_pb2, agent_service_pb2_grpc
@@ -29,7 +31,7 @@ class AgentSuggestionsClient(Protocol):
 
 
 class GrpcAgentSuggestionsClient:
-    """Call ``AgentService/SuggestPageAnswers`` over gRPC."""
+    """Call ``AgentService/SuggestPageAnswers`` over a persistent gRPC channel."""
 
     def __init__(
         self,
@@ -45,6 +47,9 @@ class GrpcAgentSuggestionsClient:
         """
         self._target_address = target_address
         self._timeout_seconds = timeout_seconds
+        self._channel_lock = threading.Lock()
+        self._channel: grpc.Channel | None = None
+        self._stub: agent_service_pb2_grpc.AgentServiceStub | None = None
 
     def suggest_page_answers(self, case: ReviewCase) -> tuple[AgentPageSuggestion, ...]:
         """Request Jev's page suggestions for ``case``; return empty on failure.
@@ -60,11 +65,9 @@ class GrpcAgentSuggestionsClient:
             review_case=convert_case_to_message(case)
         )
         try:
-            with grpc.insecure_channel(self._target_address) as channel:
-                stub = agent_service_pb2_grpc.AgentServiceStub(channel)
-                response = stub.SuggestPageAnswers(
-                    request, timeout=self._timeout_seconds
-                )
+            response = self._get_stub().SuggestPageAnswers(
+                request, timeout=self._timeout_seconds
+            )
         except grpc.RpcError as error:
             logger.warning("AgentService unavailable for %s: %s", case.case_name, error)
             return ()
@@ -76,3 +79,42 @@ class GrpcAgentSuggestionsClient:
             )
             for suggestion in response.page_suggestions
         )
+
+    def close_channel(self) -> None:
+        """Close the underlying gRPC channel when the client has opened one."""
+        with self._channel_lock:
+            if self._channel is not None:
+                self._channel.close()
+                self._channel = None
+                self._stub = None
+
+    def _get_stub(self) -> agent_service_pb2_grpc.AgentServiceStub:
+        with self._channel_lock:
+            if self._stub is None:
+                self._channel = grpc.insecure_channel(self._target_address)
+                self._stub = agent_service_pb2_grpc.AgentServiceStub(self._channel)
+            return self._stub
+
+    def __enter__(self) -> Self:
+        """Return the client for use in a context manager block.
+
+        Returns:
+            This ``GrpcAgentSuggestionsClient`` instance.
+        """
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        """Close the gRPC channel when leaving a context manager block.
+
+        Args:
+            exc_type: Exception class raised inside the block, if any.
+            exc_value: Exception instance raised inside the block, if any.
+            traceback: Traceback for the raised exception, if any.
+        """
+        del exc_type, exc_value, traceback
+        self.close_channel()

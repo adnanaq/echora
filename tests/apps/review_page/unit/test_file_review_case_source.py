@@ -7,8 +7,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import create_autospec, patch
 
+import grpc
 import pytest
 from google.protobuf import json_format
 from review_page.enrichment_run_client import (
@@ -26,7 +27,10 @@ from review_page.file_review_case_source import (
     load_seed_entries,
 )
 from review_page.models import InvalidNamedPageKeyReason
-from review_page.review_case_source import ANSWER_SAVED_ELSEWHERE_RULE_NAME
+from review_page.review_case_source import (
+    ANSWER_SAVED_ELSEWHERE_RULE_NAME,
+    ReviewCaseSource,
+)
 from seed_cleaning import (
     REVIEW_ANSWER_REASON,
     SeedCleaningRunResult,
@@ -56,15 +60,6 @@ def _case_answer(case_name: str, answer: object) -> review_cases_pb2.CaseAnswer:
     return case_answer
 
 
-def _wait_for_run_end(source: FileReviewCaseSource) -> review_cases_pb2.RunState:
-    for _ in range(100):
-        run_state = source.get_run_state()
-        if not run_state.is_running:
-            return run_state
-        time.sleep(0.05)
-    raise AssertionError
-
-
 @pytest.fixture
 def data_dir(tmp_path, review_case_lines) -> Path:
     data_dir = tmp_path / "seed_cleaning"
@@ -74,30 +69,12 @@ def data_dir(tmp_path, review_case_lines) -> Path:
 
 
 @pytest.fixture
-def run_script(tmp_path) -> Path:
-    script = tmp_path / "clean_seed.py"
-    script.write_text(
-        "import json, sys, time\n"
-        "from pathlib import Path\n"
-        "data_dir = Path(sys.argv[sys.argv.index('--data-dir') + 1])\n"
-        "(data_dir / 'run_arguments.json').write_text(json.dumps(sys.argv[1:]))\n"
-        "time.sleep(0.3)\n"
-        "sys.exit(int(data_dir.joinpath('exit_code').read_text())"
-        " if data_dir.joinpath('exit_code').exists() else 0)\n",
-        encoding="utf-8",
-    )
-    return script
+def source(data_dir) -> FileReviewCaseSource:
+    return FileReviewCaseSource(data_dir, seed_file=Path("assets/seed_data/seed.json"))
 
 
 @pytest.fixture
-def source(data_dir, run_script) -> FileReviewCaseSource:
-    return FileReviewCaseSource(
-        data_dir, run_script, seed_file=Path("assets/seed_data/seed.json")
-    )
-
-
-@pytest.fixture
-def seed_source(data_dir, run_script, tmp_path) -> FileReviewCaseSource:
+def seed_source(data_dir, tmp_path) -> FileReviewCaseSource:
     seed_file = tmp_path / "seed.json"
     seed_file.write_text(
         json.dumps(
@@ -113,7 +90,7 @@ def seed_source(data_dir, run_script, tmp_path) -> FileReviewCaseSource:
         ),
         encoding="utf-8",
     )
-    return FileReviewCaseSource(data_dir, run_script, seed_file=seed_file)
+    return FileReviewCaseSource(data_dir, seed_file=seed_file)
 
 
 def _gochuumon_named_answer(named_entry_page_key: str) -> dict[str, str]:
@@ -208,9 +185,9 @@ def test_file_review_case_source_save_answers_named_entry_outside_seed_not_saved
     "seed_file", [None, Path("assets/seed_data/missing_seed.json")]
 )
 def test_file_review_case_source_save_answers_named_entry_without_seed_file_raises(
-    data_dir, run_script, review_cases, review_case_lines, seed_file
+    data_dir, review_cases, review_case_lines, seed_file
 ) -> None:
-    source = FileReviewCaseSource(data_dir, run_script, seed_file=seed_file)
+    source = FileReviewCaseSource(data_dir, seed_file=seed_file)
     case_name = review_cases["gochuumon_movie"].case_name
     with pytest.raises(SeedFileUnavailableError):
         source.save_answers(
@@ -419,7 +396,7 @@ def test_file_review_case_source_get_last_run_result_reads_result_file(
 def test_file_review_case_source_start_run_delegates_to_run_client(
     data_dir,
 ) -> None:
-    run_client = MagicMock(spec=SeedCleaningRunClient)
+    run_client = create_autospec(SeedCleaningRunClient, instance=True)
     run_client.start_run.return_value = review_cases_pb2.RunState(is_running=True)
     source = FileReviewCaseSource(
         data_dir,
@@ -438,7 +415,7 @@ def test_file_review_case_source_start_run_delegates_to_run_client(
 def test_file_review_case_source_get_run_state_delegates_to_run_client(
     data_dir,
 ) -> None:
-    run_client = MagicMock(spec=SeedCleaningRunClient)
+    run_client = create_autospec(SeedCleaningRunClient, instance=True)
     run_client.get_run_state.return_value = review_cases_pb2.RunState(
         is_running=False, last_exit_code=0
     )
@@ -453,7 +430,7 @@ def test_file_review_case_source_get_run_state_delegates_to_run_client(
 def test_file_review_case_source_start_run_without_known_seed_file_raises(
     data_dir,
 ) -> None:
-    run_client = MagicMock(spec=SeedCleaningRunClient)
+    run_client = create_autospec(SeedCleaningRunClient, instance=True)
     source = FileReviewCaseSource(data_dir, run_client=run_client)
     with pytest.raises(RunSeedFileUnknownError):
         source.start_run()
@@ -480,7 +457,7 @@ def test_file_review_case_source_start_run_uses_seed_file_of_last_run(
         ).model_dump_json(),
         encoding="utf-8",
     )
-    run_client = MagicMock(spec=SeedCleaningRunClient)
+    run_client = create_autospec(SeedCleaningRunClient, instance=True)
     run_client.start_run.return_value = review_cases_pb2.RunState(is_running=True)
     source = FileReviewCaseSource(data_dir, run_client=run_client)
     source.start_run()
@@ -492,18 +469,41 @@ def test_file_review_case_source_start_run_uses_seed_file_of_last_run(
 def test_grpc_seed_cleaning_run_client_degrades_gracefully_when_unreachable(
     tmp_path: Path,
 ) -> None:
-    client = GrpcSeedCleaningRunClient("127.0.0.1:1", timeout_seconds=0.1)
-    state = client.get_run_state(tmp_path)
-    assert state.is_running is False
-    with pytest.raises(EnrichmentServiceUnavailableError, match="unavailable"):
-        client.start_run(tmp_path / "seed.json", tmp_path)
+    with (
+        patch.object(
+            grpc, "insecure_channel", wraps=grpc.insecure_channel
+        ) as open_channel,
+        GrpcSeedCleaningRunClient("127.0.0.1:1", timeout_seconds=0.1) as client,
+    ):
+        state = client.get_run_state(tmp_path)
+        assert state.is_running is False
+        with pytest.raises(EnrichmentServiceUnavailableError, match="unavailable"):
+            client.start_run(tmp_path / "seed.json", tmp_path)
+    assert open_channel.call_count == 1
+
+
+def test_grpc_seed_cleaning_run_client_close_channel_reopens_on_next_call(
+    tmp_path: Path,
+) -> None:
+    with patch.object(
+        grpc, "insecure_channel", wraps=grpc.insecure_channel
+    ) as open_channel:
+        client = GrpcSeedCleaningRunClient("127.0.0.1:1", timeout_seconds=0.1)
+        client.close_channel()
+        assert open_channel.call_count == 0
+        assert client.get_run_state(tmp_path).is_running is False
+        assert open_channel.call_count == 1
+        client.close_channel()
+        assert client.get_run_state(tmp_path).is_running is False
+        assert open_channel.call_count == 2
+        client.close_channel()
 
 
 def test_post_run_returns_503_notice_when_enrichment_service_unavailable() -> None:
     from fastapi.testclient import TestClient
     from review_page.app import create_app
 
-    source = MagicMock()
+    source = create_autospec(ReviewCaseSource, instance=True)
     source.start_run.side_effect = EnrichmentServiceUnavailableError("127.0.0.1:8002")
     client = TestClient(
         create_app(source),
@@ -760,9 +760,7 @@ def test_load_seed_entries_changed_file_loaded_again(tmp_path) -> None:
 def test_find_invalid_named_keys_and_suggestions_handle_empty_and_missing_seed(
     tmp_path,
 ) -> None:
-    source = FileReviewCaseSource(
-        tmp_path, tmp_path / "clean_seed.py", seed_file=tmp_path / "missing_seed.json"
-    )
+    source = FileReviewCaseSource(tmp_path, seed_file=tmp_path / "missing_seed.json")
     assert source.find_invalid_named_page_keys([]) == {}
     assert source.find_invalid_named_page_keys(["mal:anime:1"]) == {}
     assert source.find_named_entry_suggestions(["mal:anime:1"]) == {}
