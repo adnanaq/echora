@@ -17,7 +17,6 @@ CREATE TABLE anime (
   is_nsfw              boolean,
   country_of_origin    text REFERENCES country(code),
   synopsis             text,
-  background           text,
   aired_from           timestamptz,
   aired_to             timestamptz,
   score_weighted       numeric(4, 2) CHECK (score_weighted BETWEEN 0 AND 10),

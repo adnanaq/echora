@@ -23,6 +23,7 @@ from enrichment.sources.mal.mal_anime_crawler import (
     fetch_mal_anime,
     main,
 )
+from enrichment.sources.mal.mal_mapper import anime_from_mal
 
 ONE_PIECE_URL = "https://myanimelist.net/anime/21"
 ONE_PIECE_CANONICAL_URL = "https://myanimelist.net/anime/21/One_Piece"
@@ -53,15 +54,13 @@ def test_xpaths_opening_theme_rows_matches_mal_misspelled_class() -> None:
     assert "opnening" in _XPATHS["opening_theme_rows"]
 
 
-def test_xpaths_link_and_background_queries_target_their_sections() -> None:
+def test_xpaths_link_queries_target_their_sections() -> None:
     assert "ending" in _XPATHS["ending_theme_rows"]
     assert "Available At" in _XPATHS["external_source_anchors"]
     assert "Resources" in _XPATHS["external_source_anchors"]
     assert "external_links" in _XPATHS["external_source_anchors"]
     assert "Streaming Platforms" in _XPATHS["streaming_anchors"]
     assert "@title" in _XPATHS["streaming_anchors"]
-    assert "background" in _XPATHS["background_raw"]
-    assert "parent::td" in _XPATHS["background_raw"]
 
 
 def test_extract_anime_from_html_empty_string_returns_none() -> None:
@@ -128,12 +127,11 @@ def test_extract_anime_from_html_one_piece_page_reads_links(mal_anime_html) -> N
     assert "Crunchyroll" in [link["name"] for link in raw["streaming_links_raw"]]
 
 
-def test_extract_anime_from_html_one_piece_page_reads_trailer_background_and_related(
+def test_extract_anime_from_html_one_piece_page_reads_trailer_and_related(
     mal_anime_html,
 ) -> None:
     raw = _extract_anime_from_html(mal_anime_html)
     assert "youtube" in (raw["trailer_embed_url"] or "").lower()
-    assert 'id="background"' in (raw["background_raw"] or "")
     assert "One Piece" in [entry["title"] for entry in raw["related_tile_entries"]]
     assert len(raw["related_table_entries"]) >= 1
 
@@ -305,13 +303,13 @@ def test_build_anime_from_raw_one_piece_page_separates_external_and_streaming_li
     assert external_names.isdisjoint(streaming_names)
 
 
-def test_build_anime_from_raw_one_piece_page_reads_synopsis_background_and_pictures(
+def test_build_anime_from_raw_one_piece_page_reads_synopsis_and_pictures_without_background(
     mal_anime_extracted,
 ) -> None:
     anime = _build(mal_anime_extracted)
     assert anime.synopsis is not None and "Luffy" in anime.synopsis
-    assert anime.background is not None and len(anime.background) > 10
     assert len(anime.picture_urls) >= 1
+    assert "background" not in anime_from_mal(anime)
 
 
 def test_build_anime_from_raw_one_piece_page_reads_theme_songs_without_platform_links(
@@ -442,38 +440,23 @@ def test_build_anime_from_raw_without_link_sections_gives_empty_link_lists(
     assert (anime.external_sources, anime.streaming) == ([], [])
 
 
-def test_build_anime_from_raw_background_section_gives_background_text() -> None:
-    background = '<td><div><h2 id="background">Background</h2></div>The story begins in the Grand Line.</td>'
-    anime = _build({"title": "Test", "background_raw": background})
-    assert anime.background is not None and "Grand Line" in anime.background
-
-
 def test_build_anime_from_raw_rank_without_number_gives_none(
     mal_anime_extracted,
 ) -> None:
     assert _build({**mal_anime_extracted, "rank_html": "N/A"}).rank is None
 
 
-def test_build_anime_from_raw_background_without_heading_gives_none(
+def test_build_anime_from_raw_placeholder_synopsis_gives_none(
     mal_anime_extracted,
 ) -> None:
-    raw = {**mal_anime_extracted, "background_raw": "<td>Unrelated text.</td>"}
-    assert _build(raw).background is None
-
-
-def test_build_anime_from_raw_placeholder_background_and_synopsis_give_none(
-    mal_anime_extracted,
-) -> None:
-    placeholder = '<td><div><h2 id="background">Background</h2></div>No background information has been added to this title.</td>'
     anime = _build(
         {
             **mal_anime_extracted,
-            "background_raw": placeholder,
             "synopsis": "No synopsis information has been added to this title. "
             "Help improve our database by adding a synopsis here.",
         }
     )
-    assert (anime.background, anime.synopsis) == (None, None)
+    assert anime.synopsis is None
 
 
 def test_build_anime_from_raw_cover_image_adds_large_version_to_pictures() -> None:

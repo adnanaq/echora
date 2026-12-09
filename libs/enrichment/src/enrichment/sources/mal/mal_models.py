@@ -134,18 +134,6 @@ def _aired_and_premiered(aired: object, premiered: object) -> dict[str, Any]:
     }
 
 
-def _background_text(value: object) -> object:
-    """Strip the background; MAL's placeholder for a missing one becomes None.
-
-    >>> _background_text("No background information has been added to this title.") is None
-    True
-    """
-    value = strip_text_or_none(value)
-    if isinstance(value, str) and "no background information" in value.lower():
-        return None
-    return value
-
-
 def _synopsis_text(value: object) -> object:
     """Strip the synopsis; MAL's placeholder for a missing one becomes None.
 
@@ -288,7 +276,6 @@ class MalAnime(BaseModel):
 
     # Text
     synopsis: Annotated[str | None, BeforeValidator(_synopsis_text)] = None
-    background: Annotated[str | None, BeforeValidator(_background_text)] = None
 
     # Arrays
     genres: list[str] = []

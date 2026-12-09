@@ -2123,7 +2123,6 @@ async fn delete_anime_soft_deletes_child_episodes_and_allows_survivor_to_reclaim
             title_japanese: None,
             title_romaji: None,
             synopsis: None,
-            description: None,
             aired_at: None,
             duration_seconds: None,
             is_filler: false,

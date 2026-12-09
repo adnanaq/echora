@@ -84,11 +84,11 @@ The Temporal server and its PostgreSQL databases, local development with the CLI
 | Update Service | Rust | Planned | Temporal workers for refreshes, episode tracking, sweeps, synopses and seed loads | Temporal worker |
 | Backend | Rust | Planned | The frontend's single entry point | GraphQL |
 | Users Service | Not decided | Planned | Accounts, MAL and AniList logins, anime lists | gRPC |
-| Agent Service | Python | Planned | Every AI call: writing synopses, extracting character attributes, Jev scoring of review cases, search reasoning | gRPC |
+| Agent Service | Python | Planned | Every AI call: writing the AI-only text fields as a Temporal worker on vLLM and SearXNG, and later natural-language search | Temporal (`agent-service`), gRPC for search |
 | Notification Service | Not decided | Planned | Episode and status notifications | NATS consumer |
 | Frontend | Not decided | Planned | The website | Calls the backend |
 
-`apps/agent_service/` holds only leftover `__pycache__` folders from an earlier prototype, with no source files and nothing tracked by git. The Agent Service is built new in that folder, with its logic in a library under `libs/` like the other services, and the leftover folders are deleted first.
+The Agent Service is built new in `apps/agent_service/`, with its logic in two libraries under `libs/`, `agent_orchestration` and `agent_workflows`, like the other services.
 
 The review page moves to PostgreSQL once the approval queue is built. It then serves one multi-user queue for review cases, risky changes and edits users suggest, with reviewer roles and an approval history.
 
@@ -99,7 +99,7 @@ The review page moves to PostgreSQL once the approval queue is built. It then se
 | PostgreSQL 18 | Catalogue and Temporal databases | One cluster with the `echora`, `temporal` and `temporal_visibility` databases; the users service gets its own |
 | Qdrant | Vector database | `anime_database` collection, owned by the vector service |
 | NATS JetStream 2.15 | Event bus | `ANIME_EVENTS`, `ANIME_DLQ`, `NOTIFICATION_EVENTS` |
-| Temporal 1.31+ | Durable workflows | Refreshes, episode timers, sweeps, seed loads |
+| Temporal 1.32+ | Durable workflows | Refreshes, episode timers, sweeps, seed loads |
 | Redis | HTTP and result cache | Databases 0-15 for services, 16-31 for tests |
 
 ## Event Subjects
@@ -148,6 +148,7 @@ RefreshAnimeWorkflow (Temporal), and the same for episodes and characters
   and creates the episodes and characters the work newly lists
 → outbox relay → NATS anime.updated → Vector Service reads back and re-indexes
 → refreshes of the new episodes and characters; WriteSynopsisWorkflow when provider synopses changed
+  (in the agent design, RunAgentBranchWorkflow after every refresh cycle except a remerge, see agent_service.md)
 ```
 
 ### Episode tracking
@@ -196,7 +197,7 @@ Tracked in the Linear initiative "Catalogue platform". Cleanup issues follow the
 6. **Backend**, once GraphQL or REST is decided. Backend project
 7. **Approval queue** in PostgreSQL, and the review page moved onto it. Approval queue project
 8. **Knowledge graph** reads and franchises, with the franchise link check sending its candidates to the approval queue. P-ECHO-22
-9. **Agent Service** for synopses, then the **Users Service** and **Notification Service**. ECHO-91, ECHO-96, ECHO-115; Users Service and Notification Service projects
+9. **Agent Service** for every AI-only field (P-ECHO-14), then the **Users Service** and **Notification Service**. ECHO-154 (design), ECHO-156 (first spike), ECHO-157 to ECHO-166, ECHO-168 (schema, merges, PostgreSQL and Enrichment methods, the refresh's run start, alerts, proto stubs), ECHO-167 (approvals), ECHO-91, ECHO-96, ECHO-115 (to be rewritten after the spike); Users Service and Notification Service projects
 10. **People** (staff and voice actors), last. People project
 
 ## External Resources

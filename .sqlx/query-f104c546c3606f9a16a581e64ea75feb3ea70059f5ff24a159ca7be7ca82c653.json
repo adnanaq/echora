@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id AS \"id!\", version AS \"version!\", next_refresh_at,\n               title AS \"title!\", title_english, title_japanese,\n               type AS \"anime_type!\", status AS \"status!\", rating AS \"rating!\", season,\n               source_material, year, month, episode_count AS \"episode_count!\",\n               duration_seconds, is_nsfw, country_of_origin, synopsis, background,\n               aired_from, aired_to,\n               score_weighted::float8 AS score_weighted,\n               score_mean::float8 AS score_mean,\n               score_median::float8 AS score_median\n        FROM anime_visible\n        WHERE id = $1\n        ",
+  "query": "\n        SELECT id AS \"id!\", version AS \"version!\", next_refresh_at,\n               title AS \"title!\", title_english, title_japanese,\n               type AS \"anime_type!\", status AS \"status!\", rating AS \"rating!\", season,\n               source_material, year, month, episode_count AS \"episode_count!\",\n               duration_seconds, is_nsfw, country_of_origin, synopsis,\n               aired_from, aired_to,\n               score_weighted::float8 AS score_weighted,\n               score_mean::float8 AS score_mean,\n               score_median::float8 AS score_median\n        FROM anime_visible\n        WHERE id = $1\n        ",
   "describe": {
     "columns": [
       {
@@ -95,31 +95,26 @@
       },
       {
         "ordinal": 18,
-        "name": "background",
-        "type_info": "Text"
-      },
-      {
-        "ordinal": 19,
         "name": "aired_from",
         "type_info": "Timestamptz"
       },
       {
-        "ordinal": 20,
+        "ordinal": 19,
         "name": "aired_to",
         "type_info": "Timestamptz"
       },
       {
-        "ordinal": 21,
+        "ordinal": 20,
         "name": "score_weighted",
         "type_info": "Float8"
       },
       {
-        "ordinal": 22,
+        "ordinal": 21,
         "name": "score_mean",
         "type_info": "Float8"
       },
       {
-        "ordinal": 23,
+        "ordinal": 22,
         "name": "score_median",
         "type_info": "Float8"
       }
@@ -150,11 +145,10 @@
       true,
       true,
       true,
-      true,
       null,
       null,
       null
     ]
   },
-  "hash": "c08645c004d0389ec8145f9b2011084ce25a57dc2259f4eb279afce591e6de8d"
+  "hash": "f104c546c3606f9a16a581e64ea75feb3ea70059f5ff24a159ca7be7ca82c653"
 }

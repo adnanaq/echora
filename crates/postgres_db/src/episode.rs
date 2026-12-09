@@ -132,8 +132,6 @@ pub struct SaveEpisodeInput {
     pub title_romaji: Option<String>,
     /// Synopsis text, if known.
     pub synopsis: Option<String>,
-    /// Extended description text, if known.
-    pub description: Option<String>,
     /// Air timestamp, if known.
     pub aired_at: Option<DateTime<Utc>>,
     /// Duration in seconds (`>= 0`), if known.
@@ -479,7 +477,6 @@ async fn record_episode_save_pages(
 ///     title_japanese: None,
 ///     title_romaji: None,
 ///     synopsis: None,
-///     description: None,
 ///     aired_at: None,
 ///     duration_seconds: Some(1440),
 ///     is_filler: false,
@@ -730,19 +727,18 @@ async fn update_episode_row(
             title_japanese = $4,
             title_romaji = $5,
             synopsis = $6,
-            description = $7,
-            aired_at = $8,
-            duration_seconds = $9,
-            is_filler = $10,
-            is_recap = $11,
-            score = $12::float8::numeric(5, 2),
-            version = $13,
-            merged_record_hash = $14,
-            hash_format = $15,
-            merge_version = $16,
+            aired_at = $7,
+            duration_seconds = $8,
+            is_filler = $9,
+            is_recap = $10,
+            score = $11::float8::numeric(5, 2),
+            version = $12,
+            merged_record_hash = $13,
+            hash_format = $14,
+            merge_version = $15,
             merge_requested_at = NULL,
-            merged_at = COALESCE(merged_at, $17),
-            updated_at = $17
+            merged_at = COALESCE(merged_at, $16),
+            updated_at = $16
         WHERE id = $1
         "#,
         input.episode_id,
@@ -751,7 +747,6 @@ async fn update_episode_row(
         input.title_japanese,
         input.title_romaji,
         input.synopsis,
-        input.description,
         input.aired_at,
         input.duration_seconds,
         input.is_filler,
@@ -1721,7 +1716,6 @@ mod tests {
             title_japanese: Some("アステロイド・ブルース".to_owned()),
             title_romaji: Some("Asteroid Blues".to_owned()),
             synopsis: Some("Spike and Jet hunt Asimov Solensan.".to_owned()),
-            description: Some("Extended episode notes.".to_owned()),
             aired_at: Some(Utc::now() - TimeDelta::days(30)),
             duration_seconds: Some(1440),
             is_filler: false,

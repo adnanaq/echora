@@ -32,7 +32,7 @@ Every stage of enrichment is stored, so nothing has to be fetched again to rebui
 | Which pages make up a character | `character_source` | The character load, from the character list built from works' character lists (ECHO-135) |
 | ~~Which pages make up an entity~~ | ~~`anime_source`, `anime_partial_source`~~ | ~~Seed load and review answers, which create works and move pages (ECHO-107)~~ |
 | Approved corrections | `anime_field_correction` and the episode and character ones | Approval queue (P-ECHO-15) |
-| AI-written text | `anime_generated_text` | `WriteSynopsisWorkflow` (ECHO-115) |
+| AI values, their drafts and attempts | `anime_field_ai_value`, `anime_field_ai_draft`, `anime_field_ai_value_attempt` and the episode and character ones | `RunAgentBranchWorkflow`; see [[agent_service#Storage|Agent Service]] (ECHO-160) |
 | ~~The merged work, as users see it~~ | ~~`anime` and its detail tables~~ | ~~`SaveAnime` (ECHO-98)~~ |
 | ~~The merged episode~~ | ~~`episode` and its detail tables~~ | ~~`SaveEpisode` (ECHO-103)~~ |
 | ~~The merged character~~ | ~~`character` and its detail tables~~ | ~~`SaveCharacter` (ECHO-104)~~ |
@@ -60,7 +60,10 @@ erDiagram
   episode ||--o{ episode_source : "built from"
   character ||--o{ character_source : "built from"
   anime ||--o{ anime_field_correction : "corrected by"
-  anime ||--o{ anime_generated_text : "written by AI"
+  anime ||--o{ anime_field_ai_value : "written by AI"
+  anime ||--o{ anime_field_ai_draft : "drafted by AI"
+  anime ||--o{ anime_field_ai_value_attempt : "tried by AI"
+  approval_request ||--o| anime_field_ai_draft : "reviews"
   approval_request ||--o{ anime_field_correction : "approved"
 
   provider_page {
@@ -114,14 +117,25 @@ erDiagram
   anime_field_correction {
     bigint id PK
     uuid anime_id FK
-    text field_path
+    text field_name
     bytea value
   }
-  anime_generated_text {
+  anime_field_ai_value {
     bigint id PK
     uuid anime_id FK
-    text field_path
-    text text
+    text field_name
+    bytea value
+  }
+  anime_field_ai_draft {
+    bigint approval_request_id PK
+    uuid anime_id FK
+    text field_name
+  }
+  anime_field_ai_value_attempt {
+    uuid anime_id PK
+    text field_name PK
+    timestamptz attempted_at
+    text anime_status_at_attempt
   }
   approval_request {
     bigint id PK
@@ -133,7 +147,7 @@ erDiagram
 
 ### Anime names and classification
 
-Titles, synonyms, genres, tags, demographics, content warnings, themes and images of `Anime`.
+Titles, synonyms, genres, tags, demographics, content warnings, themes, images and feel (atmosphere and mood) of `Anime`.
 
 ```mermaid
 erDiagram
@@ -147,6 +161,13 @@ erDiagram
   anime ||--o{ anime_theme : "has theme"
   theme ||--o{ anime_theme : "theme of"
   anime ||--o{ anime_image : "has image"
+  anime ||--o{ anime_atmosphere : "feels like"
+  atmosphere ||--o{ anime_atmosphere : "term of"
+  anime ||--o{ anime_mood : "feels"
+  mood ||--o{ anime_mood : "term of"
+  anime ||--o{ anime_feel_proposal : "proposed for"
+  feel_type ||--o{ anime_feel_proposal : "for feel"
+  approval_request ||--o{ feel_proposed_term_review : "reviews"
 
   anime {
     uuid id PK
@@ -189,6 +210,37 @@ erDiagram
     uuid anime_id PK
     text image_type PK
     text source PK
+  }
+  atmosphere {
+    text name PK
+  }
+  mood {
+    text name PK
+  }
+  anime_atmosphere {
+    uuid anime_id PK
+    text atmosphere PK
+  }
+  anime_mood {
+    uuid anime_id PK
+    text mood PK
+  }
+  feel_type {
+    text value PK
+  }
+  anime_feel_proposal {
+    uuid anime_id PK
+    text feel_type PK
+    text proposed_term PK
+    timestamptz proposed_at
+  }
+  feel_proposed_term_review {
+    text feel_type PK,FK
+    text proposed_term PK
+    bigint approval_request_id FK
+  }
+  approval_request {
+    bigint id PK
   }
 ```
 
@@ -361,7 +413,7 @@ erDiagram
   episode_field_correction {
     bigint id PK
     uuid episode_id FK
-    text field_path
+    text field_name
     bytea value
   }
 ```
@@ -442,7 +494,7 @@ erDiagram
   character_field_correction {
     bigint id PK
     uuid character_id FK
-    text field_path
+    text field_name
     bytea value
   }
 ```
@@ -667,7 +719,7 @@ WHERE r.from_anime_id = 'uuid-a';
 
 - A save that changes the entity increases it, and so does a new correction. (ECHO-98) (ECHO-132)
 - ~~A page relinked to or from a work, by `CreateAnime` or `RelinkPages`, increases the work's version. (ECHO-107)~~
-- A new AI-written text, saved by `SaveGeneratedText`, increases the work's version. (ECHO-115)
+- A new AI value increases its entity's version, since its save writes the visible field and the entity's `.updated` outbox row in the same transaction: one saved by `SaveAiFieldOutcomes` (ECHO-162), a feel term assigned by `AssignFeelTerms` (ECHO-163), or an approved `ai_draft` (ECHO-167).
 
 **Characters the character load creates.** `CreateCharacter` creates a character with its name and page links, from the character list built from works' character lists. Before linking, it takes an advisory lock on each page key in sorted order. When a page already belongs to a character, it links the entry's other pages to that character instead, so a repeated or concurrent load never creates a second one. (ECHO-135)
 
@@ -712,13 +764,13 @@ When a refresh only fetches a subset of providers (`fetch_requested`) or only me
 
 **Missing and dead pages.** A seed release never removes a work or a page; it only adds them and moves pages between works. A page is found to be gone only by a refresh. When `FetchPage` reports the provider's own "not found" (not a block or an error), `StorePage` records `missing_since` and counts `missing_answers`, and keeps the page's last stored responses, which still take part in merges. After two such answers at least a day apart, with no successful fetch between them, the page becomes a `dead_page` approval item. A reviewer's approval sets `is_dead`, which takes the page out of merges and refreshes; a rejection clears the count. Once reviews of a provider's dead pages keep being confirmed, its `DEAD_PAGE_REVIEW` setting is turned off and two answers a day apart set `is_dead` directly. A successful fetch clears both `missing_since` and `missing_answers`, so two isolated answers months apart never add up to a review item. (ECHO-97) (ECHO-131)
 
-**Merges the database requests.** A change made in the database that the next merge must see sets `merge_requested_at` on the entity in the same transaction: `CreateAnime`, `RelinkPages`, a new AI-written text, and an approved correction, dead page or character merge. The caller also sends the entity's refresh `merge_requested` at once, so the merge usually runs within seconds. The column guarantees it runs even when that signal is lost or nothing is refreshing the entity, such as a finished work's episode the sweep skips.
+**Merges the database requests.** A change made in the database that the next merge must see sets `merge_requested_at` on the entity in the same transaction: `CreateAnime`, `RelinkPages`, and an approved correction of a provider field, dead page or character merge. An AI-written text, or a correction of an AI-only field, writes the visible field itself and sets nothing (ECHO-162). The caller also sends the entity's refresh `merge_requested` at once, so the merge usually runs within seconds. The column guarantees it runs even when that signal is lost or nothing is refreshing the entity, such as a finished work's episode the sweep skips.
 
 - ~~The save that follows clears the column, changed or not. (ECHO-98)~~
 - ~~`ListRequestedMerges` returns such entities whatever their age, status or `next_refresh_at`. (ECHO-108)~~
 - A pass every 15 minutes reads `ListRequestedMerges` and sends each entity's refresh `merge_requested`. (ECHO-117)
 
-**Approvals apply themselves.** `DecideApproval` records a reviewer's decision and, when approved, applies it in the same transaction: inserts the correction, moves the pages, sets `is_dead`, or merges two characters, and sets `merge_requested_at` on every entity it touched. It refuses a correction whose `field_path` the model does not have. Renaming a field includes a migration that renames the stored paths, and the daily cleanup job reports any stored correction whose path no longer names a field. (P-ECHO-15)
+**Approvals apply themselves.** `DecideApproval` records a reviewer's decision and, when approved, applies it in the same transaction: inserts the correction, moves the pages, sets `is_dead`, or merges two characters, and sets `merge_requested_at` on every entity it touched. It refuses a correction whose `field_name` the model does not have. Renaming a field includes a migration that renames the stored paths, and the daily cleanup job reports any stored correction whose path no longer names a field. (P-ECHO-15)
 
 **Merging two characters.**
 
@@ -888,7 +940,9 @@ CREATE TABLE approval_kind (value text PRIMARY KEY);
 INSERT INTO approval_kind VALUES ('review_case'), ('risky_change'), ('suggested_edit'), ('dead_page'),
   ('character_match'),  -- an uncertain cross-provider character match, or two stored characters that are one
   ('link_check'),  -- franchise links the link check found worth a look
-  ('source_material_match'), ('company_match');  -- two stored rows that are one (ECHO-134)
+  ('source_material_match'), ('company_match'),  -- two stored rows that are one (ECHO-134)
+  ('ai_draft'),  -- an AI value held for review, refused or picked by the review policy (ECHO-160)
+  ('proposed_atmosphere'), ('proposed_mood');  -- a group of proposed feel terms, as one new feel term (ECHO-160)
 
 CREATE TABLE approval_status (value text PRIMARY KEY);
 INSERT INTO approval_status VALUES ('open'), ('approved'), ('rejected');
@@ -914,6 +968,15 @@ CREATE TABLE tag (name text PRIMARY KEY);
 CREATE TABLE demographic (name text PRIMARY KEY);
 CREATE TABLE content_warning (name text PRIMARY KEY);
 CREATE TABLE trait (name text PRIMARY KEY);
+
+-- The feel terms of atmosphere and mood. Unlike the names above, a row is never added by a save:
+-- terms come from an approved proposed_atmosphere or proposed_mood item, or the exported list. (ECHO-159)
+CREATE TABLE atmosphere (name text PRIMARY KEY);
+CREATE TABLE mood (name text PRIMARY KEY);
+
+-- Which feel a proposed term is for (ECHO-159)
+CREATE TABLE feel_type (value text PRIMARY KEY);
+INSERT INTO feel_type VALUES ('atmosphere'), ('mood');
 
 -- Language and country codes, one row per code in use, added by the save that first uses
 -- one, like the names above. The model has already checked and standardized every code
@@ -949,8 +1012,10 @@ CREATE TABLE anime (  -- (ECHO-98)
   duration_seconds    int CHECK (duration_seconds >= 0),
   is_nsfw             boolean,
   country_of_origin   text REFERENCES country(code),  -- ISO 3166-1 alpha-2 (ECHO-133)
-  synopsis            text,                             -- from a correction or the AI-written text only
-  background          text,
+  synopsis            text,                             -- from a correction or an AI value only
+  plot                text,                             -- from a correction or an AI value only (ECHO-159)
+  setting             text,                             -- from a correction or an AI value only (ECHO-159)
+  spoilers            text,                             -- from a correction or an AI value only, once the work has finished (ECHO-159)
   aired_from          timestamptz,
   aired_to            timestamptz,
   score_weighted      numeric(4,2) CHECK (score_weighted BETWEEN 0 AND 10),
@@ -1019,6 +1084,45 @@ CREATE TABLE anime_genre (  -- (ECHO-100)
 
 -- Works by genre
 CREATE INDEX anime_genre_genre_idx ON anime_genre(genre, anime_id);  -- (ECHO-100)
+
+-- Anime.atmosphere and Anime.mood, feel terms (ECHO-159)
+CREATE TABLE anime_atmosphere (
+  anime_id    uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+  atmosphere  text NOT NULL REFERENCES atmosphere(name),
+  PRIMARY KEY (anime_id, atmosphere)
+);
+
+CREATE TABLE anime_mood (
+  anime_id  uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+  mood      text NOT NULL REFERENCES mood(name),
+  PRIMARY KEY (anime_id, mood)
+);
+
+-- Works by atmosphere or mood, for filters
+CREATE INDEX anime_atmosphere_atmosphere_idx ON anime_atmosphere(atmosphere, anime_id);  -- (ECHO-159)
+CREATE INDEX anime_mood_mood_idx ON anime_mood(mood, anime_id);  -- (ECHO-159)
+
+-- A term a run proposed for a work's atmosphere or mood, normalized, waiting for the feel pass, a script run by hand.
+-- Deleted once the pass matches it to a feel term or skips it as a rejected idea, or its group is approved or rejected. (ECHO-159)
+CREATE TABLE anime_feel_proposal (
+  anime_id       uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+  feel_type      text NOT NULL REFERENCES feel_type(value),
+  proposed_term  text NOT NULL,
+  proposed_at    timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (anime_id, feel_type, proposed_term)
+);
+
+-- The works that proposed a term, when its group joins the list
+CREATE INDEX anime_feel_proposal_proposed_term_idx ON anime_feel_proposal(feel_type, proposed_term);  -- (ECHO-159)
+
+-- Which approval item a proposed term went to review in, so the feel pass skips it while the item is
+-- open and skips close matches to it once rejected. (ECHO-159)
+CREATE TABLE feel_proposed_term_review (
+  feel_type            text NOT NULL REFERENCES feel_type(value),
+  proposed_term        text NOT NULL,
+  approval_request_id  bigint NOT NULL REFERENCES approval_request(id) ON DELETE CASCADE,
+  PRIMARY KEY (feel_type, proposed_term)
+);
 
 CREATE TABLE anime_tag (  -- (ECHO-100)
   anime_id  uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
@@ -1353,7 +1457,8 @@ CREATE TABLE character (
   id                   uuid PRIMARY KEY,                -- UUIDv7, assigned when the character is first created
   name                 text NOT NULL,                   -- from the character list until the first merge (ECHO-135)
   name_native          text,
-  description          text,                            -- its spoiler is a character_spoiler row (ECHO-133)
+  description          text,                            -- its spoiler is a character_spoiler row (ECHO-133); in the agent design AI-only, and the provider's spoiler prose is provider text for the judge; see spoilers
+  spoilers             text,                            -- from a correction or an AI value only, once the work has finished (ECHO-159)
   favorites            int CHECK (favorites >= 0),
   version              bigint NOT NULL DEFAULT 1,
   merged_record_hash   text,
@@ -1434,6 +1539,9 @@ CREATE TABLE character_attribute (
 );
 
 -- Character.spoilers, the description spoiler included as spoiler_name 'description' (ECHO-133)
+-- In the agent design this table is renamed character_spoiler_attribute and keeps only structured spoiler
+-- facts, such as a bounty; the prose description spoiler becomes provider text for the judge, and the
+-- AI-written text goes to character.spoilers. See [[agent_service#Spoilers|Agent Service]].
 CREATE TABLE character_spoiler (
   character_id   uuid NOT NULL REFERENCES character(id) ON DELETE CASCADE,
   spoiler_name   text NOT NULL,
@@ -1483,8 +1591,8 @@ CREATE TABLE episode (
   title               text,                             -- from the work's episode list until the first merge
   title_japanese      text,
   title_romaji        text,
-  synopsis            text,
-  description         text,
+  synopsis            text,                             -- from a correction or an AI value only (ECHO-161)
+  spoilers            text,                             -- from a correction or an AI value only, once the episode has aired (ECHO-159)
   aired_at            timestamptz,
   aired_notified_at   timestamptz,                      -- when notification.episode.aired was written; written once
   duration_seconds    int CHECK (duration_seconds >= 0),
@@ -1684,7 +1792,7 @@ CREATE TABLE character_source (
 
 ---
 
-### Approval, Corrections, AI Text and Outbox
+### Approval, Corrections, AI Values and Outbox
 
 ```sql
 -- One approval queue for review cases, risky changes and suggested edits
@@ -1705,6 +1813,7 @@ CREATE TABLE approval_request (  -- (P-ECHO-15)
 CREATE INDEX approval_request_open_idx ON approval_request(created_at) WHERE status = 'open';  -- (P-ECHO-15)
 
 -- Approved corrections, applied after every merge. One table per entity, each with a real foreign key.
+-- field_path is renamed field_name with the Agent Service work, see agent_service.md.
 CREATE TABLE anime_field_correction (  -- (ECHO-98)
   id                bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   anime_id          uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
@@ -1774,38 +1883,59 @@ CREATE TABLE confirmed_franchise_link (  -- (P-ECHO-22)
 CREATE INDEX confirmed_franchise_link_approval_idx  -- (P-ECHO-22)
   ON confirmed_franchise_link(approval_request_id) WHERE approval_request_id IS NOT NULL;
 
--- Text written by the Agent Service, every version kept
-CREATE TABLE anime_generated_text (  -- (ECHO-115)
-  id              bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-  anime_id        uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
-  field_path      text NOT NULL,               -- 'synopsis'
-  text            text NOT NULL,
-  input_hash      text NOT NULL,               -- hash of the provider texts it was written from
-  model_name      text NOT NULL,
-  prompt_version  text NOT NULL,
-  written_at      timestamptz NOT NULL DEFAULT now()
+-- A value the Agent Service wrote for one field, shaped like a correction. Written once: a field
+-- holding a value is not written again. (ECHO-160)
+CREATE TABLE anime_field_ai_value (  -- (ECHO-160)
+  id                   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  anime_id             uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+  field_name           text NOT NULL,          -- 'synopsis', 'plot', 'setting', 'atmosphere', 'mood', 'spoilers'
+  value_message        text NOT NULL,          -- protobuf message name of the value
+  value                bytea NOT NULL,         -- the value as that protobuf message; a StringList for atmosphere and mood
+  model_name           text NOT NULL,          -- repository, revision and quantization
+  prompt_version       text NOT NULL,          -- hash of the agent branch's prompt and criteria
+  approval_request_id  bigint REFERENCES approval_request(id) ON DELETE SET NULL,  -- empty for a direct save
+  written_at           timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (anime_id, field_name)
 );
 
-CREATE INDEX anime_generated_text_latest_idx  -- (ECHO-115)
-  ON anime_generated_text(anime_id, field_path, written_at DESC);
+CREATE INDEX anime_field_ai_value_approval_idx  -- (ECHO-160)
+  ON anime_field_ai_value(approval_request_id) WHERE approval_request_id IS NOT NULL;
 
--- The last attempt to write a work's text, kept even when nothing was written (too little
--- provider text, or every try refused), so the same inputs do not start the workflow again.
-CREATE TABLE anime_generated_text_attempt (  -- (ECHO-115)
-  anime_id      uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
-  field_path    text NOT NULL,
-  input_hash    text NOT NULL,
-  outcome       text NOT NULL CHECK (outcome IN ('written', 'too_little_text', 'refused')),
-  attempted_at  timestamptz NOT NULL DEFAULT now(),
-  PRIMARY KEY (anime_id, field_path)
+-- Web pages an AI value was written from
+CREATE TABLE anime_field_ai_value_source (  -- (ECHO-160)
+  ai_value_id  bigint NOT NULL REFERENCES anime_field_ai_value(id) ON DELETE CASCADE,
+  url          text NOT NULL,
+  PRIMARY KEY (ai_value_id, url)
 );
 
--- Web pages a generated text was written from
-CREATE TABLE anime_generated_text_source (  -- (ECHO-115)
-  generated_text_id  bigint NOT NULL REFERENCES anime_generated_text(id) ON DELETE CASCADE,
-  url                text NOT NULL,
-  PRIMARY KEY (generated_text_id, url)
+-- Which work and field each ai_draft approval item is about. The item itself holds the drafts,
+-- verdicts, sources, status and the reviewer's reason; this row only places it. Every draft is kept,
+-- so the rows of one field are its review history. (ECHO-160)
+CREATE TABLE anime_field_ai_draft (  -- (ECHO-160)
+  approval_request_id  bigint PRIMARY KEY REFERENCES approval_request(id) ON DELETE CASCADE,
+  anime_id             uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+  field_name           text NOT NULL
 );
+
+-- A field's drafts: whether one is open, and the latest rejection's reason
+CREATE INDEX anime_field_ai_draft_field_idx  -- (ECHO-160)
+  ON anime_field_ai_draft(anime_id, field_name);
+
+-- The last attempt on a field that is still blank, kept even when nothing was written, so the
+-- retry rules know when it was tried and whether the work's status changed since. Deleted in the
+-- transaction that gives the field a value: an AI value saved directly or approved, or a correction.
+CREATE TABLE anime_field_ai_value_attempt (  -- (ECHO-160)
+  anime_id                 uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+  field_name               text NOT NULL,
+  attempted_at             timestamptz NOT NULL,
+  anime_status_at_attempt  text NOT NULL REFERENCES anime_status(value),
+  PRIMARY KEY (anime_id, field_name)
+);
+
+-- episode_field_ai_value, episode_field_ai_value_source, episode_field_ai_draft and
+-- episode_field_ai_value_attempt, and the four character_ tables, have the same columns and
+-- indexes, with episode_id and character_id in place of anime_id. Their attempt tables keep the
+-- status of the episode's or character's work, since the retry rules follow the work. (ECHO-160)
 
 -- Every NATS event, written in the transaction of the change it reports
 CREATE TABLE outbox (  -- (ECHO-98)
@@ -1827,8 +1957,11 @@ CREATE INDEX outbox_unpublished_idx ON outbox(id) WHERE published_at IS NULL AND
 
 - ~~A correction holds one field's approved value. The load methods return an entity's corrections with its pages. (ECHO-98)~~
 - ~~The merge applies them after merging, so a refresh never overwrites them. (ECHO-105)~~
-- ~~`anime.synopsis` is set only from an approved correction or the latest `anime_generated_text` row, never from a provider. (ECHO-105)~~
-- Provider synopses stay in the stored page responses as input for writing. See [[update_service#AI-Written Synopsis|Update Service]]. (ECHO-115)
+- ~~`anime.synopsis` is set only from an approved correction or the latest `anime_generated_text` row, never from a provider. (ECHO-105)~~ In the agent design, `anime_generated_text` is replaced by `anime_field_ai_value`, and every AI-only field follows the same order: a correction, then the AI value, then nothing. See [[agent_service#Who writes an AI-only field|Agent Service]].
+- Provider synopses, episode summaries and character descriptions stay in the stored page responses as input for the copy check and the judge, read by the Enrichment Service's read methods. See [[agent_service#Reading provider text|Agent Service]]. (ECHO-164)
+- **Each table holds one fact.** `anime_field_ai_value` holds a field's accepted value, `anime_field_ai_draft` which field an `ai_draft` item is about, and `anime_field_ai_value_attempt` when a blank field was last tried. The outcome of an attempt is not stored, since a value row or a draft row already shows it. (ECHO-160)
+- **One `ai_draft` per field.** A run that writes two fields makes two items, so a reviewer can approve one and reject the other. Its proposal holds the drafts, the judge's verdicts and the sources, not the work or field, which `anime_field_ai_draft` holds. (ECHO-162)
+- **The rejection reason** is the item's `decision_message`. The next run of the field reads the latest rejected item's reason through `anime_field_ai_draft`. (ECHO-162)
 - The protobuf messages of proposals and decisions per approval kind are defined with the multi-user review page. (P-ECHO-15)
 - A correction can be made without review: `approval_request_id` stays empty and `approved_by` names who made it. (P-ECHO-15)
 - `LoadAnime` returns the work's relation corrections with its other corrections. `MergeAnime` drops the ignored claims before it picks each link's type, then applies `set_type`, so a refresh never brings a corrected link back. (P-ECHO-22)
@@ -2478,7 +2611,9 @@ Every field of the canonical models in `libs/common/src/common/models/anime.py` 
 - `id` → `anime.id`, assigned when the work is first created.
 - `entity_type` → *read*, always `anime`.
 - `sources` → `anime_source`. `partial_sources` → `anime_partial_source`. ~~Each URL → `provider_page.source` of the linked page (ECHO-108).~~
-- `synopsis` → `anime.synopsis`, from a correction or `anime_generated_text` only.
+- `synopsis` → `anime.synopsis`, from a correction or `anime_generated_text` only. In the agent design, from a correction or `anime_field_ai_value` only; see [[agent_service#Who writes an AI-only field|Agent Service]].
+- `plot`, `setting`, `spoilers` → `anime.plot`, `anime.setting`, `anime.spoilers`, from a correction or `anime_field_ai_value` only. (ECHO-159)
+- `atmosphere`, `mood` → `anime_atmosphere`, `anime_mood`, with the feel terms in `atmosphere` and `mood`. (ECHO-159)
 - `score` → `score_weighted`, `score_mean`, `score_median`.
 - `aired_dates` → `aired_from`, `aired_to`.
 - `titles` → `anime_title`, keyed by a code in `language`. `synonyms` → `anime_synonym`.
@@ -2503,6 +2638,7 @@ Every field of the canonical models in `libs/common/src/common/models/anime.py` 
 - `entity_type` → *read*, always `episode`.
 - `sources` → `episode_source`. ~~Each URL → `provider_page.source` of the linked page (ECHO-108).~~
 - `titles` → `episode_title`, keyed by a code in `language`. `images` → `episode_image`. `streaming` → `episode_streaming`, with each URL's platform, the map's key, in `external_source`.
+- `synopsis`, `spoilers` → `episode.synopsis` (ECHO-161, which stops the merge copying provider prose into it), `episode.spoilers` (ECHO-159), from a correction or `episode_field_ai_value` only.
 - `characters` → `episode_character`, by the character's page; the character is found by the join. Their voice actors → people tables, planned last.
 - `staff` → people tables, planned last.
 
@@ -2515,7 +2651,7 @@ Every field of the canonical models in `libs/common/src/common/models/anime.py` 
 - `animeography` → `character_animeography`, each work held by its page.
 - `mangaography` → `character_mangaography`, each manga or novel held by its provider identifier.
 - `traits` → `character_trait`. `name_variations` → `character_name_variation`. `nicknames` → `character_nickname`. `images` → `character_image`.
-- `attributes` → `character_attribute`. `spoilers` → `character_spoiler`, the description spoiler included.
+- `attributes` → `character_attribute`. `spoilers` → `character_spoiler`, the description spoiler included. In the agent design, the map is renamed `spoiler_attributes` → `character_spoiler_attribute` and keeps only structured spoiler facts, and `spoilers` is text in `character.spoilers`, from a correction or `character_field_ai_value` only; see [[agent_service#Spoilers|Agent Service]].
 - `voice_actors` → people tables, planned last.
 
 ### Model changes this schema needs
@@ -2526,6 +2662,7 @@ Every field of the canonical models in `libs/common/src/common/models/anime.py` 
 - ~~**IDs**: `generate_entity_id` uses `uuid.uuid7()`. (ECHO-88)~~
 - **IDs**: a merge must receive the existing ID and keep it; `merge_provider_records` currently derives `merged["id"]` from `merged_anime_id(merged["sources"])`.
 - **Derived IDs**: `merged_anime_id` and the deterministic episode and character IDs are removed. (ECHO-123)
+- **AI fields**: `Anime` gains `plot`, `setting`, `atmosphere`, `mood` and `spoilers`, `Episode` gains `spoilers`, and `Character.spoilers` becomes text. (ECHO-159)
 - ~~**`StaffMember.enhancement_status`**: removed, since it records matching progress, not data. (ECHO-88)~~
 - ~~**`Statistics`**: its docstring no longer says the values are mapped by AI. (ECHO-88)~~
 - ~~**Names**: `nsfw` → `is_nsfw`; `duration` → `duration_seconds` on `Anime` and `Episode`; `aired` → `aired_at`; `filler`, `recap` → `is_filler`, `is_recap`; `StreamingEntry.free`, `premium_required`, `dub_available` → `is_free`, `is_premium_required`, `has_dub`; `ContextualRank.all_time` → `is_all_time`; `TrailerEntry.thumbnail` → `thumbnail_source`; `EpisodeRange.start`, `end` → `range_start`, `range_end`, since `end` is a reserved word in SQL. The protos are renumbered without gaps. (ECHO-133)~~

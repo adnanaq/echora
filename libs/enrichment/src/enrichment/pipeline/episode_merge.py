@@ -262,7 +262,7 @@ def _build_episode_proto(
         characters=merge_episode_characters(ranked_records),
         staff=merge_episode_staff(ranked_records),
     )
-    for string_field in ("description", "synopsis", "title_japanese", "title_romaji"):
+    for string_field in ("synopsis", "title_japanese", "title_romaji"):
         if (
             field_value := _find_first_present(ranked_records, string_field)
         ) is not None:

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id AS \"id!\", anime_id AS \"anime_id!\", version AS \"version!\", next_refresh_at,\n               episode_number AS \"episode_number!\", season_number,\n               coalesce(title, '') AS \"title!\", title_japanese, title_romaji,\n               synopsis, description, aired_at, duration_seconds,\n               is_filler AS \"is_filler!\", is_recap AS \"is_recap!\", score::float8 AS score\n        FROM episode_visible\n        WHERE id = $1\n        ",
+  "query": "\n        SELECT id AS \"id!\", anime_id AS \"anime_id!\", version AS \"version!\", next_refresh_at,\n               episode_number AS \"episode_number!\", season_number,\n               coalesce(title, '') AS \"title!\", title_japanese, title_romaji,\n               synopsis, aired_at, duration_seconds,\n               is_filler AS \"is_filler!\", is_recap AS \"is_recap!\", score::float8 AS score\n        FROM episode_visible\n        WHERE id = $1\n        ",
   "describe": {
     "columns": [
       {
@@ -55,31 +55,26 @@
       },
       {
         "ordinal": 10,
-        "name": "description",
-        "type_info": "Text"
-      },
-      {
-        "ordinal": 11,
         "name": "aired_at",
         "type_info": "Timestamptz"
       },
       {
-        "ordinal": 12,
+        "ordinal": 11,
         "name": "duration_seconds",
         "type_info": "Int4"
       },
       {
-        "ordinal": 13,
+        "ordinal": 12,
         "name": "is_filler!",
         "type_info": "Bool"
       },
       {
-        "ordinal": 14,
+        "ordinal": 13,
         "name": "is_recap!",
         "type_info": "Bool"
       },
       {
-        "ordinal": 15,
+        "ordinal": 14,
         "name": "score",
         "type_info": "Float8"
       }
@@ -104,9 +99,8 @@
       true,
       true,
       true,
-      true,
       null
     ]
   },
-  "hash": "3d06e8d737217f44473d72e56fcc7bc4fcc1d8731c0a7d136e63cab569600dd7"
+  "hash": "2978166c1efa87d30d52628b6257852bafee3654faa99d4511624cfda7c5d765"
 }

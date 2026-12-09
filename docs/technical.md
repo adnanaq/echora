@@ -1104,7 +1104,7 @@ class SmartQueryAnalyzer:
         """Intelligent vector selection with weights from 14-vector architecture"""
 
         vector_descriptions = {
-            "title_vector": "Anime titles, synopsis, background - semantic content matching",
+            "title_vector": "Anime titles, synopsis - semantic content matching",
             "character_vector": "Character names, descriptions, relationships - character-focused search",
             "genre_vector": "Genres, themes, demographics - categorical classification",
             "staff_vector": "Directors, studios, voice actors - production team matching",

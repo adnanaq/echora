@@ -163,7 +163,6 @@ pub fn build_save_episode_input(
     let Episode {
         aired_at,
         anime_id: _,
-        description,
         duration_seconds,
         episode_number,
         is_filler,
@@ -212,7 +211,6 @@ pub fn build_save_episode_input(
         title_japanese,
         title_romaji,
         synopsis,
-        description,
         aired_at,
         duration_seconds,
         is_filler,

@@ -8,7 +8,6 @@ Echora is a polyglot Python and Rust monorepo orchestrated with Pants (`pants.to
   - `apps/vector_service/` — gRPC semantic search service (text, image, multimodal) over Qdrant (`:8001`); gRPC handlers live under `src/vector_service/routes/`.
   - `apps/enrichment_service/` — gRPC data enrichment service (`:8002`).
   - `apps/review_page/` — local HTTP web UI for seed-cleaning review cases (`127.0.0.1:8003`); reads cases through `ReviewCaseSource` (only `file_review_case_source.py` imports `seed_cleaning`).
-  - `apps/agent_service/` — gRPC AI agent service (`:8005`).
 - `libs/` holds shared Python business logic and infrastructure libraries:
   - `libs/common/` — shared configuration (`config/`) and core domain models (`models/`, including `AnimeRecord`).
   - `libs/enrichment/` — external provider API helpers, crawlers, scrapers, and data merging pipeline.

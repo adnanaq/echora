@@ -412,7 +412,6 @@ def _populate_scalar_and_list_fields(
         record: Canonical merged Anime dictionary.
     """
     for str_field in (
-        "background",
         "country_of_origin",
         "synopsis",
         "title_english",

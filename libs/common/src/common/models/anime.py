@@ -953,7 +953,6 @@ class Anime(StrictFieldsModel):
     # =====================================================================
     # SCALAR FIELDS (alphabetical)
     # =====================================================================
-    background: str | None = Field(None, description="Background information from MAL")
     country_of_origin: CountryCode = Field(
         None,
         description="ISO 3166-1 alpha-2 country code (e.g. 'JP', 'CN', 'KR') — from AniList",
@@ -1167,7 +1166,6 @@ class Episode(StrictFieldsModel):
         None, description="Episode air date with timezone"
     )
     anime_id: str | None = Field(None, description="UUID of the parent anime")
-    description: str | None = Field(None, description="Episode description")
     duration_seconds: NonNegativeInt | None = Field(
         None, description="Episode duration in seconds"
     )
