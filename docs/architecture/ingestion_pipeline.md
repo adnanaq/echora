@@ -124,7 +124,7 @@ The load leaves unchanged works alone. (ECHO-120)
 
 The weekly sweep keeps them current. (ECHO-117)
 
-- **Bounded.** Before each batch of refresh starts, the workflow waits until fewer than `MAX_PENDING_BULK_REFRESHES` (500) of its refreshes are still running, counted by the search attribute `RefreshTrigger = 'seed'`. In the agent design it also waits until fewer than 500 of the agent runs its refreshes started are open, counted the same way, see [[agent_service#First fill|Agent Service]]. It continues as new between batches, so its own history stays small. (ECHO-120)
+- **Bounded.** Before each batch of refresh starts, the workflow waits until fewer than `MAX_PENDING_BULK_REFRESHES` (500) of its refreshes are still running, counted by the search attribute `RefreshTrigger = 'seed'`. In the agent design it also waits until fewer than 500 of the agent runs its refreshes started are open, counted the same way, see [[agent_service#First fill|Agent Service]] (ECHO-120). It continues as new between batches, so its own history stays small. (ECHO-120)
 - **Shares the providers fairly.** Its refreshes run with priority 3 and the fairness key `seed`. (ECHO-120)
   - The provider queues order work by priority and fairness, so works users open still go first, and the weekly sweep keeps its share of every provider. See [[update_service#Provider rate limits|Update Service]]. (~~ECHO-113~~)
 - **Safe to run again.** A retried or repeated load changes nothing the second time. (ECHO-120)

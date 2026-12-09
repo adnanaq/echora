@@ -20,6 +20,8 @@ related:
 
 ## Overview
 
+> **Linear:** ECHO-154 (design), ECHO-156 (first spike)
+
 The Agent Service holds every AI call in Echora. It writes every AI-only field in Echora's own words, from web pages it reads, never from a provider's text: a work's synopsis, plot, setting, atmosphere, mood and spoilers, an episode's synopsis and spoilers, and a character's description and spoilers. Later it answers natural-language searches. (ECHO-91)
 
 It is a Python Temporal worker, with no gRPC method for writing. An entity's refresh starts its run, the run reads what it needs from the PostgreSQL Service, writes with models on vLLM and searches through SearXNG, checks the text in code and with a judge, and saves through the PostgreSQL Service. It owns no store of its own. A saved field is written into the entity in the same transaction, with its version and outbox row, so no merge follows; every other field is still saved only by the entity's own refresh. See [[#Who writes an AI-only field]] and [[update_service#One door per entity|Update Service]].
@@ -130,7 +132,7 @@ Each job the agent does is an **agent branch**, after the orchestrator RFC's "br
 
 | Agent branch | Entity | Fields | Shape | Status |
 |---|---|---|---|---|
-| `anime` | Work | `synopsis`, `plot`, `setting`, `atmosphere`, `mood`, `spoilers` | Text, text, text, two lists of feel terms, and text | First agent branch; synopsis is P-ECHO-14, the others are new fields |
+| `anime` | Work | `synopsis`, `plot`, `setting`, `atmosphere`, `mood`, `spoilers` | Text, text, text, two lists of feel terms, and text | First agent branch (P-ECHO-14) |
 | `episode` | Episode | `synopsis`, `spoilers` | Text | Planned |
 | `character` | Character | `description`, `spoilers` | Text | Planned |
 | Natural-language search | None, answers a query | An interpreted query | Filters and a ranked answer | Later, over gRPC, see [[#Natural-Language Search]] |
@@ -277,6 +279,8 @@ The agent writes no slider values. The frontend's direction sliders, such as `Li
 
 ### Spoilers
 
+> **Linear:** ECHO-159
+
 Every entity the agent writes for has one plain-text `spoilers` field, which holds what its other text fields leave out. The writer sorts each reveal it finds into `spoilers` rather than leaving it out, which is an easier task than omitting it, and the judge checks that no reveal sits anywhere else.
 
 | Entity | Other text fields hold | `spoilers` holds | Written when |
@@ -369,6 +373,8 @@ Echora never shows provider text, and the written text must never copy it or lig
 
 ### Reading provider text
 
+> **Linear:** ECHO-164
+
 Only the enrichment mappers know where a provider's page keeps its synopsis or description, so the Enrichment Service gains one read method beside its merge methods, `ReadProviderTexts(entity_type, pages)`, which returns `(provider, field_name, text)` per provider text. Its pages come from the PostgreSQL Service's `ListEntityPageResponses`, with only each page's `main` response.
 
 - **Only `main` holds text.** Every provider's mapper reads the synopsis, the episode summary, the character description and the spoilers from the `main` response, and treats every other response as optional. Measured on the dev stack, every provider's synopsis of Cowboy Bebop (5 of 5) and One Piece (6 of 6), and Spike's and Jet's descriptions and spoilers, came out the same from `main` alone.
@@ -401,11 +407,13 @@ A synopsis or a description rarely changes once it is written, so each field is 
   - Works listed by a page no stored work holds are left out, such as specials and commercials that may never enter the catalogue. Spike Spiegel lists 6 works, and 2 of them resolve, both to Cowboy Bebop.
   - The character counts as finished once at least one listed work resolves and every resolved work has finished airing, and as airing otherwise.
   - Its `spoilers` are written once, so a sequel stored later does not update them.
-- **Every attempt on a blank field is recorded**, with its time and the work's status at that time, so the rules above know when the field was last tried and whether the status changed since. The record is deleted once the field gets a value. (ECHO-115)
+- **Every attempt on a blank field is recorded**, with its time and the work's status at that time, so the rules above know when the field was last tried and whether the status changed since. The record is deleted once the field gets a value. (ECHO-160)
 
 This replaces the earlier trigger, a change in the hash of the provider synopses.
 
 ### What starts a run
+
+> **Linear:** ECHO-165
 
 **The entity's refresh starts it, with no schedule of its own.** Once every page of a refresh has finished or failed, the refresh starts the entity's agent run, whose first activity checks which fields are due and ends the run when none is.
 
@@ -420,7 +428,7 @@ This replaces the earlier trigger, a change in the hash of the provider synopses
 
 The catalogue is filled in three phases, works, then episodes, then characters, each started once the one before has finished. Works are what a user sees first, and they are about 38,000 runs against about 840,000 for episodes and characters, so filling them first means a slow search pace or a stopped GPU delays only the later phases. Launch waits only for the works. Every phase uses the triggers that work the same in any environment, so no workflow is added but the [[#The fill pass|fill pass]].
 
-**The approval queue comes first.** Every kind of output starts at 100% review and the first feel list needs approvals, so `DecideApproval` and the review page's approval queue (P-ECHO-15) exist before the fill starts.
+**The approval queue comes first.** Every kind of output starts at 100% review and the first feel list needs approvals, so `DecideApproval` and the review page's approval queue (P-ECHO-15) exist before the fill starts. (ECHO-167)
 
 1. **A pre-production stack.** PostgreSQL, Temporal, the Update Service, the Enrichment Service, the Agent Service and vLLM run outside production, on the production GPU or one like it, so the text is written by the models production uses.
 2. **Works.** `enabled_agent_branches` lists only the work's agent branch, and the seed load starts a refresh for every new work. Each refresh starts its run, and the refreshes of the new episodes and characters start theirs, which end at once with no agent branch turned on. Runs carry the `RefreshTrigger` search attribute of the refresh that started them, so before each page of refreshes the seed load also waits until its open runs fall below a limit, and Temporal never holds hundreds of thousands of open runs. The weekly sweep does not wait on runs, so a stopped GPU never stalls the provider refreshes, and its count of open refreshes names the refresh workflow types, since runs carry `sweep` too.
@@ -813,7 +821,9 @@ Output that was not written because the sources were too thin is only recorded. 
 
 ### Approving a text
 
-A text waiting for review is held only in its approval item, so it is never shown before a reviewer approves it. The visible field is never written by the approval itself: the merge sets it from its inputs, so a value written straight into the field would be replaced by the next merge.
+> **Linear:** ECHO-167
+
+A text waiting for review is held only in its approval item, so it is never shown before a reviewer approves it. The approval then writes the visible field itself, as a direct save does, and since the merge never writes AI-only fields, nothing replaces it.
 
 - **Approved as written.** The text is saved as an AI value, with its model, prompt and sources, as a direct save would have, and a link to its approval item.
 - **Approved after an edit.** The edited text is saved as a correction of the field, which always wins over an AI value. The correction keeps a link to its approval item, so an edited AI text can be told apart from one a person wrote.
@@ -893,6 +903,8 @@ The `anime` run researches atmosphere and mood as it does the other fields, from
 
 ### The feel pass
 
+> **Linear:** ECHO-163
+
 New feel terms come from a pass over the waiting proposed terms, run by hand: `scripts/group_feel_proposals.py`. It reads and writes through the PostgreSQL Service, embeds with the BGE-M3 encoder from `libs/vector_processing`, and groups with SciPy. No Temporal workflow or schedule runs it, and the Vector Service has no part in it, so it never competes with live search.
 
 ```mermaid
@@ -970,12 +982,16 @@ Every new field follows the schema's rules: no JSONB, fifth normal form, and eve
 
 ### New work fields
 
+> **Linear:** ECHO-159
+
 - `Anime.plot` and `Anime.setting` become the columns `anime.plot` and `anime.setting`, set only from an approved correction or an AI value, like `synopsis`.
 - `Anime.atmosphere` becomes `anime_atmosphere (anime_id, atmosphere)`, referencing the feel terms in `atmosphere`.
 - `Anime.mood` becomes `anime_mood (anime_id, mood)`, referencing the feel terms in `mood`.
 - `Anime.spoilers` and `Episode.spoilers` become text columns, and `Character.spoilers` changes from a map, stored in `character_spoiler`, to a text column. See [[#Spoilers]].
 
 ### AI values
+
+> **Linear:** ECHO-160
 
 What the agent fills is stored as **AI values**, shaped like corrections: one row per filled field of an entity, holding the field's name and its value in the field's own typed protobuf message, as `anime_field_correction` already holds any field. A list of terms is a `StringList` message (`repeated string values`), added to `shared_proto`, since protobuf has no list of its own; it records what the run wrote and is never changed, while the work's visible terms are the rows of `anime_atmosphere` and `anime_mood`, which the feel pass adds to. Any field fits, text, a list of terms or later a fact, so a new field needs no change to these tables. They replace the planned `anime_generated_text`.
 
@@ -993,9 +1009,9 @@ What the agent fills is stored as **AI values**, shaped like corrections: one ro
 
 Beside it:
 
-- **`anime_field_ai_value_source`** keeps one row per web page a value was written from: the pages the writer cited as its sources, never pages it opened without citing. The rows are written with the value, when it is saved directly or approved as written. Until then the sources sit in the `ai_draft` proposal, and a value a reviewer edited is saved as a correction, so its sources stay only there. (ECHO-115)
-- **`anime_field_ai_draft`** says which work and field each `ai_draft` approval item is about: its approval item, the work and the field. The item holds the drafts, verdicts, sources, status and the reviewer's reason, so the rows of one field are its review history. (ECHO-115)
-- **`anime_field_ai_value_attempt`** keeps the last attempt on a field that is still blank: when, and the work's status then. It is written even when nothing was, and deleted in the transaction that gives the field a value, whether an AI value saved directly or approved, or a correction. (ECHO-115)
+- **`anime_field_ai_value_source`** keeps one row per web page a value was written from: the pages the writer cited as its sources, never pages it opened without citing. The rows are written with the value, when it is saved directly or approved as written. Until then the sources sit in the `ai_draft` proposal, and a value a reviewer edited is saved as a correction, so its sources stay only there. (ECHO-160)
+- **`anime_field_ai_draft`** says which work and field each `ai_draft` approval item is about: its approval item, the work and the field. The item holds the drafts, verdicts, sources, status and the reviewer's reason, so the rows of one field are its review history. (ECHO-160)
+- **`anime_field_ai_value_attempt`** keeps the last attempt on a field that is still blank: when, and the work's status then (ECHO-160). It is written even when nothing was, and deleted in the transaction that gives the field a value, whether an AI value saved directly (ECHO-162) or approved (ECHO-167), or a correction (ECHO-132).
 
 Each table holds one fact, in fifth normal form, with no column that is empty for most rows:
 
@@ -1013,7 +1029,7 @@ Episodes and characters get their own four tables of the same shape, each with a
 
 ### Who writes an AI-only field
 
-Every field the agent fills is AI-only: a correction wins, then the AI value, and no provider has one. So the merge and `SaveAnime`, `SaveEpisode` and `SaveCharacter` never write these fields, and the three methods that decide them write the visible field themselves: `SaveAiFieldOutcomes` for a direct save, `DecideApproval` for an approval or an edit, and `AssignFeelTerms` for a feel term.
+Every field the agent fills is AI-only: a correction wins, then the AI value, and no provider has one. So the merge and `SaveAnime`, `SaveEpisode` and `SaveCharacter` never write these fields (ECHO-161), and the three methods that decide them write the visible field themselves, each following the steps below: `SaveAiFieldOutcomes` for a direct save (ECHO-162), `DecideApproval` for an approval or an edit (ECHO-167), and `AssignFeelTerms` for a feel term (ECHO-163). A person's own correction of an AI-only field follows them too (ECHO-132).
 
 | Field | Written by |
 |---|---|
@@ -1048,16 +1064,16 @@ The agent methods follow the service's existing verbs: `Get` reads one entity, `
 
 | Method | Called by | Request | Response |
 |---|---|---|---|
-| `GetEntityFieldStates` | The run's first activity | `entity_type`, `entity_id`, `field_names` | `entity_status`, `aired_from`, `aired_to`, and per field: `field_name`, `has_value`, `has_open_ai_draft`, `last_attempt_at`, `entity_status_at_attempt`, `latest_rejection_reason` |
-| `ListEntityPageResponses` | The run's load | `entity_type`, `entity_id`, `request_names` | The entity's source pages, each holding only the named responses, without partial sources or dead pages |
-| `ListCharacterWorks` | The run's load, for a character | `character_id` | Per work, an `AnimeSummary`: `anime_id`, `titles`, `year`, `type` |
-| `ListFeelTerms` | The run's load, and the feel pass | `feel_type` | `feel_terms` |
-| `SaveAiFieldOutcomes` | The run's save | `entity_type`, `entity_id`, `saved_values`, `ai_drafts`, `attempted_fields` | `saved_field_names` |
-| `ListFeelProposals` | The feel pass | `feel_type` | Per waiting proposed term, once: `proposed_term` and how many works proposed it, counted in SQL; and the terms of rejected groups |
-| `AssignFeelTerms` | The feel pass, step 1 | `feel_type`, and per feel term the proposed terms it takes over | Nothing |
-| `CreateFeelTermReviews` | The feel pass, step 5 | `feel_type`, and per group its feel term and proposed terms | Nothing |
-| `AddFeelTerms` | Loading the exported list into a rebuilt database | `feel_type`, `feel_terms` | Nothing |
-| `ListBlankFieldEntities` | The fill pass | `entity_type`, `field_names`, `after_entity_id`, `page_size` | `entity_ids`, in ID order, of the entities with no AI value and no correction in at least one of the fields |
+| `GetEntityFieldStates` (ECHO-162) | The run's first activity | `entity_type`, `entity_id`, `field_names` | `entity_status`, `aired_from`, `aired_to`, and per field: `field_name`, `has_value`, `has_open_ai_draft`, `last_attempt_at`, `entity_status_at_attempt`, `latest_rejection_reason` |
+| `ListEntityPageResponses` (ECHO-162) | The run's load | `entity_type`, `entity_id`, `request_names` | The entity's source pages, each holding only the named responses, without partial sources or dead pages |
+| `ListCharacterWorks` (ECHO-162) | The run's load, for a character | `character_id` | Per work, an `AnimeSummary`: `anime_id`, `titles`, `year`, `type` |
+| `ListFeelTerms` (ECHO-162) | The run's load, and the feel pass | `feel_type` | `feel_terms` |
+| `SaveAiFieldOutcomes` (ECHO-162) | The run's save | `entity_type`, `entity_id`, `saved_values`, `ai_drafts`, `attempted_fields` | `saved_field_names` |
+| `ListFeelProposals` (ECHO-163) | The feel pass | `feel_type` | Per waiting proposed term, once: `proposed_term` and how many works proposed it, counted in SQL; and the terms of rejected groups |
+| `AssignFeelTerms` (ECHO-163) | The feel pass, step 1 | `feel_type`, and per feel term the proposed terms it takes over | Nothing |
+| `CreateFeelTermReviews` (ECHO-163) | The feel pass, step 5 | `feel_type`, and per group its feel term and proposed terms | Nothing |
+| `AddFeelTerms` (ECHO-163) | Loading the exported list into a rebuilt database | `feel_type`, `feel_terms` | Nothing |
+| `ListBlankFieldEntities` (ECHO-162) | The fill pass | `entity_type`, `field_names`, `after_entity_id`, `page_size` | `entity_ids`, in ID order, of the entities with no AI value and no correction in at least one of the fields |
 
 - **`GetEntityFieldStates` reports, Python decides.** It returns each field's facts, and the due rules run in the run's first activity, so PostgreSQL knows nothing of agent branches. `has_value` is true when the field has an AI value row or a correction row. Every field the agent fills is AI-only, so these two rows are where its merged value comes from, and the save writes the visible field in the same transaction, so a saved field is never read as blank. It also covers atmosphere and mood, which have no single merged column. `latest_rejection_reason` is the `decision_message` of the field's latest rejected `ai_draft`, empty when it was never rejected. The run's first activity reads it with the due facts and passes it into `AgentBranchInput`.
 - **`entity_status` follows the rules in [[#When Text Is Written]].** An episode's is its work's status, with `aired_from` set to the episode's own air date. A character's comes from the works its listed pages resolve to through `anime_source`, ignoring pages no work holds, and the same value is stored in the attempt row.
@@ -1095,11 +1111,11 @@ flowchart LR
     class texts enrichment
     class input,output,stop temporal
 ```
-- **`SaveAiFieldOutcomes` writes a run in one transaction.** A saved value inserts the AI value and its sources, deletes the field's attempt row, writes the visible field as [[#Who writes an AI-only field]] sets out, with the entity's version and outbox row, and, for atmosphere and mood, stores the proposed terms in `anime_feel_proposal`, normalized. An `ai_draft` creates the approval item, holding the drafts, verdicts, sources and proposed terms, with its `anime_field_ai_draft` row, and records the attempt. An attempted field records the attempt only. A field that already holds a value or an open draft is skipped, so a Temporal retry of the save writes nothing twice. Each table's rows are written with one multi-row statement, with `UNNEST`, not one statement per row.
-- **`feel_type` is an enum** of `atmosphere` and `mood`, so each feel method works on one list, and the feel pass calls each once per feel type.
-- **Only an approval grows a list.** An approved `proposed_atmosphere` or `proposed_mood` item adds its term inside `DecideApproval`, and `AddFeelTerms` loads the exported list into a rebuilt database, skipping a term already there. `AssignFeelTerms` refuses a feel term not already in the list, so matching can never add a term without review.
-- **One rule gives a work a feel term**, in `AssignFeelTerms` and in an approval alike. A proposing work gets the term only when it already has that field's AI value, no correction of that field, and fewer than 7 terms in `anime_atmosphere` or `anime_mood`, counted there, and its proposed term is deleted either way. The works are written in chunks of about 100, in `anime_id` order, each chunk its own transaction, so a popular term never locks thousands of works at once, and a retry skips works that already hold the term. Each changed work's version is raised and its outbox row written in its chunk's transaction, with no merge.
-- **`ListFeelProposals` skips proposed terms under review** and returns the rejected groups' terms. A proposed term in an open `feel_proposed_term_review` row is left out until its item is decided, and the terms of rejected `proposed_atmosphere` or `proposed_mood` items come back beside the waiting ones, for the pass's step 2.
+- **`SaveAiFieldOutcomes` writes a run in one transaction.** A saved value inserts the AI value and its sources, deletes the field's attempt row, writes the visible field as [[#Who writes an AI-only field]] sets out, with the entity's version and outbox row, and, for atmosphere and mood, stores the proposed terms in `anime_feel_proposal`, normalized. An `ai_draft` creates the approval item, holding the drafts, verdicts, sources and proposed terms, with its `anime_field_ai_draft` row, and records the attempt. An attempted field records the attempt only. A field that already holds a value or an open draft is skipped, so a Temporal retry of the save writes nothing twice. Each table's rows are written with one multi-row statement, with `UNNEST`, not one statement per row. (ECHO-162)
+- **`feel_type` is an enum** of `atmosphere` and `mood`, so each feel method works on one list, and the feel pass calls each once per feel type. (ECHO-162)
+- **Only an approval grows a list.** An approved `proposed_atmosphere` or `proposed_mood` item adds its term inside `DecideApproval` (ECHO-167), and `AddFeelTerms` loads the exported list into a rebuilt database, skipping a term already there. `AssignFeelTerms` refuses a feel term not already in the list, so matching can never add a term without review. (ECHO-163)
+- **One rule gives a work a feel term**, in `AssignFeelTerms` (ECHO-163) and in an approval (ECHO-167) alike. A proposing work gets the term only when it already has that field's AI value, no correction of that field, and fewer than 7 terms in `anime_atmosphere` or `anime_mood`, counted there, and its proposed term is deleted either way. The works are written in chunks of about 100, in `anime_id` order, each chunk its own transaction, so a popular term never locks thousands of works at once, and a retry skips works that already hold the term. Each changed work's version is raised and its outbox row written in its chunk's transaction, with no merge.
+- **`ListFeelProposals` skips proposed terms under review** and returns the rejected groups' terms. A proposed term in an open `feel_proposed_term_review` row is left out until its item is decided, and the terms of rejected `proposed_atmosphere` or `proposed_mood` items come back beside the waiting ones, for the pass's step 2. (ECHO-163)
 
 ## Models on vLLM
 
@@ -1400,7 +1416,7 @@ What it would add is resuming in the middle of an attempt, and each model reques
 - **Large gRPC messages.** The PostgreSQL Service and Enrichment Service clients allow 64 MiB with gzip, as the Update Service's do. One Piece's `main` responses alone are 4.2 MB, past gRPC's default 4 MiB.
 - **What the load does not change.** `GetAnime` took 7 to 16 ms on the dev stack, so the run reads the entity through it rather than a call of its own. Each read runs a fixed number of statements, whatever the entity's size: `GetAnime` 26, `GetEpisode` 8, `GetCharacter` 13, `LoadAnime` 10, `LoadEpisode` 7, `LoadCharacter` 6, counted from PostgreSQL's statement log for Cowboy Bebop, One Piece, 20 of its episodes, Spike and Luffy. Saving no longer needs a merge, see [[#Who writes an AI-only field]].
 - **One retry owner.** The model client's own retries are turned off, so Temporal's activity retry policy is the only one, as Temporal recommends. The OpenAI SDK retries twice by default, so the vLLM provider is given an `AsyncOpenAI` client with `max_retries=0`, and explicit timeouts, 10 seconds to connect and 120 seconds to read, so a hung request fails instead of being kept alive by the activity's heartbeat.
-- **Saving writes the visible fields.** A run saves its text with the PostgreSQL Service, which writes the visible fields in the same transaction; no refresh runs for it. (ECHO-115)
+- **Saving writes the visible fields.** A run saves its text with the PostgreSQL Service, which writes the visible fields in the same transaction; no refresh runs for it. (ECHO-162)
 - **Review needs no waiting workflow.** A run that sends output to the approval queue ends there. The reviewer's decision applies itself through `DecideApproval`, which writes the visible field. (P-ECHO-15)
 
 ### The attempt activities
@@ -1471,39 +1487,39 @@ Measured on the development GPU (8 GB) with vLLM 0.35.0 and Qwen3.5-4B at 4 bits
 
 ### Rust
 
-The Update Service already starts a `WriteSynopsisWorkflow` by name, behind a check of whether the provider synopses changed, but on its own `update-service` queue: `build_start_options` names that queue for every start, and no worker polls `agent-service` today. That check is never true today, since the merge does not compare the hash yet. (ECHO-115)
+The Update Service already starts a `WriteSynopsisWorkflow` by name, behind a check of whether the provider synopses changed, but on its own `update-service` queue: `build_start_options` names that queue for every start, and no worker polls `agent-service` today. That check is never true today, since the merge does not compare the hash yet. (ECHO-165)
 
 | Today | Becomes |
 |---|---|
-| `WriteSynopsisWorkflow`, `SynopsisWorkflowInput`, `build_write_synopsis_workflow_id` (`synopsis-anime-<id>`) in `temporal_workflows` | One typed stub, `RunAgentBranchWorkflow`, with its input (entity type and ID, trigger and priority) and `agent-<entity_type>-<id>`, started on the `agent-service` queue, with a test that its start options name that queue |
-| `SynopsisDispatchState`, `synopsis_anime_id`, `synopsis_workflow_started` in the refresh workflow | The same state, renamed for the agent run |
-| A start from the work's refresh only | The episode and character refreshes start the run for their entity too |
-| `has_changed_synopses` from the merge, and `provider_synopses_hash` in `MergeAnimeResponse` | Removed. Every refresh cycle except a remerge starts the run once its pages are settled, and the run decides what is due |
-| `docker/temporal/dynamic_config.yaml` pins only the provider queues, and `temporal_dynamic_config_pins_every_provider_queue_to_single_partition` in `update_service`'s tests expects exactly those | `agent-service`, `agent-model` and `agent-search` are pinned too, the test expects them, and the file's comment no longer says the agent queue keeps the default |
+| `WriteSynopsisWorkflow`, `SynopsisWorkflowInput`, `build_write_synopsis_workflow_id` (`synopsis-anime-<id>`) in `temporal_workflows` | One typed stub, `RunAgentBranchWorkflow`, with its input (entity type and ID, trigger and priority) and `agent-<entity_type>-<id>`, started on the `agent-service` queue, with a test that its start options name that queue (ECHO-165) |
+| `SynopsisDispatchState`, `synopsis_anime_id`, `synopsis_workflow_started` in the refresh workflow | The same state, renamed for the agent run (ECHO-165) |
+| A start from the work's refresh only | The episode and character refreshes start the run for their entity too (ECHO-165) |
+| `has_changed_synopses` from the merge, and `provider_synopses_hash` in `MergeAnimeResponse` | Removed. Every refresh cycle except a remerge starts the run once its pages are settled, and the run decides what is due (ECHO-165) |
+| `docker/temporal/dynamic_config.yaml` pins only the provider queues, and `temporal_dynamic_config_pins_every_provider_queue_to_single_partition` in `update_service`'s tests expects exactly those | `agent-service`, `agent-model` and `agent-search` are pinned too, the test expects them, and the file's comment no longer says the agent queue keeps the default (ECHO-165) |
 | `docker-compose.dev.yml` runs `temporalio/temporal:1.10.1`, with Server 1.32.2 | `1.10.2`, with Server 1.32.3 and its security fixes; standalone activities need Server 1.32 or later and the Python SDK 1.33 or later, and the Agent Service starts on the latest SDK, 1.37.0 when measured |
-| `RefreshTrigger=Keyword` is the only search attribute the dev server and the deployment register | `AgentBranch=Keyword` is registered beside it |
-| `GeneratedText` (`field_path`, `text`) in `MergeAnimeRequest.generated_texts`, always empty | Removed, since the merge no longer writes AI-only fields; `MergeAnimeRequest` is never stored, so its later fields are renumbered to close the gap. CI's `buf breaking` covers only the stored `anime.proto`, `merge.proto` and `events.proto`, and passes with `GeneratedText` removed and `StringList` added, run with buf 1.50.0 as CI runs it |
-| `SaveAnime`, `SaveEpisode` and `SaveCharacter` write every column of the merged record, `synopsis` included (`anime.rs`), and `LoadAnime`, `LoadEpisode` and `LoadCharacter` read every correction row (`anime.rs`, `episode.rs`, `character.rs`) | The saves leave the AI-only columns alone and never delete or sync `anime_atmosphere` or `anime_mood`, and the loads leave corrections of AI-only fields out, so such a correction never reaches the merge or `merged_record_hash`. See [[#Who writes an AI-only field]] |
-| `character_spoiler` (a map of provider spoilers, the prose `description` spoiler included) in `postgres_db`, read and written by `postgres_service` | The map stays for structured spoiler facts, renamed `spoiler_attributes` in the models and `character_spoiler_attribute` in PostgreSQL, without the `description` entry. In `anime.proto`, field 18 keeps the `map<string, string>` under its new name, and the text `spoilers` is added after it, numbered without gaps once the removals below are made. A new migration renames the table (`ALTER TABLE character_spoiler RENAME TO character_spoiler_attribute`) and adds `character.spoilers`, so no database needs a reset. A text `spoilers` column on characters, works and episodes, with `plot` on works and the `atmosphere` and `mood` feel terms and link tables |
-| `Anime.background`, MAL's Background section: in the model, `anime.proto` field 1, `anime.background`, the MAL crawler, model and mapper, the merge's list of single-source fields and the proto mapper | Removed, since it is provider prose Echora would show as written, and the search's `story_vector` no longer includes it. Nothing is in production, so the message's later fields are renumbered from 1 without gaps, as [[event_schema_specification|Event Schema Specification]] sets for every message before production; CI's `buf breaking` on `anime.proto` fails on that renumbering, so the PR skips it once, as ECHO-133's did, and development databases are reset |
-| `Episode.description`: in the model, `anime.proto` field 3, `episode.description` and the episode merge's copy loop, written by no mapper since Kitsu's episode description goes into `synopsis` | Removed, and `Episode`'s later fields renumbered without gaps, in the same PR as `background` |
-| `field_path` in the three correction tables, `FieldCorrection` in `merge.proto`, and the Rust correction types and queries | Renamed `field_name`, one word for one idea across corrections, AI values, drafts and attempts. A list of them is `field_names`. A nested field keeps its dotted name, such as `broadcast.jp_time`. Done by a new migration that renames the three columns, so no database needs a reset. `FieldCorrection` keeps field number 1, so stored values read unchanged, and `buf breaking`, which checks the wire format, passes |
-| No AI value tables | The AI value, source, draft and attempt tables per entity, the feel tables (`feel_type`, `anime_feel_proposal`, `feel_proposed_term_review`), and the approval kinds `ai_draft`, `proposed_atmosphere` and `proposed_mood` |
-| No AI value or approval methods in `PostgresService` | `GetEntityFieldStates`, `ListEntityPageResponses`, `ListCharacterWorks`, `ListFeelTerms`, `SaveAiFieldOutcomes`, `ListFeelProposals`, `AssignFeelTerms`, `CreateFeelTermReviews`, `AddFeelTerms` and `ListBlankFieldEntities`, see [[#PostgreSQL Service methods]]. Saving a value, and the future `DecideApproval`, delete the field's attempt row in the same transaction |
-| `LoadSeedReleaseWorkflow` waits until fewer than 500 of its refreshes are open | It also counts the open `RunAgentBranchWorkflow`s with `RefreshTrigger = 'seed'`, as [[#First fill]] sets out; see [[ingestion_pipeline|Ingestion Pipeline]] |
-| `scripts/check_postgres_schema.py` reads only `CREATE TABLE`, so a rename or an added or dropped column is not seen, reproduced on a test migration | It applies `ALTER TABLE ... RENAME TO`, `RENAME COLUMN`, `ADD COLUMN` and `DROP COLUMN` in migration order, with tests, before the agent migrations are written |
-| `postgres_integration_architecture_decision.md`'s table of the methods each caller may use names no Agent Service | The Agent Service and the feel pass get rows for their methods |
-| `UpdateServiceWorkflowTaskFailures` and `UpdateServiceActivityHighFailureRate` in `prometheus-alert-rules.yaml` sum every worker's Temporal metrics, so the Agent Service's failures would fire them | Both select `task_queue=~"update-service|provider-.*"`, and the `echora.agent_service` group is added, see [[#Alerts]]; Prometheus scrapes every vLLM server |
+| `RefreshTrigger=Keyword` is the only search attribute the dev server and the deployment register | `AgentBranch=Keyword` is registered beside it (ECHO-165) |
+| `GeneratedText` (`field_path`, `text`) in `MergeAnimeRequest.generated_texts`, always empty | Removed, since the merge no longer writes AI-only fields; `MergeAnimeRequest` is never stored, so its later fields are renumbered to close the gap. CI's `buf breaking` covers only the stored `anime.proto`, `merge.proto` and `events.proto`, and passes with `GeneratedText` removed and `StringList` added, run with buf 1.50.0 as CI runs it (ECHO-161) |
+| `SaveAnime`, `SaveEpisode` and `SaveCharacter` write every column of the merged record, `synopsis` included (`anime.rs`), and `LoadAnime`, `LoadEpisode` and `LoadCharacter` read every correction row (`anime.rs`, `episode.rs`, `character.rs`) | The saves leave the AI-only columns alone and never delete or sync `anime_atmosphere` or `anime_mood`, and the loads leave corrections of AI-only fields out, so such a correction never reaches the merge or `merged_record_hash`. See [[#Who writes an AI-only field]] (ECHO-161) |
+| `character_spoiler` (a map of provider spoilers, the prose `description` spoiler included) in `postgres_db`, read and written by `postgres_service` | The map stays for structured spoiler facts, renamed `spoiler_attributes` in the models and `character_spoiler_attribute` in PostgreSQL, without the `description` entry. In `anime.proto`, field 18 keeps the `map<string, string>` under its new name, and the text `spoilers` is added after it, numbered without gaps once the removals below are made. A new migration renames the table (`ALTER TABLE character_spoiler RENAME TO character_spoiler_attribute`) and adds `character.spoilers`, so no database needs a reset. A text `spoilers` column on characters, works and episodes, with `plot` on works and the `atmosphere` and `mood` feel terms and link tables (ECHO-159) |
+| `Anime.background`, MAL's Background section: in the model, `anime.proto` field 1, `anime.background`, the MAL crawler, model and mapper, the merge's list of single-source fields and the proto mapper | Removed, since it is provider prose Echora would show as written, and the search's `story_vector` no longer includes it. Nothing is in production, so the message's later fields are renumbered from 1 without gaps, as [[event_schema_specification|Event Schema Specification]] sets for every message before production; CI's `buf breaking` on `anime.proto` fails on that renumbering, so the PR skips it once, as ECHO-133's did, and development databases are reset (ECHO-157) |
+| `Episode.description`: in the model, `anime.proto` field 3, `episode.description` and the episode merge's copy loop, written by no mapper since Kitsu's episode description goes into `synopsis` | Removed, and `Episode`'s later fields renumbered without gaps, in the same PR as `background` (ECHO-157) |
+| `field_path` in the three correction tables, `FieldCorrection` in `merge.proto`, and the Rust correction types and queries | Renamed `field_name`, one word for one idea across corrections, AI values, drafts and attempts. A list of them is `field_names`. A nested field keeps its dotted name, such as `broadcast.jp_time`. Done by a new migration that renames the three columns, so no database needs a reset. `FieldCorrection` keeps field number 1, so stored values read unchanged, and `buf breaking`, which checks the wire format, passes (ECHO-158) |
+| No AI value tables | The AI value, source, draft and attempt tables per entity (ECHO-160), the feel tables (`feel_type`, `anime_feel_proposal`, `feel_proposed_term_review`) (ECHO-159), and the approval kinds `ai_draft`, `proposed_atmosphere` and `proposed_mood` (ECHO-160) |
+| No AI value or approval methods in `PostgresService` | The run's `GetEntityFieldStates`, `ListEntityPageResponses`, `ListCharacterWorks`, `ListFeelTerms`, `SaveAiFieldOutcomes` and `ListBlankFieldEntities` (ECHO-162), and the feel pass's `ListFeelProposals`, `AssignFeelTerms`, `CreateFeelTermReviews` and `AddFeelTerms` (ECHO-163), see [[#PostgreSQL Service methods]]. Saving a value, and `DecideApproval` (ECHO-167), delete the field's attempt row in the same transaction |
+| `LoadSeedReleaseWorkflow` waits until fewer than 500 of its refreshes are open | It also counts the open `RunAgentBranchWorkflow`s with `RefreshTrigger = 'seed'`, as [[#First fill]] sets out; see [[ingestion_pipeline|Ingestion Pipeline]] (ECHO-120) |
+| `scripts/check_postgres_schema.py` reads only `CREATE TABLE`, so a rename or an added or dropped column is not seen, reproduced on a test migration | It applies `ALTER TABLE ... RENAME TO`, `RENAME COLUMN`, `ADD COLUMN` and `DROP COLUMN` in migration order, with tests, before the agent migrations are written (ECHO-155) |
+| `postgres_integration_architecture_decision.md`'s table of the methods each caller may use names no Agent Service | The Agent Service (ECHO-162) and the feel pass (ECHO-163) get rows for their methods |
+| `UpdateServiceWorkflowTaskFailures` and `UpdateServiceActivityHighFailureRate` in `prometheus-alert-rules.yaml` sum every worker's Temporal metrics, so the Agent Service's failures would fire them | Both select `task_queue=~"update-service|provider-.*"`, and the `echora.agent_service` group is added, see [[#Alerts]]; Prometheus scrapes every vLLM server (ECHO-166) |
 
 The rest of the Update Service stays as it is.
 
 ### Python
 
 - **`libs/agent_orchestration/`**, **`libs/agent_workflows/`** and **`apps/agent_service/`**, laid out as in [[#Code layout]].
-- **The merges stop writing AI-only fields.** `anime_merge.py`'s `_latest_generated_synopsis` and `compute_provider_synopses_hash` are removed, and the work's, episode's and character's merges leave `synopsis`, `plot`, `setting`, `spoilers`, the feel terms and a character's `description` empty, since only the AI save, approvals and the feel pass write them. Today an episode's `synopsis` and a character's `description` still hold provider prose, up to 1,541 and 3,365 characters in the dev database, and that stops too. The correction code already ignores list values, reproduced on the dev stack, so no list correction is ever applied by a merge.
-- **`spoilers` on every entity.** The canonical models and `anime.proto` gain a text `spoilers` on works and episodes, and characters gain one too, beside their map of spoiler facts, renamed `spoiler_attributes`. The MAL character mapper stops putting its prose `description` spoiler into the map, and that text moves into `ReadProviderTexts` with the other provider texts. The character merge and the field corrections follow the rename. `background` leaves the work's model, the MAL crawler, model and mapper and the merge, and `description` leaves the episode's model and merge.
+- **The merges stop writing AI-only fields** (ECHO-161). `anime_merge.py`'s `_latest_generated_synopsis` and `compute_provider_synopses_hash` are removed, and the work's, episode's and character's merges leave `synopsis`, `plot`, `setting`, `spoilers`, the feel terms and a character's `description` empty, since only the AI save, approvals and the feel pass write them. Today an episode's `synopsis` and a character's `description` still hold provider prose, up to 1,541 and 3,365 characters in the dev database, and that stops too. The correction code already ignores list values, reproduced on the dev stack, so no list correction is ever applied by a merge.
+- **`spoilers` on every entity** (ECHO-159; `background` and `description` leave in ECHO-157). The canonical models and `anime.proto` gain a text `spoilers` on works and episodes, and characters gain one too, beside their map of spoiler facts, renamed `spoiler_attributes`. The MAL character mapper stops putting its prose `description` spoiler into the map, and that text moves into `ReadProviderTexts` with the other provider texts. The character merge and the field corrections follow the rename. `background` leaves the work's model, the MAL crawler, model and mapper and the merge, and `description` leaves the episode's model and merge.
 - **`scripts/group_feel_proposals.py`**, the feel pass, embeds with `libs/vector_processing` and groups with SciPy, which the scripts declare as a dependency. It is already installed through `sentence-transformers`, so the locked version does not change, and the Vector Service and the Agent Service gain no maths dependency.
-- **The Enrichment Service's and the Vector Service's stubs move to `libs/common`**, as `libs/common/src/enrichment_proto/` and `libs/common/src/vector_proto/`, beside `postgres_proto`, `shared_proto` and `events_proto`. Each set is generated once and every server and caller imports it from there, so the agent libraries call the Enrichment Service, and later the Vector Service for natural-language search, without importing from an app. Two libraries already import from an app today, `libs/enrichment` for `enrichment_proto` and `libs/observability`'s tests for `vector_proto`, and the move fixes both.
+- **The Enrichment Service's and the Vector Service's stubs move to `libs/common`** (ECHO-168), as `libs/common/src/enrichment_proto/` and `libs/common/src/vector_proto/`, beside `postgres_proto`, `shared_proto` and `events_proto`. Each set is generated once and every server and caller imports it from there, so the agent libraries call the Enrichment Service, and later the Vector Service for natural-language search, without importing from an app. Two libraries already import from an app today, `libs/enrichment` for `enrichment_proto` and `libs/observability`'s tests for `vector_proto`, and the move fixes both.
   - **No import statement changes**, since the module names stay the same and `libs/common/src` is already a source root for Pants and ty.
   - **What changes:** the two output paths in `scripts/generate-proto.py`, regenerated; the two stub `BUILD` files move with the stubs, and `vector_proto`'s gains `**/*.pyi`, as `postgres_proto`'s has; and the dependency addresses in `scripts/BUILD`, `apps/vector_service/src/vector_service/BUILD` and `apps/enrichment_service/src/enrichment_service/BUILD`.
 - **Docker.** vLLM and SearXNG become services in `docker-compose.dev.yml`, and in `docker-compose.prd.yml` in the same change. The development file has one vLLM service, serving `writer` and `judge`, see [[#Models on vLLM]].
@@ -1540,7 +1556,7 @@ Natural-language search answers a user while they wait, so it never runs on Temp
 Each kind of search is its own typed gRPC method, such as `DiscoverAnime` and `DiscoverCharacters`, never one method whose parameter picks a prompt. Each method then has its own request and response, as `buf lint` requires, and a caller cannot reach a prompt it was not given.
 
 - **`spoilers` is never searched by default.** See [[#Spoilers]].
-- **Search embeds only the merged record.** While a synopsis or description is still blank, the entity is embedded from its other fields, with no provider text in its place. Once the AI value is merged, the next embed includes it. (ECHO-115)
+- **Search embeds only the merged record.** While a synopsis or description is still blank, the entity is embedded from its other fields, with no provider text in its place. Once the AI value is saved, the entity's `.updated` event brings a new embed that includes it. (ECHO-115)
 - **Checks on the request path are code only.** The filters the model produces are validated against the Qdrant payload schema, mood and atmosphere values must be feel terms, and every work an answer names must be among the search results.
 - **The judge runs offline.** It grades a fixed set of test queries before a prompt or model change ships, and a sample of live queries afterwards, with Pydantic Evals' online evaluation.
 - **A rule-based parser comes first**, behind the same interpreted-query contract, and the model replaces it later without any change to the frontend or GraphQL.
@@ -1550,7 +1566,7 @@ Each kind of search is its own typed gRPC method, such as `DiscoverAnime` and `D
 ## Still Open
 
 - **The production GPU.** Where production vLLM runs, which decides the writer and judge models that quality is measured on, and where the [[#First fill]] runs. The writer candidate is Qwen4-35B-A3B, Apache 2.0, with 3B of its 35B parameters active per token: about 40 GB on the GPU at FP8, with its n-gram table in host memory, so a 48 GB GPU holds it with room for the cache when it is also the judge.
-- **First spike**, a short throwaway run, in steps, each finished before the next starts:
+- **First spike**, a short throwaway run, in steps, each finished before the next starts. (ECHO-156)
   1. **Search and page readers.** The search test in [[#Free search only]], which needs no model or Temporal, so the later steps build on the chosen tools. It runs from the development machine first and again from the production network once that is known.
   2. **One agent branch run on one work under Temporal.** A writer attempt and a judge run as activities; a retry continuing the conversation on an attempt without web tools, which checks that the model's chat template accepts earlier tool calls for tools the request no longer lists, and if it does not, the retry starts a new conversation from the draft, the critique and the page texts; the draft and verdict models built per run and passed as `output_type`; and, with the output tools strict, that vLLM blocks a term not on the list and a reason over its length while generating.
   3. **Measurements of that run.** The run's history size in Temporal, how long an attempt and a judge run take, which sets their timeouts, and how long a conversation the development model allows.

@@ -63,8 +63,8 @@ The Agent Service is a second worker, written in Python with the [Temporal Pytho
 
 - **Task queues:** see [[update_service#Temporal Worker Configuration|Update Service]].
   - `update-service` for workflows and merges, and `agent-service` for the Agent Service's workflows and activities. (ECHO-95)
-  - `agent-model` for the Agent Service's writer attempts and judge runs, whose slots follow the vLLM servers. (ECHO-115)
-  - `agent-search` for the Agent Service's web searches, run as standalone activities, whose rate limit follows what the search engines accept. (ECHO-115)
+  - `agent-model` for the Agent Service's writer attempts and judge runs, whose slots follow the vLLM servers. (ECHO-165)
+  - `agent-search` for the Agent Service's web searches, run as standalone activities, whose rate limit follows what the search engines accept. (ECHO-165)
   - One `provider-<name>` queue per provider. (~~ECHO-113~~)
 - **Scaling:** add worker replicas. Temporal spreads tasks across every worker polling a queue, and the rate limits below stay the same however many workers there are. (ECHO-95)
 
@@ -92,7 +92,7 @@ The Agent Service is a second worker, written in Python with the [Temporal Pytho
 | ~~Namespace~~ | ~~`echora` in production, `echora-dev` in development (ECHO-95)~~ |
 | Retention | 7 days. A week of refreshes is hundreds of thousands of closed workflows, and a longer retention multiplies what the visibility database holds and what its count queries scan; measured at full volume before production. Set on `echora` by the deployed `admin-tools` step; the dev server keeps Temporal's default (P-ECHO-21) |
 | Archival | Disabled; enable for long-term audit if needed |
-| Search attribute | `AgentBranch`, a keyword, created the same way as `RefreshTrigger`, filters the Agent Service's runs by agent branch (ECHO-115) |
+| Search attribute | `AgentBranch`, a keyword, created the same way as `RefreshTrigger`, filters the Agent Service's runs by agent branch (ECHO-165) |
 | ~~Search attribute~~ | ~~`RefreshTrigger`, a keyword, created with `temporal operator search-attribute create --namespace echora --name RefreshTrigger --type Keyword`, and with `--search-attribute RefreshTrigger=Keyword` on the dev server (ECHO-95)~~ |
 
 ---
@@ -126,7 +126,7 @@ matching.numTaskqueueWritePartitions:
     value: 1
 ```
 
-Read and write partitions are set to the same value. On a running server, lowering them changes the write partitions first and the read partitions after, so no task is left on a partition nobody reads. The `update-service` queue keeps the default. The `agent-service`, `agent-model` and `agent-search` queues are pinned to one partition too, since a work a user opens must go ahead of a seed load there, and all three stay far below 400 tasks a second. (ECHO-115)
+Read and write partitions are set to the same value. On a running server, lowering them changes the write partitions first and the read partitions after, so no task is left on a partition nobody reads. The `update-service` queue keeps the default. The `agent-service`, `agent-model` and `agent-search` queues are pinned to one partition too, since a work a user opens must go ahead of a seed load there, and all three stay far below 400 tasks a second. (ECHO-165)
 
 ### Rate limits
 
