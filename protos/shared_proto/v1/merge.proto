@@ -13,6 +13,16 @@ message PageKey {
   string address = 3;
 }
 
+// A provider page with its URL: a provider-reported URL with its slug when one is known,
+// or the provider's canonical page URL otherwise.
+message PageSource {
+  PageKey page_key = 1;
+  string source = 2;
+  // The title the page's provider gives it (a character's name for a character page);
+  // empty when unknown.
+  string title = 3;
+}
+
 // One raw response belonging to a provider page, as received from the provider.
 message PageResponse {
   string request_name = 1;
@@ -37,6 +47,13 @@ message FieldCorrection {
   google.protobuf.Timestamp approved_at = 4;
 }
 
+// AI-written text for one field, passed into a merge.
+message GeneratedText {
+  string field_path = 1;
+  string text = 2;
+  google.protobuf.Timestamp written_at = 3;
+}
+
 // One provider's own claim that the work relates to a target page.
 message RelationClaim {
   string provider = 1;
@@ -59,6 +76,8 @@ message EpisodeReference {
   string episode_id = 1;
   int32 episode_number = 2;
   string title = 3;
-  repeated PageKey page_keys = 4;
+  // The episode's provider pages, each with the URL the work's episode list links it by;
+  // empty for a known episode's page whose URL is not stored.
+  repeated PageSource page_sources = 4;
   repeated EpisodeListEntry list_entries = 5;
 }

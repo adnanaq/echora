@@ -7,12 +7,16 @@ artifact output locations, and configures the cache the pipeline uses.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from common.config import EnrichmentConfig, Settings
 from http_cache import HTTPCacheManager, configure_cache
 
 from .seed_cleaning_runner import SeedCleaningRunner
+
+if TYPE_CHECKING:
+    from enrichment.sources.base.page_fetcher import PageFetcher
 
 
 @dataclass(slots=True)
@@ -23,6 +27,7 @@ class EnrichmentRuntime:
     output_dir: str
     enrichment: EnrichmentConfig
     cache: HTTPCacheManager
+    page_fetchers: dict[str, PageFetcher] = field(default_factory=dict)
     seed_cleaning_runner: SeedCleaningRunner | None = None
 
 
@@ -35,6 +40,8 @@ async def build_runtime(settings: Settings) -> EnrichmentRuntime:
     Returns:
         Runtime values used by route handlers.
     """
+    from .routes.fetch_page import build_page_fetchers
+
     enrichment = settings.enrichment
     cache = configure_cache(settings.cache, settings.redis)
     agent_host = (
@@ -43,7 +50,7 @@ async def build_runtime(settings: Settings) -> EnrichmentRuntime:
         else settings.service.agent_service_host
     )
     agent_service_address = f"{agent_host}:{settings.service.agent_service_port}"
-    return EnrichmentRuntime(
+    runtime = EnrichmentRuntime(
         default_file_path=settings.service.enrichment_default_file_path,
         output_dir=settings.service.enrichment_output_dir,
         enrichment=enrichment,
@@ -54,3 +61,5 @@ async def build_runtime(settings: Settings) -> EnrichmentRuntime:
             agent_service_address=agent_service_address,
         ),
     )
+    runtime.page_fetchers = build_page_fetchers(runtime)
+    return runtime

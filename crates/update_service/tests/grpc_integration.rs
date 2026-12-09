@@ -1,0 +1,713 @@
+//! Integration tests for `GrpcCatalogueAdapter`, `build_*_client`, and `TemporalWorkflowStarter`.
+
+#![expect(
+    clippy::too_many_lines,
+    reason = "integration test covers full gRPC roundtrip assertions"
+)]
+
+mod support;
+
+use std::error::Error as _;
+use std::num::NonZeroU32;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use anyhow::Context as _;
+use echora_domain::{EntityType, PageKey, Provider};
+use echora_protos::postgres_service_proto::v1::EntityPage;
+use echora_protos::shared_proto::v1::{EntityType as ProtoEntityType, PageKey as ProtoPageKey};
+use futures::future::BoxFuture;
+use support::{MockCatalogueState, start_configurable_mock_grpc_server};
+use temporal_workflows::testing::start_local_environment;
+use temporal_workflows::{
+    CatalogueDataPort, CharacterFetchTarget, DEFAULT_ANIDB_DAILY_BUDGET, EntityPages,
+    FetchRequestedUpdate, MergeAttemptOutcome, MergeEntityOutput, PortError,
+    RefreshCharacterWorkflow, RefreshEpisodeWorkflow, RefreshOutcome, RefreshPageOutput,
+    RefreshSettings, RefreshTrigger, StartEntityWorkflowsInput, UpdateServicePorts,
+    UpdateServiceWorkerConfig, WorkerQueueSpec, WorkflowStarterPort, WriteSynopsisWorkflow,
+    build_refresh_character_workflow_id, build_refresh_episode_workflow_id,
+    build_update_service_worker_options, build_write_synopsis_workflow_id,
+};
+use temporalio_client::errors::{
+    WorkflowStartError, WorkflowUpdateError, WorkflowUpdateWithStartError,
+};
+use temporalio_client::{WorkflowDescribeOptions, WorkflowHandle};
+use temporalio_common::data_converters::PayloadConversionError;
+use temporalio_common::protos::temporal::api::failure::v1::Failure;
+use temporalio_common::worker::WorkerDeploymentVersion;
+use temporalio_sdk::Worker;
+use temporalio_sdk::runtime::{Runtime, RuntimeOptions};
+use tokio::sync::Notify;
+use tonic::metadata::MetadataValue;
+use tonic::transport::Channel;
+use tonic::{Code, Status};
+use update_service::{
+    FETCH_ERROR_METADATA_KEY, FETCH_ERROR_PROVIDER_BLOCKED, GrpcCatalogueAdapter,
+    TemporalWorkflowStarter, build_enrichment_client, build_postgres_client, map_grpc_status,
+    map_workflow_start_error, map_workflow_update_with_start_error,
+};
+use uuid::Uuid;
+
+#[test]
+fn map_grpc_status_classifies_permanent_blocked_and_transient_codes_and_keeps_source() {
+    for code in [
+        Code::InvalidArgument,
+        Code::NotFound,
+        Code::PermissionDenied,
+        Code::ResourceExhausted,
+        Code::FailedPrecondition,
+        Code::Unimplemented,
+    ] {
+        let err = map_grpc_status(Status::new(code, "permanent"));
+        assert!(err.is_non_retryable(), "{code:?} must be non-retryable");
+        let source = err
+            .source()
+            .and_then(|src| src.downcast_ref::<Status>())
+            .expect("PortError must retain tonic::Status source");
+        assert_eq!(source.code(), code);
+    }
+
+    for code in [Code::Unavailable, Code::DeadlineExceeded, Code::Internal] {
+        let err = map_grpc_status(Status::new(code, "transient"));
+        assert!(err.is_retryable(), "{code:?} must be retryable");
+        let source = err
+            .source()
+            .and_then(|src| src.downcast_ref::<Status>())
+            .expect("PortError must retain tonic::Status source");
+        assert_eq!(source.code(), code);
+    }
+
+    let mut blocked_status = Status::unavailable("HTTP 423");
+    blocked_status.metadata_mut().insert(
+        FETCH_ERROR_METADATA_KEY,
+        MetadataValue::from_static(FETCH_ERROR_PROVIDER_BLOCKED),
+    );
+    let blocked_err = map_grpc_status(blocked_status);
+    assert!(blocked_err.is_provider_blocked());
+    assert!(blocked_err.source().is_some());
+}
+
+#[tokio::test]
+async fn grpc_catalogue_adapter_covers_happy_blocked_transient_aborted_and_page_sources()
+-> anyhow::Result<()> {
+    let created_ep_id = Uuid::now_v7();
+    let updated_ep_id = Uuid::now_v7();
+    let state = Arc::new(Mutex::new(MockCatalogueState {
+        pages: vec![
+            EntityPage {
+                page_key: Some(ProtoPageKey {
+                    provider: "mal".to_owned(),
+                    entity_type: ProtoEntityType::Anime as i32,
+                    address: "1".to_owned(),
+                }),
+                is_partial_source: false,
+                fetched_at: None,
+                is_dead: false,
+                fetch_failed_at: None,
+                fetch_failures: 0,
+            },
+            EntityPage {
+                page_key: Some(ProtoPageKey {
+                    provider: "kitsu".to_owned(),
+                    entity_type: ProtoEntityType::Episode as i32,
+                    address: "e1".to_owned(),
+                }),
+                is_partial_source: false,
+                fetched_at: None,
+                is_dead: false,
+                fetch_failed_at: None,
+                fetch_failures: 0,
+            },
+            EntityPage {
+                page_key: Some(ProtoPageKey {
+                    provider: "anilist".to_owned(),
+                    entity_type: ProtoEntityType::Character as i32,
+                    address: "3".to_owned(),
+                }),
+                is_partial_source: true,
+                fetched_at: None,
+                is_dead: false,
+                fetch_failed_at: None,
+                fetch_failures: 0,
+            },
+        ],
+        merge_version: Some(3),
+        created_episode_ids: vec![created_ep_id],
+        updated_episode_ids: vec![updated_ep_id],
+        ..MockCatalogueState::default()
+    }));
+
+    let endpoint = start_configurable_mock_grpc_server(state.clone()).await?;
+    let pg_channel = Channel::from_shared(endpoint.clone())?.connect().await?;
+    let enr_channel = Channel::from_shared(endpoint)?.connect().await?;
+
+    let adapter = GrpcCatalogueAdapter::new(
+        build_postgres_client(pg_channel),
+        build_enrichment_client(enr_channel),
+    );
+    let anime_id = Uuid::now_v7();
+    let episode_id = Uuid::now_v7();
+    let character_id = Uuid::now_v7();
+
+    for (entity_type, entity_id) in [
+        (EntityType::Anime, anime_id),
+        (EntityType::Episode, episode_id),
+        (EntityType::Character, character_id),
+    ] {
+        let listed = adapter.list_entity_pages(entity_type, entity_id).await?;
+        assert_eq!(listed.pages.len(), 3);
+        assert_eq!(listed.entity_merge_version, Some(3));
+    }
+    assert!(format!("{adapter:?}").contains("GrpcCatalogueAdapter"));
+
+    state.lock().expect("lock").invalid_page_provider = true;
+    let invalid_err = adapter
+        .list_entity_pages(EntityType::Anime, anime_id)
+        .await
+        .expect_err("unknown provider must fail non-retryably");
+    assert!(invalid_err.is_non_retryable());
+    state.lock().expect("lock").invalid_page_provider = false;
+
+    state.lock().expect("lock").invalid_page_entity_type = true;
+    let bad_entity_err = adapter
+        .list_entity_pages(EntityType::Anime, anime_id)
+        .await
+        .expect_err("unspecified entity_type must fail non-retryably");
+    assert!(bad_entity_err.is_non_retryable());
+    state.lock().expect("lock").invalid_page_entity_type = false;
+
+    state.lock().expect("lock").missing_page_key = true;
+    let missing_key_err = adapter
+        .list_entity_pages(EntityType::Anime, anime_id)
+        .await
+        .expect_err("missing page_key must fail non-retryably");
+    assert!(missing_key_err.is_non_retryable());
+    state.lock().expect("lock").missing_page_key = false;
+
+    let page_key = PageKey::new(Provider::Mal, EntityType::Anime, "1").expect("valid page key");
+    let refreshed = adapter
+        .fetch_and_store_page(page_key.clone(), Duration::from_secs(3600))
+        .await?;
+    assert!(refreshed.has_changed);
+    assert!(!refreshed.has_failed);
+    assert!(refreshed.has_stored_responses);
+    assert!(adapter.max_message_bytes_seen() > 0);
+
+    let clamped_duration_refresh = adapter
+        .fetch_and_store_page(page_key.clone(), Duration::MAX)
+        .await?;
+    assert!(clamped_duration_refresh.has_stored_responses);
+
+    state.lock().expect("lock").fail_fetch_page_transient = true;
+    let transient_err = adapter
+        .fetch_and_store_page(page_key.clone(), Duration::from_secs(3600))
+        .await
+        .expect_err("transient error must propagate for Temporal retries");
+    assert!(transient_err.is_retryable());
+    state.lock().expect("lock").fail_fetch_page_transient = false;
+
+    state.lock().expect("lock").fail_fetch_page_blocked = true;
+    let blocked_err = adapter
+        .fetch_and_store_page(page_key.clone(), Duration::from_secs(3600))
+        .await
+        .expect_err("blocked error must surface as provider_blocked");
+    assert!(blocked_err.is_provider_blocked());
+    state.lock().expect("lock").fail_fetch_page_blocked = false;
+
+    let failed_at = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    for (entity_type, address) in [
+        (EntityType::Anime, "1"),
+        (EntityType::Episode, "1:1"),
+        (EntityType::Character, "1"),
+    ] {
+        adapter
+            .record_page_failure(
+                PageKey::new(Provider::Mal, entity_type, address).expect("valid page key"),
+                failed_at,
+            )
+            .await?;
+    }
+    {
+        let guard = state.lock().expect("lock");
+        let last_stored = guard.stored_pages.last().expect("recorded failure page");
+        assert_eq!(last_stored.responses.len(), 0);
+        assert!(!last_stored.is_not_found);
+        assert_eq!(
+            last_stored.fetched_at.as_ref().map(|ts| ts.seconds),
+            Some(1_700_000_000)
+        );
+    }
+
+    let saved = adapter
+        .merge_entity_attempt(EntityType::Anime, anime_id, 2)
+        .await?;
+    match saved {
+        MergeAttemptOutcome::Saved(output) => {
+            assert!(output.has_changed);
+            assert!(!output.has_changed_synopses);
+            assert_eq!(output.created_episode_ids, vec![created_ep_id]);
+            assert_eq!(output.updated_episode_ids, vec![updated_ep_id]);
+        }
+        MergeAttemptOutcome::VersionConflict(msg) => panic!("unexpected conflict: {msg}"),
+    }
+    let episode_saved = adapter
+        .merge_entity_attempt(EntityType::Episode, episode_id, 2)
+        .await?;
+    assert!(matches!(
+        episode_saved,
+        MergeAttemptOutcome::Saved(out) if out.has_changed
+    ));
+    let character_saved = adapter
+        .merge_entity_attempt(EntityType::Character, character_id, 2)
+        .await?;
+    assert!(matches!(
+        character_saved,
+        MergeAttemptOutcome::Saved(out) if out.has_changed
+    ));
+    {
+        let guard = state.lock().expect("lock");
+        assert_eq!(guard.saved_page_sources.len(), 1);
+        assert_eq!(guard.saved_episode_page_sources.len(), 1);
+        assert_eq!(guard.saved_character_page_sources.len(), 1);
+        assert_eq!(guard.merged_episode_numbers, vec![5]);
+        assert_eq!(guard.saved_merge_versions, vec![2, 2, 2]);
+    }
+
+    state.lock().expect("lock").invalid_created_episode_id = true;
+    let bad_episode_uuid = adapter
+        .merge_entity_attempt(EntityType::Anime, anime_id, 2)
+        .await
+        .expect_err("corrupt episode UUID from SaveAnime must fail non-retryably");
+    assert!(bad_episode_uuid.is_non_retryable());
+    state.lock().expect("lock").invalid_created_episode_id = false;
+
+    state.lock().expect("lock").aborted_save = true;
+    for (entity_type, entity_id) in [
+        (EntityType::Anime, anime_id),
+        (EntityType::Episode, episode_id),
+        (EntityType::Character, character_id),
+    ] {
+        let conflicted = adapter
+            .merge_entity_attempt(entity_type, entity_id, 2)
+            .await?;
+        assert!(matches!(
+            conflicted,
+            MergeAttemptOutcome::VersionConflict(_)
+        ));
+    }
+    state.lock().expect("lock").aborted_save = false;
+
+    state.lock().expect("lock").fail_save_invalid = true;
+    for (entity_type, entity_id) in [
+        (EntityType::Anime, anime_id),
+        (EntityType::Episode, episode_id),
+        (EntityType::Character, character_id),
+    ] {
+        let invalid_save = adapter
+            .merge_entity_attempt(entity_type, entity_id, 0)
+            .await
+            .expect_err("invalid save must fail non-retryably");
+        assert!(invalid_save.is_non_retryable());
+    }
+    state.lock().expect("lock").fail_save_invalid = false;
+
+    for (entity_type, entity_id, outcome) in [
+        (EntityType::Anime, anime_id, RefreshOutcome::Succeeded),
+        (EntityType::Episode, episode_id, RefreshOutcome::PagesFailed),
+        (EntityType::Character, character_id, RefreshOutcome::Failed),
+    ] {
+        adapter
+            .record_refresh(entity_type, entity_id, outcome, 7)
+            .await?;
+    }
+    assert_eq!(state.lock().expect("lock").recorded.len(), 3);
+
+    state.lock().expect("lock").empty_fetch_page = true;
+    let missing_page_err = adapter
+        .fetch_and_store_page(page_key.clone(), Duration::ZERO)
+        .await
+        .expect_err("missing page must fail non-retryably");
+    assert!(missing_page_err.is_non_retryable());
+    state.lock().expect("lock").empty_fetch_page = false;
+
+    state.lock().expect("lock").fail_enrichment_invalid = true;
+    for (entity_type, entity_id) in [
+        (EntityType::Anime, anime_id),
+        (EntityType::Episode, episode_id),
+        (EntityType::Character, character_id),
+    ] {
+        let bad_merge_err = adapter
+            .merge_entity_attempt(entity_type, entity_id, 1)
+            .await
+            .expect_err("invalid_argument merge must fail non-retryably");
+        assert!(bad_merge_err.is_non_retryable());
+    }
+    state.lock().expect("lock").fail_enrichment_invalid = false;
+
+    state.lock().expect("lock").fail_postgres_not_found = true;
+    assert!(
+        adapter
+            .list_entity_pages(EntityType::Anime, anime_id)
+            .await
+            .is_err()
+    );
+    assert!(
+        adapter
+            .record_page_failure(page_key, failed_at)
+            .await
+            .is_err()
+    );
+    for (entity_type, entity_id) in [
+        (EntityType::Anime, anime_id),
+        (EntityType::Episode, episode_id),
+        (EntityType::Character, character_id),
+    ] {
+        assert!(
+            adapter
+                .merge_entity_attempt(entity_type, entity_id, 1)
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        adapter
+            .record_refresh(EntityType::Anime, anime_id, RefreshOutcome::Succeeded, 7)
+            .await
+            .is_err()
+    );
+
+    Ok(())
+}
+
+#[test]
+fn map_workflow_start_and_update_errors_classify_permanent_and_transient_variants() {
+    let payload_err = map_workflow_start_error(WorkflowStartError::PayloadConversion(
+        PayloadConversionError::EncodingError("bad payload".into()),
+    ));
+    assert!(payload_err.is_non_retryable());
+    assert!(payload_err.source().is_some());
+
+    let already_started = map_workflow_start_error(WorkflowStartError::AlreadyStarted {
+        run_id: Some("run-1".to_owned()),
+        source: Status::already_exists("exists"),
+    });
+    assert!(already_started.is_non_retryable());
+
+    let permanent_rpc =
+        map_workflow_start_error(WorkflowStartError::Rpc(Status::invalid_argument("bad")));
+    assert!(permanent_rpc.is_non_retryable());
+
+    let transient_rpc =
+        map_workflow_start_error(WorkflowStartError::Rpc(Status::unavailable("down")));
+    assert!(transient_rpc.is_retryable());
+
+    let update_start_err =
+        map_workflow_update_with_start_error(WorkflowUpdateWithStartError::Start(
+            WorkflowStartError::Rpc(Status::failed_precondition("missing search attribute")),
+        ));
+    assert!(update_start_err.is_non_retryable());
+
+    let update_payload_err =
+        map_workflow_update_with_start_error(WorkflowUpdateWithStartError::PayloadConversion(
+            PayloadConversionError::EncodingError("bad update".into()),
+        ));
+    assert!(update_payload_err.is_non_retryable());
+
+    let update_rejected = map_workflow_update_with_start_error(
+        WorkflowUpdateWithStartError::Update(WorkflowUpdateError::Failed(Box::new(Failure {
+            message: "priority out of range".to_owned(),
+            ..Failure::default()
+        }))),
+    );
+    assert!(update_rejected.is_non_retryable());
+
+    let update_not_found =
+        map_workflow_update_with_start_error(WorkflowUpdateWithStartError::Update(
+            WorkflowUpdateError::NotFound(Status::not_found("missing workflow")),
+        ));
+    assert!(update_not_found.is_non_retryable());
+
+    let update_transient = map_workflow_update_with_start_error(
+        WorkflowUpdateWithStartError::Update(WorkflowUpdateError::Rpc(Status::unavailable("busy"))),
+    );
+    assert!(update_transient.is_retryable());
+
+    let update_rpc_transient = map_workflow_update_with_start_error(
+        WorkflowUpdateWithStartError::Rpc(Status::deadline_exceeded("timeout")),
+    );
+    assert!(update_rpc_transient.is_retryable());
+
+    let update_inner_payload = map_workflow_update_with_start_error(
+        WorkflowUpdateWithStartError::Update(WorkflowUpdateError::PayloadConversion(
+            PayloadConversionError::EncodingError("bad".into()),
+        )),
+    );
+    assert!(update_inner_payload.is_non_retryable());
+
+    let update_other = map_workflow_update_with_start_error(WorkflowUpdateWithStartError::Other(
+        Box::new(std::io::Error::other("other")),
+    ));
+    assert!(update_other.is_retryable());
+
+    let update_inner_other =
+        map_workflow_update_with_start_error(WorkflowUpdateWithStartError::Update(
+            WorkflowUpdateError::Other(Box::new(std::io::Error::other("inner"))),
+        ));
+    assert!(update_inner_other.is_retryable());
+}
+
+/// Minimal `CatalogueDataPort` that pauses `list_entity_pages` until `release` is notified.
+struct HoldingCataloguePort {
+    release: Arc<Notify>,
+}
+
+impl CatalogueDataPort for HoldingCataloguePort {
+    fn list_entity_pages(
+        &self,
+        _entity_type: EntityType,
+        _entity_id: Uuid,
+    ) -> BoxFuture<'_, Result<EntityPages, PortError>> {
+        let release = self.release.clone();
+        Box::pin(async move {
+            release.notified().await;
+            Ok(EntityPages {
+                pages: Vec::new(),
+                entity_merge_version: Some(1),
+            })
+        })
+    }
+
+    fn fetch_and_store_page(
+        &self,
+        page_key: PageKey,
+        _max_age: Duration,
+    ) -> BoxFuture<'_, Result<RefreshPageOutput, PortError>> {
+        Box::pin(async move {
+            Ok(RefreshPageOutput {
+                page_key,
+                has_changed: false,
+                has_failed: false,
+                has_stored_responses: true,
+            })
+        })
+    }
+
+    fn record_page_failure(
+        &self,
+        _page_key: PageKey,
+        _failed_at: SystemTime,
+    ) -> BoxFuture<'_, Result<(), PortError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn merge_entity_attempt(
+        &self,
+        _entity_type: EntityType,
+        _entity_id: Uuid,
+        _merge_version: i32,
+    ) -> BoxFuture<'_, Result<MergeAttemptOutcome, PortError>> {
+        Box::pin(async { Ok(MergeAttemptOutcome::Saved(MergeEntityOutput::default())) })
+    }
+
+    fn record_refresh(
+        &self,
+        _entity_type: EntityType,
+        _entity_id: Uuid,
+        _outcome: RefreshOutcome,
+        _refresh_after_days: i64,
+    ) -> BoxFuture<'_, Result<(), PortError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+async fn fetch_run_id<W: temporalio_common::HasWorkflowDefinition>(
+    handle: &WorkflowHandle<temporalio_client::Client, W>,
+) -> anyhow::Result<String> {
+    let desc = handle.describe(WorkflowDescribeOptions::default()).await?;
+    let run_id = desc
+        .raw_description
+        .workflow_execution_info
+        .and_then(|info| info.execution)
+        .map(|exec| exec.run_id)
+        .context("described workflow must have run_id")?;
+    Ok(run_id)
+}
+
+#[tokio::test]
+async fn grpc_catalogue_adapter_routes_split_fetch_and_merge_endpoints() -> anyhow::Result<()> {
+    let postgres_state = Arc::new(Mutex::new(MockCatalogueState::default()));
+    let fetch_state = Arc::new(Mutex::new(MockCatalogueState::default()));
+    let merge_state = Arc::new(Mutex::new(MockCatalogueState::default()));
+
+    let postgres_url = start_configurable_mock_grpc_server(postgres_state.clone()).await?;
+    let fetch_url = start_configurable_mock_grpc_server(fetch_state.clone()).await?;
+    let merge_url = start_configurable_mock_grpc_server(merge_state.clone()).await?;
+
+    let adapter = GrpcCatalogueAdapter::with_split_enrichment(
+        build_postgres_client(Channel::from_shared(postgres_url)?.connect().await?),
+        build_enrichment_client(Channel::from_shared(fetch_url)?.connect().await?),
+        build_enrichment_client(Channel::from_shared(merge_url)?.connect().await?),
+    );
+
+    let page_key = PageKey::new(Provider::Mal, EntityType::Anime, "1").expect("valid key");
+    let page_output = adapter
+        .fetch_and_store_page(page_key, Duration::ZERO)
+        .await?;
+    assert!(page_output.has_changed);
+
+    for entity_type in [
+        EntityType::Anime,
+        EntityType::Episode,
+        EntityType::Character,
+    ] {
+        let merge_outcome = adapter
+            .merge_entity_attempt(entity_type, Uuid::now_v7(), 1)
+            .await?;
+        assert!(matches!(merge_outcome, MergeAttemptOutcome::Saved(_)));
+    }
+
+    let fetch_guard = fetch_state.lock().expect("lock fetch state");
+    assert_eq!(fetch_guard.fetch_page_calls, 1);
+    assert_eq!(fetch_guard.merge_calls, 0);
+    drop(fetch_guard);
+
+    let merge_guard = merge_state.lock().expect("lock merge state");
+    assert_eq!(merge_guard.fetch_page_calls, 0);
+    assert_eq!(merge_guard.merge_calls, 3);
+    drop(merge_guard);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn temporal_workflow_starter_starts_and_deduplicates_downstream_workflows()
+-> anyhow::Result<()> {
+    let environment = start_local_environment(None).await?;
+    let client = environment.client().clone();
+    let release = Arc::new(Notify::new());
+    let runtime = Runtime::from_current_tokio(RuntimeOptions::default())?;
+    let ports = UpdateServicePorts::new(
+        HoldingCataloguePort {
+            release: release.clone(),
+        },
+        TemporalWorkflowStarter::new(client.clone()),
+    );
+    let worker_config = UpdateServiceWorkerConfig {
+        deployment_version: WorkerDeploymentVersion::builder()
+            .deployment_name("update-service".to_owned())
+            .build_id("test-starter".to_owned())
+            .build(),
+        versioning_behavior: None,
+        graceful_shutdown_period: None,
+        ports,
+        refresh_settings: RefreshSettings::default(),
+        anidb_daily_budget: DEFAULT_ANIDB_DAILY_BUDGET,
+    };
+    let mut worker = Worker::new(
+        &runtime,
+        client.clone(),
+        build_update_service_worker_options(WorkerQueueSpec::UpdateService, &worker_config)?,
+    )?;
+    let shutdown = worker.shutdown_handle();
+    let starter = TemporalWorkflowStarter::new(client.clone());
+    assert!(format!("{starter:?}").contains("TemporalWorkflowStarter"));
+    let anime_id = Uuid::now_v7();
+    let ep_created = Uuid::now_v7();
+    let ep_overlap = Uuid::now_v7();
+    let ep_updated = Uuid::now_v7();
+    let ch_created = Uuid::now_v7();
+    let ch_fetch = Uuid::now_v7();
+
+    let (worker_res, test_res): (_, anyhow::Result<()>) = tokio::join!(worker.run(), async {
+        let input = StartEntityWorkflowsInput {
+            synopsis_anime_id: Some(anime_id),
+            // Intentionally includes duplicate and overlapping IDs to verify deduplication.
+            created_episode_ids: vec![ep_created, ep_created, ep_overlap],
+            updated_episode_ids: vec![ep_overlap, ep_updated],
+            character_ids: vec![ch_created, ch_created, ch_fetch],
+            character_fetch_requests: vec![
+                CharacterFetchTarget {
+                    character_id: ch_fetch,
+                    fetch: FetchRequestedUpdate {
+                        providers: vec![Provider::AniList],
+                        max_age: Duration::from_secs(60),
+                        priority: NonZeroU32::new(3),
+                    },
+                },
+                CharacterFetchTarget {
+                    character_id: ch_fetch,
+                    fetch: FetchRequestedUpdate {
+                        providers: vec![Provider::Kitsu, Provider::AniList],
+                        max_age: Duration::ZERO,
+                        priority: NonZeroU32::new(2),
+                    },
+                },
+            ],
+            trigger: RefreshTrigger::Fanout,
+            priority: None,
+        };
+        // 1 synopsis + 3 unique episodes + 1 plain character + 1 fetched character = 6 actions.
+        let started_count = starter.start_entity_workflows(input.clone()).await?;
+        assert_eq!(started_count, 6);
+
+        let ep_handle = client.get_workflow_handle::<RefreshEpisodeWorkflow>(
+            build_refresh_episode_workflow_id(ep_created),
+        );
+        let ch_handle = client.get_workflow_handle::<RefreshCharacterWorkflow>(
+            build_refresh_character_workflow_id(ch_fetch),
+        );
+        let syn_handle = client.get_workflow_handle::<WriteSynopsisWorkflow>(
+            build_write_synopsis_workflow_id(anime_id),
+        );
+        let ep_run_before = fetch_run_id(&ep_handle).await?;
+        let ch_run_before = fetch_run_id(&ch_handle).await?;
+        let syn_run_before = fetch_run_id(&syn_handle).await?;
+
+        let deduplicated_count = starter.start_entity_workflows(input).await?;
+        assert_eq!(deduplicated_count, 6);
+
+        assert_eq!(fetch_run_id(&ep_handle).await?, ep_run_before);
+        assert_eq!(fetch_run_id(&ch_handle).await?, ch_run_before);
+        assert_eq!(fetch_run_id(&syn_handle).await?, syn_run_before);
+
+        // Invalid update priority (> 5) must be rejected non-retryably by #[update_validator].
+        let rejected_err = starter
+            .start_entity_workflows(StartEntityWorkflowsInput {
+                character_fetch_requests: vec![CharacterFetchTarget {
+                    character_id: ch_fetch,
+                    fetch: FetchRequestedUpdate {
+                        providers: Vec::new(),
+                        max_age: Duration::ZERO,
+                        priority: NonZeroU32::new(9),
+                    },
+                }],
+                ..StartEntityWorkflowsInput::default()
+            })
+            .await
+            .expect_err("priority > 5 update must be rejected");
+        assert!(rejected_err.is_non_retryable());
+
+        let empty_count = starter
+            .start_entity_workflows(StartEntityWorkflowsInput::default())
+            .await?;
+        assert_eq!(empty_count, 0);
+
+        release.notify_waiters();
+        shutdown();
+        Ok(())
+    });
+    worker_res?;
+    test_res?;
+    environment.shutdown().await?;
+
+    let stopped_err = starter
+        .start_entity_workflows(StartEntityWorkflowsInput {
+            created_episode_ids: vec![Uuid::now_v7()],
+            ..StartEntityWorkflowsInput::default()
+        })
+        .await
+        .expect_err("starting workflow after server shutdown must fail retryably");
+    assert!(stopped_err.is_retryable());
+    assert!(stopped_err.source().is_some());
+    Ok(())
+}

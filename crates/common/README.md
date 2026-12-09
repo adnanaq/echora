@@ -13,6 +13,8 @@ Shared settings, error type and telemetry setup for Echora's Rust services. Only
 | `LOG_LEVEL` | `INFO` | One of `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` |
 | `POSTGRES_SERVICE_HOST` | `0.0.0.0` | IP address the PostgreSQL Service listens on; IPv6 may be bracketed |
 | `POSTGRES_SERVICE_PORT` | `8004` | Port the PostgreSQL Service listens on, 1 to 65535 |
+| `NATS_URL` | `nats://localhost:4222` | NATS server carrying the catalogue and notification events; a blank value is refused, and the NATS client checks the rest when it connects |
+| `NATS_STREAM_REPLICAS` | `1` | Copies JetStream keeps of each event stream; a single server accepts only 1, and the production cluster uses 3. Read as a whole number here; `event_bus::StreamReplicas` refuses a count outside 1 to 5 |
 | `OTEL_ENABLED` | `true` | Turns OpenTelemetry export on or off as a whole |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | `http://localhost:4317` | OTLP gRPC collector address |
 | `OTEL_ENABLE_LOGGING` | `true` | Writes JSON log lines to standard output |
@@ -39,7 +41,7 @@ Booleans accept `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `off`, in any c
 
 - `src/config.rs` reads and checks the settings.
 - `src/error.rs` holds the error type.
-- `src/telemetry.rs` sets up logging, tracing and metrics.
+- `src/telemetry.rs` sets up logging, tracing and metrics. Its log filter keeps the `async_nats` target at `WARN` or quieter, since `event_bus` logs connection changes itself.
 - `tests/telemetry.rs` installs the global subscriber, which a process can do only once, so it runs as its own test binary.
 
 ## Commands

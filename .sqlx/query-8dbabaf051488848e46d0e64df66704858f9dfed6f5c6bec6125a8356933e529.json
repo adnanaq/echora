@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        DELETE FROM graph_edge\n        WHERE (from_id = ANY($1) AND from_node_type = 'character' AND edge_type = 'APPEARS_IN')\n           OR (to_id = ANY($1) AND to_node_type = 'character' AND edge_type = 'FEATURES')\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "8dbabaf051488848e46d0e64df66704858f9dfed6f5c6bec6125a8356933e529"
+}

@@ -5,6 +5,7 @@ Pure value normalization functions. No I/O, no side effects.
 Maps validated Kitsu models to canonical Anime / Character / Episode field dicts.
 """
 
+from collections.abc import Sequence
 from typing import Any
 
 from common.models.anime import (
@@ -21,6 +22,7 @@ from common.models.anime import (
     ExternalLink,
     Ography,
     Statistics,
+    ThemeEntry,
     TrailerEntry,
     VoiceActor,
 )
@@ -31,13 +33,23 @@ from common.utils.datetime_utils import (
 )
 from enrichment.sources.base.companies import companies_from_roles
 from enrichment.sources.base.external_links import page_link
+from enrichment.sources.base.page_fetcher import (
+    collect_paginated_responses,
+    index_responses_by_name,
+    parse_json_response,
+    require_json_object,
+)
 from enrichment.sources.kitsu.kitsu_models import (
     KitsuAnime,
+    KitsuCategory,
     KitsuEpisode,
+    KitsuGenre,
     KitsuMapping,
     KitsuMediaCharacter,
+    KitsuProduction,
 )
 from enrichment.utils.text_utils import normalize_score
+from shared_proto.v1.merge_pb2 import PageResponse
 
 
 def _kitsu_page(media_type: str, kitsu_id: str) -> str:
@@ -289,8 +301,8 @@ def episode_from_kitsu(
     Args:
         ep: Validated Kitsu episode model.
         anime_slug: Kitsu anime slug (e.g. ``"DAN-DA-DAN"``). When provided, the
-            source URL is ``https://kitsu.app/anime/{slug}/episodes/{number}``.
-            Falls back to the numeric episode ID URL when omitted.
+            source URL is ``https://kitsu.app/anime/{slug}/episodes/{number}``;
+            without it the episode has no source URL.
 
     Returns:
         Dict of canonical field name → normalized value.
@@ -326,4 +338,298 @@ def episode_from_kitsu(
         ),
         sources=[source] if source else [],
     )
-    return result.model_dump(mode="json", exclude_none=True)
+    return result.model_dump(mode="json", exclude_none=True, exclude_unset=True)
+
+
+def _extract_kitsu_productions(
+    pages: Sequence[dict[str, Any]],
+) -> list[KitsuProduction]:
+    """Assemble deduplicated KitsuProduction entries from paginated JSON:API payloads.
+
+    Args:
+        pages: Decoded JSON:API payloads from ``productions_page_*`` responses.
+
+    Returns:
+        List of deduplicated KitsuProduction entries.
+    """
+    credited: dict[tuple[str | None, str | None], KitsuProduction] = {}
+    for page in pages:
+        company_names = {
+            company["id"]: (company.get("attributes") or {}).get("name")
+            for company in page.get("included", [])
+            if company.get("type") == "producers"
+        }
+        for join_row in page.get("data", []):
+            company_id = (
+                (join_row.get("relationships") or {})
+                .get("producer", {})
+                .get("data", {})
+                .get("id")
+            )
+            name = company_names.get(company_id)
+            if not name:
+                continue
+            role = (join_row.get("attributes") or {}).get("role")
+            credited.setdefault(
+                (company_id, role),
+                KitsuProduction(name=name, role=role, company_id=company_id),
+            )
+    return list(credited.values())
+
+
+def map_kitsu_anime_responses(
+    responses: Sequence[PageResponse],
+) -> dict[str, Any]:
+    """Map stored Kitsu anime page responses into a canonical Anime dict.
+
+    Args:
+        responses: Stored PageResponse sequence containing a ``main`` response.
+
+    Returns:
+        Dict of canonical Anime field values.
+
+    Raises:
+        ValueError: If the ``main`` response or its ``data`` resource is missing.
+    """
+    by_name = index_responses_by_name(responses)
+    main_response = by_name.get("main")
+    if main_response is None:
+        error_message = "Kitsu anime responses missing required 'main' response"
+        raise ValueError(error_message)
+    main_payload = parse_json_response(main_response)
+    anime_resource = main_payload.get("data")
+    if not isinstance(anime_resource, dict):
+        error_message = "Kitsu 'main' response missing 'data' object"
+        raise TypeError(error_message)
+
+    anime_model = KitsuAnime.model_validate(anime_resource)
+    anime_model.genres = [
+        name
+        for page in collect_paginated_responses(responses, "genres_page_")
+        for genre in page.get("data", [])
+        if (name := KitsuGenre.model_validate(genre).attributes.name) is not None
+    ]
+    anime_model.themes = [
+        ThemeEntry(
+            name=category.attributes.title,
+            description=category.attributes.description or None,
+        )
+        for page in collect_paginated_responses(responses, "categories_page_")
+        for category in map(KitsuCategory.model_validate, page.get("data", []))
+        if category.attributes.title
+    ]
+    anime_model.companies = _extract_kitsu_productions(
+        collect_paginated_responses(responses, "productions_page_")
+    )
+    anime_model.mappings = [
+        KitsuMapping.model_validate(mapping)
+        for page in collect_paginated_responses(responses, "mappings_page_")
+        for mapping in page.get("data", [])
+    ]
+    return anime_from_kitsu(anime_model)
+
+
+def map_kitsu_anime_episode_responses(
+    responses: Sequence[PageResponse],
+) -> list[tuple[str, dict[str, Any]]]:
+    """Map stored Kitsu anime episode responses into Kitsu IDs and Episode dicts.
+
+    A Kitsu episode page is named by its Kitsu episode ID, which its URL does not
+    hold, so each listed episode comes with that ID.
+
+    Args:
+        responses: Stored PageResponse sequence containing ``main`` and ``episodes_page_*``.
+
+    Returns:
+        One ``(kitsu_episode_id, canonical Episode dict)`` pair per listed episode.
+    """
+    by_name = index_responses_by_name(responses)
+    anime_slug: str | None = None
+    if main_response := by_name.get("main"):
+        anime_data = parse_json_response(main_response).get("data")
+        if isinstance(anime_data, dict):
+            anime_slug = (anime_data.get("attributes") or {}).get("slug")
+
+    listed_episodes = [
+        KitsuEpisode.model_validate(ep_raw)
+        for page in collect_paginated_responses(responses, "episodes_page_")
+        for ep_raw in page.get("data", [])
+    ]
+    return [
+        (episode.id, episode_from_kitsu(episode, anime_slug=anime_slug))
+        for episode in listed_episodes
+    ]
+
+
+def map_kitsu_episode_responses(
+    responses: Sequence[PageResponse],
+) -> dict[str, Any]:
+    """Map stored Kitsu single-episode JSON:API responses into a canonical Episode dict.
+
+    The ``main`` response is ``/episodes/{id}?include=media``, so the work it belongs
+    to is included and its slug gives the episode's URL.
+
+    Args:
+        responses: Stored PageResponse sequence containing a ``main`` JSON response.
+
+    Returns:
+        Dict of canonical Episode field values.
+
+    Raises:
+        ValueError: If the ``main`` response or its ``data`` payload is missing.
+    """
+    by_name = index_responses_by_name(responses)
+    main_response = by_name.get("main")
+    if main_response is None:
+        error_message = "Kitsu episode responses missing required 'main' response"
+        raise ValueError(error_message)
+    payload = parse_json_response(main_response)
+    ep_raw = payload.get("data")
+    if not isinstance(ep_raw, dict):
+        error_message = "Kitsu episode 'main' response missing 'data' object"
+        raise TypeError(error_message)
+    anime_slug = next(
+        (
+            require_json_object(
+                included.get("attributes"), "Kitsu included 'attributes'"
+            ).get("slug")
+            for included in payload.get("included") or []
+            if isinstance(included, dict) and included.get("type") == "anime"
+        ),
+        None,
+    )
+    return episode_from_kitsu(
+        KitsuEpisode.model_validate(ep_raw), anime_slug=anime_slug
+    )
+
+
+def _extract_kitsu_character_ography(
+    responses: Sequence[PageResponse],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Extract animeography and mangaography from Kitsu media-characters pages.
+
+    Args:
+        responses: Stored PageResponse sequence containing ``media_characters_page_*``.
+
+    Returns:
+        Tuple of ``(animeography, mangaography)`` normalized dicts.
+    """
+    animeography: list[dict[str, Any]] = []
+    mangaography: list[dict[str, Any]] = []
+    for mc_page in collect_paginated_responses(responses, "media_characters_page_"):
+        included_media = {
+            (item.get("type"), str(item.get("id"))): item
+            for item in mc_page.get("included") or []
+        }
+        for item in mc_page.get("data") or []:
+            rel_media = ((item.get("relationships") or {}).get("media") or {}).get(
+                "data"
+            ) or {}
+            media_type = str(rel_media.get("type") or "anime")
+            media_id = str(rel_media.get("id") or "")
+            media_obj = included_media.get((media_type, media_id)) or {}
+            media_title = (media_obj.get("attributes") or {}).get(
+                "canonicalTitle"
+            ) or ""
+            if not media_id or not media_title:
+                continue
+            role = CharacterRole(
+                str((item.get("attributes") or {}).get("role") or "unknown")
+            )
+            entry = Ography(
+                title=media_title,
+                role=role,
+                sources=[_kitsu_page(media_type, media_id)],
+            ).model_dump(mode="json", exclude_none=True)
+            (mangaography if media_type == "manga" else animeography).append(entry)
+    return animeography, mangaography
+
+
+def _extract_kitsu_character_voices(
+    responses: Sequence[PageResponse],
+) -> list[dict[str, Any]]:
+    """Extract voice actor entries from Kitsu ``voices_*`` responses.
+
+    Args:
+        responses: Stored PageResponse sequence containing ``voices_*`` responses.
+
+    Returns:
+        List of normalized ``VoiceActor`` dicts.
+    """
+    voice_actors: list[dict[str, Any]] = []
+    for resp in responses:
+        if not resp.request_name.startswith("voices_"):
+            continue
+        voice_payload = parse_json_response(resp)
+        people = {
+            str(item.get("id")): item
+            for item in voice_payload.get("included") or []
+            if item.get("type") == "people"
+        }
+        for casting in voice_payload.get("data") or []:
+            person_ref = ((casting.get("relationships") or {}).get("person") or {}).get(
+                "data"
+            ) or {}
+            person_id = str(person_ref.get("id") or "")
+            person = people.get(person_id) or {}
+            person_name = (person.get("attributes") or {}).get("name")
+            if person_name:
+                voice_actors.append(
+                    VoiceActor(
+                        name=person_name,
+                        language=(casting.get("attributes") or {}).get("locale"),
+                        sources=[f"https://kitsu.app/people/{person_id}"],
+                    ).model_dump(mode="json", exclude_none=True)
+                )
+    return voice_actors
+
+
+def map_kitsu_character_page_responses(
+    responses: Sequence[PageResponse],
+) -> dict[str, Any]:
+    """Map stored Kitsu character page responses into a canonical Character dict.
+
+    Args:
+        responses: Stored PageResponse sequence containing ``main``,
+            ``media_characters_page_*``, and optional ``voices_*_page_*`` items.
+
+    Returns:
+        Dict of canonical Character field values.
+
+    Raises:
+        ValueError: If the ``main`` response is missing.
+        TypeError: If ``main`` does not contain a ``data`` object.
+    """
+    by_name = index_responses_by_name(responses)
+    main_response = by_name.get("main")
+    if main_response is None:
+        error_message = "Kitsu character responses missing required 'main' response"
+        raise ValueError(error_message)
+    payload = parse_json_response(main_response)
+    char_raw = payload.get("data")
+    if not isinstance(char_raw, dict):
+        error_message = "Kitsu character 'main' response missing 'data' object"
+        raise TypeError(error_message)
+
+    attrs = require_json_object(
+        char_raw.get("attributes"), "Kitsu character 'attributes'"
+    )
+    names = require_json_object(attrs.get("names"), "Kitsu character 'names'")
+    slug = attrs.get("slug") or char_raw.get("id")
+    sources = [f"https://kitsu.app/characters/{slug}"] if slug else []
+    image_obj = require_json_object(attrs.get("image"), "Kitsu character 'image'")
+    images = [image_obj["original"]] if image_obj.get("original") else []
+    animeography, mangaography = _extract_kitsu_character_ography(responses)
+
+    char_model = Character(
+        name=attrs.get("canonicalName") or attrs.get("name") or "",
+        name_native=names.get("ja_jp"),
+        name_variations=[str(v) for v in (attrs.get("otherNames") or []) if v],
+        description=attrs.get("description"),
+        images=images,
+        sources=sources,
+        animeography=animeography,
+        mangaography=mangaography,
+        voice_actors=_extract_kitsu_character_voices(responses),
+    )
+    return char_model.model_dump(mode="json", exclude_none=True)

@@ -12,6 +12,7 @@ that implements `BaseEnrichmentHelper`.
 sources/
 ├── base/                      # Shared infrastructure
 │   ├── base_helper.py         # BaseEnrichmentHelper ABC + normalize_enrichment_payload
+│   ├── page_fetcher.py        # PageFetcher ABC, FetchedPage, and raw response helpers
 │   ├── browser.py             # browser_session(): start, limit, block, close and reap browsers
 │   ├── page_readiness.py      # wait_for_page(): wait for an element, then the page's HTML
 │   ├── cloudflare_challenge.py  # Wait out a Cloudflare challenge, solve it only if it stays
@@ -37,6 +38,13 @@ sources/
 ```
 
 ## Base Framework
+
+### `PageFetcher`
+
+Abstract base class for provider fetchers that return raw `PageResponse` bytes as received (`FetchedPage`), decoupled from mapping:
+
+- `fetch_page(page_key, *, max_age=None) -> FetchedPage`
+- `FetchedPage.to_stored_page()` converts the raw responses into a `StoredPage` protobuf message.
 
 ### `BaseEnrichmentHelper`
 
@@ -115,7 +123,8 @@ Browser scraping via zendriver (CDP) + lxml XPath.
 
 | Module | Purpose |
 |---|---|
-| `mal_helper.py` | `MalHelper` — entry point; orchestrates anime, episodes, characters |
+| `mal_fetcher.py` | `MalFetcher` — raw `PageResponse` fetcher (`ANIME`, `CHARACTER`, `EPISODE`). An anime page also stores every page of the work's episode list as `episodes_page_<n>` when its `Episodes` tab links one; a list page that fails fails the whole fetch |
+| `mal_helper.py` | `MalHelper` — legacy helper entry point; orchestrates anime, episodes, characters |
 | `mal_anime_crawler.py` | `fetch_mal_anime(url)` — zendriver + lxml XPath |
 | `mal_episode_crawler.py` | `fetch_mal_episodes(urls, output_path)` — zendriver + lxml XPath |
 | `mal_episode_count_crawler.py` | `fetch_mal_episode_count(url)` — resolves "Unknown" counts |
@@ -160,8 +169,9 @@ REST API via aiohttp with Redis HTTP cache.
 
 | Module | Purpose |
 |---|---|
-| `kitsu_helper.py` | `KitsuHelper` — anime, episodes, characters |
-| `kitsu_mapper.py` | Kitsu API responses → canonical dicts |
+| `kitsu_fetcher.py` | `KitsuFetcher` — raw `PageResponse` fetcher (`ANIME`, `CHARACTER`, `EPISODE`). An episode page, keyed by its numeric Kitsu episode ID, is `GET /episodes/{id}?include=media` stored as `main` |
+| `kitsu_helper.py` | `KitsuHelper` — legacy helper entry point (anime, episodes, characters) |
+| `kitsu_mapper.py` | Kitsu API / stored `PageResponse`s → canonical dicts |
 | `kitsu_models.py` | Pydantic source models |
 
 **Expected `ids` key:** `kitsu_url` — full URL or slug URL (e.g. `https://kitsu.app/anime/one-piece`)
@@ -179,8 +189,9 @@ GraphQL API via aiohttp with Redis HTTP cache.
 
 | Module | Purpose |
 |---|---|
-| `anilist_helper.py` | `AniListHelper` — anime + characters |
-| `anilist_mapper.py` | AniList GraphQL responses → canonical dicts |
+| `anilist_fetcher.py` | `AniListFetcher` — raw `PageResponse` fetcher (`ANIME`, `CHARACTER`) |
+| `anilist_helper.py` | `AniListHelper` — legacy helper entry point (anime + characters) |
+| `anilist_mapper.py` | AniList GraphQL / stored `PageResponse`s → canonical dicts |
 | `anilist_anime_models.py` | Pydantic anime source models |
 | `anilist_character_models.py` | Pydantic character source models |
 
@@ -204,7 +215,8 @@ refuses every connection from that IP.
 
 | Module | Purpose |
 |---|---|
-| `anisearch_helper.py` | `AniSearchHelper` — anime, episodes, characters |
+| `anisearch_fetcher.py` | `AniSearchFetcher` — raw `PageResponse` fetcher (`ANIME`, `CHARACTER`) |
+| `anisearch_helper.py` | `AniSearchHelper` — legacy helper entry point (anime, episodes, characters) |
 | `anisearch_anime_crawler.py` | `fetch_anisearch_anime(url, output_path)` |
 | `anisearch_episode_crawler.py` | `fetch_anisearch_episodes(url, output_path)` |
 | `anisearch_character_refs_crawler.py` | Character list page → URL list |
@@ -226,11 +238,12 @@ uv run python -m enrichment.sources.anisearch.anisearch_episode_crawler https://
 
 ### Anime-Planet (`sources/anime_planet/`)
 
-Browser scraping via zendriver (CDP) + lxml XPath. Behind Cloudflare, which normally only runs an invisible check. A challenge shown instead of a page is waited out and solved only if it stays (`base/cloudflare_challenge.py`); a character batch stops at a challenge that does not clear.
+Browser scraping via zendriver (CDP) + lxml XPath, in a headed browser. Behind Cloudflare, whose challenge a headless browser does not get past, while a headed one clears it. A challenge shown instead of a page is waited out and solved only if it stays (`base/cloudflare_challenge.py`); a character batch stops at a challenge that does not clear.
 
 | Module | Purpose |
 |---|---|
-| `anime_planet_helper.py` | `AnimePlanetHelper` — anime + characters |
+| `anime_planet_fetcher.py` | `AnimePlanetFetcher` — raw `PageResponse` fetcher (`ANIME`, `CHARACTER`) |
+| `anime_planet_helper.py` | `AnimePlanetHelper` — legacy helper entry point (anime + characters) |
 | `anime_planet_anime_crawler.py` | `fetch_animeplanet_anime(url, output_path)` |
 | `anime_planet_character_refs_crawler.py` | Characters list page → URL list |
 | `anime_planet_character_crawler.py` | `fetch_animeplanet_characters(urls, output_path)` |
@@ -257,7 +270,8 @@ Character pages are behind Cloudflare. Its "Just a moment..." page clears by its
 
 | Module | Purpose |
 |---|---|
-| `anidb_helper.py` | `AniDBHelper` — anime, episodes, and characters via XML API |
+| `anidb_fetcher.py` | `AniDBFetcher` — raw `PageResponse` fetcher (`ANIME` XML + `CHARACTER` HTML) |
+| `anidb_helper.py` | `AniDBHelper` — legacy helper entry point (anime, episodes, characters via XML API) |
 | `anidb_character_crawler.py` | `fetch_anidb_characters(char_ids)` / `fetch_anidb_character(char_id)` — character web pages via zendriver + lxml XPath |
 | `anidb_xml_parser.py` | AniDB XML → source models (stateless, no I/O) |
 | `anidb_mapper.py` | XML + page responses → canonical dicts |
@@ -281,11 +295,22 @@ REST API via aiohttp. Lookup is title-search-based (no persistent anime ID).
 
 | Module | Purpose |
 |---|---|
-| `animeschedule_helper.py` | `AnimescheduleHelper` — anime + broadcast schedule |
+| `animeschedule_fetcher.py` | `AnimeScheduleFetcher` — raw `PageResponse` fetcher (`ANIME` JSON) |
+| `animeschedule_helper.py` | `AnimescheduleHelper` — legacy helper entry point (anime + broadcast schedule) |
 | `animeschedule_mapper.py` | API responses → canonical dicts |
 | `animeschedule_models.py` | Pydantic source models |
 
 **Expected `ids` key:** resolved via title search against `offline_data`
+
+---
+
+### Syoboi (`sources/syoboi/`)
+
+Syoboi Calendar XML API (`cal.syoboi.jp/db.php`) via aiohttp.
+
+| Module | Purpose |
+|---|---|
+| `syoboi_fetcher.py` | `SyoboiFetcher` — raw `PageResponse` fetcher (`TitleLookup` + `ProgLookup` XML) |
 
 ---
 

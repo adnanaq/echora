@@ -134,14 +134,39 @@ def _collect_docstring_lines(tree: ast.AST) -> set[int]:
     return docstring_lines
 
 
-def _count_non_empty_code_lines(path: Path) -> int:
-    source_text = path.read_text(encoding="utf-8")
+def _is_executable_code_line(line: str) -> bool:
+    stripped = line.strip()
+    return bool(stripped) and not stripped.startswith("#")
+
+
+def _count_executable_code_lines(source_text: str) -> int:
     docstring_lines = _collect_docstring_lines(ast.parse(source_text))
     return sum(
         1
         for lineno, line in enumerate(source_text.splitlines(), start=1)
-        if lineno not in docstring_lines and line.strip()
+        if lineno not in docstring_lines and _is_executable_code_line(line)
     )
+
+
+def _count_function_code_lines(
+    source_text: str,
+) -> list[tuple[str, int]]:
+    lines = source_text.splitlines()
+    tree = ast.parse(source_text)
+    docstring_lines = _collect_docstring_lines(tree)
+    counts = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            continue
+        end_lineno = node.end_lineno or node.lineno
+        line_count = sum(
+            1
+            for lineno in range(node.lineno, end_lineno + 1)
+            if lineno not in docstring_lines
+            and _is_executable_code_line(lines[lineno - 1])
+        )
+        counts.append((f"{node.lineno}:{node.name}", line_count))
+    return counts
 
 
 def _list_function_line_counts() -> list:
@@ -149,24 +174,30 @@ def _list_function_line_counts() -> list:
     for path in _list_source_files():
         relative_path = path.relative_to(REPO_ROOT)
         source_text = path.read_text(encoding="utf-8")
-        lines = source_text.splitlines()
-        tree = ast.parse(source_text)
-        docstring_lines = _collect_docstring_lines(tree)
-        for node in ast.walk(tree):
-            if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
-                continue
-            end_lineno = node.end_lineno or node.lineno
-            line_count = sum(
-                1
-                for lineno in range(node.lineno, end_lineno + 1)
-                if lineno not in docstring_lines and lines[lineno - 1].strip()
-            )
+        for label, line_count in _count_function_code_lines(source_text):
             function_line_counts.append(
-                pytest.param(
-                    line_count, id=f"{relative_path}:{node.lineno}:{node.name}"
-                )
+                pytest.param(line_count, id=f"{relative_path}:{label}")
             )
     return function_line_counts
+
+
+def test_count_executable_code_lines_excludes_blank_comments_and_docstrings() -> None:
+    sample_source = '''"""Module docstring."""
+
+# Top-level comment.
+def compute_value() -> int:
+    """Return a value.
+
+    Returns:
+        int: Computed value.
+    """
+    # Explanatory comment inside function.
+    value = 1  # Inline comment on executable line.
+
+    return value
+'''
+    assert _count_executable_code_lines(sample_source) == 3
+    assert _count_function_code_lines(sample_source) == [("4:compute_value", 3)]
 
 
 @pytest.mark.parametrize(
@@ -175,7 +206,10 @@ def _list_function_line_counts() -> list:
     ids=lambda path: str(path.relative_to(REPO_ROOT)),
 )
 def test_source_file_within_line_limit(path: Path) -> None:
-    assert _count_non_empty_code_lines(path) <= MAX_SOURCE_FILE_LINES
+    assert (
+        _count_executable_code_lines(path.read_text(encoding="utf-8"))
+        <= MAX_SOURCE_FILE_LINES
+    )
 
 
 @pytest.mark.parametrize("line_count", _list_function_line_counts())

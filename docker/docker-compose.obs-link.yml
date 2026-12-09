@@ -7,7 +7,8 @@
 # export fails with StatusCode.UNAVAILABLE (non-fatal, but telemetry is lost).
 #
 # This overlay turns telemetry on and joins both services to that network.
-# It also joins Qdrant, so Prometheus can scrape Qdrant's /metrics.
+# It also joins Qdrant, so Prometheus can scrape Qdrant's /metrics, and starts
+# nats-exporter, which turns NATS's JSON monitoring port into Prometheus metrics.
 #
 # Usage:
 #   1. Create the shared network (once per machine):
@@ -52,6 +53,34 @@ services:
     networks:
       - echora-network
       - observability-network
+
+  update-service:
+    environment:
+      - OTEL_ENABLED=true
+    networks:
+      - echora-network
+      - observability-network
+
+  nats-exporter:
+    # Reads the server, stream and consumer numbers from port 8222 and serves them on 7777.
+    # The `nats` prefix is the one NATS's Grafana dashboards (nats-*.json) expect.
+    image: natsio/prometheus-nats-exporter:0.20.3
+    container_name: echora-dev-nats-exporter
+    command:
+      - -varz
+      - -connz
+      - -jsz=all
+      - -healthz_js_enabled_only
+      - -prefix=nats
+      - -port=7777
+      - http://nats:8222
+    networks:
+      - echora-network
+      - observability-network
+    depends_on:
+      nats:
+        condition: service_healthy
+    restart: unless-stopped
 
 networks:
   observability-network:

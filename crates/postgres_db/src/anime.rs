@@ -1,15 +1,22 @@
-//! Work loading, version-checked saving, and transactional outbox writes.
+//! Work loading and version-checked saving, with the save's outbox events.
 
 use std::collections::HashMap;
 use std::io::Read as _;
+use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
+use echora_domain::{EntityType, PageKey, Provider};
+use echora_protos::events_proto::v1::AnimeStatusChangedNotification;
+use echora_protos::shared_proto::v1::AnimeStatus;
+use event_bus::{ANIME_STATUS_CHANGED_SUBJECT, CatalogueChange, catalogue_subject};
 use flate2::read::GzDecoder;
 use prost::Message as _;
+use prost_types::Timestamp;
 use sqlx::{PgPool, Postgres, Transaction};
 use tracing::Level;
 use uuid::Uuid;
 
+use crate::LookupText as _;
 use crate::anime_details::{replace_anime_details, validate_anime_details};
 use crate::anime_relations::{replace_relations_and_graph, validate_relations_and_graph};
 use crate::anime_schedule_and_stats::{replace_schedule_and_stats, validate_schedule_and_stats};
@@ -17,23 +24,19 @@ use crate::episode::{
     SyncAnimeEpisodesOutcome, load_known_episodes, sync_anime_episodes,
     validate_anime_episode_references,
 };
-use crate::read_transaction_time;
+use crate::outbox::{insert_catalogue_outbox_event, insert_outbox_row};
+use crate::provider_page::{record_page_sources, record_referenced_page_sources};
 use crate::{
-    AnimeDetailsInput, AnimeRelationsAndGraphInput, AnimeScheduleAndStatsInput, EntityType,
-    EpisodeReferenceInput, Error, PageKey, PageResponse, Provider,
+    AnimeDetailsInput, AnimeRelationsAndGraphInput, AnimeScheduleAndStatsInput,
+    EpisodeReferenceInput, Error, PageResponse, PageSource,
 };
+use crate::{begin_read_snapshot, read_transaction_time};
 
 /// Current canonical hash format version stored in `anime.hash_format`.
 ///
 /// Bumping this constant causes unchanged records to re-save once so the new
 /// hash format is persisted.
 pub const ANIME_HASH_FORMAT: i16 = 5;
-
-/// Subject of the notice for a work's first merge; the vector service consumes `anime.*`.
-pub(crate) const ANIME_CREATED_SUBJECT: &str = "anime.created";
-
-/// Subject of the notice for any later change to a work.
-pub(crate) const ANIME_UPDATED_SUBJECT: &str = "anime.updated";
 
 /// Minimum valid release year stored in `anime.year`.
 pub(crate) const MIN_ANIME_YEAR: i16 = 1900;
@@ -152,6 +155,13 @@ pub struct SaveAnimeInput {
     pub merge_version: i32,
     /// Optional W3C `traceparent` header propagated into outbox rows.
     pub traceparent: Option<String>,
+    /// URL the merge chose for each page the entity holds as a source.
+    pub page_sources: Vec<PageSource>,
+    /// URL of each page the work holds as a partial source.
+    ///
+    /// The work holding the page as a source owns its URL, so the save fills a URL only while
+    /// none is stored. A partial-source page no work holds as a source gets its URL this way.
+    pub partial_page_sources: Vec<PageSource>,
     /// Work names, classification lists, themes, and images.
     pub details: AnimeDetailsInput,
     /// Theme songs, trailers, links, streaming, statistics, broadcast, and hiatus.
@@ -175,44 +185,6 @@ pub struct SaveAnimeOutcome {
     pub updated_episode_ids: Vec<Uuid>,
 }
 
-#[derive(PartialEq, prost::Message)]
-pub(crate) struct ProtoTimestamp {
-    #[prost(int64, tag = "1")]
-    pub(crate) seconds: i64,
-    #[prost(int32, tag = "2")]
-    pub(crate) nanos: i32,
-}
-
-#[derive(PartialEq, prost::Message)]
-struct ProtoCatalogueEvent {
-    #[prost(string, tag = "1")]
-    event_id: String,
-    #[prost(message, optional, tag = "2")]
-    saved_at: Option<ProtoTimestamp>,
-    #[prost(string, tag = "3")]
-    entity_id: String,
-    #[prost(int64, tag = "4")]
-    version: i64,
-    #[prost(string, optional, tag = "5")]
-    anime_id: Option<String>,
-}
-
-#[derive(PartialEq, prost::Message)]
-struct ProtoAnimeStatusChangedNotification {
-    #[prost(string, tag = "1")]
-    event_id: String,
-    #[prost(message, optional, tag = "2")]
-    saved_at: Option<ProtoTimestamp>,
-    #[prost(string, tag = "3")]
-    anime_id: String,
-    #[prost(string, tag = "4")]
-    anime_title: String,
-    #[prost(int32, tag = "5")]
-    previous_status: i32,
-    #[prost(int32, tag = "6")]
-    current_status: i32,
-}
-
 /// Loads a work's version, linked pages, and approved corrections for merging.
 ///
 /// # Examples
@@ -220,7 +192,8 @@ struct ProtoAnimeStatusChangedNotification {
 /// ```no_run
 /// # use sqlx::PgPool;
 /// # use uuid::Uuid;
-/// # use postgres_db::{load_anime, PageKey, EntityType, Provider};
+/// # use echora_domain::{EntityType, PageKey, Provider};
+/// # use postgres_db::load_anime;
 /// # async fn example(pool: &PgPool, anime_id: Uuid) -> Result<(), postgres_db::Error> {
 /// // A work the seed load just created: its MAL page is linked but not fetched yet, and
 /// // an AniDB page listing the larger work it is part of is linked as a partial source.
@@ -241,12 +214,9 @@ struct ProtoAnimeStatusChangedNotification {
 /// Returns [`Error::is_not_found`] when `anime_id` does not exist or is
 /// deleted, or a database error when any query or decompression fails.
 pub async fn load_anime(pool: &PgPool, anime_id: Uuid) -> Result<LoadAnimeOutcome, Error> {
-    let mut tx = pool.begin().await?;
     // Read version, linked page metadata, response bodies, and corrections from
     // one consistent snapshot so concurrent store_page calls cannot mix fields.
-    sqlx::query!("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .execute(&mut *tx)
-        .await?;
+    let mut tx = begin_read_snapshot(pool).await?;
 
     let version = sqlx::query_scalar!(
         r#"
@@ -315,7 +285,7 @@ async fn load_linked_pages(
             continue;
         };
         let provider: Provider = row.provider.parse()?;
-        let entity_type = parse_entity_type(&row.entity_type)?;
+        let entity_type: EntityType = row.entity_type.parse()?;
         let page_key = PageKey::new(provider, entity_type, &row.address)?;
         let responses = responses_by_page
             .remove(&(row.provider, row.entity_type, row.address))
@@ -344,7 +314,7 @@ async fn load_linked_pages(
     let mut partial_source_pages = Vec::with_capacity(partial_source_rows.len());
     for row in partial_source_rows {
         let provider: Provider = row.provider.parse()?;
-        let entity_type = parse_entity_type(&row.entity_type)?;
+        let entity_type: EntityType = row.entity_type.parse()?;
         partial_source_pages.push(PageKey::new(provider, entity_type, &row.address)?);
     }
 
@@ -516,6 +486,23 @@ async fn save_anime_in_tx(
     // always lock in the same order; see lock_relation_target_pages.
     crate::anime_relations::lock_relation_target_pages(tx, &input.relations_and_graph.relations)
         .await?;
+    record_page_sources(tx, EntityType::Anime, input.anime_id, &input.page_sources).await?;
+    record_referenced_page_sources(
+        tx,
+        input
+            .relations_and_graph
+            .relations
+            .iter()
+            .map(|relation| &relation.target_page_source)
+            .chain(&input.partial_page_sources)
+            .chain(
+                input
+                    .episodes
+                    .iter()
+                    .flat_map(|episode| episode.page_sources.iter()),
+            ),
+    )
+    .await?;
     upsert_anime_shared_rows(tx, input).await?;
     let existing_anime = sqlx::query!(
         r#"
@@ -736,21 +723,18 @@ async fn emit_anime_outbox_events(
     is_first_merge: bool,
     previous_status: Option<&str>,
 ) -> Result<(), Error> {
-    let catalogue_subject = if is_first_merge {
-        ANIME_CREATED_SUBJECT
+    let catalogue_change = if is_first_merge {
+        CatalogueChange::Created
     } else {
-        ANIME_UPDATED_SUBJECT
+        CatalogueChange::Updated
     };
-    let catalogue_event_id = Uuid::now_v7();
-    let catalogue_payload =
-        encode_catalogue_event(catalogue_event_id, now, input.anime_id, next_version);
-    insert_outbox_row(
+    insert_catalogue_outbox_event(
         tx,
-        catalogue_event_id,
-        catalogue_subject,
+        catalogue_subject(EntityType::Anime, catalogue_change),
         input.anime_id,
         next_version,
-        &catalogue_payload,
+        None,
+        now,
         input.traceparent.as_deref(),
     )
     .await?;
@@ -759,59 +743,28 @@ async fn emit_anime_outbox_events(
         && let Some(prev_status_str) = previous_status
         && prev_status_str != input.status
     {
-        let prev_status = status_to_proto_i32(prev_status_str)?;
-        let curr_status = status_to_proto_i32(&input.status)?;
+        let prev_status = status_to_proto(prev_status_str)?;
+        let curr_status = status_to_proto(&input.status)?;
         let notif_event_id = Uuid::now_v7();
-        let notif_payload = encode_status_changed_notification(
-            notif_event_id,
-            now,
-            input.anime_id,
-            &input.title,
-            prev_status,
-            curr_status,
-        );
+        let notification = AnimeStatusChangedNotification {
+            event_id: notif_event_id.to_string(),
+            saved_at: Some(to_proto_timestamp(now)),
+            anime_id: input.anime_id.to_string(),
+            anime_title: input.title.clone(),
+            previous_status: prev_status.into(),
+            current_status: curr_status.into(),
+        };
         insert_outbox_row(
             tx,
             notif_event_id,
-            "notification.anime.status.changed",
+            ANIME_STATUS_CHANGED_SUBJECT,
             input.anime_id,
             next_version,
-            &notif_payload,
+            &notification.encode_to_vec(),
             input.traceparent.as_deref(),
         )
         .await?;
     }
-    Ok(())
-}
-
-/// Inserts one outbox row with its payload and trace context.
-///
-/// # Errors
-///
-/// Returns a database error when a query fails.
-async fn insert_outbox_row(
-    tx: &mut Transaction<'_, Postgres>,
-    event_id: Uuid,
-    subject: &str,
-    entity_id: Uuid,
-    version: i64,
-    payload: &[u8],
-    traceparent: Option<&str>,
-) -> Result<(), Error> {
-    sqlx::query!(
-        r#"
-        INSERT INTO outbox (id, subject, entity_id, version, payload, traceparent)
-        VALUES ($1, $2, $3, $4, $5, $6)
-        "#,
-        event_id,
-        subject,
-        entity_id,
-        version,
-        payload,
-        traceparent,
-    )
-    .execute(&mut **tx)
-    .await?;
     Ok(())
 }
 
@@ -880,75 +833,17 @@ fn validate_save_input(input: &SaveAnimeInput) -> Result<(), Error> {
     Ok(())
 }
 
-/// Writes a `CatalogueEvent` outbox row for a work or an episode.
-///
-/// Episode events carry their work's ID in `anime_id`.
+/// Converts stored `anime_status` lookup text into its proto enum value.
 ///
 /// # Errors
 ///
-/// Returns a database error when a query fails.
-pub(crate) async fn insert_catalogue_outbox_event(
-    tx: &mut Transaction<'_, Postgres>,
-    subject: &str,
-    entity_id: Uuid,
-    version: i64,
-    anime_id: Option<Uuid>,
-    saved_at: DateTime<Utc>,
-    traceparent: Option<&str>,
-) -> Result<(), Error> {
-    let event_id = Uuid::now_v7();
-    let payload = ProtoCatalogueEvent {
-        event_id: event_id.to_string(),
-        saved_at: Some(to_proto_timestamp(saved_at)),
-        entity_id: entity_id.to_string(),
-        version,
-        anime_id: anime_id.map(|id| id.to_string()),
-    }
-    .encode_to_vec();
-    insert_outbox_row(
-        tx,
-        event_id,
-        subject,
-        entity_id,
-        version,
-        &payload,
-        traceparent,
-    )
-    .await
-}
-
-/// Converts stored `entity_type` lookup text into a [`EntityType`].
-///
-/// # Errors
-///
-/// Returns an invalid-argument error for text no migration defines.
-pub(crate) fn parse_entity_type(entity_type_text: &str) -> Result<EntityType, Error> {
-    match entity_type_text {
-        "anime" => Ok(EntityType::Anime),
-        "episode" => Ok(EntityType::Episode),
-        "character" => Ok(EntityType::Character),
-        other => Err(Error::invalid_argument(format!(
-            "unknown stored entity_type {other:?}"
-        ))),
-    }
-}
-
-/// Converts stored `anime_status` lookup text into its proto enum number.
-///
-/// # Errors
-///
-/// Returns an invalid-argument error for text no migration defines.
-fn status_to_proto_i32(status: &str) -> Result<i32, Error> {
-    match status {
-        "FINISHED" => Ok(1),
-        "UPCOMING" => Ok(2),
-        "ONGOING" => Ok(3),
-        "UNKNOWN" => Ok(4),
-        "CANCELLED" => Ok(5),
-        other => Err(Error::invalid_argument(format!(
-            "unknown anime_status value {other:?}"
-        ))),
-    }
+/// Returns an invalid-argument error for text the lookup table does not list.
+fn status_to_proto(status: &str) -> Result<AnimeStatus, Error> {
+    AnimeStatus::find_by_lookup_text(status).ok_or_else(|| {
+        Error::invalid_argument(format!(
+            "stored anime_status {status:?} names no AnimeStatus value"
+        ))
+    })
 }
 
 /// Decompresses a stored gzip response body.
@@ -966,57 +861,33 @@ pub(crate) fn decompress_body(compressed: &[u8]) -> Result<Vec<u8>, Error> {
 }
 
 /// Converts a UTC timestamp into a protobuf `Timestamp`.
-pub(crate) fn to_proto_timestamp(timestamp: DateTime<Utc>) -> ProtoTimestamp {
-    ProtoTimestamp {
-        seconds: timestamp.timestamp(),
-        nanos: i32::try_from(timestamp.timestamp_subsec_nanos()).unwrap_or(0),
-    }
-}
-
-/// Encodes a `CatalogueEvent` payload for an outbox row.
-fn encode_catalogue_event(
-    event_id: Uuid,
-    saved_at: DateTime<Utc>,
-    entity_id: Uuid,
-    version: i64,
-) -> Vec<u8> {
-    ProtoCatalogueEvent {
-        event_id: event_id.to_string(),
-        saved_at: Some(to_proto_timestamp(saved_at)),
-        entity_id: entity_id.to_string(),
-        version,
-        anime_id: None,
-    }
-    .encode_to_vec()
-}
-
-/// Encodes an `AnimeStatusChangedNotification` payload for an outbox row.
-fn encode_status_changed_notification(
-    event_id: Uuid,
-    saved_at: DateTime<Utc>,
-    anime_id: Uuid,
-    anime_title: &str,
-    previous_status: i32,
-    current_status: i32,
-) -> Vec<u8> {
-    ProtoAnimeStatusChangedNotification {
-        event_id: event_id.to_string(),
-        saved_at: Some(to_proto_timestamp(saved_at)),
-        anime_id: anime_id.to_string(),
-        anime_title: anime_title.to_owned(),
-        previous_status,
-        current_status,
-    }
-    .encode_to_vec()
+///
+/// Uses prost's own conversion from `SystemTime`, which keeps nanoseconds and handles
+/// times before 1970.
+///
+/// # Examples
+///
+/// ```
+/// use chrono::DateTime;
+///
+/// let saved_at = DateTime::from_timestamp(1_700_000_000, 123_456_789).unwrap();
+/// let proto_timestamp = postgres_db::to_proto_timestamp(saved_at);
+/// assert_eq!((proto_timestamp.seconds, proto_timestamp.nanos), (1_700_000_000, 123_456_789));
+/// ```
+#[must_use]
+pub fn to_proto_timestamp(timestamp: DateTime<Utc>) -> Timestamp {
+    Timestamp::from(SystemTime::from(timestamp))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::provider_page::{
-        FetchOutcome, PageKey, PageObservation, PageResponse, Provider, record_page_observation,
+        FetchOutcome, PageObservation, PageResponse, record_page_observation,
     };
     use crate::{AnimeImageInput, AnimeThemeInput, AnimeTitleInput};
+    use echora_domain::{PageKey, Provider};
+    use echora_protos::events_proto::v1::CatalogueEvent;
 
     fn sample_save_input(anime_id: Uuid, expected_version: i64) -> SaveAnimeInput {
         SaveAnimeInput {
@@ -1048,6 +919,8 @@ mod tests {
             hash_format: ANIME_HASH_FORMAT,
             merge_version: 1,
             traceparent: Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_owned()),
+            page_sources: Vec::new(),
+            partial_page_sources: Vec::new(),
             details: AnimeDetailsInput {
                 titles: vec![AnimeTitleInput {
                     language: "en".to_owned(),
@@ -1133,53 +1006,123 @@ mod tests {
 
     #[test]
     fn helpers_reject_unknown_values_and_corrupt_gzip() {
-        assert_eq!(parse_entity_type("anime").ok(), Some(EntityType::Anime));
-        assert_eq!(parse_entity_type("episode").ok(), Some(EntityType::Episode));
+        assert_eq!("anime".parse::<EntityType>().ok(), Some(EntityType::Anime));
         assert_eq!(
-            parse_entity_type("character").ok(),
+            "episode".parse::<EntityType>().ok(),
+            Some(EntityType::Episode)
+        );
+        assert_eq!(
+            "character".parse::<EntityType>().ok(),
             Some(EntityType::Character)
         );
-        assert!(matches!(parse_entity_type("unknown"), Err(e) if e.is_invalid_argument()));
+        assert!(
+            "unknown"
+                .parse::<EntityType>()
+                .map_err(Error::from)
+                .is_err_and(|error| error.is_invalid_argument())
+        );
 
-        assert_eq!(status_to_proto_i32("FINISHED").ok(), Some(1));
-        assert_eq!(status_to_proto_i32("UPCOMING").ok(), Some(2));
-        assert_eq!(status_to_proto_i32("ONGOING").ok(), Some(3));
-        assert_eq!(status_to_proto_i32("UNKNOWN").ok(), Some(4));
-        assert_eq!(status_to_proto_i32("CANCELLED").ok(), Some(5));
-        assert!(matches!(status_to_proto_i32("BOGUS"), Err(e) if e.is_invalid_argument()));
+        for (stored_status, proto_status) in [
+            ("FINISHED", AnimeStatus::Finished),
+            ("UPCOMING", AnimeStatus::Upcoming),
+            ("ONGOING", AnimeStatus::Ongoing),
+            ("UNKNOWN", AnimeStatus::Unknown),
+            ("CANCELLED", AnimeStatus::Cancelled),
+        ] {
+            assert_eq!(status_to_proto(stored_status).ok(), Some(proto_status));
+        }
+        for unknown_status in ["UNSPECIFIED", "finished", "BOGUS", ""] {
+            let status_error = status_to_proto(unknown_status).expect_err(unknown_status);
+            assert!(status_error.is_invalid_argument());
+            assert!(
+                status_error
+                    .to_string()
+                    .contains(&format!("{unknown_status:?}"))
+            );
+        }
 
         assert!(matches!(decompress_body(b"not-gzip"), Err(e) if e.is_invalid_argument()));
     }
 
-    #[test]
-    fn proto_encoders_roundtrip_wire_format() {
-        let now = DateTime::from_timestamp(1_700_000_000, 123_456_789).unwrap();
-        let event_id = Uuid::now_v7();
-        let anime_id = Uuid::now_v7();
+    /// `CatalogueEvent` bytes written to the outbox by the encoder this crate used before
+    /// it switched to the generated types.
+    const STORED_CATALOGUE_EVENT: [u8; 129] = [
+        10, 36, 48, 49, 57, 48, 97, 49, 98, 50, 45, 99, 51, 100, 52, 45, 55, 101, 53, 102, 45, 56,
+        97, 57, 98, 45, 48, 99, 49, 100, 50, 101, 51, 102, 52, 97, 53, 98, 18, 11, 8, 128, 226,
+        207, 170, 6, 16, 149, 154, 239, 58, 26, 36, 48, 49, 57, 48, 97, 49, 98, 50, 45, 99, 51,
+        100, 52, 45, 55, 101, 53, 102, 45, 56, 97, 57, 98, 45, 48, 99, 49, 100, 50, 101, 51, 102,
+        52, 97, 53, 99, 32, 7, 42, 36, 48, 49, 57, 48, 97, 49, 98, 50, 45, 99, 51, 100, 52, 45, 55,
+        101, 53, 102, 45, 56, 97, 57, 98, 45, 48, 99, 49, 100, 50, 101, 51, 102, 52, 97, 53, 100,
+    ];
 
-        let catalogue_payload = encode_catalogue_event(event_id, now, anime_id, 7);
-        let decoded_catalogue_event =
-            ProtoCatalogueEvent::decode(catalogue_payload.as_slice()).unwrap();
-        assert_eq!(decoded_catalogue_event.event_id, event_id.to_string());
-        assert_eq!(decoded_catalogue_event.entity_id, anime_id.to_string());
-        assert_eq!(decoded_catalogue_event.version, 7);
-        assert_eq!(decoded_catalogue_event.anime_id, None);
+    /// `AnimeStatusChangedNotification` bytes written by the same earlier encoder.
+    const STORED_STATUS_CHANGED_NOTIFICATION: [u8; 32] = [
+        10, 1, 101, 18, 11, 8, 128, 226, 207, 170, 6, 16, 149, 154, 239, 58, 26, 1, 97, 34, 7, 77,
+        111, 110, 115, 116, 101, 114, 40, 3, 48, 1,
+    ];
+
+    #[test]
+    fn generated_event_types_read_and_write_stored_outbox_bytes() {
+        let saved_at = DateTime::from_timestamp(1_700_000_000, 123_456_789).unwrap();
+        let expected_catalogue_event = CatalogueEvent {
+            event_id: "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b".to_owned(),
+            saved_at: Some(to_proto_timestamp(saved_at)),
+            entity_id: "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c".to_owned(),
+            version: 7,
+            anime_id: Some("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d".to_owned()),
+        };
         assert_eq!(
-            decoded_catalogue_event.saved_at,
-            Some(ProtoTimestamp {
-                seconds: 1_700_000_000,
-                nanos: 123_456_789,
-            })
+            CatalogueEvent::decode(STORED_CATALOGUE_EVENT.as_slice()).unwrap(),
+            expected_catalogue_event
+        );
+        assert_eq!(
+            expected_catalogue_event.encode_to_vec(),
+            STORED_CATALOGUE_EVENT
         );
 
-        let notif_bytes =
-            encode_status_changed_notification(event_id, now, anime_id, "Monster", 3, 1);
-        let decoded_notif =
-            ProtoAnimeStatusChangedNotification::decode(notif_bytes.as_slice()).unwrap();
-        assert_eq!(decoded_notif.anime_id, anime_id.to_string());
-        assert_eq!(decoded_notif.anime_title, "Monster");
-        assert_eq!(decoded_notif.previous_status, 3);
-        assert_eq!(decoded_notif.current_status, 1);
+        let expected_notification = AnimeStatusChangedNotification {
+            event_id: "e".to_owned(),
+            saved_at: Some(to_proto_timestamp(saved_at)),
+            anime_id: "a".to_owned(),
+            anime_title: "Monster".to_owned(),
+            previous_status: AnimeStatus::Ongoing.into(),
+            current_status: AnimeStatus::Finished.into(),
+        };
+        assert_eq!(
+            expected_notification.encode_to_vec(),
+            STORED_STATUS_CHANGED_NOTIFICATION
+        );
+        let stored_notification =
+            AnimeStatusChangedNotification::decode(STORED_STATUS_CHANGED_NOTIFICATION.as_slice())
+                .unwrap();
+        assert_eq!(
+            stored_notification.saved_at,
+            Some(to_proto_timestamp(saved_at))
+        );
+        assert_eq!(stored_notification.anime_title, "Monster");
+        assert_eq!(stored_notification.previous_status(), AnimeStatus::Ongoing);
+        assert_eq!(stored_notification.current_status(), AnimeStatus::Finished);
+    }
+
+    #[test]
+    fn to_proto_timestamp_keeps_seconds_and_nanos_before_and_after_epoch() {
+        let after_epoch = DateTime::from_timestamp(1_700_000_000, 123_456_789).unwrap();
+        let before_epoch = DateTime::from_timestamp(-86_400, 500_000_000).unwrap();
+
+        assert_eq!(
+            to_proto_timestamp(after_epoch),
+            Timestamp {
+                seconds: 1_700_000_000,
+                nanos: 123_456_789
+            }
+        );
+        assert_eq!(
+            to_proto_timestamp(before_epoch),
+            Timestamp {
+                seconds: -86_400,
+                nanos: 500_000_000
+            }
+        );
     }
 
     #[sqlx::test]
@@ -1286,6 +1229,18 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(subjects, vec!["anime.created".to_owned()]);
+        let (created_row_id, created_payload): (Uuid, Vec<u8>) =
+            sqlx::query_as("SELECT id, payload FROM outbox WHERE entity_id = $1")
+                .bind(anime_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let created_event = CatalogueEvent::decode(created_payload.as_slice()).unwrap();
+        assert_eq!(created_event.event_id, created_row_id.to_string());
+        assert_eq!(created_event.entity_id, anime_id.to_string());
+        assert_eq!(created_event.version, 2);
+        assert_eq!(created_event.anime_id, None);
+        assert!(created_event.saved_at.is_some());
 
         sqlx::query!(
             "UPDATE anime SET merge_requested_at = now() WHERE id = $1",
@@ -1331,5 +1286,23 @@ mod tests {
                 "notification.anime.status.changed".to_owned(),
             ]
         );
+        let (notification_row_id, notification_payload): (Uuid, Vec<u8>) = sqlx::query_as(
+            "SELECT id, payload FROM outbox
+             WHERE entity_id = $1 AND subject = 'notification.anime.status.changed'",
+        )
+        .bind(anime_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let status_notification =
+            AnimeStatusChangedNotification::decode(notification_payload.as_slice()).unwrap();
+        assert_eq!(
+            status_notification.event_id,
+            notification_row_id.to_string()
+        );
+        assert_eq!(status_notification.anime_id, anime_id.to_string());
+        assert_eq!(status_notification.anime_title, "Monster");
+        assert_eq!(status_notification.previous_status(), AnimeStatus::Finished);
+        assert_eq!(status_notification.current_status(), AnimeStatus::Cancelled);
     }
 }

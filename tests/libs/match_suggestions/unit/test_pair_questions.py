@@ -145,6 +145,17 @@ def test_build_pair_state_provider_without_site_name_named_by_host() -> None:
     assert build_pair_state(simkl_page, MAL_PAGE, {})["page_a"]["site"] == "simkl.com"
 
 
+def test_build_pair_state_anime_planet_key_named_anime_planet() -> None:
+    anime_planet_page = _page(
+        "anime_planet:anime:show", "https://anime-planet.com/anime/show"
+    )
+
+    assert (
+        build_pair_state(anime_planet_page, MAL_PAGE, {})["page_a"]["site"]
+        == "Anime-Planet"
+    )
+
+
 def test_build_pair_state_comparison_edge_cases() -> None:
     movie_missing_year = _page(
         "kitsu:anime:10",

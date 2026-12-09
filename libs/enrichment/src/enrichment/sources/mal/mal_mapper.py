@@ -12,6 +12,8 @@ models wherever possible, these functions only:
 Field names are NOT renamed here — that's already handled at the model level.
 """
 
+import re
+from collections.abc import Sequence
 from typing import Any
 
 from common.models.anime import (
@@ -41,14 +43,32 @@ from common.models.anime import (
     TrailerEntry,
     VoiceActor,
 )
-from common.utils.datetime_utils import normalize_to_utc
+from common.utils.datetime_utils import (
+    normalize_to_utc,
+    parse_broadcast_time,
+    parse_iana_timezone,
+    parse_iso_weekday,
+)
 from enrichment.sources.base.companies import companies_from_roles
 from enrichment.sources.base.external_links import external_link
+from enrichment.sources.base.page_fetcher import (
+    extract_canonical_url,
+    extract_og_url,
+    find_paginated_responses,
+    index_responses_by_name,
+    parse_html_response,
+)
+from enrichment.sources.mal.mal_episode_parser import (
+    build_episode_from_raw,
+    extract_episode_from_html,
+    extract_episode_list_from_html,
+)
 from enrichment.sources.mal.mal_models import (
     MalAnime,
     MalCharacter,
     MalEpisode,
 )
+from shared_proto.v1.merge_pb2 import PageResponse
 
 
 def anime_from_mal(anime: MalAnime) -> dict[str, Any]:
@@ -111,14 +131,21 @@ def anime_from_mal(anime: MalAnime) -> dict[str, Any]:
             aired_to=normalize_to_utc(anime.aired_to),
         )
 
+    broadcast_day = parse_iso_weekday(anime.broadcast_day)
+    broadcast_time = parse_broadcast_time(anime.broadcast_time)
+    broadcast_timezone = parse_iana_timezone(anime.broadcast_timezone)
     broadcast = None
-    if any([anime.broadcast_day, anime.broadcast_time, anime.broadcast_timezone]):
+    if (
+        broadcast_day is not None
+        or broadcast_time is not None
+        or broadcast_timezone is not None
+    ):
         from common.models.anime import Broadcast
 
         broadcast = Broadcast(
-            day=anime.broadcast_day,
-            time=anime.broadcast_time,
-            timezone=anime.broadcast_timezone,
+            day=broadcast_day,
+            jp_time=broadcast_time,
+            timezone=broadcast_timezone,
         )
 
     images = AnimeImages(covers=anime.picture_urls)
@@ -376,3 +403,151 @@ def episode_from_mal(
     )
 
     return episode.model_dump(mode="json", exclude_none=True)
+
+
+def map_mal_anime_responses(
+    responses: Sequence[PageResponse],
+) -> dict[str, Any]:
+    """Map stored MAL anime HTML responses into a canonical Anime dict.
+
+    Args:
+        responses: Stored PageResponse sequence containing a ``main`` HTML response.
+
+    Returns:
+        Dict of canonical Anime field values.
+
+    Raises:
+        ValueError: If the ``main`` response is missing or yields no anime data.
+    """
+    from enrichment.sources.mal.mal_anime_crawler import (
+        _build_anime_from_raw,
+        _extract_anime_from_html,
+        _extract_pics_from_html,
+    )
+
+    by_name = index_responses_by_name(responses)
+    main_response = by_name.get("main")
+    if main_response is None:
+        error_message = "MAL anime responses missing required 'main' response"
+        raise ValueError(error_message)
+    raw = _extract_anime_from_html(parse_html_response(main_response))
+    if raw is None:
+        error_message = "MAL 'main' HTML yielded no anime data"
+        raise ValueError(error_message)
+
+    picture_urls = (
+        _extract_pics_from_html(parse_html_response(pics_response))
+        if (pics_response := by_name.get("pics")) is not None
+        else []
+    )
+    resolved_url = raw.get("canonical_url") or ""
+    return anime_from_mal(_build_anime_from_raw(raw, resolved_url, picture_urls))
+
+
+def map_mal_character_responses(
+    responses: Sequence[PageResponse],
+) -> dict[str, Any]:
+    """Map stored MAL character HTML responses into a canonical Character dict.
+
+    Args:
+        responses: Stored PageResponse sequence containing a ``main`` HTML response.
+
+    Returns:
+        Dict of canonical Character field values.
+
+    Raises:
+        ValueError: If the ``main`` response is missing or yields no character data.
+    """
+    from enrichment.sources.mal.mal_character_crawler import (
+        _build_character_from_raw,
+        _extract_character_from_html,
+    )
+
+    by_name = index_responses_by_name(responses)
+    main_response = by_name.get("main")
+    if main_response is None:
+        error_message = "MAL character responses missing required 'main' response"
+        raise ValueError(error_message)
+    html = parse_html_response(main_response)
+    raw = _extract_character_from_html(html)
+    if raw is None:
+        error_message = "MAL 'main' HTML yielded no character data"
+        raise ValueError(error_message)
+    resolved_url = extract_canonical_url(html) or ""
+    return character_from_mal(_build_character_from_raw(raw, resolved_url))
+
+
+def map_mal_anime_episode_responses(
+    responses: Sequence[PageResponse],
+) -> list[dict[str, Any]]:
+    """Map a MAL work's stored episode list pages into canonical Episode dicts.
+
+    The list pages are stored as ``episodes_page_<n>`` responses, one per 100
+    episodes. A work whose list was not fetched has none, and maps to no episodes.
+
+    Args:
+        responses: Stored PageResponse sequence of a MAL anime page.
+
+    Returns:
+        One canonical Episode dict per listed episode, in list order.
+    """
+    return [
+        episode_from_mal(episode)
+        for list_page in find_paginated_responses(responses, "episodes_page_")
+        for episode in extract_episode_list_from_html(parse_html_response(list_page))
+    ]
+
+
+def _resolve_mal_episode_url_and_number(html: str) -> tuple[str, int]:
+    """Resolve canonical URL and episode number from a MAL episode HTML document.
+
+    Args:
+        html: Decoded HTML markup of a MAL episode detail page.
+
+    Returns:
+        Tuple of ``(resolved_url, episode_number)``.
+
+    Raises:
+        ValueError: When neither the page URL nor header contains an episode number.
+    """
+    resolved_url = extract_canonical_url(html) or ""
+    if not re.search(r"/episode/(\d+)", resolved_url):
+        og_url = extract_og_url(html)
+        if og_url:
+            resolved_url = og_url
+    episode_match = re.search(r"/episode/(\d+)", resolved_url) or re.search(
+        r"<h2[^>]*>.*?#(\d+)\s*-", html, re.DOTALL
+    )
+    if episode_match is None:
+        error_message = "MAL episode HTML yielded no episode number"
+        raise ValueError(error_message)
+    return resolved_url, int(episode_match.group(1))
+
+
+def map_mal_episode_responses(
+    responses: Sequence[PageResponse],
+) -> dict[str, Any]:
+    """Map stored MAL episode HTML responses into a canonical Episode dict.
+
+    Args:
+        responses: Stored PageResponse sequence containing a ``main`` HTML response.
+
+    Returns:
+        Dict of canonical Episode field values.
+
+    Raises:
+        ValueError: If the ``main`` response is missing, yields no episode data,
+            or contains no episode number.
+    """
+    by_name = index_responses_by_name(responses)
+    main_response = by_name.get("main")
+    if main_response is None:
+        error_message = "MAL episode responses missing required 'main' response"
+        raise ValueError(error_message)
+    html = parse_html_response(main_response)
+    raw = extract_episode_from_html(html)
+    if raw is None:
+        error_message = "MAL 'main' HTML yielded no episode data"
+        raise ValueError(error_message)
+    resolved_url, episode_number = _resolve_mal_episode_url_and_number(html)
+    return episode_from_mal(build_episode_from_raw(raw, episode_number, resolved_url))

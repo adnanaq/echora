@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH ordered_locks AS MATERIALIZED (\n             SELECT DISTINCT hashtextextended(page.provider || ':anime:' || page.address, 0) AS lock_key\n             FROM UNNEST($1::text[], $2::text[]) AS page(provider, address)\n             ORDER BY lock_key\n         )\n         SELECT pg_advisory_xact_lock(lock_key)\n         FROM ordered_locks",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "pg_advisory_xact_lock",
+        "type_info": "Void"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "94f2ffe223428fb1ffc4ea2bfd58365283e9bd0a86bd96ad9348038b293e812b"
+}

@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE anime\n        SET version = version + 1,\n            merge_requested_at = COALESCE(merge_requested_at, $2)\n        WHERE id = ANY($1)\n          AND deleted_at IS NULL\n        RETURNING id, version, merged_at IS NOT NULL AS \"is_merged!\"\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "version",
+        "type_info": "Int8"
+      },
+      {
+        "ordinal": 2,
+        "name": "is_merged!",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      null
+    ]
+  },
+  "hash": "a1b7900b9932b3fee4f5f815107fcf45115109d334f2fbe4d12142b976ee152d"
+}

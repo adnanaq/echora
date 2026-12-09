@@ -41,9 +41,9 @@ Temporal is the **durable execution engine** that runs the [[update_service|Upda
 
 The Temporal Server keeps workflow state, timers and task queues, and dispatches tasks. It never runs workflow code; the workers do.
 
-- **Image:** `temporalio/server`, 1.31 or later, the first release with task queue priority and fairness generally available. Pin the release current at setup time from the [release page](https://github.com/temporalio/temporal/releases), and use the `temporalio/admin-tools` image of the same version. (ECHO-95)
+- **Image:** `temporalio/server`, 1.31 or later, the first release with task queue priority and fairness generally available. Pin the release current at setup time from the [release page](https://github.com/temporalio/temporal/releases), and use the `temporalio/admin-tools` image of the same version. (P-ECHO-21)
 - **Databases:** PostgreSQL, with two databases of its own, `temporal` (executions and history) and `temporal_visibility` (what the UI lists and filters). No Elasticsearch is needed at this size.
-  - In development the CLI dev server keeps its own file database instead, see [[#Local Development]]. (ECHO-95)
+  - ~~In development the CLI dev server keeps its own file database instead, see [[#Local Development]]. (ECHO-95)~~
   - In production they get a cluster of their own, or at least their own connection budget, since Temporal writes and vacuums heavily. (P-ECHO-21)
 - **Deployment:** Docker containers in development and staging, Kubernetes in production with the official Helm chart, at a release that ships server 1.31 or later. (P-ECHO-21)
 
@@ -57,11 +57,11 @@ The Temporal Server keeps workflow state, timers and task queues, and dispatches
 
 ### Temporal Worker
 
-The Update Service, a Rust process built with the [Temporal Rust SDK](https://temporal.io/blog/build-durable-applications-rust-temporal-rust-sdk-now-generally-available), registers the workflow and activity implementations and polls the Temporal Server for tasks. Its activities call the Enrichment Service, the Agent Service and the PostgreSQL Service over gRPC with `tonic`. (ECHO-95)
+The Update Service, a Rust process built with the [Temporal Rust SDK](https://temporal.io/blog/build-durable-applications-rust-temporal-rust-sdk-now-generally-available), registers the workflow and activity implementations and polls the Temporal Server for tasks. Its activities call the Enrichment Service, the Agent Service and the PostgreSQL Service over gRPC with `tonic`. (~~ECHO-111~~, ECHO-115)
 
 - **Task queues:** see [[update_service#Temporal Worker Configuration|Update Service]].
   - `update-service` for workflows and merges, and `agent-service` for AI activities. (ECHO-95)
-  - One `provider-<name>` queue per provider. (ECHO-113)
+  - One `provider-<name>` queue per provider. (~~ECHO-113~~)
 - **Scaling:** add worker replicas. Temporal spreads tasks across every worker polling a queue, and the rate limits below stay the same however many workers there are. (ECHO-95)
 
 ---
@@ -74,9 +74,10 @@ The Update Service, a Rust process built with the [Temporal Rust SDK](https://te
 | **Activity** | One step of a workflow, a gRPC call to another service. Retried on its own when it fails. |
 | **Timer** | A durable wait, such as a tracked episode sleeping until its air time. |
 | **Schedule** | A recurring start: the weekly sweep, the daily score refresh and the daily episode tracking, each with the `Skip` overlap policy so a run still going is never started twice. |
-| **Signal** | A message to a running workflow, such as `merge_requested` sent to a work's refresh after a synopsis is written. |
+| **Signal** | A fire-and-forget message to a running workflow, such as `merge_requested` sent to a work's refresh after a synopsis is written. |
+| **Update** | A validated request to a running workflow, such as `fetch_requested` (rejected before history if its payload is malformed). |
 | **Priority and fairness** | The order tasks leave a queue: user requests first, then episode tracking, then the sweep and the seed load sharing what is left. |
-| **Namespace** | All Echora workflows run in the `echora` namespace. |
+| **Namespace** | Echora workflows run in the `echora` namespace in production and in `echora-dev` in development. |
 
 ---
 
@@ -84,10 +85,10 @@ The Update Service, a Rust process built with the [Temporal Rust SDK](https://te
 
 | Setting | Value |
 |---------|-------|
-| Namespace | `echora` (ECHO-95) |
-| Retention | 7 days. A week of refreshes is hundreds of thousands of closed workflows, and a longer retention multiplies what the visibility database holds and what its count queries scan; measured at full volume before production (ECHO-95) |
+| ~~Namespace~~ | ~~`echora` in production, `echora-dev` in development (ECHO-95)~~ |
+| Retention | 7 days. A week of refreshes is hundreds of thousands of closed workflows, and a longer retention multiplies what the visibility database holds and what its count queries scan; measured at full volume before production. Set on `echora` by the deployed `admin-tools` step; the dev server keeps Temporal's default (P-ECHO-21) |
 | Archival | Disabled; enable for long-term audit if needed |
-| Search attribute | `RefreshTrigger`, a keyword, created with `temporal operator search-attribute create --namespace echora --name RefreshTrigger --type Keyword`, and with `--search-attribute RefreshTrigger=Keyword` on the dev server (ECHO-95) |
+| ~~Search attribute~~ | ~~`RefreshTrigger`, a keyword, created with `temporal operator search-attribute create --namespace echora --name RefreshTrigger --type Keyword`, and with `--search-attribute RefreshTrigger=Keyword` on the dev server (ECHO-95)~~ |
 
 ---
 
@@ -95,28 +96,28 @@ The Update Service, a Rust process built with the [Temporal Rust SDK](https://te
 
 ### Priority and fairness
 
-> **Linear:** ECHO-113
+> **Linear:** ~~ECHO-113~~
 
 [Task Queue Priority and Fairness](https://docs.temporal.io/develop/task-queue-priority-fairness) are generally available from server [1.31.0](https://github.com/temporalio/temporal/releases/tag/v1.31.0), for self-hosted servers too. That release turns on the new matcher by default, so priority keys are respected without extra configuration.
 
 - **Priority** is on by default. Each workflow or activity sets a priority key from 1 (first) to 5, and a task without one gets 3. Activities inherit their workflow's priority unless they set their own.
-- **Fairness** must be turned on in the dynamic config with `matching.enableFairness: true`, for the namespace or for the provider queues. Tasks then carry a fairness key and weight, and tasks of one priority are dispatched in proportion to their keys' weights.
+- **Fairness** must be turned on in the dynamic config (`docker/temporal/dynamic_config.yaml`) with `matching.enableFairness: true`, for the namespace or for the provider queues. Tasks then carry a fairness key and weight, and tasks of one priority are dispatched in proportion to their keys' weights.
 
 The keys the Update Service uses are listed in [[update_service#Provider rate limits|Update Service]].
 
 ### Partitions
 
-> **Linear:** ECHO-113
+> **Linear:** ~~ECHO-113~~
 
-A task queue has 4 partitions by default, and tasks are spread across them at random. Priority and fairness are exact only within one partition, so with several partitions a sweep task on a lightly loaded partition can go ahead of a user's task on a busy one. The provider queues carry less than one task a second, far below the roughly 400 a second that needs more than one partition, so each runs on a single partition:
+A task queue has 4 partitions by default, and tasks are spread across them at random. Priority and fairness are exact only within one partition, so with several partitions a sweep task on a lightly loaded partition can go ahead of a user's task on a busy one. The provider queues carry less than one task a second, far below the roughly 400 a second that needs more than one partition, so `docker/temporal/dynamic_config.yaml` pins each `provider-<name>` queue to a single partition across both `echora` (prod) and `echora-dev` (dev):
 
 ```yaml
-# dynamic config, one entry per provider queue
+# docker/temporal/dynamic_config.yaml, one entry per provider queue
 matching.numTaskqueueReadPartitions:
-  - constraints: { namespace: 'echora', taskQueueName: 'provider-anidb' }
+  - constraints: { taskQueueName: 'provider-anidb' }
     value: 1
 matching.numTaskqueueWritePartitions:
-  - constraints: { namespace: 'echora', taskQueueName: 'provider-anidb' }
+  - constraints: { taskQueueName: 'provider-anidb' }
     value: 1
 ```
 
@@ -124,9 +125,9 @@ Read and write partitions are set to the same value. On a running server, loweri
 
 ### Rate limits
 
-> **Linear:** ECHO-113
+> **Linear:** ~~ECHO-113~~
 
-Each provider queue's rate limit is set on the queue itself, not in each worker:
+Each provider queue's rate limit is set on the queue itself via Temporal's `UpdateTaskQueueConfig` RPC, not by worker polls alone. During deployment, run the one-shot `update_service configure-queues` subcommand, which reads the single-source-of-truth limits from `temporal_workflows::resolve_provider_worker_policy` (and `ANIDB_DAILY_BUDGET`) and applies them idempotently to all `provider-*` activity queues. Operators can also adjust any queue live without a deploy using the Temporal CLI:
 
 ```bash
 temporal task-queue config set \
@@ -137,7 +138,7 @@ temporal task-queue config set \
   --queue-rps-limit-reason "AniDB daily budget: 150 a day"
 ```
 
-A limit set this way takes precedence over `max_task_queue_activities_per_second` in the workers' options, so workers deployed with different values cannot fight over it. A per-fairness-key limit (`fairness-key-rps-limit-default`) can also cap the seed load's share of a provider. The limits live in a script beside the deployment, so they are versioned with it.
+A limit set this way takes precedence over `max_task_queue_activities_per_second` in the workers' options, so workers deployed with different values cannot fight over it, and normal worker restarts (`update_service` without `configure-queues`) never overwrite live operator overrides. A per-fairness-key limit (`fairness-key-rps-limit-default`) can also cap the seed load's share of a provider.
 
 ### Worker Versioning
 
@@ -148,7 +149,7 @@ A limit set this way takes precedence over `max_task_queue_activities_per_second
 - **Pinned:** refreshes and `WriteSynopsisWorkflow`, which finish in minutes, so an old worker version drains quickly.
 - **Moves to new code:** `SweepCatalogueWorkflow`, `LoadSeedReleaseWorkflow` and `FetchBudgetedPagesWorkflow` continue as new between batches and take the new version there. Episode trackers, which live up to two weeks, use auto-upgrade, with patching where their steps change.
 
-A one-day spike with the Rust SDK proves each feature the workflows use before the Update Service is built: the `USE_EXISTING` conflict policy, signal-with-start, schedules, search attributes and visibility counts, priority and fairness keys, and Worker Versioning. The Rust SDK's worker options take a deployment-based versioning strategy (`WorkerVersioningStrategy::WorkerDeploymentBased`).
+~~A one-day spike with the Rust SDK proves each feature the workflows use before the Update Service is built: the `USE_EXISTING` conflict policy, signal-with-start, schedules, search attributes and visibility counts, priority and fairness keys, and Worker Versioning. The Rust SDK's worker options take deployment-based versioning through `WorkerDeploymentOptions`. (ECHO-95)~~
 
 ---
 
@@ -156,11 +157,11 @@ A one-day spike with the Rust SDK proves each feature the workflows use before t
 
 > **Linear:** ECHO-95
 
-Local development uses the [Temporal CLI](https://docs.temporal.io/cli) dev server: one process with an in-memory or file database, the Web UI on port 8233, and no separate containers.
+~~Local development uses the [Temporal CLI](https://docs.temporal.io/cli) dev server, one process with an in-memory or file database, the Web UI on port 8233, and no separate containers. (ECHO-95)~~
 
 ```bash
 temporal server start-dev \
-  --namespace echora \
+  --namespace echora-dev \
   --db-filename .temporal/dev.db \
   --search-attribute RefreshTrigger=Keyword \
   --dynamic-config-value matching.enableFairness=true \
@@ -168,11 +169,11 @@ temporal server start-dev \
   --dynamic-config-value matching.numTaskqueueWritePartitions=1
 ```
 
-One partition for every queue is fine on a dev server, which runs a single process.
+~~One partition for every queue is fine on a dev server, which runs a single process. (ECHO-95)~~
 
-When the services run in containers through `docker/docker-compose.dev.yml`, the same dev server runs there too, from the `temporalio/temporal` image with the same flags and a volume for its file database, so the containerized Update Service worker reaches it inside Compose. The CLI dev server stays for running the worker on the host. Both are for development only.
+~~When the services run in containers through `docker/docker-compose.dev.yml`, the same dev server runs there too, from the `temporalio/temporal` image with the same flags and a volume for its file database, so the containerized Update Service worker reaches it inside Compose. The CLI dev server stays for running the worker on the host. Both are for development only. (ECHO-95)~~
 
-The Rust SDK's `testing` feature can also start and stop a dev server from tests.
+~~The Rust SDK's `testing` feature starts and stops a dev server from tests, through `temporal_workflows`' `test-util` feature. (ECHO-95)~~
 
 ## Deployed Setup
 
@@ -216,18 +217,18 @@ temporal-ui:
     - "8080:8080"
 ```
 
-The password comes from the environment file, never from the compose file. The dynamic config file sets `matching.enableFairness`, and a one-shot `admin-tools` step after the server starts creates the `echora` namespace when it is missing and applies the task queue rate limits.
+The password comes from the environment file, never from the compose file. The dynamic config file sets `matching.enableFairness`, and a one-shot `admin-tools` step after the server starts creates the `echora` namespace with a retention of 7 days when it is missing and applies the task queue rate limits.
 
 ---
 
 ## Operational Notes
 
 - **Workflow determinism**: workflow code never reads the system clock, draws random numbers or does I/O. It uses the SDK's workflow time and runs every side effect as an activity. (P-ECHO-12)
-- **Activity retries and timeouts**: set per activity. Starting values are in [[update_service#Activity timeouts|Update Service]]. (ECHO-111)
+- **Activity retries and timeouts**: set per activity. Starting values are in [[update_service#Activity timeouts|Update Service]]. (~~ECHO-111~~)
 - **Workflow timeouts**: long-running workflows continue as new instead of growing one history.
   - The weekly sweep continues as new between pages. (ECHO-117)
   - The seed load continues as new between batches. (ECHO-120)
-- **Payload size**: activities pass only IDs, keys and flags, never page bodies or merged records. See [[update_service#Only references pass through Temporal|Update Service]]. (ECHO-111)
+- **Payload size**: activities pass only IDs, keys and flags, never page bodies or merged records. See [[update_service#Only references pass through Temporal|Update Service]]. (~~ECHO-111~~)
 
 ---
 
@@ -240,12 +241,12 @@ Use the [Temporal Developer Skill](https://temporal.io/blog/introducing-temporal
 
 The rules these workflows follow, each explained in [[update_service|Update Service]]:
 
-- Other workflows are started through the client in an activity, never as child workflows. (ECHO-111)
+- Other workflows are started through the client in an activity, never as child workflows. (~~ECHO-111~~)
 - An activity waiting on a long gRPC call heartbeats while it waits.
-  - `refresh_page` heartbeats while `FetchPage` runs. (ECHO-111)
+  - `refresh_page`, `merge_anime`, `merge_episode`, `merge_character`, and `start_entity_workflows` heartbeat every 20 seconds and watch cancellation. (~~ECHO-111~~, ~~ECHO-112~~)
   - `write_synopsis` heartbeats while `WriteSynopsis` runs. (ECHO-115)
-- A gRPC status a retry cannot fix is returned as a non-retryable failure. (ECHO-111)
-- A workflow checks for a pending `merge_requested` before it ends. (ECHO-111)
+- A gRPC status a retry cannot fix is returned as a non-retryable failure. (~~ECHO-111~~)
+- A workflow checks for pending `merge_requested` signals or `fetch_requested` updates after every final activity (`start_entity_workflows` and `record_refresh`), right before it returns. (~~ECHO-111~~, ~~ECHO-112~~)
 
 ---
 

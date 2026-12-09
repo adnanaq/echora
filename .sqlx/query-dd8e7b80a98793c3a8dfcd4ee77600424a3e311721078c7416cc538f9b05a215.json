@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT link.provider AS \"provider!: Provider\", link.address, link.anime_id\n        FROM anime_source link\n        JOIN UNNEST($1::text[], $2::text[]) AS target(provider, address)\n          ON link.provider = target.provider\n         AND link.entity_type = 'anime'\n         AND link.address = target.address\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "provider!: Provider",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "address",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "anime_id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "dd8e7b80a98793c3a8dfcd4ee77600424a3e311721078c7416cc538f9b05a215"
+}

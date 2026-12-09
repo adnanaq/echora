@@ -10,18 +10,24 @@ publish.workspace = true
 workspace = true
 
 [features]
-# Error constructors for callers' tests; real errors come from the database driver.
+# Error constructors and outbox row test helpers for callers' tests.
 test-util = []
 
 [dependencies]
 chrono = { workspace = true, features = ["clock", "std"] }
+echora_domain = { workspace = true, features = ["proto", "sqlx"] }
+echora_protos.workspace = true
+event_bus.workspace = true
 flate2 = { workspace = true, features = ["rust_backend"] }
-prost = { workspace = true, features = ["derive", "std"] }
+prost = { workspace = true, features = ["std"] }
+prost-types = { workspace = true, features = ["std"] }
 sha2 = { workspace = true, features = ["std"] }
 sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls", "postgres", "migrate", "macros", "chrono", "uuid"] }
 tracing.workspace = true
+url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
-tracing-subscriber = { workspace = true, features = ["fmt"] }
+postgres_db = { workspace = true, features = ["test-util"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tracing-test = { workspace = true, features = ["no-env-filter"] }

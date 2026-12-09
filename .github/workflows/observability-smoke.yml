@@ -35,6 +35,19 @@ jobs:
       - name: Create shared Docker network
         run: docker network create echora_observability-network || true
 
+      # promtool runs from the compose file's prometheus service, so it is the same Prometheus
+      # version, reading the rules from the same path, as the stack itself.
+      - name: Check alert rules
+        run: |
+          docker compose -f docker/docker-compose.obs.yml run --rm --no-deps \
+            --entrypoint promtool prometheus check rules /etc/prometheus/alert-rules.yml
+
+      - name: Test alert rules
+        run: |
+          docker compose -f docker/docker-compose.obs.yml run --rm --no-deps \
+            -v "$PWD/docker/observability/prometheus-alert-rules.test.yaml:/etc/prometheus/alert-rules.test.yml:ro" \
+            --entrypoint promtool prometheus test rules /etc/prometheus/alert-rules.test.yml
+
       - name: Start observability stack
         run: docker compose -f docker/docker-compose.obs.yml up -d
 

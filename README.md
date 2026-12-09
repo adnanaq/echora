@@ -159,6 +159,8 @@ docker compose -f docker/docker-compose.dev.yml up -d --build
 | review page (HTTP, this machine only) | <http://127.0.0.1:8003>                                 |
 | postgres_service (gRPC)               | `localhost:8004`                                        |
 | agent_service (gRPC)                  | `localhost:8005`                                        |
+| Temporal (gRPC / UI)                  | `localhost:7233` / <http://localhost:8233>              |
+| NATS JetStream (clients / monitoring) | `localhost:4222` / <http://localhost:8222>              |
 | Qdrant dashboard                      | <http://localhost:6333/dashboard>                       |
 | Redis                                 | `localhost:6379`                                        |
 | RedisInsight                          | <http://localhost:5540> (add host `redis`, port `6379`) |
@@ -178,7 +180,7 @@ uv sync
 .venv/bin/python --version        # Python 3.14.x
 
 # 2. Start only the backing services
-docker compose -f docker/docker-compose.dev.yml up -d qdrant redis postgres
+docker compose -f docker/docker-compose.dev.yml up -d qdrant redis postgres nats
 
 # 3. Run a service
 ./pants run apps/vector_service:vector_service        # gRPC on :8001
@@ -186,6 +188,7 @@ docker compose -f docker/docker-compose.dev.yml up -d qdrant redis postgres
 ./pants run apps/review_page:review_page               # HTTP on 127.0.0.1:8003
 cargo run -p postgres_service                          # gRPC on :8004
 ./pants run apps/agent_service:agent_service           # gRPC on :8005
+cargo run -p update_service                            # Temporal worker (TEMPORAL_ADDRESS, default :7233)
 ```
 
 Pants resolves its own interpreter from `PATH`, independently of the venv. If
@@ -241,6 +244,15 @@ Qdrant is plain HTTP either way:
 ```bash
 curl http://localhost:6333/healthz
 ```
+
+NATS answers on its monitoring port, and `nats-box` lists the streams the PostgreSQL Service created:
+
+```bash
+curl "http://localhost:8222/healthz?js-enabled-only=true"
+docker exec echora-dev-nats-box nats stream ls
+```
+
+The `Messages` column of `ANIME_EVENTS` grows as the outbox relay publishes the events saves wrote. A row the relay cannot publish is parked and raises the `OutboxRowParked` alert, and `crates/postgres_service/README.md` explains how to send it again.
 
 ```bash
 docker compose -f docker/docker-compose.dev.yml ps       # health status
@@ -342,8 +354,8 @@ The canonical model in `libs/common/src/common/models/anime.py` is the one sourc
   - every stored field of `Anime`, `Episode` and `Character` has the table or column the naming rule in `docs/architecture/Database Schema.md` (Naming Rule) gives it. Fields the rule cannot derive, or that are not stored yet, are listed with their reason in the script's `FIELD_EXCEPTIONS`.
 
 ```bash
-PYTHONPATH=libs/common/src uv run python scripts/check_anime_model_proto_contract.py
-PYTHONPATH=libs/common/src uv run python scripts/check_postgres_schema.py
+PYTHONPATH=libs/common/src uv run --only-group model-checks python scripts/check_anime_model_proto_contract.py
+PYTHONPATH=libs/common/src uv run --only-group model-checks python scripts/check_postgres_schema.py
 ```
 
 `.github/workflows/postgres-schema-check.yml` runs the schema check whenever the model, the migrations or the script change.
@@ -510,7 +522,10 @@ uv run python script.py
   - `apps/vector_service` (gRPC on `:8001`)
   - `apps/enrichment_service` (gRPC on `:8002`)
   - `apps/review_page` (HTTP on `127.0.0.1:8003`)
-  - `crates/postgres_service` (gRPC on `:8004`)
+  - `crates/postgres_service` (gRPC on `:8004`; sets up the NATS JetStream streams at startup, and its outbox relay publishes saved events to them)
+  - `crates/event_bus` (NATS JetStream subjects, stream definitions and connecting, shared by the services)
+  - `crates/temporal_workflows` (Temporal workflow and activity definitions: `RefreshAnimeWorkflow`, `RefreshEpisodeWorkflow`, `RefreshCharacterWorkflow`)
+  - `crates/update_service` (Temporal Rust worker process with provider queue rate limits via `configure-queues`, fallback RPS/browser activity caps, priority/fairness weights, and split-ready fetch/merge `enrichment_service` routing)
 - Active vector gRPC methods:
   - `VectorAdminService`: `Health`, `GetStats`
   - `VectorSearchService`: `Search`

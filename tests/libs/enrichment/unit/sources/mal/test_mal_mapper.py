@@ -4,6 +4,9 @@ from enrichment.sources.mal.mal_mapper import (
     anime_from_mal,
     character_from_mal,
     episode_from_mal,
+    map_mal_anime_episode_responses,
+    map_mal_anime_responses,
+    map_mal_character_responses,
 )
 from enrichment.sources.mal.mal_models import (
     EpisodeCharacterRef,
@@ -21,6 +24,7 @@ from enrichment.sources.mal.mal_models import (
     MalTrailer,
     MalVoiceActorRef,
 )
+from shared_proto.v1.merge_pb2 import PageResponse
 
 ONE_PIECE_URL = "https://myanimelist.net/anime/21"
 LUFFY_URL = "https://myanimelist.net/character/40"
@@ -166,9 +170,9 @@ def test_anime_from_mal_without_statistics_gives_no_mal_statistics() -> None:
 
 def test_anime_from_mal_broadcast_parts_give_broadcast() -> None:
     assert anime_from_mal(_one_piece())["broadcast"] == {
-        "day": "Sundays",
-        "time": "23:15",
-        "timezone": "JST",
+        "day": 7,
+        "jp_time": "23:15:00",
+        "timezone": "Asia/Tokyo",
     }
 
 
@@ -600,3 +604,123 @@ def test_episode_from_mal_anime_id_added_when_given() -> None:
 
 def test_episode_from_mal_output_keys_are_episode_fields() -> None:
     assert set(episode_from_mal(_episode())) <= set(Episode.model_fields)
+
+
+def test_map_mal_anime_responses_valid_html_returns_canonical_anime() -> None:
+    anime_html = b"""
+    <html><head><link rel="canonical" href="https://myanimelist.net/anime/1/Cowboy_Bebop" /></head>
+    <body>
+      <h1 class="title-name"><strong>Cowboy Bebop</strong></h1>
+      <div class="spaceit_pad"><span class="dark_text">Type:</span> <a href="/topanime.php?type=tv">TV</a></div>
+      <div class="spaceit_pad"><span class="dark_text">Episodes:</span> 26</div>
+      <div class="spaceit_pad"><span class="dark_text">Status:</span> Finished Airing</div>
+    </body></html>
+    """
+    canonical = map_mal_anime_responses(
+        [PageResponse(request_name="main", content_type="text/html", body=anime_html)],
+    )
+
+    assert canonical["title"] == "Cowboy Bebop"
+    assert canonical["episode_count"] == 26
+    assert canonical["sources"] == ["https://myanimelist.net/anime/1/Cowboy_Bebop"]
+
+
+def test_map_mal_anime_responses_missing_main_raises_value_error() -> None:
+    with pytest.raises(ValueError, match="main"):
+        map_mal_anime_responses(
+            [
+                PageResponse(
+                    request_name="pics", content_type="text/html", body=b"<html/>"
+                )
+            ]
+        )
+
+
+def test_map_mal_character_responses_valid_html_returns_canonical_character() -> None:
+    char_html = """
+    <html><body>
+      <h2 class="normal_header">Jet Black <small>(ジェット・ブラック)</small></h2>
+      <div id="content"><table border="0"><tr><td class="borderClass">
+        <div style="text-align: center;"><img class="portrait" src="https://cdn.myanimelist.net/images/characters/1.jpg" /></div>
+      </td><td>
+        <h2 class="normal_header">Jet Black</h2>
+        Member Favorites: 1,234
+      </td></tr></table></div>
+    </body></html>
+    """.encode()
+    canonical = map_mal_character_responses(
+        [PageResponse(request_name="main", content_type="text/html", body=char_html)],
+    )
+
+    assert canonical["name"] == "Jet Black"
+
+
+def test_map_mal_character_responses_canonical_link_populates_sources() -> None:
+    char_html = b"""
+    <html>
+      <head><link rel="canonical" href="https://myanimelist.net/character/3/Jet_Black" /></head>
+      <body><h2 class="normal_header">Jet Black</h2></body>
+    </html>
+    """
+    canonical = map_mal_character_responses(
+        [PageResponse(request_name="main", content_type="text/html", body=char_html)]
+    )
+
+    assert canonical["sources"] == ["https://myanimelist.net/character/3/Jet_Black"]
+
+
+def test_map_mal_character_responses_canonical_link_with_equals_spaces_populates_sources() -> (
+    None
+):
+    char_html = b"""
+    <html>
+      <head><link rel ="canonical" href ="https://myanimelist.net/character/3/Jet_Black" /></head>
+      <body><h2 class="normal_header">Jet Black</h2></body>
+    </html>
+    """
+    canonical = map_mal_character_responses(
+        [PageResponse(request_name="main", content_type="text/html", body=char_html)]
+    )
+
+    assert canonical["sources"] == ["https://myanimelist.net/character/3/Jet_Black"]
+
+
+def test_map_mal_anime_episode_responses_orders_list_pages_by_page_number(
+    original_datadir,
+) -> None:
+    episode_list_dir = original_datadir.parent / "test_mal_episode_parser"
+
+    def build_list_response(request_name: str, page_name: str) -> PageResponse:
+        return PageResponse(
+            request_name=request_name,
+            content_type="text/html",
+            body=(episode_list_dir / f"{page_name}.html").read_bytes(),
+        )
+
+    episodes = map_mal_anime_episode_responses(
+        [
+            build_list_response("episodes_page_2", "one_piece_episodes_offset_100"),
+            build_list_response("main", "one_piece_episodes"),
+            build_list_response("episodes_page_1", "one_piece_episodes"),
+        ]
+    )
+
+    assert [episode["episode_number"] for episode in episodes] == list(range(1, 201))
+    assert episodes[0]["sources"] == [
+        "https://myanimelist.net/anime/21/One_Piece/episode/1"
+    ]
+    assert episodes[49]["is_filler"] is True
+
+
+def test_map_mal_anime_episode_responses_without_list_pages_gives_no_episodes() -> None:
+    assert map_mal_anime_episode_responses([]) == []
+
+
+def test_map_mal_responses_missing_or_empty_html_raises_value_error() -> None:
+    empty_main = [PageResponse(request_name="main", content_type="text/html", body=b"")]
+    with pytest.raises(ValueError, match="yielded no anime data"):
+        map_mal_anime_responses(empty_main)
+    with pytest.raises(ValueError, match="missing required 'main'"):
+        map_mal_character_responses([])
+    with pytest.raises(ValueError, match="yielded no character data"):
+        map_mal_character_responses(empty_main)

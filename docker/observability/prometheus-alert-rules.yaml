@@ -185,3 +185,122 @@ groups:
         annotations:
           summary: "Prometheus scrape target down"
           description: "Target {{ $labels.instance }} (job={{ $labels.job }}) is unreachable."
+
+  # ---------------------------------------------------------------------------
+  # NATS JetStream: the event bus, from nats-exporter (docker-compose.obs-link.yml)
+  # ---------------------------------------------------------------------------
+  - name: echora.nats
+    rules:
+      # status_value is 1 only when /healthz?js-enabled-only=true answers "ok", and 0 when
+      # it answers anything else or NATS cannot be reached. It checks one node only; a
+      # cluster also needs the js-meta-only check (P-ECHO-21).
+      - alert: NatsJetStreamUnhealthy
+        expr: nats_healthz_js_enabled_only_status_value == 0
+        for: 2m
+        labels:
+          severity: critical
+          component: nats
+        annotations:
+          summary: "NATS JetStream is not healthy"
+          description: >
+            {{ $labels.server_id }} reports "{{ $labels.value }}" for its JetStream health check.
+            Catalogue events wait in the outbox until it recovers.
+
+      # A dead-letter advisory means a consumer gave up on a catalogue event or terminated it.
+      # last_seq only rises, so an advisory expiring from ANIME_DLQ cannot hide a new one, and
+      # it falls only when the stream is deleted and created again. increase() reads that fall
+      # as a reset and still counts advisories that arrive after it, where delta() would net
+      # them against the fall and miss them.
+      - alert: AnimeEventDeadLettered
+        expr: increase(nats_stream_last_seq{stream_name="ANIME_DLQ"}[5m]) > 0
+        labels:
+          severity: warning
+          component: nats
+        annotations:
+          summary: "A catalogue event reached ANIME_DLQ"
+          description: >
+            {{ $value | humanize }} new dead-letter advisories in the last 5 minutes.
+            Read them with: docker exec echora-dev-nats-box nats stream view ANIME_DLQ
+
+      # The PostgreSQL Service creates the three streams, and again after each reconnect. A
+      # stream stays missing when JetStream refuses its settings, such as a stored stream with
+      # another storage type, or when it is deleted while the service stays connected. Each
+      # stream is counted once whatever server leads it, and the alert waits while JetStream
+      # itself is unhealthy, which NatsJetStreamUnhealthy reports.
+      - alert: NatsEventStreamMissing
+        expr: |
+          (
+            count(count by (stream_name) (
+              nats_stream_last_seq{stream_name=~"ANIME_EVENTS|ANIME_DLQ|NOTIFICATION_EVENTS"}
+            )) or vector(0)
+          ) < 3
+          and on() max(nats_healthz_js_enabled_only_status_value) == 1
+        for: 5m
+        labels:
+          severity: critical
+          component: nats
+        annotations:
+          summary: "A NATS event stream is missing"
+          description: >
+            Only {{ $value }} of ANIME_EVENTS, ANIME_DLQ and NOTIFICATION_EVENTS exist.
+            Check the postgres-service log for "JetStream refused stream", or restart the
+            service to create a deleted stream again.
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL Service: outbox relay
+  # ---------------------------------------------------------------------------
+  - name: echora.postgres_service
+    rules:
+      # The relay parks a row after RELAY_MAX_FAILURES sends JetStream refused, such as a
+      # subject no stream holds, so it stops blocking the rows behind it. A parked row is never
+      # sent until someone fixes the cause and clears parked_at, so every one needs a look. The
+      # relay records the counter as 0 when it is created, so increase() sees the first park after a
+      # restart, and reads a restart's reset to 0 as a reset rather than a fall. Note: the default
+      # 60s OTel PeriodicReader interval (plus the 15s Prometheus scrape interval) leaves a brief
+      # startup window before 0 is scraped, and running multiple replicas without instance labels
+      # shares one counter series; a standing SQL gauge of parked rows closes both gaps.
+      - alert: OutboxRowParked
+        expr: sum by (exported_job, deployment_environment) (increase(outbox_relay_rows_parked_total[5m])) > 0
+        labels:
+          severity: warning
+          component: postgres-service
+        annotations:
+          summary: "An outbox row was parked"
+          description: >
+            Outbox rows were parked in the last 5 minutes ({{ $value | humanize }}), and they will
+            not be published. Find them in the postgres-service log as outbox.row.parked, or as
+            the outbox rows whose parked_at is set. Fix the cause, then clear parked_at and
+            publish_failures to send them again.
+
+  # ---------------------------------------------------------------------------
+  # Update Service: Temporal workflow and activity health
+  # ---------------------------------------------------------------------------
+  - name: echora.update_service
+    rules:
+      - alert: UpdateServiceWorkflowTaskFailures
+        expr: sum(rate(temporal_workflow_task_execution_failed_total[5m])) > 0
+        for: 5m
+        labels:
+          severity: warning
+          service: update-service
+        annotations:
+          summary: "Update Service workflow tasks are failing"
+          description: >
+            Temporal workflow tasks are failing at {{ $value | humanize }}/sec.
+            Check for nondeterminism errors or unhandled workflow panics.
+
+      - alert: UpdateServiceActivityHighFailureRate
+        expr: |
+          (
+            sum(rate(temporal_activity_execution_failed_total[10m]))
+            / clamp_min(sum(rate(temporal_activity_task_received_total[10m])), 0.001)
+          ) > 0.25
+        for: 10m
+        labels:
+          severity: warning
+          service: update-service
+        annotations:
+          summary: "Update Service activity failure rate above 25%"
+          description: >
+            {{ $value | humanizePercentage }} of Temporal activities are failing.
+            Check postgres_service, enrichment_service, and provider availability.

@@ -46,6 +46,26 @@ class EnrichmentServiceStub:
                 request_serializer=v1_dot_enrichment__service__pb2.RunPipelineRequest.SerializeToString,
                 response_deserializer=v1_dot_enrichment__service__pb2.RunPipelineResponse.FromString,
                 _registered_method=True)
+        self.FetchPage = channel.unary_unary(
+                '/enrichment_service.v1.EnrichmentService/FetchPage',
+                request_serializer=v1_dot_enrichment__service__pb2.FetchPageRequest.SerializeToString,
+                response_deserializer=v1_dot_enrichment__service__pb2.FetchPageResponse.FromString,
+                _registered_method=True)
+        self.MergeAnime = channel.unary_unary(
+                '/enrichment_service.v1.EnrichmentService/MergeAnime',
+                request_serializer=v1_dot_enrichment__service__pb2.MergeAnimeRequest.SerializeToString,
+                response_deserializer=v1_dot_enrichment__service__pb2.MergeAnimeResponse.FromString,
+                _registered_method=True)
+        self.MergeEpisode = channel.unary_unary(
+                '/enrichment_service.v1.EnrichmentService/MergeEpisode',
+                request_serializer=v1_dot_enrichment__service__pb2.MergeEpisodeRequest.SerializeToString,
+                response_deserializer=v1_dot_enrichment__service__pb2.MergeEpisodeResponse.FromString,
+                _registered_method=True)
+        self.MergeCharacter = channel.unary_unary(
+                '/enrichment_service.v1.EnrichmentService/MergeCharacter',
+                request_serializer=v1_dot_enrichment__service__pb2.MergeCharacterRequest.SerializeToString,
+                response_deserializer=v1_dot_enrichment__service__pb2.MergeCharacterResponse.FromString,
+                _registered_method=True)
         self.StartSeedCleaning = channel.unary_unary(
                 '/enrichment_service.v1.EnrichmentService/StartSeedCleaning',
                 request_serializer=v1_dot_enrichment__service__pb2.StartSeedCleaningRequest.SerializeToString,
@@ -71,6 +91,34 @@ class EnrichmentServiceServicer:
 
     def RunPipeline(self, request, context):
         """Runs the enrichment pipeline for one selected anime record.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def FetchPage(self, request, context):
+        """Fetches raw provider page responses as received without mapping.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def MergeAnime(self, request, context):
+        """Maps stored pages, merges them into one anime, and applies overrides.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def MergeEpisode(self, request, context):
+        """Maps stored episode pages and list entries into one merged episode.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def MergeCharacter(self, request, context):
+        """Maps stored character pages and applies corrections into one character.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -102,6 +150,26 @@ def add_EnrichmentServiceServicer_to_server(servicer, server):
                     servicer.RunPipeline,
                     request_deserializer=v1_dot_enrichment__service__pb2.RunPipelineRequest.FromString,
                     response_serializer=v1_dot_enrichment__service__pb2.RunPipelineResponse.SerializeToString,
+            ),
+            'FetchPage': grpc.unary_unary_rpc_method_handler(
+                    servicer.FetchPage,
+                    request_deserializer=v1_dot_enrichment__service__pb2.FetchPageRequest.FromString,
+                    response_serializer=v1_dot_enrichment__service__pb2.FetchPageResponse.SerializeToString,
+            ),
+            'MergeAnime': grpc.unary_unary_rpc_method_handler(
+                    servicer.MergeAnime,
+                    request_deserializer=v1_dot_enrichment__service__pb2.MergeAnimeRequest.FromString,
+                    response_serializer=v1_dot_enrichment__service__pb2.MergeAnimeResponse.SerializeToString,
+            ),
+            'MergeEpisode': grpc.unary_unary_rpc_method_handler(
+                    servicer.MergeEpisode,
+                    request_deserializer=v1_dot_enrichment__service__pb2.MergeEpisodeRequest.FromString,
+                    response_serializer=v1_dot_enrichment__service__pb2.MergeEpisodeResponse.SerializeToString,
+            ),
+            'MergeCharacter': grpc.unary_unary_rpc_method_handler(
+                    servicer.MergeCharacter,
+                    request_deserializer=v1_dot_enrichment__service__pb2.MergeCharacterRequest.FromString,
+                    response_serializer=v1_dot_enrichment__service__pb2.MergeCharacterResponse.SerializeToString,
             ),
             'StartSeedCleaning': grpc.unary_unary_rpc_method_handler(
                     servicer.StartSeedCleaning,
@@ -169,6 +237,114 @@ class EnrichmentService:
             '/enrichment_service.v1.EnrichmentService/RunPipeline',
             v1_dot_enrichment__service__pb2.RunPipelineRequest.SerializeToString,
             v1_dot_enrichment__service__pb2.RunPipelineResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def FetchPage(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/enrichment_service.v1.EnrichmentService/FetchPage',
+            v1_dot_enrichment__service__pb2.FetchPageRequest.SerializeToString,
+            v1_dot_enrichment__service__pb2.FetchPageResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def MergeAnime(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/enrichment_service.v1.EnrichmentService/MergeAnime',
+            v1_dot_enrichment__service__pb2.MergeAnimeRequest.SerializeToString,
+            v1_dot_enrichment__service__pb2.MergeAnimeResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def MergeEpisode(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/enrichment_service.v1.EnrichmentService/MergeEpisode',
+            v1_dot_enrichment__service__pb2.MergeEpisodeRequest.SerializeToString,
+            v1_dot_enrichment__service__pb2.MergeEpisodeResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def MergeCharacter(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/enrichment_service.v1.EnrichmentService/MergeCharacter',
+            v1_dot_enrichment__service__pb2.MergeCharacterRequest.SerializeToString,
+            v1_dot_enrichment__service__pb2.MergeCharacterResponse.FromString,
             options,
             channel_credentials,
             insecure,

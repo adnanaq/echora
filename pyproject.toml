@@ -44,6 +44,7 @@ dependencies = [
     "grpcio==1.84.0",
     "grpcio-health-checking==1.84.0",
     "protobuf==7.36.2",
+    "nats-py==2.17.0",  # NATS JetStream client for catalogue events; the server's strict API needs 2.16+
     "flagembedding>=1.4.2",
     # Observability
     "opentelemetry-api==1.45.0",
@@ -62,7 +63,7 @@ dependencies = [
     "filelock>=4.0.9",
     "python-multipart>=0.0.33",  # FastAPI reads the page's form posts with it
     # Match suggestions (libs/match_suggestions): TypeSafe's client for Jev
-    "typesafe-sdk==0.7.5",
+    "typesafe-sdk==0.7.6",
 ]
 
 [project.optional-dependencies]
@@ -124,6 +125,14 @@ dev = [
     "ty>=0.0.84",
     "types-requests>=2.33.0.20260906",
 ]
+# What the scripts that check the anime model import (proto stubs, proto contract, PostgreSQL
+# schema), so CI runs them with `uv run --only-group model-checks` without the project's
+# dependencies. uv.lock picks the versions.
+model-checks = [
+    "grpcio-tools",
+    "langcodes[data]",
+    "pydantic",
+]
 
 [tool.ty.environment]
 # Must stay in sync with requires-python, [tool.ruff] target-version,
@@ -143,6 +152,7 @@ extra-paths = [
     "libs/vector_db_interface/src",
     "libs/vector_processing/src",
     "libs/work_matching/src",
+    "apps/agent_service/src",
     "apps/enrichment_service/src",
     "apps/vector_service/src",
     "apps/review_page/src",

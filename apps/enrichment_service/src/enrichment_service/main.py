@@ -12,14 +12,15 @@ import logging
 import signal
 
 import grpc
-from common.config import get_settings
+from common.config import Settings, get_settings
+from enrichment.sources.base.browser import configure_browser_pool
 from enrichment_proto.v1 import enrichment_service_pb2_grpc
 from grpc_health.v1 import health, health_pb2, health_pb2_grpc
 from http_cache import close_cache
 from observability import setup_telemetry
 
 from .routes import EnrichmentRoutes
-from .runtime import build_runtime
+from .runtime import EnrichmentRuntime, build_runtime
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +82,29 @@ def _register_sigterm_shutdown(
         logger.warning("Unable to register SIGTERM handler without a running loop")
 
 
+async def _close_page_fetchers(runtime: EnrichmentRuntime) -> None:
+    """Close open transport sessions held by registered provider fetchers.
+
+    Args:
+        runtime: Enrichment runtime owning the registered page fetchers.
+    """
+    for page_fetcher in runtime.page_fetchers.values():
+        await page_fetcher.close()
+
+
+def _configure_browser_pool(settings: Settings) -> None:
+    """Apply the configured concurrent browser cap to the enrichment browser pool.
+
+    Args:
+        settings: Application settings containing the enrichment browser pool limit.
+    """
+    max_browsers = settings.enrichment.enrichment_max_concurrent_browsers
+    configure_browser_pool(max_browsers)
+    logger.info(
+        "Configured browser pool limit: max_concurrent_browsers=%d", max_browsers
+    )
+
+
 async def serve() -> None:
     """Start the enrichment_service gRPC server.
 
@@ -93,6 +117,7 @@ async def serve() -> None:
     settings = get_settings()
     # 1. Initialize Telemetry (MUST BE FIRST)
     _setup_observability(settings)
+    _configure_browser_pool(settings)
 
     runtime = await build_runtime(settings)
 
@@ -106,7 +131,14 @@ async def serve() -> None:
 
         interceptors.append(AioServerInterceptor())
 
-    server = grpc.aio.server(interceptors=interceptors)
+    server = grpc.aio.server(
+        interceptors=interceptors,
+        options=[
+            ("grpc.max_send_message_length", 64 * 1024 * 1024),
+            ("grpc.max_receive_message_length", 64 * 1024 * 1024),
+        ],
+        compression=grpc.Compression.Gzip,
+    )
 
     servicer = EnrichmentRoutes(runtime=runtime)
     enrichment_service_pb2_grpc.add_EnrichmentServiceServicer_to_server(
@@ -134,6 +166,7 @@ async def serve() -> None:
     finally:
         logger.info("Shutting down enrichment_service gRPC server")
         await server.stop(grace=5)
+        await _close_page_fetchers(runtime)
         await close_cache()
         from observability import stop_logging
 

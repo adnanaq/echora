@@ -1,0 +1,1098 @@
+//! Update Service Temporal worker settings, gRPC adapters, observability, and runner.
+//!
+//! [`UpdateServiceSettings`] reads three groups of settings:
+//!
+//! - The Temporal connection, through the Temporal SDK's environment configuration:
+//!   `TEMPORAL_ADDRESS`, `TEMPORAL_NAMESPACE`, `TEMPORAL_API_KEY`, the `TEMPORAL_TLS*`
+//!   variables, or a profile in a `temporal.toml` file. An API key or a TLS setting turns
+//!   TLS on, and an address without a scheme gets `https://` when TLS is on, `http://`
+//!   otherwise.
+//! - Worker Versioning and shutdown drain: `WORKER_VERSIONING_ENABLED`,
+//!   `WORKER_VERSIONING_BEHAVIOR`, `WORKER_DEPLOYMENT_NAME`, `WORKER_BUILD_ID`, and
+//!   `WORKER_GRACEFUL_SHUTDOWN_SECONDS`.
+//! - Downstream gRPC addresses and refresh defaults:
+//!   `POSTGRES_SERVICE_ADDRESS`, `ENRICHMENT_SERVICE_ADDRESS`, optional split
+//!   `ENRICHMENT_FETCH_SERVICE_ADDRESS` and `ENRICHMENT_MERGE_SERVICE_ADDRESS`,
+//!   `REFRESH_AFTER_DAYS`, `MERGE_VERSION`, `MERGE_FIRST_WAIT_MINUTES`, and
+//!   `ANIDB_DAILY_BUDGET`.
+//!
+//! Temporal SDK Core OTLP metrics reuse [`common::CommonSettings`] (`OTEL_ENABLED`,
+//! `OTEL_ENABLE_METRICS`, `OTEL_EXPORTER_OTLP_ENDPOINT`, and `ENVIRONMENT`) rather than
+//! reparsing OpenTelemetry settings.
+//!
+//! [`run_workers`] connects one Temporal client and lazy gRPC channels to `postgres_service`
+//! and `enrichment_service`, runs one worker per task queue the Update Service owns
+//! ([`list_worker_queue_specs`]), and drains every worker cleanly when the shutdown future
+//! resolves or any worker stops. [`configure_provider_queues`] applies the authoritative
+//! per-provider queue RPS limits to Temporal via `UpdateTaskQueueConfig` during deployment.
+
+mod grpc_clients;
+
+use std::collections::HashMap;
+use std::fmt;
+use std::future::Future;
+use std::num::NonZeroU32;
+use std::pin::pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context as _, anyhow, bail, ensure};
+use common::CommonSettings;
+use echora_domain::Provider;
+use futures::future::join_all;
+#[doc(inline)]
+pub use grpc_clients::{
+    FETCH_ERROR_METADATA_KEY, FETCH_ERROR_PROVIDER_BLOCKED, GrpcCatalogueAdapter,
+    MAX_GRPC_MESSAGE_BYTES, TemporalWorkflowStarter, build_enrichment_client,
+    build_postgres_client, map_grpc_status, map_workflow_start_error,
+    map_workflow_update_with_start_error,
+};
+use temporal_workflows::{
+    DEFAULT_ANIDB_DAILY_BUDGET, DEFAULT_MERGE_FIRST_WAIT_MINUTES, DEFAULT_MERGE_VERSION,
+    DEFAULT_REFRESH_AFTER_DAYS, DEFAULT_TEMPORAL_NAMESPACE, PAGE_FETCH_PROVIDERS,
+    REFRESH_TRIGGER_SEARCH_ATTRIBUTE, RefreshSettings, SECONDS_PER_MINUTE,
+    UPDATE_SERVICE_TASK_QUEUE, UpdateServicePorts, UpdateServiceWorkerConfig, WorkerQueueSpec,
+    build_update_service_worker_options, resolve_provider_worker_policy,
+};
+use temporalio_client::tonic::{Code, Request};
+use temporalio_client::{Client, ClientOptions, ConnectionOptions};
+use temporalio_common::envconfig::{LoadClientConfigProfileOptions, load_client_config_profile};
+use temporalio_common::protos::temporal::api::enums::v1::{IndexedValueType, TaskQueueType};
+use temporalio_common::protos::temporal::api::operatorservice::v1::{
+    AddSearchAttributesRequest, ListSearchAttributesRequest,
+};
+use temporalio_common::protos::temporal::api::taskqueue::v1::RateLimit;
+use temporalio_common::protos::temporal::api::workflowservice::v1::{
+    DescribeNamespaceRequest, UpdateTaskQueueConfigRequest, update_task_queue_config_request,
+};
+use temporalio_common::telemetry::metrics::CoreMeter;
+use temporalio_common::telemetry::{
+    OtelCollectorOptions, TelemetryOptions, build_otlp_metric_exporter,
+};
+use temporalio_common::worker::{VersioningBehavior, WorkerDeploymentVersion};
+use temporalio_sdk::runtime::RuntimeOptions;
+use temporalio_sdk::{Runtime, Worker, WorkerOptions};
+use tokio::sync::watch;
+use tonic::transport::Endpoint;
+use tracing::{Level, event};
+use url::Url;
+
+/// Default PostgreSQL Service gRPC URL for local development.
+const DEFAULT_POSTGRES_SERVICE_ADDRESS: &str = "http://localhost:8004";
+
+/// Default Enrichment Service gRPC URL for local development.
+const DEFAULT_ENRICHMENT_SERVICE_ADDRESS: &str = "http://localhost:8002";
+
+/// Default graceful shutdown window before Temporal cancels in-flight activities.
+///
+/// Leaves 10 seconds of headroom inside Docker/Kubernetes' standard 30-second stop timeout
+/// so cancelled `refresh_page` activities unwind cleanly before `SIGKILL`.
+const DEFAULT_GRACEFUL_SHUTDOWN_SECONDS: u64 = 20;
+
+/// Interval at which Temporal Core pushes OTLP metrics to the collector.
+///
+/// Matches Prometheus's 15-second scrape interval in `docker/observability/prometheus.yaml`.
+const TEMPORAL_OTEL_METRIC_PERIODICITY: Duration = Duration::from_secs(15);
+
+/// Minimal settings required by `update_service configure-queues` to update Temporal queue limits.
+///
+/// Decoupled from worker-only environment variables (`WORKER_VERSIONING_*`,
+/// `POSTGRES_SERVICE_ADDRESS`, `ENRICHMENT_*`) so deployment jobs and operator runs only need
+/// Temporal connection settings, `TEMPORAL_NAMESPACE`, and `ANIDB_DAILY_BUDGET`. `Debug` output
+/// redacts the Temporal API key.
+#[derive(Clone)]
+pub struct QueueConfigSettings {
+    /// Temporal server connection, including TLS and API key when configured.
+    pub connection: ConnectionOptions,
+    /// Temporal namespace whose provider task queues are configured.
+    pub namespace: String,
+    /// Daily `AniDB` request budget used to pace `provider-anidb` (`ANIDB_DAILY_BUDGET`, default `150`).
+    pub anidb_daily_budget: NonZeroU32,
+}
+
+impl QueueConfigSettings {
+    /// Loads Temporal queue-configuration settings from the Temporal config file and process env.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Temporal connection settings or `ANIDB_DAILY_BUDGET` are invalid.
+    pub fn from_env() -> anyhow::Result<Self> {
+        Self::load(LoadClientConfigProfileOptions::default(), None, |key| {
+            std::env::var(key).ok()
+        })
+    }
+
+    /// Loads Temporal queue-configuration settings from `vars` alone, ignoring config files.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if Temporal connection settings or `ANIDB_DAILY_BUDGET` are invalid.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::collections::HashMap;
+    ///
+    /// use update_service::QueueConfigSettings;
+    ///
+    /// let vars = HashMap::from([
+    ///     ("TEMPORAL_ADDRESS".to_owned(), "temporal:7233".to_owned()),
+    ///     ("WORKER_VERSIONING_ENABLED".to_owned(), "true".to_owned()),
+    /// ]);
+    /// let settings = QueueConfigSettings::from_vars(&vars)?;
+    /// assert_eq!(settings.connection.target.as_str(), "http://temporal:7233/");
+    /// assert_eq!(settings.namespace, "echora-dev");
+    /// assert_eq!(settings.anidb_daily_budget.get(), 150);
+    /// # Ok::<(), anyhow::Error>(())
+    /// ```
+    pub fn from_vars(vars: &HashMap<String, String>) -> anyhow::Result<Self> {
+        let profile_options = LoadClientConfigProfileOptions::builder()
+            .disable_file(true)
+            .build();
+        Self::load(profile_options, Some(vars), |key| vars.get(key).cloned())
+    }
+
+    fn load(
+        profile_options: LoadClientConfigProfileOptions,
+        env_vars: Option<&HashMap<String, String>>,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> anyhow::Result<Self> {
+        let mut profile =
+            load_client_config_profile(profile_options, env_vars).map_err(|config_error| {
+                anyhow!("failed to load Temporal client configuration: {config_error}")
+            })?;
+        let namespace = profile
+            .namespace
+            .take()
+            .filter(|namespace| !namespace.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_TEMPORAL_NAMESPACE.to_owned());
+        let connection = ConnectionOptions::try_from(profile).map_err(|config_error| {
+            anyhow!("invalid Temporal connection settings: {config_error}")
+        })?;
+        // The SDK retries an address it cannot parse with `http://` in front, which turns
+        // input such as `http://` into a target with a path. A gRPC target has no path.
+        ensure!(
+            connection.target.path() == "/",
+            "invalid Temporal connection settings: TEMPORAL_ADDRESS must be host:port or a URL \
+             without a path, got {}",
+            connection.target
+        );
+        let anidb_daily_budget = parse_positive_budget(
+            "ANIDB_DAILY_BUDGET",
+            find_non_blank(&lookup, "ANIDB_DAILY_BUDGET"),
+            DEFAULT_ANIDB_DAILY_BUDGET,
+        )?;
+        Ok(Self {
+            connection,
+            namespace,
+            anidb_daily_budget,
+        })
+    }
+}
+
+impl fmt::Debug for QueueConfigSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("QueueConfigSettings")
+            .field("target", &self.connection.target.as_str())
+            .field("tls", &self.connection.tls_options.is_some())
+            .field(
+                "api_key",
+                &self.connection.api_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("namespace", &self.namespace)
+            .field("anidb_daily_budget", &self.anidb_daily_budget)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Settings for connecting Update Service workers to Temporal and downstream gRPC services.
+///
+/// `Debug` output redacts the Temporal API key.
+#[derive(Clone)]
+pub struct UpdateServiceSettings {
+    /// Temporal server connection, including TLS and API key when configured.
+    pub connection: ConnectionOptions,
+    /// Temporal namespace the workers poll.
+    pub namespace: String,
+    /// Worker Deployment name and build ID the workers report.
+    pub deployment_version: WorkerDeploymentVersion,
+    /// Default versioning behavior, or `None` when Worker Versioning is off.
+    pub versioning_behavior: Option<VersioningBehavior>,
+    /// PostgreSQL Service gRPC URL (default `http://localhost:8004`).
+    pub postgres_service_address: Url,
+    /// Default Enrichment Service gRPC URL (default `http://localhost:8002`).
+    pub enrichment_service_address: Url,
+    /// Enrichment fetch gRPC URL (`ENRICHMENT_FETCH_SERVICE_ADDRESS`, defaults to `enrichment_service_address`).
+    pub enrichment_fetch_service_address: Url,
+    /// Enrichment merge gRPC URL (`ENRICHMENT_MERGE_SERVICE_ADDRESS`, defaults to `enrichment_service_address`).
+    pub enrichment_merge_service_address: Url,
+    /// Age in days before a work or page counts as due (`REFRESH_AFTER_DAYS`, default `7`).
+    pub refresh_after_days: i64,
+    /// Current mapping/merge code version (`MERGE_VERSION`, default `1`).
+    pub merge_version: i32,
+    /// Wait after the first stored page before merging (`MERGE_FIRST_WAIT_MINUTES`, default `10`).
+    pub merge_first_wait_minutes: u64,
+    /// Daily `AniDB` request budget used to pace `provider-anidb` (`ANIDB_DAILY_BUDGET`, default `150`).
+    pub anidb_daily_budget: NonZeroU32,
+    /// Grace period before in-flight activities receive cancellation on worker shutdown.
+    pub graceful_shutdown_period: Duration,
+}
+
+impl UpdateServiceSettings {
+    /// Loads settings from process environment variables and `temporal.toml`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error under the same conditions as [`Self::from_vars`], or if
+    /// the `temporal.toml` file cannot be read.
+    pub fn from_env() -> anyhow::Result<Self> {
+        Self::load(LoadClientConfigProfileOptions::default(), None, |key| {
+            std::env::var(key).ok()
+        })
+    }
+
+    /// Loads settings from `vars` only, ignoring the process environment.
+    ///
+    /// No `temporal.toml` file is read, so the result depends only on `vars`.
+    /// Blank values count as unset, except `TEMPORAL_ADDRESS`, which the
+    /// Temporal SDK rejects when blank.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - `TEMPORAL_ADDRESS` is blank or not a `host:port` address or URL without
+    ///   a path, or the TLS variables are inconsistent (a client certificate without its key);
+    /// - `WORKER_VERSIONING_ENABLED` is not one of `true`, `false`, `1`, `0`, `yes` or `no`;
+    /// - `WORKER_VERSIONING_BEHAVIOR` is not `pinned` or `auto_upgrade`, or is
+    ///   set while Worker Versioning is off;
+    /// - Worker Versioning is on and `WORKER_BUILD_ID` is unset;
+    /// - `POSTGRES_SERVICE_ADDRESS`, `ENRICHMENT_SERVICE_ADDRESS`,
+    ///   `ENRICHMENT_FETCH_SERVICE_ADDRESS`, or `ENRICHMENT_MERGE_SERVICE_ADDRESS` is not a
+    ///   valid URL without a path;
+    /// - `REFRESH_AFTER_DAYS`, `MERGE_VERSION`, `MERGE_FIRST_WAIT_MINUTES`,
+    ///   `ANIDB_DAILY_BUDGET`, or `WORKER_GRACEFUL_SHUTDOWN_SECONDS` is not a valid
+    ///   positive/non-negative integer.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::collections::HashMap;
+    ///
+    /// use update_service::UpdateServiceSettings;
+    ///
+    /// let vars = HashMap::from([("TEMPORAL_ADDRESS".to_owned(), "temporal:7233".to_owned())]);
+    /// let settings = UpdateServiceSettings::from_vars(&vars)?;
+    /// assert_eq!(settings.connection.target.as_str(), "http://temporal:7233/");
+    /// assert_eq!(settings.namespace, "echora-dev");
+    /// assert_eq!(settings.versioning_behavior, None);
+    /// assert_eq!(settings.postgres_service_address.as_str(), "http://localhost:8004/");
+    /// # Ok::<(), anyhow::Error>(())
+    /// ```
+    pub fn from_vars(vars: &HashMap<String, String>) -> anyhow::Result<Self> {
+        let profile_options = LoadClientConfigProfileOptions::builder()
+            .disable_file(true)
+            .build();
+        Self::load(profile_options, Some(vars), |key| vars.get(key).cloned())
+    }
+
+    fn load(
+        profile_options: LoadClientConfigProfileOptions,
+        env_vars: Option<&HashMap<String, String>>,
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> anyhow::Result<Self> {
+        let queue_settings = QueueConfigSettings::load(profile_options, env_vars, &lookup)?;
+        let (deployment_version, versioning_behavior) = load_worker_versioning(&lookup)?;
+
+        let postgres_service_address = parse_grpc_endpoint_url(
+            "POSTGRES_SERVICE_ADDRESS",
+            find_non_blank(&lookup, "POSTGRES_SERVICE_ADDRESS")
+                .as_deref()
+                .unwrap_or(DEFAULT_POSTGRES_SERVICE_ADDRESS),
+        )?;
+        let enrichment_service_address = parse_grpc_endpoint_url(
+            "ENRICHMENT_SERVICE_ADDRESS",
+            find_non_blank(&lookup, "ENRICHMENT_SERVICE_ADDRESS")
+                .as_deref()
+                .unwrap_or(DEFAULT_ENRICHMENT_SERVICE_ADDRESS),
+        )?;
+        let enrichment_fetch_service_address = parse_optional_grpc_endpoint_url(
+            &lookup,
+            "ENRICHMENT_FETCH_SERVICE_ADDRESS",
+            &enrichment_service_address,
+        )?;
+        let enrichment_merge_service_address = parse_optional_grpc_endpoint_url(
+            &lookup,
+            "ENRICHMENT_MERGE_SERVICE_ADDRESS",
+            &enrichment_service_address,
+        )?;
+
+        let refresh_after_days = parse_min_int(
+            "REFRESH_AFTER_DAYS",
+            find_non_blank(&lookup, "REFRESH_AFTER_DAYS"),
+            DEFAULT_REFRESH_AFTER_DAYS,
+            1,
+        )?;
+        let merge_version = parse_min_int(
+            "MERGE_VERSION",
+            find_non_blank(&lookup, "MERGE_VERSION"),
+            DEFAULT_MERGE_VERSION,
+            1,
+        )?;
+        let merge_first_wait_minutes = parse_min_int(
+            "MERGE_FIRST_WAIT_MINUTES",
+            find_non_blank(&lookup, "MERGE_FIRST_WAIT_MINUTES"),
+            DEFAULT_MERGE_FIRST_WAIT_MINUTES,
+            0,
+        )?;
+        let graceful_shutdown_seconds = parse_min_int(
+            "WORKER_GRACEFUL_SHUTDOWN_SECONDS",
+            find_non_blank(&lookup, "WORKER_GRACEFUL_SHUTDOWN_SECONDS"),
+            DEFAULT_GRACEFUL_SHUTDOWN_SECONDS,
+            0,
+        )?;
+
+        Ok(Self {
+            connection: queue_settings.connection,
+            namespace: queue_settings.namespace,
+            deployment_version,
+            versioning_behavior,
+            postgres_service_address,
+            enrichment_service_address,
+            enrichment_fetch_service_address,
+            enrichment_merge_service_address,
+            refresh_after_days,
+            merge_version,
+            merge_first_wait_minutes,
+            anidb_daily_budget: queue_settings.anidb_daily_budget,
+            graceful_shutdown_period: Duration::from_secs(graceful_shutdown_seconds),
+        })
+    }
+
+    /// Returns the Temporal queue-configuration subset of these settings.
+    #[must_use]
+    pub fn to_queue_config_settings(&self) -> QueueConfigSettings {
+        QueueConfigSettings {
+            connection: self.connection.clone(),
+            namespace: self.namespace.clone(),
+            anidb_daily_budget: self.anidb_daily_budget,
+        }
+    }
+
+    /// Returns the worker refresh policy settings passed into Update Service activities.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `refresh_after_days < 1` or `merge_version < 1` (impossible for instances
+    /// loaded through [`Self::from_env`] or [`Self::from_vars`]).
+    #[must_use]
+    pub fn refresh_settings(&self) -> RefreshSettings {
+        RefreshSettings::new()
+            .with_refresh_after_days(self.refresh_after_days)
+            .with_merge_version(self.merge_version)
+            .with_merge_first_wait_seconds(
+                self.merge_first_wait_minutes
+                    .saturating_mul(SECONDS_PER_MINUTE),
+            )
+    }
+}
+
+impl fmt::Debug for UpdateServiceSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UpdateServiceSettings")
+            .field("target", &self.connection.target.as_str())
+            .field("tls", &self.connection.tls_options.is_some())
+            .field(
+                "api_key",
+                &self.connection.api_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("namespace", &self.namespace)
+            .field("deployment_version", &self.deployment_version)
+            .field("versioning_behavior", &self.versioning_behavior)
+            .field(
+                "postgres_service_address",
+                &self.postgres_service_address.as_str(),
+            )
+            .field(
+                "enrichment_service_address",
+                &self.enrichment_service_address.as_str(),
+            )
+            .field(
+                "enrichment_fetch_service_address",
+                &self.enrichment_fetch_service_address.as_str(),
+            )
+            .field(
+                "enrichment_merge_service_address",
+                &self.enrichment_merge_service_address.as_str(),
+            )
+            .field("refresh_after_days", &self.refresh_after_days)
+            .field("merge_version", &self.merge_version)
+            .field("merge_first_wait_minutes", &self.merge_first_wait_minutes)
+            .field("anidb_daily_budget", &self.anidb_daily_budget)
+            .field("graceful_shutdown_period", &self.graceful_shutdown_period)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Lists every task queue the Update Service polls, `update-service` first.
+///
+/// One provider queue follows for each provider in [`PAGE_FETCH_PROVIDERS`], in that order.
+///
+/// `agent-service` is left out, since `agent_service` polls it.
+///
+/// # Examples
+///
+/// ```
+/// use temporal_workflows::{PAGE_FETCH_PROVIDERS, WorkerQueueSpec};
+/// use update_service::list_worker_queue_specs;
+///
+/// let specs = list_worker_queue_specs();
+/// assert_eq!(specs.len(), 1 + PAGE_FETCH_PROVIDERS.len());
+/// assert_eq!(specs[0], WorkerQueueSpec::UpdateService);
+/// ```
+#[must_use]
+pub fn list_worker_queue_specs() -> Vec<WorkerQueueSpec> {
+    let mut specs = Vec::with_capacity(1 + PAGE_FETCH_PROVIDERS.len());
+    specs.push(WorkerQueueSpec::UpdateService);
+    specs.extend(
+        PAGE_FETCH_PROVIDERS
+            .into_iter()
+            .map(WorkerQueueSpec::Provider),
+    );
+    specs
+}
+
+/// Builds Temporal SDK `RuntimeOptions`, wiring OTLP metrics from [`CommonSettings`].
+///
+/// Leaves Temporal Core logging disabled so logs flow through the global `tracing` subscriber
+/// installed by `common::init_telemetry`.
+///
+/// # Errors
+///
+/// Returns an error if the OTLP endpoint URL is invalid or the OTLP metric exporter cannot be
+/// constructed.
+pub fn build_runtime_options(common_settings: &CommonSettings) -> anyhow::Result<RuntimeOptions> {
+    if !(common_settings.observability.otel_enabled
+        && common_settings.observability.otel_enable_metrics)
+    {
+        return Ok(RuntimeOptions::default());
+    }
+    let endpoint = parse_grpc_endpoint_url(
+        "OTEL_EXPORTER_OTLP_ENDPOINT",
+        &common_settings.observability.otel_exporter_otlp_endpoint,
+    )?;
+    let global_tags = HashMap::from([
+        ("service.name".to_owned(), "update-service".to_owned()),
+        (
+            "deployment.environment.name".to_owned(),
+            common_settings.environment.clone(),
+        ),
+    ]);
+    let collector_options = OtelCollectorOptions::builder()
+        .url(endpoint)
+        .global_tags(global_tags)
+        .metric_periodicity(TEMPORAL_OTEL_METRIC_PERIODICITY)
+        .use_seconds_for_durations(true)
+        .build();
+    let core_meter: Arc<dyn CoreMeter> = Arc::new(
+        build_otlp_metric_exporter(collector_options)
+            .context("failed to build Temporal SDK OTLP metric exporter")?,
+    );
+    let telemetry_options = TelemetryOptions::builder().metrics(core_meter).build();
+    RuntimeOptions::builder()
+        .telemetry_options(telemetry_options)
+        .build()
+        .map_err(|err| anyhow!("invalid Temporal SDK runtime options: {err}"))
+}
+
+/// Builds worker options for every task queue the Update Service polls.
+///
+/// The options come back in the order of [`list_worker_queue_specs`].
+///
+/// # Errors
+///
+/// Returns an error if Temporal workflow registration fails for any queue.
+///
+/// # Examples
+///
+/// ```
+/// # #[cfg(feature = "test-util")]
+/// # fn example() -> anyhow::Result<()> {
+/// use std::collections::HashMap;
+///
+/// use temporal_workflows::{PAGE_FETCH_PROVIDERS, UpdateServicePorts};
+/// use update_service::{UpdateServiceSettings, build_all_worker_options};
+///
+/// let settings = UpdateServiceSettings::from_vars(&HashMap::new())?;
+/// let options = build_all_worker_options(&settings, &UpdateServicePorts::noop())?;
+/// assert_eq!(options.len(), 1 + PAGE_FETCH_PROVIDERS.len());
+/// # Ok(())
+/// # }
+/// ```
+pub fn build_all_worker_options(
+    settings: &UpdateServiceSettings,
+    ports: &UpdateServicePorts,
+) -> anyhow::Result<Vec<WorkerOptions>> {
+    let config = UpdateServiceWorkerConfig {
+        deployment_version: settings.deployment_version.clone(),
+        versioning_behavior: settings.versioning_behavior,
+        graceful_shutdown_period: Some(settings.graceful_shutdown_period),
+        ports: ports.clone(),
+        refresh_settings: settings.refresh_settings(),
+        anidb_daily_budget: settings.anidb_daily_budget,
+    };
+    list_worker_queue_specs()
+        .into_iter()
+        .map(|spec| {
+            build_update_service_worker_options(spec, &config)
+                .with_context(|| format!("failed to build worker options for {spec}"))
+        })
+        .collect()
+}
+
+/// Runs one worker per Update Service task queue until shutdown.
+///
+/// Every worker shares one Temporal client and lazy gRPC channels to `postgres_service`
+/// and `enrichment_service`. When `shutdown` resolves, or any worker stops on its own,
+/// every worker stops polling, drains in-flight tasks (cancelling activities after
+/// `graceful_shutdown_period`), and releases its slots on the server before returning.
+/// A `shutdown` that resolves while the workers are still starting ends startup at once
+/// and returns `Ok`.
+///
+/// # Errors
+///
+/// Returns an error if the Temporal runtime or connection fails, the namespace does not
+/// exist, the `RefreshTrigger` search attribute has the wrong type or cannot be created,
+/// a worker cannot be created, or any worker fails while running.
+///
+/// # Examples
+///
+/// ```no_run
+/// use common::CommonSettings;
+/// use update_service::{UpdateServiceSettings, run_workers};
+///
+/// # async fn example() -> anyhow::Result<()> {
+/// let common_settings = CommonSettings::from_env()?;
+/// let settings = UpdateServiceSettings::from_env()?;
+/// run_workers(&settings, &common_settings, async {
+///     let _ = tokio::signal::ctrl_c().await;
+/// })
+/// .await?;
+/// # Ok(())
+/// # }
+/// ```
+pub async fn run_workers<F>(
+    settings: &UpdateServiceSettings,
+    common_settings: &CommonSettings,
+    shutdown: F,
+) -> anyhow::Result<()>
+where
+    F: Future<Output = ()>,
+{
+    let specs = list_worker_queue_specs();
+    let mut shutdown = pin!(shutdown);
+    let runtime_options = build_runtime_options(common_settings)?;
+    let runtime = Runtime::from_current_tokio(runtime_options)?;
+    let workers = tokio::select! {
+        started_workers = start_workers(settings, &runtime) => started_workers?,
+        () = &mut shutdown => {
+            event!(
+                name: "update_service.workers.startup_cancelled",
+                Level::INFO,
+                "shutdown signal received before Temporal workers started",
+            );
+            return Ok(());
+        }
+    };
+
+    event!(
+        name: "update_service.workers.starting",
+        Level::INFO,
+        temporal.address = %settings.connection.target,
+        temporal.namespace = %settings.namespace,
+        worker.deployment_name = %settings.deployment_version.deployment_name,
+        worker.build_id = %settings.deployment_version.build_id,
+        worker.count = workers.len(),
+        "starting {{worker.count}} Temporal workers on {{temporal.address}}",
+    );
+
+    let (stop_sender, stop_receiver) = watch::channel(false);
+    let worker_runs = workers.into_iter().map(|worker| {
+        let mut worker_stop_receiver = stop_receiver.clone();
+        let stop_sender = &stop_sender;
+        async move {
+            let run_outcome = worker
+                .run_until(async move {
+                    let _ = worker_stop_receiver
+                        .wait_for(|is_stopping| *is_stopping)
+                        .await;
+                })
+                .await;
+            stop_sender.send_replace(true);
+            run_outcome
+        }
+    });
+    let mut shutdown_stop_receiver = stop_receiver.clone();
+    let stop_on_shutdown = async {
+        tokio::select! {
+            () = &mut shutdown => {
+                event!(
+                    name: "update_service.workers.draining",
+                    Level::INFO,
+                    "shutdown signal received; draining Temporal workers",
+                );
+                stop_sender.send_replace(true);
+            }
+            _ = shutdown_stop_receiver.wait_for(|is_stopping| *is_stopping) => {}
+        }
+    };
+
+    let (run_outcomes, ()) = tokio::join!(join_all(worker_runs), stop_on_shutdown);
+    for (spec, run_outcome) in specs.into_iter().zip(run_outcomes) {
+        run_outcome.with_context(|| format!("Temporal worker for {spec} failed"))?;
+    }
+    Ok(())
+}
+
+/// Result of applying a server-side RPS limit to one provider activity task queue.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConfiguredProviderQueue {
+    /// Provider whose activity task queue was configured.
+    pub provider: Provider,
+    /// Temporal activity task queue name (`provider-<name>`).
+    pub task_queue: &'static str,
+    /// Activities-per-second limit confirmed by Temporal's `UpdateTaskQueueConfigResponse`.
+    pub queue_rps_limit: f32,
+}
+
+impl fmt::Display for ConfiguredProviderQueue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {} rps", self.task_queue, self.queue_rps_limit)
+    }
+}
+
+/// Applies authoritative per-provider queue RPS limits to Temporal via `UpdateTaskQueueConfig`.
+///
+/// Connects using `settings`, verifies the namespace exists, and configures every provider
+/// activity task queue in [`PAGE_FETCH_PROVIDERS`]. Fairness weight overrides are left unset
+/// so workflow-supplied [`temporal_workflows::build_priority`] weights apply by default while
+/// operators can still override weights live with `temporal task-queue config set`.
+///
+/// # Errors
+///
+/// Returns an error if the Temporal connection fails, the namespace does not exist, or any
+/// `UpdateTaskQueueConfig` RPC fails.
+///
+/// # Examples
+///
+/// ```no_run
+/// use update_service::{QueueConfigSettings, configure_provider_queues};
+///
+/// # async fn example() -> anyhow::Result<()> {
+/// let settings = QueueConfigSettings::from_env()?;
+/// let configured = configure_provider_queues(&settings).await?;
+/// assert!(!configured.is_empty());
+/// # Ok(())
+/// # }
+/// ```
+pub async fn configure_provider_queues(
+    settings: &QueueConfigSettings,
+) -> anyhow::Result<Vec<ConfiguredProviderQueue>> {
+    let client = connect_temporal_client(&settings.connection, &settings.namespace).await?;
+    configure_provider_queues_with_client(&client, &settings.namespace, settings.anidb_daily_budget)
+        .await
+}
+
+/// Applies per-provider activity queue RPS limits using an existing Temporal `client`.
+///
+/// Idempotent: re-running updates each `provider-<name>` queue in [`PAGE_FETCH_PROVIDERS`]
+/// to its policy rate limit from [`resolve_provider_worker_policy`].
+///
+/// # Errors
+///
+/// Returns an error if any `UpdateTaskQueueConfig` RPC fails or returns no queue rate limit.
+///
+/// # Examples
+///
+/// ```no_run
+/// use temporal_workflows::{DEFAULT_ANIDB_DAILY_BUDGET, DEFAULT_TEMPORAL_NAMESPACE};
+/// use temporalio_client::Client;
+/// use update_service::configure_provider_queues_with_client;
+///
+/// # async fn example(client: &Client) -> anyhow::Result<()> {
+/// let configured = configure_provider_queues_with_client(
+///     client,
+///     DEFAULT_TEMPORAL_NAMESPACE,
+///     DEFAULT_ANIDB_DAILY_BUDGET,
+/// )
+/// .await?;
+/// assert!(!configured.is_empty());
+/// # Ok(())
+/// # }
+/// ```
+pub async fn configure_provider_queues_with_client(
+    client: &Client,
+    namespace: impl AsRef<str>,
+    anidb_daily_budget: NonZeroU32,
+) -> anyhow::Result<Vec<ConfiguredProviderQueue>> {
+    let namespace = namespace.as_ref();
+    let mut workflow_service = client.connection().workflow_service();
+    let identity = format!(
+        "update-service-configure-queues@{}",
+        env!("CARGO_PKG_VERSION")
+    );
+    let mut configured_queues = Vec::with_capacity(PAGE_FETCH_PROVIDERS.len());
+
+    for provider in PAGE_FETCH_PROVIDERS {
+        let task_queue = WorkerQueueSpec::Provider(provider).task_queue();
+        let policy = resolve_provider_worker_policy(provider, anidb_daily_budget);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Temporal RateLimit proto represents requests_per_second as f32"
+        )]
+        let requests_per_second = policy.queue_rps_limit as f32;
+        let rate_limit_reason = policy.rate_limit_reason.into_owned();
+
+        let update_response = workflow_service
+            .update_task_queue_config(Request::new(UpdateTaskQueueConfigRequest {
+                namespace: namespace.to_owned(),
+                identity: identity.clone(),
+                task_queue: task_queue.to_owned(),
+                task_queue_type: i32::from(TaskQueueType::Activity),
+                update_queue_rate_limit: Some(update_task_queue_config_request::RateLimitUpdate {
+                    rate_limit: Some(RateLimit {
+                        requests_per_second,
+                    }),
+                    reason: rate_limit_reason.clone(),
+                }),
+                ..UpdateTaskQueueConfigRequest::default()
+            }))
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to configure Temporal activity rate limit ({requests_per_second} rps) \
+                     for {task_queue} in namespace {namespace}"
+                )
+            })?
+            .into_inner();
+
+        let applied_rps = update_response
+            .config
+            .and_then(|queue_config| queue_config.queue_rate_limit)
+            .and_then(|rate_limit_config| rate_limit_config.rate_limit)
+            .map(|rate_limit| rate_limit.requests_per_second)
+            .ok_or_else(|| {
+                anyhow!(
+                    "Temporal UpdateTaskQueueConfig response for {task_queue} in namespace \
+                     {namespace} omitted queue_rate_limit (requested {requests_per_second} rps)"
+                )
+            })?;
+
+        event!(
+            name: "update_service.provider_queue.configured",
+            Level::INFO,
+            temporal.namespace = namespace,
+            temporal.task_queue = task_queue,
+            provider = provider.as_str(),
+            queue.rps_limit = f64::from(applied_rps),
+            queue.rate_limit_reason = rate_limit_reason.as_str(),
+            "configured Temporal activity rate limit on {{temporal.task_queue}} \
+             in {{temporal.namespace}} for {{provider}} \
+             ({{queue.rps_limit}} rps: {{queue.rate_limit_reason}})",
+        );
+
+        configured_queues.push(ConfiguredProviderQueue {
+            provider,
+            task_queue,
+            queue_rps_limit: applied_rps,
+        });
+    }
+
+    event!(
+        name: "update_service.provider_queues.configured",
+        Level::INFO,
+        temporal.namespace = namespace,
+        provider_queue.count = configured_queues.len(),
+        anidb.daily_budget = anidb_daily_budget.get(),
+        "configured {{provider_queue.count}} provider activity queues in {{temporal.namespace}} \
+         (anidb daily budget {{anidb.daily_budget}})",
+    );
+
+    Ok(configured_queues)
+}
+
+/// Connects to Temporal and verifies that `namespace` exists.
+async fn connect_temporal_client(
+    connection: &ConnectionOptions,
+    namespace: &str,
+) -> anyhow::Result<Client> {
+    let client = Client::connect(
+        connection.clone(),
+        ClientOptions::new(namespace.to_owned()).build(),
+    )
+    .await
+    .with_context(|| format!("failed to connect to Temporal at {}", connection.target))?;
+    // Verify the namespace up front before listing search attributes, creating workers,
+    // or configuring queues so a misspelled namespace fails fast with a clear message.
+    client
+        .connection()
+        .workflow_service()
+        .describe_namespace(Request::new(DescribeNamespaceRequest {
+            namespace: namespace.to_owned(),
+            ..DescribeNamespaceRequest::default()
+        }))
+        .await
+        .with_context(|| format!("Temporal namespace {namespace} is not available"))?;
+    Ok(client)
+}
+
+/// Connects to Temporal, verifies the namespace and search attribute, and builds all workers.
+async fn start_workers(
+    settings: &UpdateServiceSettings,
+    runtime: &Runtime,
+) -> anyhow::Result<Vec<Worker>> {
+    let client = connect_temporal_client(&settings.connection, &settings.namespace).await?;
+    register_refresh_trigger_attribute(&client, &settings.namespace).await?;
+
+    let postgres_channel = Endpoint::from_shared(settings.postgres_service_address.to_string())
+        .context("invalid POSTGRES_SERVICE_ADDRESS endpoint")?
+        .connect_lazy();
+    let fetch_channel =
+        Endpoint::from_shared(settings.enrichment_fetch_service_address.to_string())
+            .context("invalid ENRICHMENT_FETCH_SERVICE_ADDRESS endpoint")?
+            .connect_lazy();
+    let merge_channel =
+        if settings.enrichment_merge_service_address == settings.enrichment_fetch_service_address {
+            fetch_channel.clone()
+        } else {
+            Endpoint::from_shared(settings.enrichment_merge_service_address.to_string())
+                .context("invalid ENRICHMENT_MERGE_SERVICE_ADDRESS endpoint")?
+                .connect_lazy()
+        };
+    let ports = UpdateServicePorts::new(
+        GrpcCatalogueAdapter::with_split_enrichment(
+            build_postgres_client(postgres_channel),
+            build_enrichment_client(fetch_channel),
+            build_enrichment_client(merge_channel),
+        ),
+        TemporalWorkflowStarter::new(client.clone()),
+    );
+    let worker_options = build_all_worker_options(settings, &ports)?;
+
+    worker_options
+        .into_iter()
+        .map(|options| Worker::new(runtime, client.clone(), options))
+        .collect::<Result<Vec<_>, _>>()
+        .context("failed to create Temporal workers")
+}
+
+/// Creates the `RefreshTrigger` keyword search attribute when the namespace lacks it.
+///
+/// Temporal's databases can be lost, so the Update Service recreates what its
+/// workflows need instead of relying on server setup. A second replica creating
+/// the attribute at the same moment gets `ALREADY_EXISTS`, which counts as done.
+async fn register_refresh_trigger_attribute(
+    client: &Client,
+    namespace: &str,
+) -> anyhow::Result<()> {
+    let mut operator_service = client.connection().operator_service();
+    let listed_attributes = operator_service
+        .list_search_attributes(Request::new(ListSearchAttributesRequest {
+            namespace: namespace.to_owned(),
+        }))
+        .await
+        .with_context(|| format!("failed to list search attributes of {namespace}"))?
+        .into_inner();
+    let keyword_type = i32::from(IndexedValueType::Keyword);
+    match listed_attributes
+        .custom_attributes
+        .get(REFRESH_TRIGGER_SEARCH_ATTRIBUTE)
+    {
+        Some(&attribute_type) if attribute_type == keyword_type => return Ok(()),
+        Some(&attribute_type) => bail!(
+            "search attribute {REFRESH_TRIGGER_SEARCH_ATTRIBUTE} in {namespace} has type \
+             {:?}, expected Keyword",
+            IndexedValueType::try_from(attribute_type).unwrap_or(IndexedValueType::Unspecified)
+        ),
+        None => {}
+    }
+    let add_outcome = operator_service
+        .add_search_attributes(Request::new(AddSearchAttributesRequest {
+            search_attributes: HashMap::from([(
+                REFRESH_TRIGGER_SEARCH_ATTRIBUTE.to_owned(),
+                keyword_type,
+            )]),
+            namespace: namespace.to_owned(),
+        }))
+        .await;
+    match add_outcome {
+        Ok(_) => {
+            event!(
+                name: "update_service.search_attribute.created",
+                Level::INFO,
+                temporal.namespace = namespace,
+                search_attribute.name = REFRESH_TRIGGER_SEARCH_ATTRIBUTE,
+                "created search attribute {{search_attribute.name}} in {{temporal.namespace}}",
+            );
+            Ok(())
+        }
+        Err(status) if status.code() == Code::AlreadyExists => Ok(()),
+        Err(status) => Err(anyhow::Error::from(status).context(format!(
+            "failed to create search attribute {REFRESH_TRIGGER_SEARCH_ATTRIBUTE} in {namespace}"
+        ))),
+    }
+}
+
+fn find_non_blank(lookup: impl Fn(&str) -> Option<String>, key: &str) -> Option<String> {
+    lookup(key)
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+fn parse_bool_flag(
+    name: &str,
+    raw_value: Option<String>,
+    default_value: bool,
+) -> anyhow::Result<bool> {
+    let Some(value) = raw_value else {
+        return Ok(default_value);
+    };
+    match value.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Ok(true),
+        "0" | "false" | "no" => Ok(false),
+        _ => bail!("invalid {name}: {value:?} (expected true, false, 1, 0, yes or no)"),
+    }
+}
+
+fn parse_optional_grpc_endpoint_url(
+    lookup: &impl Fn(&str) -> Option<String>,
+    setting_name: &str,
+    default_url: &Url,
+) -> anyhow::Result<Url> {
+    match find_non_blank(lookup, setting_name) {
+        Some(raw_endpoint) => parse_grpc_endpoint_url(setting_name, &raw_endpoint),
+        None => Ok(default_url.clone()),
+    }
+}
+
+fn parse_grpc_endpoint_url(name: &str, raw_value: &str) -> anyhow::Result<Url> {
+    let trimmed = raw_value.trim();
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_owned()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let parsed = Url::parse(&candidate)
+        .with_context(|| format!("invalid {name}: {raw_value:?} is not a valid URL"))?;
+    ensure!(
+        matches!(parsed.scheme(), "http" | "https") && parsed.has_host() && parsed.path() == "/",
+        "invalid {name}: must be host:port or an http(s) URL without a path, got {raw_value:?}"
+    );
+    Ok(parsed)
+}
+
+fn parse_min_int<T>(
+    name: &str,
+    raw_value: Option<String>,
+    default_value: T,
+    min_value: T,
+) -> anyhow::Result<T>
+where
+    T: std::str::FromStr + PartialOrd + Copy + fmt::Display,
+    T::Err: std::error::Error + Send + Sync + 'static,
+{
+    let Some(value) = raw_value else {
+        return Ok(default_value);
+    };
+    let parsed = value
+        .parse::<T>()
+        .with_context(|| format!("invalid {name}: {value:?} must be an integer"))?;
+    ensure!(
+        parsed >= min_value,
+        "invalid {name}: must be at least {min_value}"
+    );
+    Ok(parsed)
+}
+
+fn parse_positive_budget(
+    setting_name: &str,
+    raw_budget: Option<String>,
+    default_budget: NonZeroU32,
+) -> anyhow::Result<NonZeroU32> {
+    let Some(budget_text) = raw_budget else {
+        return Ok(default_budget);
+    };
+    budget_text.parse::<NonZeroU32>().with_context(|| {
+        format!("invalid {setting_name}: {budget_text:?} must be a positive integer (>= 1)")
+    })
+}
+
+fn load_worker_versioning(
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<(WorkerDeploymentVersion, Option<VersioningBehavior>)> {
+    let versioning_enabled = parse_bool_flag(
+        "WORKER_VERSIONING_ENABLED",
+        find_non_blank(lookup, "WORKER_VERSIONING_ENABLED"),
+        false,
+    )?;
+    let versioning_behavior = resolve_versioning_behavior(
+        versioning_enabled,
+        find_non_blank(lookup, "WORKER_VERSIONING_BEHAVIOR"),
+    )?;
+    let build_id = match find_non_blank(lookup, "WORKER_BUILD_ID") {
+        Some(build_id) => build_id,
+        None if versioning_enabled => {
+            bail!("WORKER_BUILD_ID must be set when WORKER_VERSIONING_ENABLED is true")
+        }
+        None => env!("CARGO_PKG_VERSION").to_owned(),
+    };
+    let deployment_name = find_non_blank(lookup, "WORKER_DEPLOYMENT_NAME")
+        .unwrap_or_else(|| UPDATE_SERVICE_TASK_QUEUE.to_owned());
+    let deployment_version = WorkerDeploymentVersion::builder()
+        .deployment_name(deployment_name)
+        .build_id(build_id)
+        .build();
+    Ok((deployment_version, versioning_behavior))
+}
+
+fn resolve_versioning_behavior(
+    versioning_enabled: bool,
+    raw_value: Option<String>,
+) -> anyhow::Result<Option<VersioningBehavior>> {
+    let behavior = match raw_value.as_deref().map(str::to_ascii_lowercase).as_deref() {
+        None | Some("pinned") => VersioningBehavior::Pinned,
+        Some("auto_upgrade" | "auto-upgrade") => VersioningBehavior::AutoUpgrade,
+        Some(_) => bail!(
+            "invalid WORKER_VERSIONING_BEHAVIOR: {:?} (expected pinned or auto_upgrade)",
+            raw_value.unwrap_or_default()
+        ),
+    };
+    match (versioning_enabled, raw_value) {
+        (true, _) => Ok(Some(behavior)),
+        (false, None) => Ok(None),
+        (false, Some(_)) => {
+            bail!("WORKER_VERSIONING_BEHAVIOR is set but WORKER_VERSIONING_ENABLED is not true")
+        }
+    }
+}
+
+// Compile-time checks ensuring public types stay Send + Sync and public async futures stay Send.
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    fn assert_future_send<F: Future + Send>(_: F) {}
+    fn assert_public_futures_send(
+        settings: &QueueConfigSettings,
+        client: &Client,
+        budget: NonZeroU32,
+    ) {
+        assert_future_send(configure_provider_queues(settings));
+        assert_future_send(configure_provider_queues_with_client(
+            client, "echora", budget,
+        ));
+    }
+
+    assert_send_sync::<QueueConfigSettings>();
+    assert_send_sync::<UpdateServiceSettings>();
+    assert_send_sync::<ConfiguredProviderQueue>();
+    let _: fn(&QueueConfigSettings, &Client, NonZeroU32) = assert_public_futures_send;
+};

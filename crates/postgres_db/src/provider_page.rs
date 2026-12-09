@@ -1,17 +1,21 @@
 //! Provider page storage, response compression, and dead-page tracking.
 
-use std::collections::HashSet;
-use std::fmt::{self, Write as _};
+use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 use std::io::Write as _;
-use std::str::FromStr;
 
 use chrono::{DateTime, TimeDelta, Utc};
+use echora_domain::{EntityType, PageKey};
+use echora_protos::shared_proto::v1::PageKey as ProtoPageKey;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use prost::Message as _;
 use sha2::{Digest as _, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 use tracing::Level;
+
+use url::Url;
+use uuid::Uuid;
 
 use crate::Error;
 
@@ -29,281 +33,261 @@ const MIN_MISSING_DURATION: TimeDelta = TimeDelta::days(1);
 /// through.
 const MAX_FETCH_CLOCK_AHEAD: TimeDelta = TimeDelta::minutes(5);
 
-/// Supported external anime metadata providers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Provider {
-    /// `MyAnimeList` (`"mal"`).
-    Mal,
-    /// `AniList` (`"anilist"`).
-    AniList,
-    /// `AniDB` (`"anidb"`).
-    AniDb,
-    /// aniSearch (`"anisearch"`).
-    AniSearch,
-    /// Anime News Network (`"ann"`).
-    Ann,
-    /// LiveChart.me (`"livechart"`).
-    LiveChart,
-    /// SIMKL (`"simkl"`).
-    Simkl,
-    /// `AnimeCountdown` (`"animecountdown"`).
-    AnimeCountdown,
-    /// Syoboi Calendar (`"syoboi"`).
-    Syoboi,
-    /// Kitsu (`"kitsu"`).
-    Kitsu,
-    /// Anime-Planet (`"anime_planet"`).
-    AnimePlanet,
-    /// AnimeSchedule.net (`"animeschedule"`).
-    AnimeSchedule,
-}
-
-impl Provider {
-    /// Every provider, in the order the `provider` lookup table lists them.
-    pub const ALL: [Self; 12] = [
-        Self::Mal,
-        Self::AniList,
-        Self::Kitsu,
-        Self::AniDb,
-        Self::AnimePlanet,
-        Self::AniSearch,
-        Self::AnimeSchedule,
-        Self::Syoboi,
-        Self::Ann,
-        Self::LiveChart,
-        Self::Simkl,
-        Self::AnimeCountdown,
-    ];
-
-    /// Returns the canonical database key for this provider.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # use postgres_db::Provider;
-    /// assert_eq!(Provider::Mal.as_str(), "mal");
-    /// assert_eq!(Provider::AnimePlanet.as_str(), "anime_planet");
-    /// ```
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Mal => "mal",
-            Self::AniList => "anilist",
-            Self::AniDb => "anidb",
-            Self::AniSearch => "anisearch",
-            Self::Ann => "ann",
-            Self::LiveChart => "livechart",
-            Self::Simkl => "simkl",
-            Self::AnimeCountdown => "animecountdown",
-            Self::Syoboi => "syoboi",
-            Self::Kitsu => "kitsu",
-            Self::AnimePlanet => "anime_planet",
-            Self::AnimeSchedule => "animeschedule",
-        }
-    }
-
-    /// Validates that `address` matches this provider's address format.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # use postgres_db::Provider;
-    /// assert!(Provider::Mal.validate_address("21").is_ok());
-    /// assert!(Provider::Kitsu.validate_address("cowboy-bebop").is_ok());
-    /// assert!(Provider::Mal.validate_address("not-numeric").is_err());
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// Returns an invalid-argument error when `address` is empty or violates
-    /// the provider's numeric or slug constraints.
-    pub fn validate_address(self, address: impl AsRef<str>) -> Result<(), Error> {
-        let address = address.as_ref();
-        if address.is_empty() {
-            return Err(Error::invalid_argument("page address must not be empty"));
-        }
-
-        match self {
-            Self::Mal
-            | Self::AniList
-            | Self::AniDb
-            | Self::AniSearch
-            | Self::Ann
-            | Self::LiveChart
-            | Self::Simkl
-            | Self::AnimeCountdown
-            | Self::Syoboi => {
-                if address.bytes().all(|byte| byte.is_ascii_digit()) {
-                    Ok(())
-                } else {
-                    Err(Error::invalid_argument(format!(
-                        "provider {} requires a numeric address, got {address:?}",
-                        self.as_str()
-                    )))
-                }
-            }
-            Self::Kitsu | Self::AnimePlanet | Self::AnimeSchedule => {
-                if address
-                    .bytes()
-                    .any(|byte| matches!(byte, b'/' | b'?' | b'#' | b' ' | b'\t' | b'\n' | b'\r'))
-                {
-                    Err(Error::invalid_argument(format!(
-                        "provider {} address contains invalid path or whitespace characters: {address:?}",
-                        self.as_str()
-                    )))
-                } else {
-                    Ok(())
-                }
-            }
-        }
-    }
-}
-
-impl AsRef<str> for Provider {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-impl fmt::Display for Provider {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for Provider {
-    type Err = Error;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "mal" => Ok(Self::Mal),
-            "anilist" => Ok(Self::AniList),
-            "anidb" => Ok(Self::AniDb),
-            "anisearch" => Ok(Self::AniSearch),
-            "ann" => Ok(Self::Ann),
-            "livechart" => Ok(Self::LiveChart),
-            "simkl" => Ok(Self::Simkl),
-            "animecountdown" => Ok(Self::AnimeCountdown),
-            "syoboi" => Ok(Self::Syoboi),
-            "kitsu" => Ok(Self::Kitsu),
-            "anime_planet" => Ok(Self::AnimePlanet),
-            "animeschedule" => Ok(Self::AnimeSchedule),
-            _ => Err(Error::invalid_argument(format!(
-                "unknown provider {value:?}"
-            ))),
-        }
-    }
-}
-
-/// Validated provider-specific page identifier or slug.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct Address(String);
-
-impl Address {
-    /// Creates a validated page address for `provider`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # use postgres_db::{Address, Provider};
-    /// let address = Address::new(Provider::Mal, "21")?;
-    /// assert_eq!(address.as_str(), "21");
-    /// # Ok::<(), postgres_db::Error>(())
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// Returns an invalid-argument error when `address` does not match
-    /// `provider`'s identifier rules.
-    pub fn new(provider: Provider, address: impl Into<String>) -> Result<Self, Error> {
-        let address = address.into();
-        provider.validate_address(&address)?;
-        Ok(Self(address))
-    }
-
-    /// Returns the address as the provider writes it.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use postgres_db::{Address, Provider};
-    ///
-    /// let address = Address::new(Provider::Mal, "21").expect("MAL addresses are numeric");
-    /// assert_eq!(address.as_str(), "21");
-    /// ```
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl AsRef<str> for Address {
-    fn as_ref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for Address {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-/// Type of catalogue entity, which is also what a provider page describes.
+/// A provider page with its URL.
 ///
-/// Matches `EntityType` in the canonical model and `shared_proto.v1.EntityType`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum EntityType {
-    /// A work (anime).
-    Anime,
-    /// A character.
-    Character,
-    /// An episode of a work.
-    Episode,
+/// A merge chooses the URL of each page its entity holds; a save that only names a page
+/// passes the URL its merge reported, which the page keeps until its holder chooses one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageSource {
+    /// The page's provider, entity type and address.
+    pub page_key: PageKey,
+    /// The page's URL, a provider-reported one with its slug when known, or `None` when no
+    /// URL is known, such as a known episode's page whose URL is not stored.
+    pub source: Option<Url>,
+    /// The title the page's provider gives it (a character's name for a character page), or
+    /// `None` when unknown.
+    pub title: Option<String>,
 }
 
-impl EntityType {
-    /// Returns the lookup table key for this entity type.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # use postgres_db::EntityType;
-    /// assert_eq!(EntityType::Anime.as_str(), "anime");
-    /// ```
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Anime => "anime",
-            Self::Character => "character",
-            Self::Episode => "episode",
+/// Records the URL and title of each page an entity holds as a source, where they changed.
+///
+/// A page's URL and title depend only on the page, so they are stored once on
+/// `provider_page`. The entity that holds a page as its source chooses them and replaces what
+/// is stored; a save that only names the page fills them while they are empty, through
+/// [`record_referenced_page_sources`]. A URL or title given as `None` keeps the stored one,
+/// since the merge did not learn it this time. A page given here that the entity does not
+/// hold as a source is left unchanged. The owned page rows
+/// are locked in key order before the update, so two saves of one entity cannot deadlock.
+///
+/// Call it before the entity's own row is locked: every writer locks pages first, as
+/// `StorePage` does.
+///
+/// # Errors
+///
+/// Returns an invalid-argument error when a page key is for another kind of entity or is
+/// given twice, or a database error when the update fails.
+pub(crate) async fn record_page_sources(
+    tx: &mut Transaction<'_, Postgres>,
+    entity_type: EntityType,
+    entity_id: Uuid,
+    page_sources: &[PageSource],
+) -> Result<(), Error> {
+    if page_sources.is_empty() {
+        return Ok(());
+    }
+    let mut seen_page_keys = HashSet::with_capacity(page_sources.len());
+    for page_source in page_sources {
+        let page_key = &page_source.page_key;
+        let page_label = format!(
+            "{}:{}:{}",
+            page_key.provider(),
+            page_key.entity_type(),
+            page_key.address()
+        );
+        if page_key.entity_type() != entity_type {
+            return Err(Error::invalid_argument(format!(
+                "page source {page_label} is not a {entity_type} page"
+            )));
+        }
+        if !seen_page_keys.insert(page_key) {
+            return Err(Error::invalid_argument(format!(
+                "page source {page_label} is given twice"
+            )));
         }
     }
 
-    /// Returns the `shared_proto.v1.EntityType` enum number of this entity type.
-    const fn as_proto_i32(self) -> i32 {
-        match self {
-            Self::Anime => 1,
-            Self::Character => 2,
-            Self::Episode => 3,
+    let providers: Vec<String> = page_sources
+        .iter()
+        .map(|page_source| page_source.page_key.provider().as_str().to_owned())
+        .collect();
+    let addresses: Vec<String> = page_sources
+        .iter()
+        .map(|page_source| page_source.page_key.address().as_str().to_owned())
+        .collect();
+    let sources: Vec<Option<&str>> = page_sources
+        .iter()
+        .map(|page_source| page_source.source.as_ref().map(Url::as_str))
+        .collect();
+    let titles: Vec<Option<&str>> = page_sources
+        .iter()
+        .map(|page_source| page_source.title.as_deref())
+        .collect();
+
+    sqlx::query!(
+        r#"
+        WITH given AS (
+            SELECT given.provider, $2::text AS entity_type, given.address, given.source,
+                   given.title
+            FROM unnest($3::text[], $4::text[], $5::text[], $6::text[])
+                 AS given(provider, address, source, title)
+        ),
+        owned AS (
+            SELECT page.provider, page.entity_type, page.address
+            FROM provider_page page
+            JOIN given USING (provider, entity_type, address)
+            WHERE ($2 = 'anime' AND EXISTS (
+                      SELECT 1 FROM anime_source link
+                      WHERE link.anime_id = $1
+                        AND link.provider = page.provider
+                        AND link.entity_type = page.entity_type
+                        AND link.address = page.address))
+               OR ($2 = 'episode' AND EXISTS (
+                      SELECT 1 FROM episode_source link
+                      WHERE link.episode_id = $1
+                        AND link.provider = page.provider
+                        AND link.entity_type = page.entity_type
+                        AND link.address = page.address))
+               OR ($2 = 'character' AND EXISTS (
+                      SELECT 1 FROM character_source link
+                      WHERE link.character_id = $1
+                        AND link.provider = page.provider
+                        AND link.entity_type = page.entity_type
+                        AND link.address = page.address))
+            ORDER BY page.provider, page.entity_type, page.address
+            FOR NO KEY UPDATE OF page
+        )
+        UPDATE provider_page page
+        SET source = coalesce(given.source, page.source),
+            title = coalesce(given.title, page.title)
+        FROM given
+        JOIN owned USING (provider, entity_type, address)
+        WHERE page.provider = given.provider
+          AND page.entity_type = given.entity_type
+          AND page.address = given.address
+          AND (page.source IS DISTINCT FROM coalesce(given.source, page.source)
+               OR page.title IS DISTINCT FROM coalesce(given.title, page.title))
+        "#,
+        entity_id,
+        entity_type.as_str(),
+        &providers,
+        &addresses,
+        &sources as &[Option<&str>],
+        &titles as &[Option<&str>]
+    )
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// The URL and title a save gives for one page it names.
+#[derive(Debug, Default)]
+pub(crate) struct NamedPageDetails<'a> {
+    /// The longest URL given for the page.
+    pub(crate) source: Option<&'a str>,
+    /// The first title given for the page.
+    pub(crate) title: Option<&'a str>,
+}
+
+/// Collects the URL and title given for each named page, in key order.
+///
+/// Several entries can name one page through different spellings of its URL. The longest
+/// keeps the provider's slug, the same choice the merges make for an entity's own pages, and
+/// the first title given is kept. The sorted keys give every writer one row order. A page
+/// given with neither is left out. Provider pages are keyed by their [`PageKey`], and manga
+/// pages by their provider and external ID.
+pub(crate) fn collect_named_page_details<'a, K: Ord>(
+    named_pages: impl IntoIterator<Item = (K, NamedPageDetails<'a>)>,
+) -> BTreeMap<K, NamedPageDetails<'a>> {
+    let mut details_by_page: BTreeMap<K, NamedPageDetails<'a>> = BTreeMap::new();
+    for (page_key, named_details) in named_pages {
+        if named_details.source.is_none() && named_details.title.is_none() {
+            continue;
         }
+        let page_details = details_by_page.entry(page_key).or_default();
+        if named_details.source.map(str::len) > page_details.source.map(str::len) {
+            page_details.source = named_details.source;
+        }
+        page_details.title = page_details.title.or(named_details.title);
     }
+    details_by_page
 }
 
-impl fmt::Display for EntityType {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+/// Records the URL and title of each named page, where none is stored.
+///
+/// A relation, an appearance or an episode's character names a page by its key, and the
+/// merge reports the URL it came from. Storing that URL lets a read show the link before
+/// any entity holds the page. The entity that later holds the page replaces it with the URL
+/// its own merge chooses, through [`record_page_sources`].
+///
+/// A missing page row is added with `ON CONFLICT DO NOTHING`, which does not lock a row that
+/// already exists. An empty URL or title is filled only on rows locked with `SKIP LOCKED`: a row
+/// another save holds is skipped, since that save is the page's holder or another save
+/// filling the same URL. The save therefore never waits on a page row another save holds.
+///
+/// # Errors
+///
+/// Returns a database error when the insert or the update fails.
+pub(crate) async fn record_referenced_page_sources<'a>(
+    tx: &mut Transaction<'_, Postgres>,
+    named_page_sources: impl IntoIterator<Item = &'a PageSource>,
+) -> Result<(), Error> {
+    let details_by_page =
+        collect_named_page_details(named_page_sources.into_iter().map(|page_source| {
+            (
+                &page_source.page_key,
+                NamedPageDetails {
+                    source: page_source.source.as_ref().map(Url::as_str),
+                    title: page_source.title.as_deref(),
+                },
+            )
+        }));
+    if details_by_page.is_empty() {
+        return Ok(());
     }
-}
+    let mut providers = Vec::with_capacity(details_by_page.len());
+    let mut entity_types = Vec::with_capacity(details_by_page.len());
+    let mut addresses = Vec::with_capacity(details_by_page.len());
+    let mut sources = Vec::with_capacity(details_by_page.len());
+    let mut titles = Vec::with_capacity(details_by_page.len());
+    for (page_key, page_details) in details_by_page {
+        providers.push(page_key.provider().as_str());
+        entity_types.push(page_key.entity_type().as_str());
+        addresses.push(page_key.address().as_str());
+        sources.push(page_details.source);
+        titles.push(page_details.title);
+    }
 
-#[derive(PartialEq, prost::Message)]
-struct ProtoPageKey {
-    #[prost(string, tag = "1")]
-    provider: String,
-    #[prost(int32, tag = "2")]
-    entity_type: i32,
-    #[prost(string, tag = "3")]
-    address: String,
+    sqlx::query!(
+        r#"
+        WITH named AS (
+            SELECT named.provider, named.entity_type, named.address, named.source,
+                   named.title
+            FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[])
+                 AS named(provider, entity_type, address, source, title)
+        ),
+        added AS (
+            INSERT INTO provider_page (provider, entity_type, address, source, title)
+            SELECT provider, entity_type, address, source, title
+            FROM named
+            ON CONFLICT (provider, entity_type, address) DO NOTHING
+        ),
+        unnamed AS (
+            SELECT page.provider, page.entity_type, page.address
+            FROM provider_page page
+            JOIN named USING (provider, entity_type, address)
+            WHERE (page.source IS NULL AND named.source IS NOT NULL)
+               OR (page.title IS NULL AND named.title IS NOT NULL)
+            ORDER BY page.provider, page.entity_type, page.address
+            FOR NO KEY UPDATE OF page SKIP LOCKED
+        )
+        UPDATE provider_page page
+        SET source = coalesce(page.source, named.source),
+            title = coalesce(page.title, named.title)
+        FROM named
+        JOIN unnamed USING (provider, entity_type, address)
+        WHERE page.provider = named.provider
+          AND page.entity_type = named.entity_type
+          AND page.address = named.address
+        "#,
+        &providers as &[&str],
+        &entity_types as &[&str],
+        &addresses as &[&str],
+        &sources as &[Option<&str>],
+        &titles as &[Option<&str>]
+    )
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// Encodes `page_key` as a `shared_proto.v1.PageKey` protobuf payload.
@@ -311,77 +295,18 @@ struct ProtoPageKey {
 /// # Examples
 ///
 /// ```
-/// # use postgres_db::{encode_page_key_proto, PageKey, EntityType, Provider};
+/// use echora_domain::{EntityType, PageKey, Provider};
+/// use postgres_db::encode_page_key_proto;
+///
 /// let key = PageKey::new(Provider::Mal, EntityType::Anime, "21")?;
 /// let bytes = encode_page_key_proto(&key);
 /// // provider "mal" (field 1), entity type ANIME = 1 (field 2), address "21" (field 3)
 /// assert_eq!(bytes, b"\x0a\x03mal\x10\x01\x1a\x0221");
-/// # Ok::<(), postgres_db::Error>(())
+/// # Ok::<(), echora_domain::KeyError>(())
 /// ```
 #[must_use]
 pub fn encode_page_key_proto(page_key: &PageKey) -> Vec<u8> {
-    ProtoPageKey {
-        provider: page_key.provider.as_str().to_owned(),
-        entity_type: page_key.entity_type.as_proto_i32(),
-        address: page_key.address.as_str().to_owned(),
-    }
-    .encode_to_vec()
-}
-
-/// Identifies a provider page by provider, entity type, and address.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct PageKey {
-    provider: Provider,
-    entity_type: EntityType,
-    address: Address,
-}
-
-impl PageKey {
-    /// Creates a validated page key for `provider`, `entity_type`, and `address`.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// # use postgres_db::{PageKey, EntityType, Provider};
-    /// let key = PageKey::new(Provider::Kitsu, EntityType::Anime, "cowboy-bebop")?;
-    /// assert_eq!(key.provider(), Provider::Kitsu);
-    /// assert_eq!(key.address().as_str(), "cowboy-bebop");
-    /// # Ok::<(), postgres_db::Error>(())
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// Returns an invalid-argument error when `address` fails `provider` validation.
-    pub fn new(
-        provider: Provider,
-        entity_type: EntityType,
-        address: impl Into<String>,
-    ) -> Result<Self, Error> {
-        let address = Address::new(provider, address)?;
-        Ok(Self {
-            provider,
-            entity_type,
-            address,
-        })
-    }
-
-    /// Returns the provider for this page key.
-    #[must_use]
-    pub const fn provider(&self) -> Provider {
-        self.provider
-    }
-
-    /// Returns the entity type this page key's page describes.
-    #[must_use]
-    pub const fn entity_type(&self) -> EntityType {
-        self.entity_type
-    }
-
-    /// Returns the validated address for this page key.
-    #[must_use]
-    pub const fn address(&self) -> &Address {
-        &self.address
-    }
+    ProtoPageKey::from(page_key).encode_to_vec()
 }
 
 /// One raw provider response belonging to a fetched page.
@@ -627,10 +552,8 @@ fn prepare_outcome(outcome: FetchOutcome) -> Result<PreparedOutcome, Error> {
 /// ```no_run
 /// # use chrono::Utc;
 /// # use sqlx::PgPool;
-/// # use postgres_db::{
-/// #     record_page_observation, FetchOutcome, PageKey, EntityType, PageObservation, PageResponse,
-/// #     Provider,
-/// # };
+/// # use echora_domain::{EntityType, PageKey, Provider};
+/// # use postgres_db::{FetchOutcome, PageObservation, PageResponse, record_page_observation};
 /// # async fn example(pool: &PgPool) -> Result<(), postgres_db::Error> {
 /// let page_key = PageKey::new(Provider::Mal, EntityType::Anime, "21")?;
 ///
@@ -736,10 +659,10 @@ async fn queue_page_owners_for_merge(
     tx: &mut Transaction<'_, Postgres>,
     page_key: &PageKey,
 ) -> Result<(), Error> {
-    let provider = page_key.provider.as_str();
-    let entity_type = page_key.entity_type.as_str();
-    let address = page_key.address.as_str();
-    match page_key.entity_type {
+    let provider = page_key.provider().as_str();
+    let entity_type = page_key.entity_type().as_str();
+    let address = page_key.address().as_str();
+    match page_key.entity_type() {
         EntityType::Anime => {
             sqlx::query!(
                 r#"
@@ -818,9 +741,9 @@ async fn lock_existing_page(
     // Serialize creation as well as updates when no row exists yet.
     sqlx::query!(
         "SELECT pg_advisory_xact_lock(hashtextextended($1 || ':' || $2 || ':' || $3, 0))",
-        page_key.provider.as_str(),
-        page_key.entity_type.as_str(),
-        page_key.address.as_str(),
+        page_key.provider().as_str(),
+        page_key.entity_type().as_str(),
+        page_key.address().as_str(),
     )
     .execute(&mut **tx)
     .await?;
@@ -831,9 +754,9 @@ async fn lock_existing_page(
          FROM provider_page
          WHERE provider = $1 AND entity_type = $2 AND address = $3
          FOR UPDATE",
-        page_key.provider.as_str(),
-        page_key.entity_type.as_str(),
-        page_key.address.as_str(),
+        page_key.provider().as_str(),
+        page_key.entity_type().as_str(),
+        page_key.address().as_str(),
     )
     .fetch_optional(&mut **tx)
     .await?;
@@ -882,9 +805,9 @@ async fn record_not_found(
              missing_since = EXCLUDED.missing_since,
              missing_last_at = EXCLUDED.missing_last_at,
              missing_answers = EXCLUDED.missing_answers",
-        page_key.provider.as_str(),
-        page_key.entity_type.as_str(),
-        page_key.address.as_str(),
+        page_key.provider().as_str(),
+        page_key.entity_type().as_str(),
+        page_key.address().as_str(),
         next_is_dead,
         missing_since,
         observed_at,
@@ -984,9 +907,9 @@ async fn record_fetch_failure(
          ON CONFLICT (provider, entity_type, address) DO UPDATE SET
              fetch_failed_at = EXCLUDED.fetch_failed_at,
              fetch_failures = provider_page.fetch_failures + 1",
-        page_key.provider.as_str(),
-        page_key.entity_type.as_str(),
-        page_key.address.as_str(),
+        page_key.provider().as_str(),
+        page_key.entity_type().as_str(),
+        page_key.address().as_str(),
         observed_at,
     )
     .execute(&mut **tx)
@@ -1032,9 +955,9 @@ async fn record_success(
              responses_hash = EXCLUDED.responses_hash,
              fetch_failed_at = NULL,
              fetch_failures = 0",
-        page_key.provider.as_str(),
-        page_key.entity_type.as_str(),
-        page_key.address.as_str(),
+        page_key.provider().as_str(),
+        page_key.entity_type().as_str(),
+        page_key.address().as_str(),
         observed_at,
         responses_hash,
     )
@@ -1049,9 +972,9 @@ async fn record_success(
         sqlx::query!(
             "DELETE FROM provider_page_response
              WHERE provider = $1 AND entity_type = $2 AND address = $3",
-            page_key.provider.as_str(),
-            page_key.entity_type.as_str(),
-            page_key.address.as_str(),
+            page_key.provider().as_str(),
+            page_key.entity_type().as_str(),
+            page_key.address().as_str(),
         )
         .execute(&mut **tx)
         .await?;
@@ -1071,9 +994,9 @@ async fn record_success(
                  provider, entity_type, address, request_name, content_type, body
              )
              SELECT $1, $2, $3, * FROM UNNEST($4::text[], $5::text[], $6::bytea[])",
-            page_key.provider.as_str(),
-            page_key.entity_type.as_str(),
-            page_key.address.as_str(),
+            page_key.provider().as_str(),
+            page_key.entity_type().as_str(),
+            page_key.address().as_str(),
             &request_names,
             &content_types,
             &compressed_bodies,
@@ -1085,9 +1008,9 @@ async fn record_success(
     tracing::event!(
         name: "postgres_db.provider_page.recorded",
         Level::DEBUG,
-        page.provider = %page_key.provider,
-        page.entity_type = page_key.entity_type.as_str(),
-        page.address = %page_key.address,
+        page.provider = %page_key.provider(),
+        page.entity_type = page_key.entity_type().as_str(),
+        page.address = %page_key.address(),
         page.has_changed = has_changed,
         "recorded provider page {{page.provider}}:{{page.entity_type}}:{{page.address}}",
     );
@@ -1097,40 +1020,66 @@ async fn record_success(
 
 #[cfg(test)]
 mod tests {
+    use echora_domain::Provider;
+
     use super::*;
 
     #[test]
-    fn provider_validates_numeric_and_slug_address() {
-        assert!(Provider::Mal.validate_address("21").is_ok());
-        assert!(Provider::AniDb.validate_address("12345").is_ok());
-        assert!(Provider::Mal.validate_address("21extra").is_err());
-        assert!(Provider::Kitsu.validate_address("cowboy-bebop").is_ok());
-        assert!(Provider::Kitsu.validate_address("bad/slug").is_err());
-        assert!(Provider::Kitsu.validate_address("").is_err());
-        assert!("unknown_provider".parse::<Provider>().is_err());
-    }
+    fn collect_named_page_details_keeps_longest_url_first_title_and_skips_empty_pages() {
+        let page_source =
+            |provider, address: &str, source: Option<&str>, title: Option<&str>| PageSource {
+                page_key: PageKey::new(provider, EntityType::Anime, address).unwrap(),
+                source: source.map(|url| Url::parse(url).unwrap()),
+                title: title.map(str::to_owned),
+            };
+        let named_page_sources = [
+            page_source(
+                Provider::Mal,
+                "2",
+                Some("https://myanimelist.net/anime/2"),
+                Some("Sequel"),
+            ),
+            page_source(
+                Provider::Mal,
+                "2",
+                Some("https://myanimelist.net/anime/2/Sequel"),
+                Some("Sequel (other list)"),
+            ),
+            page_source(Provider::AniList, "2", None, Some("Sequel")),
+            page_source(Provider::Mal, "3", None, None),
+        ];
 
-    #[test]
-    fn provider_from_str_round_trips_every_lookup_value() {
-        for provider_name in [
-            "mal",
-            "anilist",
-            "anidb",
-            "anisearch",
-            "ann",
-            "livechart",
-            "simkl",
-            "animecountdown",
-            "syoboi",
-            "kitsu",
-            "anime_planet",
-            "animeschedule",
-        ] {
-            let provider: Provider = provider_name.parse().unwrap();
-            assert_eq!(provider.as_str(), provider_name);
-            assert_eq!(provider.to_string(), provider_name);
-            assert_eq!(provider.as_ref(), provider_name);
-        }
+        let details_by_page =
+            collect_named_page_details(named_page_sources.iter().map(|page_source| {
+                (
+                    &page_source.page_key,
+                    NamedPageDetails {
+                        source: page_source.source.as_ref().map(Url::as_str),
+                        title: page_source.title.as_deref(),
+                    },
+                )
+            }));
+
+        assert_eq!(
+            details_by_page
+                .iter()
+                .map(|(page_key, page_details)| (
+                    page_key.provider(),
+                    page_key.address().as_str(),
+                    page_details.source,
+                    page_details.title,
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    Provider::Mal,
+                    "2",
+                    Some("https://myanimelist.net/anime/2/Sequel"),
+                    Some("Sequel"),
+                ),
+                (Provider::AniList, "2", None, Some("Sequel")),
+            ]
+        );
     }
 
     #[test]
@@ -1161,12 +1110,6 @@ mod tests {
             .expect_err("invalid responses must be refused");
             assert!(prepare_error.is_invalid_argument());
         }
-    }
-
-    #[test]
-    fn page_key_new_invalid_address_returns_invalid_argument() {
-        assert!(PageKey::new(Provider::Mal, EntityType::Anime, "21").is_ok());
-        assert!(PageKey::new(Provider::Mal, EntityType::Anime, "invalid").is_err());
     }
 
     #[test]

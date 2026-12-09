@@ -16,6 +16,12 @@ The service is defined in `protos/postgres_service/v1/postgres_service.proto`.
 | `MarkEpisodeAired` | Writes the episode's aired notification once |
 | `LoadCharacter` | Returns a character's pages, corrections and version |
 | `SaveCharacter` | Saves a merged character, with the works its `animeography` names, each by its work page |
+| `FindEntitiesByPages` | Batch-looks up undeleted anime, episode and character owners of provider pages with their roles and versions |
+| `CreateAnime`, `RelinkPages`, `DeleteAnime` | Creates unmerged works with UUIDv7 IDs and page links, links or moves pages between works, and soft-deletes works (cascading to child episodes) with optimistic version checking and idempotent retries |
+| `ListEntityPages`, `RecordRefresh` | Lists linked provider pages for an entity, and records refresh outcomes |
+| `ListDueAnime`, `ListDueEpisodes`, `ListDueCharacters` | Pages through due works, ongoing/upcoming episodes, and characters |
+| `ListUpcomingEpisodes`, `ListScoreAnime`, `ListRequestedMerges`, `ListDuePages` | Lists upcoming episodes, daily score works, pending merges, and budgeted provider due pages |
+| `GetAnime`, `GetEpisode`, `ListEpisodes`, `GetCharacter`, `ListEntityVersions` | Reads visible merged entities with `version` and `next_refresh_at`, and pages entity versions |
 
 The server also answers `grpc.health.v1.Health`.
 
@@ -24,7 +30,11 @@ The server also answers `grpc.health.v1.Health`.
 - Every proto message is taken apart with each field named and no `..`, and every enum value has its own arm with no `_`. A field or value added to the proto fails the build until the mapping handles it.
 - An enum number this build does not know is refused with `INVALID_ARGUMENT`.
 - `SaveAnime`, `SaveEpisode` and `SaveCharacter` hash a canonical form of the merged record. A character's `roles` and `anime_ids` are left out, since they are read through the works its pages name. Maps are encoded in key order, which is why `build.rs` asks `prost` for `BTreeMap`.
-- `SaveCharacter` turns each `animeography` URL into a work page key and each `mangaography` URL into a source material identifier. The database joins them to `anime_source` and `source_material_xref`, so a work or source material stored after the character still reaches it. A URL that names no such page is left out.
+- The three saves also take `page_sources`, the URL and title the merge chose for each page the entity holds as a source. Each URL is parsed here, and a malformed one is refused with `INVALID_ARGUMENT`; an empty URL or title means it is not known, and the stored one is kept. Each is stored on its page (`provider_page.source` and `title`), only where it changed, on both the changed and the unchanged path, since neither is part of the record hash. `SaveAnime` also records each partial-source page's URL from `Anime.partial_sources`, while the page has none.
+- A relation target, an `animeography` work and an episode character are each turned from their URL into a `PageSource`: the page key the URL names, validated, with the URL and the entry's title or name. A URL that names no valid page is left out. The database joins the page to `anime_source` or `character_source`, so an entity stored later still reaches it, and the save stores the URL and title on the page while none is stored.
+- `SaveCharacter` turns each `mangaography` entry into the source material identifiers its URLs name, each with the entry's title. The database records each identifier's page with its URL and title and no source material, until a work's save relating it attaches it.
+- `SaveEpisode` refuses an `episode_number` other than the one the work's episode list assigned, which `LoadEpisode` returns.
+- Enum fields are stored as their lookup text (`TV SPECIAL`, `PG-13 - Teens 13 or older`), which differs from the proto value names. `lookup_text.rs` holds one table per enum, used by both the saves and the reads, so the two directions cannot drift. Each table becomes a complete `match`, so a value added to the proto fails the build until its table lists it. A save refuses an unspecified type, status, season, source material or character role, stores an unspecified rating as `UNKNOWN`, and leaves out an unspecified company role; a read returns `INTERNAL` for stored text that has no proto value.
 - A page key's address is lowercased, as work matching builds page keys, so a slug written with capitals names the same stored page. Character page URLs are read in the singular (`/character/`) and in the plural (`/characters/`, as Kitsu and Anime-Planet write them).
 - `StorePage` refuses a page marked dead. Only a review or the provider's two "not found" answers mark a page dead.
 
@@ -37,16 +47,44 @@ The server also answers `grpc.health.v1.Health`.
 | Version conflict | `ABORTED` | Yes, after a fresh load |
 | Not found | `NOT_FOUND` | No |
 | Invalid argument, foreign-key violation | `INVALID_ARGUMENT` | No |
-| Unique violation | `FAILED_PRECONDITION` | No |
+| Unique violation, precondition failed | `FAILED_PRECONDITION` | No |
 | Anything else | `INTERNAL` | Yes |
 
 ## Messages
 
 Methods that carry page bodies accept and send messages up to 64 MB, compressed with gzip. Only a larger message gets `RESOURCE_EXHAUSTED`. The largest message seen is recorded as the `postgres_service.grpc.max_message_bytes` metric.
 
+## Outbox Relay
+
+`src/outbox_relay.rs` publishes the outbox rows the saves write to NATS JetStream, in a background task started at startup. It never holds a database transaction open while NATS answers:
+
+1. **Claim.** Up to 100 unpublished rows are claimed for 30 seconds in one statement (`claim_outbox_rows`). Several relays can run at once without taking the same row.
+2. **Publish.** Every claimed row is sent, then the relay waits for JetStream to answer them all together.
+3. **Mark.** Confirmed rows are marked published in one statement, whatever happened to the rest of the batch.
+
+Each message carries the row ID as `Nats-Msg-Id`, so JetStream drops a row published twice, and the stream `EventStream::for_subject` names for its subject as `Nats-Expected-Stream`. A notification also carries the 24-hour `Nats-TTL` of `NOTIFICATION_EVENTS`, and a row with a stored `traceparent` sends it as a header.
+
+A row NATS did not confirm is handled by why:
+
+- **NATS unavailable** (a timeout, a lost connection, too many unconfirmed publishes, or no stream yet for a known subject after a NATS restart). The row's claim is released and it is sent again after the 5-second pause. It does not count as a failure, so an outage never parks rows.
+- **Row refused** (JetStream refused it, it is larger than the server accepts, or no stream holds its subject). Its `publish_failures` goes up and it is tried again when its claim runs out. After 10 refusals it is parked.
+
+Parked rows stay in the table until someone fixes the cause and clears `parked_at` and `publish_failures`. Each is logged as an error and counted in `outbox.relay.rows_parked` (`outbox_relay_rows_parked_total` in Prometheus), which the relay records as 0 when it starts so the `OutboxRowParked` alert sees the first park after a restart.
+
+The relay runs under `supervise_outbox_relay`, which starts it again 5 seconds after it exits, panic included. When the service stops, the relay stops wherever it is. A row published but not yet marked is claimed again after its claim and dropped by JetStream as a duplicate.
+
+| Log event | Level | When |
+| --- | --- | --- |
+| `outbox.publish.failed` | Warning | A row was refused, with the reason JetStream or the relay gave |
+| `outbox.relay.failed` | Warning | A batch failed: a database statement, or NATS unavailable for some rows, with how many and the first failure |
+| `outbox.row.parked` | Error | A row reached 10 refusals and was parked |
+| `outbox.relay.restarted` | Error | The relay task exited or panicked, and restarts after 5 seconds |
+
 ## Configuration
 
-`DATABASE_URL` is required. The service also reads the shared settings described in [`common`](../common/README.md), such as `POSTGRES_SERVICE_HOST`, `POSTGRES_SERVICE_PORT`, `LOG_LEVEL` and the `OTEL_*` switches.
+`DATABASE_URL` is required. The service also reads the shared settings described in [`common`](../common/README.md), such as `POSTGRES_SERVICE_HOST`, `POSTGRES_SERVICE_PORT`, `NATS_URL`, `LOG_LEVEL` and the `OTEL_*` switches.
+
+At startup the service connects to NATS through [`event_bus`](../event_bus/README.md) and keeps that connection for its whole run. After every successful connect it sets up the `ANIME_EVENTS`, `ANIME_DLQ` and `NOTIFICATION_EVENTS` streams with `NATS_STREAM_REPLICAS` copies, retrying every 5 seconds until JetStream accepts them, so reads and saves never wait for NATS and a NATS restart gets its streams back. Saved events wait in the outbox until the relay can publish them. A malformed or blank `NATS_URL`, or a replica count outside 1 to 5, stops the service at startup.
 
 `DEAD_PAGE_REVIEW_<PROVIDER>`, such as `DEAD_PAGE_REVIEW_MAL`, turns off the review of missing pages for one provider when set to `0`, `false` or `no`. That provider's pages are then marked dead directly after two "not found" answers a day apart. Review is on for every provider by default.
 
@@ -80,15 +118,18 @@ Pants builds the production image:
 
 - `src/main.rs` starts the server and waits for a stop signal.
 - `src/service.rs` holds the gRPC handlers, the status mapping and the dead-page review setting.
-- `src/anime_mapping.rs`, `src/anime_relations_mapping.rs`, `src/anime_schedule_and_stats_mapping.rs` and `src/episode_mapping.rs` turn proto messages into `postgres_db` inputs.
+- `src/anime_links_mapping.rs`, `src/anime_mapping.rs`, `src/anime_relations_mapping.rs`, `src/anime_schedule_and_stats_mapping.rs`, `src/episode_mapping.rs` and `src/character_mapping.rs` turn proto messages into `postgres_db` inputs.
+- `src/read_mapping.rs` turns stored entities back into proto messages for the reads.
+- `src/lookup_text.rs` holds the lookup text stored for each proto enum value, used by saves and reads.
+- `src/outbox_relay.rs` publishes the outbox rows to NATS and restarts itself if it exits.
 - `tests/server.rs` starts the built binary and checks how it starts and stops.
 
 ## Tests
 
-The handler tests call each method against a fresh database. The server tests need `DATABASE_URL` too.
+The handler tests call each method against a fresh database. The server tests need `DATABASE_URL` too. The relay tests and the server tests also need a NATS server with JetStream in `NATS_TEST_URL`, apart from the dev NATS, since the server tests delete the streams (see [`event_bus`](../event_bus/README.md#tests)).
 
 ```bash
-cargo test -p postgres_service
+NATS_TEST_URL=nats://127.0.0.1:4223 cargo test -p postgres_service
 cargo clippy -p postgres_service --all-targets -- -D warnings
 ```
 

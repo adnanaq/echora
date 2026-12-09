@@ -91,6 +91,28 @@ services:
       start_period: 15s
     restart: unless-stopped
 
+  nats:
+    # One node without auth or TLS; accounts, TLS and a 3-node cluster come with P-ECHO-21.
+    # The Alpine variant, as in NATS's own Helm chart, has the wget the health check needs.
+    image: nats:2.15.3-alpine
+    container_name: echora-nats
+    command: ["-js", "-m", "8222", "-sd", "/data"]
+    ports:
+      - "127.0.0.1:4222:4222"
+      - "127.0.0.1:8222:8222"
+    volumes:
+      - nats-data:/data
+    networks:
+      - echora-network
+    healthcheck:
+      # Fails until JetStream is running, not only the server.
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:8222/healthz?js-enabled-only=true"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
   vector-service:
     build:
       context: ..
@@ -226,6 +248,13 @@ services:
       - ENRICHMENT_SERVICE_PORT=8002
       - ENRICHMENT_DEFAULT_FILE_PATH=/app/assets/seed_data/anime-offline-database.json
       - ENRICHMENT_OUTPUT_DIR=/app/assets/seed_data
+      - ENRICHMENT_MAX_CONCURRENT_BROWSERS=${ENRICHMENT_MAX_CONCURRENT_BROWSERS:-4}
+      # AniDB HTTP API client registration; AniDB refuses requests without it.
+      - ANIDB_CLIENT=${ANIDB_CLIENT:?set ANIDB_CLIENT in .env}
+      - ANIDB_CLIENTVER=${ANIDB_CLIENTVER:?set ANIDB_CLIENTVER in .env}
+      - ANIDB_PROTOVER=${ANIDB_PROTOVER:-1}
+      # AnimeSchedule app token; without it AnimeSchedule leaves out the provider links.
+      - ANIMESCHEDULE_TOKEN=${ANIMESCHEDULE_TOKEN:?set ANIMESCHEDULE_TOKEN in .env}
       - CACHE_ENABLED=true
       - REDIS_URL=${REDIS_URL:?set REDIS_URL in .env}
       - AGENT_SERVICE_HOST=agent-service
@@ -290,6 +319,10 @@ services:
       - POSTGRES_SERVICE_HOST=0.0.0.0
       - POSTGRES_SERVICE_PORT=8004
       - DATABASE_URL=${DATABASE_URL:?set DATABASE_URL in .env}
+      # Not in depends_on: the service starts without NATS and sets up the streams once it answers.
+      - NATS_URL=${NATS_URL:-nats://nats:4222}
+      # Copies of each event stream; 1 for the single NATS node, 3 for the cluster (P-ECHO-21).
+      - NATS_STREAM_REPLICAS=${NATS_STREAM_REPLICAS:-1}
       # Off until a production collector exists (see vector-service).
       - OTEL_ENABLED=false
     networks:
@@ -305,6 +338,28 @@ services:
       start_period: 15s
     restart: unless-stopped
 
+  update-service:
+    build:
+      context: ..
+      dockerfile: crates/update_service/Dockerfile.prd
+    container_name: echora-update-service
+    environment:
+      - ENVIRONMENT=production
+      - TEMPORAL_ADDRESS=${TEMPORAL_ADDRESS:?set TEMPORAL_ADDRESS in .env}
+      - TEMPORAL_NAMESPACE=${TEMPORAL_NAMESPACE:-echora}
+      - POSTGRES_SERVICE_ADDRESS=${POSTGRES_SERVICE_ADDRESS:-http://postgres-service:8004}
+      - ENRICHMENT_SERVICE_ADDRESS=${ENRICHMENT_SERVICE_ADDRESS:-http://enrichment-service:8002}
+      - ENRICHMENT_FETCH_SERVICE_ADDRESS=${ENRICHMENT_FETCH_SERVICE_ADDRESS:-}
+      - ENRICHMENT_MERGE_SERVICE_ADDRESS=${ENRICHMENT_MERGE_SERVICE_ADDRESS:-}
+      - ANIDB_DAILY_BUDGET=${ANIDB_DAILY_BUDGET:-150}
+      - WORKER_VERSIONING_ENABLED=${WORKER_VERSIONING_ENABLED:-true}
+      - WORKER_BUILD_ID=${WORKER_BUILD_ID:?set WORKER_BUILD_ID to the deployed commit}
+      # Off until a production collector exists (see vector-service).
+      - OTEL_ENABLED=false
+    networks:
+      - echora-network
+    restart: unless-stopped
+
 networks:
   echora-network:
     driver: bridge
@@ -314,6 +369,8 @@ volumes:
   redis-data:
     driver: local
   postgres-data:
+    driver: local
+  nats-data:
     driver: local
   model-cache:
     driver: local

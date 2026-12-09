@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE anime\n        SET deleted_at = $2,\n            merged_into_anime_id = $3,\n            version = $4,\n            merge_requested_at = NULL,\n            updated_at = $2\n        WHERE id = $1\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Timestamptz",
+        "Uuid",
+        "Int8"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "89edaa4a974db5e1ef66d3f319462fd7ebbe316b28a0aaa24b56ca34295ddf50"
+}

@@ -33,13 +33,13 @@ The catalogue database is owned by one service, the **PostgreSQL Service**, writ
   - ~~Characters, with their pages and merged records. (ECHO-104)~~
 - **Writes events through an outbox.** See [[event_driven_architecture|Event-Driven Architecture]].
   - ~~A change and its outbox row commit in one transaction. (ECHO-98)~~
-  - A relay task in the same process publishes the rows to NATS. (ECHO-106)
-- **Answers reads** for the vector service, the backend and the update service's sweep. (ECHO-108)
+  - ~~A relay task in the same process publishes the rows to NATS, and parked rows raise an alert. (ECHO-106)~~
+- ~~**Answers reads** for the vector service, the backend and the update service's sweep. (ECHO-108)~~
 
 ## What the Service Does Not Do
 
-- **It never calls another service.** Temporal workflows call it, and call the enrichment service between its steps. See [[update_service|Update Service]]. (ECHO-111)
-- **It holds no enrichment rules.** Merging pages and applying corrections happen in `EnrichmentService.MergeAnime`. The service stores the result. (ECHO-105)
+- **It never calls another service.** Temporal workflows call it, and call the enrichment service between its steps. See [[update_service|Update Service]]. (~~ECHO-111~~)
+- ~~**It holds no enrichment rules.** Merging pages and applying corrections happen in `EnrichmentService.MergeAnime`. The service stores the result. (ECHO-105)~~
 - **It does not decide what is risky.** A change that needs review is sent to the approval queue by the workflow that found it, once "risky" is defined. The service only stores the queue. (P-ECHO-15)
 - **It does not hold user accounts or lists.** Those belong to the planned users service and its own database. (P-ECHO-17)
 
@@ -51,8 +51,8 @@ The service exposes gRPC only. The planned methods are listed in [[event_schema_
 |---|---|---|
 | ~~Update Service activities (Temporal)~~ | ~~`StorePage`~~ | ~~Store each fetched page (ECHO-97)~~ |
 | ~~Update Service activities (Temporal)~~ | ~~`LoadAnime`, `SaveAnime`~~ | ~~Load, merge and save a work (ECHO-98)~~ |
-| Update Service activities (Temporal) | `ListDueAnime` | Find the works the sweep refreshes (ECHO-108) |
-| Vector Service | `GetAnime`, `GetEpisode`, `GetCharacter`, `ListEntityVersions` | Read the current state after an event, and compare Qdrant with PostgreSQL (ECHO-108) |
+| ~~Update Service activities (Temporal)~~ | ~~`ListDueAnime`~~ | ~~Find the works the sweep refreshes (ECHO-108)~~ |
+| ~~Vector Service~~ | ~~`GetAnime`, `GetEpisode`, `GetCharacter`, `ListEntityVersions`~~ | ~~Read the current state after an event, and compare Qdrant with PostgreSQL (ECHO-108)~~ |
 | Backend | Reads for pages the frontend shows, defined with the backend | Serve the frontend (P-ECHO-16) |
 | Backend | Knowledge graph reads (`FindNeighbors`, `FindReachable`, `FindPath`, `CompareEntities`) | Franchise pages, related works, a studio's other works (P-ECHO-22) |
 | Agent Service (planned) | The same knowledge graph reads | Answer questions that follow links between works (P-ECHO-22) |
@@ -91,12 +91,12 @@ Nodes, edges, provenance, franchises and the SQL for each read are in [[Database
 | ~~Database access and migrations~~ | ~~`sqlx` (Postgres, compile-time checked queries, `sqlx migrate`) (ECHO-93)~~ |
 | ~~gRPC server and generated code~~ | ~~`tonic` and `prost` (ECHO-97)~~ |
 | ~~Async runtime~~ | ~~`tokio` (ECHO-87)~~ |
-| NATS | `async-nats` (ECHO-106) |
+| ~~NATS~~ | ~~`async-nats`, through the shared `event_bus` crate (ECHO-90)~~; ~~the relay publishes with it (ECHO-106)~~ |
 | ~~Errors in libraries~~ | ~~Error structs with a private kind, `is_…` methods such as `is_version_conflict()`, and `From` conversions so `?` works (ECHO-87)~~ |
 | ~~Errors in apps~~ | ~~`anyhow`, and `postgres_service` turns library errors into gRPC statuses in one function (ECHO-97)~~ |
 | ~~Logs and traces~~ | ~~`tracing` with named events (`outbox.publish.failed`) and message templates, exported through OpenTelemetry like the other services (ECHO-87)~~ |
 | ~~Allocator of the PostgreSQL Service~~ | ~~`mimalloc` (ECHO-97)~~ |
-| Allocator of the Update Service | `mimalloc` (ECHO-95) |
+| ~~Allocator of the Update Service~~ | ~~`mimalloc` (ECHO-95)~~ |
 | ~~Generated gRPC code~~ | ~~`tonic-prost-build` in each crate's `build.rs` (ECHO-97)~~ |
 
 ~~Rust code follows the Microsoft Pragmatic Rust Guidelines, through the `ms-rust` skill. (ECHO-87)~~
@@ -115,12 +115,14 @@ echora/
 ├── .cargo/config.toml               # target CPU for the production servers (ECHO-87)
 └── crates/                          # every Rust crate, side by side
     ├── common/                      # settings from env, then .env, then defaults; tracing and OpenTelemetry setup (ECHO-87)
+    ├── event_bus/                   # NATS subjects, stream definitions and connecting, shared by every service (ECHO-90)
     ├── postgres_db/                 # all SQL: pages, works, episodes, characters, corrections, approvals (ECHO-93)
     │   ├── migrations/              # sqlx migrations, the only schema source (ECHO-93)
-    │   └── src/outbox.rs            # relay task that publishes outbox rows to NATS (ECHO-106)
-    ├── temporal_workflows/          # workflows and activities, see Update Service (ECHO-95)
+    │   └── src/outbox.rs            # ~~writes outbox rows, and claims, marks and parks them for the relay (ECHO-106)~~
+    ├── temporal_workflows/          # ~~workflows and activities, see Update Service (ECHO-95)~~
     ├── postgres_service/            # main.rs and gRPC handlers over postgres_db (ECHO-87)
-    └── update_service/              # main.rs: Temporal worker running temporal_workflows (ECHO-95)
+    │   └── src/outbox_relay.rs      # ~~relay task that publishes outbox rows to NATS, restarted if it exits (ECHO-106)~~
+    └── update_service/              # ~~main.rs: Temporal worker running temporal_workflows (ECHO-95)~~
 ```
 
 - ~~**Generated gRPC code.** Each crate that needs gRPC types generates them from `protos/` in its own `build.rs`, the way `scripts/generate-proto.py` does for Python. The services exchange bytes, never Rust types, so no shared crate is needed. (ECHO-97)~~
@@ -148,19 +150,20 @@ PostgreSQL holds the only copy of what cannot be fetched again: entity IDs, revi
 - **Qdrant needs no backup.** The vector service's comparison job rebuilds it from PostgreSQL (see [[event_driven_architecture#3. The vector service reacts|Event-Driven Architecture]]). (ECHO-121)
 - **NATS needs no backup.** It holds only notices, and PostgreSQL is current.
 - **Temporal's databases** can be lost.
-  - The Update Service creates its schedules and search attributes at startup if they are missing. (ECHO-95)
+  - ~~The Update Service creates the `RefreshTrigger` search attribute at startup if it is missing. (ECHO-95)~~
+  - The Update Service creates its schedules at startup if they are missing. (ECHO-117, ECHO-118)
   - The next sweep picks up refreshes that were in flight. (ECHO-117)
 
 Restore PostgreSQL first, then start the services, then run the vector comparison job. (P-ECHO-21)
 
 After a restore to an earlier moment, Qdrant may hold versions newer than PostgreSQL. The comparison job repairs every point whose version differs, not only older ones. (ECHO-121)
 
-Outbox IDs are UUIDv7, so rows written after a restore never reuse an ID that NATS's deduplication would drop. (ECHO-106)
+~~Outbox IDs are UUIDv7, so rows written after a restore never reuse an ID that NATS's deduplication would drop. (ECHO-106)~~
 
 ## Database Layout
 
 - ~~In development, one PostgreSQL cluster holds the catalogue database, `echora`. (ECHO-93)~~
-- In development, Temporal runs as the CLI dev server with its own file database, so it needs no PostgreSQL. (ECHO-95)
+- ~~In development, Temporal runs as the CLI dev server with its own file database, so it needs no PostgreSQL. (ECHO-95)~~
 - In production, Temporal's databases get a cluster of their own, or at least their own connection budget. Temporal writes and vacuums heavily, and its spikes must not slow the catalogue's queries or trip the 2-second graph timeout. (P-ECHO-21)
 - The users service gets its own database when it is built, so catalogue and user data never share an owner. (P-ECHO-17)
 - Tables are described in [[Database Schema|Database Schema]].

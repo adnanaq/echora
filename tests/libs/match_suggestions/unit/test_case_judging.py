@@ -2,7 +2,10 @@ from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import create_autospec
 
+import httpx2
+import pytest
 from match_suggestions.case_judging import (
+    PairJudgmentResponse,
     estimate_input_tokens,
     judge_pair_requests,
     list_pair_requests,
@@ -12,8 +15,8 @@ from match_suggestions.pair_judgment_store import JsonlPairJudgmentStore
 from match_suggestions.pair_questions import QUESTION_VERSION
 from typesafe_sdk import (
     AsyncTypeSafeClient,
-    SystemOneResponse,
     TypeSafeAPIConnectionError,
+    TypeSafeAuthenticationError,
 )
 from work_matching import ProviderPage, ReviewCase, WorkEntry
 
@@ -62,17 +65,19 @@ async def _read_synopsis(page: ProviderPage) -> str | None:
     return f"Synopsis of {page.key}."
 
 
-def _answer_every_question(is_same_work: float) -> SystemOneResponse:
-    return SystemOneResponse.model_validate(
+def _answer_every_question(is_same_work: float) -> PairJudgmentResponse:
+    answers = {
+        "is_same_franchise": {"type": "noul", "noul": 0.9},
+        "is_same_work": {"type": "noul", "noul": is_same_work},
+        "is_first_work_part_of_second_work": {"type": "noul", "noul": 0.1},
+        "is_second_work_part_of_first_work": {"type": "noul", "noul": 0.2},
+    }
+    return PairJudgmentResponse.model_validate(
         {
             "model": "jev-1.14.0",
             "usage": {"input_tokens": 400, "output_tokens": 4},
-            "answers": {
-                "is_same_franchise": {"type": "noul", "noul": 0.9},
-                "is_same_work": {"type": "noul", "noul": is_same_work},
-                "is_first_work_part_of_second_work": {"type": "noul", "noul": 0.1},
-                "is_second_work_part_of_first_work": {"type": "noul", "noul": 0.2},
-            },
+            "answers": answers,
+            **answers,
         }
     )
 
@@ -171,6 +176,24 @@ async def test_judge_pair_requests_failed_request_stores_nothing(
         judging_summary.failed_pair_count,
         judging_summary.input_token_count,
     ) == (0, 1, 0)
+    assert store.find_judgments([(ANILIST, MAL)]) == {}
+
+
+async def test_judge_pair_requests_authentication_error_propagates(
+    tmp_path: Path,
+) -> None:
+    store = JsonlPairJudgmentStore(tmp_path / "judgments.jsonl")
+    (pair_request,) = await list_pair_requests(
+        [_case([MAL, ANILIST], {MAL: "work 1"})], store, _read_synopsis
+    )
+    client = create_autospec(AsyncTypeSafeClient, instance=True)
+    client.system_one.side_effect = TypeSafeAuthenticationError(
+        401, {"error": "invalid api key"}, httpx2.Headers()
+    )
+
+    with pytest.raises(TypeSafeAuthenticationError):
+        await judge_pair_requests([pair_request], store, client)
+
     assert store.find_judgments([(ANILIST, MAL)]) == {}
 
 

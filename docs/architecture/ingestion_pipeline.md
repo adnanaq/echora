@@ -24,11 +24,11 @@ Ingestion fills the catalogue from a seed release, the offline anime database. I
 1. **Clean the seed.** Seed cleaning decides which provider pages make up each work, and sends what the rules cannot settle to review. (ECHO-92)
 2. **Load the works.** A Temporal workflow turns the cleaned seed into works and page links in PostgreSQL. (ECHO-120)
 3. **Enrich each new work.**
-   - The same `RefreshAnimeWorkflow` that keeps works current fetches every page of a new work, merges it and saves it. (ECHO-111)
-   - Each episode the work lists then gets its own first refresh. (ECHO-112)
-4. **Load the characters.** A character list is built from every work's character lists on each provider, deduplicated across providers, and loaded with `CreateCharacter`. Each new character gets its own first refresh, whose merge reads the works it appears in from its own pages. (ECHO-135) (ECHO-112)
+   - The same `RefreshAnimeWorkflow` that keeps works current fetches every page of a new work, merges it and saves it. (~~ECHO-111~~)
+   - Each episode the work lists then gets its own first refresh. (~~ECHO-112~~)
+4. **Load the characters.** A character list is built from every work's character lists on each provider, deduplicated across providers, and loaded with `CreateCharacter`. Each new character gets its own first refresh, whose merge reads the works it appears in from its own pages. (ECHO-135) (~~ECHO-112~~)
 
-There is no separate ingestion service and no separate enrichment path. A first enrichment is a refresh in which every page is due, so ingestion and updates share one code path, one set of provider rate limits and one history in Temporal. See [[update_service|Update Service]]. (ECHO-111)
+There is no separate ingestion service and no separate enrichment path. A first enrichment is a refresh in which every page is due, so ingestion and updates share one code path, one set of provider rate limits and one history in Temporal. See [[update_service|Update Service]]. (~~ECHO-111~~)
 
 Seed cleaning is temporary. Once discovery finds new works and pages directly from providers, the seed and `libs/seed_cleaning` are removed, and discovery feeds the same load step. `libs/work_matching`, which decides which pages belong to one work, stays: discovery uses the same rules. (P-ECHO-8)
 
@@ -101,23 +101,23 @@ A `LoadSeedReleaseWorkflow`, with the workflow ID `seed-release`, loads one clea
 **A release only adds and moves.**
 
 - The load keeps a work or a page missing from a new release as it is, since the seed is one source among several. A page is found to be gone only when a refresh hears so from its provider (see [[update_service#How a Refresh Runs|Update Service]]). (ECHO-120)
-- The seed-load methods of the PostgreSQL Service never remove a page because a release no longer lists it. A page leaves a work only by a move, or by being confirmed dead. (ECHO-107)
+- ~~The seed-load methods of the PostgreSQL Service never remove a page because a release no longer lists it. A page leaves a work only by a move, or by being confirmed dead. (ECHO-107)~~
 - A release adds new works and pages, and moves a page when seed cleaning and its review answers place it in a different work. (ECHO-120)
 
 The load runs in two passes, so the order of lines in the file cannot change the result:
 
 1. **Plan.** One activity reads the whole file, decides per line and writes the plan to a file beside the cleaned seed. A plan for tens of thousands of works is far past Temporal's 2 MB payload limit, so only the plan's path and hash pass through Temporal, and the apply pass checks the hash. (ECHO-120)
-   - The stored work of every page key comes from `PostgresService.FindEntitiesByPages`, which returns each stored page's work, its role and the work's version. (ECHO-107)
+   - ~~The stored work of every page key comes from `PostgresService.FindEntitiesByPages`, which returns each stored page's entity, its role and the entity's version. (ECHO-107)~~
 
    Each line is decided this way:
    - **Every source page belongs to one stored work** → that work. Partial-source pages the line adds are linked to it. (ECHO-120)
    - **No source page is stored** → a new work, with a UUIDv7 and its page links. (ECHO-120)
-   - **Source pages belong to different stored works, or a stored page moved** → a move to the work seed cleaning placed it in. A work left with no source page by the moves was merged into another, and is deleted with `merged_into_anime_id` and the version from the plan. (ECHO-120)
+   - **Source pages belong to different stored works, or a stored page moved** → a move to the work seed cleaning placed it in. A work left with no source page by the moves was merged into another, and is deleted with `merged_into_anime_id` and its post-relink version (`plan_version + 1` per `RelinkPages` batch that moved a page off it, or re-read after `RelinkPages`, since `RelinkPages` bumps every work that loses a page). (ECHO-120)
    - **A page the line no longer lists** stays with its work. (ECHO-120)
 2. **Apply, in a fixed order.** The workflow applies the plan in the order below, so no page is ever linked as a source of two works at once. (ECHO-120)
-   - `CreateAnime` creates the new works with `merged_at` empty, their pages linked before they are fetched, hidden from reads until their first merge. (ECHO-107)
-   - `RelinkPages` then applies the moves in page-key order. (ECHO-107)
-   - `DeleteAnime` removes the works the moves emptied. (ECHO-107)
+   - ~~`CreateAnime` creates the new works with `merged_at` empty, their pages linked before they are fetched, hidden from reads until their first merge. (ECHO-107)~~
+   - ~~`RelinkPages` then applies the moves in page-key order. (ECHO-107)~~
+   - ~~`DeleteAnime` removes the works the moves emptied. (ECHO-107)~~
 3. **Refresh.** The workflow starts a `RefreshAnimeWorkflow` through `start_entity_workflows` for every work that is new, gained or lost a page, **or is still unmerged**. The last case catches works an earlier, interrupted attempt created without starting their refresh. See [[update_service#Starting other workflows|Update Service]]. (ECHO-120)
 
 The load leaves unchanged works alone. (ECHO-120)
@@ -126,9 +126,9 @@ The weekly sweep keeps them current. (ECHO-117)
 
 - **Bounded.** Before each batch of refresh starts, the workflow waits until fewer than `MAX_PENDING_BULK_REFRESHES` (500) of its refreshes are still running, counted by the search attribute `RefreshTrigger = 'seed'`. It continues as new between batches, so its own history stays small. (ECHO-120)
 - **Shares the providers fairly.** Its refreshes run with priority 3 and the fairness key `seed`. (ECHO-120)
-  - The provider queues order work by priority and fairness, so works users open still go first, and the weekly sweep keeps its share of every provider. See [[update_service#Provider rate limits|Update Service]]. (ECHO-113)
+  - The provider queues order work by priority and fairness, so works users open still go first, and the weekly sweep keeps its share of every provider. See [[update_service#Provider rate limits|Update Service]]. (~~ECHO-113~~)
 - **Safe to run again.** A retried or repeated load changes nothing the second time. (ECHO-120)
-  - `CreateAnime` skips a work an earlier attempt already created, and the other seed-load writes are safe to repeat. (ECHO-107)
+  - ~~`CreateAnime` skips a work an earlier attempt already created, and the other seed-load writes are safe to repeat. (ECHO-107)~~
 
 ---
 
@@ -136,17 +136,17 @@ The weekly sweep keeps them current. (ECHO-117)
 
 The `RefreshAnimeWorkflow` of a new work finds every page due, since none has been fetched into PostgreSQL yet:
 
-1. `refresh_page` runs once per page, on that provider's task queue. (ECHO-111)
-   - `EnrichmentService.FetchPage` fetches the page. (ECHO-99)
+1. `refresh_page` runs once per page, on that provider's task queue. (~~ECHO-111~~)
+   - ~~`EnrichmentService.FetchPage` fetches the page. (ECHO-99)~~
    - ~~`PostgresService.StorePage` stores it. (ECHO-97)~~
-2. `merge_anime` runs once. (ECHO-111)
+2. `merge_anime` runs once. (~~ECHO-111~~)
    - ~~`PostgresService.LoadAnime` loads the work's pages. (ECHO-98)~~
-   - `EnrichmentService.MergeAnime` merges them, and gives each episode the pages list a UUIDv7. (ECHO-105)
+   - ~~`EnrichmentService.MergeAnime` merges them, and gives each episode the pages list a UUIDv7. (ECHO-105)~~
    - ~~`PostgresService.SaveAnime` saves the work. (ECHO-98)~~
    - ~~The same save creates the new episodes. (ECHO-103)~~
 3. ~~`SaveAnime` saves the work and writes `anime.created` to the outbox in the same transaction. (ECHO-98)~~
    - The vector service indexes the work from that event. (ECHO-114)
-4. The workflow starts a `RefreshEpisodeWorkflow` for each new episode, which fetches its own pages and sends `episode.created`. (ECHO-112)
+4. The workflow starts a `RefreshEpisodeWorkflow` for each new episode, which fetches its own pages and sends `episode.created`. (~~ECHO-112~~)
 
 The work's refresh creates no characters. They are loaded on their own, below.
 
@@ -169,13 +169,13 @@ Characters have their own list, as works have the cleaned seed. Every provider w
 1. **Build the list.** Every work's character lists are read, each character page is kept once, and pages of one character on different providers become one entry: matched by name and role within one work's lists, with Jev deciding unclear pairs and an uncertain pair going to review as `character_match`. The list is written as a JSONL file. (ECHO-135)
 2. **Load it.** `CreateCharacter` creates each new character with its name and page links. A page that already belongs to a character links the entry's other pages to that character instead, so a repeated load creates nothing twice. (ECHO-135)
 3. **Refresh.**
-   - Each new character's `RefreshCharacterWorkflow` fetches its own pages, merges them and saves it. (ECHO-112)
-   - The merge reads the works the character appears in, and its role in each, from its own pages. (ECHO-110)
+   - Each new character's `RefreshCharacterWorkflow` fetches its own pages, merges them and saves it. (~~ECHO-112~~)
+   - ~~The merge reads the works the character appears in, and its role in each, from its own pages. (ECHO-110)~~
    - ~~`SaveCharacter` stores the merged character and sends `character.created`. It stores the works it appears in by each work's page, so the character joins every stored work whose page it names. (ECHO-104)~~
 
 Discovery adds characters the same way. A pass runs once a day over the works added or refreshed since the last one, so an airing work's character list is read about once a week, right after its weekly refresh. It creates the characters whose pages no character holds yet, and sends a known character a refetch when a work lists it that its appearances do not name yet. (ECHO-135)
 
-A full seed load starts tens of thousands of these workflows. They share the provider task queues and their rate limits with the weekly sweep and with entities users open. A large load therefore takes as long as the slowest provider's pacing allows, without ever exceeding it. (ECHO-113)
+A full seed load starts tens of thousands of these workflows. They share the provider task queues and their rate limits with the weekly sweep and with entities users open. A large load therefore takes as long as the slowest provider's pacing allows, without ever exceeding it. (~~ECHO-113~~)
 
 ---
 
@@ -185,15 +185,15 @@ What exists today, and what the plan above still needs:
 
 - **The cleaned seed is built only in memory, and only after the first pass.** `build_corrected_seed` in `libs/seed_cleaning` applies the first pass's corrections so the second pass can group split works. A cleaned seed with every correction applied, written to `cleaned_seed.jsonl`, is still to be added. (ECHO-92)
 - **Enrichment reads the raw seed.** `scripts/run_enrichment.py` reads `assets/seed_data/anime-offline-database.json` directly, one entry at a time, and writes per-agent folders under `temp/`. The script is removed once the new methods replace it. (ECHO-123)
-  - The merge (`merge_provider_records`) has no command-line entry point, derives the work's ID from its source URLs, reads `sources` from the offline database entry and merges provider synopses. All three change when `MergeAnime` is built. (ECHO-105)
-- **Pages are fetched twice.** Seed cleaning fetches pages for their details (titles, type, links, episode counts) and keeps them in `data/seed_cleaning/provider_pages.jsonl`. Enrichment fetches the same pages again for their full responses. The shared HTTP cache serves the second fetch while its entries last, and the planned `StorePage` makes PostgreSQL the one page store. (ECHO-97) (ECHO-111)
+  - ~~The merge (`merge_provider_records`) has no command-line entry point, derives the work's ID from its source URLs, reads `sources` from the offline database entry and merges provider synopses. All three change when `MergeAnime` is built. (ECHO-105)~~
+- **Pages are fetched twice.** Seed cleaning fetches pages for their details (titles, type, links, episode counts) and keeps them in `data/seed_cleaning/provider_pages.jsonl`. Enrichment fetches the same pages again for their full responses. The shared HTTP cache serves the second fetch while its entries last, and the planned `StorePage` makes PostgreSQL the one page store. (~~ECHO-97~~) (~~ECHO-111~~)
 - **The planned methods do not exist yet.** `EnrichmentService` has only `Health` and `RunPipeline`.
   - `FetchPage` and the merge methods are planned. (P-ECHO-11)
   - The PostgreSQL Service is planned. (P-ECHO-10)
   - The Temporal workflows are planned. (P-ECHO-12)
 - **Episodes and characters** are processed by the stage 2 and stage 5 scripts (`process_stage2_episodes.py`, `process_stage5_characters.py`), which are removed afterwards. (ECHO-123)
-  - Episode processing moves into `MergeEpisode`. (ECHO-109)
-  - Character processing moves into `MergeCharacter`. (ECHO-110)
+  - ~~Episode processing moves into `MergeEpisode`. (ECHO-109)~~
+  - ~~Character processing moves into `MergeCharacter`. (ECHO-110)~~
 
 ---
 

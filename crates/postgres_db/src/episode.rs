@@ -3,17 +3,20 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, Timelike as _, Utc};
+use echora_domain::{EntityType, PageKey, Provider};
+use echora_protos::events_proto::v1::EpisodeAiredNotification;
+use event_bus::{CatalogueChange, EPISODE_AIRED_SUBJECT, catalogue_subject};
 use prost::Message as _;
 use sqlx::{PgPool, Postgres, Transaction};
 use tracing::Level;
+use url::Url;
 use uuid::Uuid;
 
-use crate::anime::{
-    FieldCorrectionRecord, LoadedSourcePage, ProtoTimestamp, decompress_body,
-    insert_catalogue_outbox_event, parse_entity_type, to_proto_timestamp,
-};
-use crate::read_transaction_time;
-use crate::{EntityType, Error, PageKey, PageResponse, Provider};
+use crate::anime::{FieldCorrectionRecord, LoadedSourcePage, decompress_body, to_proto_timestamp};
+use crate::outbox::{insert_catalogue_outbox_event, insert_outbox_row};
+use crate::provider_page::{record_page_sources, record_referenced_page_sources};
+use crate::{Error, PageResponse, PageSource};
+use crate::{begin_read_snapshot, read_transaction_time};
 
 /// Current canonical hash format version stored in `episode.hash_format`.
 pub const EPISODE_HASH_FORMAT: i16 = 1;
@@ -51,8 +54,11 @@ pub struct EpisodeReferenceInput {
     pub episode_number: i32,
     /// Display title from the work's episode list.
     pub title: String,
-    /// Episode provider page keys linked to this episode.
-    pub page_keys: Vec<PageKey>,
+    /// The episode's provider pages, each with the URL the work's episode list links it by.
+    ///
+    /// `SaveAnime` stores a URL on its page while the page has none; a known episode's page
+    /// whose URL is not stored has no URL.
+    pub page_sources: Vec<PageSource>,
     /// Per-provider episode list entries from the work's pages.
     pub list_entries: Vec<EpisodeListEntryInput>,
 }
@@ -79,10 +85,10 @@ pub struct EpisodeStreamingInput {
 /// Character appearance in an episode stored in `episode_character`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EpisodeCharacterInput {
-    /// Provider of the character's page.
-    pub character_page_provider: String,
-    /// Address of the character's page on `character_page_provider`.
-    pub character_page_address: String,
+    /// The character's page, with the URL the merge reported for it.
+    ///
+    /// The page keeps that URL until a character holds the page.
+    pub character_page_source: PageSource,
     /// Canonical `character_role` lookup value (for example `"MAIN"`).
     pub role: String,
 }
@@ -94,6 +100,8 @@ pub struct LoadEpisodeOutcome {
     pub version: i64,
     /// Owning work UUID.
     pub anime_id: Uuid,
+    /// Episode number the work's episode list assigned, which the merge keeps.
+    pub episode_number: i32,
     /// Linked episode provider pages with their raw responses.
     pub pages: Vec<LoadedSourcePage>,
     /// Approved per-field corrections to apply after merging.
@@ -109,7 +117,10 @@ pub struct SaveEpisodeInput {
     pub episode_id: Uuid,
     /// Optimistic concurrency version expected in PostgreSQL.
     pub expected_version: i64,
-    /// Episode number (`>= 0`).
+    /// Episode number the work's episode list assigned.
+    ///
+    /// The work's save owns the number, so a save whose number differs from the stored one
+    /// is refused instead of renumbering the episode.
     pub episode_number: i32,
     /// Season number (`> 0`), if known.
     pub season_number: Option<i32>,
@@ -149,6 +160,8 @@ pub struct SaveEpisodeInput {
     pub merge_version: i32,
     /// Optional W3C `traceparent` header propagated into outbox rows.
     pub traceparent: Option<String>,
+    /// URL the merge chose for each page the entity holds as a source.
+    pub page_sources: Vec<PageSource>,
 }
 
 /// Result returned by [`save_episode`].
@@ -167,27 +180,12 @@ pub struct MarkEpisodeAiredOutcome {
     pub has_notified: bool,
 }
 
-#[derive(PartialEq, prost::Message)]
-struct ProtoEpisodeAiredNotification {
-    #[prost(string, tag = "1")]
-    event_id: String,
-    #[prost(message, optional, tag = "2")]
-    saved_at: Option<ProtoTimestamp>,
-    #[prost(string, tag = "3")]
-    anime_id: String,
-    #[prost(string, tag = "4")]
-    anime_title: String,
-    #[prost(string, tag = "5")]
-    episode_id: String,
-    #[prost(int32, tag = "6")]
-    episode_number: i32,
-    #[prost(message, optional, tag = "7")]
-    aired_at: Option<ProtoTimestamp>,
-}
-
+/// The episodes a work's save created and the existing ones whose list entries changed.
 #[derive(Debug)]
 pub(crate) struct SyncAnimeEpisodesOutcome {
+    /// Episodes the save created, to refresh next.
     pub created_episode_ids: Vec<Uuid>,
+    /// Existing episodes whose list entries changed.
     pub updated_episode_ids: Vec<Uuid>,
 }
 
@@ -217,14 +215,11 @@ pub(crate) struct SyncAnimeEpisodesOutcome {
 /// Returns [`Error::is_not_found`] when `episode_id` does not exist or is
 /// deleted, or a database error when any query or decompression fails.
 pub async fn load_episode(pool: &PgPool, episode_id: Uuid) -> Result<LoadEpisodeOutcome, Error> {
-    let mut tx = pool.begin().await?;
-    sqlx::query!("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .execute(&mut *tx)
-        .await?;
+    let mut tx = begin_read_snapshot(pool).await?;
 
     let episode_row = sqlx::query!(
         r#"
-        SELECT version, anime_id
+        SELECT version, anime_id, episode_number
         FROM episode
         WHERE id = $1 AND deleted_at IS NULL
         "#,
@@ -242,6 +237,7 @@ pub async fn load_episode(pool: &PgPool, episode_id: Uuid) -> Result<LoadEpisode
     Ok(LoadEpisodeOutcome {
         version: episode_row.version,
         anime_id: episode_row.anime_id,
+        episode_number: episode_row.episode_number,
         pages,
         corrections,
         list_entries,
@@ -290,7 +286,7 @@ async fn load_episode_pages(
             continue;
         };
         let provider: Provider = row.provider.parse()?;
-        let entity_type = parse_entity_type(&row.entity_type)?;
+        let entity_type: EntityType = row.entity_type.parse()?;
         let page_key = PageKey::new(provider, entity_type, &row.address)?;
         let responses = responses_by_page
             .remove(&(row.provider, row.address))
@@ -432,6 +428,36 @@ async fn load_episode_list_entries(
         .collect()
 }
 
+/// Records an episode save's page URLs, before any row lock.
+///
+/// The URLs of the episode's own pages come first, then those of the character pages its
+/// characters name.
+///
+/// # Errors
+///
+/// Returns an invalid-argument error for an invalid page URL, or a database error when a
+/// write fails.
+async fn record_episode_save_pages(
+    tx: &mut Transaction<'_, Postgres>,
+    input: &SaveEpisodeInput,
+) -> Result<(), Error> {
+    record_page_sources(
+        tx,
+        EntityType::Episode,
+        input.episode_id,
+        &input.page_sources,
+    )
+    .await?;
+    record_referenced_page_sources(
+        tx,
+        input
+            .characters
+            .iter()
+            .map(|character_entry| &character_entry.character_page_source),
+    )
+    .await
+}
+
 /// Validates and persists a merged episode when its canonical hash changed.
 ///
 /// An unchanged hash clears `merge_requested_at` and records `merge_version`, so the
@@ -467,6 +493,7 @@ async fn load_episode_list_entries(
 ///     hash_format: EPISODE_HASH_FORMAT,
 ///     merge_version: 1,
 ///     traceparent: None,
+///     page_sources: Vec::new(),
 /// };
 /// let first_save = save_episode(pool, &input).await?;
 /// assert_eq!(first_save, SaveEpisodeOutcome { has_changed: true, version: 2 });
@@ -492,12 +519,15 @@ pub async fn save_episode(
     validate_save_episode_input(input)?;
 
     let mut tx = pool.begin().await?;
-    // Shared rows come before the episode's row lock, in the order a work's save writes them.
+    // Page rows, then shared rows, come before the episode's row lock, in the order a work's
+    // save writes them.
+    record_episode_save_pages(&mut tx, input).await?;
     upsert_episode_shared_rows(&mut tx, input).await?;
     let existing = sqlx::query!(
         r#"
         SELECT
             anime_id,
+            episode_number,
             version,
             merged_record_hash,
             hash_format,
@@ -516,6 +546,12 @@ pub async fn save_episode(
         return Err(Error::version_conflict(format!(
             "expected version {}, stored version {}",
             input.expected_version, existing.version
+        )));
+    }
+    if existing.episode_number != input.episode_number {
+        return Err(Error::invalid_argument(format!(
+            "episode_number {} differs from {}, the number the work's episode list assigned",
+            input.episode_number, existing.episode_number
         )));
     }
 
@@ -553,11 +589,12 @@ pub async fn save_episode(
     replace_episode_streaming(&mut tx, input.episode_id, &input.streaming).await?;
     replace_episode_characters(&mut tx, input.episode_id, &input.characters).await?;
 
-    let subject = if is_first_merge {
-        "episode.created"
+    let catalogue_change = if is_first_merge {
+        CatalogueChange::Created
     } else {
-        "episode.updated"
+        CatalogueChange::Updated
     };
+    let subject = catalogue_subject(EntityType::Episode, catalogue_change);
     insert_catalogue_outbox_event(
         &mut tx,
         subject,
@@ -660,12 +697,11 @@ fn validate_save_episode_input(input: &SaveEpisodeInput) -> Result<(), Error> {
         }
     }
     for character_entry in &input.characters {
-        if character_entry.character_page_provider.trim().is_empty()
-            || character_entry.character_page_address.trim().is_empty()
+        if character_entry.character_page_source.page_key.entity_type() != EntityType::Character
             || character_entry.role.trim().is_empty()
         {
             return Err(Error::invalid_argument(
-                "episode_character provider, address, and role must not be empty",
+                "episode_character must name a character page with a role",
             ));
         }
     }
@@ -689,29 +725,27 @@ async fn update_episode_row(
         r#"
         UPDATE episode
         SET
-            episode_number = $2,
-            season_number = $3,
-            title = $4,
-            title_japanese = $5,
-            title_romaji = $6,
-            synopsis = $7,
-            description = $8,
-            aired_at = $9,
-            duration_seconds = $10,
-            is_filler = $11,
-            is_recap = $12,
-            score = $13::float8::numeric(5, 2),
-            version = $14,
-            merged_record_hash = $15,
-            hash_format = $16,
-            merge_version = $17,
+            season_number = $2,
+            title = $3,
+            title_japanese = $4,
+            title_romaji = $5,
+            synopsis = $6,
+            description = $7,
+            aired_at = $8,
+            duration_seconds = $9,
+            is_filler = $10,
+            is_recap = $11,
+            score = $12::float8::numeric(5, 2),
+            version = $13,
+            merged_record_hash = $14,
+            hash_format = $15,
+            merge_version = $16,
             merge_requested_at = NULL,
-            merged_at = COALESCE(merged_at, $18),
-            updated_at = $18
+            merged_at = COALESCE(merged_at, $17),
+            updated_at = $17
         WHERE id = $1
         "#,
         input.episode_id,
-        input.episode_number,
         input.season_number,
         (!input.title.trim().is_empty()).then_some(input.title.as_str()),
         input.title_japanese,
@@ -901,10 +935,11 @@ async fn replace_episode_characters(
     let deduplicated_characters: BTreeMap<(&str, &str), &str> = characters
         .iter()
         .map(|entry| {
+            let character_page_key = &entry.character_page_source.page_key;
             (
                 (
-                    entry.character_page_provider.as_str(),
-                    entry.character_page_address.as_str(),
+                    character_page_key.provider().as_str(),
+                    character_page_key.address().as_str(),
                 ),
                 entry.role.as_str(),
             )
@@ -1022,7 +1057,7 @@ pub async fn mark_episode_aired(
     };
 
     let event_id = Uuid::now_v7();
-    let notification = ProtoEpisodeAiredNotification {
+    let notification = EpisodeAiredNotification {
         event_id: event_id.to_string(),
         saved_at: Some(to_proto_timestamp(now)),
         anime_id: row.anime_id.to_string(),
@@ -1031,21 +1066,15 @@ pub async fn mark_episode_aired(
         episode_number: row.episode_number,
         aired_at: row.aired_at.map(to_proto_timestamp),
     };
-    let payload = notification.encode_to_vec();
-
-    sqlx::query!(
-        r#"
-        INSERT INTO outbox (id, subject, entity_id, version, payload, created_at, traceparent)
-        VALUES ($1, 'notification.episode.aired', $2, $3, $4, $5, $6)
-        "#,
+    insert_outbox_row(
+        &mut tx,
         event_id,
+        EPISODE_AIRED_SUBJECT,
         episode_id,
         row.version,
-        payload,
-        now,
+        &notification.encode_to_vec(),
         traceparent,
     )
-    .execute(&mut *tx)
     .await?;
 
     tx.commit().await?;
@@ -1138,7 +1167,7 @@ pub async fn delete_episode(
 
     insert_catalogue_outbox_event(
         &mut tx,
-        "episode.deleted",
+        catalogue_subject(EntityType::Episode, CatalogueChange::Deleted),
         episode_id,
         next_version,
         Some(existing.anime_id),
@@ -1164,10 +1193,10 @@ pub(crate) fn validate_anime_episode_references(
         if episode.episode_number < 0 {
             return Err(Error::invalid_argument("episode_number must be >= 0"));
         }
-        for page_key in &episode.page_keys {
-            if page_key.entity_type() != EntityType::Episode {
+        for page_source in &episode.page_sources {
+            if page_source.page_key.entity_type() != EntityType::Episode {
                 return Err(Error::invalid_argument(
-                    "episode page_keys must have EntityType::Episode",
+                    "episode page_sources must have EntityType::Episode",
                 ));
             }
         }
@@ -1227,7 +1256,7 @@ pub(crate) async fn sync_anime_episodes(
                     )));
                 }
                 let pages_changed =
-                    link_episode_pages(tx, episode.episode_id, &episode.page_keys).await?;
+                    link_episode_pages(tx, episode.episode_id, &episode.page_sources).await?;
                 let entries_changed =
                     replace_list_entries_if_changed(tx, episode.episode_id, &episode.list_entries)
                         .await?;
@@ -1285,7 +1314,7 @@ async fn insert_new_episode_from_anime(
     .execute(&mut **tx)
     .await?;
 
-    link_episode_pages(tx, episode.episode_id, &episode.page_keys).await?;
+    link_episode_pages(tx, episode.episode_id, &episode.page_sources).await?;
     insert_episode_list_entries(tx, episode.episode_id, &episode.list_entries).await?;
     Ok(())
 }
@@ -1301,9 +1330,12 @@ async fn insert_new_episode_from_anime(
 async fn link_episode_pages(
     tx: &mut Transaction<'_, Postgres>,
     episode_id: Uuid,
-    page_keys: &[PageKey],
+    page_sources: &[PageSource],
 ) -> Result<bool, Error> {
-    let mut sorted_keys: Vec<&PageKey> = page_keys.iter().collect();
+    let mut sorted_keys: Vec<&PageKey> = page_sources
+        .iter()
+        .map(|page_source| &page_source.page_key)
+        .collect();
     sorted_keys.sort_by(|left, right| {
         (left.provider().as_str(), left.address().as_str())
             .cmp(&(right.provider().as_str(), right.address().as_str()))
@@ -1512,7 +1544,7 @@ pub(crate) async fn load_known_episodes(
     )
     .fetch_all(&mut **tx)
     .await?;
-    let mut page_keys_by_episode = load_page_keys_by_episode(tx, anime_id).await?;
+    let mut page_sources_by_episode = load_page_sources_by_episode(tx, anime_id).await?;
     let mut list_entries_by_episode = load_list_entries_by_episode(tx, anime_id).await?;
 
     Ok(episode_rows
@@ -1521,7 +1553,7 @@ pub(crate) async fn load_known_episodes(
             episode_id: episode_row.id,
             episode_number: episode_row.episode_number,
             title: episode_row.title.unwrap_or_default(),
-            page_keys: page_keys_by_episode
+            page_sources: page_sources_by_episode
                 .remove(&episode_row.id)
                 .unwrap_or_default(),
             list_entries: list_entries_by_episode
@@ -1531,42 +1563,58 @@ pub(crate) async fn load_known_episodes(
         .collect())
 }
 
-/// Loads the page keys of every undeleted episode of `anime_id`, grouped by episode.
+/// Loads the pages of every undeleted episode of `anime_id` with their URLs and titles.
+///
+/// A page whose URL or title is not stored has none.
 ///
 /// # Errors
 ///
 /// Returns a database error when the query fails, or an invalid-argument error when a
-/// stored provider or address no longer passes validation.
-async fn load_page_keys_by_episode(
+/// stored provider, address or URL no longer passes validation.
+async fn load_page_sources_by_episode(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-) -> Result<HashMap<Uuid, Vec<PageKey>>, Error> {
+) -> Result<HashMap<Uuid, Vec<PageSource>>, Error> {
     let page_rows = sqlx::query!(
         r#"
-        SELECT source.episode_id, source.provider, source.address
-        FROM episode_source source
-        JOIN episode e ON e.id = source.episode_id
+        SELECT link.episode_id, link.provider, link.address, page.source, page.title
+        FROM episode_source link
+        JOIN episode e ON e.id = link.episode_id
+        JOIN provider_page page USING (provider, entity_type, address)
         WHERE e.anime_id = $1 AND e.deleted_at IS NULL
-        ORDER BY source.episode_id, source.provider, source.address
+        ORDER BY link.episode_id, link.provider, link.address
         "#,
         anime_id
     )
     .fetch_all(&mut **tx)
     .await?;
 
-    let mut page_keys_by_episode: HashMap<Uuid, Vec<PageKey>> = HashMap::new();
+    let mut page_sources_by_episode: HashMap<Uuid, Vec<PageSource>> = HashMap::new();
     for page_row in page_rows {
         let page_key = PageKey::new(
             page_row.provider.parse()?,
             EntityType::Episode,
             page_row.address,
         )?;
-        page_keys_by_episode
+        page_sources_by_episode
             .entry(page_row.episode_id)
             .or_default()
-            .push(page_key);
+            .push(PageSource {
+                page_key,
+                source: page_row
+                    .source
+                    .map(|source| {
+                        Url::parse(&source).map_err(|err| {
+                            Error::invalid_argument(format!(
+                                "stored page URL {source:?} is not a URL: {err}"
+                            ))
+                        })
+                    })
+                    .transpose()?,
+                title: page_row.title,
+            });
     }
-    Ok(page_keys_by_episode)
+    Ok(page_sources_by_episode)
 }
 
 /// Loads the list entries of every undeleted episode of `anime_id`, grouped by episode.
@@ -1625,6 +1673,44 @@ mod tests {
     use super::*;
     use crate::provider_page::{FetchOutcome, PageObservation, record_page_observation};
 
+    /// `EpisodeAiredNotification` bytes written to the outbox by the encoder this crate used
+    /// before it switched to the generated types.
+    const STORED_EPISODE_AIRED_NOTIFICATION: [u8; 146] = [
+        10, 36, 48, 49, 57, 48, 97, 49, 98, 50, 45, 99, 51, 100, 52, 45, 55, 101, 53, 102, 45, 56,
+        97, 57, 98, 45, 48, 99, 49, 100, 50, 101, 51, 102, 52, 97, 53, 98, 18, 11, 8, 128, 226,
+        207, 170, 6, 16, 149, 154, 239, 58, 26, 36, 48, 49, 57, 48, 97, 49, 98, 50, 45, 99, 51,
+        100, 52, 45, 55, 101, 53, 102, 45, 56, 97, 57, 98, 45, 48, 99, 49, 100, 50, 101, 51, 102,
+        52, 97, 53, 100, 34, 7, 77, 111, 110, 115, 116, 101, 114, 42, 36, 48, 49, 57, 48, 97, 49,
+        98, 50, 45, 99, 51, 100, 52, 45, 55, 101, 53, 102, 45, 56, 97, 57, 98, 45, 48, 99, 49, 100,
+        50, 101, 51, 102, 52, 97, 53, 101, 48, 74, 58, 6, 8, 240, 147, 207, 170, 6,
+    ];
+
+    #[test]
+    fn generated_episode_aired_notification_reads_and_writes_stored_outbox_bytes() {
+        let expected_notification = EpisodeAiredNotification {
+            event_id: "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b".to_owned(),
+            saved_at: Some(to_proto_timestamp(
+                DateTime::from_timestamp(1_700_000_000, 123_456_789).unwrap(),
+            )),
+            anime_id: "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d".to_owned(),
+            anime_title: "Monster".to_owned(),
+            episode_id: "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e".to_owned(),
+            episode_number: 74,
+            aired_at: Some(to_proto_timestamp(
+                DateTime::from_timestamp(1_699_990_000, 0).unwrap(),
+            )),
+        };
+
+        assert_eq!(
+            EpisodeAiredNotification::decode(STORED_EPISODE_AIRED_NOTIFICATION.as_slice()).unwrap(),
+            expected_notification
+        );
+        assert_eq!(
+            expected_notification.encode_to_vec(),
+            STORED_EPISODE_AIRED_NOTIFICATION
+        );
+    }
+
     fn sample_save_episode_input(episode_id: Uuid, expected_version: i64) -> SaveEpisodeInput {
         SaveEpisodeInput {
             episode_id,
@@ -1661,14 +1747,21 @@ mod tests {
                 source: "https://crunchyroll.com/watch/1".to_owned(),
             }],
             characters: vec![EpisodeCharacterInput {
-                character_page_provider: "mal".to_owned(),
-                character_page_address: "1".to_owned(),
+                character_page_source: PageSource {
+                    page_key: PageKey::new(Provider::Mal, EntityType::Character, "1")
+                        .expect("valid page key"),
+                    source: Some(
+                        Url::parse("https://myanimelist.net/character/1").expect("valid URL"),
+                    ),
+                    title: None,
+                },
                 role: "MAIN".to_owned(),
             }],
             merged_record_hash: "hash-v1".to_owned(),
             hash_format: EPISODE_HASH_FORMAT,
             merge_version: 1,
             traceparent: Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_owned()),
+            page_sources: Vec::new(),
         }
     }
 
@@ -1796,8 +1889,11 @@ mod tests {
 
         let mut bad_char = sample_save_episode_input(id, 0);
         bad_char.characters.push(EpisodeCharacterInput {
-            character_page_provider: "mal".to_owned(),
-            character_page_address: String::new(),
+            character_page_source: PageSource {
+                page_key: PageKey::new(Provider::Mal, EntityType::Anime, "21").unwrap(),
+                source: None,
+                title: None,
+            },
             role: "MAIN".to_owned(),
         });
         assert!(
@@ -1849,14 +1945,18 @@ mod tests {
 
     #[test]
     fn validate_anime_episode_references_enforces_invariants() {
-        let valid_page = PageKey::new(Provider::Mal, EntityType::Episode, "1").unwrap();
+        let valid_page = PageKey::new(Provider::Mal, EntityType::Episode, "21:1").unwrap();
         let wrong_kind_page = PageKey::new(Provider::Mal, EntityType::Anime, "1").unwrap();
 
         let neg_ep = EpisodeReferenceInput {
             episode_id: Uuid::now_v7(),
             episode_number: -1,
             title: "Ep -1".to_owned(),
-            page_keys: vec![valid_page.clone()],
+            page_sources: vec![PageSource {
+                page_key: valid_page.clone(),
+                source: None,
+                title: None,
+            }],
             list_entries: Vec::new(),
         };
         assert!(
@@ -1869,7 +1969,11 @@ mod tests {
             episode_id: Uuid::now_v7(),
             episode_number: 0,
             title: "Special".to_owned(),
-            page_keys: vec![wrong_kind_page],
+            page_sources: vec![PageSource {
+                page_key: wrong_kind_page,
+                source: None,
+                title: None,
+            }],
             list_entries: Vec::new(),
         };
         assert!(
@@ -1882,7 +1986,11 @@ mod tests {
             episode_id: Uuid::now_v7(),
             episode_number: 1,
             title: "Ep 1".to_owned(),
-            page_keys: vec![valid_page],
+            page_sources: vec![PageSource {
+                page_key: valid_page,
+                source: None,
+                title: None,
+            }],
             list_entries: vec![EpisodeListEntryInput {
                 provider: Provider::Mal,
                 title: None,
@@ -1922,7 +2030,7 @@ mod tests {
     #[sqlx::test]
     async fn load_episode_hydrates_pages_list_entries_and_corrections(pool: PgPool) {
         let (anime_id, episode_id) = seed_anime_and_episode(&pool, None).await;
-        let episode_page_key = PageKey::new(Provider::Mal, EntityType::Episode, "1").unwrap();
+        let episode_page_key = PageKey::new(Provider::Mal, EntityType::Episode, "21:1").unwrap();
         let fetched_at = Utc::now();
 
         record_page_observation(
@@ -1944,7 +2052,7 @@ mod tests {
 
         sqlx::query!(
             "INSERT INTO episode_source (episode_id, provider, entity_type, address)
-             VALUES ($1, 'mal', 'episode', '1')",
+             VALUES ($1, 'mal', 'episode', '21:1')",
             episode_id
         )
         .execute(&pool)
@@ -1984,7 +2092,7 @@ mod tests {
 
     #[sqlx::test]
     async fn save_episode_handles_create_noop_update_and_version_conflict(pool: PgPool) {
-        let (_, episode_id) = seed_anime_and_episode(&pool, None).await;
+        let (anime_id, episode_id) = seed_anime_and_episode(&pool, None).await;
         let first_merge_input = sample_save_episode_input(episode_id, 1);
 
         let first_merge_outcome = save_episode(&pool, &first_merge_input).await.unwrap();
@@ -1999,6 +2107,19 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(subjects, vec!["episode.created".to_owned()]);
+        let (created_row_id, created_payload): (Uuid, Vec<u8>) =
+            sqlx::query_as("SELECT id, payload FROM outbox WHERE entity_id = $1")
+                .bind(episode_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let created_event =
+            echora_protos::events_proto::v1::CatalogueEvent::decode(created_payload.as_slice())
+                .unwrap();
+        assert_eq!(created_event.event_id, created_row_id.to_string());
+        assert_eq!(created_event.entity_id, episode_id.to_string());
+        assert_eq!(created_event.version, 2);
+        assert_eq!(created_event.anime_id, Some(anime_id.to_string()));
 
         let image_count: i64 = sqlx::query_scalar!(
             "SELECT COUNT(*) FROM episode_image WHERE episode_id = $1",
@@ -2098,8 +2219,7 @@ mod tests {
         assert_eq!(outbox_rows[0].subject, "notification.episode.aired");
         assert_eq!(outbox_rows[0].traceparent.as_deref(), Some("00-trace-01"));
 
-        let decoded =
-            ProtoEpisodeAiredNotification::decode(outbox_rows[0].payload.as_slice()).unwrap();
+        let decoded = EpisodeAiredNotification::decode(outbox_rows[0].payload.as_slice()).unwrap();
         assert_eq!(decoded.anime_id, anime_id.to_string());
         assert_eq!(decoded.anime_title, "Cowboy Bebop");
         assert_eq!(decoded.episode_id, aired_episode_id.to_string());
@@ -2111,14 +2231,14 @@ mod tests {
         let (_, episode_id) = seed_anime_and_episode(&pool, None).await;
 
         sqlx::query!(
-            "INSERT INTO provider_page (provider, entity_type, address) VALUES ('mal', 'episode', '10')"
+            "INSERT INTO provider_page (provider, entity_type, address) VALUES ('mal', 'episode', '21:10')"
         )
         .execute(&pool)
         .await
         .unwrap();
         sqlx::query!(
             "INSERT INTO episode_source (episode_id, provider, entity_type, address)
-             VALUES ($1, 'mal', 'episode', '10')",
+             VALUES ($1, 'mal', 'episode', '21:10')",
             episode_id
         )
         .execute(&pool)
@@ -2174,7 +2294,11 @@ mod tests {
             episode_id: listed_episode_id,
             episode_number: 2,
             title: "Stray Dog Strut".to_owned(),
-            page_keys: vec![PageKey::new(Provider::Mal, EntityType::Episode, "2").unwrap()],
+            page_sources: vec![PageSource {
+                page_key: PageKey::new(Provider::Mal, EntityType::Episode, "21:2").unwrap(),
+                source: None,
+                title: None,
+            }],
             list_entries: vec![EpisodeListEntryInput {
                 provider: Provider::Mal,
                 title: Some("Stray Dog Strut".to_owned()),
@@ -2210,8 +2334,11 @@ mod tests {
         assert_eq!(unchanged_outcome.updated_episode_ids, Vec::<Uuid>::new());
 
         let mut moved_page_reference = listed_episode_reference.clone();
-        moved_page_reference.page_keys =
-            vec![PageKey::new(Provider::Mal, EntityType::Episode, "200").unwrap()];
+        moved_page_reference.page_sources = vec![PageSource {
+            page_key: PageKey::new(Provider::Mal, EntityType::Episode, "21:200").unwrap(),
+            source: None,
+            title: None,
+        }];
         let mut tx = pool.begin().await.unwrap();
         let moved_page_outcome = sync_anime_episodes(
             &mut tx,
@@ -2239,14 +2366,18 @@ mod tests {
         .fetch_all(&pool)
         .await
         .unwrap();
-        assert_eq!(linked_addresses, vec!["200".to_owned()]);
+        assert_eq!(linked_addresses, vec!["21:200".to_owned()]);
 
         let other_episode_id = Uuid::now_v7();
         let conflicting_page_ref = EpisodeReferenceInput {
             episode_id: other_episode_id,
             episode_number: 3,
             title: "Honky Tonk Women".to_owned(),
-            page_keys: vec![PageKey::new(Provider::Mal, EntityType::Episode, "200").unwrap()],
+            page_sources: vec![PageSource {
+                page_key: PageKey::new(Provider::Mal, EntityType::Episode, "21:200").unwrap(),
+                source: None,
+                title: None,
+            }],
             list_entries: Vec::new(),
         };
         let mut tx = pool.begin().await.unwrap();

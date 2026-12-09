@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE outbox SET claimed_until = NULL\n         WHERE id = ANY($1)\n           AND published_at IS NULL\n           AND parked_at IS NULL\n           AND claimed_until = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e7091401c2f154efe24346ce25f4202c02a614cf32b05191dfed48366e9b6e10"
+}

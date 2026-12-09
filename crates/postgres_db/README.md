@@ -28,13 +28,20 @@ A migration that builds an index with `CREATE INDEX CONCURRENTLY` starts with `-
 | `connect_pool`, `run_migrations` | Open a pool and bring the schema up to date |
 | `record_page_observation` | Store one fetch of a provider page: a success, the provider's "not found", or a failure |
 | `load_anime`, `save_anime` | Read a work's pages, corrections, known episodes and version; save its merged record |
+| `find_entities_by_pages` | Batch-lookup undeleted anime, episode and character owners of provider pages with their roles and current versions |
+| `create_anime`, `relink_pages`, `delete_anime` | Create unmerged works with caller-assigned UUIDv7 IDs and page links, move or promote source and partial-source pages between works, and soft-delete works (along with undeleted child episodes and their page links) while updating graph edges, versions and outbox events |
 | `link_anime_source_page` | Link a page to a work as its source, and tell the works whose relations, and the characters whose appearances, now reach it |
 | `load_episode`, `save_episode` | The same for an episode |
 | `mark_episode_aired` | Write the aired notification once, after the episode's air time has passed |
 | `load_character`, `save_character` | The same for a character; its save stores the works it appears in by each work's page, with their graph edges |
 | `list_character_anime` | List the stored works a character appears in, with the strongest role its pages give in each |
+| `claim_outbox_rows`, `mark_outbox_rows_published`, `record_outbox_publish_failures`, `release_outbox_claims` | The outbox relay's statements: claim a batch of due rows, mark the confirmed ones, count refusals and park a row at the limit, and hand back rows NATS was unavailable for |
 | `delete_episode` | Remove an episode, its page links and its graph edges, and send `episode.deleted` |
 | `compute_responses_hash` | Hash a page's responses the way `record_page_observation` compares them |
+| `list_entity_pages`, `record_refresh` | List an entity's linked pages with fetch metadata, and record refresh outcomes onto `next_refresh_at` |
+| `list_due_anime`, `list_due_episodes`, `list_due_characters` | Keyset-paged due queries with `older_after_years` and `merge_version` filters |
+| `list_upcoming_episodes`, `list_score_anime`, `list_requested_merges`, `list_due_pages` | Tracking window episodes, daily score works, pending merge requests, and budgeted provider due pages |
+| `read_visible_anime`, `read_visible_episode`, `list_visible_episodes`, `read_visible_character`, `list_entity_versions` | Read merged, undeleted entities through `*_visible` views, each in one read-only snapshot, with page URLs from `provider_page.source` and the rows that name one target grouped into one entry; and page visible entity versions |
 
 ## Rules Every Save Follows
 
@@ -53,6 +60,7 @@ A migration that builds an index with `CREATE INDEX CONCURRENTLY` starts with `-
 - `is_not_found()` for a missing or deleted entity;
 - `is_version_conflict()` for a stale `expected_version`, or a serialization failure;
 - `is_invalid_argument()` for input that breaks a rule, or text PostgreSQL cannot store, such as a NUL byte;
+- `is_precondition_failed()` for stored state conflicts, such as a page already owned by another work or a work already deleted with a different merge target;
 - `is_unique_violation()` and `is_foreign_key_violation()` for constraints PostgreSQL enforced;
 - `is_migration()` and `is_database()` for everything else.
 
@@ -63,10 +71,11 @@ When `RUST_BACKTRACE` is set, the error also captures a backtrace and prints it 
 - `postgres_db.migrations.applied`
 - `postgres_db.provider_page.recorded`, with the page key and whether it changed
 - `postgres_db.anime.saved`, `postgres_db.episode.saved` and `postgres_db.character.saved`, with the ID, version and event subject
+- `postgres_db.anime.created`, `postgres_db.anime.pages_relinked` and `postgres_db.anime.deleted`, for work creation, page relinking and soft deletion
 
 ## Features
 
-- `test-util` adds `Error::unique_violation` and `Error::foreign_key_violation`, so other crates' tests can build those errors. It is never turned on outside tests.
+- `test-util` adds `Error::unique_violation` and `Error::foreign_key_violation`, so other crates' tests can build those errors, and `insert_test_outbox_row` and `read_outbox_row_state`, which the outbox tests here and the relay's tests in `postgres_service` share. It is never turned on outside tests.
 
 ## Tests
 
@@ -78,6 +87,7 @@ Unit tests sit beside the code they test. Integration tests are in `tests/`, one
 ```bash
 cargo test -p postgres_db
 cargo test -p postgres_db --test provider_page
+cargo test -p postgres_db --test outbox
 cargo clippy -p postgres_db --all-targets -- -D warnings
 cargo sqlx prepare --workspace -- --all-targets
 ```

@@ -1,0 +1,683 @@
+//! Shared test doubles and helpers for `update_service` integration tests.
+
+#![expect(
+    clippy::expect_used,
+    clippy::struct_excessive_bools,
+    reason = "integration test mock flags and state locks"
+)]
+#![expect(
+    dead_code,
+    reason = "each integration test binary uses a subset of the shared mock helpers"
+)]
+
+use std::net::TcpListener;
+use std::num::NonZeroU32;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context as _, ensure};
+use echora_protos::enrichment_service_proto::v1::enrichment_service_server::{
+    EnrichmentService, EnrichmentServiceServer,
+};
+use echora_protos::enrichment_service_proto::v1::{
+    FetchPageRequest, FetchPageResponse, HealthRequest, HealthResponse, MergeAnimeRequest,
+    MergeAnimeResponse, MergeCharacterRequest, MergeCharacterResponse, MergeEpisodeRequest,
+    MergeEpisodeResponse, RunPipelineRequest, RunPipelineResponse,
+};
+use echora_protos::postgres_service_proto::v1::postgres_service_server::{
+    PostgresService, PostgresServiceServer,
+};
+use echora_protos::postgres_service_proto::v1::{
+    CreateAnimeRequest, CreateAnimeResponse, DeleteAnimeRequest, DeleteAnimeResponse, EntityPage,
+    FindEntitiesByPagesRequest, FindEntitiesByPagesResponse, GetAnimeRequest, GetAnimeResponse,
+    GetCharacterRequest, GetCharacterResponse, GetEpisodeRequest, GetEpisodeResponse,
+    ListDueAnimeRequest, ListDueAnimeResponse, ListDueCharactersRequest, ListDueCharactersResponse,
+    ListDueEpisodesRequest, ListDueEpisodesResponse, ListDuePagesRequest, ListDuePagesResponse,
+    ListEntityPagesRequest, ListEntityPagesResponse, ListEntityVersionsRequest,
+    ListEntityVersionsResponse, ListEpisodesRequest, ListEpisodesResponse,
+    ListRequestedMergesRequest, ListRequestedMergesResponse, ListScoreAnimeRequest,
+    ListScoreAnimeResponse, ListUpcomingEpisodesRequest, ListUpcomingEpisodesResponse,
+    LoadAnimeRequest, LoadAnimeResponse, LoadCharacterRequest, LoadCharacterResponse,
+    LoadEpisodeRequest, LoadEpisodeResponse, MarkEpisodeAiredRequest, MarkEpisodeAiredResponse,
+    RecordRefreshRequest, RecordRefreshResponse, RelinkPagesRequest, RelinkPagesResponse,
+    SaveAnimeRequest, SaveAnimeResponse, SaveCharacterRequest, SaveCharacterResponse,
+    SaveEpisodeRequest, SaveEpisodeResponse, StorePageRequest, StorePageResponse,
+};
+use echora_protos::shared_proto::v1::{
+    EntityType as ProtoEntityType, PageKey, PageResponse, PageSource, StoredPage,
+};
+use temporal_workflows::{
+    RefreshAnimeInput, RefreshAnimeOutcome, RefreshAnimeWorkflow, RefreshOutcome, RefreshTrigger,
+    UPDATE_SERVICE_TASK_QUEUE, build_refresh_anime_workflow_id, encode_workflow_input,
+};
+use temporalio_client::{
+    Client, NamespacedClient as _, WorkflowGetResultOptions, WorkflowStartOptions,
+};
+use tonic::metadata::MetadataValue;
+use tonic::{Request, Response, Status};
+use update_service::{FETCH_ERROR_METADATA_KEY, FETCH_ERROR_PROVIDER_BLOCKED};
+use uuid::Uuid;
+
+pub struct MockCatalogueState {
+    pub pages: Vec<EntityPage>,
+    pub merge_version: Option<i32>,
+    pub aborted_save: bool,
+    pub fail_save_invalid: bool,
+    pub fail_fetch_page_transient: bool,
+    pub fail_fetch_page_blocked: bool,
+    pub empty_fetch_page: bool,
+    pub fail_postgres_not_found: bool,
+    pub fail_enrichment_invalid: bool,
+    pub invalid_page_provider: bool,
+    pub invalid_page_entity_type: bool,
+    pub missing_page_key: bool,
+    pub invalid_created_episode_id: bool,
+    pub created_episode_ids: Vec<Uuid>,
+    pub updated_episode_ids: Vec<Uuid>,
+    pub episode_number: i32,
+    pub merged_episode_numbers: Vec<i32>,
+    pub saved_page_sources: Vec<PageSource>,
+    pub saved_episode_page_sources: Vec<PageSource>,
+    pub saved_character_page_sources: Vec<PageSource>,
+    pub saved_merge_versions: Vec<i32>,
+    pub stored_pages: Vec<StoredPage>,
+    pub recorded: Vec<(i32, String, i32)>,
+    pub fetch_page_calls: usize,
+    pub merge_calls: usize,
+}
+
+impl Default for MockCatalogueState {
+    fn default() -> Self {
+        Self {
+            pages: Vec::new(),
+            merge_version: Some(1),
+            aborted_save: false,
+            fail_save_invalid: false,
+            fail_fetch_page_transient: false,
+            fail_fetch_page_blocked: false,
+            empty_fetch_page: false,
+            fail_postgres_not_found: false,
+            fail_enrichment_invalid: false,
+            invalid_page_provider: false,
+            invalid_page_entity_type: false,
+            missing_page_key: false,
+            invalid_created_episode_id: false,
+            created_episode_ids: Vec::new(),
+            updated_episode_ids: Vec::new(),
+            episode_number: 5,
+            merged_episode_numbers: Vec::new(),
+            saved_page_sources: Vec::new(),
+            saved_episode_page_sources: Vec::new(),
+            saved_character_page_sources: Vec::new(),
+            saved_merge_versions: Vec::new(),
+            stored_pages: Vec::new(),
+            recorded: Vec::new(),
+            fetch_page_calls: 0,
+            merge_calls: 0,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct ConfigurableCatalogueMock {
+    state: Arc<Mutex<MockCatalogueState>>,
+}
+
+#[tonic::async_trait]
+impl PostgresService for ConfigurableCatalogueMock {
+    async fn list_entity_pages(
+        &self,
+        _request: Request<ListEntityPagesRequest>,
+    ) -> Result<Response<ListEntityPagesResponse>, Status> {
+        let (
+            fail_not_found,
+            invalid_provider,
+            invalid_entity_type,
+            missing_key,
+            mut pages,
+            merge_version,
+        ) = {
+            let guard = self.state.lock().expect("lock");
+            (
+                guard.fail_postgres_not_found,
+                guard.invalid_page_provider,
+                guard.invalid_page_entity_type,
+                guard.missing_page_key,
+                guard.pages.clone(),
+                guard.merge_version,
+            )
+        };
+        if fail_not_found {
+            return Err(Status::not_found("missing anime"));
+        }
+        if missing_key && let Some(first) = pages.first_mut() {
+            first.page_key = None;
+        }
+        if invalid_provider
+            && let Some(first) = pages.first_mut()
+            && let Some(key) = first.page_key.as_mut()
+        {
+            "unknown".clone_into(&mut key.provider);
+        }
+        if invalid_entity_type
+            && let Some(first) = pages.first_mut()
+            && let Some(key) = first.page_key.as_mut()
+        {
+            key.entity_type = ProtoEntityType::Unspecified as i32;
+        }
+        Ok(Response::new(ListEntityPagesResponse {
+            pages,
+            merge_version,
+        }))
+    }
+
+    async fn load_anime(
+        &self,
+        _request: Request<LoadAnimeRequest>,
+    ) -> Result<Response<LoadAnimeResponse>, Status> {
+        if self.state.lock().expect("lock").fail_postgres_not_found {
+            return Err(Status::not_found("missing anime"));
+        }
+        Ok(Response::new(LoadAnimeResponse {
+            version: 1,
+            source_pages: vec![StoredPage {
+                page_key: Some(PageKey {
+                    provider: "mal".to_owned(),
+                    entity_type: ProtoEntityType::Anime as i32,
+                    address: "1".to_owned(),
+                }),
+                fetched_at: None,
+                is_not_found: false,
+                is_dead: false,
+                responses: vec![PageResponse {
+                    request_name: "main".to_owned(),
+                    content_type: "text/html".to_owned(),
+                    body: b"<html>anime</html>".to_vec(),
+                }],
+            }],
+            partial_source_pages: Vec::new(),
+            corrections: Vec::new(),
+            known_episodes: Vec::new(),
+        }))
+    }
+
+    async fn store_page(
+        &self,
+        request: Request<StorePageRequest>,
+    ) -> Result<Response<StorePageResponse>, Status> {
+        let mut guard = self.state.lock().expect("lock");
+        if guard.fail_postgres_not_found {
+            return Err(Status::not_found("missing page"));
+        }
+        if let Some(page) = request.into_inner().page {
+            guard.stored_pages.push(page);
+        }
+        Ok(Response::new(StorePageResponse { has_changed: true }))
+    }
+
+    async fn save_anime(
+        &self,
+        request: Request<SaveAnimeRequest>,
+    ) -> Result<Response<SaveAnimeResponse>, Status> {
+        let mut guard = self.state.lock().expect("lock");
+        if guard.fail_postgres_not_found {
+            return Err(Status::not_found("missing save target"));
+        }
+        if guard.aborted_save {
+            return Err(Status::aborted("version conflict"));
+        }
+        if guard.fail_save_invalid {
+            return Err(Status::invalid_argument("invalid merge_version"));
+        }
+        let inner = request.into_inner();
+        guard.saved_merge_versions.push(inner.merge_version);
+        guard.saved_page_sources = inner.page_sources;
+        let created_episode_ids = if guard.invalid_created_episode_id {
+            vec!["not-a-uuid".to_owned()]
+        } else {
+            guard
+                .created_episode_ids
+                .iter()
+                .map(Uuid::to_string)
+                .collect()
+        };
+        let updated_episode_ids = guard
+            .updated_episode_ids
+            .iter()
+            .map(Uuid::to_string)
+            .collect();
+        Ok(Response::new(SaveAnimeResponse {
+            has_changed: true,
+            version: 2,
+            created_episode_ids,
+            updated_episode_ids,
+        }))
+    }
+
+    async fn record_refresh(
+        &self,
+        request: Request<RecordRefreshRequest>,
+    ) -> Result<Response<RecordRefreshResponse>, Status> {
+        let mut guard = self.state.lock().expect("lock");
+        if guard.fail_postgres_not_found {
+            return Err(Status::not_found("missing entity"));
+        }
+        let req = request.into_inner();
+        guard
+            .recorded
+            .push((req.entity_type, req.entity_id, req.outcome));
+        Ok(Response::new(RecordRefreshResponse::default()))
+    }
+
+    async fn load_episode(
+        &self,
+        _request: Request<LoadEpisodeRequest>,
+    ) -> Result<Response<LoadEpisodeResponse>, Status> {
+        let guard = self.state.lock().expect("lock");
+        if guard.fail_postgres_not_found {
+            return Err(Status::not_found("missing episode"));
+        }
+        Ok(Response::new(LoadEpisodeResponse {
+            version: 1,
+            anime_id: Uuid::nil().to_string(),
+            pages: Vec::new(),
+            corrections: Vec::new(),
+            list_entries: Vec::new(),
+            episode_number: guard.episode_number,
+        }))
+    }
+
+    async fn save_episode(
+        &self,
+        request: Request<SaveEpisodeRequest>,
+    ) -> Result<Response<SaveEpisodeResponse>, Status> {
+        let mut guard = self.state.lock().expect("lock");
+        if guard.fail_postgres_not_found {
+            return Err(Status::not_found("missing episode save target"));
+        }
+        if guard.aborted_save {
+            return Err(Status::aborted("episode version conflict"));
+        }
+        if guard.fail_save_invalid {
+            return Err(Status::invalid_argument("invalid merge_version"));
+        }
+        let inner = request.into_inner();
+        guard.saved_merge_versions.push(inner.merge_version);
+        guard.saved_episode_page_sources = inner.page_sources;
+        Ok(Response::new(SaveEpisodeResponse {
+            has_changed: true,
+            version: 2,
+        }))
+    }
+
+    async fn mark_episode_aired(
+        &self,
+        _request: Request<MarkEpisodeAiredRequest>,
+    ) -> Result<Response<MarkEpisodeAiredResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn load_character(
+        &self,
+        _request: Request<LoadCharacterRequest>,
+    ) -> Result<Response<LoadCharacterResponse>, Status> {
+        if self.state.lock().expect("lock").fail_postgres_not_found {
+            return Err(Status::not_found("missing character"));
+        }
+        Ok(Response::new(LoadCharacterResponse {
+            version: 1,
+            pages: Vec::new(),
+            corrections: Vec::new(),
+        }))
+    }
+
+    async fn save_character(
+        &self,
+        request: Request<SaveCharacterRequest>,
+    ) -> Result<Response<SaveCharacterResponse>, Status> {
+        let mut guard = self.state.lock().expect("lock");
+        if guard.fail_postgres_not_found {
+            return Err(Status::not_found("missing character save target"));
+        }
+        if guard.aborted_save {
+            return Err(Status::aborted("character version conflict"));
+        }
+        if guard.fail_save_invalid {
+            return Err(Status::invalid_argument("invalid merge_version"));
+        }
+        let inner = request.into_inner();
+        guard.saved_merge_versions.push(inner.merge_version);
+        guard.saved_character_page_sources = inner.page_sources;
+        Ok(Response::new(SaveCharacterResponse {
+            has_changed: true,
+            version: 2,
+        }))
+    }
+
+    async fn list_due_anime(
+        &self,
+        _request: Request<ListDueAnimeRequest>,
+    ) -> Result<Response<ListDueAnimeResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn list_due_episodes(
+        &self,
+        _request: Request<ListDueEpisodesRequest>,
+    ) -> Result<Response<ListDueEpisodesResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn list_due_characters(
+        &self,
+        _request: Request<ListDueCharactersRequest>,
+    ) -> Result<Response<ListDueCharactersResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn list_upcoming_episodes(
+        &self,
+        _request: Request<ListUpcomingEpisodesRequest>,
+    ) -> Result<Response<ListUpcomingEpisodesResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn list_score_anime(
+        &self,
+        _request: Request<ListScoreAnimeRequest>,
+    ) -> Result<Response<ListScoreAnimeResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn list_requested_merges(
+        &self,
+        _request: Request<ListRequestedMergesRequest>,
+    ) -> Result<Response<ListRequestedMergesResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn get_anime(
+        &self,
+        _request: Request<GetAnimeRequest>,
+    ) -> Result<Response<GetAnimeResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn get_episode(
+        &self,
+        _request: Request<GetEpisodeRequest>,
+    ) -> Result<Response<GetEpisodeResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn list_episodes(
+        &self,
+        _request: Request<ListEpisodesRequest>,
+    ) -> Result<Response<ListEpisodesResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn get_character(
+        &self,
+        _request: Request<GetCharacterRequest>,
+    ) -> Result<Response<GetCharacterResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn list_entity_versions(
+        &self,
+        _request: Request<ListEntityVersionsRequest>,
+    ) -> Result<Response<ListEntityVersionsResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn list_due_pages(
+        &self,
+        _request: Request<ListDuePagesRequest>,
+    ) -> Result<Response<ListDuePagesResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn find_entities_by_pages(
+        &self,
+        _request: Request<FindEntitiesByPagesRequest>,
+    ) -> Result<Response<FindEntitiesByPagesResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn create_anime(
+        &self,
+        _request: Request<CreateAnimeRequest>,
+    ) -> Result<Response<CreateAnimeResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn relink_pages(
+        &self,
+        _request: Request<RelinkPagesRequest>,
+    ) -> Result<Response<RelinkPagesResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn delete_anime(
+        &self,
+        _request: Request<DeleteAnimeRequest>,
+    ) -> Result<Response<DeleteAnimeResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+}
+
+#[tonic::async_trait]
+impl EnrichmentService for ConfigurableCatalogueMock {
+    async fn fetch_page(
+        &self,
+        _request: Request<FetchPageRequest>,
+    ) -> Result<Response<FetchPageResponse>, Status> {
+        let (fail_transient, fail_blocked, empty_fetch_page) = {
+            let mut guard = self.state.lock().expect("lock");
+            guard.fetch_page_calls += 1;
+            (
+                guard.fail_fetch_page_transient,
+                guard.fail_fetch_page_blocked,
+                guard.empty_fetch_page,
+            )
+        };
+        if fail_blocked {
+            let mut status = Status::unavailable("blocked by WAF");
+            status.metadata_mut().insert(
+                FETCH_ERROR_METADATA_KEY,
+                MetadataValue::from_static(FETCH_ERROR_PROVIDER_BLOCKED),
+            );
+            return Err(status);
+        }
+        if fail_transient {
+            return Err(Status::unavailable("provider timeout"));
+        }
+        if empty_fetch_page {
+            return Ok(Response::new(FetchPageResponse { page: None }));
+        }
+        Ok(Response::new(FetchPageResponse {
+            page: Some(StoredPage {
+                page_key: Some(PageKey {
+                    provider: "mal".to_owned(),
+                    entity_type: ProtoEntityType::Anime as i32,
+                    address: "1".to_owned(),
+                }),
+                fetched_at: None,
+                is_not_found: false,
+                is_dead: false,
+                responses: vec![PageResponse {
+                    request_name: "main".to_owned(),
+                    content_type: "text/html".to_owned(),
+                    body: b"<html>fetched</html>".to_vec(),
+                }],
+            }),
+        }))
+    }
+
+    async fn merge_anime(
+        &self,
+        _request: Request<MergeAnimeRequest>,
+    ) -> Result<Response<MergeAnimeResponse>, Status> {
+        let mut guard = self.state.lock().expect("lock");
+        guard.merge_calls += 1;
+        if guard.fail_enrichment_invalid {
+            return Err(Status::invalid_argument("bad merge"));
+        }
+        drop(guard);
+        Ok(Response::new(MergeAnimeResponse {
+            anime: None,
+            episodes: Vec::new(),
+            relation_claims: Vec::new(),
+            provider_synopses_hash: "syn-hash".to_owned(),
+            page_sources: vec![PageSource {
+                page_key: Some(PageKey {
+                    provider: "mal".to_owned(),
+                    entity_type: ProtoEntityType::Anime as i32,
+                    address: "1".to_owned(),
+                }),
+                source: "https://myanimelist.net/anime/1/Cowboy_Bebop".to_owned(),
+                title: "Cowboy Bebop".to_owned(),
+            }],
+        }))
+    }
+
+    async fn health(
+        &self,
+        _request: Request<HealthRequest>,
+    ) -> Result<Response<HealthResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn run_pipeline(
+        &self,
+        _request: Request<RunPipelineRequest>,
+    ) -> Result<Response<RunPipelineResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn merge_episode(
+        &self,
+        request: Request<MergeEpisodeRequest>,
+    ) -> Result<Response<MergeEpisodeResponse>, Status> {
+        let mut guard = self.state.lock().expect("lock");
+        guard.merge_calls += 1;
+        if guard.fail_enrichment_invalid {
+            return Err(Status::invalid_argument("bad episode merge"));
+        }
+        guard
+            .merged_episode_numbers
+            .push(request.into_inner().episode_number);
+        Ok(Response::new(MergeEpisodeResponse {
+            episode: None,
+            page_sources: vec![PageSource {
+                page_key: Some(PageKey {
+                    provider: "mal".to_owned(),
+                    entity_type: ProtoEntityType::Episode as i32,
+                    address: "1:5".to_owned(),
+                }),
+                source: "https://myanimelist.net/anime/1/episode/5".to_owned(),
+                title: "Ballad of Fallen Angels".to_owned(),
+            }],
+        }))
+    }
+
+    async fn merge_character(
+        &self,
+        _request: Request<MergeCharacterRequest>,
+    ) -> Result<Response<MergeCharacterResponse>, Status> {
+        let mut guard = self.state.lock().expect("lock");
+        guard.merge_calls += 1;
+        if guard.fail_enrichment_invalid {
+            return Err(Status::invalid_argument("bad character merge"));
+        }
+        drop(guard);
+        Ok(Response::new(MergeCharacterResponse {
+            character: None,
+            page_sources: vec![PageSource {
+                page_key: Some(PageKey {
+                    provider: "mal".to_owned(),
+                    entity_type: ProtoEntityType::Character as i32,
+                    address: "1".to_owned(),
+                }),
+                source: "https://myanimelist.net/character/1/Spike_Spiegel".to_owned(),
+                title: "Spike Spiegel".to_owned(),
+            }],
+        }))
+    }
+}
+
+/// Finds an unused ephemeral TCP port on loopback.
+pub fn find_free_port() -> anyhow::Result<u16> {
+    Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
+}
+
+/// Starts a configurable in-process gzip gRPC server backed by `state`.
+pub async fn start_configurable_mock_grpc_server(
+    state: Arc<Mutex<MockCatalogueState>>,
+) -> anyhow::Result<String> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = ConfigurableCatalogueMock { state };
+    let incoming = futures::stream::unfold(listener, |listener| async move {
+        let accepted = listener.accept().await.map(|(stream, _addr)| stream);
+        Some((accepted, listener))
+    });
+    tokio::spawn(async move {
+        let _ = tonic::transport::Server::builder()
+            .add_service(
+                PostgresServiceServer::new(mock.clone())
+                    .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
+                    .send_compressed(tonic::codec::CompressionEncoding::Gzip),
+            )
+            .add_service(
+                EnrichmentServiceServer::new(mock)
+                    .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
+                    .send_compressed(tonic::codec::CompressionEncoding::Gzip),
+            )
+            .serve_with_incoming(incoming)
+            .await;
+    });
+    Ok(format!("http://{addr}"))
+}
+
+/// Starts an in-process gzip gRPC server answering `ListEntityPages` and `RecordRefresh`.
+pub async fn start_mock_grpc_server() -> anyhow::Result<String> {
+    start_configurable_mock_grpc_server(Arc::new(Mutex::new(MockCatalogueState::default()))).await
+}
+
+/// Starts a no-op `RefreshAnimeWorkflow` against the minimal mock and asserts `Succeeded`.
+pub async fn complete_refresh_workflow(
+    client: &Client,
+    anime_id: Uuid,
+    timeout: Duration,
+) -> anyhow::Result<()> {
+    let workflow_id = build_refresh_anime_workflow_id(anime_id);
+    let raw_input = encode_workflow_input(
+        client.data_converter().payload_converter(),
+        &RefreshAnimeInput {
+            anime_id,
+            trigger: RefreshTrigger::User,
+            priority: NonZeroU32::new(1),
+            pages_relinked: false,
+        },
+    )?;
+    let outcome: RefreshAnimeOutcome = tokio::time::timeout(timeout, async {
+        let handle = client
+            .start_workflow(
+                RefreshAnimeWorkflow::run,
+                raw_input,
+                WorkflowStartOptions::new(UPDATE_SERVICE_TASK_QUEUE, workflow_id).build(),
+            )
+            .await?;
+        handle
+            .get_result(WorkflowGetResultOptions::default())
+            .await
+            .map_err(anyhow::Error::from)
+    })
+    .await
+    .context("workers never completed RefreshAnimeWorkflow")??;
+    ensure!(outcome.anime_id == anime_id);
+    ensure!(outcome.final_outcome == RefreshOutcome::Succeeded);
+    Ok(())
+}
