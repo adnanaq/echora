@@ -294,7 +294,7 @@ All vectors for an entity live on the **same Qdrant point** (`id = entity_id`):
 |---|---|---|---|
 | **Anime** | `text_vector`, `text_sparse_vector` *(existing)* | `title`, `title_english`, `synonyms`, `synopsis`, `genres`, `tags` | General Phase 1–3 hybrid search |
 | **Anime** | `image_vector` *(existing, OpenCLIP)* | `images` (posters / covers) | Visual / key-art style similarity |
-| **Anime** | `story_vector` | `synopsis` + `plot`, both from the Agent Service (MAL's `background` prose is removed in the agent design) | Plot, premise, narrative structure |
+| **Anime** | `story_vector` | `synopsis` + `plot`, both from the Agent Service | Plot, premise, narrative structure |
 | **Anime** | `themes_vector` | `themes` (`ThemeEntry` names + descriptions) + `tags` + `genres` | Conceptual themes & motifs (combining `tags` avoids sparse `themes` coverage) |
 | **Anime** | `character_vector` | Aggregated `MAIN`/`SUPPORTING` `Character.description`, `traits`, `attributes` (non-spoiler) | Cast dynamics & protagonist archetypes |
 | **Anime** | `atmosphere_vector` | `AgentService`-extracted tone, mood, pacing | Stored in PostgreSQL; omitted cleanly if not yet extracted |

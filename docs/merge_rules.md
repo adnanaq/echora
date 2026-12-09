@@ -115,7 +115,7 @@ Disagreement on a field expected to be uniform is **logged**, because for those 
 | `statistics` | Provider-keyed dict, plain merge — nothing is arbitrated, since no metric is comparable across platforms. Scale conversion is **not** done here: only a mapper knows its own provider's scale, so `normalize_score` is applied there |
 | `nsfw` | **Any provider's `True` wins**, not priority. Only AniList and Kitsu supply it and AniList outranks Kitsu, so priority alone marks a work Kitsu flags as adult "safe". The two errors are not equally bad. Never left empty — `False` when neither supplies it, so the flag is always usable |
 | `type`, `status`, `season`, `year`, `duration`, `source_material`, `entity_type`, `country_of_origin` | Uniform across every provider that supplies them. First signal by priority; disagreement logged |
-| `background`, `hiatus`, `titles` | Single-source (mal, animeschedule, anidb). First-signal over one candidate is a passthrough; kept in their own list so a second provider appearing later is noticed rather than silently absorbed |
+| `hiatus`, `titles` | Single-source (animeschedule, anidb). First-signal over one candidate is a passthrough; kept in their own list so a second provider appearing later is noticed rather than silently absorbed |
 | `opening_themes`, `ending_themes` | MAL only, 30 and 27 entries. Union |
 | `related_anime`, `related_source_material` | See [Relationships](#relationships) |
 | `id` | Assigned at merge time, deterministic from the work's identity |

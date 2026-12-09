@@ -1016,7 +1016,6 @@ CREATE TABLE anime (  -- (ECHO-98)
   plot                text,                             -- from a correction or an AI value only (ECHO-159)
   setting             text,                             -- from a correction or an AI value only (ECHO-159)
   spoilers            text,                             -- from a correction or an AI value only, once the work has finished (ECHO-159)
-  background          text,                             -- MAL's Background prose; removed in the agent design, see agent_service.md
   aired_from          timestamptz,
   aired_to            timestamptz,
   score_weighted      numeric(4,2) CHECK (score_weighted BETWEEN 0 AND 10),
@@ -1593,7 +1592,6 @@ CREATE TABLE episode (
   title_japanese      text,
   title_romaji        text,
   synopsis            text,                             -- from a correction or an AI value only (ECHO-161)
-  description         text,                             -- written by no mapper; removed in the agent design, see agent_service.md
   spoilers            text,                             -- from a correction or an AI value only, once the episode has aired (ECHO-159)
   aired_at            timestamptz,
   aired_notified_at   timestamptz,                      -- when notification.episode.aired was written; written once
