@@ -13,7 +13,7 @@ import logging
 import grpc
 from common.config import get_settings
 from grpc_health.v1 import health, health_pb2, health_pb2_grpc
-from observability import setup_telemetry, stop_logging
+from observability import setup_standard_logging, setup_telemetry, stop_logging
 from vector_proto.v1 import vector_admin_pb2_grpc, vector_search_pb2_grpc
 
 from .routes import VectorAdminRoutes, VectorSearchRoutes
@@ -30,9 +30,9 @@ _SERVICE_NAMES = (
 
 def _setup_observability(settings) -> None:
     if not settings.observability.otel_enabled:
-        logging.basicConfig(
-            level=getattr(logging, settings.service.log_level.upper(), logging.INFO),
-            format=settings.service.log_format,
+        setup_standard_logging(
+            level=settings.service.log_level,
+            log_format=settings.service.log_format,
         )
         return
 

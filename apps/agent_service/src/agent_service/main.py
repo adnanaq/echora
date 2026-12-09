@@ -10,7 +10,7 @@ from agent_service.routes import AgentRoutes
 from agent_service.runtime import build_runtime
 from common.config import Settings, get_settings
 from grpc_health.v1 import health, health_pb2, health_pb2_grpc
-from observability import setup_telemetry, stop_logging
+from observability import setup_standard_logging, setup_telemetry, stop_logging
 
 logger = logging.getLogger(__name__)
 
@@ -24,9 +24,9 @@ def _setup_observability(settings: Settings) -> None:
         settings: Resolved application settings.
     """
     if not settings.observability.otel_enabled:
-        logging.basicConfig(
-            level=getattr(logging, settings.service.log_level.upper(), logging.INFO),
-            format=settings.service.log_format,
+        setup_standard_logging(
+            level=settings.service.log_level,
+            log_format=settings.service.log_format,
         )
         return
     setup_telemetry(

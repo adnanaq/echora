@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import inspect
+import logging
 
 import observability
+from observability.logging import ECHORA_LOGGERS
 from observability.metrics import _HISTOGRAM_VIEWS
 
 
@@ -151,3 +153,34 @@ def test_setup_telemetry_repeated_calls_initializes_once(monkeypatch) -> None:
     )
 
     assert calls == ["logging", "tracing", "metrics", "grpc_client"]
+
+
+def test_setup_standard_logging_clamps_third_party_loggers_and_keeps_echora_level() -> (
+    None
+):
+    root = logging.getLogger()
+    previous_root_level = root.level
+    previous_handlers = list(root.handlers)
+    previous_levels = {name: logging.getLogger(name).level for name in ECHORA_LOGGERS}
+    try:
+        observability.setup_standard_logging(level="DEBUG")
+        assert root.level == logging.WARNING
+        assert logging.getLogger("enrichment.pipeline.api_fetcher").isEnabledFor(
+            logging.DEBUG
+        )
+        assert logging.getLogger("agent_service.main").isEnabledFor(logging.INFO)
+        assert not logging.getLogger("websockets.client").isEnabledFor(logging.INFO)
+        assert not logging.getLogger("zendriver.core.browser").isEnabledFor(
+            logging.INFO
+        )
+        assert logging.getLogger("websockets.client").isEnabledFor(logging.WARNING)
+
+        observability.setup_standard_logging(level="ERROR")
+        assert root.level == logging.ERROR
+        assert not logging.getLogger("enrichment_service").isEnabledFor(logging.WARNING)
+        assert logging.getLogger("enrichment_service").isEnabledFor(logging.ERROR)
+    finally:
+        root.setLevel(previous_root_level)
+        root.handlers[:] = previous_handlers
+        for name, previous_level in previous_levels.items():
+            logging.getLogger(name).setLevel(previous_level)

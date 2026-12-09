@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import logging
 from unittest.mock import create_autospec, patch
 
 import pytest
@@ -76,7 +75,7 @@ def test_setup_observability_otel_enabled_passes_settings_to_setup_telemetry() -
     assert arguments["enable_redis_instrumentation"] is True
 
 
-def test_setup_observability_otel_disabled_configures_basic_logging() -> None:
+def test_setup_observability_otel_disabled_configures_standard_logging() -> None:
     with patch.dict(
         "os.environ",
         {"ENVIRONMENT": "development", "OTEL_ENABLED": "false", "LOG_LEVEL": "INFO"},
@@ -84,12 +83,14 @@ def test_setup_observability_otel_disabled_configures_basic_logging() -> None:
     ):
         settings = Settings()
 
-    with patch.object(main.logging, "basicConfig", autospec=True) as basic_config:
+    with patch.object(
+        main, "setup_standard_logging", autospec=True
+    ) as setup_standard_logging:
         main._setup_observability(settings)
 
-    basic_config.assert_called_once_with(
-        level=logging.INFO,
-        format=settings.service.log_format,
+    setup_standard_logging.assert_called_once_with(
+        level="INFO",
+        log_format=settings.service.log_format,
     )
 
 

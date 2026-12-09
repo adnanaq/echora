@@ -47,7 +47,7 @@ def test_setup_observability_calls_telemetry_bootstrap(monkeypatch) -> None:
     assert "enable_grpc_server_instrumentation" not in captured
 
 
-def test_setup_observability_otel_disabled_configures_basic_logging() -> None:
+def test_setup_observability_otel_disabled_configures_standard_logging() -> None:
     settings = SimpleNamespace(
         service=SimpleNamespace(
             log_level="INFO",
@@ -56,12 +56,14 @@ def test_setup_observability_otel_disabled_configures_basic_logging() -> None:
         observability=SimpleNamespace(otel_enabled=False),
     )
 
-    with patch.object(main.logging, "basicConfig", autospec=True) as basic_config:
+    with patch.object(
+        main, "setup_standard_logging", autospec=True
+    ) as setup_standard_logging:
         main._setup_observability(settings)
 
-    basic_config.assert_called_once_with(
-        level=logging.INFO,
-        format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    setup_standard_logging.assert_called_once_with(
+        level="INFO",
+        log_format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     )
 
 

@@ -17,7 +17,7 @@ from .instrumentation import (
     instrument_redis,
 )
 from .interceptors import AioServerInterceptor
-from .logging import setup_logging, stop_logging
+from .logging import setup_logging, setup_standard_logging, stop_logging
 from .metrics import setup_metrics
 from .registry import registry
 from .tracing import create_linked_span, setup_tracing
@@ -40,6 +40,7 @@ __all__ = [
     "inject_context_into_temporal_headers",
     "inject_trace_context",
     "setup_logging",
+    "setup_standard_logging",
     "stop_logging",
     "setup_metrics",
     "registry",
