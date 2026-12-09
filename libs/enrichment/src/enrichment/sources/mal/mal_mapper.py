@@ -81,8 +81,6 @@ def anime_from_mal(anime: MalAnime) -> dict[str, Any]:
         Dict of canonical field name → normalized value.
     """
     # ── Scalars ──────────────────────────────────────────────────────────
-    background = anime.background
-
     duration_seconds = anime.duration
     episode_count = anime.episode_count or 0
     rating = AnimeRating(anime.rating) if anime.rating else AnimeRating.UNKNOWN
@@ -226,7 +224,6 @@ def anime_from_mal(anime: MalAnime) -> dict[str, Any]:
 
     # Build final canonical object
     result = Anime(
-        background=background,
         duration_seconds=duration_seconds,
         episode_count=episode_count,
         month=anime.month,

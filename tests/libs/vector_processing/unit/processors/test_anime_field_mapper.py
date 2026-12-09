@@ -122,7 +122,6 @@ def test_extract_anime_text_includes_genres_temporal_and_streaming() -> None:
         title_japanese="例",
         synonyms=["Alt"],
         synopsis="Story here",
-        background="Behind the scenes",
         genres=["Shounen", "Shoujo", "Seinen", "Josei"],
         demographics=["Shounen"],
         tags=["Magic"],

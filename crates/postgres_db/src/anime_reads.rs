@@ -88,8 +88,6 @@ pub struct VisibleAnimeRecord {
     pub country_of_origin: Option<String>,
     /// Synopsis.
     pub synopsis: Option<String>,
-    /// Editorial background text.
-    pub background: Option<String>,
     /// First aired timestamp.
     pub aired_from: Option<DateTime<Utc>>,
     /// Last aired timestamp.
@@ -176,7 +174,7 @@ pub async fn read_visible_anime(
                title AS "title!", title_english, title_japanese,
                type AS "anime_type!", status AS "status!", rating AS "rating!", season,
                source_material, year, month, episode_count AS "episode_count!",
-               duration_seconds, is_nsfw, country_of_origin, synopsis, background,
+               duration_seconds, is_nsfw, country_of_origin, synopsis,
                aired_from, aired_to,
                score_weighted::float8 AS score_weighted,
                score_mean::float8 AS score_mean,
@@ -221,7 +219,6 @@ pub async fn read_visible_anime(
         is_nsfw: work.is_nsfw,
         country_of_origin: work.country_of_origin,
         synopsis: work.synopsis,
-        background: work.background,
         aired_from: work.aired_from,
         aired_to: work.aired_to,
         score_weighted: work.score_weighted,

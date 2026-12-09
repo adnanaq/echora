@@ -9,7 +9,6 @@ CREATE TABLE episode (
   title_japanese      text,
   title_romaji        text,
   synopsis            text,
-  description         text,
   aired_at            timestamptz,
   aired_notified_at   timestamptz,
   duration_seconds    int CHECK (duration_seconds >= 0),

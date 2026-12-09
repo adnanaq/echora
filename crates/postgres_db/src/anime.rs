@@ -135,8 +135,6 @@ pub struct SaveAnimeInput {
     pub country_of_origin: Option<String>,
     /// Approved or AI-written synopsis, if present.
     pub synopsis: Option<String>,
-    /// Background notes, if known.
-    pub background: Option<String>,
     /// Premiere timestamp, if known.
     pub aired_from: Option<DateTime<Utc>>,
     /// Finale timestamp, if known.
@@ -659,19 +657,18 @@ async fn update_anime_row(
             is_nsfw = $14,
             country_of_origin = $15,
             synopsis = $16,
-            background = $17,
-            aired_from = $18,
-            aired_to = $19,
-            score_weighted = $20::float8::numeric(4, 2),
-            score_mean = $21::float8::numeric(4, 2),
-            score_median = $22::float8::numeric(4, 2),
-            version = $23,
-            merged_record_hash = $24,
-            hash_format = $25,
-            merge_version = $26,
+            aired_from = $17,
+            aired_to = $18,
+            score_weighted = $19::float8::numeric(4, 2),
+            score_mean = $20::float8::numeric(4, 2),
+            score_median = $21::float8::numeric(4, 2),
+            version = $22,
+            merged_record_hash = $23,
+            hash_format = $24,
+            merge_version = $25,
             merge_requested_at = NULL,
-            merged_at = COALESCE(merged_at, $27),
-            updated_at = $27
+            merged_at = COALESCE(merged_at, $26),
+            updated_at = $26
         WHERE id = $1
         "#,
         input.anime_id,
@@ -690,7 +687,6 @@ async fn update_anime_row(
         input.is_nsfw,
         input.country_of_origin,
         input.synopsis,
-        input.background,
         input.aired_from,
         input.aired_to,
         input.score_weighted,
@@ -908,7 +904,6 @@ mod tests {
             is_nsfw: Some(false),
             country_of_origin: Some("JP".to_owned()),
             synopsis: Some("Dr. Kenzo Tenma saves a young boy's life.".to_owned()),
-            background: Some("Adapted from Naoki Urasawa's manga.".to_owned()),
             aired_from: None,
             aired_to: None,
             score_weighted: Some(8.88),

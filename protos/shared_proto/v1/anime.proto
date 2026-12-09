@@ -391,77 +391,75 @@ message Character {
 message Episode {
   optional google.protobuf.Timestamp aired_at = 1;
   optional string anime_id = 2;
-  optional string description = 3;
-  optional int32 duration_seconds = 4;
-  int32 episode_number = 5;
-  bool is_filler = 6;
-  optional string id = 7;
-  EntityType entity_type = 8;
-  bool is_recap = 9;
-  optional float score = 10;
-  optional int32 season_number = 11;
-  optional string synopsis = 12;
-  string title = 13;
-  optional string title_japanese = 14;
-  optional string title_romaji = 15;
+  optional int32 duration_seconds = 3;
+  int32 episode_number = 4;
+  bool is_filler = 5;
+  optional string id = 6;
+  EntityType entity_type = 7;
+  bool is_recap = 8;
+  optional float score = 9;
+  optional int32 season_number = 10;
+  optional string synopsis = 11;
+  string title = 12;
+  optional string title_japanese = 13;
+  optional string title_romaji = 14;
   // images replaces thumbnails
-  repeated string images = 16;
-  map<string, string> streaming = 17;
+  repeated string images = 15;
+  map<string, string> streaming = 16;
   // sources replaces episode_pages (list instead of map)
-  repeated string sources = 18;
-  repeated EpisodeCharacter characters = 19;
-  repeated EpisodeStaff staff = 20;
-  map<string, string> titles = 21;
+  repeated string sources = 17;
+  repeated EpisodeCharacter characters = 18;
+  repeated EpisodeStaff staff = 19;
+  map<string, string> titles = 20;
 }
 
 message Anime {
-  optional string background = 1;
-  optional string country_of_origin = 40;  // ISO 3166-1 alpha-2 country code
-  optional int32 duration_seconds = 2;
-  int32 episode_count = 3;
-  string id = 4;
-  EntityType entity_type = 5;
-  optional int32 month = 6;
-  optional bool is_nsfw = 7;
-  optional AnimeRating rating = 8;
-  optional AnimeSeason season = 9;
-  optional SourceMaterialType source_material = 10;
-  AnimeStatus status = 11;
-  optional string synopsis = 12;
-  string title = 13;
-  optional string title_english = 14;
-  optional string title_japanese = 15;
-  AnimeType type = 16;
-  optional int32 year = 17;
-  repeated string content_warnings = 18;
-  repeated string demographics = 19;
-  repeated ThemeSong ending_themes = 20;
-  repeated string genres = 21;
-  repeated ThemeSong opening_themes = 22;
-  map<string, RelatedAnimeList> related_anime = 23;
-  map<string, RelatedSourceMaterialList> related_source_material = 24;
-  repeated string sources = 25;
-  repeated StreamingEntry streaming_sources = 26;
-  repeated string synonyms = 27;
-  repeated string tags = 28;
-  repeated ThemeEntry themes = 29;
-  repeated TrailerEntry trailers = 30;
-  AiredDates aired_dates = 31;
+  optional string country_of_origin = 39;  // ISO 3166-1 alpha-2 country code
+  optional int32 duration_seconds = 1;
+  int32 episode_count = 2;
+  string id = 3;
+  EntityType entity_type = 4;
+  optional int32 month = 5;
+  optional bool is_nsfw = 6;
+  optional AnimeRating rating = 7;
+  optional AnimeSeason season = 8;
+  optional SourceMaterialType source_material = 9;
+  AnimeStatus status = 10;
+  optional string synopsis = 11;
+  string title = 12;
+  optional string title_english = 13;
+  optional string title_japanese = 14;
+  AnimeType type = 15;
+  optional int32 year = 16;
+  repeated string content_warnings = 17;
+  repeated string demographics = 18;
+  repeated ThemeSong ending_themes = 19;
+  repeated string genres = 20;
+  repeated ThemeSong opening_themes = 21;
+  map<string, RelatedAnimeList> related_anime = 22;
+  map<string, RelatedSourceMaterialList> related_source_material = 23;
+  repeated string sources = 24;
+  repeated StreamingEntry streaming_sources = 25;
+  repeated string synonyms = 26;
+  repeated string tags = 27;
+  repeated ThemeEntry themes = 28;
+  repeated TrailerEntry trailers = 29;
+  AiredDates aired_dates = 30;
   // Unified broadcast message (weekly slot + streaming times + premiere dates)
-  Broadcast broadcast = 32;
+  Broadcast broadcast = 31;
   // was map<string, string> — a mapping cannot hold two links for one
   // platform, and the provider's own label had nowhere to go
-  repeated ExternalLink external_sources = 33;
-  AnimeImages images = 34;
-  ScoreCalculations score = 35;
-  ProductionStaff production_staff = 36;
-  map<string, Statistics> statistics = 37;
-  optional AnimeHiatus hiatus = 38;
-  map<string, string> titles = 39;
-  repeated CompanyEntry companies = 41;
+  repeated ExternalLink external_sources = 32;
+  AnimeImages images = 33;
+  ScoreCalculations score = 34;
+  ProductionStaff production_staff = 35;
+  map<string, Statistics> statistics = 36;
+  optional AnimeHiatus hiatus = 37;
+  map<string, string> titles = 38;
+  repeated CompanyEntry companies = 40;
   // Provider pages covering this anime together with other anime, each a
   // source of another anime; enrichment never fetches them for this one.
-  repeated string partial_sources = 42;
+  repeated string partial_sources = 41;
 }
 
 message AnimeRecord {
