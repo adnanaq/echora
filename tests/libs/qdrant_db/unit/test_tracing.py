@@ -42,7 +42,9 @@ def _async_client() -> AsyncQdrantClient:
     async_client = create_autospec(AsyncQdrantClient, instance=True)
     async_client.collection_exists.return_value = False
     async_client.get_collections.return_value = CollectionsResponse(collections=[])
-    async_client.get_collection.return_value = SimpleNamespace(model_dump=lambda: {})
+    async_client.get_collection.return_value = SimpleNamespace(
+        model_dump=lambda mode: {}
+    )
     async_client.count.return_value = CountResult(count=0)
     async_client.scroll.return_value = ([], None)
     return async_client
