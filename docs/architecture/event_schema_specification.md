@@ -173,7 +173,7 @@ message StoredPage {  // (ECHO-97)
 
 // An approved change to one field, applied after every merge.
 message FieldCorrection {  // (ECHO-98)
-  string field_path = 1;                     // e.g. 'episode_count', 'broadcast.jp_time'; renamed field_name with the Agent Service work, see agent_service.md
+  string field_name = 1;                     // e.g. 'episode_count', 'broadcast.jp_time'
   google.protobuf.Any value = 2;             // the value as its own protobuf message
   string approved_by = 3;
   google.protobuf.Timestamp approved_at = 4;

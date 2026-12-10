@@ -1814,17 +1814,16 @@ CREATE TABLE approval_request (  -- (P-ECHO-15)
 CREATE INDEX approval_request_open_idx ON approval_request(created_at) WHERE status = 'open';  -- (P-ECHO-15)
 
 -- Approved corrections, applied after every merge. One table per entity, each with a real foreign key.
--- field_path is renamed field_name with the Agent Service work, see agent_service.md.
 CREATE TABLE anime_field_correction (  -- (ECHO-98)
   id                bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   anime_id          uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
-  field_path        text NOT NULL,             -- e.g. 'episode_count', 'broadcast.jp_time'
+  field_name        text NOT NULL,             -- e.g. 'episode_count', 'broadcast.jp_time'
   value_message     text NOT NULL,             -- protobuf message name of the value
   value             bytea NOT NULL,            -- the value as that protobuf message
   approval_request_id  bigint REFERENCES approval_request(id) ON DELETE SET NULL,
   approved_by       text NOT NULL,
   approved_at       timestamptz NOT NULL DEFAULT now(),
-  UNIQUE (anime_id, field_path)
+  UNIQUE (anime_id, field_name)
 );
 
 CREATE INDEX anime_field_correction_approval_idx  -- (ECHO-98)
