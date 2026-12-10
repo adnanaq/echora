@@ -528,7 +528,7 @@ logs in Loki and traces in Tempo (`resource.deployment.environment`) carry it to
 
 ```bash
 # Generate RPC traffic and confirm metrics/traces/logs end-to-end:
-PYTHONPATH=apps/vector_service/src:libs/common/src uv run python scripts/test_vector_observability.py
+PYTHONPATH=libs/common/src uv run python scripts/populate_vector_observability.py
 
 # Collect OTel collector health evidence (writes docs/observability_load_test_evidence.md):
 uv run python scripts/collect_observability_load_evidence.py

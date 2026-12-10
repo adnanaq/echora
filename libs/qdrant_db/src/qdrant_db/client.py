@@ -236,7 +236,7 @@ class QdrantClient(VectorDBClient):
                     count_filter=None,
                     exact=True,
                 )
-            stats = collection_info.model_dump()
+            stats = collection_info.model_dump(mode="json")
             stats.update(
                 {
                     "collection_name": self.collection_name,

@@ -3,7 +3,7 @@
 python_sources(
     name="enrichment_service",
     dependencies=[
-        "//apps/enrichment_service/src/enrichment_proto:proto",
+        "//libs/common/src/enrichment_proto:proto",
         "//libs/common/src/shared_proto:proto",
         "//libs/common/src/common",
         "//libs/observability/src/observability:observability",

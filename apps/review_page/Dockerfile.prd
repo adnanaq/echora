@@ -43,7 +43,6 @@ COPY --from=deps /build/.venv /app/.venv
 ENV PATH="/app/.venv/bin:$PATH"
 
 COPY libs/common/src/          /app/libs/common/src/
-COPY apps/enrichment_service/src/enrichment_proto/ /app/libs/common/src/enrichment_proto/
 COPY libs/observability/src/   /app/libs/observability/src/
 COPY libs/work_matching/src/   /app/libs/work_matching/src/
 COPY libs/seed_cleaning/src/   /app/libs/seed_cleaning/src/

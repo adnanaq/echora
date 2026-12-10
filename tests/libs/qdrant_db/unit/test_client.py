@@ -1,4 +1,6 @@
 import asyncio
+import json
+from datetime import UTC, datetime
 from typing import cast
 from unittest.mock import AsyncMock, create_autospec, patch
 
@@ -19,6 +21,9 @@ from qdrant_client.http.exceptions import (
     UnexpectedResponse,
 )
 from qdrant_client.http.models import (
+    CollectionInfo,
+    CollectionStatus,
+    CountResult,
     QueryResponse,
     Record,
     ScoredPoint,
@@ -306,6 +311,24 @@ async def test_update_payload_overwrite_uses_overwrite_operation(
     operations = call["update_operations"]
     assert len(operations) == 1
     assert isinstance(operations[0], OverwritePayloadOperation)
+
+
+@pytest.mark.asyncio
+async def test_get_stats_collection_created_at_returns_json_serializable_stats(
+    qdrant_client: QdrantClient,
+) -> None:
+    async_client = cast(AsyncMock, qdrant_client._async_client)
+    async_client.get_collection.return_value = CollectionInfo.model_construct(
+        status=CollectionStatus.GREEN,
+        created_at=datetime(2026, 12, 10, tzinfo=UTC),
+    )
+    async_client.count.return_value = CountResult(count=0)
+
+    stats = await qdrant_client.get_stats()
+
+    assert stats["created_at"] == "2026-12-10T00:00:00Z"
+    assert stats["status"] == "green"
+    assert json.loads(json.dumps(stats))["total_documents"] == 0
 
 
 def test_search_filter_condition_invalid_range_raises_value_error() -> None:

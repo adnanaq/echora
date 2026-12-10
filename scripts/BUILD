@@ -23,7 +23,7 @@ pex_binary(
     entry_point="populate_vector_observability",
     dependencies=[
         ":scripts",
-        "//apps/vector_service/src/vector_proto:proto",
+        "//libs/common/src/vector_proto:proto",
         "//libs/common/src/shared_proto:proto",
     ],
 )

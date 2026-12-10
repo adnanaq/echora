@@ -81,7 +81,7 @@ TARGETS: list[ProtoTarget] = [
         ],
         "proto_include": PROTO_ROOT / "vector_service",
         "proto_extra_includes": [PROTO_ROOT],
-        "out_root": REPO_ROOT / "apps" / "vector_service" / "src" / "vector_proto",
+        "out_root": REPO_ROOT / "libs" / "common" / "src" / "vector_proto",
         "rewrites": _build_import_rewrites("vector_proto", "vector_service"),
     },
     {
@@ -91,11 +91,7 @@ TARGETS: list[ProtoTarget] = [
         ],
         "proto_include": PROTO_ROOT / "enrichment_service",
         "proto_extra_includes": [PROTO_ROOT],
-        "out_root": REPO_ROOT
-        / "apps"
-        / "enrichment_service"
-        / "src"
-        / "enrichment_proto",
+        "out_root": REPO_ROOT / "libs" / "common" / "src" / "enrichment_proto",
         "rewrites": _build_import_rewrites("enrichment_proto", "enrichment_service"),
     },
     {
