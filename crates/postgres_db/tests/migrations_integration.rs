@@ -2058,3 +2058,131 @@ async fn migrations_every_identifier_fits_without_truncation(
     assert_eq!(truncated_names, Vec::<String>::new());
     Ok(())
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn feel_tables_enforce_foreign_keys_and_cascade_deletes(
+    pool: sqlx::PgPool,
+) -> Result<(), Error> {
+    let anime_id = Uuid::now_v7();
+    sqlx::query("INSERT INTO anime (id) VALUES ($1)")
+        .bind(anime_id)
+        .execute(&pool)
+        .await?;
+
+    let missing_atmosphere_err = sqlx::query(
+        "INSERT INTO anime_atmosphere (anime_id, atmosphere) VALUES ($1, 'unlisted-atmo')",
+    )
+    .bind(anime_id)
+    .execute(&pool)
+    .await
+    .expect_err("unlisted atmosphere term must fail FK");
+    assert!(Error::from(missing_atmosphere_err).is_foreign_key_violation());
+
+    let missing_mood_err =
+        sqlx::query("INSERT INTO anime_mood (anime_id, mood) VALUES ($1, 'unlisted-mood')")
+            .bind(anime_id)
+            .execute(&pool)
+            .await
+            .expect_err("unlisted mood term must fail FK");
+    assert!(Error::from(missing_mood_err).is_foreign_key_violation());
+
+    let bad_proposal_feel_type = sqlx::query(
+        "INSERT INTO anime_feel_proposal (anime_id, feel_type, proposed_term)
+         VALUES ($1, 'tone', 'brooding')",
+    )
+    .bind(anime_id)
+    .execute(&pool)
+    .await
+    .expect_err("unknown feel_type on anime_feel_proposal must fail FK");
+    assert!(Error::from(bad_proposal_feel_type).is_foreign_key_violation());
+
+    let approval_id: i64 = sqlx::query_scalar(
+        "INSERT INTO approval_request (kind, proposal_message, proposal, created_by)
+         VALUES ('suggested_edit', 'test', '\\x00'::bytea, 'test')
+         RETURNING id",
+    )
+    .fetch_one(&pool)
+    .await?;
+
+    let bad_review_feel_type = sqlx::query(
+        "INSERT INTO feel_proposed_term_review (feel_type, proposed_term, approval_request_id)
+         VALUES ('tone', 'brooding', $1)",
+    )
+    .bind(approval_id)
+    .execute(&pool)
+    .await
+    .expect_err("unknown feel_type on feel_proposed_term_review must fail FK");
+    assert!(Error::from(bad_review_feel_type).is_foreign_key_violation());
+
+    sqlx::query("INSERT INTO atmosphere (name) VALUES ('rain-soaked neon')")
+        .execute(&pool)
+        .await?;
+    sqlx::query("INSERT INTO mood (name) VALUES ('melancholic')")
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO anime_atmosphere (anime_id, atmosphere) VALUES ($1, 'rain-soaked neon')",
+    )
+    .bind(anime_id)
+    .execute(&pool)
+    .await?;
+    sqlx::query("INSERT INTO anime_mood (anime_id, mood) VALUES ($1, 'melancholic')")
+        .bind(anime_id)
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "INSERT INTO anime_feel_proposal (anime_id, feel_type, proposed_term)
+         VALUES ($1, 'atmosphere', 'neon drizzle')",
+    )
+    .bind(anime_id)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "INSERT INTO feel_proposed_term_review (feel_type, proposed_term, approval_request_id)
+         VALUES ('atmosphere', 'neon drizzle', $1)",
+    )
+    .bind(approval_id)
+    .execute(&pool)
+    .await?;
+
+    let has_review_approval_index: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM pg_indexes
+             WHERE schemaname = 'public'
+               AND tablename = 'feel_proposed_term_review'
+               AND indexname = 'feel_proposed_term_review_approval_idx'
+         )",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert!(has_review_approval_index);
+
+    sqlx::query("DELETE FROM anime WHERE id = $1")
+        .bind(anime_id)
+        .execute(&pool)
+        .await?;
+    let remaining_anime_feel_rows: (i64, i64, i64) = sqlx::query_as(
+        "SELECT
+             (SELECT COUNT(*) FROM anime_atmosphere WHERE anime_id = $1),
+             (SELECT COUNT(*) FROM anime_mood WHERE anime_id = $1),
+             (SELECT COUNT(*) FROM anime_feel_proposal WHERE anime_id = $1)",
+    )
+    .bind(anime_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(remaining_anime_feel_rows, (0, 0, 0));
+
+    sqlx::query("DELETE FROM approval_request WHERE id = $1")
+        .bind(approval_id)
+        .execute(&pool)
+        .await?;
+    let remaining_review_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM feel_proposed_term_review WHERE approval_request_id = $1",
+    )
+    .bind(approval_id)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(remaining_review_rows, 0);
+
+    Ok(())
+}

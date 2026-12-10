@@ -467,6 +467,12 @@ mod tests {
         renamed_character.name = "Luffy".to_owned();
         let mut recast_character = character.clone();
         recast_character.animeography[0].role = CharacterRole::Supporting as i32;
+        let mut character_with_spoilers = character.clone();
+        character_with_spoilers.spoilers = Some("Awakens Gear 5 on Onigashima.".to_owned());
+        let mut changed_spoiler_attr_character = character.clone();
+        changed_spoiler_attr_character
+            .spoiler_attributes
+            .insert("bounty".to_owned(), "4,000,000,000".to_owned());
 
         let character_hash = compute_save_character_hash(&character);
 
@@ -474,6 +480,14 @@ mod tests {
         assert_eq!(
             character_hash,
             compute_save_character_hash(&reordered_character)
+        );
+        assert_eq!(
+            character_hash,
+            compute_save_character_hash(&character_with_spoilers)
+        );
+        assert_ne!(
+            character_hash,
+            compute_save_character_hash(&changed_spoiler_attr_character)
         );
         assert_ne!(
             character_hash,

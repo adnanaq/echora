@@ -579,6 +579,16 @@ mod tests {
             compute_save_record_hash(&first_anime, &[], &first_episodes),
             compute_save_record_hash(&second_anime, &[], &second_episodes)
         );
+        let mut anime_with_ai_fields = first_anime.clone();
+        anime_with_ai_fields.plot = Some("Slow-burn thriller.".to_owned());
+        anime_with_ai_fields.setting = Some("Post-reunification Germany.".to_owned());
+        anime_with_ai_fields.spoilers = Some("Johan's hospital bed is empty.".to_owned());
+        anime_with_ai_fields.atmosphere = vec!["bleak noir".to_owned()];
+        anime_with_ai_fields.mood = vec!["unsettling".to_owned()];
+        assert_eq!(
+            compute_save_record_hash(&first_anime, &[], &first_episodes),
+            compute_save_record_hash(&anime_with_ai_fields, &[], &first_episodes)
+        );
         let relation_claims = vec![
             RelationClaim {
                 provider: "mal".to_owned(),

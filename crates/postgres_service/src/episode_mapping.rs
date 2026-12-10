@@ -385,6 +385,12 @@ mod tests {
             compute_save_episode_hash(&first_episode),
             compute_save_episode_hash(&second_episode)
         );
+        let mut episode_with_spoilers = first_episode.clone();
+        episode_with_spoilers.spoilers = Some("Tenma chooses to save the boy.".to_owned());
+        assert_eq!(
+            compute_save_episode_hash(&first_episode),
+            compute_save_episode_hash(&episode_with_spoilers)
+        );
         let mut renumbered_episode = first_episode.clone();
         renumbered_episode.episode_number += 1;
         let mut reseasoned_episode = first_episode.clone();

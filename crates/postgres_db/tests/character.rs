@@ -407,6 +407,12 @@ async fn save_character_changed_save_replaces_details_and_sends_updated(pool: Pg
     save_character(&pool, &first_input)
         .await
         .expect("first save");
+    sqlx::query("UPDATE character SET spoilers = $1 WHERE id = $2")
+        .bind("Awakens Gear 5 on Onigashima.")
+        .bind(character_id)
+        .execute(&pool)
+        .await
+        .expect("set character spoilers");
 
     let mut second_input = build_character_save(character_id, 2, "second-hash");
     second_input.traits = vec!["Captain".to_owned()];
@@ -459,6 +465,13 @@ async fn save_character_changed_save_replaces_details_and_sends_updated(pool: Pg
             ("character.created".to_owned(), 2),
             ("character.updated".to_owned(), 3),
         ]
+    );
+    let visible_character = postgres_db::read_visible_character(&pool, character_id)
+        .await
+        .expect("read visible character after second save");
+    assert_eq!(
+        visible_character.spoilers.as_deref(),
+        Some("Awakens Gear 5 on Onigashima.")
     );
 }
 

@@ -77,11 +77,30 @@ def _character(**fields: object) -> Character:
 
 def _full_record() -> AnimeRecord:
     return AnimeRecord(
-        anime=_anime(images={"covers": ["https://example.com/cover.jpg"]}),
+        anime=_anime(
+            images={"covers": ["https://example.com/cover.jpg"]},
+            plot="A slow-burn mystery.",
+            setting="Coastal city in 2071.",
+            spoilers="The detective is the culprit.",
+            atmosphere=["rain-soaked neon"],
+            mood=["melancholic"],
+        ),
         characters=[
-            _character(anime_ids=[_ANIME_ID], images=["https://example.com/char.jpg"])
+            _character(
+                anime_ids=[_ANIME_ID],
+                images=["https://example.com/char.jpg"],
+                spoilers="Betrays the crew in the finale.",
+                spoiler_attributes={"bounty": "3,000,000,000"},
+            )
         ],
-        episodes=[Episode(episode_number=1, title="Test Episode", anime_id=_ANIME_ID)],
+        episodes=[
+            Episode(
+                episode_number=1,
+                title="Test Episode",
+                anime_id=_ANIME_ID,
+                spoilers="The ship explodes in the final scene.",
+            )
+        ],
     )
 
 
@@ -112,6 +131,11 @@ async def test_process_anime_vectors_anime_point_holds_text_and_image_vectors(
 
     assert anime.id == _ANIME_ID
     assert anime.payload["title"] == "Test Anime"
+    assert anime.payload["plot"] == "A slow-burn mystery."
+    assert anime.payload["setting"] == "Coastal city in 2071."
+    assert anime.payload["atmosphere"] == ["rain-soaked neon"]
+    assert anime.payload["mood"] == ["melancholic"]
+    assert "spoilers" not in anime.payload
     assert anime.vectors["text_vector"] == [0.1] * 1024
     assert anime.vectors["image_vector"] == [[0.2] * 768]
 
@@ -126,6 +150,8 @@ async def test_process_anime_vectors_character_point_holds_text_and_image_vector
     assert character.id == _CHARACTER_ID
     assert character.vectors["image_vector"] == [[0.2] * 768]
     assert character.payload["anime_ids"] == [_ANIME_ID]
+    assert "spoilers" not in character.payload
+    assert "spoiler_attributes" not in character.payload
 
 
 async def test_process_anime_vectors_episode_point_holds_text_vector_only(
@@ -135,6 +161,7 @@ async def test_process_anime_vectors_episode_point_holds_text_vector_only(
 
     assert set(episode.vectors) == {"text_vector"}
     assert episode.payload["anime_id"] == _ANIME_ID
+    assert "spoilers" not in episode.payload
 
 
 async def test_process_anime_vectors_sparse_output_adds_sparse_vector_to_every_point(

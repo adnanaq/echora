@@ -308,6 +308,15 @@ async def test_merge_anime_postgres_full_round_trip_end_to_end() -> None:
             assert saved_3.has_changed is True
             assert saved_3.version == saved_2.version + 1
 
+            got_after_save = await postgres_stub.GetAnime(
+                GetAnimeRequest(anime_id=anime_id)
+            )
+            assert got_after_save.anime.plot == "Crew crosses the Grand Line."
+            assert got_after_save.anime.setting == "Ocean world of islands."
+            assert got_after_save.anime.spoilers == "Luffy awakens Gear 5."
+            assert list(got_after_save.anime.atmosphere) == [test_atmosphere]
+            assert list(got_after_save.anime.mood) == [test_mood]
+
             with pytest.raises(grpc.aio.AioRpcError) as stale_exc:
                 await postgres_stub.SaveAnime(
                     SaveAnimeRequest(
@@ -542,6 +551,11 @@ async def test_merge_episode_postgres_full_round_trip_end_to_end() -> None:
             assert saved_3.has_changed is True
             assert saved_3.version == saved_2.version + 1
 
+            got_episode_after_save = await postgres_stub.GetEpisode(
+                GetEpisodeRequest(episode_id=episode_id)
+            )
+            assert got_episode_after_save.episode.spoilers == "Luffy punches Alvida."
+
             with pytest.raises(grpc.aio.AioRpcError) as stale_exc:
                 await postgres_stub.SaveEpisode(
                     SaveEpisodeRequest(
@@ -717,6 +731,13 @@ async def test_merge_character_postgres_full_scenarios_end_to_end() -> None:
             )
             assert saved_2.has_changed is True
             assert saved_2.version == 3
+
+            got_character_after_save = await postgres_stub.GetCharacter(
+                GetCharacterRequest(character_id=char_id)
+            )
+            assert got_character_after_save.character.spoilers == (
+                "Final duel with Vicious."
+            )
 
             with pytest.raises(grpc.aio.AioRpcError) as stale_exc:
                 await postgres_stub.SaveCharacter(

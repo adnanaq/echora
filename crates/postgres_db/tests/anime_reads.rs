@@ -300,6 +300,23 @@ async fn read_visible_anime_returns_every_saved_field(pool: PgPool) {
     assert_eq!(visible_anime.hiatus, saved_schedule.hiatus);
     assert_eq!(visible_anime.related_source_material, vec![source_material]);
     assert_eq!(visible_anime.companies, vec![company]);
+
+    save_input.expected_version = 2;
+    save_input.merged_record_hash = "anime-full-v2".to_owned();
+    save_input.title = "Cowboy Bebop (Updated)".to_owned();
+    let second_save = save_anime(&pool, &save_input)
+        .await
+        .expect("second save succeeds");
+    assert!(second_save.has_changed);
+    let visible_after_save = read_visible_anime(&pool, anime_id)
+        .await
+        .expect("read visible anime after second save");
+    assert_eq!(visible_after_save.title, "Cowboy Bebop (Updated)");
+    assert_eq!(visible_after_save.plot, visible_anime.plot);
+    assert_eq!(visible_after_save.setting, visible_anime.setting);
+    assert_eq!(visible_after_save.spoilers, visible_anime.spoilers);
+    assert_eq!(visible_after_save.atmosphere, visible_anime.atmosphere);
+    assert_eq!(visible_after_save.mood, visible_anime.mood);
 }
 
 #[sqlx::test(migrations = "./migrations")]
