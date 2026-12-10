@@ -12,11 +12,14 @@ the rule, then the reason for it.
   service sees answers a batch added without restarting.
 """
 
+import logging
 from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from pathlib import Path
 
 from match_suggestions.model_pair_judgment import PairJudgment
+
+logger = logging.getLogger(__name__)
 
 # The answer file's name in seed cleaning's data folder, next to the review file.
 PAIR_JUDGMENTS_FILE_NAME = "page_pair_judgments.jsonl"
@@ -94,6 +97,8 @@ class JsonlPairJudgmentStore(PairJudgmentStore):
     def _read_changed_file(self) -> None:
         """Read the file again when its size or change time differs from the last read."""
         if not self._path.exists():
+            self._judgments_by_pair.clear()
+            self._read_file_version = None
             return
         file_status = self._path.stat()
         file_version = (file_status.st_size, file_status.st_mtime_ns)
@@ -101,7 +106,18 @@ class JsonlPairJudgmentStore(PairJudgmentStore):
             return
         store_text = self._path.read_text(encoding="utf-8")
         complete_lines = store_text.splitlines()[: store_text.count("\n")]
-        for line in complete_lines:
-            pair_judgment = PairJudgment.model_validate_json(line)
-            self._judgments_by_pair[pair_judgment.page_key_pair] = pair_judgment
+        judgments_by_pair: dict[tuple[str, str], PairJudgment] = {}
+        for line_number, line in enumerate(complete_lines, start=1):
+            if not line.strip():
+                continue
+            try:
+                pair_judgment = PairJudgment.model_validate_json(line)
+            except ValueError as error:
+                logger.warning(
+                    f"Skipping unreadable pair judgment on line {line_number} "
+                    f"of {self._path}: {error}"
+                )
+                continue
+            judgments_by_pair[pair_judgment.page_key_pair] = pair_judgment
+        self._judgments_by_pair = judgments_by_pair
         self._read_file_version = file_version

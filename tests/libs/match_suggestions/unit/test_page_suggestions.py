@@ -279,3 +279,74 @@ def test_suggest_page_answers_without_suggested_work_and_no_judgments_returns_em
     None
 ):
     assert suggest_page_answers(_case([ANILIST, MAL]), {}) == ()
+
+
+def test_suggest_page_answers_work_without_reference_page_drops_suggestions() -> None:
+    first_entry = WorkEntry(
+        title="Show A",
+        type="TV",
+        year=2020,
+        addresses_by_page_key={
+            "mal:anime:1": "https://myanimelist.net/anime/1",
+            "anilist:anime:1": "https://anilist.co/anime/1",
+        },
+    )
+    second_entry = WorkEntry(
+        title="Show B",
+        type="TV",
+        year=2020,
+        addresses_by_page_key={
+            "mal:anime:2": "https://myanimelist.net/anime/2",
+            "kitsu:anime:2": "https://kitsu.app/anime/2",
+        },
+    )
+    pages = (
+        ProviderPage(
+            key="mal:anime:1",
+            address="https://myanimelist.net/anime/1",
+            titles=["Show A"],
+            type="TV",
+            year=2020,
+        ),
+        ProviderPage(
+            key="anilist:anime:1",
+            address="https://anilist.co/anime/1",
+            titles=["Show A"],
+            type="TV",
+            year=2020,
+        ),
+        ProviderPage(
+            key="mal:anime:2",
+            address="https://myanimelist.net/anime/2",
+            titles=["Show B"],
+            type="TV",
+            year=2020,
+        ),
+        ProviderPage(
+            key="kitsu:anime:2",
+            address="https://kitsu.app/anime/2",
+            titles=["Show B"],
+            type="TV",
+            year=2020,
+        ),
+    )
+    review_case = ReviewCase(
+        case_name="split-work-without-reference-page",
+        reasons=(),
+        decisions=(),
+        entries={"mal:anime:1": first_entry, "mal:anime:2": second_entry},
+        pages=pages,
+        suggested_answer={"anilist:anime:1": "work 1"},
+    )
+    judgments = dict(
+        [
+            _judgment("anilist:anime:1", "kitsu:anime:2", 0.95),
+            _judgment("anilist:anime:1", "mal:anime:1", 0.05),
+            _judgment("anilist:anime:1", "mal:anime:2", 0.05),
+            _judgment("mal:anime:1", "mal:anime:2", 0.05),
+            _judgment("kitsu:anime:2", "mal:anime:1", 0.05),
+            _judgment("kitsu:anime:2", "mal:anime:2", 0.05),
+        ]
+    )
+
+    assert suggest_page_answers(review_case, judgments) == ()

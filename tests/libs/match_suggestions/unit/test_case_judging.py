@@ -1,3 +1,4 @@
+import asyncio
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import create_autospec
@@ -6,7 +7,6 @@ import httpx2
 import pytest
 from match_suggestions.case_judging import (
     PairJudgmentResponse,
-    estimate_input_tokens,
     judge_pair_requests,
     list_pair_requests,
 )
@@ -17,6 +17,7 @@ from typesafe_sdk import (
     AsyncTypeSafeClient,
     TypeSafeAPIConnectionError,
     TypeSafeAuthenticationError,
+    TypeSafePermissionDeniedError,
 )
 from work_matching import ProviderPage, ReviewCase, WorkEntry
 
@@ -179,7 +180,39 @@ async def test_judge_pair_requests_failed_request_stores_nothing(
     assert store.find_judgments([(ANILIST, MAL)]) == {}
 
 
-async def test_judge_pair_requests_authentication_error_propagates(
+async def test_judge_pair_requests_authentication_error_cancels_siblings_without_writing(
+    tmp_path: Path,
+) -> None:
+    store = JsonlPairJudgmentStore(tmp_path / "judgments.jsonl")
+    pair_requests = await list_pair_requests(
+        [_case([MAL, ANILIST, KITSU], {MAL: "work 1"})], store, _read_synopsis
+    )
+    assert len(pair_requests) == 3
+    sibling_finished = False
+
+    async def _system_one(pair_state, *args, **kwargs):
+        nonlocal sibling_finished
+        del args, kwargs
+        if pair_state["page_a"]["site"] == "AniList":
+            raise TypeSafeAuthenticationError(
+                401, {"error": "invalid api key"}, httpx2.Headers()
+            )
+        await asyncio.sleep(0.05)
+        sibling_finished = True
+        return _answer_every_question(is_same_work=0.95)
+
+    client = create_autospec(AsyncTypeSafeClient, instance=True)
+    client.system_one.side_effect = _system_one
+
+    with pytest.raises(TypeSafeAuthenticationError):
+        await judge_pair_requests(pair_requests, store, client)
+
+    await asyncio.sleep(0.08)
+    assert sibling_finished is False
+    assert store.find_judgments([req.page_key_pair for req in pair_requests]) == {}
+
+
+async def test_judge_pair_requests_permission_denied_propagates(
     tmp_path: Path,
 ) -> None:
     store = JsonlPairJudgmentStore(tmp_path / "judgments.jsonl")
@@ -187,26 +220,11 @@ async def test_judge_pair_requests_authentication_error_propagates(
         [_case([MAL, ANILIST], {MAL: "work 1"})], store, _read_synopsis
     )
     client = create_autospec(AsyncTypeSafeClient, instance=True)
-    client.system_one.side_effect = TypeSafeAuthenticationError(
-        401, {"error": "invalid api key"}, httpx2.Headers()
+    client.system_one.side_effect = TypeSafePermissionDeniedError(
+        403, {"error": "forbidden"}, httpx2.Headers()
     )
 
-    with pytest.raises(TypeSafeAuthenticationError):
+    with pytest.raises(TypeSafePermissionDeniedError):
         await judge_pair_requests([pair_request], store, client)
 
     assert store.find_judgments([(ANILIST, MAL)]) == {}
-
-
-async def test_estimate_input_tokens_adds_each_request(tmp_path: Path) -> None:
-    (pair_request,) = await list_pair_requests(
-        [_case([MAL, ANILIST], {MAL: "work 1"})],
-        JsonlPairJudgmentStore(tmp_path / "judgments.jsonl"),
-        _read_synopsis,
-    )
-
-    single_request_tokens = estimate_input_tokens([pair_request])
-
-    assert single_request_tokens > 0
-    assert (
-        estimate_input_tokens([pair_request, pair_request]) == 2 * single_request_tokens
-    )

@@ -68,3 +68,40 @@ def test_find_judgments_judgment_added_by_other_store_read_again(
     JsonlPairJudgmentStore(store_path).add_judgments([_judgment(PAIR, 0.9)])
 
     assert reading_store.find_judgments([PAIR]) == {PAIR: _judgment(PAIR, 0.9)}
+
+
+def test_find_judgments_file_shrunk_and_deleted_clears_stale_cache(
+    tmp_path: Path,
+) -> None:
+    store_path = tmp_path / "page_pair_judgments.jsonl"
+    store = JsonlPairJudgmentStore(store_path)
+    first = _judgment(PAIR, 0.9, day=1)
+    second = _judgment(OTHER_PAIR, 0.8, day=2)
+    store.add_judgments([first, second])
+    assert store.find_judgments([PAIR, OTHER_PAIR]) == {
+        PAIR: first,
+        OTHER_PAIR: second,
+    }
+
+    store_path.write_text(f"{first.model_dump_json()}\n", encoding="utf-8")
+    assert store.find_judgments([PAIR, OTHER_PAIR]) == {PAIR: first}
+
+    store_path.unlink()
+    assert store.find_judgments([PAIR, OTHER_PAIR]) == {}
+
+
+def test_find_judgments_corrupt_middle_line_skips_bad_line_and_reads_valid(
+    tmp_path: Path,
+) -> None:
+    store_path = tmp_path / "page_pair_judgments.jsonl"
+    first = _judgment(PAIR, 0.9, day=1)
+    second = _judgment(OTHER_PAIR, 0.8, day=2)
+    store_path.write_text(
+        f"{first.model_dump_json()}\n\n{{not valid json\n{second.model_dump_json()}\n",
+        encoding="utf-8",
+    )
+
+    assert JsonlPairJudgmentStore(store_path).find_judgments([PAIR, OTHER_PAIR]) == {
+        PAIR: first,
+        OTHER_PAIR: second,
+    }

@@ -26,6 +26,7 @@ by and are never placed. Each item gives the rule, then the reason for it.
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from itertools import combinations
 
 from match_suggestions.model_pair_judgment import PairJudgment, build_page_key_pair
@@ -37,11 +38,14 @@ from match_suggestions.pair_relation import (
     read_part_probability,
 )
 from networkx.utils import UnionFind
+from pydantic import JsonValue
 from work_matching import (
+    DoubledProviderDecision,
     PagePlacement,
     ProviderPage,
     ReviewCase,
     ReviewCaseKind,
+    check_group_answer_placements,
     rank_by_provider_trust,
     read_page_provider,
     read_placements,
@@ -52,6 +56,7 @@ from work_matching.page_placement import build_page_keys_by_work_provider
 # Jev calling each work of a pair part of the other at this level contradicts
 # a partial source, since two works cannot each contain the other.
 _CONTRADICTED_PART_PROBABILITY = 0.5
+_MAX_AIRED_FROM = datetime.max.replace(tzinfo=UTC)
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,6 +218,7 @@ def suggest_page_answers(
     page_suggestions += _suggest_work_pages(
         review_case, page_suggestions, pages_by_work
     )
+    page_suggestions = _drop_rule_breaking_suggestions(review_case, page_suggestions)
     return tuple(
         sorted(page_suggestions, key=lambda page_suggestion: page_suggestion.page_key)
     )
@@ -443,7 +449,7 @@ def _write_open_page_words(
 
 def _read_first_aired(
     page_keys: set[str], pages_by_key: Mapping[str, ProviderPage]
-) -> str:
+) -> tuple[bool, datetime, str]:
     """Read the earliest first air date of a set of pages, for ordering new works.
 
     Args:
@@ -451,12 +457,79 @@ def _read_first_aired(
         pages_by_key: The case's pages with details.
 
     Returns:
-        The earliest first air date as ISO text, then the lowest page key.
+        A sort tuple ordering dated pages before undated pages, by earliest UTC
+        air date, then lowest page key.
     """
     return min(
-        f"{aired_from.isoformat() if (aired_from := pages_by_key[page_key].aired_from) else '9999'} {page_key}"
+        (
+            (aired_from := pages_by_key[page_key].aired_from) is None,
+            (
+                aired_from.replace(tzinfo=UTC)
+                if aired_from.tzinfo is None
+                else aired_from.astimezone(UTC)
+            )
+            if aired_from is not None
+            else _MAX_AIRED_FROM,
+            page_key,
+        )
         for page_key in page_keys
     )
+
+
+def _drop_rule_breaking_suggestions(
+    review_case: ReviewCase, page_suggestions: list[PageSuggestion]
+) -> list[PageSuggestion]:
+    """Verify combined placements against group placement rules, dropping invalid sets.
+
+    Args:
+        review_case: The review case whose entries and decisions define the rules.
+        page_suggestions: Candidate suggestions to combine with ``suggested_answer``.
+
+    Returns:
+        ``page_suggestions`` when valid under ``check_group_answer_placements``,
+        or an empty list if any placement or group rule is violated.
+    """
+    if not page_suggestions:
+        return []
+    combined_answer: dict[str, JsonValue] = {
+        **review_case.suggested_answer,
+        **{
+            page_suggestion.page_key: page_suggestion.answer_word
+            for page_suggestion in page_suggestions
+        },
+    }
+    placements = read_placements(
+        {page_key: str(word) for page_key, word in combined_answer.items()}
+    )
+    next_work_number = (
+        max(
+            (
+                int(placement.placement_word.split()[1])
+                for placement in placements.values()
+                if placement.is_case_work
+            ),
+            default=0,
+        )
+        + 1
+    )
+    for page_key in review_case.placeable_page_keys:
+        if page_key not in combined_answer:
+            combined_answer[page_key] = f"work {next_work_number}"
+            next_work_number += 1
+    decisions = [
+        decision
+        for decision in review_case.decisions
+        if isinstance(decision, DoubledProviderDecision)
+    ]
+    current_keys = {page.key: page.current_key for page in review_case.pages}
+    placement_check = check_group_answer_placements(
+        combined_answer,
+        list(review_case.entries.values()),
+        decisions,
+        current_keys,
+        named_entry_reference_pages=review_case.named_entry_reference_pages,
+    )
+    return page_suggestions if placement_check.is_valid else []
 
 
 def _leave_out_doubled_providers(
@@ -510,30 +583,33 @@ def _suggest_work_pages(
         suggestion it follows from.
     """
     suggested_placements = read_placements(review_case.suggested_answer)
-    new_works_by_work: defaultdict[str, list[PageSuggestion]] = defaultdict(list)
+    new_works_by_work: defaultdict[str, list[tuple[PageSuggestion, str]]] = defaultdict(
+        list
+    )
     for page_suggestion in open_page_suggestions:
         placement = read_placements(
             {page_suggestion.page_key: page_suggestion.answer_word}
         )[page_suggestion.page_key]
         for partial_work in placement.partial_works:
-            new_works_by_work[partial_work].append(page_suggestion)
+            new_works_by_work[partial_work].append(
+                (page_suggestion, placement.placement_word)
+            )
     work_page_suggestions = []
     for work, work_page_keys in pages_by_work.items():
-        partial_suggestions = new_works_by_work.get(work, [])
+        partial_entries = new_works_by_work.get(work, [])
         for page_key in sorted(work_page_keys):
             suggested_placement = suggested_placements.get(page_key)
             if suggested_placement is None and not open_page_suggestions:
                 continue
-            if suggested_placement is not None and not partial_suggestions:
+            if suggested_placement is not None and not partial_entries:
                 continue
             partial_works = (
                 *(suggested_placement.partial_works if suggested_placement else ()),
-                *(
-                    page_suggestion.answer_word.split(",")[0]
-                    for page_suggestion in partial_suggestions
-                ),
+                *(work_word for _, work_word in partial_entries),
             )
-            followed_suggestions = partial_suggestions or open_page_suggestions
+            followed_suggestions = [
+                page_suggestion for page_suggestion, _ in partial_entries
+            ] or open_page_suggestions
             work_page_suggestions.append(
                 PageSuggestion(
                     page_key,

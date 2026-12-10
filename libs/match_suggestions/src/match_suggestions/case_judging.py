@@ -1,7 +1,8 @@
 """Ask Jev about the page pairs of open review cases and keep its answers.
 
-The batch is split in two, so a caller can count and price the requests
-before any is sent. Each item gives the rule, then the reason for it.
+Request building is separated from Jev inference so callers can inspect or skip
+empty batches before opening a client. Each item gives the rule, then the
+reason for it.
 
 - A pair is asked only when it holds an open page, since only an open page's
   dropdown is suggested. Pairs of two placed pages are never read.
@@ -16,7 +17,6 @@ before any is sent. Each item gives the rule, then the reason for it.
 """
 
 import asyncio
-import json
 import logging
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
@@ -61,11 +61,6 @@ class PairRequest:
     def page_key_pair(self) -> tuple[str, str]:
         """Return the pair's page keys, the lower key first."""
         return (self.first_page.key, self.second_page.key)
-
-
-# Characters of JSON per input token TypeSafe bills, from the measurement: the
-# labelled pairs averaged about 1,100 tokens for 2,900 characters.
-_CHARACTERS_PER_INPUT_TOKEN = 2.6
 
 
 class PairJudgmentResponse(SystemOneResponse):
@@ -140,30 +135,6 @@ async def list_pair_requests(
     return tuple(pair_requests)
 
 
-def estimate_input_tokens(pair_requests: Iterable[PairRequest]) -> int:
-    """Estimate the input tokens asking these pairs would bill, before any is sent.
-
-    Args:
-        pair_requests: The pairs to ask.
-
-    Returns:
-        The estimated input tokens, the state and questions of every request.
-    """
-    question_characters = len(
-        json.dumps(
-            {
-                name: question.model_dump(mode="json")
-                for name, question in PAIR_QUESTIONS.items()
-            }
-        )
-    )
-    request_characters = sum(
-        len(json.dumps(pair_request.pair_state)) + question_characters
-        for pair_request in pair_requests
-    )
-    return round(request_characters / _CHARACTERS_PER_INPUT_TOKEN)
-
-
 async def judge_pair_requests(
     pair_requests: Iterable[PairRequest],
     store: PairJudgmentStore,
@@ -203,7 +174,14 @@ async def judge_pair_requests(
         store.add_judgments([_build_pair_judgment(pair_request, judgment_response)])
         return judgment_response.usage.input_tokens or 0
 
-    input_tokens_by_request = await asyncio.gather(*map(judge_pair, pair_requests))
+    tasks: list[asyncio.Task[int | None]] = []
+    try:
+        async with asyncio.TaskGroup() as task_group:
+            for pair_request in pair_requests:
+                tasks.append(task_group.create_task(judge_pair(pair_request)))
+    except* (TypeSafeAuthenticationError, TypeSafePermissionDeniedError) as error_group:
+        raise error_group.exceptions[0] from None
+    input_tokens_by_request = [task.result() for task in tasks]
     billed_input_tokens = [
         input_tokens
         for input_tokens in input_tokens_by_request
