@@ -654,3 +654,107 @@ def test_seed_cleaning_runner_external_lock_reports_running(
 
     assert state.is_running is True
     assert not state.HasField("last_exit_code")
+
+
+@pytest.mark.asyncio
+async def test_seed_cleaning_runner_read_case_synopses_single_placeable_page_returns_empty() -> (
+    None
+):
+    single_page_case = ReviewCase(
+        case_name="single-placeable",
+        reasons=("details differ",),
+        decisions=(),
+        entries={
+            "mal:anime:1": WorkEntry(
+                title="Show A",
+                type="TV",
+                year=2020,
+                addresses_by_page_key={
+                    "mal:anime:1": "https://myanimelist.net/anime/1"
+                },
+            )
+        },
+        pages=(
+            ProviderPage(
+                key="mal:anime:1",
+                address="https://myanimelist.net/anime/1",
+                titles=["Show A"],
+                type="TV",
+                year=2020,
+            ),
+        ),
+        placeable_page_keys=("mal:anime:1",),
+    )
+    runner = SeedCleaningRunner(
+        enrichment=EnrichmentConfig(),
+        cache=_build_uncached_manager(),
+        agent_service_address="127.0.0.1:8005",
+    )
+
+    with patch.object(
+        runner_module.PageSynopsisReader,
+        "read_synopsis",
+        return_value="Synopsis text",
+        autospec=True,
+    ) as read_synopsis_fn:
+        assert await runner._read_case_synopses([single_page_case]) == {}
+        read_synopsis_fn.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_seed_cleaning_runner_read_case_synopses_fallback_placed_page_leaves_no_open_pages() -> (
+    None
+):
+    fallback_placed_case = ReviewCase(
+        case_name="fallback-places-trusted-page",
+        reasons=("details differ",),
+        decisions=(),
+        entries={
+            "mal:anime:1": WorkEntry(
+                title="Show A",
+                type="TV",
+                year=2020,
+                addresses_by_page_key={
+                    "mal:anime:1": "https://myanimelist.net/anime/1"
+                },
+            ),
+            "anilist:anime:1": WorkEntry(
+                title="Show A",
+                type="TV",
+                year=2020,
+                addresses_by_page_key={"anilist:anime:1": "https://anilist.co/anime/1"},
+            ),
+        },
+        pages=(
+            ProviderPage(
+                key="mal:anime:1",
+                address="https://myanimelist.net/anime/1",
+                titles=["Show A"],
+                type="TV",
+                year=2020,
+            ),
+            ProviderPage(
+                key="anilist:anime:1",
+                address="https://anilist.co/anime/1",
+                titles=["Show A"],
+                type="TV",
+                year=2020,
+            ),
+        ),
+        placeable_page_keys=("mal:anime:1", "anilist:anime:1"),
+        suggested_answer={"anilist:anime:1": "other work"},
+    )
+    runner = SeedCleaningRunner(
+        enrichment=EnrichmentConfig(),
+        cache=_build_uncached_manager(),
+        agent_service_address="127.0.0.1:8005",
+    )
+
+    with patch.object(
+        runner_module.PageSynopsisReader,
+        "read_synopsis",
+        return_value="Synopsis text",
+        autospec=True,
+    ) as read_synopsis_fn:
+        assert await runner._read_case_synopses([fallback_placed_case]) == {}
+        read_synopsis_fn.assert_not_awaited()
