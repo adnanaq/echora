@@ -6,9 +6,11 @@
 //! - [`Provider`]: an external site whose anime pages the catalogue stores.
 //! - [`EntityType`]: the kind of catalogue entity, a work, character or episode, which is
 //!   also what a provider page describes.
+//! - [`ApprovalKind`]: the category of an item queued in the approval workflow.
 //! - [`Address`] and [`PageKey`]: one provider page, whose address has passed its provider's
 //!   rules for that entity type.
-//! - [`KeyError`]: why a provider name, entity type or address was refused.
+//! - [`KeyError`] and [`ApprovalKindError`]: why a provider name, entity type, page address
+//!   or approval kind was refused.
 //!
 //! Values are written everywhere by their lookup names (`mal`, `anime_planet`, `episode`),
 //! the same names the PostgreSQL lookup tables and the protos use.
@@ -35,6 +37,7 @@
 //! # Ok::<(), echora_domain::KeyError>(())
 //! ```
 
+mod approval_kind;
 mod entity_type;
 mod error;
 mod page_key;
@@ -44,6 +47,8 @@ mod provider;
 #[cfg(feature = "sqlx")]
 mod sql;
 
+#[doc(inline)]
+pub use approval_kind::{ApprovalKind, ApprovalKindError};
 #[doc(inline)]
 pub use entity_type::EntityType;
 #[doc(inline)]

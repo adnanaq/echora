@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO approval_request (\n                 kind, proposal_message, proposal, status, created_by\n             )\n             VALUES ($1, 'shared_proto.v1.PageKey', $2, 'open', 'postgres_service')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "5bc0d95ed9c923390a6499c09823aa2b0eb01df1199ba4249d2b83f14f8edc99"
+}

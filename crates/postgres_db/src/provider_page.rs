@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use echora_domain::{EntityType, PageKey};
+use echora_domain::{ApprovalKind, EntityType, PageKey};
 use echora_protos::shared_proto::v1::PageKey as ProtoPageKey;
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -834,15 +834,17 @@ async fn enqueue_dead_page_approval(
     tx: &mut Transaction<'_, Postgres>,
     page_key: &PageKey,
 ) -> Result<(), Error> {
+    let dead_page_kind = ApprovalKind::DeadPage.as_str();
     let proposal = encode_page_key_proto(page_key);
     let already_open = sqlx::query_scalar!(
         "SELECT EXISTS(
              SELECT 1 FROM approval_request
-             WHERE kind = 'dead_page'
+             WHERE kind = $1
                AND status = 'open'
                AND proposal_message = 'shared_proto.v1.PageKey'
-               AND proposal = $1
+               AND proposal = $2
          )",
+        dead_page_kind,
         proposal.as_slice(),
     )
     .fetch_one(&mut **tx)
@@ -854,7 +856,8 @@ async fn enqueue_dead_page_approval(
             "INSERT INTO approval_request (
                  kind, proposal_message, proposal, status, created_by
              )
-             VALUES ('dead_page', 'shared_proto.v1.PageKey', $1, 'open', 'postgres_service')",
+             VALUES ($1, 'shared_proto.v1.PageKey', $2, 'open', 'postgres_service')",
+            dead_page_kind,
             proposal.as_slice(),
         )
         .execute(&mut **tx)
@@ -874,14 +877,16 @@ async fn reject_open_dead_page_approval(
     tx: &mut Transaction<'_, Postgres>,
     page_key: &PageKey,
 ) -> Result<(), Error> {
+    let dead_page_kind = ApprovalKind::DeadPage.as_str();
     let proposal = encode_page_key_proto(page_key);
     sqlx::query!(
         "UPDATE approval_request
          SET status = 'rejected', decided_by = 'postgres_service', decided_at = now()
-         WHERE kind = 'dead_page'
+         WHERE kind = $1
            AND status = 'open'
            AND proposal_message = 'shared_proto.v1.PageKey'
-           AND proposal = $1",
+           AND proposal = $2",
+        dead_page_kind,
         proposal.as_slice(),
     )
     .execute(&mut **tx)

@@ -68,7 +68,8 @@ INSERT INTO anime_image_type VALUES ('cover'), ('poster'), ('banner');
 CREATE TABLE approval_kind (value text PRIMARY KEY);
 INSERT INTO approval_kind VALUES
   ('review_case'), ('risky_change'), ('suggested_edit'), ('dead_page'),
-  ('character_match'), ('link_check');
+  ('character_match'), ('link_check'),
+  ('ai_draft'), ('proposed_atmosphere'), ('proposed_mood');
 
 CREATE TABLE approval_status (value text PRIMARY KEY);
 INSERT INTO approval_status VALUES ('open'), ('approved'), ('rejected');

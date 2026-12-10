@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE approval_request\n         SET status = 'rejected', decided_by = 'postgres_service', decided_at = now()\n         WHERE kind = $1\n           AND status = 'open'\n           AND proposal_message = 'shared_proto.v1.PageKey'\n           AND proposal = $2",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "74a590bfd445c06766028575881c88fd343c37f5383c7152eb5b563ab8b8133c"
+}
