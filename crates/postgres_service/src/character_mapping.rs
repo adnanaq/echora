@@ -70,7 +70,8 @@ pub fn build_save_character_input(
         sources: _,
         voice_actors: _,
         attributes,
-        spoilers,
+        spoiler_attributes,
+        spoilers: _,
     } = character;
 
     let favorites = favorites
@@ -90,7 +91,7 @@ pub fn build_save_character_input(
         traits,
         images,
         attributes,
-        spoilers,
+        spoiler_attributes,
         animeography: map_character_animeography(animeography)?,
         mangaography: map_character_mangaography(mangaography)?,
         merged_record_hash,
@@ -180,6 +181,7 @@ pub fn compute_save_character_hash(character: &Character) -> String {
     let mut canonical_character = character.clone();
     canonical_character.roles.clear();
     canonical_character.anime_ids.clear();
+    canonical_character.spoilers = None;
     for list in [
         &mut canonical_character.traits,
         &mut canonical_character.images,
@@ -311,7 +313,8 @@ mod tests {
             sources: vec!["https://myanimelist.net/character/40".to_owned()],
             voice_actors: Vec::new(),
             attributes: BTreeMap::from([("Age".to_owned(), "19".to_owned())]),
-            spoilers: BTreeMap::from([("description".to_owned(), "Son of Dragon".to_owned())]),
+            spoiler_attributes: BTreeMap::from([("bounty".to_owned(), "3,000,000,000".to_owned())]),
+            spoilers: None,
         }
     }
 
@@ -341,8 +344,8 @@ mod tests {
             BTreeMap::from([("Age".to_owned(), "19".to_owned())])
         );
         assert_eq!(
-            input.spoilers,
-            BTreeMap::from([("description".to_owned(), "Son of Dragon".to_owned())])
+            input.spoiler_attributes,
+            BTreeMap::from([("bounty".to_owned(), "3,000,000,000".to_owned())])
         );
         assert_eq!(
             input.animeography,

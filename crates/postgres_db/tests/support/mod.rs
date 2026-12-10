@@ -141,7 +141,7 @@ pub fn build_character_save(character_id: Uuid, name: &str) -> SaveCharacterInpu
         traits: Vec::new(),
         images: Vec::new(),
         attributes: BTreeMap::new(),
-        spoilers: BTreeMap::new(),
+        spoiler_attributes: BTreeMap::new(),
         animeography: Vec::new(),
         mangaography: Vec::new(),
         merged_record_hash: format!("{name}-v1"),

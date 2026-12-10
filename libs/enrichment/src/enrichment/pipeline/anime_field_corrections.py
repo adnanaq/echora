@@ -189,7 +189,7 @@ def _apply_single_correction(
 
     Supports singular scalar, enum, and message leaves as well as single-key
     updates on ``map<string, string>`` fields (such as ``titles.en`` or
-    ``spoilers.description``). Protected identity and derived fields are refused.
+    ``spoiler_attributes.bounty``). Protected identity and derived fields are refused.
 
     Args:
         target_message: Target protobuf message mutated in place.

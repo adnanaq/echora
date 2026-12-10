@@ -85,6 +85,11 @@ pub(crate) fn build_get_anime_response(
         is_nsfw: record.is_nsfw,
         country_of_origin: record.country_of_origin,
         synopsis: record.synopsis,
+        plot: record.plot,
+        setting: record.setting,
+        spoilers: record.spoilers,
+        atmosphere: record.atmosphere,
+        mood: record.mood,
         titles: record
             .titles
             .into_iter()
@@ -159,6 +164,7 @@ pub(crate) fn build_get_episode_response(
         score: record.score.map(|score| score as f32),
         season_number: record.season_number,
         synopsis: record.synopsis,
+        spoilers: record.spoilers,
         title: record.title,
         title_japanese: record.title_japanese,
         title_romaji: record.title_romaji,
@@ -240,6 +246,7 @@ pub(crate) fn build_get_character_response(
         sources: record.sources,
         voice_actors: Vec::new(),
         attributes: record.attributes,
+        spoiler_attributes: record.spoiler_attributes,
         spoilers: record.spoilers,
     };
 
@@ -597,6 +604,9 @@ mod tests {
             is_nsfw: None,
             country_of_origin: None,
             synopsis: None,
+            plot: Some("Episodic bounties tighten into a syndicate reckoning.".to_owned()),
+            setting: Some("2071 solar system frontier.".to_owned()),
+            spoilers: Some("Spike confronts Vicious on the syndicate tower.".to_owned()),
             aired_from: None,
             aired_to: None,
             score_weighted: None,
@@ -605,6 +615,8 @@ mod tests {
             titles: Vec::new(),
             synonyms: Vec::new(),
             genres: Vec::new(),
+            atmosphere: vec!["dusty frontier".to_owned(), "jazz noir".to_owned()],
+            mood: vec!["bittersweet".to_owned(), "melancholic".to_owned()],
             themes: Vec::new(),
             demographics: Vec::new(),
             content_warnings: Vec::new(),
@@ -697,6 +709,20 @@ mod tests {
             .anime
             .expect("anime");
         assert_eq!(anime.r#type, AnimeType::TvSpecial as i32);
+        assert_eq!(
+            anime.plot.as_deref(),
+            Some("Episodic bounties tighten into a syndicate reckoning.")
+        );
+        assert_eq!(
+            anime.setting.as_deref(),
+            Some("2071 solar system frontier.")
+        );
+        assert_eq!(
+            anime.spoilers.as_deref(),
+            Some("Spike confronts Vicious on the syndicate tower.")
+        );
+        assert_eq!(anime.atmosphere, vec!["dusty frontier", "jazz noir"]);
+        assert_eq!(anime.mood, vec!["bittersweet", "melancholic"]);
         assert_eq!(anime.status, AnimeStatus::Finished as i32);
         assert_eq!(anime.rating, Some(AnimeRating::Pg13 as i32));
         assert_eq!(anime.season, Some(AnimeSeason::Spring as i32));
@@ -780,6 +806,7 @@ mod tests {
             title_japanese: None,
             title_romaji: None,
             synopsis: None,
+            spoilers: Some("Asimov and Katerina die escaping Tijuana.".to_owned()),
             aired_at: None,
             duration_seconds: None,
             is_filler: false,
@@ -808,6 +835,10 @@ mod tests {
         .expect("map episode")
         .episode
         .expect("episode");
+        assert_eq!(
+            episode.spoilers.as_deref(),
+            Some("Asimov and Katerina die escaping Tijuana.")
+        );
         assert_eq!(
             episode.streaming,
             BTreeMap::from([(
@@ -846,13 +877,17 @@ mod tests {
             name: "Spike Spiegel".to_owned(),
             name_native: None,
             description: None,
+            spoilers: Some("Collapses on the stairs after his final duel.".to_owned()),
             favorites: Some(10),
             name_variations: Vec::new(),
             nicknames: Vec::new(),
             traits: Vec::new(),
             images: Vec::new(),
             attributes: BTreeMap::new(),
-            spoilers: BTreeMap::new(),
+            spoiler_attributes: BTreeMap::from([(
+                "former_syndicate".to_owned(),
+                "Red Dragon".to_owned(),
+            )]),
             sources: vec!["https://myanimelist.net/character/1".to_owned()],
             anime: vec![
                 CharacterAnime {
@@ -882,6 +917,14 @@ mod tests {
         .expect("map character")
         .character
         .expect("character");
+        assert_eq!(
+            character.spoilers.as_deref(),
+            Some("Collapses on the stairs after his final duel.")
+        );
+        assert_eq!(
+            character.spoiler_attributes,
+            BTreeMap::from([("former_syndicate".to_owned(), "Red Dragon".to_owned())])
+        );
         assert_eq!(
             character.roles,
             vec![CharacterRole::Main as i32, CharacterRole::Supporting as i32]
@@ -921,13 +964,14 @@ mod tests {
             name: "Spike Spiegel".to_owned(),
             name_native: None,
             description: None,
+            spoilers: None,
             favorites: None,
             name_variations: Vec::new(),
             nicknames: Vec::new(),
             traits: Vec::new(),
             images: Vec::new(),
             attributes: BTreeMap::new(),
-            spoilers: BTreeMap::new(),
+            spoiler_attributes: BTreeMap::new(),
             sources: Vec::new(),
             anime: vec![CharacterAnime {
                 anime_id: Uuid::now_v7(),
@@ -1252,6 +1296,7 @@ mod tests {
             title_japanese: None,
             title_romaji: None,
             synopsis: None,
+            spoilers: Some("Episode twist.".to_owned()),
             aired_at: None,
             duration_seconds: None,
             is_filler: false,
@@ -1270,6 +1315,15 @@ mod tests {
         assert_eq!(
             listed.episodes[0].episode.as_ref().expect("episode").titles,
             BTreeMap::from([("en".to_owned(), "Asteroid Blues".to_owned())])
+        );
+        assert_eq!(
+            listed.episodes[0]
+                .episode
+                .as_ref()
+                .expect("episode")
+                .spoilers
+                .as_deref(),
+            Some("Episode twist.")
         );
         let status = build_list_episodes_response(vec![VisibleEpisodeRecord {
             characters: vec![VisibleEpisodeCharacter {
@@ -1292,13 +1346,14 @@ mod tests {
             name: "Spike Spiegel".to_owned(),
             name_native: None,
             description: None,
+            spoilers: None,
             favorites: None,
             name_variations: Vec::new(),
             nicknames: Vec::new(),
             traits: Vec::new(),
             images: Vec::new(),
             attributes: BTreeMap::new(),
-            spoilers: BTreeMap::new(),
+            spoiler_attributes: BTreeMap::new(),
             sources: Vec::new(),
             anime: Vec::new(),
             animeography: Vec::new(),

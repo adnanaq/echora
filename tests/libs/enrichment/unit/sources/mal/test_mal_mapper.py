@@ -422,13 +422,39 @@ def test_character_from_mal_character_info_becomes_text_attributes() -> None:
     assert result["attributes"] == {"age": "17; 19", "height_cm": "172"}
 
 
-def test_character_from_mal_spoilers_kept_when_stated() -> None:
-    spoilers = {"devil_fruit": "Hito Hito no Mi"}
-    assert character_from_mal(_character(spoilers=spoilers))["spoilers"] == spoilers
+def test_character_from_mal_spoiler_attributes_kept_when_stated() -> None:
+    spoiler_attributes = {"devil_fruit": "Hito Hito no Mi"}
+    assert (
+        character_from_mal(_character(spoilers=spoiler_attributes))[
+            "spoiler_attributes"
+        ]
+        == spoiler_attributes
+    )
 
 
-def test_character_from_mal_without_spoilers_gives_empty_spoilers() -> None:
-    assert character_from_mal(_character()).get("spoilers", {}) == {}
+def test_character_from_mal_description_spoiler_excluded_from_spoiler_attributes() -> (
+    None
+):
+    mapped = character_from_mal(
+        _character(
+            spoilers={
+                "devil_fruit": "Hito Hito no Mi",
+                "description": "Awakens Gear 5.",
+            }
+        )
+    )
+    assert mapped["spoiler_attributes"] == {"devil_fruit": "Hito Hito no Mi"}
+    assert "spoilers" not in mapped
+
+
+def test_character_from_mal_only_description_spoiler_omits_spoiler_attributes() -> None:
+    mapped = character_from_mal(_character(spoilers={"description": "Awakens Gear 5."}))
+    assert mapped.get("spoiler_attributes", {}) == {}
+    assert "spoilers" not in mapped
+
+
+def test_character_from_mal_without_spoilers_gives_empty_spoiler_attributes() -> None:
+    assert character_from_mal(_character()).get("spoiler_attributes", {}) == {}
 
 
 def test_character_from_mal_voice_actors_mapped_with_language_and_links() -> None:

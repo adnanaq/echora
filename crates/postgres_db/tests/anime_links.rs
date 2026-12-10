@@ -73,7 +73,7 @@ fn build_character_save(
         traits: Vec::new(),
         images: Vec::new(),
         attributes: BTreeMap::new(),
-        spoilers: BTreeMap::new(),
+        spoiler_attributes: BTreeMap::new(),
         animeography,
         mangaography: Vec::new(),
         merged_record_hash: record_hash.to_owned(),

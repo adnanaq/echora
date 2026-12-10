@@ -423,7 +423,7 @@ def character_from_anilist(edge: AniListCharacterEdge) -> dict[str, Any]:
         description=description,
         favorites=favorites,
         attributes=attributes,
-        spoilers=node.description_spoilers,
+        spoiler_attributes=node.description_spoilers,
         roles=roles,
         voice_actors=voice_actors,
         sources=sources,

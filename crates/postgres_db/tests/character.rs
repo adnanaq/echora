@@ -43,7 +43,7 @@ fn build_character_save(
         traits: Vec::new(),
         images: Vec::new(),
         attributes: BTreeMap::new(),
-        spoilers: BTreeMap::new(),
+        spoiler_attributes: BTreeMap::new(),
         animeography: Vec::new(),
         mangaography: Vec::new(),
         merged_record_hash: merged_record_hash.to_owned(),
@@ -230,8 +230,8 @@ async fn save_character_first_save_stores_every_field_and_sends_created(pool: Pg
     input.traits = vec!["Rubber".to_owned(), "Captain".to_owned()];
     input.images = vec!["https://cdn.example/luffy.jpg".to_owned()];
     input.attributes = BTreeMap::from([("Age".to_owned(), "19".to_owned())]);
-    input.spoilers = BTreeMap::from([
-        ("description".to_owned(), "Son of Dragon".to_owned()),
+    input.spoiler_attributes = BTreeMap::from([
+        ("bounty".to_owned(), "3,000,000,000".to_owned()),
         ("Age".to_owned(), "20".to_owned()),
     ]);
     input.animeography = vec![build_appearance("mal", "21", "MAIN")];
@@ -297,7 +297,7 @@ async fn save_character_first_save_stores_every_field_and_sends_created(pool: Pg
         "SELECT
              ARRAY(SELECT attribute_name || '=' || attribute_value FROM character_attribute
                    WHERE character_id = $1 ORDER BY 1),
-             ARRAY(SELECT spoiler_name || '=' || spoiler_value FROM character_spoiler
+             ARRAY(SELECT spoiler_name || '=' || spoiler_value FROM character_spoiler_attribute
                    WHERE character_id = $1 ORDER BY 1)",
     )
     .bind(character_id)
@@ -308,7 +308,7 @@ async fn save_character_first_save_stores_every_field_and_sends_created(pool: Pg
         stored_maps,
         (
             vec!["Age=19".to_owned()],
-            vec!["Age=20".to_owned(), "description=Son of Dragon".to_owned()],
+            vec!["Age=20".to_owned(), "bounty=3,000,000,000".to_owned()],
         )
     );
     assert_eq!(
@@ -553,7 +553,7 @@ async fn save_character_invalid_fields_return_invalid_argument(pool: PgPool) {
         (
             "blank spoiler name",
             SaveCharacterInput {
-                spoilers: BTreeMap::from([(String::new(), "hidden".to_owned())]),
+                spoiler_attributes: BTreeMap::from([(String::new(), "hidden".to_owned())]),
                 ..valid_input.clone()
             },
         ),

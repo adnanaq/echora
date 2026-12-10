@@ -31,6 +31,8 @@ pub struct VisibleEpisodeRecord {
     pub title_romaji: Option<String>,
     /// Episode synopsis.
     pub synopsis: Option<String>,
+    /// Episode ending and twist spoiler prose.
+    pub spoilers: Option<String>,
     /// Air timestamp.
     pub aired_at: Option<DateTime<Utc>>,
     /// Duration in seconds.
@@ -80,6 +82,7 @@ struct EpisodeRow {
     title_japanese: Option<String>,
     title_romaji: Option<String>,
     synopsis: Option<String>,
+    spoilers: Option<String>,
     aired_at: Option<DateTime<Utc>>,
     duration_seconds: Option<i32>,
     is_filler: bool,
@@ -128,7 +131,7 @@ pub async fn read_visible_episode(
         SELECT id AS "id!", anime_id AS "anime_id!", version AS "version!", next_refresh_at,
                episode_number AS "episode_number!", season_number,
                coalesce(title, '') AS "title!", title_japanese, title_romaji,
-               synopsis, aired_at, duration_seconds,
+               synopsis, spoilers, aired_at, duration_seconds,
                is_filler AS "is_filler!", is_recap AS "is_recap!", score::float8 AS score
         FROM episode_visible
         WHERE id = $1
@@ -173,7 +176,7 @@ pub async fn list_visible_episodes(
                episode.version AS "version!", episode.next_refresh_at,
                episode.episode_number AS "episode_number!", episode.season_number,
                coalesce(episode.title, '') AS "title!", episode.title_japanese,
-               episode.title_romaji, episode.synopsis, episode.aired_at,
+               episode.title_romaji, episode.synopsis, episode.spoilers, episode.aired_at,
                episode.duration_seconds, episode.is_filler AS "is_filler!",
                episode.is_recap AS "is_recap!", episode.score::float8 AS score
         FROM episode_visible episode
@@ -214,6 +217,7 @@ fn build_episode_record(
         title_japanese: episode_row.title_japanese,
         title_romaji: episode_row.title_romaji,
         synopsis: episode_row.synopsis,
+        spoilers: episode_row.spoilers,
         aired_at: episode_row.aired_at,
         duration_seconds: episode_row.duration_seconds,
         is_filler: episode_row.is_filler,

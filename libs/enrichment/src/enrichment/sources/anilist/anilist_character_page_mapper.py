@@ -185,7 +185,7 @@ def map_anilist_character_page_responses(
     media_edges = _collect_anilist_character_media_edges(char_data, responses)
     animeography, mangaography = _extract_anilist_character_media_ography(media_edges)
     voice_actors = _extract_anilist_character_voice_actors(media_edges)
-    spoilers = {
+    spoiler_attributes = {
         f"name_spoiler_{idx}": str(spoiler_name)
         for idx, spoiler_name in enumerate(name_obj.get("alternativeSpoiler") or [])
         if spoiler_name
@@ -203,7 +203,7 @@ def map_anilist_character_page_responses(
         images=images[:1],
         sources=[str(char_data["siteUrl"])] if char_data.get("siteUrl") else [],
         attributes=_extract_anilist_character_attributes(char_data),
-        spoilers=spoilers,
+        spoiler_attributes=spoiler_attributes,
         animeography=animeography,
         mangaography=mangaography,
         voice_actors=voice_actors,

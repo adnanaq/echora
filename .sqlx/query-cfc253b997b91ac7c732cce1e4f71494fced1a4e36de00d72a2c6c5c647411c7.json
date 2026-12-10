@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COUNT(*) FROM information_schema.tables\n         WHERE table_schema = 'public'\n           AND table_name IN (\n               'anime_atmosphere',\n               'anime_mood',\n               'anime_feel_proposal',\n               'feel_proposed_term_review',\n               'character_spoiler_attribute'\n           )",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "cfc253b997b91ac7c732cce1e4f71494fced1a4e36de00d72a2c6c5c647411c7"
+}

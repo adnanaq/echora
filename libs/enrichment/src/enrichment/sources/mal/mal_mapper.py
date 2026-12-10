@@ -288,8 +288,11 @@ def character_from_mal(char: MalCharacter) -> dict[str, Any]:
     # ── Attributes (bio key/value pairs) ─────────────────────────────────
     if char.character_info:
         result["attributes"] = {k: str(v) for k, v in char.character_info.items()}
-    if char.spoilers:
-        result["spoilers"] = char.spoilers
+    spoiler_attributes = {
+        key: value for key, value in char.spoilers.items() if key != "description"
+    }
+    if spoiler_attributes:
+        result["spoiler_attributes"] = spoiler_attributes
 
     # ── Images ────────────────────────────────────────────────────────────
     if char.images:

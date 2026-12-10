@@ -112,6 +112,11 @@ pub fn build_save_anime_input(
         titles,
         companies,
         partial_sources,
+        plot: _,
+        setting: _,
+        spoilers: _,
+        atmosphere: _,
+        mood: _,
     } = anime;
     let partial_page_sources = partial_sources
         .iter()
@@ -302,6 +307,11 @@ pub fn compute_save_record_hash(
     episodes: &[EpisodeReference],
 ) -> String {
     let mut canonical_anime = anime.clone();
+    canonical_anime.plot = None;
+    canonical_anime.setting = None;
+    canonical_anime.spoilers = None;
+    canonical_anime.atmosphere.clear();
+    canonical_anime.mood.clear();
     canonical_anime.content_warnings.sort();
     canonical_anime.demographics.sort();
     canonical_anime.genres.sort();

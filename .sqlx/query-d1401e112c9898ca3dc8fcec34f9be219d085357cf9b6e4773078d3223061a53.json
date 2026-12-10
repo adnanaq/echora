@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT episode.id AS \"id!\", episode.anime_id AS \"anime_id!\",\n               episode.version AS \"version!\", episode.next_refresh_at,\n               episode.episode_number AS \"episode_number!\", episode.season_number,\n               coalesce(episode.title, '') AS \"title!\", episode.title_japanese,\n               episode.title_romaji, episode.synopsis, episode.aired_at,\n               episode.duration_seconds, episode.is_filler AS \"is_filler!\",\n               episode.is_recap AS \"is_recap!\", episode.score::float8 AS score\n        FROM episode_visible episode\n        JOIN anime_visible anime ON anime.id = episode.anime_id\n        WHERE episode.anime_id = $1\n        ORDER BY episode.episode_number, episode.id\n        ",
+  "query": "\n        SELECT id AS \"id!\", anime_id AS \"anime_id!\", version AS \"version!\", next_refresh_at,\n               episode_number AS \"episode_number!\", season_number,\n               coalesce(title, '') AS \"title!\", title_japanese, title_romaji,\n               synopsis, spoilers, aired_at, duration_seconds,\n               is_filler AS \"is_filler!\", is_recap AS \"is_recap!\", score::float8 AS score\n        FROM episode_visible\n        WHERE id = $1\n        ",
   "describe": {
     "columns": [
       {
@@ -55,26 +55,31 @@
       },
       {
         "ordinal": 10,
+        "name": "spoilers",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 11,
         "name": "aired_at",
         "type_info": "Timestamptz"
       },
       {
-        "ordinal": 11,
+        "ordinal": 12,
         "name": "duration_seconds",
         "type_info": "Int4"
       },
       {
-        "ordinal": 12,
+        "ordinal": 13,
         "name": "is_filler!",
         "type_info": "Bool"
       },
       {
-        "ordinal": 13,
+        "ordinal": 14,
         "name": "is_recap!",
         "type_info": "Bool"
       },
       {
-        "ordinal": 14,
+        "ordinal": 15,
         "name": "score",
         "type_info": "Float8"
       }
@@ -99,8 +104,9 @@
       true,
       true,
       true,
+      true,
       null
     ]
   },
-  "hash": "5d22716accaae59e48dc82eef6943c7a7863421dccda913638b4f4eb08b1c255"
+  "hash": "d1401e112c9898ca3dc8fcec34f9be219d085357cf9b6e4773078d3223061a53"
 }

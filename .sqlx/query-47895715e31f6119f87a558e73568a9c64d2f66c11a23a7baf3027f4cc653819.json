@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT mood FROM anime_mood WHERE anime_id = $1 ORDER BY mood",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "mood",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "47895715e31f6119f87a558e73568a9c64d2f66c11a23a7baf3027f4cc653819"
+}

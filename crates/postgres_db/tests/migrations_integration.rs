@@ -68,11 +68,31 @@ async fn lookup_and_name_tables_migrate_and_seed_expected_rows() -> Result<(), E
     let shared_name_table_count = sqlx::query_scalar!(
         "SELECT COUNT(*) FROM information_schema.tables
          WHERE table_schema = 'public'
-           AND table_name IN ('genre', 'tag', 'demographic', 'content_warning', 'trait')"
+           AND table_name IN ('genre', 'tag', 'demographic', 'content_warning', 'trait', 'atmosphere', 'mood')"
     )
     .fetch_one(&pool)
     .await?;
-    assert_eq!(shared_name_table_count, Some(5));
+    assert_eq!(shared_name_table_count, Some(7));
+
+    let feel_types = sqlx::query_scalar!("SELECT value FROM feel_type ORDER BY value")
+        .fetch_all(&pool)
+        .await?;
+    assert_eq!(feel_types, vec!["atmosphere", "mood"]);
+
+    let feel_and_spoiler_table_count = sqlx::query_scalar!(
+        "SELECT COUNT(*) FROM information_schema.tables
+         WHERE table_schema = 'public'
+           AND table_name IN (
+               'anime_atmosphere',
+               'anime_mood',
+               'anime_feel_proposal',
+               'feel_proposed_term_review',
+               'character_spoiler_attribute'
+           )"
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(feel_and_spoiler_table_count, Some(5));
 
     let character_roles_by_strength =
         sqlx::query_scalar!("SELECT value FROM character_role ORDER BY rank")

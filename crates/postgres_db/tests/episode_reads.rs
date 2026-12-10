@@ -117,10 +117,20 @@ async fn read_visible_episode_returns_saved_fields_with_platform_and_character(p
     save_episode(&pool, &episode_save)
         .await
         .expect("save episode");
+    sqlx::query("UPDATE episode SET spoilers = $1 WHERE id = $2")
+        .bind("Asimov and Katerina die escaping Tijuana.")
+        .bind(episode_id)
+        .execute(&pool)
+        .await
+        .expect("set episode spoilers");
 
     let visible_episode = read_visible_episode(&pool, episode_id)
         .await
         .expect("read episode");
+    assert_eq!(
+        visible_episode.spoilers.as_deref(),
+        Some("Asimov and Katerina die escaping Tijuana.")
+    );
     assert_eq!(visible_episode.titles, episode_save.titles);
     assert_eq!(visible_episode.images, episode_save.images);
     assert_eq!(visible_episode.streaming, episode_save.streaming);
@@ -176,11 +186,28 @@ async fn list_visible_episodes_keeps_child_rows_with_their_episode(pool: PgPool)
         save_episode(&pool, &episode_save)
             .await
             .expect("save episode");
+        sqlx::query("UPDATE episode SET spoilers = $1 WHERE id = $2")
+            .bind(format!("Spoiler {episode_number}"))
+            .bind(*episode_id)
+            .execute(&pool)
+            .await
+            .expect("set episode spoilers");
     }
 
     let visible_episodes = list_visible_episodes(&pool, anime_id)
         .await
         .expect("list episodes");
+    let episode_spoilers: Vec<(i32, Option<String>)> = visible_episodes
+        .iter()
+        .map(|episode| (episode.episode_number, episode.spoilers.clone()))
+        .collect();
+    assert_eq!(
+        episode_spoilers,
+        vec![
+            (1, Some("Spoiler 1".to_owned())),
+            (2, Some("Spoiler 2".to_owned())),
+        ]
+    );
     let episode_images: Vec<(i32, Vec<String>)> = visible_episodes
         .iter()
         .map(|episode| (episode.episode_number, episode.images.clone()))

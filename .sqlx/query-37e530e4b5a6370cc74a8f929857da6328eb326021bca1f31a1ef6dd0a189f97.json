@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO character_spoiler_attribute (character_id, spoiler_name, spoiler_value)\n         SELECT $1, spoiler_name, spoiler_value\n         FROM UNNEST($2::text[], $3::text[]) AS entry(spoiler_name, spoiler_value)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "37e530e4b5a6370cc74a8f929857da6328eb326021bca1f31a1ef6dd0a189f97"
+}

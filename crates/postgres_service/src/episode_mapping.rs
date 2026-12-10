@@ -181,6 +181,7 @@ pub fn build_save_episode_input(
         characters,
         staff: _,
         titles,
+        spoilers: _,
     } = episode;
 
     let aired_at = aired_at
@@ -283,6 +284,7 @@ pub(crate) fn map_character_role(enum_number: i32) -> Result<&'static str, Statu
 #[must_use]
 pub fn compute_save_episode_hash(episode: &Episode) -> String {
     let mut canonical_episode = episode.clone();
+    canonical_episode.spoilers = None;
     canonical_episode.images.sort();
     canonical_episode.sources.sort();
     for character in &mut canonical_episode.characters {

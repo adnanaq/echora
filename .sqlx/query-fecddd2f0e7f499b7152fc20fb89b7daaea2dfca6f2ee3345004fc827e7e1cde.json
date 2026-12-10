@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id AS \"id!\", version AS \"version!\", next_refresh_at, name AS \"name!\",\n               name_native, description, favorites\n        FROM character_visible\n        WHERE id = $1\n        ",
+  "query": "\n        SELECT id AS \"id!\", version AS \"version!\", next_refresh_at, name AS \"name!\",\n               name_native, description, spoilers, favorites\n        FROM character_visible\n        WHERE id = $1\n        ",
   "describe": {
     "columns": [
       {
@@ -35,6 +35,11 @@
       },
       {
         "ordinal": 6,
+        "name": "spoilers",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 7,
         "name": "favorites",
         "type_info": "Int4"
       }
@@ -51,8 +56,9 @@
       true,
       true,
       true,
+      true,
       true
     ]
   },
-  "hash": "cb07097f58ae4ab60e61876434c34a8093445c56befaf1e4b92a3b2609ac8069"
+  "hash": "fecddd2f0e7f499b7152fc20fb89b7daaea2dfca6f2ee3345004fc827e7e1cde"
 }

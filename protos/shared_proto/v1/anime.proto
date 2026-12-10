@@ -385,7 +385,8 @@ message Character {
   repeated string sources = 15;
   repeated VoiceActor voice_actors = 16;
   map<string, string> attributes = 17;
-  map<string, string> spoilers = 18;
+  map<string, string> spoiler_attributes = 18;
+  optional string spoilers = 19;
 }
 
 message Episode {
@@ -411,6 +412,7 @@ message Episode {
   repeated EpisodeCharacter characters = 18;
   repeated EpisodeStaff staff = 19;
   map<string, string> titles = 20;
+  optional string spoilers = 21;
 }
 
 message Anime {
@@ -460,6 +462,11 @@ message Anime {
   // Provider pages covering this anime together with other anime, each a
   // source of another anime; enrichment never fetches them for this one.
   repeated string partial_sources = 41;
+  optional string plot = 42;
+  optional string setting = 43;
+  optional string spoilers = 44;
+  repeated string atmosphere = 45;
+  repeated string mood = 46;
 }
 
 message AnimeRecord {
