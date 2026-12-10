@@ -1,6 +1,8 @@
+import logging
 from datetime import UTC, datetime
 from pathlib import Path
 
+import pytest
 from match_suggestions.model_pair_judgment import PairJudgment, build_page_key_pair
 from match_suggestions.page_suggestions import (
     PageSuggestion,
@@ -281,7 +283,9 @@ def test_suggest_page_answers_without_suggested_work_and_no_judgments_returns_em
     assert suggest_page_answers(_case([ANILIST, MAL]), {}) == ()
 
 
-def test_suggest_page_answers_work_without_reference_page_drops_suggestions() -> None:
+def test_suggest_page_answers_work_without_reference_page_drops_suggestions(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     first_entry = WorkEntry(
         title="Show A",
         type="TV",
@@ -349,4 +353,26 @@ def test_suggest_page_answers_work_without_reference_page_drops_suggestions() ->
         ]
     )
 
-    assert suggest_page_answers(review_case, judgments) == ()
+    with caplog.at_level(logging.WARNING, logger="match_suggestions.page_suggestions"):
+        assert suggest_page_answers(review_case, judgments) == ()
+
+    assert "split-work-without-reference-page" in caplog.text
+    assert "WORK_WITHOUT_REFERENCE_PAGE" in caplog.text
+
+
+def test_suggest_page_answers_partial_suggestions_keep_confident_pages() -> None:
+    review_case = _case(
+        [MAL, ANILIST, KITSU],
+        suggested_answer={MAL: "work 1"},
+    )
+    judgments = dict(
+        [
+            _judgment(MAL, ANILIST, 0.95),
+            _judgment(MAL, KITSU, 0.50),
+            _judgment(ANILIST, KITSU, 0.50),
+        ]
+    )
+
+    assert suggest_page_answers(review_case, judgments) == (
+        PageSuggestion(ANILIST, "work 1", 0.95),
+    )

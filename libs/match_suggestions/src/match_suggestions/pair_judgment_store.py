@@ -21,7 +21,7 @@ from match_suggestions.model_pair_judgment import PairJudgment
 
 logger = logging.getLogger(__name__)
 
-# The answer file's name in seed cleaning's data folder, next to the review file.
+# The answer file's name in the agent data folder.
 PAIR_JUDGMENTS_FILE_NAME = "page_pair_judgments.jsonl"
 
 
@@ -61,7 +61,7 @@ class JsonlPairJudgmentStore(PairJudgmentStore):
         """
         self._path = Path(path)
         self._judgments_by_pair: dict[tuple[str, str], PairJudgment] = {}
-        self._read_file_version: tuple[int, int] | None = None
+        self._read_file_version: tuple[int, int, int] | None = None
 
     def find_judgments(
         self, page_key_pairs: Iterable[tuple[str, str]]
@@ -101,7 +101,11 @@ class JsonlPairJudgmentStore(PairJudgmentStore):
             self._read_file_version = None
             return
         file_status = self._path.stat()
-        file_version = (file_status.st_size, file_status.st_mtime_ns)
+        file_version = (
+            file_status.st_ino,
+            file_status.st_size,
+            file_status.st_mtime_ns,
+        )
         if file_version == self._read_file_version:
             return
         store_text = self._path.read_text(encoding="utf-8")

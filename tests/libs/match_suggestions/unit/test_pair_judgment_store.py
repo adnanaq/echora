@@ -1,3 +1,4 @@
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -105,3 +106,26 @@ def test_find_judgments_corrupt_middle_line_skips_bad_line_and_reads_valid(
         PAIR: first,
         OTHER_PAIR: second,
     }
+
+
+def test_find_judgments_same_size_atomic_replace_reloads_store(
+    tmp_path: Path,
+) -> None:
+    store_path = tmp_path / "page_pair_judgments.jsonl"
+    replacement_path = tmp_path / "replacement.jsonl"
+    store = JsonlPairJudgmentStore(store_path)
+    original = _judgment(PAIR, 0.9, day=1)
+    replaced = _judgment(PAIR, 0.2, day=2)
+    original_line = f"{original.model_dump_json()}\n"
+    replaced_line = f"{replaced.model_dump_json()}\n"
+    assert len(original_line.encode("utf-8")) == len(replaced_line.encode("utf-8"))
+
+    store_path.write_text(original_line, encoding="utf-8")
+    original_mtime_ns = store_path.stat().st_mtime_ns
+    assert store.find_judgments([PAIR]) == {PAIR: original}
+
+    replacement_path.write_text(replaced_line, encoding="utf-8")
+    os.utime(replacement_path, ns=(original_mtime_ns, original_mtime_ns))
+    os.replace(replacement_path, store_path)
+
+    assert store.find_judgments([PAIR]) == {PAIR: replaced}

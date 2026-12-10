@@ -23,8 +23,9 @@ by and are never placed. Each item gives the rule, then the reason for it.
 - Each suggestion's score is its weakest pair, the answer least sure of it.
 """
 
+import logging
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import combinations
@@ -49,9 +50,12 @@ from work_matching import (
     rank_by_provider_trust,
     read_page_provider,
     read_placements,
+    read_work_number,
     write_placement,
 )
 from work_matching.page_placement import build_page_keys_by_work_provider
+
+logger = logging.getLogger(__name__)
 
 # Jev calling each work of a pair part of the other at this level contradicts
 # a partial source, since two works cannot each contain the other.
@@ -428,7 +432,7 @@ def _write_open_page_words(
             (place.relation, place.work) == (other_place.relation, other_place.work)
         ):
             new_work_sets.union(page_key, other_page_key)
-    next_work_number = max(int(work.split()[1]) for work in pages_by_work) + 1
+    next_work_number = _next_work_number(pages_by_work)
     for new_work_number, page_keys in enumerate(
         sorted(
             new_work_sets.to_sets(),
@@ -501,16 +505,8 @@ def _drop_rule_breaking_suggestions(
     placements = read_placements(
         {page_key: str(word) for page_key, word in combined_answer.items()}
     )
-    next_work_number = (
-        max(
-            (
-                int(placement.placement_word.split()[1])
-                for placement in placements.values()
-                if placement.is_case_work
-            ),
-            default=0,
-        )
-        + 1
+    next_work_number = _next_work_number(
+        placement.placement_word for placement in placements.values()
     )
     for page_key in review_case.placeable_page_keys:
         if page_key not in combined_answer:
@@ -529,7 +525,36 @@ def _drop_rule_breaking_suggestions(
         current_keys,
         named_entry_reference_pages=review_case.named_entry_reference_pages,
     )
-    return page_suggestions if placement_check.is_valid else []
+    if not placement_check.is_valid:
+        broken_rules = ", ".join(rule.name for rule in placement_check.broken_rules)
+        logger.warning(
+            f"Dropped rule-breaking suggestions for {review_case.case_name}: "
+            f"{broken_rules}"
+        )
+        return []
+    return page_suggestions
+
+
+def _next_work_number(work_words: Iterable[str]) -> int:
+    """Return the first work number above every ``work N`` word in ``work_words``.
+
+    Args:
+        work_words: Placement words to scan for existing ``work N`` numbers.
+
+    Returns:
+        One more than the highest parsed work number, or 1 if none exist.
+    """
+    return (
+        max(
+            (
+                work_number
+                for word in work_words
+                if (work_number := read_work_number(word)) is not None
+            ),
+            default=0,
+        )
+        + 1
+    )
 
 
 def _leave_out_doubled_providers(
