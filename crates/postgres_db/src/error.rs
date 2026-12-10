@@ -15,7 +15,6 @@ enum ErrorKind {
     NotFound(Option<String>),
     InvalidArgument(String),
     InvalidKey(Box<echora_domain::KeyError>),
-    InvalidApprovalKind(Box<echora_domain::ApprovalKindError>),
     PreconditionFailed(String),
     VersionConflict(String),
     UniqueViolation(String),
@@ -213,9 +212,7 @@ impl Error {
     pub fn is_invalid_argument(&self) -> bool {
         matches!(
             self.kind,
-            ErrorKind::InvalidArgument(_)
-                | ErrorKind::InvalidKey(_)
-                | ErrorKind::InvalidApprovalKind(_)
+            ErrorKind::InvalidArgument(_) | ErrorKind::InvalidKey(_)
         )
     }
 
@@ -315,7 +312,6 @@ impl fmt::Display for Error {
             ErrorKind::NotFound(Some(message)) => write!(formatter, "record not found: {message}"),
             ErrorKind::InvalidArgument(message) => write!(formatter, "invalid argument: {message}"),
             ErrorKind::InvalidKey(err) => write!(formatter, "invalid argument: {err}"),
-            ErrorKind::InvalidApprovalKind(err) => write!(formatter, "invalid argument: {err}"),
             ErrorKind::PreconditionFailed(message) => {
                 write!(formatter, "precondition failed: {message}")
             }
@@ -345,7 +341,6 @@ impl std::error::Error for Error {
             ErrorKind::Migration(err) => Some(err),
             ErrorKind::Database(err) => Some(err),
             ErrorKind::InvalidKey(err) => Some(err.as_ref()),
-            ErrorKind::InvalidApprovalKind(err) => Some(err.as_ref()),
             ErrorKind::NotFound(_)
             | ErrorKind::InvalidArgument(_)
             | ErrorKind::PreconditionFailed(_)
@@ -420,13 +415,6 @@ impl From<echora_domain::KeyError> for Error {
     }
 }
 
-/// Treats a refused approval kind name as an invalid argument.
-impl From<echora_domain::ApprovalKindError> for Error {
-    fn from(err: echora_domain::ApprovalKindError) -> Self {
-        Self::from_kind(ErrorKind::InvalidApprovalKind(Box::new(err)))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::error::Error as _;
@@ -480,19 +468,6 @@ mod tests {
             invalid_key
                 .to_string()
                 .starts_with("invalid argument: unknown provider \"myanimelist\"")
-        );
-
-        let invalid_approval_kind = Error::from(
-            "legacy_review"
-                .parse::<echora_domain::ApprovalKind>()
-                .unwrap_err(),
-        );
-        assert!(invalid_approval_kind.is_invalid_argument());
-        assert!(invalid_approval_kind.source().is_some());
-        assert!(
-            invalid_approval_kind
-                .to_string()
-                .starts_with("invalid argument: unknown approval kind \"legacy_review\"")
         );
 
         let migration = Error::from(sqlx::migrate::MigrateError::VersionMissing(42));

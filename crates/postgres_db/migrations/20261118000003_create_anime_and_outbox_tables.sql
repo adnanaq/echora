@@ -118,14 +118,17 @@ CREATE INDEX anime_field_correction_approval_idx
 CREATE TABLE anime_field_ai_value (
   id                   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   anime_id             uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
-  field_name           text NOT NULL,
-  value_message        text NOT NULL,
+  field_name           text NOT NULL CHECK (field_name <> ''),
+  value_message        text NOT NULL CHECK (value_message <> ''),
   value                bytea NOT NULL,
-  model_name           text NOT NULL,
-  prompt_version       text NOT NULL,
-  approval_request_id  bigint REFERENCES approval_request(id) ON DELETE SET NULL,
+  model_name           text NOT NULL CHECK (model_name <> ''),
+  prompt_version       text NOT NULL CHECK (prompt_version <> ''),
+  approval_request_id  bigint,
+  approval_kind        text NOT NULL DEFAULT 'ai_draft' CHECK (approval_kind = 'ai_draft'),
   written_at           timestamptz NOT NULL DEFAULT now(),
-  UNIQUE (anime_id, field_name)
+  UNIQUE (anime_id, field_name),
+  FOREIGN KEY (approval_request_id, approval_kind)
+    REFERENCES approval_request(id, kind) ON DELETE SET NULL (approval_request_id)
 );
 
 CREATE INDEX anime_field_ai_value_approval_idx
@@ -135,15 +138,18 @@ CREATE INDEX anime_field_ai_value_approval_idx
 -- Web pages an AI value was written from.
 CREATE TABLE anime_field_ai_value_source (
   ai_value_id  bigint NOT NULL REFERENCES anime_field_ai_value(id) ON DELETE CASCADE,
-  url          text NOT NULL,
+  url          text NOT NULL CHECK (url <> ''),
   PRIMARY KEY (ai_value_id, url)
 );
 
 -- Which work and field each ai_draft approval item is about; every draft stays as history.
 CREATE TABLE anime_field_ai_draft (
-  approval_request_id  bigint PRIMARY KEY REFERENCES approval_request(id) ON DELETE CASCADE,
+  approval_request_id  bigint PRIMARY KEY,
+  approval_kind        text NOT NULL DEFAULT 'ai_draft' CHECK (approval_kind = 'ai_draft'),
   anime_id             uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
-  field_name           text NOT NULL
+  field_name           text NOT NULL CHECK (field_name <> ''),
+  FOREIGN KEY (approval_request_id, approval_kind)
+    REFERENCES approval_request(id, kind) ON DELETE CASCADE
 );
 
 CREATE INDEX anime_field_ai_draft_field_idx
@@ -152,9 +158,9 @@ CREATE INDEX anime_field_ai_draft_field_idx
 -- Last attempt on a blank work field, deleted once the field receives an AI value or correction.
 CREATE TABLE anime_field_ai_value_attempt (
   anime_id                 uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
-  field_name               text NOT NULL,
+  field_name               text NOT NULL CHECK (field_name <> ''),
   attempted_at             timestamptz NOT NULL,
-  anime_status_at_attempt  text CONSTRAINT anime_field_ai_attempt_status_not_null NOT NULL REFERENCES anime_status(value),
+  anime_status_at_attempt  text NOT NULL REFERENCES anime_status(value),
   PRIMARY KEY (anime_id, field_name)
 );
 
