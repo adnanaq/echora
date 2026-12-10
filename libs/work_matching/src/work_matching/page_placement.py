@@ -55,14 +55,15 @@ from work_matching.work_entry import WorkEntry
 
 # Written after ``work N``, before the works a page is a partial source of.
 PARTIAL_SOURCE_PREFIX = ", partial in "
+_WORK_WORD = re.compile(r"work ([1-9][0-9]*)")
 # A work a page can be a partial source of: a work of the case, or the seed
 # entry holding a named page.
-_PARTIAL_WORK_TEXT = rf"(?:work [1-9][0-9]*|{OTHER_WORK} [^,\s]+)"
+_PARTIAL_WORK_TEXT = rf"(?:{_WORK_WORD.pattern}|{OTHER_WORK} [^,\s]+)"
 # A place as an answer writes it: ``work N`` (N from 1), optionally followed
 # by the works the page is a partial source of; ``other work``, optionally
 # naming a page; or ``dropped``.
 _PLACEMENT_ANSWER_TEXT = re.compile(
-    rf"(?P<work>work [1-9][0-9]*)"
+    rf"(?P<work>{_WORK_WORD.pattern})"
     rf"(?:{PARTIAL_SOURCE_PREFIX}"
     rf"(?P<partial_works>{_PARTIAL_WORK_TEXT}(?:, {_PARTIAL_WORK_TEXT})*))?"
     rf"|{OTHER_WORK}(?: (?P<named_entry_page_key>\S+))?"
@@ -281,6 +282,21 @@ def write_placement(placement: PagePlacement) -> str:
             + ", ".join(placement.partial_works)
         )
     return placement.placement_word
+
+
+def read_work_number(work_word: str) -> int | None:
+    """Return the positive work number of a ``work N`` placement word, or None.
+
+    Args:
+        work_word: A placement word such as ``work 1``, ``work 2``, ``other work``,
+            or ``dropped``.
+
+    Returns:
+        The positive integer work number when ``work_word`` matches ``work N``,
+        otherwise None.
+    """
+    match = _WORK_WORD.fullmatch(work_word)
+    return int(match.group(1)) if match else None
 
 
 def has_two_pages_of_one_provider(page_keys: Iterable[str]) -> bool:
