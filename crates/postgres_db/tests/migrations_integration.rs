@@ -2298,10 +2298,9 @@ fn assert_check_violation<T>(query_result: Result<T, sqlx::Error>, context: &str
     match query_result {
         Ok(_) => panic!("{context}: expected check violation, got Ok"),
         Err(sqlx::Error::Database(db_error)) => {
-            assert_eq!(
-                db_error.code().as_deref(),
-                Some("23514"),
-                "{context}: expected check violation (23514), got {db_error}"
+            assert!(
+                db_error.is_check_violation(),
+                "{context}: expected check violation, got {db_error}"
             );
         }
         Err(other_error) => {
@@ -2454,12 +2453,13 @@ async fn assert_entity_ai_foreign_keys(
     Ok(())
 }
 
-async fn assert_entity_ai_empty_text_checks(
+async fn assert_entity_ai_check_constraints(
     pool: &sqlx::PgPool,
     tables: &EntityAiTables,
     entity_id: Uuid,
     ai_value_id: i64,
-    approval_request_id: i64,
+    ai_draft_approval_id: i64,
+    dead_page_approval_id: i64,
     attempted_at: DateTime<Utc>,
 ) {
     let insert_value_sql = format!(
@@ -2505,6 +2505,37 @@ async fn assert_entity_ai_empty_text_checks(
         );
     }
 
+    let insert_value_with_kind_sql = format!(
+        "INSERT INTO {} ({}, field_name, value_message, value, model_name, prompt_version, approval_request_id, approval_kind)
+         VALUES ($1, 'wrong_kind_field', 'google.protobuf.StringValue', $2, 'm', 'p', $3, $4)",
+        tables.value_table, tables.entity_id_column
+    );
+    assert_check_violation(
+        sqlx::query(&insert_value_with_kind_sql)
+            .bind(entity_id)
+            .bind(b"v".as_slice())
+            .bind(dead_page_approval_id)
+            .bind(ApprovalKind::DeadPage.as_str())
+            .execute(pool)
+            .await,
+        "non-ai_draft approval_kind on AI value table",
+    );
+
+    let insert_draft_with_kind_sql = format!(
+        "INSERT INTO {} (approval_request_id, approval_kind, {}, field_name)
+         VALUES ($1, $2, $3, 'spoilers')",
+        tables.draft_table, tables.entity_id_column
+    );
+    assert_check_violation(
+        sqlx::query(&insert_draft_with_kind_sql)
+            .bind(dead_page_approval_id)
+            .bind(ApprovalKind::DeadPage.as_str())
+            .bind(entity_id)
+            .execute(pool)
+            .await,
+        "non-ai_draft approval_kind on draft table",
+    );
+
     assert_check_violation(
         sqlx::query(&tables.build_insert_source_sql())
             .bind(ai_value_id)
@@ -2515,7 +2546,7 @@ async fn assert_entity_ai_empty_text_checks(
     );
     assert_check_violation(
         sqlx::query(&tables.build_insert_draft_sql())
-            .bind(approval_request_id)
+            .bind(ai_draft_approval_id)
             .bind(entity_id)
             .bind("")
             .execute(pool)
@@ -2731,12 +2762,13 @@ async fn assert_entity_ai_tables_enforce_constraints(
         approval_ids[0],
     )
     .await?;
-    assert_entity_ai_empty_text_checks(
+    assert_entity_ai_check_constraints(
         pool,
         tables,
         first_entity_id,
         seeded.primary_field,
         extra_ai_draft_id,
+        dead_page_approval_id,
         attempted_at,
     )
     .await;
@@ -2887,7 +2919,6 @@ async fn ai_value_tables_enforce_keys_constraints_and_cascades(
     )
     .await?;
 
-    // Deleting a parent work cascades through episode to remove every episode AI row.
     sqlx::query("DELETE FROM anime WHERE id = $1")
         .bind(parent_anime_id)
         .execute(&pool)
@@ -2932,22 +2963,6 @@ async fn ai_value_tables_store_string_list_and_approval_kinds(
     .await
     .expect_err("unknown approval_kind must fail FK");
     assert!(Error::from(unknown_kind_err).is_foreign_key_violation());
-
-    let unknown_decode_err =
-        sqlx::query_scalar::<_, ApprovalKind>("SELECT 'unknown_future_kind'::text")
-            .fetch_one(&pool)
-            .await
-            .expect_err("unknown stored approval_kind must fail ColumnDecode");
-    assert!(
-        matches!(unknown_decode_err, sqlx::Error::ColumnDecode { .. }),
-        "expected ColumnDecode, got {unknown_decode_err}"
-    );
-    assert!(
-        unknown_decode_err
-            .to_string()
-            .contains("unknown approval kind"),
-        "expected meaningful ApprovalKindError message, got {unknown_decode_err}"
-    );
 
     let anime_id = Uuid::now_v7();
     sqlx::query("INSERT INTO anime (id) VALUES ($1)")
@@ -2998,5 +3013,27 @@ async fn ai_value_tables_store_string_list_and_approval_kinds(
         assert_eq!(decoded_terms, feel_terms);
     }
 
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn approval_kind_decode_rejects_unknown_stored_value(
+    pool: sqlx::PgPool,
+) -> Result<(), Error> {
+    let unknown_decode_err =
+        sqlx::query_scalar::<_, ApprovalKind>("SELECT 'unknown_future_kind'::text")
+            .fetch_one(&pool)
+            .await
+            .expect_err("unknown stored approval_kind must fail ColumnDecode");
+    assert!(
+        matches!(unknown_decode_err, sqlx::Error::ColumnDecode { .. }),
+        "expected ColumnDecode, got {unknown_decode_err}"
+    );
+    assert!(
+        unknown_decode_err
+            .to_string()
+            .contains("unknown approval kind"),
+        "expected meaningful ApprovalKindError message, got {unknown_decode_err}"
+    );
     Ok(())
 }
