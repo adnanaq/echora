@@ -46,7 +46,6 @@ _UNSAMPLED_LEVELS = frozenset({"warning", "error", "critical"})
 
 ECHORA_LOGGERS: tuple[str, ...] = (
     "__main__",
-    "agent",
     "agent_service",
     "common",
     "enrichment",

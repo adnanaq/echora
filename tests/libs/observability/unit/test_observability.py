@@ -163,7 +163,9 @@ def test_setup_standard_logging_clamps_third_party_loggers_and_keeps_echora_leve
     previous_handlers = list(root.handlers)
     previous_levels = {name: logging.getLogger(name).level for name in ECHORA_LOGGERS}
     try:
+        root.handlers.clear()
         observability.setup_standard_logging(level="DEBUG")
+        assert len(root.handlers) == 1
         assert root.level == logging.WARNING
         assert logging.getLogger("enrichment.pipeline.api_fetcher").isEnabledFor(
             logging.DEBUG

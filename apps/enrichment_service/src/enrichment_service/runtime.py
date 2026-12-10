@@ -44,12 +44,9 @@ async def build_runtime(settings: Settings) -> EnrichmentRuntime:
 
     enrichment = settings.enrichment
     cache = configure_cache(settings.cache, settings.redis)
-    agent_host = (
-        "127.0.0.1"
-        if settings.service.agent_service_host == "0.0.0.0"  # noqa: S104
-        else settings.service.agent_service_host
+    agent_service_address = settings.service.resolve_client_address(
+        settings.service.agent_service_host, settings.service.agent_service_port
     )
-    agent_service_address = f"{agent_host}:{settings.service.agent_service_port}"
     runtime = EnrichmentRuntime(
         default_file_path=settings.service.enrichment_default_file_path,
         output_dir=settings.service.enrichment_output_dir,

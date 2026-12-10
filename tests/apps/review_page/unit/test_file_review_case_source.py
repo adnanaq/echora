@@ -469,34 +469,31 @@ def test_file_review_case_source_start_run_uses_seed_file_of_last_run(
 def test_grpc_seed_cleaning_run_client_degrades_gracefully_when_unreachable(
     tmp_path: Path,
 ) -> None:
-    with (
-        patch.object(
-            grpc, "insecure_channel", wraps=grpc.insecure_channel
-        ) as open_channel,
-        GrpcSeedCleaningRunClient("127.0.0.1:1", timeout_seconds=0.1) as client,
-    ):
-        state = client.get_run_state(tmp_path)
-        assert state.is_running is False
-        with pytest.raises(EnrichmentServiceUnavailableError, match="unavailable"):
-            client.start_run(tmp_path / "seed.json", tmp_path)
-    assert open_channel.call_count == 1
-
-
-def test_grpc_seed_cleaning_run_client_close_channel_reopens_on_next_call(
-    tmp_path: Path,
-) -> None:
     with patch.object(
         grpc, "insecure_channel", wraps=grpc.insecure_channel
     ) as open_channel:
         client = GrpcSeedCleaningRunClient("127.0.0.1:1", timeout_seconds=0.1)
-        client.close_channel()
-        assert open_channel.call_count == 0
-        assert client.get_run_state(tmp_path).is_running is False
+        try:
+            state = client.get_run_state(tmp_path)
+            assert state.is_running is False
+            with pytest.raises(EnrichmentServiceUnavailableError, match="unavailable"):
+                client.start_run(tmp_path / "seed.json", tmp_path)
+        finally:
+            client.close_channel()
+    assert open_channel.call_count == 1
+
+
+def test_grpc_seed_cleaning_run_client_close_channel_closes_underlying_channel() -> (
+    None
+):
+    channel = create_autospec(grpc.Channel, instance=True)
+    with patch.object(
+        grpc, "insecure_channel", return_value=channel, autospec=True
+    ) as open_channel:
+        client = GrpcSeedCleaningRunClient("127.0.0.1:8002", timeout_seconds=0.1)
         assert open_channel.call_count == 1
         client.close_channel()
-        assert client.get_run_state(tmp_path).is_running is False
-        assert open_channel.call_count == 2
-        client.close_channel()
+        channel.close.assert_called_once_with()
 
 
 def test_post_run_returns_503_notice_when_enrichment_service_unavailable() -> None:

@@ -100,3 +100,22 @@ class ServiceConfig(EnvSettings):
                 f"max_batch_size ({self.max_batch_size})"
             )
         return self
+
+    @staticmethod
+    def resolve_client_address(configured_host: str, port: int) -> str:
+        """Return a connectable ``host:port`` address, mapping ``0.0.0.0`` to loopback.
+
+        Args:
+            configured_host: Configured bind or service host name.
+            port: Service port number.
+
+        Returns:
+            ``127.0.0.1:<port>`` when ``configured_host`` is ``0.0.0.0``,
+            otherwise ``<configured_host>:<port>``.
+        """
+        host = (
+            "127.0.0.1"
+            if configured_host == "0.0.0.0"  # noqa: S104
+            else configured_host
+        )
+        return f"{host}:{port}"
