@@ -89,6 +89,8 @@ As with the other libraries, the library gets its config passed in, and only the
 
 The service is a Python app in `apps/agent_service/` with its logic in two libraries under `libs/`, `agent_orchestration` for the agents and `agent_workflows` for the Temporal workflows, like the other services. (ECHO-91)
 
+**Tested versions (ECHO-156 spike):** Python `3.14`, Pydantic AI `2.80.0`, Pydantic AI Harness `0.80.0`, Temporal `1.10.2` (`temporalio 1.38.0`), vLLM `0.35.0`, SearXNG `2026.12.6`, OpenAI SDK `3.66.0`, and Redis `8.10.2`. Version-dependent SDK behaviors noted below should be re-verified when bumping these packages.
+
 ---
 
 ## Built-ins First
@@ -244,7 +246,7 @@ AgentBranchSpec = Annotated[
 - **Loading.** At start, the registry validates each file into `AgentBranchSpec` with a `TypeAdapter`, then builds the two agents with `Agent.from_spec(branch_spec.writer, model=..., deps_type=AgentBranchInput)` and the same for the judge. The output models are built for each run, as [[#The writer's draft]] describes, and passed to the run.
 - **Tool budgets and code checks are in the writer's spec.** The writer's `capabilities` name `ToolBudgets` (with per-tool limits, `refuse_repeats` on `search_web` and `read_page`, and a total), `PromptInjectionDefender`, and the custom `@dataclass` `DraftCodeChecks` capability (`after_output_validate`, since Pydantic AI 2.80 raises `UserError` if `@agent.output_validator` is combined with a per-run `output_type`), loaded via `Agent.from_spec(..., custom_capability_types=[ToolBudgets, PromptInjectionDefender, DraftCodeChecks])`: verified live with Pydantic AI 2.80.0 and Harness 0.80.0 (ECHO-156). A refused tool call answers the model with the budget it hit and the run goes on, while `UsageLimits` stays the hard ceiling that ends it.
   - **Counts are per run.** `ToolBudgets` makes a fresh instance for each run, so the writer agent shared by a worker's attempts keeps separate counts: two runs at once on one agent each ran exactly the 3 searches their budget allowed.
-  - **The budget is per attempt, and `UsageLimits` counts cumulative usage.** Each attempt is a new `agent.run`, so `ToolBudgets` starts at zero. Measured in ECHO-156: (1) Pydantic AI counts `ToolBudgets`-refused calls and output tool calls toward `UsageLimits.tool_calls_limit`, so `tool_calls_limit` (`16`) must sit well above `ToolBudgets.total` (`6`); (2) `total_tokens_limit` counts cumulative tokens across every request in the attempt (50k–82k in real 6-field runs with a code-check retry), so `60,000` aborted valid runs and the initial starting value is `150,000`; (3) on a Research-again retry (`web_tools_enabled=True`), `read_page` is capped cumulatively across attempts (initial dev limit ≤ 4 total slices on the 16k model) so Attempt 2 does not overflow the context window. All of these are initial dev-measured numbers and can differ in production.
+  - **The budget is per attempt, and `UsageLimits` counts cumulative usage.** Each attempt is a new `agent.run`, so `ToolBudgets` starts at zero. Measured in ECHO-156: (1) under **Pydantic AI 2.80's** accounting, `ToolBudgets`-refused calls and output tool calls count toward `UsageLimits.tool_calls_limit`, so `tool_calls_limit` (`16`) must sit well above `ToolBudgets.total` (`6`)—re-measure this headroom on any Pydantic AI upgrade; (2) `total_tokens_limit` counts cumulative tokens across every request in the attempt (50k–82k in real 6-field runs with a code-check retry), so `60,000` aborted valid runs and the initial starting value is `150,000`; (3) on a Research-again retry (`web_tools_enabled=True`), `read_page` is capped cumulatively across attempts (initial dev limit ≤ 4 total slices on the 16k model) so Attempt 2 does not overflow the context window. All of these are initial dev-measured numbers and can differ in production.
 
 ### Adding a field or an agent branch
 
@@ -1250,7 +1252,7 @@ What users and published tests report about the free options:
 | `ddgs` (`auto`, v9.16.1) | 20 | 11/20 (55%) | 8 | 0 | 578 | Opaque `DDGSException: No results found.`; individual `ddg`/`brave` backends failed 5/5; leaked 26 blocked URLs |
 | `open-webSearch` (`bing,ddg,brave`) | 4 | 0/4 (0%) | 0 | **4** | 0 | Returned `status: "ok", results: []` silently (Brave 429, Bing redirect limit, DDG script error); personal-use-only |
 
-**Decision:** Self-hosted **SearXNG** is chosen (ECHO-171, ECHO-172). Starting `agent-search` rate is **1 search / 2 s (~43k/day)** as an initial dev-network baseline; re-measure on the production network before the first fill.
+**Decision:** Self-hosted **SearXNG** is chosen. Starting `agent-search` rate is **1 search / 2 s (~43k/day)** as an initial dev-network baseline; re-measure on the production network before the first fill.
 
 ---
 
@@ -1409,15 +1411,15 @@ An agent branch run does the same per attempt. A writer attempt, with all its mo
 - **A writer attempt** takes the run's input, the critique and the previous attempt's conversation, and returns the draft and its own conversation. The last attempt returns no conversation, since no retry follows.
 - **A judge run** takes the run's input, the draft and its cited page texts, and returns the verdict. The cited page texts also sit in the conversation, so they cross twice per attempt, which keeps Pydantic AI's message types out of the workflow.
 
-The conversation and cited page texts are the largest payloads. Measured directly from Temporal Server in ECHO-156 (`history_size_bytes` on real 6-field work runs):
+The conversation and cited page texts are the largest payloads. Measured directly from Temporal Server in ECHO-156 (`history_size_bytes` across a small sample of **3 single-work end-to-end dev runs**: 1 one-attempt inline run on *Cowboy Bebop*, 1 two-attempt inline run on *Frieren*, and 1 two-attempt Redis-by-reference run on *Cowboy Bebop*—so the 38k-works and 100k/week projections below are order-of-magnitude extrapolations from that sample):
 
-| Payload Strategy | 1-Attempt Run | 2-Attempt Run | 38k Works (First Fill) | 7-Day Window @ 100k Runs/Wk |
+| Payload Strategy | 1-Attempt Run (n=1) | 2-Attempt Run (n=1) | 38k Works (Projected) | 7-Day Window @ 100k Runs/Wk (Projected) |
 |---|---:|---:|---:|---:|
 | Inline raw | 103.8 KiB | 290.7 KiB | ~7.5–10.3 GB | ~20–27 GB |
-| Inline + Python 3.14 stdlib `compression.zstd` `PayloadCodec` | 25.6 KiB (4.05×) | 65.8 KiB (4.42×) | ~1.7–2.3 GB | ~4.5–6.1 GB |
+| Inline + stdlib `compression.zstd` `PayloadCodec` *(requires Python 3.14+, which this repo and `agent_service` images target)* | 25.6 KiB (4.05×) | 65.8 KiB (4.42×) | ~1.7–2.3 GB | ~4.5–6.1 GB |
 | **Redis-by-reference (chosen)** | **~14–16 KiB** | **24.7 KiB (~10×)** | **~0.8–1.1 GB** | **~2.0–2.8 GB** |
 
-**Decision (ECHO-156 → ECHO-173):** `message_history_json` and `cited_page_texts` stay in **Redis DB 2 by reference** (per-run keys with 24 h TTL; 500 concurrent open runs use only ~40 MB of Redis RAM), keeping Temporal history at ~15–30 KiB/run (~10× smaller than inline raw) while leaving drafts, verdicts, and critiques human-readable in Temporal's Web UI without a Codec Server. Because production Redis runs `--maxmemory` with `allkeys-lru`, activities handle a missing key gracefully: `run_writer_attempt` falls back to a fresh retry prompt from durable `draft` + `critique` + page cache, and `run_judge` re-reads cited URLs from the page cache. *(If self-contained Temporal durability with zero Redis dependency is ever preferred, adding a `PayloadCodec` with Python 3.14 stdlib `compression.zstd` cuts inline history 4.4×.)*
+**Decision:** `message_history_json` and `cited_page_texts` stay in **Redis DB 2 by reference** (per-run keys with 24 h TTL; DB 2 is reserved for `agent_service` in `AGENTS.md`, while tests use DBs `16–31`; 500 concurrent open runs use only ~40 MB of Redis RAM), keeping Temporal history at ~15–30 KiB/run (~10× smaller than inline raw) while leaving drafts, verdicts, and critiques human-readable in Temporal's Web UI without a Codec Server. Because production Redis runs `--maxmemory` with `allkeys-lru`, activities handle a missing key gracefully: `run_writer_attempt` falls back to a fresh retry prompt from durable `draft` + `critique` + page cache, and `run_judge` re-reads cited URLs from the page cache. *(If self-contained Temporal durability with zero Redis dependency is ever preferred, adding a `PayloadCodec` with Python 3.14's stdlib `compression.zstd` cuts inline history 4.4×.)*
 
 Page reads are still capped, see [[#Tools]], since every page read fills the model's context.
 
