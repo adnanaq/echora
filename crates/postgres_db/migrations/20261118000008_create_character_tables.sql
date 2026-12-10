@@ -102,7 +102,7 @@ CREATE TABLE character_attribute (
   PRIMARY KEY (character_id, attribute_name)
 );
 
--- Character.spoiler_attributes: structured spoiler facts, such as a bounty or true identity.
+-- Structured spoiler facts for Character.spoiler_attributes, such as a bounty or true identity.
 CREATE TABLE character_spoiler_attribute (
   character_id   uuid NOT NULL REFERENCES character(id) ON DELETE CASCADE,
   spoiler_name   text NOT NULL,

@@ -63,6 +63,9 @@ CREATE TABLE feel_proposed_term_review (
   PRIMARY KEY (feel_type, proposed_term)
 );
 
+CREATE INDEX feel_proposed_term_review_approval_idx
+  ON feel_proposed_term_review(approval_request_id);
+
 CREATE TABLE anime_tag (
   anime_id  uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
   tag       text NOT NULL REFERENCES tag(name),

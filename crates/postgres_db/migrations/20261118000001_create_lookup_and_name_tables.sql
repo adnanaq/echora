@@ -94,8 +94,8 @@ CREATE TABLE demographic (name text PRIMARY KEY);
 CREATE TABLE content_warning (name text PRIMARY KEY);
 CREATE TABLE trait (name text PRIMARY KEY);
 
--- Feel term lists for atmosphere and mood. Unlike the names above, a row is never added by a save:
--- terms come from an approved proposed_atmosphere or proposed_mood item, or the exported list.
+-- Feel term lists for atmosphere and mood. Unlike the names above, a row is never added by a save.
+-- Terms come from an approved proposed_atmosphere or proposed_mood item, or from the exported list.
 CREATE TABLE atmosphere (name text PRIMARY KEY);
 CREATE TABLE mood (name text PRIMARY KEY);
 
