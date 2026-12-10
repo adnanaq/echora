@@ -1021,11 +1021,12 @@ What the agent fills is stored as **AI values**, shaped like corrections: one ro
 | `prompt_version` | The hash of the agent branch's prompt and criteria |
 | `written_at` | When it was written |
 | `approval_request_id` | The approval item, when a reviewer approved it as written; empty for a direct save |
+| `approval_kind` | Fixed `'ai_draft'`, paired with `approval_request_id` in a composite foreign key to `approval_request(id, kind)` so a value row can only reference an `ai_draft` item |
 
 Beside it:
 
 - **`anime_field_ai_value_source`** keeps one row per web page a value was written from: the pages the writer cited as its sources, never pages it opened without citing. The rows are written with the value, when it is saved directly or approved as written. Until then the sources sit in the `ai_draft` proposal, and a value a reviewer edited is saved as a correction, so its sources stay only there. (ECHO-160)
-- **`anime_field_ai_draft`** says which work and field each `ai_draft` approval item is about: its approval item, the work and the field. The item holds the drafts, verdicts, sources, status and the reviewer's reason, so the rows of one field are its review history. (ECHO-160)
+- **`anime_field_ai_draft`** says which work and field each `ai_draft` approval item is about: its approval item, a fixed `approval_kind = 'ai_draft'` column whose composite foreign key to `approval_request(id, kind)` ties the row to an `ai_draft` item, the work and the field. The item holds the drafts, verdicts, sources, status and the reviewer's reason, so the rows of one field are its review history. (ECHO-160)
 - **`anime_field_ai_value_attempt`** keeps the last attempt on a field that is still blank: when, and the work's status then (ECHO-160). It is written even when nothing was, and deleted in the transaction that gives the field a value, whether an AI value saved directly (ECHO-162) or approved (ECHO-167), or a correction (ECHO-132).
 
 Each table holds one fact, in fifth normal form, with no column that is empty for most rows:

@@ -1811,7 +1811,7 @@ CREATE TABLE approval_request (  -- (P-ECHO-15)
   decided_at        timestamptz,
   decision_message  text,
   decision          bytea,                     -- the answer given, kept as history
-  CONSTRAINT approval_request_id_kind_key UNIQUE (id, kind)
+  UNIQUE (id, kind)
 );
 
 CREATE INDEX approval_request_open_idx ON approval_request(created_at) WHERE status = 'open';  -- (P-ECHO-15)
@@ -1897,7 +1897,7 @@ CREATE TABLE anime_field_ai_value (  -- (ECHO-160)
   model_name           text NOT NULL CHECK (model_name <> ''),          -- repository, revision and quantization
   prompt_version       text NOT NULL CHECK (prompt_version <> ''),      -- hash of the agent branch's prompt and criteria
   approval_request_id  bigint,                 -- empty for a direct save
-  approval_kind        text NOT NULL DEFAULT 'ai_draft' CHECK (approval_kind = 'ai_draft'),
+  approval_kind        text NOT NULL DEFAULT 'ai_draft' CHECK (approval_kind = 'ai_draft'),  -- fixes the FK to ai_draft items only
   written_at           timestamptz NOT NULL DEFAULT now(),
   UNIQUE (anime_id, field_name),
   FOREIGN KEY (approval_request_id, approval_kind)
@@ -1919,7 +1919,7 @@ CREATE TABLE anime_field_ai_value_source (  -- (ECHO-160)
 -- so the rows of one field are its review history. (ECHO-160)
 CREATE TABLE anime_field_ai_draft (  -- (ECHO-160)
   approval_request_id  bigint PRIMARY KEY,
-  approval_kind        text NOT NULL DEFAULT 'ai_draft' CHECK (approval_kind = 'ai_draft'),
+  approval_kind        text NOT NULL DEFAULT 'ai_draft' CHECK (approval_kind = 'ai_draft'),  -- fixes the FK to ai_draft items only
   anime_id             uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
   field_name           text NOT NULL CHECK (field_name <> ''),
   FOREIGN KEY (approval_request_id, approval_kind)
