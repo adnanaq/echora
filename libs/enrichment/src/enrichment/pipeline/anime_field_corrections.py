@@ -45,7 +45,7 @@ _MESSAGE_TYPES_BY_FULL_NAME: dict[str, type[Message]] = {
     if (descriptor := message_cls.DESCRIPTOR) is not None
 }
 
-_PROTECTED_FIELD_PATHS: frozenset[str] = frozenset(
+_PROTECTED_FIELD_NAMES: frozenset[str] = frozenset(
     {"id", "anime_id", "entity_type", "roles", "anime_ids"}
 )
 
@@ -130,7 +130,7 @@ def _resolve_enum_number(
 
 def _assign_leaf_field(
     target_message: Message,
-    field_path: str,
+    field_name: str,
     leaf_name: str,
     value: Any,
 ) -> None:
@@ -138,23 +138,23 @@ def _assign_leaf_field(
 
     Args:
         target_message: Protobuf message owning the leaf field.
-        field_path: Full dotted path used in warning logs.
+        field_name: Full dotted field name used in warning logs.
         leaf_name: Name of the leaf field on ``target_message``.
         value: Unpacked correction value.
     """
     message_descriptor = cast(Descriptor, target_message.DESCRIPTOR)
     field_descriptor = message_descriptor.fields_by_name.get(leaf_name)
     if field_descriptor is None:
-        logger.warning(f"Ignoring unknown correction path {field_path!r}")
+        logger.warning(f"Ignoring unknown correction field {field_name!r}")
         return
     if field_descriptor.is_repeated:
-        logger.warning(f"Ignoring correction for repeated or map field {field_path!r}")
+        logger.warning(f"Ignoring correction for repeated or map field {field_name!r}")
         return
     if field_descriptor.type == FieldDescriptor.TYPE_ENUM:
         enum_number = _resolve_enum_number(field_descriptor, value)
         if enum_number is None:
             logger.warning(
-                "Ignoring invalid enum correction %r for path %r", value, field_path
+                f"Ignoring invalid enum correction {value!r} for field {field_name!r}"
             )
             return
         setattr(target_message, leaf_name, enum_number)
@@ -166,9 +166,8 @@ def _assign_leaf_field(
             or value.DESCRIPTOR.full_name != expected_name
         ):
             logger.warning(
-                "Ignoring mismatched message correction for path %r (expected %s)",
-                field_path,
-                expected_name,
+                f"Ignoring mismatched message correction for field {field_name!r} "
+                f"(expected {expected_name})"
             )
             return
         getattr(target_message, leaf_name).CopyFrom(value)
@@ -177,16 +176,16 @@ def _assign_leaf_field(
         setattr(target_message, leaf_name, value)
     except TypeError, ValueError:
         logger.warning(
-            "Ignoring mismatched scalar correction %r for path %r", value, field_path
+            f"Ignoring mismatched scalar correction {value!r} for field {field_name!r}"
         )
 
 
 def _apply_single_correction(
     target_message: Message,
-    field_path: str,
+    field_name: str,
     value: Any,
 ) -> None:
-    """Apply one unpacked field correction onto ``target_message`` at ``field_path``.
+    """Apply one unpacked field correction onto ``target_message`` at ``field_name``.
 
     Supports singular scalar, enum, and message leaves as well as single-key
     updates on ``map<string, string>`` fields (such as ``titles.en`` or
@@ -194,14 +193,15 @@ def _apply_single_correction(
 
     Args:
         target_message: Target protobuf message mutated in place.
-        field_path: Dotted field path on the message (e.g. ``'episode_count'``).
+        field_name: Field name on the message, dotted for a nested field
+            (e.g. ``'episode_count'`` or ``'broadcast.jp_time'``).
         value: Unpacked correction value.
     """
-    segments = [segment for segment in field_path.split(".") if segment]
+    segments = [segment for segment in field_name.split(".") if segment]
     if not segments:
         return
-    if segments[0] in _PROTECTED_FIELD_PATHS:
-        logger.warning(f"Refusing correction for protected field path {field_path!r}")
+    if segments[0] in _PROTECTED_FIELD_NAMES:
+        logger.warning(f"Refusing correction for protected field {field_name!r}")
         return
 
     current_message: Message = target_message
@@ -209,14 +209,13 @@ def _apply_single_correction(
         current_descriptor = cast(Descriptor, current_message.DESCRIPTOR)
         field_descriptor = current_descriptor.fields_by_name.get(segment)
         if field_descriptor is None:
-            logger.warning(f"Ignoring unknown correction path {field_path!r}")
+            logger.warning(f"Ignoring unknown correction field {field_name!r}")
             return
         if _is_string_map_field(field_descriptor) and index == len(segments) - 2:
             if not isinstance(value, str):
                 logger.warning(
-                    "Ignoring non-string value %r for string map path %r",
-                    value,
-                    field_path,
+                    f"Ignoring non-string value {value!r} for string map field "
+                    f"{field_name!r}"
                 )
                 return
             getattr(current_message, segment)[segments[-1]] = value
@@ -226,14 +225,13 @@ def _apply_single_correction(
             or field_descriptor.is_repeated
         ):
             logger.warning(
-                "Ignoring correction traversing non-message segment %r in %r",
-                segment,
-                field_path,
+                f"Ignoring correction traversing non-message segment {segment!r} "
+                f"in {field_name!r}"
             )
             return
         current_message = getattr(current_message, segment)
 
-    _assign_leaf_field(current_message, field_path, segments[-1], value)
+    _assign_leaf_field(current_message, field_name, segments[-1], value)
 
 
 def apply_field_corrections(
@@ -258,9 +256,9 @@ def apply_field_corrections(
         ),
     )
     for correction in ordered_corrections:
-        if not correction.field_path or not correction.HasField("value"):
+        if not correction.field_name or not correction.HasField("value"):
             continue
         unpacked = _unpack_any_value(correction.value)
         if unpacked is None:
             continue
-        _apply_single_correction(target_message, correction.field_path, unpacked)
+        _apply_single_correction(target_message, correction.field_name, unpacked)

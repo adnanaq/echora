@@ -164,11 +164,11 @@ def test_merge_episode_with_mal_and_kitsu_pages_and_corrections() -> None:
         ],
         corrections=[
             FieldCorrection(
-                field_path="title",
+                field_name="title",
                 value=_pack_string("Corrected Episode Title"),
             ),
             FieldCorrection(
-                field_path="is_filler",
+                field_name="is_filler",
                 value=_pack_bool(True),
             ),
         ],

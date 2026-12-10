@@ -524,7 +524,7 @@ async fn load_and_save_anime_enforce_versions_hashes_visibility_and_outbox() -> 
     .await?;
 
     sqlx::query!(
-        "INSERT INTO anime_field_correction (anime_id, field_path, value_message, value, approved_by)
+        "INSERT INTO anime_field_correction (anime_id, field_name, value_message, value, approved_by)
          VALUES ($1, 'episode_count', 'type.googleapis.com/google.protobuf.Int32Value', $2, 'reviewer')",
         anime_id,
         &b"\x08\x4a"[..],
@@ -545,7 +545,7 @@ async fn load_and_save_anime_enforce_versions_hashes_visibility_and_outbox() -> 
         partial_address
     );
     assert_eq!(loaded_anime.corrections.len(), 1);
-    assert_eq!(loaded_anime.corrections[0].field_path, "episode_count");
+    assert_eq!(loaded_anime.corrections[0].field_name, "episode_count");
 
     let first_input = SaveAnimeInput {
         anime_id,

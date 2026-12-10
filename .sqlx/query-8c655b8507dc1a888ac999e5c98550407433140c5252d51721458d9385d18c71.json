@@ -1,11 +1,11 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT\n            field_path,\n            value_message,\n            value,\n            approved_by,\n            approved_at\n        FROM episode_field_correction\n        WHERE episode_id = $1\n        ORDER BY field_path\n        ",
+  "query": "\n        SELECT field_name, value_message, value, approved_by, approved_at\n        FROM character_field_correction\n        WHERE character_id = $1\n        ORDER BY field_name\n        ",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "field_path",
+        "name": "field_name",
         "type_info": "Text"
       },
       {
@@ -42,5 +42,5 @@
       false
     ]
   },
-  "hash": "0d190592018b4ca6b16f85b3ec23c66833f1e70f078bf78385439afaf3e69057"
+  "hash": "8c655b8507dc1a888ac999e5c98550407433140c5252d51721458d9385d18c71"
 }

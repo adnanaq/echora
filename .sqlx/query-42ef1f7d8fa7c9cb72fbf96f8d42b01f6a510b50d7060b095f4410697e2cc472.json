@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO anime_field_correction (anime_id, field_name, value_message, value, approved_by)\n             VALUES ($1, 'episode_count', 'google.protobuf.Int32Value', $2, 'admin')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "42ef1f7d8fa7c9cb72fbf96f8d42b01f6a510b50d7060b095f4410697e2cc472"
+}

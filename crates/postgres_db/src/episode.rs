@@ -358,14 +358,14 @@ async fn load_episode_corrections(
     let rows = sqlx::query!(
         r#"
         SELECT
-            field_path,
+            field_name,
             value_message,
             value,
             approved_by,
             approved_at
         FROM episode_field_correction
         WHERE episode_id = $1
-        ORDER BY field_path
+        ORDER BY field_name
         "#,
         episode_id
     )
@@ -375,7 +375,7 @@ async fn load_episode_corrections(
     Ok(rows
         .into_iter()
         .map(|row| FieldCorrectionRecord {
-            field_path: row.field_path,
+            field_name: row.field_name,
             value_message: row.value_message,
             value: row.value,
             approved_by: row.approved_by,
@@ -2063,7 +2063,7 @@ mod tests {
         .unwrap();
 
         sqlx::query!(
-            "INSERT INTO episode_field_correction (episode_id, field_path, value_message, value, approved_by)
+            "INSERT INTO episode_field_correction (episode_id, field_name, value_message, value, approved_by)
              VALUES ($1, 'title', 'google.protobuf.StringValue', $2, 'mod_1')",
             episode_id,
             b"\x0a\x0eAsteroid Blues" as &[u8],
@@ -2081,7 +2081,7 @@ mod tests {
         assert_eq!(loaded.list_entries.len(), 1);
         assert_eq!(loaded.list_entries[0].provider, Provider::Mal);
         assert_eq!(loaded.corrections.len(), 1);
-        assert_eq!(loaded.corrections[0].field_path, "title");
+        assert_eq!(loaded.corrections[0].field_name, "title");
     }
 
     #[sqlx::test]

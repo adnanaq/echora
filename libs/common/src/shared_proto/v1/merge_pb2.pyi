@@ -56,16 +56,16 @@ class StoredPage(_message.Message):
     def __init__(self, page_key: _Optional[_Union[PageKey, _Mapping]] = ..., fetched_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., is_dead: _Optional[bool] = ..., responses: _Optional[_Iterable[_Union[PageResponse, _Mapping]]] = ..., is_not_found: _Optional[bool] = ...) -> None: ...
 
 class FieldCorrection(_message.Message):
-    __slots__ = ("field_path", "value", "approved_by", "approved_at")
-    FIELD_PATH_FIELD_NUMBER: _ClassVar[int]
+    __slots__ = ("field_name", "value", "approved_by", "approved_at")
+    FIELD_NAME_FIELD_NUMBER: _ClassVar[int]
     VALUE_FIELD_NUMBER: _ClassVar[int]
     APPROVED_BY_FIELD_NUMBER: _ClassVar[int]
     APPROVED_AT_FIELD_NUMBER: _ClassVar[int]
-    field_path: str
+    field_name: str
     value: _any_pb2.Any
     approved_by: str
     approved_at: _timestamp_pb2.Timestamp
-    def __init__(self, field_path: _Optional[str] = ..., value: _Optional[_Union[_any_pb2.Any, _Mapping]] = ..., approved_by: _Optional[str] = ..., approved_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    def __init__(self, field_name: _Optional[str] = ..., value: _Optional[_Union[_any_pb2.Any, _Mapping]] = ..., approved_by: _Optional[str] = ..., approved_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class GeneratedText(_message.Message):
     __slots__ = ("field_path", "text", "written_at")

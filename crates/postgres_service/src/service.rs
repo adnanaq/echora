@@ -878,7 +878,7 @@ fn to_proto_corrections(corrections: Vec<FieldCorrectionRecord>) -> Vec<ProtoFie
     corrections
         .into_iter()
         .map(|corr| ProtoFieldCorrection {
-            field_path: corr.field_path,
+            field_name: corr.field_name,
             value: Some(prost_types::Any {
                 type_url: corr.value_message,
                 value: corr.value,
@@ -1199,7 +1199,7 @@ mod tests {
 
     async fn insert_correction(pool: &PgPool, table: &str, owner_column: &str, owner_id: Uuid) {
         sqlx::query(&format!(
-            "INSERT INTO {table} ({owner_column}, field_path, value_message, value, approved_by)
+            "INSERT INTO {table} ({owner_column}, field_name, value_message, value, approved_by)
              VALUES ($1, 'title', 'google.protobuf.StringValue', $2, 'reviewer')"
         ))
         .bind(owner_id)
@@ -1412,7 +1412,7 @@ mod tests {
                 address: "5".to_owned(),
             }]
         );
-        assert_eq!(loaded_anime.corrections[0].field_path, "title");
+        assert_eq!(loaded_anime.corrections[0].field_name, "title");
         assert_eq!(
             loaded_anime.known_episodes,
             vec![build_listed_episode(episode_id)]
@@ -1463,7 +1463,7 @@ mod tests {
         assert_eq!(loaded_episode.anime_id, anime_id.to_string());
         assert_eq!(loaded_episode.version, 2);
         assert_eq!(loaded_episode.pages.len(), 1);
-        assert_eq!(loaded_episode.corrections[0].field_path, "title");
+        assert_eq!(loaded_episode.corrections[0].field_name, "title");
         assert_eq!(
             loaded_episode.list_entries,
             build_listed_episode(episode_id).list_entries
@@ -1579,7 +1579,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![Some("40")]
         );
-        assert_eq!(loaded_character.corrections[0].field_path, "title");
+        assert_eq!(loaded_character.corrections[0].field_name, "title");
     }
 
     #[sqlx::test(migrations = "../postgres_db/migrations")]

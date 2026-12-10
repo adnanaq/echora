@@ -129,13 +129,13 @@ CREATE INDEX character_mangaography_source_material_idx
 CREATE TABLE character_field_correction (
   id                   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   character_id         uuid NOT NULL REFERENCES character(id) ON DELETE CASCADE,
-  field_path           text NOT NULL,
+  field_name           text NOT NULL,
   value_message        text NOT NULL,
   value                bytea NOT NULL,
   approval_request_id  bigint REFERENCES approval_request(id) ON DELETE SET NULL,
   approved_by          text NOT NULL,
   approved_at          timestamptz NOT NULL DEFAULT now(),
-  UNIQUE (character_id, field_path)
+  UNIQUE (character_id, field_name)
 );
 
 CREATE INDEX character_field_correction_approval_idx

@@ -71,8 +71,8 @@ pub struct LoadedSourcePage {
 /// Approved per-field override returned by [`load_anime`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldCorrectionRecord {
-    /// Dot-separated field path on `Anime` (for example `"episode_count"`).
-    pub field_path: String,
+    /// Dot-separated field name on the entity (for example `"episode_count"` or `"broadcast.jp_time"`).
+    pub field_name: String,
     /// Protobuf message type name stored in `google.protobuf.Any.type_url`.
     pub value_message: String,
     /// Serialized protobuf value bytes.
@@ -377,10 +377,10 @@ async fn load_anime_corrections(
 ) -> Result<Vec<FieldCorrectionRecord>, Error> {
     let correction_rows = sqlx::query!(
         r#"
-        SELECT field_path, value_message, value, approved_by, approved_at
+        SELECT field_name, value_message, value, approved_by, approved_at
         FROM anime_field_correction
         WHERE anime_id = $1
-        ORDER BY field_path
+        ORDER BY field_name
         "#,
         anime_id
     )
@@ -390,7 +390,7 @@ async fn load_anime_corrections(
     Ok(correction_rows
         .into_iter()
         .map(|row| FieldCorrectionRecord {
-            field_path: row.field_path,
+            field_name: row.field_name,
             value_message: row.value_message,
             value: row.value,
             approved_by: row.approved_by,
@@ -1189,7 +1189,7 @@ mod tests {
         .unwrap();
 
         sqlx::query!(
-            "INSERT INTO anime_field_correction (anime_id, field_path, value_message, value, approved_by)
+            "INSERT INTO anime_field_correction (anime_id, field_name, value_message, value, approved_by)
              VALUES ($1, 'episode_count', 'google.protobuf.Int32Value', $2, 'admin')",
             anime_id,
             b"\x08\x4a".as_slice(),
@@ -1206,7 +1206,7 @@ mod tests {
         assert_eq!(loaded.source_pages[0].responses[1].request_name, "zeta");
         assert_eq!(loaded.partial_source_pages.len(), 1);
         assert_eq!(loaded.corrections.len(), 1);
-        assert_eq!(loaded.corrections[0].field_path, "episode_count");
+        assert_eq!(loaded.corrections[0].field_name, "episode_count");
 
         let conflict = save_anime(&pool, &sample_save_input(anime_id, 99)).await;
         assert!(matches!(conflict, Err(e) if e.is_version_conflict()));

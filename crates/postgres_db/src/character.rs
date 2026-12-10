@@ -287,10 +287,10 @@ async fn load_character_corrections(
 ) -> Result<Vec<FieldCorrectionRecord>, Error> {
     let rows = sqlx::query!(
         r#"
-        SELECT field_path, value_message, value, approved_by, approved_at
+        SELECT field_name, value_message, value, approved_by, approved_at
         FROM character_field_correction
         WHERE character_id = $1
-        ORDER BY field_path
+        ORDER BY field_name
         "#,
         character_id
     )
@@ -300,7 +300,7 @@ async fn load_character_corrections(
     Ok(rows
         .into_iter()
         .map(|row| FieldCorrectionRecord {
-            field_path: row.field_path,
+            field_name: row.field_name,
             value_message: row.value_message,
             value: row.value,
             approved_by: row.approved_by,

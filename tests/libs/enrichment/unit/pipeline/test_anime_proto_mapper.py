@@ -257,35 +257,35 @@ def test_apply_field_corrections_handles_nested_enum_message_and_invalid_paths()
         anime,
         [
             FieldCorrection(
-                field_path="", value=_pack(wrappers_pb2.StringValue(value="x"))
+                field_name="", value=_pack(wrappers_pb2.StringValue(value="x"))
             ),
-            FieldCorrection(field_path="title"),
+            FieldCorrection(field_name="title"),
             FieldCorrection(
-                field_path="title",
+                field_name="title",
                 value=_pack(duration_pb2.Duration(seconds=10)),
             ),
             FieldCorrection(
-                field_path=".",
+                field_name=".",
                 value=_pack(wrappers_pb2.StringValue(value="ignored")),
             ),
             FieldCorrection(
-                field_path="missing_nested.field",
+                field_name="missing_nested.field",
                 value=_pack(wrappers_pb2.StringValue(value="ignored")),
             ),
             FieldCorrection(
-                field_path="unknown_leaf",
+                field_name="unknown_leaf",
                 value=_pack(wrappers_pb2.StringValue(value="ignored")),
             ),
             FieldCorrection(
-                field_path="status",
+                field_name="status",
                 value=_pack(wrappers_pb2.StringValue(value="finished")),
             ),
             FieldCorrection(
-                field_path="broadcast.jp_time",
+                field_name="broadcast.jp_time",
                 value=_pack(wrappers_pb2.StringValue(value="22:30:00")),
             ),
             FieldCorrection(
-                field_path="hiatus",
+                field_name="hiatus",
                 value=_pack(anime_pb2.AnimeHiatus(reason="Special broadcast")),
             ),
         ],
@@ -310,8 +310,8 @@ def test_apply_field_corrections_accepts_bare_type_url_without_prefix() -> None:
     apply_field_corrections(
         anime,
         [
-            FieldCorrection(field_path="title", value=raw_string_any),
-            FieldCorrection(field_path="hiatus", value=raw_hiatus_any),
+            FieldCorrection(field_name="title", value=raw_string_any),
+            FieldCorrection(field_name="hiatus", value=raw_hiatus_any),
         ],
     )
 
@@ -405,51 +405,51 @@ def test_apply_field_corrections_guards_invalid_paths_types_and_protected_fields
         anime,
         [
             FieldCorrection(
-                field_path="title.child",
+                field_name="title.child",
                 value=_pack(wrappers_pb2.StringValue(value="x")),
             ),
             FieldCorrection(
-                field_path="opening_themes.title",
+                field_name="opening_themes.title",
                 value=_pack(wrappers_pb2.StringValue(value="x")),
             ),
             FieldCorrection(
-                field_path="related_anime.SEQUEL",
+                field_name="related_anime.SEQUEL",
                 value=_pack(wrappers_pb2.StringValue(value="x")),
             ),
             FieldCorrection(
-                field_path="episode_count",
+                field_name="episode_count",
                 value=_pack(wrappers_pb2.StringValue(value="not-int")),
             ),
             FieldCorrection(
-                field_path="genres",
+                field_name="genres",
                 value=_pack(wrappers_pb2.StringValue(value="Comedy")),
             ),
             FieldCorrection(
-                field_path="hiatus",
+                field_name="hiatus",
                 value=_pack(wrappers_pb2.StringValue(value="bad-msg")),
             ),
             FieldCorrection(
-                field_path="title",
+                field_name="title",
                 value=_pack(anime_pb2.AnimeHiatus(reason="wrong-type")),
             ),
             FieldCorrection(
-                field_path="status",
+                field_name="status",
                 value=_pack(wrappers_pb2.StringValue(value="NOT_A_STATUS")),
             ),
             FieldCorrection(
-                field_path="id",
+                field_name="id",
                 value=_pack(wrappers_pb2.StringValue(value="hijacked")),
             ),
             FieldCorrection(
-                field_path="entity_type",
+                field_name="entity_type",
                 value=_pack(wrappers_pb2.StringValue(value="CHARACTER")),
             ),
             FieldCorrection(
-                field_path="titles.en",
+                field_name="titles.en",
                 value=_pack(wrappers_pb2.StringValue(value="English Title")),
             ),
             FieldCorrection(
-                field_path="titles.ja",
+                field_name="titles.ja",
                 value=_pack(wrappers_pb2.Int32Value(value=123)),
             ),
         ],
@@ -467,19 +467,19 @@ def test_apply_field_corrections_guards_invalid_paths_types_and_protected_fields
         episode,
         [
             FieldCorrection(
-                field_path="id",
+                field_name="id",
                 value=_pack(wrappers_pb2.StringValue(value="hijacked-ep")),
             ),
             FieldCorrection(
-                field_path="anime_id",
+                field_name="anime_id",
                 value=_pack(wrappers_pb2.StringValue(value="hijacked-anime")),
             ),
             FieldCorrection(
-                field_path="entity_type",
+                field_name="entity_type",
                 value=_pack(wrappers_pb2.StringValue(value="ANIME")),
             ),
             FieldCorrection(
-                field_path="streaming.crunchyroll",
+                field_name="streaming.crunchyroll",
                 value=_pack(wrappers_pb2.StringValue(value="https://cr.example/1")),
             ),
         ],
@@ -493,27 +493,27 @@ def test_apply_field_corrections_guards_invalid_paths_types_and_protected_fields
         character,
         [
             FieldCorrection(
-                field_path="id",
+                field_name="id",
                 value=_pack(wrappers_pb2.StringValue(value="hijacked-char")),
             ),
             FieldCorrection(
-                field_path="entity_type",
+                field_name="entity_type",
                 value=_pack(wrappers_pb2.StringValue(value="ANIME")),
             ),
             FieldCorrection(
-                field_path="roles",
+                field_name="roles",
                 value=_pack(wrappers_pb2.StringValue(value="BACKGROUND")),
             ),
             FieldCorrection(
-                field_path="anime_ids",
+                field_name="anime_ids",
                 value=_pack(wrappers_pb2.StringValue(value="other")),
             ),
             FieldCorrection(
-                field_path="attributes.age",
+                field_name="attributes.age",
                 value=_pack(wrappers_pb2.StringValue(value="19")),
             ),
             FieldCorrection(
-                field_path="spoilers.description",
+                field_name="spoilers.description",
                 value=_pack(wrappers_pb2.StringValue(value="Awakened form")),
             ),
         ],
@@ -533,12 +533,12 @@ def test_apply_field_corrections_newest_approved_at_wins_regardless_of_input_ord
 
     anime = build_anime_proto({"id": "work-order", "title": "Initial"})
     newer = FieldCorrection(
-        field_path="title",
+        field_name="title",
         value=_pack(wrappers_pb2.StringValue(value="Newer Title")),
         approved_at=Timestamp(seconds=200, nanos=0),
     )
     older = FieldCorrection(
-        field_path="title",
+        field_name="title",
         value=_pack(wrappers_pb2.StringValue(value="Older Title")),
         approved_at=Timestamp(seconds=100, nanos=0),
     )
@@ -565,15 +565,15 @@ def test_apply_field_corrections_enum_numeric_bool_and_float_values() -> None:
         anime,
         [
             FieldCorrection(
-                field_path="status",
+                field_name="status",
                 value=_pack(wrappers_pb2.BoolValue(value=True)),
             ),
             FieldCorrection(
-                field_path="status",
+                field_name="status",
                 value=_pack(wrappers_pb2.Int32Value(value=9999)),
             ),
             FieldCorrection(
-                field_path="status",
+                field_name="status",
                 value=_pack(wrappers_pb2.FloatValue(value=1.5)),
             ),
         ],
@@ -584,7 +584,7 @@ def test_apply_field_corrections_enum_numeric_bool_and_float_values() -> None:
         anime,
         [
             FieldCorrection(
-                field_path="status",
+                field_name="status",
                 value=_pack(
                     wrappers_pb2.Int32Value(value=anime_pb2.ANIME_STATUS_FINISHED)
                 ),
