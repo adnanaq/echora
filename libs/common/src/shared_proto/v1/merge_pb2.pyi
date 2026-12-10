@@ -77,6 +77,12 @@ class GeneratedText(_message.Message):
     written_at: _timestamp_pb2.Timestamp
     def __init__(self, field_path: _Optional[str] = ..., text: _Optional[str] = ..., written_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
+class StringList(_message.Message):
+    __slots__ = ("values",)
+    VALUES_FIELD_NUMBER: _ClassVar[int]
+    values: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, values: _Optional[_Iterable[str]] = ...) -> None: ...
+
 class RelationClaim(_message.Message):
     __slots__ = ("provider", "relation_type", "target_page")
     PROVIDER_FIELD_NUMBER: _ClassVar[int]

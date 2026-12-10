@@ -49,7 +49,8 @@ CREATE TABLE approval_request (
   decided_by       text,
   decided_at       timestamptz,
   decision_message text,
-  decision         bytea
+  decision         bytea,
+  UNIQUE (id, kind)
 );
 
 CREATE INDEX approval_request_open_idx

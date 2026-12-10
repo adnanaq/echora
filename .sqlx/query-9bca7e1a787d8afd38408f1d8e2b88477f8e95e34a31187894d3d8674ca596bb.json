@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT EXISTS(\n             SELECT 1 FROM approval_request\n             WHERE kind = $1\n               AND status = 'open'\n               AND proposal_message = 'shared_proto.v1.PageKey'\n               AND proposal = $2\n         )",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "exists",
+        "type_info": "Bool"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Bytea"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "9bca7e1a787d8afd38408f1d8e2b88477f8e95e34a31187894d3d8674ca596bb"
+}

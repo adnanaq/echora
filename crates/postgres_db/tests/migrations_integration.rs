@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 use std::env;
 
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
-use echora_domain::{EntityType, PageKey, Provider};
+use echora_domain::{ApprovalKind, EntityType, PageKey, Provider};
+use echora_protos::shared_proto::v1::StringList;
 use postgres_db::{
     ANIME_HASH_FORMAT, AnimeBroadcastInput, AnimeCompanyInput, AnimeContextualRankInput,
     AnimeDetailsInput, AnimeExternalSourceInput, AnimeHiatusInput, AnimeImageInput,
@@ -15,6 +16,7 @@ use postgres_db::{
     PageResponse, PageSource, SaveAnimeInput, SourceMaterialXrefInput, connect_pool,
     link_anime_source_page, load_anime, record_page_observation, run_migrations, save_anime,
 };
+use prost::Message as _;
 use url::Url;
 use uuid::Uuid;
 
@@ -54,11 +56,13 @@ async fn lookup_and_name_tables_migrate_and_seed_expected_rows() -> Result<(), E
             .collect();
     assert_eq!(stored_entity_types, BTreeSet::from(EntityType::ALL));
 
-    let has_dead_page =
-        sqlx::query_scalar!("SELECT EXISTS(SELECT 1 FROM approval_kind WHERE value = 'dead_page')")
-            .fetch_one(&pool)
-            .await?;
-    assert_eq!(has_dead_page, Some(true));
+    let stored_approval_kinds: BTreeSet<ApprovalKind> =
+        sqlx::query_scalar("SELECT value FROM approval_kind")
+            .fetch_all(&pool)
+            .await?
+            .into_iter()
+            .collect();
+    assert_eq!(stored_approval_kinds, BTreeSet::from(ApprovalKind::ALL));
 
     let graph_edge_count = sqlx::query_scalar!("SELECT COUNT(*) FROM graph_edge_type")
         .fetch_one(&pool)
@@ -2184,5 +2188,852 @@ async fn feel_tables_enforce_foreign_keys_and_cascade_deletes(
     .await?;
     assert_eq!(remaining_review_rows, 0);
 
+    Ok(())
+}
+
+struct EntityAiTables {
+    entity_table: &'static str,
+    entity_id_column: &'static str,
+    value_table: &'static str,
+    source_table: &'static str,
+    draft_table: &'static str,
+    attempt_table: &'static str,
+    value_approval_index: &'static str,
+    draft_field_index: &'static str,
+}
+
+impl EntityAiTables {
+    fn build_insert_value_sql(&self) -> String {
+        format!(
+            "INSERT INTO {} ({}, field_name, value_message, value, model_name, prompt_version, approval_request_id)
+             VALUES ($1, $2, $3, $4, 'qwen/test-v1', 'sha256:v1', $5)
+             RETURNING id",
+            self.value_table, self.entity_id_column
+        )
+    }
+
+    fn build_insert_source_sql(&self) -> String {
+        format!(
+            "INSERT INTO {} (ai_value_id, url) VALUES ($1, $2)",
+            self.source_table
+        )
+    }
+
+    fn build_insert_draft_sql(&self) -> String {
+        format!(
+            "INSERT INTO {} (approval_request_id, {}, field_name) VALUES ($1, $2, $3)",
+            self.draft_table, self.entity_id_column
+        )
+    }
+
+    fn build_insert_attempt_sql(&self) -> String {
+        format!(
+            "INSERT INTO {} ({}, field_name, attempted_at, anime_status_at_attempt)
+             VALUES ($1, $2, $3, $4)",
+            self.attempt_table, self.entity_id_column
+        )
+    }
+}
+
+const ANIME_AI_TABLES: EntityAiTables = EntityAiTables {
+    entity_table: "anime",
+    entity_id_column: "anime_id",
+    value_table: "anime_field_ai_value",
+    source_table: "anime_field_ai_value_source",
+    draft_table: "anime_field_ai_draft",
+    attempt_table: "anime_field_ai_value_attempt",
+    value_approval_index: "anime_field_ai_value_approval_idx",
+    draft_field_index: "anime_field_ai_draft_field_idx",
+};
+
+const EPISODE_AI_TABLES: EntityAiTables = EntityAiTables {
+    entity_table: "episode",
+    entity_id_column: "episode_id",
+    value_table: "episode_field_ai_value",
+    source_table: "episode_field_ai_value_source",
+    draft_table: "episode_field_ai_draft",
+    attempt_table: "episode_field_ai_value_attempt",
+    value_approval_index: "episode_field_ai_value_approval_idx",
+    draft_field_index: "episode_field_ai_draft_field_idx",
+};
+
+const CHARACTER_AI_TABLES: EntityAiTables = EntityAiTables {
+    entity_table: "character",
+    entity_id_column: "character_id",
+    value_table: "character_field_ai_value",
+    source_table: "character_field_ai_value_source",
+    draft_table: "character_field_ai_draft",
+    attempt_table: "character_field_ai_value_attempt",
+    value_approval_index: "character_field_ai_value_approval_idx",
+    draft_field_index: "character_field_ai_draft_field_idx",
+};
+
+fn assert_foreign_key_violation<T>(query_result: Result<T, sqlx::Error>, context: &str) {
+    match query_result {
+        Ok(_) => panic!("{context}: expected foreign key violation, got Ok"),
+        Err(sqlx_error) => {
+            let db_error = Error::from(sqlx_error);
+            assert!(
+                db_error.is_foreign_key_violation(),
+                "{context}: expected foreign key violation, got {db_error}"
+            );
+        }
+    }
+}
+
+fn assert_unique_violation<T>(query_result: Result<T, sqlx::Error>, context: &str) {
+    match query_result {
+        Ok(_) => panic!("{context}: expected unique violation, got Ok"),
+        Err(sqlx_error) => {
+            let db_error = Error::from(sqlx_error);
+            assert!(
+                db_error.is_unique_violation(),
+                "{context}: expected unique violation, got {db_error}"
+            );
+        }
+    }
+}
+
+fn assert_check_violation<T>(query_result: Result<T, sqlx::Error>, context: &str) {
+    match query_result {
+        Ok(_) => panic!("{context}: expected check violation, got Ok"),
+        Err(sqlx::Error::Database(db_error)) => {
+            assert!(
+                db_error.is_check_violation(),
+                "{context}: expected check violation, got {db_error}"
+            );
+        }
+        Err(other_error) => {
+            panic!("{context}: expected check violation, got {other_error}");
+        }
+    }
+}
+
+async fn insert_test_approval_request(
+    pool: &sqlx::PgPool,
+    kind: ApprovalKind,
+) -> Result<i64, Error> {
+    let approval_request_id: i64 = sqlx::query_scalar(
+        "INSERT INTO approval_request (kind, proposal_message, proposal, created_by)
+         VALUES ($1, 'shared_proto.v1.AiDraftProposal', '\\x00'::bytea, 'agent_service')
+         RETURNING id",
+    )
+    .bind(kind.as_str())
+    .fetch_one(pool)
+    .await?;
+    Ok(approval_request_id)
+}
+
+async fn assert_index_exists(
+    pool: &sqlx::PgPool,
+    table_name: &str,
+    index_name: &str,
+) -> Result<(), Error> {
+    let has_index: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM pg_indexes
+             WHERE schemaname = 'public'
+               AND tablename = $1
+               AND indexname = $2
+         )",
+    )
+    .bind(table_name)
+    .bind(index_name)
+    .fetch_one(pool)
+    .await?;
+    assert!(
+        has_index,
+        "expected index {index_name} on table {table_name}"
+    );
+    Ok(())
+}
+
+async fn assert_entity_ai_foreign_keys(
+    pool: &sqlx::PgPool,
+    tables: &EntityAiTables,
+    entity_id: Uuid,
+    ai_draft_approval_id: i64,
+    dead_page_approval_id: i64,
+    attempted_at: DateTime<Utc>,
+) -> Result<(), Error> {
+    let missing_entity_id = Uuid::now_v7();
+    let insert_value_sql = tables.build_insert_value_sql();
+    let insert_source_sql = tables.build_insert_source_sql();
+    let insert_draft_sql = tables.build_insert_draft_sql();
+    let insert_attempt_sql = tables.build_insert_attempt_sql();
+
+    assert_foreign_key_violation(
+        sqlx::query(&insert_value_sql)
+            .bind(missing_entity_id)
+            .bind("spoilers")
+            .bind("google.protobuf.StringValue")
+            .bind(b"draft".as_slice())
+            .bind(Option::<i64>::None)
+            .execute(pool)
+            .await,
+        "missing entity FK on AI value table",
+    );
+    assert_foreign_key_violation(
+        sqlx::query(&insert_value_sql)
+            .bind(entity_id)
+            .bind("spoilers")
+            .bind("google.protobuf.StringValue")
+            .bind(b"draft".as_slice())
+            .bind(Some(999_999_i64))
+            .execute(pool)
+            .await,
+        "missing approval_request FK on AI value table",
+    );
+    assert_foreign_key_violation(
+        sqlx::query(&insert_value_sql)
+            .bind(entity_id)
+            .bind("spoilers")
+            .bind("google.protobuf.StringValue")
+            .bind(b"draft".as_slice())
+            .bind(Some(dead_page_approval_id))
+            .execute(pool)
+            .await,
+        "non-ai_draft approval_request FK on AI value table",
+    );
+    assert_foreign_key_violation(
+        sqlx::query(&insert_source_sql)
+            .bind(999_999_i64)
+            .bind("https://example.invalid/source")
+            .execute(pool)
+            .await,
+        "missing ai_value FK on source table",
+    );
+    assert_foreign_key_violation(
+        sqlx::query(&insert_draft_sql)
+            .bind(999_999_i64)
+            .bind(entity_id)
+            .bind("spoilers")
+            .execute(pool)
+            .await,
+        "missing approval_request FK on draft table",
+    );
+    assert_foreign_key_violation(
+        sqlx::query(&insert_draft_sql)
+            .bind(dead_page_approval_id)
+            .bind(entity_id)
+            .bind("spoilers")
+            .execute(pool)
+            .await,
+        "non-ai_draft approval_request FK on draft table",
+    );
+    assert_foreign_key_violation(
+        sqlx::query(&insert_draft_sql)
+            .bind(ai_draft_approval_id)
+            .bind(missing_entity_id)
+            .bind("spoilers")
+            .execute(pool)
+            .await,
+        "missing entity FK on draft table",
+    );
+    assert_foreign_key_violation(
+        sqlx::query(&insert_attempt_sql)
+            .bind(missing_entity_id)
+            .bind("spoilers")
+            .bind(attempted_at)
+            .bind("FINISHED")
+            .execute(pool)
+            .await,
+        "missing entity FK on attempt table",
+    );
+    assert_foreign_key_violation(
+        sqlx::query(&insert_attempt_sql)
+            .bind(entity_id)
+            .bind("spoilers")
+            .bind(attempted_at)
+            .bind("INVALID_STATUS")
+            .execute(pool)
+            .await,
+        "unknown anime_status FK on attempt table",
+    );
+    Ok(())
+}
+
+async fn assert_entity_ai_check_constraints(
+    pool: &sqlx::PgPool,
+    tables: &EntityAiTables,
+    entity_id: Uuid,
+    ai_value_id: i64,
+    ai_draft_approval_id: i64,
+    dead_page_approval_id: i64,
+    attempted_at: DateTime<Utc>,
+) {
+    let insert_value_sql = format!(
+        "INSERT INTO {} ({}, field_name, value_message, value, model_name, prompt_version)
+         VALUES ($1, $2, $3, $4, $5, $6)",
+        tables.value_table, tables.entity_id_column
+    );
+    for (label, field_name, value_message, model_name, prompt_version) in [
+        (
+            "empty field_name",
+            "",
+            "google.protobuf.StringValue",
+            "m",
+            "p",
+        ),
+        ("empty value_message", "check_field", "", "m", "p"),
+        (
+            "empty model_name",
+            "check_field",
+            "google.protobuf.StringValue",
+            "",
+            "p",
+        ),
+        (
+            "empty prompt_version",
+            "check_field",
+            "google.protobuf.StringValue",
+            "m",
+            "",
+        ),
+    ] {
+        assert_check_violation(
+            sqlx::query(&insert_value_sql)
+                .bind(entity_id)
+                .bind(field_name)
+                .bind(value_message)
+                .bind(b"v".as_slice())
+                .bind(model_name)
+                .bind(prompt_version)
+                .execute(pool)
+                .await,
+            label,
+        );
+    }
+
+    let insert_value_with_kind_sql = format!(
+        "INSERT INTO {} ({}, field_name, value_message, value, model_name, prompt_version, approval_request_id, approval_kind)
+         VALUES ($1, 'wrong_kind_field', 'google.protobuf.StringValue', $2, 'm', 'p', $3, $4)",
+        tables.value_table, tables.entity_id_column
+    );
+    assert_check_violation(
+        sqlx::query(&insert_value_with_kind_sql)
+            .bind(entity_id)
+            .bind(b"v".as_slice())
+            .bind(dead_page_approval_id)
+            .bind(ApprovalKind::DeadPage.as_str())
+            .execute(pool)
+            .await,
+        "non-ai_draft approval_kind on AI value table",
+    );
+
+    let insert_draft_with_kind_sql = format!(
+        "INSERT INTO {} (approval_request_id, approval_kind, {}, field_name)
+         VALUES ($1, $2, $3, 'spoilers')",
+        tables.draft_table, tables.entity_id_column
+    );
+    assert_check_violation(
+        sqlx::query(&insert_draft_with_kind_sql)
+            .bind(dead_page_approval_id)
+            .bind(ApprovalKind::DeadPage.as_str())
+            .bind(entity_id)
+            .execute(pool)
+            .await,
+        "non-ai_draft approval_kind on draft table",
+    );
+
+    assert_check_violation(
+        sqlx::query(&tables.build_insert_source_sql())
+            .bind(ai_value_id)
+            .bind("")
+            .execute(pool)
+            .await,
+        "empty source url",
+    );
+    assert_check_violation(
+        sqlx::query(&tables.build_insert_draft_sql())
+            .bind(ai_draft_approval_id)
+            .bind(entity_id)
+            .bind("")
+            .execute(pool)
+            .await,
+        "empty draft field_name",
+    );
+    assert_check_violation(
+        sqlx::query(&tables.build_insert_attempt_sql())
+            .bind(entity_id)
+            .bind("")
+            .bind(attempted_at)
+            .bind("FINISHED")
+            .execute(pool)
+            .await,
+        "empty attempt field_name",
+    );
+}
+
+struct SeededAiValueIds {
+    primary_field: i64,
+    distinct_field: i64,
+    second_entity: i64,
+}
+
+async fn seed_ai_values_and_sources(
+    pool: &sqlx::PgPool,
+    tables: &EntityAiTables,
+    first_entity_id: Uuid,
+    second_entity_id: Uuid,
+    approval_request_id: i64,
+) -> Result<SeededAiValueIds, Error> {
+    let insert_value_sql = tables.build_insert_value_sql();
+    let insert_source_sql = tables.build_insert_source_sql();
+
+    let primary_field: i64 = sqlx::query_scalar(&insert_value_sql)
+        .bind(first_entity_id)
+        .bind("spoilers")
+        .bind("google.protobuf.StringValue")
+        .bind(b"first value".as_slice())
+        .bind(Some(approval_request_id))
+        .fetch_one(pool)
+        .await?;
+    assert_unique_violation(
+        sqlx::query(&insert_value_sql)
+            .bind(first_entity_id)
+            .bind("spoilers")
+            .bind("google.protobuf.StringValue")
+            .bind(b"second value".as_slice())
+            .bind(Option::<i64>::None)
+            .execute(pool)
+            .await,
+        "second AI value for the same entity and field",
+    );
+
+    let distinct_field: i64 = sqlx::query_scalar(&insert_value_sql)
+        .bind(first_entity_id)
+        .bind("other_field")
+        .bind("google.protobuf.StringValue")
+        .bind(b"other value".as_slice())
+        .bind(Option::<i64>::None)
+        .fetch_one(pool)
+        .await?;
+    let second_entity: i64 = sqlx::query_scalar(&insert_value_sql)
+        .bind(second_entity_id)
+        .bind("spoilers")
+        .bind("google.protobuf.StringValue")
+        .bind(b"second entity value".as_slice())
+        .bind(Option::<i64>::None)
+        .fetch_one(pool)
+        .await?;
+
+    for (ai_value_id, url) in [
+        (primary_field, "https://example.invalid/page-1"),
+        (distinct_field, "https://example.invalid/page-2"),
+        (second_entity, "https://example.invalid/page-3"),
+    ] {
+        sqlx::query(&insert_source_sql)
+            .bind(ai_value_id)
+            .bind(url)
+            .execute(pool)
+            .await?;
+    }
+    assert_unique_violation(
+        sqlx::query(&insert_source_sql)
+            .bind(primary_field)
+            .bind("https://example.invalid/page-1")
+            .execute(pool)
+            .await,
+        "duplicate AI value source PK",
+    );
+
+    Ok(SeededAiValueIds {
+        primary_field,
+        distinct_field,
+        second_entity,
+    })
+}
+
+async fn seed_ai_drafts_and_attempts(
+    pool: &sqlx::PgPool,
+    tables: &EntityAiTables,
+    first_entity_id: Uuid,
+    second_entity_id: Uuid,
+    approval_ids: [i64; 3],
+    attempted_at: DateTime<Utc>,
+) -> Result<(), Error> {
+    let insert_draft_sql = tables.build_insert_draft_sql();
+    let insert_attempt_sql = tables.build_insert_attempt_sql();
+
+    for (approval_id, entity_id) in [
+        (approval_ids[0], first_entity_id),
+        (approval_ids[1], first_entity_id),
+        (approval_ids[2], second_entity_id),
+    ] {
+        sqlx::query(&insert_draft_sql)
+            .bind(approval_id)
+            .bind(entity_id)
+            .bind("spoilers")
+            .execute(pool)
+            .await?;
+    }
+    assert_unique_violation(
+        sqlx::query(&insert_draft_sql)
+            .bind(approval_ids[0])
+            .bind(first_entity_id)
+            .bind("other_field")
+            .execute(pool)
+            .await,
+        "duplicate approval_request_id on draft table",
+    );
+
+    for (entity_id, status) in [(first_entity_id, "ONGOING"), (second_entity_id, "UPCOMING")] {
+        sqlx::query(&insert_attempt_sql)
+            .bind(entity_id)
+            .bind("blank_field")
+            .bind(attempted_at)
+            .bind(status)
+            .execute(pool)
+            .await?;
+    }
+    assert_unique_violation(
+        sqlx::query(&insert_attempt_sql)
+            .bind(first_entity_id)
+            .bind("blank_field")
+            .bind(attempted_at)
+            .bind("FINISHED")
+            .execute(pool)
+            .await,
+        "duplicate attempt for the same entity and field",
+    );
+    Ok(())
+}
+
+async fn count_entity_ai_rows(
+    pool: &sqlx::PgPool,
+    tables: &EntityAiTables,
+    entity_id: Uuid,
+    ai_value_id: i64,
+) -> Result<(i64, i64, i64, i64), Error> {
+    let counts = sqlx::query_as(&format!(
+        "SELECT
+             (SELECT COUNT(*) FROM {} WHERE {} = $1),
+             (SELECT COUNT(*) FROM {} WHERE ai_value_id = $2),
+             (SELECT COUNT(*) FROM {} WHERE {} = $1),
+             (SELECT COUNT(*) FROM {} WHERE {} = $1)",
+        tables.value_table,
+        tables.entity_id_column,
+        tables.source_table,
+        tables.draft_table,
+        tables.entity_id_column,
+        tables.attempt_table,
+        tables.entity_id_column,
+    ))
+    .bind(entity_id)
+    .bind(ai_value_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(counts)
+}
+
+async fn assert_entity_ai_tables_enforce_constraints(
+    pool: &sqlx::PgPool,
+    tables: &EntityAiTables,
+    first_entity_id: Uuid,
+    second_entity_id: Uuid,
+) -> Result<i64, Error> {
+    assert_index_exists(pool, tables.value_table, tables.value_approval_index).await?;
+    assert_index_exists(pool, tables.draft_table, tables.draft_field_index).await?;
+
+    let approval_ids = [
+        insert_test_approval_request(pool, ApprovalKind::AiDraft).await?,
+        insert_test_approval_request(pool, ApprovalKind::AiDraft).await?,
+        insert_test_approval_request(pool, ApprovalKind::AiDraft).await?,
+    ];
+    let extra_ai_draft_id = insert_test_approval_request(pool, ApprovalKind::AiDraft).await?;
+    let dead_page_approval_id = insert_test_approval_request(pool, ApprovalKind::DeadPage).await?;
+    let attempted_at = Utc::now();
+
+    assert_entity_ai_foreign_keys(
+        pool,
+        tables,
+        first_entity_id,
+        approval_ids[0],
+        dead_page_approval_id,
+        attempted_at,
+    )
+    .await?;
+    let seeded = seed_ai_values_and_sources(
+        pool,
+        tables,
+        first_entity_id,
+        second_entity_id,
+        approval_ids[0],
+    )
+    .await?;
+    assert_entity_ai_check_constraints(
+        pool,
+        tables,
+        first_entity_id,
+        seeded.primary_field,
+        extra_ai_draft_id,
+        dead_page_approval_id,
+        attempted_at,
+    )
+    .await;
+    seed_ai_drafts_and_attempts(
+        pool,
+        tables,
+        first_entity_id,
+        second_entity_id,
+        approval_ids,
+        attempted_at,
+    )
+    .await?;
+
+    sqlx::query("DELETE FROM approval_request WHERE id = $1")
+        .bind(approval_ids[0])
+        .execute(pool)
+        .await?;
+    let (cleared_approval_id, preserved_kind): (Option<i64>, ApprovalKind) =
+        sqlx::query_as(&format!(
+            "SELECT approval_request_id, approval_kind FROM {} WHERE id = $1",
+            tables.value_table
+        ))
+        .bind(seeded.primary_field)
+        .fetch_one(pool)
+        .await?;
+    assert_eq!(cleared_approval_id, None);
+    assert_eq!(preserved_kind, ApprovalKind::AiDraft);
+    let deleted_draft_count: i64 = sqlx::query_scalar(&format!(
+        "SELECT COUNT(*) FROM {} WHERE approval_request_id = $1",
+        tables.draft_table
+    ))
+    .bind(approval_ids[0])
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(deleted_draft_count, 0);
+
+    sqlx::query(&format!("DELETE FROM {} WHERE id = $1", tables.value_table))
+        .bind(seeded.distinct_field)
+        .execute(pool)
+        .await?;
+    let deleted_value_source_count: i64 = sqlx::query_scalar(&format!(
+        "SELECT COUNT(*) FROM {} WHERE ai_value_id = $1",
+        tables.source_table
+    ))
+    .bind(seeded.distinct_field)
+    .fetch_one(pool)
+    .await?;
+    assert_eq!(deleted_value_source_count, 0);
+
+    sqlx::query(&format!(
+        "DELETE FROM {} WHERE id = $1",
+        tables.entity_table
+    ))
+    .bind(first_entity_id)
+    .execute(pool)
+    .await?;
+    assert_eq!(
+        count_entity_ai_rows(pool, tables, first_entity_id, seeded.primary_field).await?,
+        (0, 0, 0, 0)
+    );
+    assert_eq!(
+        count_entity_ai_rows(pool, tables, second_entity_id, seeded.second_entity).await?,
+        (1, 1, 1, 1)
+    );
+
+    Ok(seeded.second_entity)
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn ai_value_tables_enforce_keys_constraints_and_cascades(
+    pool: sqlx::PgPool,
+) -> Result<(), Error> {
+    let ai_value_table_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM information_schema.tables
+         WHERE table_schema = 'public'
+           AND table_name IN (
+               'anime_field_ai_value',
+               'anime_field_ai_value_source',
+               'anime_field_ai_draft',
+               'anime_field_ai_value_attempt',
+               'episode_field_ai_value',
+               'episode_field_ai_value_source',
+               'episode_field_ai_draft',
+               'episode_field_ai_value_attempt',
+               'character_field_ai_value',
+               'character_field_ai_value_source',
+               'character_field_ai_draft',
+               'character_field_ai_value_attempt'
+           )",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(ai_value_table_count, 12);
+
+    let first_anime_id = Uuid::now_v7();
+    let second_anime_id = Uuid::now_v7();
+    let parent_anime_id = Uuid::now_v7();
+    for anime_id in [first_anime_id, second_anime_id, parent_anime_id] {
+        sqlx::query("INSERT INTO anime (id) VALUES ($1)")
+            .bind(anime_id)
+            .execute(&pool)
+            .await?;
+    }
+
+    let first_episode_id = Uuid::now_v7();
+    let second_episode_id = Uuid::now_v7();
+    for (episode_id, episode_number) in [(first_episode_id, 1_i32), (second_episode_id, 2_i32)] {
+        sqlx::query("INSERT INTO episode (id, anime_id, episode_number) VALUES ($1, $2, $3)")
+            .bind(episode_id)
+            .bind(parent_anime_id)
+            .bind(episode_number)
+            .execute(&pool)
+            .await?;
+    }
+
+    let first_character_id = Uuid::now_v7();
+    let second_character_id = Uuid::now_v7();
+    for (character_id, character_name) in [
+        (first_character_id, "Spike Spiegel"),
+        (second_character_id, "Faye Valentine"),
+    ] {
+        sqlx::query("INSERT INTO character (id, name) VALUES ($1, $2)")
+            .bind(character_id)
+            .bind(character_name)
+            .execute(&pool)
+            .await?;
+    }
+
+    assert_entity_ai_tables_enforce_constraints(
+        &pool,
+        &ANIME_AI_TABLES,
+        first_anime_id,
+        second_anime_id,
+    )
+    .await?;
+    let surviving_episode_ai_value_id = assert_entity_ai_tables_enforce_constraints(
+        &pool,
+        &EPISODE_AI_TABLES,
+        first_episode_id,
+        second_episode_id,
+    )
+    .await?;
+    assert_entity_ai_tables_enforce_constraints(
+        &pool,
+        &CHARACTER_AI_TABLES,
+        first_character_id,
+        second_character_id,
+    )
+    .await?;
+
+    sqlx::query("DELETE FROM anime WHERE id = $1")
+        .bind(parent_anime_id)
+        .execute(&pool)
+        .await?;
+    assert_eq!(
+        count_entity_ai_rows(
+            &pool,
+            &EPISODE_AI_TABLES,
+            second_episode_id,
+            surviving_episode_ai_value_id,
+        )
+        .await?,
+        (0, 0, 0, 0)
+    );
+
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn ai_value_tables_store_string_list_and_approval_kinds(
+    pool: sqlx::PgPool,
+) -> Result<(), Error> {
+    for kind in [
+        ApprovalKind::AiDraft,
+        ApprovalKind::ProposedAtmosphere,
+        ApprovalKind::ProposedMood,
+    ] {
+        let approval_request_id = insert_test_approval_request(&pool, kind).await?;
+        let stored_kind: ApprovalKind =
+            sqlx::query_scalar("SELECT kind FROM approval_request WHERE id = $1")
+                .bind(approval_request_id)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(stored_kind, kind);
+    }
+
+    let unknown_kind_err = sqlx::query(
+        "INSERT INTO approval_request (kind, proposal_message, proposal, created_by)
+         VALUES ('unknown_ai_kind', 'test', '\\x00'::bytea, 'agent_service')",
+    )
+    .execute(&pool)
+    .await
+    .expect_err("unknown approval_kind must fail FK");
+    assert!(Error::from(unknown_kind_err).is_foreign_key_violation());
+
+    let anime_id = Uuid::now_v7();
+    sqlx::query("INSERT INTO anime (id) VALUES ($1)")
+        .bind(anime_id)
+        .execute(&pool)
+        .await?;
+
+    for (field_name, expected_terms) in [
+        ("atmosphere", vec!["rain-soaked neon", "quiet solitude"]),
+        ("mood", vec!["melancholic", "bittersweet"]),
+        ("empty_terms", vec![]),
+    ] {
+        let feel_terms = StringList {
+            values: expected_terms
+                .iter()
+                .map(|term| (*term).to_owned())
+                .collect(),
+        };
+        let encoded_terms = feel_terms.encode_to_vec();
+        if expected_terms.is_empty() {
+            assert_eq!(encoded_terms, Vec::<u8>::new());
+        }
+
+        sqlx::query(
+            "INSERT INTO anime_field_ai_value
+                 (anime_id, field_name, value_message, value, model_name, prompt_version)
+             VALUES ($1, $2, 'shared_proto.v1.StringList', $3, 'qwen/test-v1', 'sha256:v1')",
+        )
+        .bind(anime_id)
+        .bind(field_name)
+        .bind(encoded_terms.as_slice())
+        .execute(&pool)
+        .await?;
+
+        let (stored_message, stored_bytes): (String, Vec<u8>) = sqlx::query_as(
+            "SELECT value_message, value
+             FROM anime_field_ai_value
+             WHERE anime_id = $1 AND field_name = $2",
+        )
+        .bind(anime_id)
+        .bind(field_name)
+        .fetch_one(&pool)
+        .await?;
+        assert_eq!(stored_message, "shared_proto.v1.StringList");
+
+        let decoded_terms = StringList::decode(stored_bytes.as_slice())
+            .expect("stored StringList bytes must decode");
+        assert_eq!(decoded_terms, feel_terms);
+    }
+
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn approval_kind_decode_rejects_unknown_stored_value(
+    pool: sqlx::PgPool,
+) -> Result<(), Error> {
+    let unknown_decode_err =
+        sqlx::query_scalar::<_, ApprovalKind>("SELECT 'unknown_future_kind'::text")
+            .fetch_one(&pool)
+            .await
+            .expect_err("unknown stored approval_kind must fail ColumnDecode");
+    assert!(
+        matches!(unknown_decode_err, sqlx::Error::ColumnDecode { .. }),
+        "expected ColumnDecode, got {unknown_decode_err}"
+    );
+    assert!(
+        unknown_decode_err
+            .to_string()
+            .contains("unknown approval kind"),
+        "expected meaningful ApprovalKindError message, got {unknown_decode_err}"
+    );
     Ok(())
 }

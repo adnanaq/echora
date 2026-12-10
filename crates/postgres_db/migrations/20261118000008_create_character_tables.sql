@@ -1,4 +1,4 @@
--- Character tables, views, indexes, appearances by work page, and approved field corrections.
+-- Character tables, views, indexes, appearances by work page, approved field corrections, and AI values.
 
 CREATE TABLE character (
   id                        uuid PRIMARY KEY,
@@ -142,3 +142,57 @@ CREATE TABLE character_field_correction (
 CREATE INDEX character_field_correction_approval_idx
   ON character_field_correction(approval_request_id)
   WHERE approval_request_id IS NOT NULL;
+
+-- Accepted AI-written values per character field, shaped like corrections. Written once: a field
+-- holding a value is not written again.
+CREATE TABLE character_field_ai_value (
+  id                   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  character_id         uuid NOT NULL REFERENCES character(id) ON DELETE CASCADE,
+  field_name           text NOT NULL CHECK (field_name <> ''),
+  value_message        text NOT NULL CHECK (value_message <> ''),
+  value                bytea NOT NULL,
+  model_name           text NOT NULL CHECK (model_name <> ''),
+  prompt_version       text NOT NULL CHECK (prompt_version <> ''),
+  approval_request_id  bigint,
+  approval_kind        text NOT NULL DEFAULT 'ai_draft' CHECK (approval_kind = 'ai_draft'),
+  written_at           timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (character_id, field_name),
+  CONSTRAINT character_field_ai_value_approval_fkey
+    FOREIGN KEY (approval_request_id, approval_kind)
+    REFERENCES approval_request(id, kind) ON DELETE SET NULL (approval_request_id)
+);
+
+CREATE INDEX character_field_ai_value_approval_idx
+  ON character_field_ai_value(approval_request_id)
+  WHERE approval_request_id IS NOT NULL;
+
+-- Web pages a character AI value was written from.
+CREATE TABLE character_field_ai_value_source (
+  ai_value_id  bigint NOT NULL REFERENCES character_field_ai_value(id) ON DELETE CASCADE,
+  url          text NOT NULL CHECK (url <> ''),
+  PRIMARY KEY (ai_value_id, url)
+);
+
+-- Which character and field each ai_draft approval item is about; every draft stays as history.
+CREATE TABLE character_field_ai_draft (
+  approval_request_id  bigint PRIMARY KEY,
+  approval_kind        text NOT NULL DEFAULT 'ai_draft' CHECK (approval_kind = 'ai_draft'),
+  character_id         uuid NOT NULL REFERENCES character(id) ON DELETE CASCADE,
+  field_name           text NOT NULL CHECK (field_name <> ''),
+  CONSTRAINT character_field_ai_draft_approval_fkey
+    FOREIGN KEY (approval_request_id, approval_kind)
+    REFERENCES approval_request(id, kind) ON DELETE CASCADE
+);
+
+CREATE INDEX character_field_ai_draft_field_idx
+  ON character_field_ai_draft(character_id, field_name);
+
+-- Last attempt on a blank character field; tracks the work's status because retry rules follow
+-- the work.
+CREATE TABLE character_field_ai_value_attempt (
+  character_id             uuid NOT NULL REFERENCES character(id) ON DELETE CASCADE,
+  field_name               text NOT NULL CHECK (field_name <> ''),
+  attempted_at             timestamptz NOT NULL,
+  anime_status_at_attempt  text CONSTRAINT character_field_ai_attempt_status_not_null NOT NULL REFERENCES anime_status(value),
+  PRIMARY KEY (character_id, field_name)
+);

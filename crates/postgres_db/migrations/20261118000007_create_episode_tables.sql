@@ -1,4 +1,4 @@
--- Episode tables, views, indexes, list entries, and approved field corrections.
+-- Episode tables, views, indexes, list entries, approved field corrections, and AI values.
 
 CREATE TABLE episode (
   id                  uuid PRIMARY KEY,
@@ -132,3 +132,55 @@ CREATE TABLE episode_field_correction (
 CREATE INDEX episode_field_correction_approval_idx
   ON episode_field_correction(approval_request_id)
   WHERE approval_request_id IS NOT NULL;
+
+-- Accepted AI-written values per episode field, shaped like corrections. Written once: a field
+-- holding a value is not written again.
+CREATE TABLE episode_field_ai_value (
+  id                   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  episode_id           uuid NOT NULL REFERENCES episode(id) ON DELETE CASCADE,
+  field_name           text NOT NULL CHECK (field_name <> ''),
+  value_message        text NOT NULL CHECK (value_message <> ''),
+  value                bytea NOT NULL,
+  model_name           text NOT NULL CHECK (model_name <> ''),
+  prompt_version       text NOT NULL CHECK (prompt_version <> ''),
+  approval_request_id  bigint,
+  approval_kind        text NOT NULL DEFAULT 'ai_draft' CHECK (approval_kind = 'ai_draft'),
+  written_at           timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (episode_id, field_name),
+  FOREIGN KEY (approval_request_id, approval_kind)
+    REFERENCES approval_request(id, kind) ON DELETE SET NULL (approval_request_id)
+);
+
+CREATE INDEX episode_field_ai_value_approval_idx
+  ON episode_field_ai_value(approval_request_id)
+  WHERE approval_request_id IS NOT NULL;
+
+-- Web pages an episode AI value was written from.
+CREATE TABLE episode_field_ai_value_source (
+  ai_value_id  bigint NOT NULL REFERENCES episode_field_ai_value(id) ON DELETE CASCADE,
+  url          text NOT NULL CHECK (url <> ''),
+  PRIMARY KEY (ai_value_id, url)
+);
+
+-- Which episode and field each ai_draft approval item is about; every draft stays as history.
+CREATE TABLE episode_field_ai_draft (
+  approval_request_id  bigint PRIMARY KEY,
+  approval_kind        text NOT NULL DEFAULT 'ai_draft' CHECK (approval_kind = 'ai_draft'),
+  episode_id           uuid NOT NULL REFERENCES episode(id) ON DELETE CASCADE,
+  field_name           text NOT NULL CHECK (field_name <> ''),
+  FOREIGN KEY (approval_request_id, approval_kind)
+    REFERENCES approval_request(id, kind) ON DELETE CASCADE
+);
+
+CREATE INDEX episode_field_ai_draft_field_idx
+  ON episode_field_ai_draft(episode_id, field_name);
+
+-- Last attempt on a blank episode field; tracks the parent work's status because retry rules
+-- follow the work.
+CREATE TABLE episode_field_ai_value_attempt (
+  episode_id               uuid NOT NULL REFERENCES episode(id) ON DELETE CASCADE,
+  field_name               text NOT NULL CHECK (field_name <> ''),
+  attempted_at             timestamptz NOT NULL,
+  anime_status_at_attempt  text CONSTRAINT episode_field_ai_attempt_status_not_null NOT NULL REFERENCES anime_status(value),
+  PRIMARY KEY (episode_id, field_name)
+);

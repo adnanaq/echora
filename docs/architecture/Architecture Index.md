@@ -197,7 +197,7 @@ Tracked in the Linear initiative "Catalogue platform". Cleanup issues follow the
 6. **Backend**, once GraphQL or REST is decided. Backend project
 7. **Approval queue** in PostgreSQL, and the review page moved onto it. Approval queue project
 8. **Knowledge graph** reads and franchises, with the franchise link check sending its candidates to the approval queue. P-ECHO-22
-9. **Agent Service** for every AI-only field (P-ECHO-14), then the **Users Service** and **Notification Service**. ~~ECHO-154 (design)~~, ~~ECHO-156 (first spike)~~, ECHO-157 to ECHO-166, ECHO-168 (schema, merges, PostgreSQL and Enrichment methods, the refresh's run start, alerts, proto stubs), ECHO-167 (approvals), ECHO-171 to ECHO-175 (vLLM/SearXNG infra, `libs/agent_orchestration`, `libs/agent_workflows`, `apps/agent_service` worker, feel pass), ECHO-91, ECHO-96, ECHO-115; Users Service and Notification Service projects
+9. **Agent Service** for every AI-only field (P-ECHO-14), then the **Users Service** and **Notification Service**. ~~ECHO-154 (design)~~, ~~ECHO-156 (first spike)~~, ~~ECHO-157 to ECHO-160~~, ECHO-161 to ECHO-165, ~~ECHO-166~~, ~~ECHO-168~~ (schema, merges, PostgreSQL and Enrichment methods, the refresh's run start, alerts, proto stubs), ECHO-167 (approvals), ECHO-171 to ECHO-175 (vLLM/SearXNG infra, `libs/agent_orchestration`, `libs/agent_workflows`, `apps/agent_service` worker, feel pass), ECHO-91, ECHO-96, ECHO-115; Users Service and Notification Service projects
 10. **People** (staff and voice actors), last. People project
 
 ## External Resources

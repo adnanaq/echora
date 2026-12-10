@@ -54,6 +54,11 @@ message GeneratedText {
   google.protobuf.Timestamp written_at = 3;
 }
 
+// A list of terms, such as an AI value for atmosphere or mood, since protobuf has no list of its own.
+message StringList {
+  repeated string values = 1;
+}
+
 // One provider's own claim that the work relates to a target page.
 message RelationClaim {
   string provider = 1;

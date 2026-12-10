@@ -5,20 +5,17 @@ use async_nats::header::{
     HeaderMap, HeaderName, NATS_EXPECTED_STREAM, NATS_MESSAGE_ID, NATS_MESSAGE_TTL,
 };
 use chrono::Utc;
-use event_bus::{EventBus, StreamReplicas, delete_streams, ensure_streams, read_nats_test_url};
+use event_bus::{EventBus, StreamReplicas, ensure_streams};
 use opentelemetry::metrics::MeterProvider as _;
 use opentelemetry_sdk::metrics::data::{
     AggregatedMetrics, MetricData, ResourceMetrics, ScopeMetrics, SumDataPoint,
 };
 use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMeterProvider};
 use postgres_db::{OutboxRowState, insert_test_outbox_row, read_outbox_row_state};
-use tokio::sync::{Notify, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use tokio::sync::{Notify, RwLockReadGuard, RwLockWriteGuard};
 use tracing_test::traced_test;
 
 use super::*;
-
-/// Coordinates tests that share the test NATS server's fixed stream names.
-static STREAM_LOCK: RwLock<()> = RwLock::const_new(());
 
 struct ParkedRowsMetric {
     meter_provider: SdkMeterProvider,
@@ -64,25 +61,11 @@ impl Drop for DropSignal {
 }
 
 async fn connect_test_jetstream() -> (jetstream::Context, RwLockReadGuard<'static, ()>) {
-    let stream_guard = STREAM_LOCK.read().await;
-    let event_bus = EventBus::connect(&read_nats_test_url(), "outbox-relay-tests")
-        .await
-        .expect("connect to the test NATS");
-    ensure_streams(event_bus.jetstream(), StreamReplicas::SINGLE_SERVER)
-        .await
-        .expect("set up the streams");
-    (event_bus.jetstream().clone(), stream_guard)
+    crate::test_nats::connect_test_jetstream("outbox-relay-tests").await
 }
 
 async fn connect_empty_test_jetstream() -> (jetstream::Context, RwLockWriteGuard<'static, ()>) {
-    let stream_guard = STREAM_LOCK.write().await;
-    let event_bus = EventBus::connect(&read_nats_test_url(), "outbox-relay-tests")
-        .await
-        .expect("connect to the test NATS");
-    delete_streams(event_bus.jetstream())
-        .await
-        .expect("delete streams to simulate post-restart recovery");
-    (event_bus.jetstream().clone(), stream_guard)
+    crate::test_nats::connect_empty_test_jetstream("outbox-relay-tests").await
 }
 
 async fn connect_unreachable_jetstream() -> jetstream::Context {
@@ -109,19 +92,37 @@ const fn build_row_state(
 async fn read_stored_message(
     jetstream: &jetstream::Context,
     event_stream: EventStream,
+    start_sequence: u64,
     subject: &str,
-) -> async_nats::jetstream::message::StreamMessage {
-    jetstream
-        .get_stream(event_stream.name())
-        .await
-        .expect("stream exists")
-        .get_last_raw_message_by_subject(subject)
-        .await
-        .expect("message stored")
+    outbox_id: Uuid,
+) -> jetstream::Message {
+    let expected_message_id = outbox_id.to_string();
+    crate::test_nats::fetch_stream_messages_since(
+        jetstream,
+        event_stream,
+        start_sequence,
+        Some(subject),
+    )
+    .await
+    .into_iter()
+    .find(|message| {
+        read_optional_header(message.headers.as_ref(), NATS_MESSAGE_ID)
+            == Some(expected_message_id.as_str())
+    })
+    .unwrap_or_else(|| {
+        panic!(
+            "message {expected_message_id} on {subject} not found in {} from sequence {start_sequence}",
+            event_stream.name()
+        )
+    })
 }
 
 fn read_header(headers: &HeaderMap, name: HeaderName) -> Option<&str> {
     headers.get(name).map(async_nats::HeaderValue::as_str)
+}
+
+fn read_optional_header(headers: Option<&HeaderMap>, name: HeaderName) -> Option<&str> {
+    headers.and_then(|map| read_header(map, name))
 }
 
 fn build_claimed_row(subject: &str, traceparent: Option<&str>) -> ClaimedOutboxRow {
@@ -399,6 +400,12 @@ async fn relay_batch_publishes_rows_with_headers_and_marks_them(pool: PgPool) {
     .await
     .expect("insert notification outbox row");
 
+    let anime_start_sequence =
+        crate::test_nats::read_next_stream_sequence(&jetstream, EventStream::AnimeEvents).await;
+    let notification_start_sequence =
+        crate::test_nats::read_next_stream_sequence(&jetstream, EventStream::NotificationEvents)
+            .await;
+
     let claimed_count = relay.relay_batch().await.expect("publish the batch");
     let idle_count = relay.relay_batch().await.expect("nothing left to publish");
 
@@ -415,25 +422,33 @@ async fn relay_batch_publishes_rows_with_headers_and_marks_them(pool: PgPool) {
             .expect("read notification row"),
         build_row_state(false, true, false, 0)
     );
-    let catalogue_message =
-        read_stored_message(&jetstream, EventStream::AnimeEvents, "character.created").await;
+    let catalogue_message = read_stored_message(
+        &jetstream,
+        EventStream::AnimeEvents,
+        anime_start_sequence,
+        "character.created",
+        catalogue_id,
+    )
+    .await;
     assert_eq!(catalogue_message.payload.as_ref(), b"catalogue");
     assert_eq!(
-        read_header(&catalogue_message.headers, NATS_MESSAGE_ID),
+        read_optional_header(catalogue_message.headers.as_ref(), NATS_MESSAGE_ID),
         Some(catalogue_id.to_string().as_str())
     );
     assert_eq!(
-        read_header(&catalogue_message.headers, TRACEPARENT_NATS_HEADER),
+        read_optional_header(catalogue_message.headers.as_ref(), TRACEPARENT_NATS_HEADER),
         Some("00-trace-01")
     );
     let notification_message = read_stored_message(
         &jetstream,
         EventStream::NotificationEvents,
+        notification_start_sequence,
         event_bus::ANIME_STATUS_CHANGED_SUBJECT,
+        notification_id,
     )
     .await;
     assert_eq!(
-        read_header(&notification_message.headers, NATS_MESSAGE_TTL),
+        read_optional_header(notification_message.headers.as_ref(), NATS_MESSAGE_TTL),
         Some("86400")
     );
     assert_eq!(metric.read_total(), Some(0));

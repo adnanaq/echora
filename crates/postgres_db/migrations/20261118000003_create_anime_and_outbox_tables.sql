@@ -1,4 +1,4 @@
--- Works, work-to-page links, approved field corrections, visible view, and outbox.
+-- Works, work-to-page links, approved field corrections, AI values, visible view, and outbox.
 
 CREATE TABLE anime (
   id                   uuid PRIMARY KEY,
@@ -112,6 +112,57 @@ CREATE TABLE anime_field_correction (
 CREATE INDEX anime_field_correction_approval_idx
   ON anime_field_correction(approval_request_id)
   WHERE approval_request_id IS NOT NULL;
+
+-- Accepted AI-written values per work field, shaped like corrections. Written once: a field
+-- holding a value is not written again.
+CREATE TABLE anime_field_ai_value (
+  id                   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  anime_id             uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+  field_name           text NOT NULL CHECK (field_name <> ''),
+  value_message        text NOT NULL CHECK (value_message <> ''),
+  value                bytea NOT NULL,
+  model_name           text NOT NULL CHECK (model_name <> ''),
+  prompt_version       text NOT NULL CHECK (prompt_version <> ''),
+  approval_request_id  bigint,
+  approval_kind        text NOT NULL DEFAULT 'ai_draft' CHECK (approval_kind = 'ai_draft'),
+  written_at           timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (anime_id, field_name),
+  FOREIGN KEY (approval_request_id, approval_kind)
+    REFERENCES approval_request(id, kind) ON DELETE SET NULL (approval_request_id)
+);
+
+CREATE INDEX anime_field_ai_value_approval_idx
+  ON anime_field_ai_value(approval_request_id)
+  WHERE approval_request_id IS NOT NULL;
+
+-- Web pages an AI value was written from.
+CREATE TABLE anime_field_ai_value_source (
+  ai_value_id  bigint NOT NULL REFERENCES anime_field_ai_value(id) ON DELETE CASCADE,
+  url          text NOT NULL CHECK (url <> ''),
+  PRIMARY KEY (ai_value_id, url)
+);
+
+-- Which work and field each ai_draft approval item is about; every draft stays as history.
+CREATE TABLE anime_field_ai_draft (
+  approval_request_id  bigint PRIMARY KEY,
+  approval_kind        text NOT NULL DEFAULT 'ai_draft' CHECK (approval_kind = 'ai_draft'),
+  anime_id             uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+  field_name           text NOT NULL CHECK (field_name <> ''),
+  FOREIGN KEY (approval_request_id, approval_kind)
+    REFERENCES approval_request(id, kind) ON DELETE CASCADE
+);
+
+CREATE INDEX anime_field_ai_draft_field_idx
+  ON anime_field_ai_draft(anime_id, field_name);
+
+-- Last attempt on a blank work field, deleted once the field receives an AI value or correction.
+CREATE TABLE anime_field_ai_value_attempt (
+  anime_id                 uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+  field_name               text NOT NULL CHECK (field_name <> ''),
+  attempted_at             timestamptz NOT NULL,
+  anime_status_at_attempt  text NOT NULL REFERENCES anime_status(value),
+  PRIMARY KEY (anime_id, field_name)
+);
 
 -- Transactional outbox for NATS catalogue and notification events.
 CREATE TABLE outbox (
