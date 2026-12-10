@@ -3,16 +3,21 @@ import json
 import os
 import subprocess
 import sys
-import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import create_autospec, patch
 
+import grpc
 import pytest
 from google.protobuf import json_format
+from review_page.enrichment_run_client import (
+    GrpcSeedCleaningRunClient,
+    SeedCleaningRunClient,
+)
 from review_page.errors import (
+    EnrichmentServiceUnavailableError,
     RunSeedFileUnknownError,
     SeedFileUnavailableError,
     UnreadableReviewFileError,
@@ -22,8 +27,10 @@ from review_page.file_review_case_source import (
     load_seed_entries,
 )
 from review_page.models import InvalidNamedPageKeyReason
-from review_page.review_case_source import ANSWER_SAVED_ELSEWHERE_RULE_NAME
-from review_page.seed_cleaning_run_process import RUN_LOG_LIMIT_BYTES
+from review_page.review_case_source import (
+    ANSWER_SAVED_ELSEWHERE_RULE_NAME,
+    ReviewCaseSource,
+)
 from seed_cleaning import (
     REVIEW_ANSWER_REASON,
     SeedCleaningRunResult,
@@ -53,15 +60,6 @@ def _case_answer(case_name: str, answer: object) -> review_cases_pb2.CaseAnswer:
     return case_answer
 
 
-def _wait_for_run_end(source: FileReviewCaseSource) -> review_cases_pb2.RunState:
-    for _ in range(100):
-        run_state = source.get_run_state()
-        if not run_state.is_running:
-            return run_state
-        time.sleep(0.05)
-    raise AssertionError
-
-
 @pytest.fixture
 def data_dir(tmp_path, review_case_lines) -> Path:
     data_dir = tmp_path / "seed_cleaning"
@@ -71,30 +69,12 @@ def data_dir(tmp_path, review_case_lines) -> Path:
 
 
 @pytest.fixture
-def run_script(tmp_path) -> Path:
-    script = tmp_path / "clean_seed.py"
-    script.write_text(
-        "import json, sys, time\n"
-        "from pathlib import Path\n"
-        "data_dir = Path(sys.argv[sys.argv.index('--data-dir') + 1])\n"
-        "(data_dir / 'run_arguments.json').write_text(json.dumps(sys.argv[1:]))\n"
-        "time.sleep(0.3)\n"
-        "sys.exit(int(data_dir.joinpath('exit_code').read_text())"
-        " if data_dir.joinpath('exit_code').exists() else 0)\n",
-        encoding="utf-8",
-    )
-    return script
+def source(data_dir) -> FileReviewCaseSource:
+    return FileReviewCaseSource(data_dir, seed_file=Path("assets/seed_data/seed.json"))
 
 
 @pytest.fixture
-def source(data_dir, run_script) -> FileReviewCaseSource:
-    return FileReviewCaseSource(
-        data_dir, run_script, seed_file=Path("assets/seed_data/seed.json")
-    )
-
-
-@pytest.fixture
-def seed_source(data_dir, run_script, tmp_path) -> FileReviewCaseSource:
+def seed_source(data_dir, tmp_path) -> FileReviewCaseSource:
     seed_file = tmp_path / "seed.json"
     seed_file.write_text(
         json.dumps(
@@ -110,7 +90,7 @@ def seed_source(data_dir, run_script, tmp_path) -> FileReviewCaseSource:
         ),
         encoding="utf-8",
     )
-    return FileReviewCaseSource(data_dir, run_script, seed_file=seed_file)
+    return FileReviewCaseSource(data_dir, seed_file=seed_file)
 
 
 def _gochuumon_named_answer(named_entry_page_key: str) -> dict[str, str]:
@@ -205,9 +185,9 @@ def test_file_review_case_source_save_answers_named_entry_outside_seed_not_saved
     "seed_file", [None, Path("assets/seed_data/missing_seed.json")]
 )
 def test_file_review_case_source_save_answers_named_entry_without_seed_file_raises(
-    data_dir, run_script, review_cases, review_case_lines, seed_file
+    data_dir, review_cases, review_case_lines, seed_file
 ) -> None:
-    source = FileReviewCaseSource(data_dir, run_script, seed_file=seed_file)
+    source = FileReviewCaseSource(data_dir, seed_file=seed_file)
     case_name = review_cases["gochuumon_movie"].case_name
     with pytest.raises(SeedFileUnavailableError):
         source.save_answers(
@@ -413,114 +393,52 @@ def test_file_review_case_source_get_last_run_result_reads_result_file(
     ] == [("review cases open", 4)]
 
 
-def test_file_review_case_source_start_run_runs_script_without_fetch(
-    source, data_dir
+def test_file_review_case_source_start_run_delegates_to_run_client(
+    data_dir,
 ) -> None:
-    assert source.start_run().is_running
-    run_state = _wait_for_run_end(source)
-    assert json.loads((data_dir / "run_arguments.json").read_text()) == [
-        "assets/seed_data/seed.json",
-        "--no-fetch",
-        "--data-dir",
-        str(data_dir),
-    ]
-    assert (run_state.is_running, run_state.last_exit_code) == (False, 0)
-
-
-def test_file_review_case_source_start_run_failed_script_reports_exit_code(
-    source, data_dir
-) -> None:
-    (data_dir / "exit_code").write_text("3")
-    source.start_run()
-    assert _wait_for_run_end(source).last_exit_code == 3
-
-
-def test_file_review_case_source_start_run_while_running_starts_nothing_more(
-    source, data_dir
-) -> None:
-    source.start_run()
-    for _ in range(100):
-        if (data_dir / "run_arguments.json").exists():
-            break
-        time.sleep(0.02)
-    (data_dir / "run_arguments.json").unlink()
-    source.start_run()
-    _wait_for_run_end(source)
-    assert not (data_dir / "run_arguments.json").exists()
-
-
-def test_file_review_case_source_start_run_requested_at_once_starts_one_run(
-    data_dir, tmp_path
-) -> None:
-    script = tmp_path / "counting_clean_seed.py"
-    script.write_text(
-        "import sys, time\n"
-        "from pathlib import Path\n"
-        "data_dir = Path(sys.argv[sys.argv.index('--data-dir') + 1])\n"
-        "with (data_dir / 'started_runs.log').open('a') as log:\n"
-        "    log.write('started\\n')\n"
-        "time.sleep(0.5)\n",
-        encoding="utf-8",
-    )
+    run_client = create_autospec(SeedCleaningRunClient, instance=True)
+    run_client.start_run.return_value = review_cases_pb2.RunState(is_running=True)
     source = FileReviewCaseSource(
-        data_dir, script, seed_file=Path("assets/seed_data/seed.json")
+        data_dir,
+        seed_file=Path("assets/seed_data/seed.json"),
+        run_client=run_client,
     )
-    barrier = threading.Barrier(8)
 
-    def start_run_after_barrier() -> None:
-        barrier.wait()
-        source.start_run()
+    state = source.start_run()
 
-    threads = [threading.Thread(target=start_run_after_barrier) for _ in range(8)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-    _wait_for_run_end(source)
-    started_runs = (data_dir / "started_runs.log").read_text().splitlines()
-    assert started_runs == ["started"]
+    assert state.is_running is True
+    run_client.start_run.assert_called_once_with(
+        Path("assets/seed_data/seed.json"), data_dir
+    )
 
 
-def test_file_review_case_source_get_run_state_asked_at_once_after_failed_run_reports_exit_code(
-    source, data_dir
+def test_file_review_case_source_get_run_state_delegates_to_run_client(
+    data_dir,
 ) -> None:
-    (data_dir / "exit_code").write_text("3")
-    source.start_run()
-    time.sleep(1)
-    barrier = threading.Barrier(8)
-    run_states = []
+    run_client = create_autospec(SeedCleaningRunClient, instance=True)
+    run_client.get_run_state.return_value = review_cases_pb2.RunState(
+        is_running=False, last_exit_code=0
+    )
+    source = FileReviewCaseSource(data_dir, run_client=run_client)
 
-    def read_run_state_after_barrier() -> None:
-        barrier.wait()
-        run_states.append(source.get_run_state())
+    state = source.get_run_state()
 
-    threads = [threading.Thread(target=read_run_state_after_barrier) for _ in range(8)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-    assert [
-        (run_state.is_running, run_state.last_exit_code) for run_state in run_states
-    ] == [(False, 3)] * 8
-
-
-def test_file_review_case_source_get_run_state_process_id_not_started_here_not_running(
-    source, data_dir
-) -> None:
-    (data_dir / "review_run.pid").write_text(str(os.getpid()), encoding="utf-8")
-    assert not source.get_run_state().is_running
+    assert (state.is_running, state.last_exit_code) == (False, 0)
+    run_client.get_run_state.assert_called_once_with(data_dir)
 
 
 def test_file_review_case_source_start_run_without_known_seed_file_raises(
-    data_dir, run_script
+    data_dir,
 ) -> None:
-    source = FileReviewCaseSource(data_dir, run_script)
+    run_client = create_autospec(SeedCleaningRunClient, instance=True)
+    source = FileReviewCaseSource(data_dir, run_client=run_client)
     with pytest.raises(RunSeedFileUnknownError):
         source.start_run()
+    run_client.start_run.assert_not_called()
 
 
 def test_file_review_case_source_start_run_uses_seed_file_of_last_run(
-    data_dir, run_script
+    data_dir,
 ) -> None:
     (data_dir / "review_run.json").write_text(
         SeedCleaningRunResult(
@@ -539,12 +457,59 @@ def test_file_review_case_source_start_run_uses_seed_file_of_last_run(
         ).model_dump_json(),
         encoding="utf-8",
     )
-    source = FileReviewCaseSource(data_dir, run_script)
+    run_client = create_autospec(SeedCleaningRunClient, instance=True)
+    run_client.start_run.return_value = review_cases_pb2.RunState(is_running=True)
+    source = FileReviewCaseSource(data_dir, run_client=run_client)
     source.start_run()
-    _wait_for_run_end(source)
-    assert json.loads((data_dir / "run_arguments.json").read_text())[0] == (
-        "assets/seed_data/last.json"
+    run_client.start_run.assert_called_once_with(
+        Path("assets/seed_data/last.json"), data_dir
     )
+
+
+def test_grpc_seed_cleaning_run_client_degrades_gracefully_when_unreachable(
+    tmp_path: Path,
+) -> None:
+    with patch.object(
+        grpc, "insecure_channel", wraps=grpc.insecure_channel
+    ) as open_channel:
+        client = GrpcSeedCleaningRunClient("127.0.0.1:1", timeout_seconds=0.1)
+        try:
+            state = client.get_run_state(tmp_path)
+            assert state.is_running is False
+            with pytest.raises(EnrichmentServiceUnavailableError, match="unavailable"):
+                client.start_run(tmp_path / "seed.json", tmp_path)
+        finally:
+            client.close_channel()
+    assert open_channel.call_count == 1
+
+
+def test_grpc_seed_cleaning_run_client_close_channel_closes_underlying_channel() -> (
+    None
+):
+    channel = create_autospec(grpc.Channel, instance=True)
+    with patch.object(
+        grpc, "insecure_channel", return_value=channel, autospec=True
+    ) as open_channel:
+        client = GrpcSeedCleaningRunClient("127.0.0.1:8002", timeout_seconds=0.1)
+        assert open_channel.call_count == 1
+        client.close_channel()
+        channel.close.assert_called_once_with()
+
+
+def test_post_run_returns_503_notice_when_enrichment_service_unavailable() -> None:
+    from fastapi.testclient import TestClient
+    from review_page.app import create_app
+
+    source = create_autospec(ReviewCaseSource, instance=True)
+    source.start_run.side_effect = EnrichmentServiceUnavailableError("127.0.0.1:8002")
+    client = TestClient(
+        create_app(source),
+        base_url="http://127.0.0.1:8003",
+        headers={"HX-Request": "true"},
+    )
+    response = client.post("/run")
+    assert response.status_code == 503
+    assert "Enrichment service is unavailable" in response.text
 
 
 def test_file_review_case_source_save_answers_conflicting_linked_pages_warns(
@@ -726,24 +691,6 @@ def test_file_review_case_source_list_cases_broken_line_names_line(
         source.list_cases()
 
 
-def test_file_review_case_source_start_run_full_run_log_keeps_previous_log(
-    source, data_dir
-) -> None:
-    run_log = data_dir / "logs" / "review_page_runs.log"
-    run_log.parent.mkdir()
-    run_log.write_bytes(b"x" * (RUN_LOG_LIMIT_BYTES + 1))
-    source.start_run()
-    _wait_for_run_end(source)
-    previous_log = run_log.with_name("review_page_runs.log.1")
-    assert (
-        previous_log.stat().st_size,
-        run_log.stat().st_size < RUN_LOG_LIMIT_BYTES,
-    ) == (
-        RUN_LOG_LIMIT_BYTES + 1,
-        True,
-    )
-
-
 def _write_seed(seed_file: Path, page_number: int) -> None:
     seed_file.write_text(
         json.dumps(
@@ -810,9 +757,7 @@ def test_load_seed_entries_changed_file_loaded_again(tmp_path) -> None:
 def test_find_invalid_named_keys_and_suggestions_handle_empty_and_missing_seed(
     tmp_path,
 ) -> None:
-    source = FileReviewCaseSource(
-        tmp_path, tmp_path / "clean_seed.py", seed_file=tmp_path / "missing_seed.json"
-    )
+    source = FileReviewCaseSource(tmp_path, seed_file=tmp_path / "missing_seed.json")
     assert source.find_invalid_named_page_keys([]) == {}
     assert source.find_invalid_named_page_keys(["mal:anime:1"]) == {}
     assert source.find_named_entry_suggestions(["mal:anime:1"]) == {}

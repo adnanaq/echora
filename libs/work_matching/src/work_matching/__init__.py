@@ -88,6 +88,7 @@ from work_matching.page_placement import (
     place_pages_without_review,
     read_placement,
     read_placements,
+    read_work_number,
     write_placement,
 )
 from work_matching.placement_suggestions import suggest_page_placements
@@ -207,6 +208,7 @@ __all__ = [
     "read_page_provider",
     "read_placement",
     "read_placements",
+    "read_work_number",
     "replace_file_lines",
     "resolve_decided_provider",
     "resolve_named_entries",

@@ -128,15 +128,24 @@ class AniDBHelper(BaseEnrichmentHelper):
     ``anidb_mapper``.
     """
 
-    def __init__(self, config: EnrichmentConfig, cache: HTTPCacheManager) -> None:
+    def __init__(
+        self,
+        config: EnrichmentConfig,
+        cache: HTTPCacheManager,
+        *,
+        cache_only: bool = False,
+    ) -> None:
         """Initialise the AniDB helper with client metadata and resilience config.
 
         Args:
             config: The registered client name and version, and the rate
                 limits and back-off to apply.
             cache: Supplies the HTTP session, cached when caching is on.
+            cache_only: When True, serve only cached AniDB responses and return
+                None on cache misses without calling AniDB over the network.
         """
         self._cache = cache
+        self._cache_only = cache_only
         self.base_url = "http://api.anidb.net:9001/httpapi"
         self.client_name = config.anidb_client
         self.client_version = config.anidb_clientver
@@ -489,7 +498,7 @@ class AniDBHelper(BaseEnrichmentHelper):
         # banned the request still runs, restricted to the cache, so responses
         # already stored stay readable; a miss comes back as no data without
         # calling a service that has refused us.
-        if self._ban_remaining() > 0:
+        if self._cache_only or self._ban_remaining() > 0:
             await self._ensure_session_health()
             return await self._make_single_request(params, 0, cache_only=True)
 
@@ -573,28 +582,11 @@ class AniDBHelper(BaseEnrichmentHelper):
             self.base_url, params=request_params, **cache_only_header
         ) as response:
             if cache_only and response.status == 504:
+                if self._cache_only:
+                    return None
                 raise ServiceBlockedError(_BANNED_NOT_CACHED, service="anidb")
             if response.status == 200:
-                content = await response.read()
-                if content.startswith(b"\x1f\x8b"):
-                    content = gzip.decompress(content)
-
-                text = self._decode_content(content)
-                if text and not text.strip().startswith("<error"):
-                    return text
-                error_text = (text or "").lower()
-                if "banned" in error_text:
-                    self._record_ban()
-                    raise ServiceBlockedError(
-                        "banned — daily request volume exceeded",
-                        service="anidb",
-                    )
-                if _ANIME_NOT_FOUND in error_text:
-                    logger.warning(f"AniDB anime not found: {params}")
-                    return None
-                raise ServiceNetworkError(
-                    service="anidb", cause=f"error response: {(text or '')[:200]}"
-                )
+                return self._parse_ok_response(await response.read(), params)
 
             elif response.status == 555:
                 self._record_ban()
@@ -607,6 +599,26 @@ class AniDBHelper(BaseEnrichmentHelper):
                 raise ServiceNetworkError(
                     service="anidb", cause=f"HTTP {response.status}"
                 )
+
+    def _parse_ok_response(self, content: bytes, params: dict[str, Any]) -> str | None:
+        if content.startswith(b"\x1f\x8b"):
+            content = gzip.decompress(content)
+        text = self._decode_content(content)
+        if text and not text.strip().startswith("<error"):
+            return text
+        error_text = (text or "").lower()
+        if "banned" in error_text:
+            self._record_ban()
+            raise ServiceBlockedError(
+                "banned — daily request volume exceeded",
+                service="anidb",
+            )
+        if _ANIME_NOT_FOUND in error_text:
+            logger.warning(f"AniDB anime not found: {params}")
+            return None
+        raise ServiceNetworkError(
+            service="anidb", cause=f"error response: {(text or '')[:200]}"
+        )
 
     def _decode_content(self, content: bytes) -> str | None:
         """Decode raw response bytes using UTF-8 with latin-1 fallback.

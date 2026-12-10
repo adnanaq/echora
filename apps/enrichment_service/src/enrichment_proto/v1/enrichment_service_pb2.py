@@ -26,39 +26,44 @@ from google.protobuf import duration_pb2 as google_dot_protobuf_dot_duration__pb
 from shared_proto.v1 import anime_pb2 as shared__proto_dot_v1_dot_anime__pb2
 from shared_proto.v1 import error_pb2 as shared__proto_dot_v1_dot_error__pb2
 from shared_proto.v1 import merge_pb2 as shared__proto_dot_v1_dot_merge__pb2
+from shared_proto.v1 import review_cases_pb2 as shared__proto_dot_v1_dot_review__cases__pb2
 
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x1bv1/enrichment_service.proto\x12\x15\x65nrichment_service.v1\x1a\x1egoogle/protobuf/duration.proto\x1a\x1bshared_proto/v1/anime.proto\x1a\x1bshared_proto/v1/error.proto\x1a\x1bshared_proto/v1/merge.proto\"\x0f\n\rHealthRequest\"v\n\x0eHealthResponse\x12\x0f\n\x07healthy\x18\x01 \x01(\x08\x12\x0f\n\x07service\x18\x02 \x01(\t\x12\x14\n\x0c\x64\x65tails_json\x18\x03 \x01(\t\x12,\n\x05\x65rror\x18\x04 \x01(\x0b\x32\x1d.shared_proto.v1.ErrorDetails\"\xc5\x01\n\x12RunPipelineRequest\x12\x11\n\tfile_path\x18\x01 \x01(\t\x12\x12\n\x05index\x18\x02 \x01(\x05H\x00\x88\x01\x01\x12\r\n\x05title\x18\x03 \x01(\t\x12\x11\n\tagent_dir\x18\x04 \x01(\t\x12\x15\n\rskip_services\x18\x05 \x03(\t\x12\x15\n\ronly_services\x18\x06 \x03(\t\x12\x17\n\x0fskip_characters\x18\x07 \x01(\x08\x12\x15\n\rskip_episodes\x18\x08 \x01(\x08\x42\x08\n\x06_index\"~\n\x13RunPipelineResponse\x12\x0f\n\x07success\x18\x01 \x01(\x08\x12\x13\n\x0boutput_path\x18\x02 \x01(\t\x12\x13\n\x0bresult_json\x18\x03 \x01(\t\x12,\n\x05\x65rror\x18\x04 \x01(\x0b\x32\x1d.shared_proto.v1.ErrorDetails\"j\n\x10\x46\x65tchPageRequest\x12*\n\x08page_key\x18\x01 \x01(\x0b\x32\x18.shared_proto.v1.PageKey\x12*\n\x07max_age\x18\x02 \x01(\x0b\x32\x19.google.protobuf.Duration\">\n\x11\x46\x65tchPageResponse\x12)\n\x04page\x18\x01 \x01(\x0b\x32\x1b.shared_proto.v1.StoredPage\"\xbb\x02\n\x11MergeAnimeRequest\x12\x10\n\x08\x61nime_id\x18\x01 \x01(\t\x12\x31\n\x0csource_pages\x18\x02 \x03(\x0b\x32\x1b.shared_proto.v1.StoredPage\x12\x36\n\x14partial_source_pages\x18\x03 \x03(\x0b\x32\x18.shared_proto.v1.PageKey\x12\x35\n\x0b\x63orrections\x18\x04 \x03(\x0b\x32 .shared_proto.v1.FieldCorrection\x12\x37\n\x0fgenerated_texts\x18\x05 \x03(\x0b\x32\x1e.shared_proto.v1.GeneratedText\x12\x39\n\x0eknown_episodes\x18\x06 \x03(\x0b\x32!.shared_proto.v1.EpisodeReference\"\xfc\x01\n\x12MergeAnimeResponse\x12%\n\x05\x61nime\x18\x01 \x01(\x0b\x32\x16.shared_proto.v1.Anime\x12\x33\n\x08\x65pisodes\x18\x02 \x03(\x0b\x32!.shared_proto.v1.EpisodeReference\x12\x37\n\x0frelation_claims\x18\x03 \x03(\x0b\x32\x1e.shared_proto.v1.RelationClaim\x12\x1e\n\x16provider_synopses_hash\x18\x04 \x01(\t\x12\x31\n\x0cpage_sources\x18\x05 \x03(\x0b\x32\x1b.shared_proto.v1.PageSource\"\xef\x01\n\x13MergeEpisodeRequest\x12\x12\n\nepisode_id\x18\x01 \x01(\t\x12\x10\n\x08\x61nime_id\x18\x02 \x01(\t\x12*\n\x05pages\x18\x03 \x03(\x0b\x32\x1b.shared_proto.v1.StoredPage\x12\x35\n\x0b\x63orrections\x18\x04 \x03(\x0b\x32 .shared_proto.v1.FieldCorrection\x12\x37\n\x0clist_entries\x18\x05 \x03(\x0b\x32!.shared_proto.v1.EpisodeListEntry\x12\x16\n\x0e\x65pisode_number\x18\x06 \x01(\x05\"t\n\x14MergeEpisodeResponse\x12)\n\x07\x65pisode\x18\x01 \x01(\x0b\x32\x18.shared_proto.v1.Episode\x12\x31\n\x0cpage_sources\x18\x02 \x03(\x0b\x32\x1b.shared_proto.v1.PageSource\"\x90\x01\n\x15MergeCharacterRequest\x12\x14\n\x0c\x63haracter_id\x18\x01 \x01(\t\x12*\n\x05pages\x18\x02 \x03(\x0b\x32\x1b.shared_proto.v1.StoredPage\x12\x35\n\x0b\x63orrections\x18\x03 \x03(\x0b\x32 .shared_proto.v1.FieldCorrection\"z\n\x16MergeCharacterResponse\x12-\n\tcharacter\x18\x01 \x01(\x0b\x32\x1a.shared_proto.v1.Character\x12\x31\n\x0cpage_sources\x18\x02 \x03(\x0b\x32\x1b.shared_proto.v1.PageSource2\xeb\x04\n\x11\x45nrichmentService\x12U\n\x06Health\x12$.enrichment_service.v1.HealthRequest\x1a%.enrichment_service.v1.HealthResponse\x12\x64\n\x0bRunPipeline\x12).enrichment_service.v1.RunPipelineRequest\x1a*.enrichment_service.v1.RunPipelineResponse\x12^\n\tFetchPage\x12\'.enrichment_service.v1.FetchPageRequest\x1a(.enrichment_service.v1.FetchPageResponse\x12\x61\n\nMergeAnime\x12(.enrichment_service.v1.MergeAnimeRequest\x1a).enrichment_service.v1.MergeAnimeResponse\x12g\n\x0cMergeEpisode\x12*.enrichment_service.v1.MergeEpisodeRequest\x1a+.enrichment_service.v1.MergeEpisodeResponse\x12m\n\x0eMergeCharacter\x12,.enrichment_service.v1.MergeCharacterRequest\x1a-.enrichment_service.v1.MergeCharacterResponseb\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n\x1bv1/enrichment_service.proto\x12\x15\x65nrichment_service.v1\x1a\x1egoogle/protobuf/duration.proto\x1a\x1bshared_proto/v1/anime.proto\x1a\x1bshared_proto/v1/error.proto\x1a\x1bshared_proto/v1/merge.proto\x1a\"shared_proto/v1/review_cases.proto\"\x0f\n\rHealthRequest\"v\n\x0eHealthResponse\x12\x0f\n\x07healthy\x18\x01 \x01(\x08\x12\x0f\n\x07service\x18\x02 \x01(\t\x12\x14\n\x0c\x64\x65tails_json\x18\x03 \x01(\t\x12,\n\x05\x65rror\x18\x04 \x01(\x0b\x32\x1d.shared_proto.v1.ErrorDetails\"\xc5\x01\n\x12RunPipelineRequest\x12\x11\n\tfile_path\x18\x01 \x01(\t\x12\x12\n\x05index\x18\x02 \x01(\x05H\x00\x88\x01\x01\x12\r\n\x05title\x18\x03 \x01(\t\x12\x11\n\tagent_dir\x18\x04 \x01(\t\x12\x15\n\rskip_services\x18\x05 \x03(\t\x12\x15\n\ronly_services\x18\x06 \x03(\t\x12\x17\n\x0fskip_characters\x18\x07 \x01(\x08\x12\x15\n\rskip_episodes\x18\x08 \x01(\x08\x42\x08\n\x06_index\"~\n\x13RunPipelineResponse\x12\x0f\n\x07success\x18\x01 \x01(\x08\x12\x13\n\x0boutput_path\x18\x02 \x01(\t\x12\x13\n\x0bresult_json\x18\x03 \x01(\t\x12,\n\x05\x65rror\x18\x04 \x01(\x0b\x32\x1d.shared_proto.v1.ErrorDetails\"j\n\x10\x46\x65tchPageRequest\x12*\n\x08page_key\x18\x01 \x01(\x0b\x32\x18.shared_proto.v1.PageKey\x12*\n\x07max_age\x18\x02 \x01(\x0b\x32\x19.google.protobuf.Duration\">\n\x11\x46\x65tchPageResponse\x12)\n\x04page\x18\x01 \x01(\x0b\x32\x1b.shared_proto.v1.StoredPage\"\xbb\x02\n\x11MergeAnimeRequest\x12\x10\n\x08\x61nime_id\x18\x01 \x01(\t\x12\x31\n\x0csource_pages\x18\x02 \x03(\x0b\x32\x1b.shared_proto.v1.StoredPage\x12\x36\n\x14partial_source_pages\x18\x03 \x03(\x0b\x32\x18.shared_proto.v1.PageKey\x12\x35\n\x0b\x63orrections\x18\x04 \x03(\x0b\x32 .shared_proto.v1.FieldCorrection\x12\x37\n\x0fgenerated_texts\x18\x05 \x03(\x0b\x32\x1e.shared_proto.v1.GeneratedText\x12\x39\n\x0eknown_episodes\x18\x06 \x03(\x0b\x32!.shared_proto.v1.EpisodeReference\"\xfc\x01\n\x12MergeAnimeResponse\x12%\n\x05\x61nime\x18\x01 \x01(\x0b\x32\x16.shared_proto.v1.Anime\x12\x33\n\x08\x65pisodes\x18\x02 \x03(\x0b\x32!.shared_proto.v1.EpisodeReference\x12\x37\n\x0frelation_claims\x18\x03 \x03(\x0b\x32\x1e.shared_proto.v1.RelationClaim\x12\x1e\n\x16provider_synopses_hash\x18\x04 \x01(\t\x12\x31\n\x0cpage_sources\x18\x05 \x03(\x0b\x32\x1b.shared_proto.v1.PageSource\"\xef\x01\n\x13MergeEpisodeRequest\x12\x12\n\nepisode_id\x18\x01 \x01(\t\x12\x10\n\x08\x61nime_id\x18\x02 \x01(\t\x12*\n\x05pages\x18\x03 \x03(\x0b\x32\x1b.shared_proto.v1.StoredPage\x12\x35\n\x0b\x63orrections\x18\x04 \x03(\x0b\x32 .shared_proto.v1.FieldCorrection\x12\x37\n\x0clist_entries\x18\x05 \x03(\x0b\x32!.shared_proto.v1.EpisodeListEntry\x12\x16\n\x0e\x65pisode_number\x18\x06 \x01(\x05\"t\n\x14MergeEpisodeResponse\x12)\n\x07\x65pisode\x18\x01 \x01(\x0b\x32\x18.shared_proto.v1.Episode\x12\x31\n\x0cpage_sources\x18\x02 \x03(\x0b\x32\x1b.shared_proto.v1.PageSource\"\x90\x01\n\x15MergeCharacterRequest\x12\x14\n\x0c\x63haracter_id\x18\x01 \x01(\t\x12*\n\x05pages\x18\x02 \x03(\x0b\x32\x1b.shared_proto.v1.StoredPage\x12\x35\n\x0b\x63orrections\x18\x03 \x03(\x0b\x32 .shared_proto.v1.FieldCorrection\"z\n\x16MergeCharacterResponse\x12-\n\tcharacter\x18\x01 \x01(\x0b\x32\x1a.shared_proto.v1.Character\x12\x31\n\x0cpage_sources\x18\x02 \x03(\x0b\x32\x1b.shared_proto.v1.PageSource\"i\n\x18StartSeedCleaningRequest\x12\x11\n\tseed_file\x18\x01 \x01(\t\x12\x10\n\x08\x64\x61ta_dir\x18\x02 \x01(\t\x12\x10\n\x08no_fetch\x18\x03 \x01(\x08\x12\x16\n\x0erefetch_stored\x18\x04 \x01(\x08\"0\n\x1cGetSeedCleaningStatusRequest\x12\x10\n\x08\x64\x61ta_dir\x18\x01 \x01(\t2\xb5\x06\n\x11\x45nrichmentService\x12U\n\x06Health\x12$.enrichment_service.v1.HealthRequest\x1a%.enrichment_service.v1.HealthResponse\x12\x64\n\x0bRunPipeline\x12).enrichment_service.v1.RunPipelineRequest\x1a*.enrichment_service.v1.RunPipelineResponse\x12^\n\tFetchPage\x12\'.enrichment_service.v1.FetchPageRequest\x1a(.enrichment_service.v1.FetchPageResponse\x12\x61\n\nMergeAnime\x12(.enrichment_service.v1.MergeAnimeRequest\x1a).enrichment_service.v1.MergeAnimeResponse\x12g\n\x0cMergeEpisode\x12*.enrichment_service.v1.MergeEpisodeRequest\x1a+.enrichment_service.v1.MergeEpisodeResponse\x12m\n\x0eMergeCharacter\x12,.enrichment_service.v1.MergeCharacterRequest\x1a-.enrichment_service.v1.MergeCharacterResponse\x12_\n\x11StartSeedCleaning\x12/.enrichment_service.v1.StartSeedCleaningRequest\x1a\x19.shared_proto.v1.RunState\x12g\n\x15GetSeedCleaningStatus\x12\x33.enrichment_service.v1.GetSeedCleaningStatusRequest\x1a\x19.shared_proto.v1.RunStateb\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
 _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'v1.enrichment_service_pb2', _globals)
 if not _descriptor._USE_C_DESCRIPTORS:
   DESCRIPTOR._loaded_options = None
-  _globals['_HEALTHREQUEST']._serialized_start=173
-  _globals['_HEALTHREQUEST']._serialized_end=188
-  _globals['_HEALTHRESPONSE']._serialized_start=190
-  _globals['_HEALTHRESPONSE']._serialized_end=308
-  _globals['_RUNPIPELINEREQUEST']._serialized_start=311
-  _globals['_RUNPIPELINEREQUEST']._serialized_end=508
-  _globals['_RUNPIPELINERESPONSE']._serialized_start=510
-  _globals['_RUNPIPELINERESPONSE']._serialized_end=636
-  _globals['_FETCHPAGEREQUEST']._serialized_start=638
-  _globals['_FETCHPAGEREQUEST']._serialized_end=744
-  _globals['_FETCHPAGERESPONSE']._serialized_start=746
-  _globals['_FETCHPAGERESPONSE']._serialized_end=808
-  _globals['_MERGEANIMEREQUEST']._serialized_start=811
-  _globals['_MERGEANIMEREQUEST']._serialized_end=1126
-  _globals['_MERGEANIMERESPONSE']._serialized_start=1129
-  _globals['_MERGEANIMERESPONSE']._serialized_end=1381
-  _globals['_MERGEEPISODEREQUEST']._serialized_start=1384
-  _globals['_MERGEEPISODEREQUEST']._serialized_end=1623
-  _globals['_MERGEEPISODERESPONSE']._serialized_start=1625
-  _globals['_MERGEEPISODERESPONSE']._serialized_end=1741
-  _globals['_MERGECHARACTERREQUEST']._serialized_start=1744
-  _globals['_MERGECHARACTERREQUEST']._serialized_end=1888
-  _globals['_MERGECHARACTERRESPONSE']._serialized_start=1890
-  _globals['_MERGECHARACTERRESPONSE']._serialized_end=2012
-  _globals['_ENRICHMENTSERVICE']._serialized_start=2015
-  _globals['_ENRICHMENTSERVICE']._serialized_end=2634
+  _globals['_HEALTHREQUEST']._serialized_start=209
+  _globals['_HEALTHREQUEST']._serialized_end=224
+  _globals['_HEALTHRESPONSE']._serialized_start=226
+  _globals['_HEALTHRESPONSE']._serialized_end=344
+  _globals['_RUNPIPELINEREQUEST']._serialized_start=347
+  _globals['_RUNPIPELINEREQUEST']._serialized_end=544
+  _globals['_RUNPIPELINERESPONSE']._serialized_start=546
+  _globals['_RUNPIPELINERESPONSE']._serialized_end=672
+  _globals['_FETCHPAGEREQUEST']._serialized_start=674
+  _globals['_FETCHPAGEREQUEST']._serialized_end=780
+  _globals['_FETCHPAGERESPONSE']._serialized_start=782
+  _globals['_FETCHPAGERESPONSE']._serialized_end=844
+  _globals['_MERGEANIMEREQUEST']._serialized_start=847
+  _globals['_MERGEANIMEREQUEST']._serialized_end=1162
+  _globals['_MERGEANIMERESPONSE']._serialized_start=1165
+  _globals['_MERGEANIMERESPONSE']._serialized_end=1417
+  _globals['_MERGEEPISODEREQUEST']._serialized_start=1420
+  _globals['_MERGEEPISODEREQUEST']._serialized_end=1659
+  _globals['_MERGEEPISODERESPONSE']._serialized_start=1661
+  _globals['_MERGEEPISODERESPONSE']._serialized_end=1777
+  _globals['_MERGECHARACTERREQUEST']._serialized_start=1780
+  _globals['_MERGECHARACTERREQUEST']._serialized_end=1924
+  _globals['_MERGECHARACTERRESPONSE']._serialized_start=1926
+  _globals['_MERGECHARACTERRESPONSE']._serialized_end=2048
+  _globals['_STARTSEEDCLEANINGREQUEST']._serialized_start=2050
+  _globals['_STARTSEEDCLEANINGREQUEST']._serialized_end=2155
+  _globals['_GETSEEDCLEANINGSTATUSREQUEST']._serialized_start=2157
+  _globals['_GETSEEDCLEANINGSTATUSREQUEST']._serialized_end=2205
+  _globals['_ENRICHMENTSERVICE']._serialized_start=2208
+  _globals['_ENRICHMENTSERVICE']._serialized_end=3029
 # @@protoc_insertion_point(module_scope)

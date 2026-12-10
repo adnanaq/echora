@@ -75,6 +75,25 @@ def test_setup_observability_otel_enabled_passes_settings_to_setup_telemetry() -
     assert arguments["enable_redis_instrumentation"] is True
 
 
+def test_setup_observability_otel_disabled_configures_standard_logging() -> None:
+    with patch.dict(
+        "os.environ",
+        {"ENVIRONMENT": "development", "OTEL_ENABLED": "false", "LOG_LEVEL": "INFO"},
+        clear=True,
+    ):
+        settings = Settings()
+
+    with patch.object(
+        main, "setup_standard_logging", autospec=True
+    ) as setup_standard_logging:
+        main._setup_observability(settings)
+
+    setup_standard_logging.assert_called_once_with(
+        level="INFO",
+        log_format=settings.service.log_format,
+    )
+
+
 @pytest.mark.asyncio
 async def test_publish_initial_readiness_healthy_qdrant_sets_serving() -> None:
     servicer = health.aio.HealthServicer()

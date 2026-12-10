@@ -6,6 +6,7 @@ from work_matching.page_placement import (
     list_placeable_page_keys,
     place_pages_without_review,
     read_placement,
+    read_work_number,
     write_placement,
 )
 
@@ -123,3 +124,30 @@ def test_write_placement_gives_text_read(placement_text: str) -> None:
     placement = read_placement(placement_text)
     assert placement is not None
     assert write_placement(placement) == placement_text
+
+
+@pytest.mark.parametrize(
+    ("work_word", "expected"),
+    [
+        ("work 1", 1),
+        ("work 12", 12),
+    ],
+)
+def test_read_work_number_case_work_word_gives_number(
+    work_word: str, expected: int
+) -> None:
+    assert read_work_number(work_word) == expected
+
+
+@pytest.mark.parametrize(
+    "work_word",
+    [
+        "work 0",
+        "work 01",
+        "other work",
+        "dropped",
+        "work 1, partial in work 2",
+    ],
+)
+def test_read_work_number_non_work_word_gives_none(work_word: str) -> None:
+    assert read_work_number(work_word) is None

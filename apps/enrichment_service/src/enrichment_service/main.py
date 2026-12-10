@@ -17,7 +17,7 @@ from enrichment.sources.base.browser import configure_browser_pool
 from enrichment_proto.v1 import enrichment_service_pb2_grpc
 from grpc_health.v1 import health, health_pb2, health_pb2_grpc
 from http_cache import close_cache
-from observability import setup_telemetry
+from observability import setup_standard_logging, setup_telemetry
 
 from .routes import EnrichmentRoutes
 from .runtime import EnrichmentRuntime, build_runtime
@@ -27,6 +27,10 @@ logger = logging.getLogger(__name__)
 
 def _setup_observability(settings) -> None:
     if not settings.observability.otel_enabled:
+        setup_standard_logging(
+            level=settings.service.log_level,
+            log_format=settings.service.log_format,
+        )
         return
 
     setup_telemetry(

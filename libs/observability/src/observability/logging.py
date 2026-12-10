@@ -44,6 +44,55 @@ _LOGGER_PROVIDER: LoggerProvider | None = None
 # Log levels that are always passed through regardless of sample rate.
 _UNSAMPLED_LEVELS = frozenset({"warning", "error", "critical"})
 
+ECHORA_LOGGERS: tuple[str, ...] = (
+    "__main__",
+    "agent_service",
+    "common",
+    "enrichment",
+    "enrichment_service",
+    "http_cache",
+    "match_suggestions",
+    "observability",
+    "qdrant_db",
+    "review_page",
+    "seed_cleaning",
+    "vector_db_interface",
+    "vector_processing",
+    "vector_service",
+    "work_matching",
+)
+
+
+def _apply_logger_levels(app_level: int) -> None:
+    root_level = max(logging.WARNING, app_level)
+    logging.getLogger().setLevel(root_level)
+    for logger_name in ECHORA_LOGGERS:
+        logging.getLogger(logger_name).setLevel(app_level)
+
+
+def setup_standard_logging(
+    *,
+    level: str = "INFO",
+    log_format: str = "%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+) -> None:
+    """Configure standard stream logging with third-party loggers capped at WARNING.
+
+    Sets the root logger to at least ``WARNING`` so noisy third-party
+    dependencies emit only warnings and errors, while Echora packages log at
+    ``level``.
+
+    Args:
+        level: Minimum logging level for Echora packages (for example ``"INFO"``).
+        log_format: Standard library logging format string.
+    """
+    app_level = getattr(logging, level.upper(), logging.INFO)
+    root_logger = logging.getLogger()
+    if not root_logger.handlers:
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter(log_format))
+        root_logger.addHandler(handler)
+    _apply_logger_levels(app_level)
+
 
 def setup_logging(
     *,
@@ -117,9 +166,10 @@ def setup_logging(
     stdout_handler = logging.StreamHandler()
     stdout_handler.setFormatter(logging.Formatter("%(message)s"))
 
-    # root logger configuration
+    # root logger configuration: keep third-party loggers at WARNING+ while
+    # Echora packages log at the configured level and propagate to handlers.
     root_logger = logging.getLogger()
-    root_logger.setLevel(getattr(logging, level.upper()))
+    _apply_logger_levels(getattr(logging, level.upper(), logging.INFO))
 
     # Remove existing handlers to avoid duplicates
     for h in root_logger.handlers[:]:

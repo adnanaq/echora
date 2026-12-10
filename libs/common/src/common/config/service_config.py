@@ -21,6 +21,12 @@ class ServiceConfig(EnvSettings):
     enrichment_service_port: int = Field(
         default=8002, ge=1, le=65535, description="Enrichment service port"
     )
+    agent_service_host: str = Field(
+        default="0.0.0.0", description="Agent service host address"
+    )
+    agent_service_port: int = Field(
+        default=8005, ge=1, le=65535, description="Agent service port"
+    )
     enable_gpu: bool = Field(
         default=False,
         description=(
@@ -94,3 +100,22 @@ class ServiceConfig(EnvSettings):
                 f"max_batch_size ({self.max_batch_size})"
             )
         return self
+
+    @staticmethod
+    def resolve_client_address(configured_host: str, port: int) -> str:
+        """Return a connectable ``host:port`` address, mapping ``0.0.0.0`` to loopback.
+
+        Args:
+            configured_host: Configured bind or service host name.
+            port: Service port number.
+
+        Returns:
+            ``127.0.0.1:<port>`` when ``configured_host`` is ``0.0.0.0``,
+            otherwise ``<configured_host>:<port>``.
+        """
+        host = (
+            "127.0.0.1"
+            if configured_host == "0.0.0.0"  # noqa: S104
+            else configured_host
+        )
+        return f"{host}:{port}"

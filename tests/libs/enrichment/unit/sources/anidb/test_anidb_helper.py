@@ -730,3 +730,22 @@ async def test_main_all_command_writes_every_part(
     assert json.loads((output_dir / "anidb_anime.json").read_text())["title"] == (
         "One Piece"
     )
+
+
+async def test_fetch_xml_cache_only_sends_only_if_cached_and_returns_none_on_504(
+    cache, session, response
+) -> None:
+    response.status = 504
+    helper = AniDBHelper(
+        EnrichmentConfig(anidb_min_request_interval=_SHORTEST_GAP),
+        cache,
+        cache_only=True,
+    )
+
+    result = await helper._fetch_xml(69)
+
+    assert result is None
+    assert session.get.call_count == 1
+    assert session.get.call_args.kwargs["headers"] == {
+        "Cache-Control": "only-if-cached"
+    }

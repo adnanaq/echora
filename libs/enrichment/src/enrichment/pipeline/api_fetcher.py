@@ -147,9 +147,9 @@ class ApiFetcher:
         )
 
         if only_services:
-            logger.info(f"Only fetching services: {only_services}")
+            logger.debug(f"Only fetching services: {only_services}")
         elif skip_services:
-            logger.info(f"Skipping services: {skip_services}")
+            logger.debug(f"Skipping services: {skip_services}")
 
         start_time = time.time()
         tasks: list[tuple[str, Any]] = [
@@ -181,8 +181,7 @@ class ApiFetcher:
         }
 
         elapsed = time.time() - start_time
-        logger.info(f"Fetched all API data in {elapsed:.2f} seconds")
-        self._log_performance_metrics(elapsed)
+        self._log_performance_metrics(elapsed, is_single_service=len(helpers) == 1)
 
         return results
 
@@ -277,29 +276,32 @@ class ApiFetcher:
 
         return results
 
-    def _log_performance_metrics(self, total_time: float) -> None:
-        """Log per-service timings, errors, and overall success rate.
+    def _log_performance_metrics(
+        self, total_time: float, *, is_single_service: bool = False
+    ) -> None:
+        """Log per-service timings, errors, and overall success rate in one line.
 
         Args:
             total_time: Total elapsed seconds for the parallel fetch.
+            is_single_service: Emit summary at DEBUG when only one provider ran.
         """
-        logger.info("API Performance Metrics:")
-        logger.info(f"  Total Time: {total_time:.2f}s")
-
-        for api, timing in self.api_timings.items():
-            logger.info(f"  {api}: {timing:.2f}s")
+        total_apis = len(self.api_timings) + len(self.api_errors)
+        timings = ", ".join(
+            f"{api}={timing:.2f}s" for api, timing in self.api_timings.items()
+        )
+        summary = (
+            f"Fetched {len(self.api_timings)}/{total_apis} APIs in {total_time:.2f}s"
+        )
+        if timings:
+            summary = f"{summary} ({timings})"
+        log_fn = logger.debug if is_single_service else logger.info
+        log_fn(summary)
 
         if self.api_errors:
-            logger.warning("API Errors:")
-            for api, error in self.api_errors.items():
-                logger.warning(f"  {api}: {error}")
-
-        # Calculate success rate
-        total_apis = len(self.api_timings) + len(self.api_errors)
-        success_rate = (
-            (len(self.api_timings) / total_apis * 100) if total_apis > 0 else 0
-        )
-        logger.info(f"  Success Rate: {success_rate:.1f}%")
+            errors = ", ".join(
+                f"{api}={error}" for api, error in self.api_errors.items()
+            )
+            logger.warning(f"API errors: {errors}")
 
     async def __aenter__(self) -> ApiFetcher:
         """Enter async context."""

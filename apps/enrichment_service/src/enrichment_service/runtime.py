@@ -13,6 +13,8 @@ from typing import TYPE_CHECKING
 from common.config import EnrichmentConfig, Settings
 from http_cache import HTTPCacheManager, configure_cache
 
+from .seed_cleaning_runner import SeedCleaningRunner
+
 if TYPE_CHECKING:
     from enrichment.sources.base.page_fetcher import PageFetcher
 
@@ -26,6 +28,7 @@ class EnrichmentRuntime:
     enrichment: EnrichmentConfig
     cache: HTTPCacheManager
     page_fetchers: dict[str, PageFetcher] = field(default_factory=dict)
+    seed_cleaning_runner: SeedCleaningRunner | None = None
 
 
 async def build_runtime(settings: Settings) -> EnrichmentRuntime:
@@ -39,11 +42,21 @@ async def build_runtime(settings: Settings) -> EnrichmentRuntime:
     """
     from .routes.fetch_page import build_page_fetchers
 
+    enrichment = settings.enrichment
+    cache = configure_cache(settings.cache, settings.redis)
+    agent_service_address = settings.service.resolve_client_address(
+        settings.service.agent_service_host, settings.service.agent_service_port
+    )
     runtime = EnrichmentRuntime(
         default_file_path=settings.service.enrichment_default_file_path,
         output_dir=settings.service.enrichment_output_dir,
-        enrichment=settings.enrichment,
-        cache=configure_cache(settings.cache, settings.redis),
+        enrichment=enrichment,
+        cache=cache,
+        seed_cleaning_runner=SeedCleaningRunner(
+            enrichment=enrichment,
+            cache=cache,
+            agent_service_address=agent_service_address,
+        ),
     )
     runtime.page_fetchers = build_page_fetchers(runtime)
     return runtime

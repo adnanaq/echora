@@ -14,13 +14,11 @@ def test_review_page_config_defaults_listen_on_localhost_only() -> None:
         config.review_page_port,
         config.review_page_data_dir,
         config.review_page_seed_file,
-        config.review_page_clean_seed_script,
     ) == (
         "127.0.0.1",
         8003,
         Path("data/seed_cleaning"),
         None,
-        Path("scripts/clean_seed.py"),
     )
 
 

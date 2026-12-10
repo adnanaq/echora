@@ -63,7 +63,7 @@ logger = logging.getLogger(__name__)
 
 
 # Requests between two progress lines of one provider queue.
-_REQUESTS_PER_PROGRESS_LINE = 100
+_REQUESTS_PER_PROGRESS_LINE = 25
 
 
 def _log_queue_progress(

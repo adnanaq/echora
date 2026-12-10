@@ -6,6 +6,7 @@ import "google/protobuf/duration.proto";
 import "shared_proto/v1/anime.proto";
 import "shared_proto/v1/error.proto";
 import "shared_proto/v1/merge.proto";
+import "shared_proto/v1/review_cases.proto";
 
 // RPCs for enrichment pipeline health and execution.
 service EnrichmentService {
@@ -21,6 +22,10 @@ service EnrichmentService {
   rpc MergeEpisode(MergeEpisodeRequest) returns (MergeEpisodeResponse);
   // Maps stored character pages and applies corrections into one character.
   rpc MergeCharacter(MergeCharacterRequest) returns (MergeCharacterResponse);
+  // Starts a background seed-cleaning run if none is active.
+  rpc StartSeedCleaning(StartSeedCleaningRequest) returns (shared_proto.v1.RunState);
+  // Reports whether a seed-cleaning run is active and the last exit code.
+  rpc GetSeedCleaningStatus(GetSeedCleaningStatusRequest) returns (shared_proto.v1.RunState);
 }
 
 // Empty request for health checks.
@@ -128,4 +133,17 @@ message MergeCharacterRequest {
 message MergeCharacterResponse {
   shared_proto.v1.Character character = 1;
   repeated shared_proto.v1.PageSource page_sources = 2;
+}
+
+// Request to start a background seed-cleaning run.
+message StartSeedCleaningRequest {
+  string seed_file = 1;
+  string data_dir = 2;
+  bool no_fetch = 3;
+  bool refetch_stored = 4;
+}
+
+// Request for the current seed-cleaning run state.
+message GetSeedCleaningStatusRequest {
+  string data_dir = 1;
 }

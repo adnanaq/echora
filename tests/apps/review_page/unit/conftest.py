@@ -13,7 +13,6 @@ from review_page.errors import (
 )
 from review_page.file_review_case_source import FileReviewCaseSource
 from review_page.models import InvalidNamedPageKeyReason
-from review_page.review_case_messages import convert_case_to_message
 from review_page.review_case_source import ReviewCaseSource
 from shared_proto.v1 import review_cases_pb2
 from work_matching import (
@@ -22,6 +21,7 @@ from work_matching import (
     SavedAnswerChangedError,
     UnknownCaseError,
 )
+from work_matching.review_case_messages import convert_case_to_message
 
 _REVIEW_CASE_FIXTURE = (
     Path(__file__).parents[3]
@@ -59,7 +59,7 @@ def fixture_source(tmp_path_factory, correction_lines, entries_to_check_text):
     (data_dir / "entries_to_check.json").write_text(
         entries_to_check_text, encoding="utf-8"
     )
-    return FileReviewCaseSource(data_dir, data_dir / "clean_seed.py")
+    return FileReviewCaseSource(data_dir)
 
 
 @pytest.fixture(scope="session")

@@ -4,6 +4,7 @@ from google.protobuf import duration_pb2 as _duration_pb2
 from shared_proto.v1 import anime_pb2 as _anime_pb2
 from shared_proto.v1 import error_pb2 as _error_pb2
 from shared_proto.v1 import merge_pb2 as _merge_pb2
+from shared_proto.v1 import review_cases_pb2 as _review_cases_pb2
 from google.protobuf.internal import containers as _containers
 from google.protobuf import descriptor as _descriptor
 from google.protobuf import message as _message
@@ -145,3 +146,21 @@ class MergeCharacterResponse(_message.Message):
     character: _anime_pb2.Character
     page_sources: _containers.RepeatedCompositeFieldContainer[_merge_pb2.PageSource]
     def __init__(self, character: _Optional[_Union[_anime_pb2.Character, _Mapping]] = ..., page_sources: _Optional[_Iterable[_Union[_merge_pb2.PageSource, _Mapping]]] = ...) -> None: ...
+
+class StartSeedCleaningRequest(_message.Message):
+    __slots__ = ("seed_file", "data_dir", "no_fetch", "refetch_stored")
+    SEED_FILE_FIELD_NUMBER: _ClassVar[int]
+    DATA_DIR_FIELD_NUMBER: _ClassVar[int]
+    NO_FETCH_FIELD_NUMBER: _ClassVar[int]
+    REFETCH_STORED_FIELD_NUMBER: _ClassVar[int]
+    seed_file: str
+    data_dir: str
+    no_fetch: bool
+    refetch_stored: bool
+    def __init__(self, seed_file: _Optional[str] = ..., data_dir: _Optional[str] = ..., no_fetch: _Optional[bool] = ..., refetch_stored: _Optional[bool] = ...) -> None: ...
+
+class GetSeedCleaningStatusRequest(_message.Message):
+    __slots__ = ("data_dir",)
+    DATA_DIR_FIELD_NUMBER: _ClassVar[int]
+    data_dir: str
+    def __init__(self, data_dir: _Optional[str] = ...) -> None: ...

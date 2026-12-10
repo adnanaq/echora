@@ -32,7 +32,7 @@ The domain types (`Anime`, `Episode`, `Character` and their enums) are defined o
 | `protos/enrichment_service/v1/enrichment_service.proto` | `enrichment_service.v1` | Exists, new methods planned, see [[#EnrichmentService (planned methods)]]                                     |
 | `protos/events/v1/events.proto`                         | `events.v1`             | ~~Planned (ECHO-90)~~ Exists (`CatalogueEvent`, `AnimeStatusChangedNotification`, `EpisodeAiredNotification`) |
 | `protos/postgres_service/v1/postgres_service.proto`     | `postgres_service.v1`   | ~~Planned (ECHO-97)~~ Exists                                                                                  |
-| `protos/agent_service/v1/agent_service.proto`           | `agent_service.v1`      | Planned (ECHO-91)                                                                                             |
+| `protos/agent_service/v1/agent_service.proto`           | `agent_service.v1`      | Exists with the review answer suggestions (ECHO-137), more methods planned (ECHO-91)                          |
 
 ## Catalogue Events
 
@@ -344,7 +344,39 @@ message ProviderText {  // (ECHO-164)
 
 ### AgentService (planned methods)
 
-The Agent Service has no method for writing a field. A refresh starts `RunAgentBranchWorkflow` on the `agent-service` queue, and the workflows read their input and save their output through the PostgreSQL Service, so nothing calls the Agent Service to fill a field. It serves gRPC health now, and natural-language search later. Character attributes come as more agent branches. See [[agent_service|Agent Service]]. (ECHO-91)
+The Agent Service has no method for writing a field. A refresh starts `RunAgentBranchWorkflow` on the `agent-service` queue, and the workflows read their input and save their output through the PostgreSQL Service, so nothing calls the Agent Service to fill a field. It serves gRPC health, the review answer suggestions `JudgeOpenCases` and `SuggestPageAnswers` (ECHO-137), whose answers are saved through the PostgreSQL Service's `SavePagePairJudgments` and read with `ListPagePairJudgments` (ECHO-169), and natural-language search later. Character attributes come as more agent branches. See [[agent_service|Agent Service]]. (ECHO-91)
+
+```protobuf
+// protos/agent_service/v1/agent_service.proto
+service AgentService {
+  rpc SuggestPageAnswers(SuggestPageAnswersRequest) returns (SuggestPageAnswersResponse);  // (ECHO-137)
+  rpc JudgeOpenCases(JudgeOpenCasesRequest) returns (JudgeOpenCasesResponse);              // (ECHO-137)
+}
+
+message SuggestPageAnswersRequest {  // (ECHO-137)
+  shared_proto.v1.ReviewCase review_case = 1;
+}
+
+message PageAnswerSuggestion {  // (ECHO-137)
+  string page_key = 1;
+  string answer_word = 2;                    // the place as a review answer writes it
+  double score = 3;                          // from 0.7 to 1, its least sure answer
+}
+
+message SuggestPageAnswersResponse {  // (ECHO-137)
+  repeated PageAnswerSuggestion page_suggestions = 1;  // sorted by page key; empty for an answered case
+}
+
+message JudgeOpenCasesRequest {  // (ECHO-137)
+  repeated shared_proto.v1.ReviewCase review_cases = 1;
+  map<string, string> synopses_by_page_key = 2;  // only the paired pages, placeholders left out
+}
+
+message JudgeOpenCasesResponse {  // (ECHO-137); input_token_count removed (ECHO-169)
+  int32 judged_pair_count = 1;
+  int32 failed_pair_count = 2;
+}
+```
 
 ### PostgresService (planned)
 
@@ -395,6 +427,10 @@ service PostgresService {
   rpc CreateFeelTermReviews(CreateFeelTermReviewsRequest) returns (CreateFeelTermReviewsResponse);  // (ECHO-163)
   rpc AddFeelTerms(AddFeelTermsRequest) returns (AddFeelTermsResponse);  // (ECHO-163)
   rpc ListBlankFieldEntities(ListBlankFieldEntitiesRequest) returns (ListBlankFieldEntitiesResponse);  // (ECHO-162)
+
+  // Page pair judgments, for the Agent Service's review answer suggestions
+  rpc SavePagePairJudgments(SavePagePairJudgmentsRequest) returns (SavePagePairJudgmentsResponse);  // (ECHO-169)
+  rpc ListPagePairJudgments(ListPagePairJudgmentsRequest) returns (ListPagePairJudgmentsResponse);  // (ECHO-169)
 
   // Reads, for event consumers and the backend
   rpc GetAnime(GetAnimeRequest) returns (GetAnimeResponse);  // ~~(ECHO-108)~~
@@ -808,6 +844,36 @@ message ListBlankFieldEntitiesRequest {  // (ECHO-162)
 
 message ListBlankFieldEntitiesResponse {  // (ECHO-162)
   repeated string entity_ids = 1;            // in ID order, each with no AI value and no correction in at least one field
+}
+
+message PagePair {  // (ECHO-169)
+  shared_proto.v1.PageKey first_page = 1;    // the smaller page key first (byte order); entity_type must be ENTITY_TYPE_ANIME or INVALID_ARGUMENT
+  shared_proto.v1.PageKey second_page = 2;
+}
+
+message PagePairJudgment {  // (ECHO-169)
+  PagePair page_pair = 1;
+  string question_version = 2;               // hash of the question wording and the Jev model
+  string request_fingerprint = 3;            // hash of the state sent about the two pages
+  double is_same_franchise = 4;
+  double is_same_work = 5;
+  double is_first_work_part_of_second_work = 6;
+  double is_second_work_part_of_first_work = 7;
+  google.protobuf.Timestamp judged_at = 8;
+}
+
+message SavePagePairJudgmentsRequest {  // (ECHO-169)
+  repeated PagePairJudgment judgments = 1;   // a row changes only when its question version or fingerprint differs
+}
+
+message SavePagePairJudgmentsResponse {}  // (ECHO-169)
+
+message ListPagePairJudgmentsRequest {  // (ECHO-169)
+  repeated PagePair page_pairs = 1;
+}
+
+message ListPagePairJudgmentsResponse {  // (ECHO-169)
+  repeated PagePairJudgment judgments = 1;   // the stored rows of the pairs asked for; a pair with none is left out
 }
 
 message MarkEpisodeAiredRequest {  // (ECHO-103)

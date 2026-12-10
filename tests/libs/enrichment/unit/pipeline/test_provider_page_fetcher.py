@@ -174,7 +174,9 @@ async def test_search_animeschedule_found_through_mal_page_stored_as_searched_pa
         {("animeschedule", MAL): {"title": "One Piece", "sources": [SCHEDULE, MAL]}},
     )
     await fetcher.search_animeschedule([_one_piece(MAL, KITSU)])
-    searched_page = ProviderPageStore(tmp_path / "pages.jsonl").get_page(SCHEDULE)
+    searched_page = ProviderPageStore(tmp_path / "pages.jsonl").get_page(
+        "animeschedule:anime:one-piece"
+    )
     assert searched_page is not None
     assert searched_page.searched_by == ("mal:anime:21",)
     assert api_fetcher.requests == [
@@ -385,16 +387,16 @@ async def test_fetch_entry_pages_logs_plan_per_provider_before_fetching(
     )
 
 
-async def test_fetch_entry_pages_logs_progress_every_hundred_requests(
+async def test_fetch_entry_pages_logs_progress_every_twenty_five_requests(
     tmp_path, caplog
 ) -> None:
-    addresses = [f"https://kitsu.app/anime/{number}" for number in range(1, 201)]
+    addresses = [f"https://kitsu.app/anime/{number}" for number in range(1, 51)]
     fetcher, _ = _fetcher(tmp_path, {})
     with caplog.at_level(logging.INFO, logger=provider_page_fetcher.__name__):
         await fetcher.fetch_entry_pages([_one_piece(*addresses)])
     assert [message for message in caplog.messages if "requests made" in message] == [
-        "kitsu: 100/200 requests made",
-        "kitsu: 200/200 requests made",
+        "kitsu: 25/50 requests made",
+        "kitsu: 50/50 requests made",
     ]
 
 

@@ -446,6 +446,19 @@ def test_build_anime_from_raw_rank_without_number_gives_none(
     assert _build({**mal_anime_extracted, "rank_html": "N/A"}).rank is None
 
 
+def test_build_anime_from_raw_placeholder_synopsis_gives_none(
+    mal_anime_extracted,
+) -> None:
+    anime = _build(
+        {
+            **mal_anime_extracted,
+            "synopsis": "No synopsis information has been added to this title. "
+            "Help improve our database by adding a synopsis here.",
+        }
+    )
+    assert anime.synopsis is None
+
+
 def test_build_anime_from_raw_cover_image_adds_large_version_to_pictures() -> None:
     anime = _build(
         {"cover_image_src": "https://cdn.myanimelist.net/images/anime/1/123.jpg"}

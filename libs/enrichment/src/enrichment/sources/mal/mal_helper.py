@@ -79,7 +79,7 @@ class MalHelper(BaseEnrichmentHelper):
             os.path.join(temp_dir, "mal_characters.jsonl") if temp_dir else None
         )
 
-        logger.info(f"Fetching MAL data for: {url}")
+        logger.debug(f"Fetching MAL data for: {url}")
         anime_info = await self._fetch_anime(url, output_path=anime_output_path)
         if not anime_info:
             return None
@@ -115,8 +115,10 @@ class MalHelper(BaseEnrichmentHelper):
                     f"Character detail fetch failed, continuing without characters: {e}"
                 )
 
-        logger.info(f"MAL episodes fetched: {len(episodes_data)} episodes")
-        logger.info(f"MAL characters fetched: {len(characters_data)} characters")
+        if fetch_episodes:
+            logger.info(f"MAL episodes fetched: {len(episodes_data)} episodes")
+        if fetch_characters:
+            logger.info(f"MAL characters fetched: {len(characters_data)} characters")
 
         return normalize_enrichment_payload(
             {
