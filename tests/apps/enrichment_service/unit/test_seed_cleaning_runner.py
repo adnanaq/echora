@@ -2,10 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from pathlib import Path
-from unittest.mock import create_autospec, patch
+from unittest.mock import AsyncMock, create_autospec, patch
 
+import grpc
 import pytest
+from agent_proto.v1 import agent_service_pb2
 from common.config import CacheConfig, EnrichmentConfig, RedisConfig
 from enrichment.pipeline.fetch_summary import FetchSummary
 from enrichment_service import seed_cleaning_runner as runner_module
@@ -268,6 +271,12 @@ async def test_seed_cleaning_runner_judge_open_cases_skips_unavailable_agent(
                 year=1998,
                 addresses_by_page_key={"anilist:anime:1": "https://anilist.co/anime/1"},
             ),
+            "anidb:anime:1": WorkEntry(
+                title="Cowboy Bebop",
+                type="TV",
+                year=1998,
+                addresses_by_page_key={"anidb:anime:1": "https://anidb.net/anime/1"},
+            ),
         },
         pages=(
             ProviderPage(
@@ -277,7 +286,38 @@ async def test_seed_cleaning_runner_judge_open_cases_skips_unavailable_agent(
                 type="TV",
                 year=1998,
             ),
+            ProviderPage(
+                key="anilist:anime:1",
+                address="https://anilist.co/anime/1",
+                titles=["Cowboy Bebop"],
+                type="TV",
+                year=1998,
+            ),
+            ProviderPage(
+                key="anidb:anime:1",
+                address="https://anidb.net/anime/1",
+                titles=["Cowboy Bebop"],
+                type="TV",
+                year=1998,
+            ),
+            ProviderPage(
+                key="animeschedule:anime:cowboy-bebop",
+                address="https://animeschedule.net/anime/cowboy-bebop",
+                titles=["Cowboy Bebop"],
+                type="TV",
+                year=1998,
+                searched_by=("mal:anime:1",),
+            ),
+            ProviderPage(
+                key="kitsu:anime:1",
+                address="https://kitsu.app/anime/1",
+                titles=["Cowboy Bebop"],
+                type="TV",
+                year=1998,
+            ),
         ),
+        placeable_page_keys=("mal:anime:1", "anilist:anime:1", "anidb:anime:1"),
+        suggested_answer={"mal:anime:1": "work 1"},
     )
     answered_case = open_case.model_copy(
         update={
@@ -325,16 +365,272 @@ async def test_seed_cleaning_runner_judge_open_cases_skips_unavailable_agent(
         cache=_build_uncached_manager(),
         agent_service_address="127.0.0.1:1",
     )
+    read_keys: list[str] = []
+    anidb_cache_only_flags: list[bool] = []
+
+    async def _record_synopsis(
+        reader: runner_module.PageSynopsisReader,
+        page: ProviderPage,
+    ) -> str:
+        read_keys.append(page.key)
+        anidb_factory = reader._api_fetcher._factories["anidb"]
+        anidb_helper = anidb_factory(runner._enrichment, runner._cache)
+        anidb_cache_only_flags.append(anidb_helper._cache_only)
+        return "Space bounty hunters"
 
     with patch.object(
         runner_module.PageSynopsisReader,
         "read_synopsis",
-        return_value="Space bounty hunters",
+        side_effect=_record_synopsis,
+        autospec=True,
+    ):
+        await runner._judge_open_cases(data_dir)
+
+    assert sorted(read_keys) == ["anidb:anime:1", "anilist:anime:1", "mal:anime:1"]
+    assert anidb_cache_only_flags == [True, True, True]
+
+
+@pytest.mark.asyncio
+async def test_seed_cleaning_runner_judge_open_cases_succeeds_and_logs_summary(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    data_dir = tmp_path / "seed_cleaning"
+    data_dir.mkdir()
+    open_case = ReviewCase(
+        case_name="case-open",
+        reasons=("details differ",),
+        decisions=(),
+        entries={
+            "mal:anime:1": WorkEntry(
+                title="Cowboy Bebop",
+                type="TV",
+                year=1998,
+                addresses_by_page_key={
+                    "mal:anime:1": "https://myanimelist.net/anime/1"
+                },
+            ),
+            "anilist:anime:1": WorkEntry(
+                title="Cowboy Bebop",
+                type="TV",
+                year=1998,
+                addresses_by_page_key={"anilist:anime:1": "https://anilist.co/anime/1"},
+            ),
+        },
+        pages=(
+            ProviderPage(
+                key="mal:anime:1",
+                address="https://myanimelist.net/anime/1",
+                titles=["Cowboy Bebop"],
+                type="TV",
+                year=1998,
+            ),
+            ProviderPage(
+                key="anilist:anime:1",
+                address="https://anilist.co/anime/1",
+                titles=["Cowboy Bebop"],
+                type="TV",
+                year=1998,
+            ),
+        ),
+        placeable_page_keys=("mal:anime:1", "anilist:anime:1"),
+        suggested_answer={"mal:anime:1": "work 1"},
+    )
+    (data_dir / "review.jsonl").write_text(
+        open_case.model_dump_json() + "\n", encoding="utf-8"
+    )
+    runner = SeedCleaningRunner(
+        enrichment=EnrichmentConfig(),
+        cache=_build_uncached_manager(),
+        agent_service_address="127.0.0.1:8005",
+    )
+    stub = create_autospec(
+        runner_module.agent_service_pb2_grpc.AgentServiceStub, instance=True
+    )
+    stub.JudgeOpenCases = AsyncMock(
+        return_value=agent_service_pb2.JudgeOpenCasesResponse(
+            judged_pair_count=2,
+            failed_pair_count=1,
+            input_token_count=450,
+        )
+    )
+
+    with (
+        caplog.at_level(logging.INFO, logger=runner_module.__name__),
+        patch.object(
+            runner_module.PageSynopsisReader,
+            "read_synopsis",
+            return_value="Space bounty hunters",
+            autospec=True,
+        ),
+        patch.object(
+            runner_module.agent_service_pb2_grpc,
+            "AgentServiceStub",
+            return_value=stub,
+            autospec=True,
+        ),
+    ):
+        await runner._judge_open_cases(data_dir)
+
+    stub.JudgeOpenCases.assert_awaited_once()
+    assert (
+        "Answer suggestions: 2 pairs answered, 1 failed, 450 input tokens billed"
+        in caplog.text
+    )
+
+
+@pytest.mark.asyncio
+async def test_seed_cleaning_runner_judge_open_cases_timeout_skips_gracefully(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    data_dir = tmp_path / "seed_cleaning"
+    data_dir.mkdir()
+    open_case = ReviewCase(
+        case_name="case-open",
+        reasons=("details differ",),
+        decisions=(),
+        entries={
+            "mal:anime:1": WorkEntry(
+                title="Cowboy Bebop",
+                type="TV",
+                year=1998,
+                addresses_by_page_key={
+                    "mal:anime:1": "https://myanimelist.net/anime/1"
+                },
+            ),
+            "anilist:anime:1": WorkEntry(
+                title="Cowboy Bebop",
+                type="TV",
+                year=1998,
+                addresses_by_page_key={"anilist:anime:1": "https://anilist.co/anime/1"},
+            ),
+        },
+        pages=(
+            ProviderPage(
+                key="mal:anime:1",
+                address="https://myanimelist.net/anime/1",
+                titles=["Cowboy Bebop"],
+                type="TV",
+                year=1998,
+            ),
+            ProviderPage(
+                key="anilist:anime:1",
+                address="https://anilist.co/anime/1",
+                titles=["Cowboy Bebop"],
+                type="TV",
+                year=1998,
+            ),
+        ),
+        placeable_page_keys=("mal:anime:1", "anilist:anime:1"),
+        suggested_answer={"mal:anime:1": "work 1"},
+    )
+    (data_dir / "review.jsonl").write_text(
+        open_case.model_dump_json() + "\n", encoding="utf-8"
+    )
+    runner = SeedCleaningRunner(
+        enrichment=EnrichmentConfig(),
+        cache=_build_uncached_manager(),
+        agent_service_address="127.0.0.1:8005",
+    )
+    stub = create_autospec(
+        runner_module.agent_service_pb2_grpc.AgentServiceStub, instance=True
+    )
+    stub.JudgeOpenCases = AsyncMock(
+        side_effect=grpc.aio.AioRpcError(
+            code=grpc.StatusCode.DEADLINE_EXCEEDED,
+            initial_metadata=grpc.aio.Metadata(),
+            trailing_metadata=grpc.aio.Metadata(),
+            details="Deadline Exceeded",
+        )
+    )
+
+    with (
+        caplog.at_level(logging.WARNING, logger=runner_module.__name__),
+        patch.object(
+            runner_module.PageSynopsisReader,
+            "read_synopsis",
+            return_value="Space bounty hunters",
+            autospec=True,
+        ),
+        patch.object(
+            runner_module.agent_service_pb2_grpc,
+            "AgentServiceStub",
+            return_value=stub,
+            autospec=True,
+        ),
+    ):
+        await runner._judge_open_cases(data_dir)
+
+    assert "DEADLINE_EXCEEDED" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_seed_cleaning_runner_judge_open_cases_missing_or_empty_review_skips(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "seed_cleaning"
+    data_dir.mkdir()
+    runner = SeedCleaningRunner(
+        enrichment=EnrichmentConfig(),
+        cache=_build_uncached_manager(),
+        agent_service_address="127.0.0.1:8005",
+    )
+
+    with patch.object(
+        runner_module.PageSynopsisReader,
+        "read_synopsis",
         autospec=True,
     ) as read_synopsis_fn:
         await runner._judge_open_cases(data_dir)
+        answered_case = ReviewCase(
+            case_name="case-answered",
+            reasons=("details differ",),
+            decisions=(),
+            entries={
+                "mal:anime:1": WorkEntry(
+                    title="Cowboy Bebop",
+                    type="TV",
+                    year=1998,
+                    addresses_by_page_key={
+                        "mal:anime:1": "https://myanimelist.net/anime/1"
+                    },
+                )
+            },
+            pages=(
+                ProviderPage(
+                    key="mal:anime:1",
+                    address="https://myanimelist.net/anime/1",
+                    titles=["Cowboy Bebop"],
+                    type="TV",
+                    year=1998,
+                ),
+            ),
+            answer={"mal:anime:1": "work 1"},
+        )
+        (data_dir / "review.jsonl").write_text(
+            answered_case.model_dump_json() + "\n", encoding="utf-8"
+        )
+        await runner._judge_open_cases(data_dir)
 
-    assert read_synopsis_fn.await_count == 1
+    read_synopsis_fn.assert_not_awaited()
+
+
+def test_seed_cleaning_runner_read_run_state_without_exit_code_file_reports_idle(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "seed_cleaning"
+    data_dir.mkdir()
+    runner = SeedCleaningRunner(
+        enrichment=EnrichmentConfig(),
+        cache=create_autospec(HTTPCacheManager, instance=True),
+        agent_service_address="127.0.0.1:8005",
+    )
+
+    state = runner.read_run_state(data_dir)
+
+    assert state.is_running is False
+    assert not state.HasField("last_exit_code")
 
 
 def test_seed_cleaning_runner_external_lock_reports_running(

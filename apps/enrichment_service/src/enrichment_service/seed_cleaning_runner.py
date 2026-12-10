@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -18,6 +17,7 @@ from enrichment.pipeline.circuit_breaker_api_fetcher import CircuitBreakerApiFet
 from enrichment.pipeline.fetch_summary import describe_fetch_summary
 from enrichment.pipeline.page_synopsis_reader import PageSynopsisReader
 from enrichment.pipeline.provider_page_fetcher import ProviderPageFetcher
+from enrichment.sources.anidb.anidb_helper import AniDBHelper
 from enrichment.sources.animeschedule.animeschedule_helper import require_app_token
 from http_cache import HTTPCacheManager
 from seed_cleaning import (
@@ -35,6 +35,8 @@ from work_matching import (
     ReviewCase,
     ReviewCaseKind,
     is_review_file_locked,
+    rank_by_provider_trust,
+    read_placements,
     replace_file_lines,
 )
 from work_matching.review_case_messages import convert_case_to_message
@@ -86,7 +88,6 @@ class SeedCleaningRunner:
         self._cache = cache
         self._agent_service_address = agent_service_address
         self._fetch_pacing = fetch_pacing or SeedFetchPacing()
-        self._run_lock = threading.RLock()
         self._active_tasks: dict[Path, asyncio.Task[None]] = {}
         self._active_fetch_count = 0
         self._previous_pacer_interval: float | None = None
@@ -110,19 +111,18 @@ class SeedCleaningRunner:
         Returns:
             Current ``RunState`` marked as running.
         """
-        with self._run_lock:
-            if self._is_running(data_dir):
-                return review_cases_pb2.RunState(is_running=True)
-            (data_dir / _EXIT_CODE_FILE_NAME).unlink(missing_ok=True)
-            task = asyncio.create_task(
-                self._run_and_record(
-                    seed_file,
-                    data_dir,
-                    no_fetch=no_fetch,
-                    refetch_stored=refetch_stored,
-                )
+        if self._is_running(data_dir):
+            return review_cases_pb2.RunState(is_running=True)
+        (data_dir / _EXIT_CODE_FILE_NAME).unlink(missing_ok=True)
+        task = asyncio.create_task(
+            self._run_and_record(
+                seed_file,
+                data_dir,
+                no_fetch=no_fetch,
+                refetch_stored=refetch_stored,
             )
-            self._active_tasks[data_dir] = task
+        )
+        self._active_tasks[data_dir] = task
         return review_cases_pb2.RunState(is_running=True)
 
     def read_run_state(self, data_dir: Path) -> review_cases_pb2.RunState:
@@ -134,13 +134,12 @@ class SeedCleaningRunner:
         Returns:
             Current ``RunState`` protobuf message.
         """
-        with self._run_lock:
-            if self._is_running(data_dir):
-                return review_cases_pb2.RunState(is_running=True)
-            exit_code = _read_exit_code(data_dir / _EXIT_CODE_FILE_NAME)
-            if exit_code is None:
-                return review_cases_pb2.RunState(is_running=False)
-            return review_cases_pb2.RunState(is_running=False, last_exit_code=exit_code)
+        if self._is_running(data_dir):
+            return review_cases_pb2.RunState(is_running=True)
+        exit_code = _read_exit_code(data_dir / _EXIT_CODE_FILE_NAME)
+        if exit_code is None:
+            return review_cases_pb2.RunState(is_running=False)
+        return review_cases_pb2.RunState(is_running=False, last_exit_code=exit_code)
 
     async def _run_and_record(
         self,
@@ -159,12 +158,11 @@ class SeedCleaningRunner:
                 refetch_stored=refetch_stored,
             )
         except Exception:
-            logger.exception("Seed cleaning run failed for %s", data_dir)
+            logger.exception(f"Seed cleaning run failed for {data_dir}")
             exit_code = 1
         finally:
             replace_file_lines(data_dir / _EXIT_CODE_FILE_NAME, [str(exit_code)])
-            with self._run_lock:
-                self._active_tasks.pop(data_dir, None)
+            self._active_tasks.pop(data_dir, None)
 
     async def _execute_run(
         self,
@@ -253,25 +251,37 @@ class SeedCleaningRunner:
                     request, timeout=_JUDGE_TIMEOUT_SECONDS
                 )
             logger.info(
-                "Answer suggestions: %d pairs answered, %d failed, %d input tokens billed",
-                summary.judged_pair_count,
-                summary.failed_pair_count,
-                summary.input_token_count,
+                f"Answer suggestions: {summary.judged_pair_count} pairs answered, "
+                f"{summary.failed_pair_count} failed, "
+                f"{summary.input_token_count} input tokens billed"
             )
         except grpc.RpcError as error:
             logger.warning(
-                "Answer suggestions skipped: AgentService unavailable: %s", error
+                f"Answer suggestions skipped: AgentService {error.code().name}: "
+                f"{error.details()}"
             )
 
     async def _read_case_synopses(self, cases: list[ReviewCase]) -> dict[str, str]:
-        pages_by_key = {page.key: page for case in cases for page in case.pages}
+        pages_by_key = _list_paired_pages(cases)
+        if not pages_by_key:
+            return {}
+        synopsis_factories = {
+            **ApiFetcher._REGISTRY,
+            "anidb": _build_cache_only_anidb_helper,
+        }
         semaphore = asyncio.Semaphore(_MAX_CONCURRENT_SYNOPSIS_READS)
 
         async def _read_one_page(
             page_key: str, page: ProviderPage
         ) -> tuple[str, str | None]:
             async with semaphore:
-                reader = PageSynopsisReader(ApiFetcher(self._enrichment, self._cache))
+                reader = PageSynopsisReader(
+                    ApiFetcher(
+                        self._enrichment,
+                        self._cache,
+                        helper_factories=synopsis_factories,
+                    )
+                )
                 return page_key, await reader.read_synopsis(page)
 
         results = await asyncio.gather(
@@ -286,27 +296,58 @@ class SeedCleaningRunner:
         return is_review_file_locked(data_dir / _REVIEW_FILE_NAME)
 
     def _acquire_bulk_fetch_pacing(self) -> None:
-        with self._run_lock:
-            pacer = self._cache.network_request_pacer
-            if self._active_fetch_count == 0:
-                current_gap = pacer.get_seconds_between_requests("__bulk_default__")
-                self._previous_pacer_interval = current_gap
-                pacer.set_seconds_between_requests(
-                    max(current_gap, self._fetch_pacing.seconds_between_requests)
-                )
-            self._active_fetch_count += 1
+        pacer = self._cache.network_request_pacer
+        if self._active_fetch_count == 0:
+            current_gap = pacer.get_seconds_between_requests("__bulk_default__")
+            self._previous_pacer_interval = current_gap
+            pacer.set_seconds_between_requests(
+                max(current_gap, self._fetch_pacing.seconds_between_requests)
+            )
+        self._active_fetch_count += 1
 
     def _release_bulk_fetch_pacing(self) -> None:
-        with self._run_lock:
-            self._active_fetch_count = max(0, self._active_fetch_count - 1)
-            if (
-                self._active_fetch_count == 0
-                and self._previous_pacer_interval is not None
-            ):
-                self._cache.network_request_pacer.set_seconds_between_requests(
-                    self._previous_pacer_interval
-                )
-                self._previous_pacer_interval = None
+        self._active_fetch_count = max(0, self._active_fetch_count - 1)
+        if self._active_fetch_count == 0 and self._previous_pacer_interval is not None:
+            self._cache.network_request_pacer.set_seconds_between_requests(
+                self._previous_pacer_interval
+            )
+            self._previous_pacer_interval = None
+
+
+def _build_cache_only_anidb_helper(
+    config: EnrichmentConfig, cache: HTTPCacheManager
+) -> AniDBHelper:
+    return AniDBHelper(config, cache, cache_only=True)
+
+
+def _list_paired_pages(cases: list[ReviewCase]) -> dict[str, ProviderPage]:
+    paired_pages: dict[str, ProviderPage] = {}
+    for review_case in cases:
+        non_searched = {
+            page.key: page for page in review_case.pages if not page.searched_by
+        }
+        placeable_pages = {
+            page_key: non_searched[page_key]
+            for page_key in review_case.placeable_page_keys
+            if page_key in non_searched
+        }
+        if len(placeable_pages) < 2:
+            continue
+        placed_keys = {
+            page_key
+            for page_key, placement in read_placements(
+                review_case.suggested_answer
+            ).items()
+            if placement.is_case_work
+        }
+        if not placed_keys:
+            placed_keys = {min(sorted(placeable_pages), key=rank_by_provider_trust)}
+        open_keys = (
+            placeable_pages.keys() - placed_keys - review_case.suggested_answer.keys()
+        )
+        if open_keys:
+            paired_pages.update(placeable_pages)
+    return paired_pages
 
 
 def _load_seed_inputs(
@@ -345,7 +386,7 @@ def _log_fetch_summaries(
             summary_label, fetch_summary, pacing.max_listed_failed_pages
         ):
             logger.info(report_line)
-    logger.info("Pages in the store: %d", stored_page_count)
+    logger.info(f"Pages in the store: {stored_page_count}")
 
 
 def _read_exit_code(exit_code_path: Path) -> int | None:
