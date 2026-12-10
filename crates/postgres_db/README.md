@@ -8,14 +8,14 @@ The migrations in `migrations/` are the only source of the schema, and are writt
 
 | Migration | Tables |
 | --- | --- |
-| `..._create_lookup_and_name_tables.sql` | Lookup tables for every enum, such as `anime_type` and `provider`, the shared names `genre`, `tag`, `demographic`, `content_warning` and `trait`, and the shared codes `language` and `country` |
+| `..._create_lookup_and_name_tables.sql` | Lookup tables for every enum, such as `anime_type`, `provider` and `feel_type`, the shared names `genre`, `tag`, `demographic`, `content_warning`, `trait`, `atmosphere` and `mood`, and the shared codes `language` and `country` |
 | `..._create_provider_page_tables.sql` | `provider_page` and `provider_page_response`, the pages as received, and `approval_request` |
 | `..._create_anime_and_outbox_tables.sql` | `anime`, `anime_visible`, `anime_source`, `anime_partial_source`, `anime_field_correction` and `outbox` |
-| `..._create_anime_names_classification_images_tables.sql` | Titles, synonyms, genres, tags, demographics, content warnings, themes and images of a work, and the shared `theme` table |
+| `..._create_anime_names_classification_images_tables.sql` | Titles, synonyms, genres, feel terms and proposals (`anime_atmosphere`, `anime_mood`, `anime_feel_proposal`, `feel_proposed_term_review`), tags, demographics, content warnings, themes and images of a work, and the shared `theme` table |
 | `..._create_anime_songs_streaming_stats_broadcast_hiatus_tables.sql` | Opening and ending themes, trailers, external sources, streaming sources, statistics, broadcast and hiatus history, and the shared `trailer` and `external_source` tables |
 | `..._create_anime_relations_source_material_companies_graph_tables.sql` | Related anime and their claims, related source material, companies and `graph_edge` |
 | `..._create_episode_tables.sql` | `episode`, `episode_visible`, its pages, list entries, titles, images, streaming, characters and corrections |
-| `..._create_character_tables.sql` | `character`, `character_visible`, its pages, the works it appears in (`character_animeography`), names, nicknames, traits, images, attributes, spoilers, mangaography and corrections |
+| `..._create_character_tables.sql` | `character`, `character_visible`, its pages, the works it appears in (`character_animeography`), names, nicknames, traits, images, attributes, spoiler attributes (`character_spoiler_attribute`), mangaography and corrections |
 
 Every table and column is named after the model field it stores, by the rule in `docs/architecture/Database Schema.md` (Naming Rule), which `scripts/check_postgres_schema.py` checks in CI. A value shared across works, such as a URL's platform or a theme's description, is stored once in a shared table, and a relation stores only its target page, so the target work is always found by a join. A character stores the works it appears in the same way, by each work's page.
 

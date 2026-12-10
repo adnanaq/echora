@@ -433,7 +433,7 @@ erDiagram
   character ||--o{ character_trait : "has trait"
   character ||--o{ character_image : "has image"
   character ||--o{ character_attribute : "described by"
-  character ||--o{ character_spoiler : "spoiled by"
+  character ||--o{ character_spoiler_attribute : "spoiled by"
   character ||--o{ character_mangaography : "appears in"
   source_material_xref ||--o{ character_mangaography : "joined by identifier"
   character ||--o{ character_field_correction : "corrected by"
@@ -476,7 +476,7 @@ erDiagram
     text attribute_name PK
     text attribute_value
   }
-  character_spoiler {
+  character_spoiler_attribute {
     uuid character_id PK
     text spoiler_name PK
     text spoiler_value
@@ -1458,7 +1458,7 @@ CREATE TABLE character (
   id                   uuid PRIMARY KEY,                -- UUIDv7, assigned when the character is first created
   name                 text NOT NULL,                   -- from the character list until the first merge (ECHO-135)
   name_native          text,
-  description          text,                            -- its spoiler is a character_spoiler row (ECHO-133); in the agent design AI-only, and the provider's spoiler prose is provider text for the judge; see spoilers
+  description          text,                            -- AI-only in the agent design; provider spoiler prose is provider text for the judge; see spoilers
   spoilers             text,                            -- from a correction or an AI value only, once the work has finished (ECHO-159)
   favorites            int CHECK (favorites >= 0),
   version              bigint NOT NULL DEFAULT 1,
@@ -1539,11 +1539,10 @@ CREATE TABLE character_attribute (
   PRIMARY KEY (character_id, attribute_name)
 );
 
--- Character.spoilers, the description spoiler included as spoiler_name 'description' (ECHO-133)
--- In the agent design this table is renamed character_spoiler_attribute and keeps only structured spoiler
--- facts, such as a bounty; the prose description spoiler becomes provider text for the judge, and the
--- AI-written text goes to character.spoilers. See [[agent_service#Spoilers|Agent Service]].
-CREATE TABLE character_spoiler (
+-- Character.spoiler_attributes: structured spoiler facts, such as a bounty; the prose description
+-- spoiler becomes provider text for the judge, and the AI-written text goes to character.spoilers.
+-- See [[agent_service#Spoilers|Agent Service]]. (ECHO-159)
+CREATE TABLE character_spoiler_attribute (
   character_id   uuid NOT NULL REFERENCES character(id) ON DELETE CASCADE,
   spoiler_name   text NOT NULL,
   spoiler_value  text NOT NULL,
@@ -2686,7 +2685,7 @@ Every field of the canonical models in `libs/common/src/common/models/anime.py` 
 - `animeography` → `character_animeography`, each work held by its page.
 - `mangaography` → `character_mangaography`, each manga or novel held by its provider identifier.
 - `traits` → `character_trait`. `name_variations` → `character_name_variation`. `nicknames` → `character_nickname`. `images` → `character_image`.
-- `attributes` → `character_attribute`. `spoilers` → `character_spoiler`, the description spoiler included. In the agent design, the map is renamed `spoiler_attributes` → `character_spoiler_attribute` and keeps only structured spoiler facts, and `spoilers` is text in `character.spoilers`, from a correction or `character_field_ai_value` only; see [[agent_service#Spoilers|Agent Service]].
+- `attributes` → `character_attribute`. `spoiler_attributes` → `character_spoiler_attribute`, structured spoiler facts only. `spoilers` → `character.spoilers`, from a correction or `character_field_ai_value` only; see [[agent_service#Spoilers|Agent Service]]. (ECHO-159)
 - `voice_actors` → people tables, planned last.
 
 ### Model changes this schema needs
@@ -2697,7 +2696,7 @@ Every field of the canonical models in `libs/common/src/common/models/anime.py` 
 - ~~**IDs**: `generate_entity_id` uses `uuid.uuid7()`. (ECHO-88)~~
 - **IDs**: a merge must receive the existing ID and keep it; `merge_provider_records` currently derives `merged["id"]` from `merged_anime_id(merged["sources"])`.
 - **Derived IDs**: `merged_anime_id` and the deterministic episode and character IDs are removed. (ECHO-123)
-- **AI fields**: `Anime` gains `plot`, `setting`, `atmosphere`, `mood` and `spoilers`, `Episode` gains `spoilers`, and `Character.spoilers` becomes text. (ECHO-159)
+- ~~**AI fields**: `Anime` gains `plot`, `setting`, `atmosphere`, `mood` and `spoilers`, `Episode` gains `spoilers`, and `Character.spoilers` becomes text. (ECHO-159)~~
 - ~~**`StaffMember.enhancement_status`**: removed, since it records matching progress, not data. (ECHO-88)~~
 - ~~**`Statistics`**: its docstring no longer says the values are mapped by AI. (ECHO-88)~~
 - ~~**Names**: `nsfw` → `is_nsfw`; `duration` → `duration_seconds` on `Anime` and `Episode`; `aired` → `aired_at`; `filler`, `recap` → `is_filler`, `is_recap`; `StreamingEntry.free`, `premium_required`, `dub_available` → `is_free`, `is_premium_required`, `has_dub`; `ContextualRank.all_time` → `is_all_time`; `TrailerEntry.thumbnail` → `thumbnail_source`; `EpisodeRange.start`, `end` → `range_start`, `range_end`, since `end` is a reserved word in SQL. The protos are renumbered without gaps. (ECHO-133)~~
