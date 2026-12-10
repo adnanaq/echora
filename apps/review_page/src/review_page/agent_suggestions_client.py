@@ -66,7 +66,10 @@ class GrpcAgentSuggestionsClient:
                 request, timeout=self._timeout_seconds
             )
         except grpc.RpcError as error:
-            logger.warning(f"AgentService unavailable for {case.case_name}: {error}")
+            logger.warning(
+                f"AgentService unavailable at {self._target_address} "
+                f"for {case.case_name}: {error}"
+            )
             return ()
         return tuple(
             AgentPageSuggestion(
