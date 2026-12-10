@@ -1,7 +1,12 @@
 //! Shared test-only NATS JetStream helpers for `postgres_service` unit tests.
 
+use std::time::Duration;
+
 use async_nats::jetstream;
-use event_bus::{EventBus, StreamReplicas, delete_streams, ensure_streams, read_nats_test_url};
+use event_bus::{
+    EventBus, EventStream, StreamReplicas, delete_streams, ensure_streams, read_nats_test_url,
+};
+use futures::StreamExt as _;
 use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// Coordinates tests that share the test NATS server's fixed stream names.
@@ -33,4 +38,63 @@ pub(crate) async fn connect_empty_test_jetstream(
         .await
         .expect("delete streams to simulate post-restart recovery");
     (event_bus.jetstream().clone(), stream_guard)
+}
+
+/// Reads the next sequence number that will be assigned to a new message on `event_stream`.
+pub(crate) async fn read_next_stream_sequence(
+    jetstream: &jetstream::Context,
+    event_stream: EventStream,
+) -> u64 {
+    let mut stream = jetstream
+        .get_stream(event_stream.name())
+        .await
+        .expect("read JetStream stream");
+    stream
+        .info()
+        .await
+        .expect("read JetStream stream info")
+        .state
+        .last_sequence
+        + 1
+}
+
+const FETCH_BATCH_SIZE: usize = 500;
+
+/// Fetches currently stored messages on `event_stream` starting at `start_sequence`.
+pub(crate) async fn fetch_stream_messages_since(
+    jetstream: &jetstream::Context,
+    event_stream: EventStream,
+    start_sequence: u64,
+    filter_subject: Option<&str>,
+) -> Vec<jetstream::Message> {
+    let stream = jetstream
+        .get_stream(event_stream.name())
+        .await
+        .expect("read JetStream stream");
+    let consumer = stream
+        .create_consumer(jetstream::consumer::pull::Config {
+            ack_policy: jetstream::consumer::AckPolicy::None,
+            deliver_policy: jetstream::consumer::DeliverPolicy::ByStartSequence { start_sequence },
+            filter_subject: filter_subject.unwrap_or_default().to_owned(),
+            ..Default::default()
+        })
+        .await
+        .expect("create ephemeral pull consumer");
+    let mut messages = Vec::new();
+    let mut fetched = FETCH_BATCH_SIZE;
+    while fetched == FETCH_BATCH_SIZE {
+        let mut batch = consumer
+            .fetch()
+            .max_messages(FETCH_BATCH_SIZE)
+            .expires(Duration::from_secs(2))
+            .messages()
+            .await
+            .expect("fetch stream messages");
+        let before_batch = messages.len();
+        while let Some(message_result) = batch.next().await {
+            messages.push(message_result.expect("read fetched stream message"));
+        }
+        fetched = messages.len() - before_batch;
+    }
+    messages
 }

@@ -92,33 +92,37 @@ const fn build_row_state(
 async fn read_stored_message(
     jetstream: &jetstream::Context,
     event_stream: EventStream,
+    start_sequence: u64,
     subject: &str,
     outbox_id: Uuid,
-) -> async_nats::jetstream::message::StreamMessage {
+) -> jetstream::Message {
     let expected_message_id = outbox_id.to_string();
-    let mut stream = jetstream
-        .get_stream(event_stream.name())
-        .await
-        .expect("stream exists");
-    let stream_info = stream.info().await.expect("read stream info");
-    for sequence in (stream_info.state.first_sequence..=stream_info.state.last_sequence).rev() {
-        let Ok(message) = stream.get_raw_message(sequence).await else {
-            continue;
-        };
-        if message.subject.as_str() == subject
-            && read_header(&message.headers, NATS_MESSAGE_ID) == Some(expected_message_id.as_str())
-        {
-            return message;
-        }
-    }
-    panic!(
-        "message {expected_message_id} on {subject} not found in {}",
-        event_stream.name()
-    );
+    crate::test_nats::fetch_stream_messages_since(
+        jetstream,
+        event_stream,
+        start_sequence,
+        Some(subject),
+    )
+    .await
+    .into_iter()
+    .find(|message| {
+        read_optional_header(message.headers.as_ref(), NATS_MESSAGE_ID)
+            == Some(expected_message_id.as_str())
+    })
+    .unwrap_or_else(|| {
+        panic!(
+            "message {expected_message_id} on {subject} not found in {} from sequence {start_sequence}",
+            event_stream.name()
+        )
+    })
 }
 
 fn read_header(headers: &HeaderMap, name: HeaderName) -> Option<&str> {
     headers.get(name).map(async_nats::HeaderValue::as_str)
+}
+
+fn read_optional_header(headers: Option<&HeaderMap>, name: HeaderName) -> Option<&str> {
+    headers.and_then(|map| read_header(map, name))
 }
 
 fn build_claimed_row(subject: &str, traceparent: Option<&str>) -> ClaimedOutboxRow {
@@ -396,6 +400,12 @@ async fn relay_batch_publishes_rows_with_headers_and_marks_them(pool: PgPool) {
     .await
     .expect("insert notification outbox row");
 
+    let anime_start_sequence =
+        crate::test_nats::read_next_stream_sequence(&jetstream, EventStream::AnimeEvents).await;
+    let notification_start_sequence =
+        crate::test_nats::read_next_stream_sequence(&jetstream, EventStream::NotificationEvents)
+            .await;
+
     let claimed_count = relay.relay_batch().await.expect("publish the batch");
     let idle_count = relay.relay_batch().await.expect("nothing left to publish");
 
@@ -415,28 +425,30 @@ async fn relay_batch_publishes_rows_with_headers_and_marks_them(pool: PgPool) {
     let catalogue_message = read_stored_message(
         &jetstream,
         EventStream::AnimeEvents,
+        anime_start_sequence,
         "character.created",
         catalogue_id,
     )
     .await;
     assert_eq!(catalogue_message.payload.as_ref(), b"catalogue");
     assert_eq!(
-        read_header(&catalogue_message.headers, NATS_MESSAGE_ID),
+        read_optional_header(catalogue_message.headers.as_ref(), NATS_MESSAGE_ID),
         Some(catalogue_id.to_string().as_str())
     );
     assert_eq!(
-        read_header(&catalogue_message.headers, TRACEPARENT_NATS_HEADER),
+        read_optional_header(catalogue_message.headers.as_ref(), TRACEPARENT_NATS_HEADER),
         Some("00-trace-01")
     );
     let notification_message = read_stored_message(
         &jetstream,
         EventStream::NotificationEvents,
+        notification_start_sequence,
         event_bus::ANIME_STATUS_CHANGED_SUBJECT,
         notification_id,
     )
     .await;
     assert_eq!(
-        read_header(&notification_message.headers, NATS_MESSAGE_TTL),
+        read_optional_header(notification_message.headers.as_ref(), NATS_MESSAGE_TTL),
         Some("86400")
     );
     assert_eq!(metric.read_total(), Some(0));

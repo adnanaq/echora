@@ -2890,11 +2890,9 @@ mod tests {
     async fn anime_links_end_to_end_grpc_and_nats_outbox_lifecycle(pool: PgPool) {
         use std::collections::BTreeMap;
         use std::net::SocketAddr;
-        use std::time::Duration;
 
         use echora_protos::events_proto::v1::CatalogueEvent;
         use event_bus::EventStream;
-        use futures::StreamExt as _;
         use postgres_service_proto::v1::postgres_service_client::PostgresServiceClient;
         use postgres_service_proto::v1::postgres_service_server::PostgresServiceServer;
         use shared_proto::v1::{CharacterRole, Ography, RelatedAnime, RelatedAnimeList};
@@ -3103,17 +3101,8 @@ mod tests {
         // 6. Relay outbox rows to NATS JetStream and confirm events are published and readable.
         let (jetstream, _stream_guard) =
             crate::test_nats::connect_test_jetstream("postgres-service-e2e").await;
-        let mut anime_events_stream = jetstream
-            .get_stream(EventStream::AnimeEvents.name())
-            .await
-            .expect("read ANIME_EVENTS stream");
-        let start_sequence = anime_events_stream
-            .info()
-            .await
-            .expect("read ANIME_EVENTS info")
-            .state
-            .last_sequence
-            + 1;
+        let start_sequence =
+            crate::test_nats::read_next_stream_sequence(&jetstream, EventStream::AnimeEvents).await;
 
         let relay_meter = global::meter("postgres-service-e2e");
         let outbox_relay =
@@ -3128,23 +3117,14 @@ mod tests {
         let mut relating_update_seen = false;
         let mut character_update_seen = false;
 
-        let consumer = anime_events_stream
-            .create_consumer(async_nats::jetstream::consumer::pull::Config {
-                deliver_policy: async_nats::jetstream::consumer::DeliverPolicy::ByStartSequence {
-                    start_sequence,
-                },
-                ..Default::default()
-            })
-            .await
-            .expect("create ephemeral pull consumer");
-        let mut messages = consumer
-            .fetch()
-            .max_messages(500)
-            .expires(Duration::from_secs(2))
-            .messages()
-            .await
-            .expect("fetch stream messages");
-        while let Some(Ok(message)) = messages.next().await {
+        let messages = crate::test_nats::fetch_stream_messages_since(
+            &jetstream,
+            EventStream::AnimeEvents,
+            start_sequence,
+            None,
+        )
+        .await;
+        for message in messages {
             if let Ok(event) = CatalogueEvent::decode(message.payload.as_ref()) {
                 if message.subject.as_str() == "anime.deleted"
                     && event.entity_id == first_work_id.to_string()
