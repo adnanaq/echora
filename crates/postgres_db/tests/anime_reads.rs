@@ -221,12 +221,59 @@ async fn read_visible_anime_returns_every_saved_field(pool: PgPool) {
         "https://myanimelist.net/anime/1/Cowboy_Bebop",
     )];
     save_anime(&pool, &save_input).await.expect("save anime");
+    sqlx::query("UPDATE anime SET plot = $1, setting = $2, spoilers = $3 WHERE id = $4")
+        .bind("Episodic bounties tighten into a syndicate reckoning.")
+        .bind("2071 solar system frontier.")
+        .bind("Spike confronts Vicious on the syndicate tower.")
+        .bind(anime_id)
+        .execute(&pool)
+        .await
+        .expect("set anime AI text fields");
+    sqlx::query("INSERT INTO atmosphere (name) VALUES ('jazz noir'), ('dusty frontier')")
+        .execute(&pool)
+        .await
+        .expect("insert atmosphere terms");
+    sqlx::query("INSERT INTO mood (name) VALUES ('melancholic'), ('bittersweet')")
+        .execute(&pool)
+        .await
+        .expect("insert mood terms");
+    sqlx::query(
+        "INSERT INTO anime_atmosphere (anime_id, atmosphere) VALUES ($1, 'jazz noir'), ($1, 'dusty frontier')",
+    )
+    .bind(anime_id)
+    .execute(&pool)
+    .await
+    .expect("attach atmosphere terms");
+    sqlx::query(
+        "INSERT INTO anime_mood (anime_id, mood) VALUES ($1, 'melancholic'), ($1, 'bittersweet')",
+    )
+    .bind(anime_id)
+    .execute(&pool)
+    .await
+    .expect("attach mood terms");
 
     let visible_anime = read_visible_anime(&pool, anime_id)
         .await
         .expect("read visible anime");
     assert_eq!(visible_anime.anime_type, "TV SPECIAL");
     assert_eq!(visible_anime.rating, "PG-13 - Teens 13 or older");
+    assert_eq!(
+        visible_anime.plot.as_deref(),
+        Some("Episodic bounties tighten into a syndicate reckoning.")
+    );
+    assert_eq!(
+        visible_anime.setting.as_deref(),
+        Some("2071 solar system frontier.")
+    );
+    assert_eq!(
+        visible_anime.spoilers.as_deref(),
+        Some("Spike confronts Vicious on the syndicate tower.")
+    );
+    assert_eq!(
+        visible_anime.atmosphere,
+        vec!["dusty frontier", "jazz noir"]
+    );
+    assert_eq!(visible_anime.mood, vec!["bittersweet", "melancholic"]);
     assert_eq!(visible_anime.score_weighted, Some(8.75));
     assert_eq!(visible_anime.titles, details.titles);
     assert_eq!(visible_anime.themes, details.themes);
@@ -253,6 +300,23 @@ async fn read_visible_anime_returns_every_saved_field(pool: PgPool) {
     assert_eq!(visible_anime.hiatus, saved_schedule.hiatus);
     assert_eq!(visible_anime.related_source_material, vec![source_material]);
     assert_eq!(visible_anime.companies, vec![company]);
+
+    save_input.expected_version = 2;
+    save_input.merged_record_hash = "anime-full-v2".to_owned();
+    save_input.title = "Cowboy Bebop (Updated)".to_owned();
+    let second_save = save_anime(&pool, &save_input)
+        .await
+        .expect("second save succeeds");
+    assert!(second_save.has_changed);
+    let visible_after_save = read_visible_anime(&pool, anime_id)
+        .await
+        .expect("read visible anime after second save");
+    assert_eq!(visible_after_save.title, "Cowboy Bebop (Updated)");
+    assert_eq!(visible_after_save.plot, visible_anime.plot);
+    assert_eq!(visible_after_save.setting, visible_anime.setting);
+    assert_eq!(visible_after_save.spoilers, visible_anime.spoilers);
+    assert_eq!(visible_after_save.atmosphere, visible_anime.atmosphere);
+    assert_eq!(visible_after_save.mood, visible_anime.mood);
 }
 
 #[sqlx::test(migrations = "./migrations")]

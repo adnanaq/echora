@@ -129,7 +129,7 @@ def test_map_anilist_character_page_responses_maps_full_paginated_payload() -> N
         "blood_type": "F",
         "date_of_birth": "5-5",
     }
-    assert mapped["spoilers"] == {"name_spoiler_0": "Joy Boy"}
+    assert mapped["spoiler_attributes"] == {"name_spoiler_0": "Joy Boy"}
     assert mapped["animeography"] == [
         {
             "title": "One Piece",

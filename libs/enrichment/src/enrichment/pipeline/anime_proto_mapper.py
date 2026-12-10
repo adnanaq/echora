@@ -413,6 +413,9 @@ def _populate_scalar_and_list_fields(
     """
     for str_field in (
         "country_of_origin",
+        "plot",
+        "setting",
+        "spoilers",
         "synopsis",
         "title_english",
         "title_japanese",
@@ -440,9 +443,11 @@ def _populate_scalar_and_list_fields(
             anime_pb2.SOURCE_MATERIAL_TYPE_UNKNOWN,
         )
     for list_field in (
+        "atmosphere",
         "content_warnings",
         "demographics",
         "genres",
+        "mood",
         "sources",
         "partial_sources",
         "synonyms",
@@ -591,9 +596,11 @@ def sort_anime_proto_lists(anime: anime_pb2.Anime) -> None:
         anime: Target ``anime_pb2.Anime`` message mutated in place.
     """
     for scalar_list in (
+        "atmosphere",
         "content_warnings",
         "demographics",
         "genres",
+        "mood",
         "sources",
         "partial_sources",
         "synonyms",

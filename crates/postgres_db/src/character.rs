@@ -86,7 +86,7 @@ pub struct SaveCharacterInput {
     pub name: String,
     /// Name in the character's native script, if known.
     pub name_native: Option<String>,
-    /// Description, if known; its spoiler is the `description` entry of `spoilers`.
+    /// Description, if known.
     pub description: Option<String>,
     /// Favorites count (`>= 0`), if known.
     pub favorites: Option<i32>,
@@ -100,8 +100,8 @@ pub struct SaveCharacterInput {
     pub images: Vec<String>,
     /// Biographical attributes by name (for example `"Age"`).
     pub attributes: BTreeMap<String, String>,
-    /// Spoiler values by the field they hide, the description's under `"description"`.
-    pub spoilers: BTreeMap<String, String>,
+    /// Structured spoiler attribute facts by name (for example `"bounty"`).
+    pub spoiler_attributes: BTreeMap<String, String>,
     /// The works the character's pages name, each by the work's page.
     pub animeography: Vec<CharacterAppearanceInput>,
     /// The manga and novels the character's pages name.
@@ -385,7 +385,7 @@ async fn record_character_save_pages(
 ///     traits: vec!["Rubber".to_owned()],
 ///     images: Vec::new(),
 ///     attributes: BTreeMap::from([("Age".to_owned(), "19".to_owned())]),
-///     spoilers: BTreeMap::new(),
+///     spoiler_attributes: BTreeMap::new(),
 ///     animeography: vec![CharacterAppearanceInput {
 ///         anime_page_source: PageSource {
 ///             page_key: PageKey::new(Provider::Mal, EntityType::Anime, "21")?,
@@ -477,7 +477,7 @@ pub async fn save_character(
     update_character_row(&mut tx, input, next_version, now).await?;
     replace_character_names(&mut tx, input).await?;
     replace_character_traits_and_images(&mut tx, input).await?;
-    replace_character_attributes_and_spoilers(&mut tx, input).await?;
+    replace_character_attribute_maps(&mut tx, input).await?;
     replace_character_animeography(&mut tx, input.character_id, &input.animeography).await?;
     replace_character_mangaography(&mut tx, input.character_id, &input.mangaography).await?;
     recompute_character_graph_edges(&mut tx, input.character_id).await?;
@@ -548,7 +548,7 @@ fn validate_save_character_input(input: &SaveCharacterInput) -> Result<(), Error
     }
     for (field_name, entries) in [
         ("attributes", &input.attributes),
-        ("spoilers", &input.spoilers),
+        ("spoiler_attributes", &input.spoiler_attributes),
     ] {
         if entries
             .iter()
@@ -828,19 +828,19 @@ async fn replace_character_traits_and_images(
     Ok(())
 }
 
-/// Replaces a character's attributes and spoilers, the description's spoiler included.
+/// Replaces a character's attributes and structured spoiler attributes.
 ///
 /// # Errors
 ///
 /// Returns a database error when a query fails.
-async fn replace_character_attributes_and_spoilers(
+async fn replace_character_attribute_maps(
     tx: &mut Transaction<'_, Postgres>,
     input: &SaveCharacterInput,
 ) -> Result<(), Error> {
     let (attribute_names, attribute_values): (Vec<String>, Vec<String>) =
         input.attributes.clone().into_iter().unzip();
     let (spoiler_names, spoiler_values): (Vec<String>, Vec<String>) =
-        input.spoilers.clone().into_iter().unzip();
+        input.spoiler_attributes.clone().into_iter().unzip();
     sqlx::query!(
         "DELETE FROM character_attribute WHERE character_id = $1",
         input.character_id
@@ -858,13 +858,13 @@ async fn replace_character_attributes_and_spoilers(
     .execute(&mut **tx)
     .await?;
     sqlx::query!(
-        "DELETE FROM character_spoiler WHERE character_id = $1",
+        "DELETE FROM character_spoiler_attribute WHERE character_id = $1",
         input.character_id
     )
     .execute(&mut **tx)
     .await?;
     sqlx::query!(
-        "INSERT INTO character_spoiler (character_id, spoiler_name, spoiler_value)
+        "INSERT INTO character_spoiler_attribute (character_id, spoiler_name, spoiler_value)
          SELECT $1, spoiler_name, spoiler_value
          FROM UNNEST($2::text[], $3::text[]) AS entry(spoiler_name, spoiler_value)",
         input.character_id,

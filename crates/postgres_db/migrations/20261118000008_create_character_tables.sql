@@ -5,6 +5,7 @@ CREATE TABLE character (
   name                      text NOT NULL,
   name_native               text,
   description               text,
+  spoilers                  text,
   favorites                 int CHECK (favorites >= 0),
   version                   bigint NOT NULL DEFAULT 1,
   merged_record_hash        text,
@@ -101,8 +102,8 @@ CREATE TABLE character_attribute (
   PRIMARY KEY (character_id, attribute_name)
 );
 
--- Character.spoilers, the description spoiler included as spoiler_name 'description'.
-CREATE TABLE character_spoiler (
+-- Structured spoiler facts for Character.spoiler_attributes, such as a bounty or true identity.
+CREATE TABLE character_spoiler_attribute (
   character_id   uuid NOT NULL REFERENCES character(id) ON DELETE CASCADE,
   spoiler_name   text NOT NULL,
   spoiler_value  text NOT NULL,

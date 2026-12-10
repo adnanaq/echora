@@ -771,14 +771,16 @@ def test_character_from_anilist_description_fields_become_attributes_and_prose()
     )
     assert result["description"] == "Usopp is a liar."
     assert result["attributes"] == {"height": "174 cm"}
-    assert "appearance" not in result.get("spoilers", {})
+    assert "appearance" not in result.get("spoiler_attributes", {})
 
 
-def test_character_from_anilist_spoiler_description_field_becomes_spoiler() -> None:
+def test_character_from_anilist_spoiler_description_field_becomes_spoiler_attribute() -> (
+    None
+):
     result = character_from_anilist(
         _usopp_edge("__Bounty:__ ~!500,000,000!~\n\nUsopp is brave.")
     )
-    assert result["spoilers"]["bounty"] == "500,000,000"
+    assert result["spoiler_attributes"]["bounty"] == "500,000,000"
     assert "bounty" not in result["attributes"]
 
 

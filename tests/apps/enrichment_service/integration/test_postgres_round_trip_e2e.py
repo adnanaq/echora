@@ -25,6 +25,9 @@ from google.protobuf.wrappers_pb2 import StringValue  # ty: ignore[unresolved-im
 from postgres_proto.v1 import postgres_service_pb2_grpc
 from postgres_proto.v1.postgres_service_pb2 import (
     GetAnimeRequest,
+    GetCharacterRequest,
+    GetEpisodeRequest,
+    ListEpisodesRequest,
     LoadAnimeRequest,
     LoadCharacterRequest,
     LoadEpisodeRequest,
@@ -208,6 +211,37 @@ async def test_merge_anime_postgres_full_round_trip_end_to_end() -> None:
                 != anime_pb2.ANIME_STATUS_UNSPECIFIED
             )
 
+            test_atmosphere = f"e2e-atmo-{anime_id}"
+            test_mood = f"e2e-mood-{anime_id}"
+            await asyncio.to_thread(
+                _run_psql,
+                (
+                    "UPDATE anime SET plot = 'Crew crosses the Grand Line.', "
+                    "setting = 'Ocean world of islands.', "
+                    "spoilers = 'Luffy awakens Gear 5.' "
+                    "WHERE id = :'anime_id';\n"
+                    "INSERT INTO atmosphere (name) VALUES (:'atmosphere');\n"
+                    "INSERT INTO mood (name) VALUES (:'mood');\n"
+                    "INSERT INTO anime_atmosphere (anime_id, atmosphere) "
+                    "VALUES (:'anime_id', :'atmosphere');\n"
+                    "INSERT INTO anime_mood (anime_id, mood) "
+                    "VALUES (:'anime_id', :'mood');"
+                ),
+                {
+                    "anime_id": anime_id,
+                    "atmosphere": test_atmosphere,
+                    "mood": test_mood,
+                },
+            )
+            got_with_ai_fields = await postgres_stub.GetAnime(
+                GetAnimeRequest(anime_id=anime_id)
+            )
+            assert got_with_ai_fields.anime.plot == "Crew crosses the Grand Line."
+            assert got_with_ai_fields.anime.setting == "Ocean world of islands."
+            assert got_with_ai_fields.anime.spoilers == "Luffy awakens Gear 5."
+            assert list(got_with_ai_fields.anime.atmosphere) == [test_atmosphere]
+            assert list(got_with_ai_fields.anime.mood) == [test_mood]
+
             loaded_2 = await postgres_stub.LoadAnime(
                 LoadAnimeRequest(anime_id=anime_id)
             )
@@ -274,6 +308,15 @@ async def test_merge_anime_postgres_full_round_trip_end_to_end() -> None:
             assert saved_3.has_changed is True
             assert saved_3.version == saved_2.version + 1
 
+            got_after_save = await postgres_stub.GetAnime(
+                GetAnimeRequest(anime_id=anime_id)
+            )
+            assert got_after_save.anime.plot == "Crew crosses the Grand Line."
+            assert got_after_save.anime.setting == "Ocean world of islands."
+            assert got_after_save.anime.spoilers == "Luffy awakens Gear 5."
+            assert list(got_after_save.anime.atmosphere) == [test_atmosphere]
+            assert list(got_after_save.anime.mood) == [test_mood]
+
             with pytest.raises(grpc.aio.AioRpcError) as stale_exc:
                 await postgres_stub.SaveAnime(
                     SaveAnimeRequest(
@@ -289,9 +332,15 @@ async def test_merge_anime_postgres_full_round_trip_end_to_end() -> None:
             _run_psql,
             (
                 "DELETE FROM outbox WHERE entity_id = :'anime_id';\n"
-                "DELETE FROM anime WHERE id = :'anime_id';"
+                "DELETE FROM anime WHERE id = :'anime_id';\n"
+                "DELETE FROM atmosphere WHERE name = :'atmosphere';\n"
+                "DELETE FROM mood WHERE name = :'mood';"
             ),
-            {"anime_id": anime_id},
+            {
+                "anime_id": anime_id,
+                "atmosphere": f"e2e-atmo-{anime_id}",
+                "mood": f"e2e-mood-{anime_id}",
+            },
         )
         await asyncio.to_thread(
             _delete_test_pages, [("anilist", test_address)], "anime"
@@ -414,6 +463,23 @@ async def test_merge_episode_postgres_full_round_trip_end_to_end() -> None:
             assert saved_1.has_changed is True
             assert saved_1.version == loaded_1.version + 1
 
+            await asyncio.to_thread(
+                _run_psql,
+                "UPDATE episode SET spoilers = 'Luffy punches Alvida.' WHERE id = :'episode_id';",
+                {"episode_id": episode_id},
+            )
+            got_episode = await postgres_stub.GetEpisode(
+                GetEpisodeRequest(episode_id=episode_id)
+            )
+            assert got_episode.episode.spoilers == "Luffy punches Alvida."
+            listed_episodes = await postgres_stub.ListEpisodes(
+                ListEpisodesRequest(anime_id=anime_id)
+            )
+            assert len(listed_episodes.episodes) == 1
+            assert (
+                listed_episodes.episodes[0].episode.spoilers == "Luffy punches Alvida."
+            )
+
             loaded_2 = await postgres_stub.LoadEpisode(
                 LoadEpisodeRequest(episode_id=episode_id)
             )
@@ -484,6 +550,11 @@ async def test_merge_episode_postgres_full_round_trip_end_to_end() -> None:
             )
             assert saved_3.has_changed is True
             assert saved_3.version == saved_2.version + 1
+
+            got_episode_after_save = await postgres_stub.GetEpisode(
+                GetEpisodeRequest(episode_id=episode_id)
+            )
+            assert got_episode_after_save.episode.spoilers == "Luffy punches Alvida."
 
             with pytest.raises(grpc.aio.AioRpcError) as stale_exc:
                 await postgres_stub.SaveEpisode(
@@ -593,6 +664,30 @@ async def test_merge_character_postgres_full_scenarios_end_to_end() -> None:
             )
             assert saved_1.has_changed is True
             assert saved_1.version == 2
+            assert "description" not in merged.character.spoiler_attributes
+
+            await asyncio.to_thread(
+                _run_psql,
+                (
+                    "UPDATE character SET spoilers = 'Final duel with Vicious.' "
+                    "WHERE id = :'char_id';\n"
+                    "INSERT INTO character_spoiler_attribute "
+                    "(character_id, spoiler_name, spoiler_value) "
+                    "VALUES (:'char_id', 'former_syndicate', 'Red Dragon') "
+                    "ON CONFLICT (character_id, spoiler_name) DO UPDATE "
+                    "SET spoiler_value = EXCLUDED.spoiler_value;"
+                ),
+                {"char_id": char_id},
+            )
+            got_character = await postgres_stub.GetCharacter(
+                GetCharacterRequest(character_id=char_id)
+            )
+            assert got_character.character.spoilers == "Final duel with Vicious."
+            assert (
+                got_character.character.spoiler_attributes["former_syndicate"]
+                == "Red Dragon"
+            )
+            assert "description" not in got_character.character.spoiler_attributes
 
             outbox_subjects = await asyncio.to_thread(
                 _run_psql,
@@ -636,6 +731,13 @@ async def test_merge_character_postgres_full_scenarios_end_to_end() -> None:
             )
             assert saved_2.has_changed is True
             assert saved_2.version == 3
+
+            got_character_after_save = await postgres_stub.GetCharacter(
+                GetCharacterRequest(character_id=char_id)
+            )
+            assert got_character_after_save.character.spoilers == (
+                "Final duel with Vicious."
+            )
 
             with pytest.raises(grpc.aio.AioRpcError) as stale_exc:
                 await postgres_stub.SaveCharacter(

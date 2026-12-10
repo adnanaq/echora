@@ -970,14 +970,26 @@ class Anime(StrictFieldsModel):
     month: MonthNumber | None = Field(
         None, description="Premiere month number, 1 for January to 12 for December"
     )
+    plot: str | None = Field(
+        None,
+        description="How the story unfolds beyond the premise, written by the Agent Service or a correction",
+    )
     rating: AnimeRating = Field(
         default=AnimeRating.UNKNOWN, description="Content rating (PG-13, R, etc.)"
     )
     season: AnimeSeason | None = Field(
         None, description="Anime season (SPRING, SUMMER, FALL, WINTER)"
     )
+    setting: str | None = Field(
+        None,
+        description="Facts about the world, era, and places, written by the Agent Service or a correction",
+    )
     source_material: SourceMaterialType | None = Field(
         None, description="Source material type (manga, light novel, etc.)"
+    )
+    spoilers: str | None = Field(
+        None,
+        description="Twists, late developments, and ending prose, written by the Agent Service or a correction",
     )
     status: AnimeStatus = Field(description="Airing status")
     synopsis: str | None = Field(
@@ -992,6 +1004,10 @@ class Anime(StrictFieldsModel):
     # =====================================================================
     # ARRAY FIELDS (alphabetical)
     # =====================================================================
+    atmosphere: list[str] = Field(
+        default_factory=list,
+        description="Sensory, visual, and pacing feel terms, set by the Agent Service or a correction",
+    )
     companies: list[CompanyEntry] = Field(
         default_factory=list,
         description="Studios, producers and licensors, each carrying its roles",
@@ -1009,6 +1025,10 @@ class Anime(StrictFieldsModel):
         default_factory=list, description="External links (official site, social media)"
     )
     genres: list[str] = Field(default_factory=list, description="Anime genres")
+    mood: list[str] = Field(
+        default_factory=list,
+        description="Emotional tone feel terms, set by the Agent Service or a correction",
+    )
     opening_themes: list[ThemeSong] = Field(
         default_factory=list, description="Opening theme songs"
     )
@@ -1103,6 +1123,10 @@ class Character(StrictFieldsModel):
         default_factory=list,
         description="All roles this character has played across anime (Main, Supporting, etc.)",
     )
+    spoilers: str | None = Field(
+        None,
+        description="Spoiler prose about later developments, written by the Agent Service or a correction",
+    )
 
     # =====================================================================
     # ARRAY FIELDS (alphabetical)
@@ -1145,9 +1169,9 @@ class Character(StrictFieldsModel):
         default_factory=dict,
         description="Biographical attributes scraped from character page (keys vary by series)",
     )
-    spoilers: dict[str, str] = Field(
+    spoiler_attributes: dict[str, str] = Field(
         default_factory=dict,
-        description="Spoiler values keyed by field name (same keys as attributes); 'description' key holds the prose description spoiler",
+        description="Structured spoiler attribute facts keyed by field name (such as bounty or true form)",
     )
 
 
@@ -1183,6 +1207,10 @@ class Episode(StrictFieldsModel):
         None, description="Episode rating score"
     )
     season_number: PositiveInt | None = Field(None, description="Season number")
+    spoilers: str | None = Field(
+        None,
+        description="Episode ending and twist prose, written by the Agent Service or a correction",
+    )
     synopsis: str | None = Field(None, description="Episode synopsis/description")
     title: str = Field(description="Primary episode title")
     title_japanese: str | None = Field(None, description="Japanese episode title")

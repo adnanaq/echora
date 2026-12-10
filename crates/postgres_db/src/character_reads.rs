@@ -38,6 +38,8 @@ pub struct VisibleCharacterRecord {
     pub name_native: Option<String>,
     /// Character description.
     pub description: Option<String>,
+    /// Spoiler prose covering later developments.
+    pub spoilers: Option<String>,
     /// Favorites count.
     pub favorites: Option<i32>,
     /// Name variations.
@@ -51,7 +53,7 @@ pub struct VisibleCharacterRecord {
     /// Typed attributes map.
     pub attributes: BTreeMap<String, String>,
     /// Spoiler attributes map.
-    pub spoilers: BTreeMap<String, String>,
+    pub spoiler_attributes: BTreeMap<String, String>,
     /// URLs of the character's source pages, where a merge chose one.
     pub sources: Vec<String>,
     /// Visible works the character appears in, each with the character's most prominent role.
@@ -91,7 +93,7 @@ pub async fn read_visible_character(
     let character_row = sqlx::query!(
         r#"
         SELECT id AS "id!", version AS "version!", next_refresh_at, name AS "name!",
-               name_native, description, favorites
+               name_native, description, spoilers, favorites
         FROM character_visible
         WHERE id = $1
         "#,
@@ -125,13 +127,14 @@ pub async fn read_visible_character(
         name: character_row.name,
         name_native: character_row.name_native,
         description: character_row.description,
+        spoilers: character_row.spoilers,
         favorites: character_row.favorites,
         name_variations: profile.name_variations,
         nicknames: profile.nicknames,
         traits: profile.traits,
         images: profile.images,
         attributes: profile.attributes,
-        spoilers: profile.spoilers,
+        spoiler_attributes: profile.spoiler_attributes,
         sources,
         anime,
         animeography,
@@ -139,17 +142,17 @@ pub async fn read_visible_character(
     })
 }
 
-/// Names, traits, images, attributes and spoilers of one character.
+/// Names, traits, images, attributes, and spoiler attributes of one character.
 struct CharacterProfile {
     name_variations: Vec<String>,
     nicknames: Vec<String>,
     traits: Vec<String>,
     images: Vec<String>,
     attributes: BTreeMap<String, String>,
-    spoilers: BTreeMap<String, String>,
+    spoiler_attributes: BTreeMap<String, String>,
 }
 
-/// Reads a character's names, traits, images, attributes and spoilers.
+/// Reads a character's names, traits, images, attributes, and spoiler attributes.
 async fn read_character_profile(
     tx: &mut Transaction<'_, Postgres>,
     character_id: Uuid,
@@ -189,8 +192,8 @@ async fn read_character_profile(
     .into_iter()
     .map(|attribute| (attribute.attribute_name, attribute.attribute_value))
     .collect();
-    let spoilers = sqlx::query!(
-        "SELECT spoiler_name, spoiler_value FROM character_spoiler
+    let spoiler_attributes = sqlx::query!(
+        "SELECT spoiler_name, spoiler_value FROM character_spoiler_attribute
          WHERE character_id = $1 ORDER BY spoiler_name",
         character_id
     )
@@ -205,7 +208,7 @@ async fn read_character_profile(
         traits,
         images,
         attributes,
-        spoilers,
+        spoiler_attributes,
     })
 }
 

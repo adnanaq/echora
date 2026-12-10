@@ -23,6 +23,49 @@ CREATE TABLE anime_genre (
 
 CREATE INDEX anime_genre_genre_idx ON anime_genre(genre, anime_id);
 
+-- Anime.atmosphere and Anime.mood, feel terms.
+CREATE TABLE anime_atmosphere (
+  anime_id    uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+  atmosphere  text NOT NULL REFERENCES atmosphere(name),
+  PRIMARY KEY (anime_id, atmosphere)
+);
+
+CREATE TABLE anime_mood (
+  anime_id  uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+  mood      text NOT NULL REFERENCES mood(name),
+  PRIMARY KEY (anime_id, mood)
+);
+
+-- Works by atmosphere or mood, for filters.
+CREATE INDEX anime_atmosphere_atmosphere_idx ON anime_atmosphere(atmosphere, anime_id);
+CREATE INDEX anime_mood_mood_idx ON anime_mood(mood, anime_id);
+
+-- A term a run proposed for a work's atmosphere or mood, normalized, waiting for the feel pass.
+-- Deleted once the pass matches it to a feel term or skips it as a rejected idea, or its group is approved or rejected.
+CREATE TABLE anime_feel_proposal (
+  anime_id       uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+  feel_type      text NOT NULL REFERENCES feel_type(value),
+  proposed_term  text NOT NULL,
+  proposed_at    timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (anime_id, feel_type, proposed_term)
+);
+
+-- The works that proposed a term, when its group joins the list.
+CREATE INDEX anime_feel_proposal_proposed_term_idx
+  ON anime_feel_proposal(feel_type, proposed_term);
+
+-- Which approval item a proposed term went to review in, so the feel pass skips it while the item is
+-- open and skips close matches to it once rejected.
+CREATE TABLE feel_proposed_term_review (
+  feel_type            text NOT NULL REFERENCES feel_type(value),
+  proposed_term        text NOT NULL,
+  approval_request_id  bigint NOT NULL REFERENCES approval_request(id) ON DELETE CASCADE,
+  PRIMARY KEY (feel_type, proposed_term)
+);
+
+CREATE INDEX feel_proposed_term_review_approval_idx
+  ON feel_proposed_term_review(approval_request_id);
+
 CREATE TABLE anime_tag (
   anime_id  uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
   tag       text NOT NULL REFERENCES tag(name),

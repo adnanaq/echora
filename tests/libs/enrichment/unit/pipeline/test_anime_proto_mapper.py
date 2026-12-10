@@ -97,6 +97,9 @@ def test_build_anime_proto_populates_all_fields_and_sorts() -> None:
         "title_japanese": "テスト",
         "country_of_origin": "JP",
         "synopsis": "A summary.",
+        "plot": "The mystery deepens across three arcs.",
+        "setting": "A rain-soaked coastal city in the near future.",
+        "spoilers": "The detective is the culprit.",
         "duration_seconds": 1440,
         "episode_count": 24,
         "month": 4,
@@ -107,9 +110,11 @@ def test_build_anime_proto_populates_all_fields_and_sorts() -> None:
         "source_material": "MANGA",
         "status": "FINISHED",
         "type": "TV",
+        "atmosphere": ["unhurried pacing", "rain-soaked neon"],
         "content_warnings": ["Violence"],
         "demographics": ["Shounen"],
         "genres": ["Drama", "Action"],
+        "mood": ["melancholic", "bittersweet"],
         "sources": ["https://myanimelist.net/anime/1"],
         "partial_sources": ["https://anidb.net/anime/2"],
         "synonyms": ["FTA"],
@@ -231,6 +236,11 @@ def test_build_anime_proto_populates_all_fields_and_sorts() -> None:
     proto = build_anime_proto(record)
 
     assert proto.duration_seconds == 1440
+    assert proto.plot == "The mystery deepens across three arcs."
+    assert proto.setting == "A rain-soaked coastal city in the near future."
+    assert proto.spoilers == "The detective is the culprit."
+    assert list(proto.atmosphere) == ["rain-soaked neon", "unhurried pacing"]
+    assert list(proto.mood) == ["bittersweet", "melancholic"]
     assert proto.season == anime_pb2.ANIME_SEASON_SPRING
     assert proto.rating == anime_pb2.ANIME_RATING_PG13
     assert proto.source_material == anime_pb2.SOURCE_MATERIAL_TYPE_MANGA
@@ -513,8 +523,12 @@ def test_apply_field_corrections_guards_invalid_paths_types_and_protected_fields
                 value=_pack(wrappers_pb2.StringValue(value="19")),
             ),
             FieldCorrection(
-                field_name="spoilers.description",
-                value=_pack(wrappers_pb2.StringValue(value="Awakened form")),
+                field_name="spoiler_attributes.bounty",
+                value=_pack(wrappers_pb2.StringValue(value="3,000,000,000")),
+            ),
+            FieldCorrection(
+                field_name="spoilers",
+                value=_pack(wrappers_pb2.StringValue(value="Awakens Gear 5.")),
             ),
         ],
     )
@@ -523,7 +537,8 @@ def test_apply_field_corrections_guards_invalid_paths_types_and_protected_fields
     assert list(character.roles) == [anime_pb2.CHARACTER_ROLE_MAIN]
     assert list(character.anime_ids) == ["anime-safe"]
     assert character.attributes["age"] == "19"
-    assert character.spoilers["description"] == "Awakened form"
+    assert character.spoiler_attributes["bounty"] == "3,000,000,000"
+    assert character.spoilers == "Awakens Gear 5."
 
 
 def test_apply_field_corrections_newest_approved_at_wins_regardless_of_input_order() -> (

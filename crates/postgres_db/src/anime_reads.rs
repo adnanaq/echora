@@ -88,6 +88,12 @@ pub struct VisibleAnimeRecord {
     pub country_of_origin: Option<String>,
     /// Synopsis.
     pub synopsis: Option<String>,
+    /// Plot progression beyond the premise.
+    pub plot: Option<String>,
+    /// World, era, and setting facts.
+    pub setting: Option<String>,
+    /// Spoiler prose covering twists and ending.
+    pub spoilers: Option<String>,
     /// First aired timestamp.
     pub aired_from: Option<DateTime<Utc>>,
     /// Last aired timestamp.
@@ -104,6 +110,10 @@ pub struct VisibleAnimeRecord {
     pub synonyms: Vec<String>,
     /// Genres.
     pub genres: Vec<String>,
+    /// Atmosphere feel terms.
+    pub atmosphere: Vec<String>,
+    /// Mood feel terms.
+    pub mood: Vec<String>,
     /// Themes.
     pub themes: Vec<AnimeThemeInput>,
     /// Demographics.
@@ -175,6 +185,7 @@ pub async fn read_visible_anime(
                type AS "anime_type!", status AS "status!", rating AS "rating!", season,
                source_material, year, month, episode_count AS "episode_count!",
                duration_seconds, is_nsfw, country_of_origin, synopsis,
+               plot, setting, spoilers,
                aired_from, aired_to,
                score_weighted::float8 AS score_weighted,
                score_mean::float8 AS score_mean,
@@ -189,6 +200,7 @@ pub async fn read_visible_anime(
     .ok_or_else(Error::not_found)?;
 
     let classification = read_anime_classification(&mut tx, anime_id).await?;
+    let (atmosphere, mood) = read_anime_feel_terms(&mut tx, anime_id).await?;
     let (sources, partial_sources) = read_anime_page_sources(&mut tx, anime_id).await?;
     let opening_themes = read_opening_themes(&mut tx, anime_id).await?;
     let ending_themes = read_ending_themes(&mut tx, anime_id).await?;
@@ -219,6 +231,9 @@ pub async fn read_visible_anime(
         is_nsfw: work.is_nsfw,
         country_of_origin: work.country_of_origin,
         synopsis: work.synopsis,
+        plot: work.plot,
+        setting: work.setting,
+        spoilers: work.spoilers,
         aired_from: work.aired_from,
         aired_to: work.aired_to,
         score_weighted: work.score_weighted,
@@ -227,6 +242,8 @@ pub async fn read_visible_anime(
         titles: classification.titles,
         synonyms: classification.synonyms,
         genres: classification.genres,
+        atmosphere,
+        mood,
         themes: classification.themes,
         demographics: classification.demographics,
         content_warnings: classification.content_warnings,
@@ -341,6 +358,26 @@ async fn read_anime_classification(
         tags,
         images,
     })
+}
+
+/// Reads a work's atmosphere and mood feel terms in sorted order.
+async fn read_anime_feel_terms(
+    tx: &mut Transaction<'_, Postgres>,
+    anime_id: Uuid,
+) -> Result<(Vec<String>, Vec<String>), Error> {
+    let atmosphere = sqlx::query_scalar!(
+        "SELECT atmosphere FROM anime_atmosphere WHERE anime_id = $1 ORDER BY atmosphere",
+        anime_id
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    let mood = sqlx::query_scalar!(
+        "SELECT mood FROM anime_mood WHERE anime_id = $1 ORDER BY mood",
+        anime_id
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok((atmosphere, mood))
 }
 
 /// Reads the URLs of a work's live source pages and partial-source pages.

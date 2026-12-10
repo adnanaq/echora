@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT spoiler_name, spoiler_value FROM character_spoiler\n         WHERE character_id = $1 ORDER BY spoiler_name",
+  "query": "SELECT spoiler_name, spoiler_value FROM character_spoiler_attribute\n         WHERE character_id = $1 ORDER BY spoiler_name",
   "describe": {
     "columns": [
       {
@@ -24,5 +24,5 @@
       false
     ]
   },
-  "hash": "0997905be29d6a86f3c309ad671960c6e43ab2fe79fc863a96f7585ffcc4298a"
+  "hash": "9ef9f53b519fde68f0e1799b66c1c59a96489d3a969c4f2bb35789ad70ca1330"
 }

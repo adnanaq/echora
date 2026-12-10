@@ -229,6 +229,12 @@ async fn save_episode_empty_lists_removes_previous_rows(pool: PgPool) {
         .await
         .expect("read the language codes");
     assert_eq!(stored_languages, vec!["en".to_owned()]);
+    sqlx::query("UPDATE episode SET spoilers = $1 WHERE id = $2")
+        .bind("Alvida is launched over the horizon.")
+        .bind(episode_id)
+        .execute(&pool)
+        .await
+        .expect("set episode spoilers");
 
     save_episode(&pool, &build_episode_save(episode_id, 2, "episode-v2"))
         .await
@@ -246,6 +252,13 @@ async fn save_episode_empty_lists_removes_previous_rows(pool: PgPool) {
             "{table}"
         );
     }
+    let visible_episode = postgres_db::read_visible_episode(&pool, episode_id)
+        .await
+        .expect("read visible episode after second save");
+    assert_eq!(
+        visible_episode.spoilers.as_deref(),
+        Some("Alvida is launched over the horizon.")
+    );
 }
 
 #[sqlx::test(migrations = "./migrations")]

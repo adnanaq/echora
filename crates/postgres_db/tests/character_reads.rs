@@ -110,7 +110,8 @@ async fn read_visible_character_lists_only_visible_works_with_titles(pool: PgPoo
         ("age".to_owned(), "27".to_owned()),
         ("height".to_owned(), "185 cm".to_owned()),
     ]);
-    character_save.spoilers = BTreeMap::from([("ending".to_owned(), "Bang.".to_owned())]);
+    character_save.spoiler_attributes =
+        BTreeMap::from([("former_syndicate".to_owned(), "Red Dragon".to_owned())]);
     character_save.page_sources = vec![build_mal_page_source(
         EntityType::Character,
         "1",
@@ -161,12 +162,22 @@ async fn read_visible_character_lists_only_visible_works_with_titles(pool: PgPoo
     save_character(&pool, &character_save)
         .await
         .expect("save character");
+    sqlx::query("UPDATE character SET spoilers = $1 WHERE id = $2")
+        .bind("Collapses on the stairs after his final duel.")
+        .bind(character_id)
+        .execute(&pool)
+        .await
+        .expect("set character spoilers");
 
     let visible_character = read_visible_character(&pool, character_id)
         .await
         .expect("read character");
     assert_eq!(visible_character.name_native, character_save.name_native);
     assert_eq!(visible_character.description, character_save.description);
+    assert_eq!(
+        visible_character.spoilers.as_deref(),
+        Some("Collapses on the stairs after his final duel.")
+    );
     assert_eq!(visible_character.favorites, character_save.favorites);
     assert_eq!(
         visible_character.name_variations,
@@ -176,7 +187,10 @@ async fn read_visible_character_lists_only_visible_works_with_titles(pool: PgPoo
     assert_eq!(visible_character.traits, character_save.traits);
     assert_eq!(visible_character.images, character_save.images);
     assert_eq!(visible_character.attributes, character_save.attributes);
-    assert_eq!(visible_character.spoilers, character_save.spoilers);
+    assert_eq!(
+        visible_character.spoiler_attributes,
+        character_save.spoiler_attributes
+    );
     assert_eq!(
         visible_character.sources,
         vec!["https://myanimelist.net/character/1/Spike_Spiegel"]

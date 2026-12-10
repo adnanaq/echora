@@ -94,6 +94,15 @@ CREATE TABLE demographic (name text PRIMARY KEY);
 CREATE TABLE content_warning (name text PRIMARY KEY);
 CREATE TABLE trait (name text PRIMARY KEY);
 
+-- Feel term lists for atmosphere and mood. Unlike the names above, a row is never added by a save.
+-- Terms come from an approved proposed_atmosphere or proposed_mood item, or from the exported list.
+CREATE TABLE atmosphere (name text PRIMARY KEY);
+CREATE TABLE mood (name text PRIMARY KEY);
+
+-- Which feel a proposed term is for.
+CREATE TABLE feel_type (value text PRIMARY KEY);
+INSERT INTO feel_type VALUES ('atmosphere'), ('mood');
+
 -- Language and country codes, one row per code in use, added by the save that first
 -- uses one. The canonical model has already standardized every code, so a row holds
 -- only the key, and a display name is read from the code, never stored.

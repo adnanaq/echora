@@ -167,8 +167,8 @@ class MultiVectorEmbeddingManager:
             if image_matrix:
                 embeddings["image_vector"] = image_matrix
 
-        # 4. Construct Payload
-        payload = anime.model_dump(exclude_none=True)
+        # 4. Construct Payload (exclude spoiler text so search results never leak spoilers)
+        payload = anime.model_dump(exclude_none=True, exclude={"spoilers"})
         payload["entity_type"] = "anime"
 
         return VectorDocument(
@@ -252,7 +252,9 @@ class MultiVectorEmbeddingManager:
             if image_matrix:
                 vectors["image_vector"] = image_matrix
 
-        payload = character.model_dump(exclude_none=True)
+        payload = character.model_dump(
+            exclude_none=True, exclude={"spoilers", "spoiler_attributes"}
+        )
         payload["entity_type"] = "character"
         existing_anime_ids = payload.get("anime_ids") or []
         if anime_id not in existing_anime_ids:
@@ -325,7 +327,7 @@ class MultiVectorEmbeddingManager:
             if not ep_id:
                 ep_id = generate_deterministic_id(f"{anime_id}_{ep.episode_number}")
 
-            payload = ep.model_dump(exclude_none=True)
+            payload = ep.model_dump(exclude_none=True, exclude={"spoilers"})
             payload["entity_type"] = "episode"
             payload["anime_id"] = anime_id
 

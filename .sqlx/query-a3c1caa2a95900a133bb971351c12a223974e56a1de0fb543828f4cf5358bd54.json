@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT atmosphere FROM anime_atmosphere WHERE anime_id = $1 ORDER BY atmosphere",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "atmosphere",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "a3c1caa2a95900a133bb971351c12a223974e56a1de0fb543828f4cf5358bd54"
+}

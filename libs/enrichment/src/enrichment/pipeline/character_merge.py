@@ -380,7 +380,7 @@ def _populate_character_maps(
     character_message: anime_pb2.Character,
     ranked_records: Sequence[tuple[str, Mapping[str, Any]]],
 ) -> None:
-    """Populate normalized ``attributes`` and ``spoilers`` maps by provider priority.
+    """Populate normalized ``attributes`` and ``spoiler_attributes`` maps by priority.
 
     Attribute keys are normalized to canonical snake_case with known synonyms
     collapsed, and entries with blank or whitespace-only keys or values are
@@ -400,15 +400,17 @@ def _populate_character_maps(
                 and normalized_key not in character_message.attributes
             ):
                 character_message.attributes[normalized_key] = cleaned_value
-        for raw_key, raw_value in (provider_record.get("spoilers") or {}).items():
+        for raw_key, raw_value in (
+            provider_record.get("spoiler_attributes") or {}
+        ).items():
             cleaned_key = str(raw_key).strip()
             cleaned_value = str(raw_value).strip() if raw_value is not None else ""
             if (
                 cleaned_key
                 and cleaned_value
-                and cleaned_key not in character_message.spoilers
+                and cleaned_key not in character_message.spoiler_attributes
             ):
-                character_message.spoilers[cleaned_key] = cleaned_value
+                character_message.spoiler_attributes[cleaned_key] = cleaned_value
 
 
 def _find_first_record_value(

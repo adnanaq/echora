@@ -272,7 +272,7 @@ def test_merge_character_across_providers_and_apply_corrections() -> None:
     assert char.favorites == 200000
     assert char.attributes["blood_type"] == "F"
     assert char.attributes["height"] == "172-174"
-    assert "Joy Boy" in char.spoilers.values()
+    assert "Joy Boy" in char.spoiler_attributes.values()
     assert list(char.images) == sorted(char.images)
     assert list(char.traits) == sorted(char.traits)
     assert list(char.sources) == sorted(char.sources)
@@ -574,7 +574,7 @@ def test_merge_character_pages_normalizes_attribute_keys_and_drops_whitespace_va
         )
     )
     attributes = dict(response.character.attributes)
-    spoilers = dict(response.character.spoilers)
+    spoiler_attributes = dict(response.character.spoiler_attributes)
     assert "blood-type" not in attributes
     assert "hair-color" not in attributes
     assert "eye-color" not in attributes
@@ -582,8 +582,9 @@ def test_merge_character_pages_normalizes_attribute_keys_and_drops_whitespace_va
     assert "birthday" not in attributes
     assert "blood_type" in attributes
     assert "date_of_birth" in attributes
+    assert "description" not in spoiler_attributes
     assert all(k.strip() and v.strip() for k, v in attributes.items())
-    assert all(k.strip() and v.strip() for k, v in spoilers.items())
+    assert all(k.strip() and v.strip() for k, v in spoiler_attributes.items())
 
 
 def test_group_ography_entries_bridges_chains_and_separates_same_title_same_provider() -> (
