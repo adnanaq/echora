@@ -84,7 +84,7 @@ The Temporal server and its PostgreSQL databases, local development with the CLI
 | Update Service | Rust | Planned | Temporal workers for refreshes, episode tracking, sweeps, synopses and seed loads | Temporal worker |
 | Backend | Rust | Planned | The frontend's single entry point | GraphQL |
 | Users Service | Not decided | Planned | Accounts, MAL and AniList logins, anime lists | gRPC |
-| Agent Service | Python | Planned | Every AI call: writing the AI-only text fields as a Temporal worker on vLLM and SearXNG, and later natural-language search | Temporal (`agent-service`), gRPC for search |
+| Agent Service | Python | Planned | Every AI call: Jev's review answer suggestions for seed cleaning, writing the AI-only text fields as a Temporal worker on vLLM and SearXNG, and later natural-language search | Temporal (`agent-service`), gRPC for review suggestions and search |
 | Notification Service | Not decided | Planned | Episode and status notifications | NATS consumer |
 | Frontend | Not decided | Planned | The website | Calls the backend |
 

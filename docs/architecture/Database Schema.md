@@ -33,6 +33,7 @@ Every stage of enrichment is stored, so nothing has to be fetched again to rebui
 | ~~Which pages make up an entity~~ | ~~`anime_source`, `anime_partial_source`~~ | ~~Seed load and review answers, which create works and move pages (ECHO-107)~~ |
 | Approved corrections | `anime_field_correction` and the episode and character ones | Approval queue (P-ECHO-15) |
 | AI values, their drafts and attempts | `anime_field_ai_value`, `anime_field_ai_draft`, `anime_field_ai_value_attempt` and the episode and character ones | `RunAgentBranchWorkflow`; see [[agent_service#Storage|Agent Service]] (ECHO-160) |
+| Jev's answers about pairs of provider pages | `page_pair_judgment` | `JudgeOpenCases`, through `SavePagePairJudgments`; see [[agent_service#Review Answer Suggestions|Agent Service]] (ECHO-169) |
 | ~~The merged work, as users see it~~ | ~~`anime` and its detail tables~~ | ~~`SaveAnime` (ECHO-98)~~ |
 | ~~The merged episode~~ | ~~`episode` and its detail tables~~ | ~~`SaveEpisode` (ECHO-103)~~ |
 | ~~The merged character~~ | ~~`character` and its detail tables~~ | ~~`SaveCharacter` (ECHO-104)~~ |
@@ -1971,6 +1972,41 @@ CREATE INDEX outbox_unpublished_idx ON outbox(id) WHERE published_at IS NULL AND
 
 ---
 
+### Page Pair Judgments
+
+> **Linear:** ECHO-169
+
+```sql
+-- Jev's current answer about two provider pages of works, the smaller page key first. Keyed on
+-- page keys with no foreign key to provider_page, since seed cleaning judges pages before they
+-- are stored.
+CREATE TABLE page_pair_judgment (  -- (ECHO-169)
+  first_page_provider   text NOT NULL REFERENCES provider(value),
+  first_page_address    text NOT NULL,
+  second_page_provider  text NOT NULL REFERENCES provider(value),
+  second_page_address   text NOT NULL,
+  question_version      text NOT NULL,   -- hash of the question wording and the Jev model
+  request_fingerprint   text NOT NULL,   -- hash of the state sent about the two pages
+  is_same_franchise                  double precision NOT NULL CHECK (is_same_franchise BETWEEN 0 AND 1),
+  is_same_work                       double precision NOT NULL CHECK (is_same_work BETWEEN 0 AND 1),
+  is_first_work_part_of_second_work  double precision NOT NULL CHECK (is_first_work_part_of_second_work BETWEEN 0 AND 1),
+  is_second_work_part_of_first_work  double precision NOT NULL CHECK (is_second_work_part_of_first_work BETWEEN 0 AND 1),
+  judged_at             timestamptz NOT NULL,
+  PRIMARY KEY (first_page_provider, first_page_address, second_page_provider, second_page_address),
+  CHECK ((first_page_provider COLLATE "C", first_page_address COLLATE "C")
+       < (second_page_provider COLLATE "C", second_page_address COLLATE "C"))
+);
+```
+
+- **One row per pair.** A pair has one current answer. `SavePagePairJudgments` replaces a row only when its `question_version` or `request_fingerprint` differs, so a retried save or two replicas saving one pair write it once. (ECHO-169)
+- **The two hashes are independent facts.** `question_version` changes with the questions, and `request_fingerprint` with what was sent about the pages, so neither is derived from the other. (ECHO-169)
+- **Page keys split into columns**, as `confirmed_franchise_link` stores its pairs. Every judged page describes a work, so the entity type is left out. (ECHO-169)
+- **The pair order uses byte order.** Python sorts page keys by code point, and the database's default collation orders `anime_planet` differently, so the check compares with `COLLATE "C"`. (ECHO-169)
+- **Four probability columns**, one per question, for the same reason as `score_weighted`, `score_mean` and `score_median`. The questions are a fixed set for a `question_version`, and a change to them changes the columns in the same PR. (ECHO-169)
+- **No extra index.** The primary key serves `SavePagePairJudgments` and `ListPagePairJudgments`. Rows of an older `question_version` stay until a cleanup is needed, and are never read for suggestions. (ECHO-169)
+
+---
+
 ### People (planned last)
 
 > **Linear:** P-ECHO-20
@@ -2708,4 +2744,4 @@ CREATE INDEX CONCURRENTLY anime_year_idx ON anime(year);
 
 ---
 
-**Status**: Planned | **Last Updated**: 2026-11-14
+**Status**: Planned | **Last Updated**: 2026-12-10

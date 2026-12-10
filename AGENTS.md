@@ -5,6 +5,7 @@
 Echora is a polyglot Python and Rust monorepo orchestrated with Pants (`pants.toml`), `uv`, Cargo, and Docker Compose. Read the nearest scoped guides before editing a subtree: `docs/CODING_STYLE.md` for shared naming/size rules and Python docstrings, class member ordering, and test conventions, and `crates/AGENTS.md` plus `docs/rust-guidelines.txt` for Rust services.
 
 - `apps/` holds Python services and local tools:
+  - `apps/agent_service/` — gRPC AI service for Jev review answer suggestions and judging (`:8005`); gRPC handlers live under `src/agent_service/routes/`.
   - `apps/vector_service/` — gRPC semantic search service (text, image, multimodal) over Qdrant (`:8001`); gRPC handlers live under `src/vector_service/routes/`.
   - `apps/enrichment_service/` — gRPC data enrichment service (`:8002`).
   - `apps/review_page/` — local HTTP web UI for seed-cleaning review cases (`127.0.0.1:8003`); reads cases through `ReviewCaseSource` (only `file_review_case_source.py` imports `seed_cleaning`).
@@ -35,7 +36,7 @@ Services follow strict layered ownership:
 - `libs/` never imports from `apps/`. Shared models and settings live in `libs/common/`.
 - Cross-language service boundaries communicate through `protos/` (gRPC) or NATS JetStream streams—never by sharing internal Python/Rust modules or bypassing another service's owning datastore.
 - Lookup enums and PostgreSQL stored field names share one schema contract across Python and Rust; never let them drift (`./pants run scripts/check_postgres_schema.py` enforces parity).
-- `vector_service`, `enrichment_service`, and `postgres_service` are **gRPC-only** with server reflection disabled; only `review_page` serves HTTP.
+- `vector_service`, `enrichment_service`, `postgres_service`, and `agent_service` are **gRPC-only** with server reflection disabled; only `review_page` serves HTTP.
 
 ### Python Configuration & Validation Conventions
 
@@ -166,7 +167,7 @@ A timeout or out-of-memory failure during a heavily loaded local run (especially
 
 ## Service Health Checks
 
-The vector, enrichment, and PostgreSQL services are gRPC-only (`curl` will fail). The review page is HTTP on `127.0.0.1:8003`.
+The vector, enrichment, PostgreSQL, and agent services are gRPC-only (`curl` will fail). The review page is HTTP on `127.0.0.1:8003`.
 
 ```bash
 # gRPC & HTTP service health (grpc_health_probe ships in the images)
@@ -174,6 +175,7 @@ docker exec echora-dev-vector-service     grpc_health_probe -addr=localhost:8001
 docker exec echora-dev-enrichment-service grpc_health_probe -addr=localhost:8002
 docker inspect -f '{{.State.Health.Status}}' echora-dev-review-page   # GET /health
 docker exec echora-dev-postgres-service   grpc_health_probe -addr=localhost:8004
+docker exec echora-dev-agent-service      grpc_health_probe -addr=localhost:8005
 
 # Qdrant & NATS JetStream
 curl http://localhost:6333/healthz

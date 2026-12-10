@@ -24,7 +24,7 @@ related:
 
 The Agent Service holds every AI call in Echora. It writes every AI-only field in Echora's own words, from web pages it reads, never from a provider's text: a work's synopsis, plot, setting, atmosphere, mood and spoilers, an episode's synopsis and spoilers, and a character's description and spoilers. Later it answers natural-language searches. (ECHO-91)
 
-It is a Python Temporal worker, with no gRPC method for writing. An entity's refresh starts its run, the run reads what it needs from the PostgreSQL Service, writes with models on vLLM and searches through SearXNG, checks the text in code and with a judge, and saves through the PostgreSQL Service. It owns no store of its own. A saved field is written into the entity in the same transaction, with its version and outbox row, so no merge follows; every other field is still saved only by the entity's own refresh. See [[#Who writes an AI-only field]] and [[update_service#One door per entity|Update Service]].
+It is a Python Temporal worker, with no gRPC method for writing a field. Its gRPC methods answer typed questions a caller waits for, such as the review answer suggestions of [[#Review Answer Suggestions]]. An entity's refresh starts its run, the run reads what it needs from the PostgreSQL Service, writes with models on vLLM and searches through SearXNG, checks the text in code and with a judge, and saves through the PostgreSQL Service. It owns no store of its own. A saved field is written into the entity in the same transaction, with its version and outbox row, so no merge follows; every other field is still saved only by the entity's own refresh. See [[#Who writes an AI-only field]] and [[update_service#One door per entity|Update Service]].
 
 This document collects what is decided and what is still open. Decided items are written as the design; open items are listed under [[#Still Open]].
 
@@ -61,7 +61,8 @@ libs/agent_workflows/                  the Temporal side, like crates/temporal_w
 apps/agent_service/                    thin entry point
   Temporal worker                      registers the workflows and activities of
                                        agent_workflows
-  gRPC server                          health now; natural-language search later
+  gRPC server                          health, the review answer suggestions, and
+                                       natural-language search later
 
 scripts/group_feel_proposals.py        the feel pass, run by hand: matches and groups proposed
                                        feel terms with libs/vector_processing and SciPy
@@ -80,7 +81,7 @@ As with the other libraries, the library gets its config passed in, and only the
 |---|---|
 | Agent framework | [Pydantic AI](https://pydantic.dev/docs/ai/), latest release, with its [agent specs](https://pydantic.dev/docs/ai/core-concepts/agent-spec/) for each agent's setup |
 | Run limits, web-text defence | [Pydantic AI Harness](https://pydantic.dev/docs/ai/harness/), for `ToolBudgets` and `PromptInjectionDefender` only. It is on 0.x releases, so its API can still change between minor releases with deprecation warnings; it starts on the latest release and is upgraded deliberately |
-| Models | Open models served locally by [vLLM](https://docs.vllm.ai/), later deployed on Kubernetes; no hosted model |
+| Models | Open models served locally by [vLLM](https://docs.vllm.ai/), later deployed on Kubernetes; no hosted model, apart from TypeSafe's Jev for the typed questions of [[#Review Answer Suggestions]] (ECHO-137) |
 | Web and external tools | Plain Python function tools: a search over a self-hosted SearXNG, a page reader over Pydantic AI's web fetch tool, and tools for our own services |
 | Durable runs | Temporal, in Python workflows run by the Agent Service, with Pydantic AI running inside their activities |
 | Judges and offline evaluation | Pydantic Evals |
@@ -114,6 +115,7 @@ Every part of the service uses a feature of a library we already use, or of one 
 | Blocked sources | SearXNG's `hostnames` plugin for search results, and the reader's `blocked_domains` for every redirect | The blocklist, and its suffix and path check in `read_page` |
 | Traces and metrics | Pydantic AI's OpenTelemetry instrumentation, sent to the existing collector through `libs/observability` | None |
 | Models | Pydantic AI's `VLLMProvider` | Configuration |
+| Review answer suggestions | The TypeSafe SDK's `AsyncTypeSafeClient.system_one` with a `response_model`, its `RetryPolicy` and its typed errors, and `asyncio.TaskGroup` for the pairs of one call. See [[#Review Answer Suggestions]] | The questions, the pair state and the decision table |
 | Settings, PostgreSQL client, embeddings | `libs/common` (`EnvSettings`, the generated `postgres_proto` stubs) and `libs/vector_processing` (BGE-M3) | `AgentConfig` |
 | Tests | Pydantic AI's `TestModel` and `FunctionModel`, and Temporal's test environment | The tests |
 
@@ -1522,6 +1524,7 @@ The rest of the Update Service stays as it is.
   - **No import statement changes**, since the module names stay the same and `libs/common/src` is already a source root for Pants and ty.
   - **What changes:** the two output paths in `scripts/generate-proto.py`, regenerated; the two stub `BUILD` files move with the stubs, and `vector_proto`'s gains `**/*.pyi`, as `postgres_proto`'s has; and the dependency addresses in `scripts/BUILD`, `apps/vector_service/src/vector_service/BUILD` and `apps/enrichment_service/src/enrichment_service/BUILD`.
 - **Docker.** vLLM and SearXNG become services in `docker-compose.dev.yml`, and in `docker-compose.prd.yml` in the same change. The development file has one vLLM service, serving `writer` and `judge`, see [[#Models on vLLM]].
+- **Review answer suggestions save through the PostgreSQL Service** (ECHO-169). An async `PairJudgmentStore` over the `grpc.aio` PostgreSQL Service client replaces `JsonlPairJudgmentStore` and its tests. `build_request_fingerprint` hashes only the pair state, and the reuse check compares `question_version` and `request_fingerprint` separately. `JudgeOpenCasesResponse` (and `JudgingSummary`) lose `input_token_count`. `AgentConfig.agent_data_dir`, `AGENT_DATA_DIR`, and the `data/agent` volume leave the config and both Compose files, replaced by `POSTGRES_SERVICE_HOST` / `POSTGRES_SERVICE_PORT` wiring for `agent-service`. See [[#Review Answer Suggestions]].
 - **`AgentConfig.enabled_agent_branches`**, read by `prepare_agent_branch_run`, which leaves out the agent branches it does not list, see [[#Adding a field or an agent branch]].
 
 ### Where a value goes
@@ -1545,6 +1548,121 @@ accepted, review policy says review; or refused
 nothing convincing to write
   record the attempt only; the field is tried again under its retry rule
 ```
+
+---
+
+## Review Answer Suggestions
+
+> **Linear:** ECHO-137 (methods and questions), ECHO-169 (storage)
+
+Seed cleaning sends the page groupings its rules cannot settle to review. To help the reviewer, the Agent Service asks [Jev](https://docs.typesafe.ai/go/models.md), TypeSafe's System One model, about each pair of pages in an open review case, and suggests a place for each open page from the answers. (ECHO-137)
+
+Jev answers typed questions with calibrated probabilities. It is a hosted model, not a reasoning agent, so none of the agent branch design applies to it. There is no Temporal run, no vLLM model, no judge and no review policy. Each task is its own typed gRPC method, the `interactive_sync` row of [[#The RFC's agent branch contract]]. Jev makes the judgments, and code makes the decision, as TypeSafe's [how to build](https://docs.typesafe.ai/go/how-to-build.md) page recommends.
+
+### The methods
+
+| Method | Called by | Does |
+|---|---|---|
+| `JudgeOpenCases` | The Enrichment Service's seed-cleaning run, once cleaning has written its review cases | Asks Jev about every pair of the open cases that has no current answer, saves the answers, and returns how many pairs were judged and how many failed |
+| `SuggestPageAnswers` | The review page, when a reviewer opens a case | Reads the stored answers of the case's pairs, runs the decision table in code, and returns a place for each open page it is sure of. It makes no AI call |
+
+- **The caller sends the synopses.** Seed cleaning judges pages before they are stored in PostgreSQL, so `JudgeOpenCasesRequest` carries the open cases and the synopsis of each paired page. The runner reads only the pages it pairs, AniDB from the cache only, and a placeholder synopsis counts as none. The request is sent with gzip and allows 64 MiB, as the other large clients do.
+- **A failed call is an error, never a "no".** A missing `TYPESAFE_API_KEY` fails `JudgeOpenCases` with `FAILED_PRECONDITION`, and TypeSafe's authentication and permission errors fail it with `UNAUTHENTICATED` and `PERMISSION_DENIED`. An error from the PostgreSQL Service fails the call with the status it returned. The seed-cleaning run logs the failure and finishes, and its cases are reviewed without suggestions.
+- **A failed pair is never saved.** A pair whose Jev request fails is counted as failed and left unsaved, so it is never read as an answer and is asked again on the next run.
+- **A failed suggestion call hides suggestions only.** When `SuggestPageAnswers` fails, the review page logs it and shows the case without suggestions.
+- **No token count or price is kept.** The response holds the judged and failed counts only.
+
+### The questions
+
+Each pair of pages is one Jev request with four Noul questions over the same state, so the state is read once:
+
+- `is_same_franchise`
+- `is_same_work`
+- `is_first_work_part_of_second_work`
+- `is_second_work_part_of_first_work`
+
+The state holds what a person would compare. That is each page's site, titles, type, season, air dates, episode count and the synopsis the caller sent, beside the comparisons code already made of their types, episode counts, years, start dates and air spans. The question wording lives in one module, `libs/match_suggestions/src/match_suggestions/pair_questions.py`, with the Jev model's name.
+
+- **`question_version`** is a hash of the question wording and the Jev model. Changing either makes every stored answer stale.
+- **`request_fingerprint`** is a hash of the state sent about the pair. A page whose details changed makes its pairs' answers stale. The fingerprint holds only the state, so the two hashes record independent facts. (ECHO-169)
+
+The client is the TypeSafe SDK's `AsyncTypeSafeClient`, with its `response_model` for the typed answers, its `RetryPolicy` for retries and its typed errors. The pairs of one call run in an `asyncio.TaskGroup`, so an authentication error cancels the requests still running.
+
+### The decision table
+
+`SuggestPageAnswers` reads only answers of the current `question_version`. Each Noul above 0.7 reads as yes, below 0.3 as no, and between them as unsettled, the starting thresholds TypeSafe recommends. A page gets a suggested place only when every answer the place depends on is settled. A page with an unsettled answer gets no suggestion and stays for the reviewer. A suggestion's score is its least sure answer, from 0.7 to 1. Suggested places must pass `check_group_answer_placements` of `libs/work_matching`, apart from the rule that every page is placed, since suggestions are partial by design.
+
+### A run
+
+1. The reviewer starts a run on the review page, which calls `EnrichmentService/StartSeedCleaning`.
+2. The Enrichment Service fetches the seed's pages and their linked pages into `data/seed_cleaning/provider_pages.jsonl`.
+3. Seed cleaning places what the rules settle and writes the rest as review cases to `data/seed_cleaning/review.jsonl`.
+4. The runner keeps the open cases with at least two pages that can be placed and a page still open, reads the synopses of those cases' pages, and calls `JudgeOpenCases`.
+5. The Agent Service builds each pair's state and fingerprint, lists the stored answers of those pairs with `ListPagePairJudgments`, and leaves out every pair whose stored `question_version` and `request_fingerprint` both match.
+6. It asks Jev about the rest, at most `max_concurrent_requests` pairs at once, and saves each answer as it arrives with `SavePagePairJudgments`, so an interrupted run keeps what it judged.
+7. A reviewer opens a case. The review page calls `SuggestPageAnswers`, shows each suggested place beside the rules' own answer, and saves the reviewer's answer to `review.jsonl`.
+
+The next run asks Jev only about new pairs and pairs whose state or questions changed.
+
+### Storage
+
+The answers are kept in PostgreSQL and read and written through the PostgreSQL Service, so the Agent Service keeps no file and no volume. Seed cleaning's own files stay in `data/seed_cleaning/`, owned by that temporary tool. (ECHO-169)
+
+```sql
+-- Jev's current answer about two provider pages of works, the smaller page key first. Keyed on
+-- page keys with no foreign key to provider_page, since seed cleaning judges pages before they
+-- are stored. (ECHO-169)
+CREATE TABLE page_pair_judgment (
+  first_page_provider   text NOT NULL REFERENCES provider(value),
+  first_page_address    text NOT NULL,
+  second_page_provider  text NOT NULL REFERENCES provider(value),
+  second_page_address   text NOT NULL,
+  question_version      text NOT NULL,   -- hash of the question wording and the Jev model
+  request_fingerprint   text NOT NULL,   -- hash of the state sent about the two pages
+  is_same_franchise                  double precision NOT NULL CHECK (is_same_franchise BETWEEN 0 AND 1),
+  is_same_work                       double precision NOT NULL CHECK (is_same_work BETWEEN 0 AND 1),
+  is_first_work_part_of_second_work  double precision NOT NULL CHECK (is_first_work_part_of_second_work BETWEEN 0 AND 1),
+  is_second_work_part_of_first_work  double precision NOT NULL CHECK (is_second_work_part_of_first_work BETWEEN 0 AND 1),
+  judged_at             timestamptz NOT NULL,
+  PRIMARY KEY (first_page_provider, first_page_address, second_page_provider, second_page_address),
+  CHECK ((first_page_provider COLLATE "C", first_page_address COLLATE "C")
+       < (second_page_provider COLLATE "C", second_page_address COLLATE "C"))
+);
+```
+
+- **One row per pair.** A pair has one current answer, and a new answer replaces it.
+- **Page keys split into columns**, as `confirmed_franchise_link` stores its pairs. Every judged page describes a work, so the entity type is left out.
+- **The pair order uses byte order.** Python sorts page keys by code point, and the database's default collation orders `anime_planet` differently, so the check compares with `COLLATE "C"`.
+- **Four probability columns.** The questions are a fixed set for a `question_version`, as `ScoreCalculations` is for its three columns, so each is a typed, checked column. A change to the questions changes the columns in the same PR.
+- **No extra index.** The primary key serves both reads.
+- **Rows of an older `question_version` stay** until a cleanup is needed. They are never read for suggestions.
+
+| Method | Does |
+|---|---|
+| `SavePagePairJudgments` | Saves a batch of answers in one statement. A pair's row is replaced only when its `question_version` or `request_fingerprint` differs, so a retried save or two replicas saving one pair write it once |
+| `ListPagePairJudgments` | Returns the stored rows of the pairs asked for, by their page keys |
+
+```sql
+INSERT INTO page_pair_judgment (...) SELECT ... FROM unnest(...)
+ON CONFLICT (first_page_provider, first_page_address, second_page_provider, second_page_address)
+DO UPDATE SET question_version = EXCLUDED.question_version,
+              request_fingerprint = EXCLUDED.request_fingerprint,
+              is_same_franchise = EXCLUDED.is_same_franchise,
+              is_same_work = EXCLUDED.is_same_work,
+              is_first_work_part_of_second_work = EXCLUDED.is_first_work_part_of_second_work,
+              is_second_work_part_of_first_work = EXCLUDED.is_second_work_part_of_first_work,
+              judged_at = EXCLUDED.judged_at
+WHERE (page_pair_judgment.question_version, page_pair_judgment.request_fingerprint)
+      IS DISTINCT FROM (EXCLUDED.question_version, EXCLUDED.request_fingerprint);
+```
+
+In the Agent Service, a `PairJudgmentStore` over the PostgreSQL Service client is the only store. `AGENT_DATA_DIR` and the `data/agent` volume are not part of either Compose file. (ECHO-169)
+
+### In production
+
+- **Stateless.** The Agent Service keeps nothing between calls, so it runs as several replicas and rolls out without a volume.
+- **The API key stays in the Agent Service.** Only it reads `TYPESAFE_API_KEY`, and no other service calls TypeSafe.
+- **Jev's rate limit is per key, not per replica.** Each replica's `max_concurrent_requests` is set so that all replicas together stay within the account's limit, and the SDK's retry handles a rate-limit answer that still comes.
 
 ---
 
@@ -1576,6 +1694,8 @@ Each kind of search is its own typed gRPC method, such as `DiscoverAnime` and `D
 - **The free search option and page reader**, chosen by the search test in [[#Free search only]], and how many searches a day the chosen engines accept.
 - **Page reading.** The character cap per read, and whether measured runs need the zendriver tool for official sites that need JavaScript.
 - **History size per run**, first read in the spike, which decides whether the conversation and cited page texts an attempt returns are passed through Temporal or kept in Redis per run and passed by reference. Pages are already kept in Redis across runs by `read_page`; this is only about the payloads between activities.
+- **The stored judgments when ECHO-169 lands.** The fingerprint change makes every stored answer stale. Either the pairs are judged again on the next run, or the stored answers are imported once with their fingerprints recomputed from the same state. (ECHO-169)
+- **Where the Jev questions live.** `pair_questions.py` and the Jev call sit in `libs/match_suggestions` beside the decision table, so the review page's library also carries the TypeSafe SDK. Whether they move to a library only the Agent Service installs is decided with the uv workspace work. (ECHO-137)
 - **Spoilers in search.** Whether `spoilers` gets a vector of its own, which a user opts into, once the fields exist; see [[#Spoilers]].
 
 ---
@@ -1591,4 +1711,4 @@ Each kind of search is its own typed gRPC method, such as `DiscoverAnime` and `D
 
 ---
 
-**Status**: Planned | **Last Updated**: 2026-12-09
+**Status**: Planned | **Last Updated**: 2026-12-10
