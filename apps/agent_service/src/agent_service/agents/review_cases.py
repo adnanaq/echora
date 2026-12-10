@@ -17,7 +17,6 @@ from match_suggestions import (
     list_pair_requests,
     suggest_stored_page_answers,
 )
-from pydantic import ValidationError
 from typesafe_sdk import (
     AsyncTypeSafeClient,
     TypeSafeAuthenticationError,
@@ -99,7 +98,7 @@ class ReviewCasesAgent:
             )
         try:
             review_case = convert_message_to_case(request.review_case)
-        except (ValidationError, ValueError) as error:
+        except ValueError as error:
             await context.abort(
                 grpc.StatusCode.INVALID_ARGUMENT,
                 f"invalid review_case: {error}",
@@ -147,14 +146,16 @@ class ReviewCasesAgent:
             review_cases = [
                 convert_message_to_case(message) for message in request.review_cases
             ]
-        except (ValidationError, ValueError) as error:
+        except ValueError as error:
             await context.abort(
                 grpc.StatusCode.INVALID_ARGUMENT,
                 f"invalid review_case: {error}",
             )
         if not self._typesafe_api_key:
-            logger.info("JudgeOpenCases skipped: TYPESAFE_API_KEY is not set")
-            return agent_service_pb2.JudgeOpenCasesResponse()
+            await context.abort(
+                grpc.StatusCode.FAILED_PRECONDITION,
+                "TYPESAFE_API_KEY is not configured",
+            )
 
         async def _read_synopsis(page: ProviderPage) -> str | None:
             return request.synopses_by_page_key.get(page.key)

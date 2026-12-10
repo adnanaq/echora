@@ -126,7 +126,7 @@ async def serve() -> None:
     try:
         await server.start()
         _register_sigterm_shutdown(server)
-        logger.info("agent_service listening on %s", listen_address)
+        logger.info(f"agent_service listening on {listen_address}")
         await server.wait_for_termination()
     finally:
         logger.info("Shutting down agent_service gRPC server")

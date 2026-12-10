@@ -17,7 +17,7 @@ from agent_service.agents.review_cases import (
     build_default_typesafe_client,
 )
 from agent_service.main import _register_sigterm_shutdown, build_grpc_server, serve
-from common.config import AgentConfig, ServiceConfig, Settings
+from common.config import AgentConfig, ObservabilityConfig, ServiceConfig, Settings
 from common.config.settings import Environment
 from grpc_health.v1 import health_pb2, health_pb2_grpc
 from match_suggestions import (
@@ -245,18 +245,19 @@ async def test_grpc_suggest_page_answers_and_health_check_succeed(
             )
             assert health_response.status == health_pb2.HealthCheckResponse.SERVING
 
-        with (
-            patch.object(
-                grpc, "insecure_channel", wraps=grpc.insecure_channel
-            ) as open_channel,
-            GrpcAgentSuggestionsClient(listen_address) as client,
-        ):
-            suggestions = await asyncio.to_thread(
-                client.suggest_page_answers, _build_open_split_case()
-            )
-            repeated_suggestions = await asyncio.to_thread(
-                client.suggest_page_answers, _build_open_split_case()
-            )
+        with patch.object(
+            grpc, "insecure_channel", wraps=grpc.insecure_channel
+        ) as open_channel:
+            client = GrpcAgentSuggestionsClient(listen_address)
+            try:
+                suggestions = await asyncio.to_thread(
+                    client.suggest_page_answers, _build_open_split_case()
+                )
+                repeated_suggestions = await asyncio.to_thread(
+                    client.suggest_page_answers, _build_open_split_case()
+                )
+            finally:
+                client.close_channel()
         assert open_channel.call_count == 1
         assert len(suggestions) == 1
         assert repeated_suggestions == suggestions
@@ -269,29 +270,41 @@ async def test_grpc_suggest_page_answers_and_health_check_succeed(
 
 def test_grpc_agent_suggestions_client_unreachable_returns_empty() -> None:
     closed_port = _pick_free_port()
-    with GrpcAgentSuggestionsClient(
-        f"127.0.0.1:{closed_port}", timeout_seconds=0.2
-    ) as client:
+    client = GrpcAgentSuggestionsClient(f"127.0.0.1:{closed_port}", timeout_seconds=0.2)
+    try:
         assert client.suggest_page_answers(_build_open_split_case()) == ()
-
-
-def test_grpc_agent_suggestions_client_close_channel_reopens_on_next_call() -> None:
-    closed_port = _pick_free_port()
-    with patch.object(
-        grpc, "insecure_channel", wraps=grpc.insecure_channel
-    ) as open_channel:
-        client = GrpcAgentSuggestionsClient(
-            f"127.0.0.1:{closed_port}", timeout_seconds=0.1
-        )
+    finally:
         client.close_channel()
-        assert open_channel.call_count == 0
-        assert client.suggest_page_answers(_build_open_split_case()) == ()
-        assert client.suggest_page_answers(_build_open_split_case()) == ()
+
+
+def test_grpc_agent_suggestions_client_reuses_single_channel_and_closes() -> None:
+    channel = create_autospec(grpc.Channel, instance=True)
+    with patch.object(
+        grpc, "insecure_channel", return_value=channel, autospec=True
+    ) as open_channel:
+        client = GrpcAgentSuggestionsClient("127.0.0.1:8005", timeout_seconds=0.1)
         assert open_channel.call_count == 1
         client.close_channel()
-        assert client.suggest_page_answers(_build_open_split_case()) == ()
-        assert open_channel.call_count == 2
-        client.close_channel()
+        channel.close.assert_called_once_with()
+
+
+def test_setup_observability_otel_disabled_configures_standard_logging() -> None:
+    settings = Settings(
+        environment=Environment.DEVELOPMENT,
+        observability=ObservabilityConfig(otel_enabled=False),
+    )
+    with (
+        patch.object(
+            agent_main_module, "setup_standard_logging", autospec=True
+        ) as setup_std,
+        patch.object(agent_main_module, "setup_telemetry", autospec=True) as setup_otel,
+    ):
+        agent_main_module._setup_observability(settings)
+    setup_std.assert_called_once_with(
+        level=settings.service.log_level,
+        log_format=settings.service.log_format,
+    )
+    setup_otel.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -350,19 +363,24 @@ def test_main_invokes_asyncio_run() -> None:
 
 
 @pytest.mark.asyncio
-async def test_judge_open_cases_missing_api_key_returns_empty(tmp_path: Path) -> None:
+async def test_judge_open_cases_missing_api_key_aborts_failed_precondition(
+    tmp_path: Path,
+) -> None:
     store = JsonlPairJudgmentStore(tmp_path / PAIR_JUDGMENTS_FILE_NAME)
     handler = ReviewCasesAgent(store, typesafe_api_key=None)
     request = agent_service_pb2.JudgeOpenCasesRequest(
         review_cases=[convert_case_to_message(_build_open_split_case())]
     )
     context = create_autospec(grpc.aio.ServicerContext, instance=True)
+    context.abort.side_effect = RuntimeError("aborted")
 
-    response = await handler.judge_open_cases(request, context)
+    with pytest.raises(RuntimeError, match="aborted"):
+        await handler.judge_open_cases(request, context)
 
-    assert response.judged_pair_count == 0
-    assert response.failed_pair_count == 0
-    assert response.input_token_count == 0
+    context.abort.assert_awaited_once_with(
+        grpc.StatusCode.FAILED_PRECONDITION,
+        "TYPESAFE_API_KEY is not configured",
+    )
 
 
 @pytest.mark.asyncio
