@@ -3101,7 +3101,19 @@ mod tests {
         );
 
         // 6. Relay outbox rows to NATS JetStream and confirm events are published and readable.
-        let (jetstream, _stream_guard) = crate::outbox_relay::tests::connect_test_jetstream().await;
+        let (jetstream, _stream_guard) =
+            crate::test_nats::connect_test_jetstream("postgres-service-e2e").await;
+        let mut anime_events_stream = jetstream
+            .get_stream(EventStream::AnimeEvents.name())
+            .await
+            .expect("read ANIME_EVENTS stream");
+        let start_sequence = anime_events_stream
+            .info()
+            .await
+            .expect("read ANIME_EVENTS info")
+            .state
+            .last_sequence
+            + 1;
 
         let relay_meter = global::meter("postgres-service-e2e");
         let outbox_relay =
@@ -3112,17 +3124,15 @@ mod tests {
             .expect("relay outbox batch to NATS");
         assert!(published_count >= 5);
 
-        let anime_events_stream = jetstream
-            .get_stream(EventStream::AnimeEvents.name())
-            .await
-            .expect("read ANIME_EVENTS stream");
         let mut deleted_event_seen = false;
         let mut relating_update_seen = false;
         let mut character_update_seen = false;
 
         let consumer = anime_events_stream
             .create_consumer(async_nats::jetstream::consumer::pull::Config {
-                deliver_policy: async_nats::jetstream::consumer::DeliverPolicy::All,
+                deliver_policy: async_nats::jetstream::consumer::DeliverPolicy::ByStartSequence {
+                    start_sequence,
+                },
                 ..Default::default()
             })
             .await

@@ -499,4 +499,4 @@ fn log_refused_row(outbox_id: Uuid, subject: &str, reason: impl fmt::Display) {
 
 #[cfg(test)]
 #[path = "outbox_relay_tests.rs"]
-pub(crate) mod tests;
+mod tests;
