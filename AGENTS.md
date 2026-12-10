@@ -44,7 +44,7 @@ Services follow strict layered ownership:
 
 - Every config is a sub-config of `Settings` in `libs/common/src/common/config/`, extending `EnvSettings`. Each field is read from the uppercase environment variable of the same name, then `.env`, then its default; values passed in code win over both.
 - Only `apps/` and `scripts/` call `get_settings()`. Libraries receive the sub-config they need via constructors (`QdrantClient(settings.qdrant)`, `EnrichmentPipeline(settings.enrichment, cache)`). No library reads environment variables or builds config at import time.
-- Redis clients come from `common.redis_client.create_redis_client(settings.redis)`. `REDIS_URL` defaults to `redis://localhost:6379/0`. Databases `0–15` belong to services (enrichment `0`, vector `1`); tests use `16–31` on the dev Redis, which runs with `--databases 32`.
+- Redis clients come from `common.redis_client.create_redis_client(settings.redis)`. `REDIS_URL` defaults to `redis://localhost:6379/0`. Databases `0–15` belong to services (enrichment `0`, vector `1`, agent `2`); tests use `16–31` on the dev Redis, which runs with `--databases 32`.
 - The HTTP and result cache is configured once with `http_cache.configure_cache(settings.cache, settings.redis)` and closed with `close_cache()`. Code without a cache passed in (such as `@cached_result` crawler functions) calls `get_cache()` when executed, never at import time.
 
 #### Field Validation & Canonical Models

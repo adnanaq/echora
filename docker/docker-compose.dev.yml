@@ -37,7 +37,7 @@ services:
       - "6379:6379"
     volumes:
       - redis-data:/data
-    # 32 databases: 0-15 for the services (enrichment 0, vector 1), 16-31 for tests.
+    # 32 databases: 0-15 for the services (enrichment 0, vector 1, agent 2), 16-31 for tests.
     command: redis-server --appendonly yes --databases 32
     networks:
       - echora-network
