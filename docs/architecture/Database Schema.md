@@ -970,8 +970,8 @@ CREATE TABLE demographic (name text PRIMARY KEY);
 CREATE TABLE content_warning (name text PRIMARY KEY);
 CREATE TABLE trait (name text PRIMARY KEY);
 
--- The feel terms of atmosphere and mood. Unlike the names above, a row is never added by a save:
--- terms come from an approved proposed_atmosphere or proposed_mood item, or the exported list. (ECHO-159)
+-- The feel terms of atmosphere and mood. Unlike the names above, a row is never added by a save.
+-- Terms come from an approved proposed_atmosphere or proposed_mood item, or from the exported list. (ECHO-159)
 CREATE TABLE atmosphere (name text PRIMARY KEY);
 CREATE TABLE mood (name text PRIMARY KEY);
 
@@ -1124,6 +1124,9 @@ CREATE TABLE feel_proposed_term_review (
   approval_request_id  bigint NOT NULL REFERENCES approval_request(id) ON DELETE CASCADE,
   PRIMARY KEY (feel_type, proposed_term)
 );
+
+CREATE INDEX feel_proposed_term_review_approval_idx
+  ON feel_proposed_term_review(approval_request_id);  -- (ECHO-159)
 
 CREATE TABLE anime_tag (  -- (ECHO-100)
   anime_id  uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
@@ -1539,7 +1542,7 @@ CREATE TABLE character_attribute (
   PRIMARY KEY (character_id, attribute_name)
 );
 
--- Character.spoiler_attributes: structured spoiler facts, such as a bounty; the prose description
+-- Structured spoiler facts for Character.spoiler_attributes, such as a bounty. The prose description
 -- spoiler becomes provider text for the judge, and the AI-written text goes to character.spoilers.
 -- See [[agent_service#Spoilers|Agent Service]]. (ECHO-159)
 CREATE TABLE character_spoiler_attribute (
