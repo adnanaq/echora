@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO episode_field_correction (episode_id, field_name, value_message, value, approved_by)\n             VALUES ($1, 'title', 'google.protobuf.StringValue', $2, 'mod_1')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bytea"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d9847bde5cbe257e93a8263661aecd09ab7c4a7d47530b4b03e00be130f80630"
+}

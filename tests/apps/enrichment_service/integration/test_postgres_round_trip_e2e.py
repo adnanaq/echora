@@ -241,7 +241,7 @@ async def test_merge_anime_postgres_full_round_trip_end_to_end() -> None:
                 _run_psql,
                 (
                     "INSERT INTO anime_field_correction "
-                    "(anime_id, field_path, value_message, value, approved_by) "
+                    "(anime_id, field_name, value_message, value, approved_by) "
                     "VALUES (:'anime_id', 'title', 'google.protobuf.StringValue', "
                     "decode(:'corr_hex', 'hex'), 'integration-test');"
                 ),
@@ -454,7 +454,7 @@ async def test_merge_episode_postgres_full_round_trip_end_to_end() -> None:
                 _run_psql,
                 (
                     "INSERT INTO episode_field_correction "
-                    "(episode_id, field_path, value_message, value, approved_by) "
+                    "(episode_id, field_name, value_message, value, approved_by) "
                     "VALUES (:'episode_id', 'title', 'google.protobuf.StringValue', "
                     "decode(:'corr_hex', 'hex'), 'integration-test');"
                 ),
@@ -608,7 +608,7 @@ async def test_merge_character_postgres_full_scenarios_end_to_end() -> None:
                 _run_psql,
                 (
                     "INSERT INTO character_field_correction "
-                    "(character_id, field_path, value_message, value, approved_by) "
+                    "(character_id, field_name, value_message, value, approved_by) "
                     "VALUES (:'char_id', 'name', 'google.protobuf.StringValue', "
                     "decode(:'corr_hex', 'hex'), 'integration-test');"
                 ),

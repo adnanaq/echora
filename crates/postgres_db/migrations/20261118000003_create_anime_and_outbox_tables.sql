@@ -97,13 +97,13 @@ CREATE INDEX anime_partial_source_page_idx
 CREATE TABLE anime_field_correction (
   id                  bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   anime_id            uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
-  field_path          text NOT NULL,
+  field_name          text NOT NULL,
   value_message       text NOT NULL,
   value               bytea NOT NULL,
   approval_request_id bigint REFERENCES approval_request(id) ON DELETE SET NULL,
   approved_by         text NOT NULL,
   approved_at         timestamptz NOT NULL DEFAULT now(),
-  UNIQUE (anime_id, field_path)
+  UNIQUE (anime_id, field_name)
 );
 
 CREATE INDEX anime_field_correction_approval_idx

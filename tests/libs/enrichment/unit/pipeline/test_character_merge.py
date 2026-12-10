@@ -255,11 +255,11 @@ def test_merge_character_across_providers_and_apply_corrections() -> None:
             ],
             corrections=[
                 FieldCorrection(
-                    field_path="name",
+                    field_name="name",
                     value=_pack_string("Monkey D. Luffy (Corrected)"),
                 ),
                 FieldCorrection(
-                    field_path="favorites",
+                    field_name="favorites",
                     value=_pack_int64(200000),
                 ),
             ],

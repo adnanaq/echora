@@ -195,11 +195,11 @@ def test_synopsis_precedence_correction_then_latest_generated_text() -> None:
             generated_texts=[older, newer],
             corrections=[
                 FieldCorrection(
-                    field_path="synopsis",
+                    field_name="synopsis",
                     value=_pack_string("Human-corrected synopsis."),
                 ),
                 FieldCorrection(
-                    field_path="episode_count",
+                    field_name="episode_count",
                     value=_pack_int32(1200),
                 ),
             ],

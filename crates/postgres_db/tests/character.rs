@@ -160,7 +160,7 @@ async fn load_character_returns_version_fetched_pages_and_corrections(pool: PgPo
     link_character_page(&pool, character_id, "anilist", "40").await;
     sqlx::query(
         "INSERT INTO character_field_correction
-             (character_id, field_path, value_message, value, approved_by)
+             (character_id, field_name, value_message, value, approved_by)
          VALUES ($1, 'name', 'google.protobuf.StringValue', '\\x0a024c75', 'reviewer')",
     )
     .bind(character_id)
@@ -189,7 +189,7 @@ async fn load_character_returns_version_fetched_pages_and_corrections(pool: PgPo
         loaded
             .corrections
             .iter()
-            .map(|correction| (correction.field_path.as_str(), correction.value.as_slice()))
+            .map(|correction| (correction.field_name.as_str(), correction.value.as_slice()))
             .collect::<Vec<_>>(),
         vec![("name", b"\x0a\x02Lu".as_slice())]
     );
