@@ -10,8 +10,9 @@ on:
       - "libs/common/src/shared_proto/**"
       - "libs/common/src/postgres_proto/**"
       - "libs/common/src/events_proto/**"
-      - "apps/vector_service/src/vector_proto/**"
-      - "apps/enrichment_service/src/enrichment_proto/**"
+      - "libs/common/src/vector_proto/**"
+      - "libs/common/src/enrichment_proto/**"
+      - "libs/common/src/agent_proto/**"
       - "pyproject.toml"
       - "uv.lock"
       - "buf.yaml"
@@ -26,8 +27,9 @@ on:
       - "libs/common/src/shared_proto/**"
       - "libs/common/src/postgres_proto/**"
       - "libs/common/src/events_proto/**"
-      - "apps/vector_service/src/vector_proto/**"
-      - "apps/enrichment_service/src/enrichment_proto/**"
+      - "libs/common/src/vector_proto/**"
+      - "libs/common/src/enrichment_proto/**"
+      - "libs/common/src/agent_proto/**"
       - "pyproject.toml"
       - "uv.lock"
       - "buf.yaml"
@@ -78,5 +80,6 @@ jobs:
             libs/common/src/shared_proto \
             libs/common/src/postgres_proto \
             libs/common/src/events_proto \
-            apps/vector_service/src/vector_proto \
-            apps/enrichment_service/src/enrichment_proto
+            libs/common/src/vector_proto \
+            libs/common/src/enrichment_proto \
+            libs/common/src/agent_proto
