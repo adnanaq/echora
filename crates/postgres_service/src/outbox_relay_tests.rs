@@ -63,7 +63,7 @@ impl Drop for DropSignal {
     }
 }
 
-async fn connect_test_jetstream() -> (jetstream::Context, RwLockReadGuard<'static, ()>) {
+pub(crate) async fn connect_test_jetstream() -> (jetstream::Context, RwLockReadGuard<'static, ()>) {
     let stream_guard = STREAM_LOCK.read().await;
     let event_bus = EventBus::connect(&read_nats_test_url(), "outbox-relay-tests")
         .await

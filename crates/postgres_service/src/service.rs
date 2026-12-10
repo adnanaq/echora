@@ -2893,9 +2893,7 @@ mod tests {
         use std::time::Duration;
 
         use echora_protos::events_proto::v1::CatalogueEvent;
-        use event_bus::{
-            EventBus, EventStream, StreamReplicas, ensure_streams, read_nats_test_url,
-        };
+        use event_bus::EventStream;
         use futures::StreamExt as _;
         use postgres_service_proto::v1::postgres_service_client::PostgresServiceClient;
         use postgres_service_proto::v1::postgres_service_server::PostgresServiceServer;
@@ -3103,30 +3101,18 @@ mod tests {
         );
 
         // 6. Relay outbox rows to NATS JetStream and confirm events are published and readable.
-        let event_bus = EventBus::connect(&read_nats_test_url(), "postgres-service-e2e")
-            .await
-            .expect("connect to test NATS");
-        ensure_streams(
-            event_bus.jetstream(),
-            StreamReplicas::new(1).expect("valid replica count"),
-        )
-        .await
-        .expect("ensure NATS streams exist");
+        let (jetstream, _stream_guard) = crate::outbox_relay::tests::connect_test_jetstream().await;
 
         let relay_meter = global::meter("postgres-service-e2e");
-        let outbox_relay = crate::outbox_relay::OutboxRelay::new(
-            pool.clone(),
-            event_bus.jetstream().clone(),
-            &relay_meter,
-        );
+        let outbox_relay =
+            crate::outbox_relay::OutboxRelay::new(pool.clone(), jetstream.clone(), &relay_meter);
         let published_count = outbox_relay
             .relay_batch()
             .await
             .expect("relay outbox batch to NATS");
         assert!(published_count >= 5);
 
-        let anime_events_stream = event_bus
-            .jetstream()
+        let anime_events_stream = jetstream
             .get_stream(EventStream::AnimeEvents.name())
             .await
             .expect("read ANIME_EVENTS stream");
