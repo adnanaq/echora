@@ -50,7 +50,7 @@ CREATE TABLE approval_request (
   decided_at       timestamptz,
   decision_message text,
   decision         bytea,
-  CONSTRAINT approval_request_id_kind_key UNIQUE (id, kind)
+  UNIQUE (id, kind)
 );
 
 CREATE INDEX approval_request_open_idx
