@@ -7,7 +7,7 @@ python_sources(
         "//libs/qdrant_db/src/qdrant_db",
         "//libs/vector_processing/src/vector_processing",
         "//apps/vector_service/src/vector_service",
-        "//apps/vector_service/src/vector_proto:proto",
+        "//libs/common/src/vector_proto:proto",
     ],
     # The tools read and write paths relative to the repository root
     # (test data, query files, results), so they run outside the sandbox.

@@ -3,7 +3,7 @@
 python_sources(
     name="vector_service",
     dependencies=[
-        "//apps/vector_service/src/vector_proto:proto",
+        "//libs/common/src/vector_proto:proto",
         "//libs/common/src/shared_proto:proto",
         "//libs/common/src/common",
         "//libs/observability/src/observability:observability",

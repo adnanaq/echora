@@ -10,7 +10,7 @@ report. Optionally writes a markdown report for attaching to PRs.
 
 Usage:
     # Basic run against local dev stack:
-    PYTHONPATH=apps/vector_service/src:libs/common/src \\
+    PYTHONPATH=libs/common/src \\
         uv run python scripts/populate_vector_observability.py
 
     # With 6-min stress phase to trigger alert rule windows:
