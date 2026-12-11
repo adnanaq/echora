@@ -2056,6 +2056,35 @@ async fn migrations_every_identifier_fits_without_truncation(
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn get_ai_only_field_names_every_name_is_stored_column_or_entity_table(
+    pool: sqlx::PgPool,
+) -> Result<(), Error> {
+    let mut unstored_field_names = Vec::new();
+    for entity_type in EntityType::ALL {
+        for field_name in entity_type.get_ai_only_field_names() {
+            let is_stored: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                     SELECT 1 FROM information_schema.columns
+                     WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2
+                 ) OR EXISTS (
+                     SELECT 1 FROM information_schema.tables
+                     WHERE table_schema = 'public' AND table_name = $1 || '_' || $2
+                 )",
+            )
+            .bind(entity_type.as_str())
+            .bind(field_name)
+            .fetch_one(&pool)
+            .await?;
+            if !is_stored {
+                unstored_field_names.push(format!("{entity_type}.{field_name}"));
+            }
+        }
+    }
+    assert_eq!(unstored_field_names, Vec::<String>::new());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn feel_tables_enforce_foreign_keys_and_cascade_deletes(
     pool: sqlx::PgPool,
 ) -> Result<(), Error> {
