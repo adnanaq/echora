@@ -171,7 +171,7 @@ pub fn build_save_episode_input(
         is_recap,
         score,
         season_number,
-        synopsis,
+        synopsis: _,
         title,
         title_japanese,
         title_romaji,
@@ -211,7 +211,6 @@ pub fn build_save_episode_input(
         title,
         title_japanese,
         title_romaji,
-        synopsis,
         aired_at,
         duration_seconds,
         is_filler,
@@ -281,9 +280,12 @@ pub(crate) fn map_character_role(enum_number: i32) -> Result<&'static str, Statu
 }
 
 /// Computes a deterministic SHA-256 hex digest over a canonicalized [`Episode`].
+///
+/// The AI-only `synopsis` and `spoilers` are cleared, since the save never writes them.
 #[must_use]
 pub fn compute_save_episode_hash(episode: &Episode) -> String {
     let mut canonical_episode = episode.clone();
+    canonical_episode.synopsis = None;
     canonical_episode.spoilers = None;
     canonical_episode.images.sort();
     canonical_episode.sources.sort();
@@ -385,11 +387,12 @@ mod tests {
             compute_save_episode_hash(&first_episode),
             compute_save_episode_hash(&second_episode)
         );
-        let mut episode_with_spoilers = first_episode.clone();
-        episode_with_spoilers.spoilers = Some("Tenma chooses to save the boy.".to_owned());
+        let mut episode_with_ai_fields = first_episode.clone();
+        episode_with_ai_fields.synopsis = Some("Tenma operates on a shot boy.".to_owned());
+        episode_with_ai_fields.spoilers = Some("Tenma chooses to save the boy.".to_owned());
         assert_eq!(
             compute_save_episode_hash(&first_episode),
-            compute_save_episode_hash(&episode_with_spoilers)
+            compute_save_episode_hash(&episode_with_ai_fields)
         );
         let mut renumbered_episode = first_episode.clone();
         renumbered_episode.episode_number += 1;

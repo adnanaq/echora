@@ -45,6 +45,40 @@ impl EntityType {
             Self::Episode => "episode",
         }
     }
+
+    /// Returns the names of this entity type's fields that only the AI or a correction fills.
+    ///
+    /// No provider has a value for these fields, so the merge and the `Save*` methods never
+    /// write them, and corrections of them never reach the merge. The visible field is written
+    /// only by the methods that decide it: a direct AI save, an approval and the feel pass,
+    /// each taking the correction when there is one and otherwise the AI value. The names are
+    /// the `shared_proto.v1` field names, as corrections and AI values name them.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use echora_domain::EntityType;
+    ///
+    /// assert_eq!(
+    ///     EntityType::Character.get_ai_only_field_names(),
+    ///     ["description", "spoilers"]
+    /// );
+    /// ```
+    #[must_use]
+    pub const fn get_ai_only_field_names(self) -> &'static [&'static str] {
+        match self {
+            Self::Anime => &[
+                "atmosphere",
+                "mood",
+                "plot",
+                "setting",
+                "spoilers",
+                "synopsis",
+            ],
+            Self::Character => &["description", "spoilers"],
+            Self::Episode => &["spoilers", "synopsis"],
+        }
+    }
 }
 
 impl fmt::Display for EntityType {
@@ -101,6 +135,29 @@ mod tests {
         let mut sorted_entity_types = EntityType::ALL;
         sorted_entity_types.sort_unstable();
         assert_eq!(sorted_entity_types, EntityType::ALL);
+    }
+
+    #[test]
+    fn get_ai_only_field_names_lists_every_agent_filled_field_per_entity_type() {
+        assert_eq!(
+            EntityType::Anime.get_ai_only_field_names(),
+            [
+                "atmosphere",
+                "mood",
+                "plot",
+                "setting",
+                "spoilers",
+                "synopsis"
+            ]
+        );
+        assert_eq!(
+            EntityType::Episode.get_ai_only_field_names(),
+            ["spoilers", "synopsis"]
+        );
+        assert_eq!(
+            EntityType::Character.get_ai_only_field_names(),
+            ["description", "spoilers"]
+        );
     }
 
     #[test]

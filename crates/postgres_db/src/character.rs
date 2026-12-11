@@ -86,8 +86,6 @@ pub struct SaveCharacterInput {
     pub name: String,
     /// Name in the character's native script, if known.
     pub name_native: Option<String>,
-    /// Description, if known.
-    pub description: Option<String>,
     /// Favorites count (`>= 0`), if known.
     pub favorites: Option<i32>,
     /// Other spellings of the name.
@@ -276,7 +274,9 @@ async fn load_character_responses_by_page(
     Ok(responses_by_page)
 }
 
-/// Loads a character's approved field corrections in field-path order.
+/// Loads a character's approved field corrections in field-name order.
+///
+/// Corrections of AI-only fields are left out, since the merge never writes those fields.
 ///
 /// # Errors
 ///
@@ -289,10 +289,11 @@ async fn load_character_corrections(
         r#"
         SELECT field_name, value_message, value, approved_by, approved_at
         FROM character_field_correction
-        WHERE character_id = $1
+        WHERE character_id = $1 AND field_name <> ALL($2)
         ORDER BY field_name
         "#,
-        character_id
+        character_id,
+        EntityType::Character.get_ai_only_field_names() as &[&str]
     )
     .fetch_all(&mut **tx)
     .await?;
@@ -378,7 +379,6 @@ async fn record_character_save_pages(
 ///     expected_version: 1,
 ///     name: "Monkey D. Luffy".to_owned(),
 ///     name_native: Some("モンキー・D・ルフィ".to_owned()),
-///     description: None,
 ///     favorites: Some(150_000),
 ///     name_variations: vec!["Luffy".to_owned()],
 ///     nicknames: vec!["Straw Hat".to_owned()],
@@ -717,21 +717,19 @@ async fn update_character_row(
         SET
             name = $2,
             name_native = $3,
-            description = $4,
-            favorites = $5,
-            version = $6,
-            merged_record_hash = $7,
-            hash_format = $8,
-            merge_version = $9,
+            favorites = $4,
+            version = $5,
+            merged_record_hash = $6,
+            hash_format = $7,
+            merge_version = $8,
             merge_requested_at = NULL,
-            merged_at = COALESCE(merged_at, $10),
-            updated_at = $10
+            merged_at = COALESCE(merged_at, $9),
+            updated_at = $9
         WHERE id = $1
         "#,
         input.character_id,
         input.name,
         input.name_native,
-        input.description,
         input.favorites,
         next_version,
         input.merged_record_hash,

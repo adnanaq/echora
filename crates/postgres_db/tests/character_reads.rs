@@ -100,7 +100,6 @@ async fn read_visible_character_lists_only_visible_works_with_titles(pool: PgPoo
     };
     let mut character_save = build_character_save(character_id, "Spike Spiegel");
     character_save.name_native = Some("スパイク・スピーゲル".to_owned());
-    character_save.description = Some("Bounty hunter.".to_owned());
     character_save.favorites = Some(10_000);
     character_save.name_variations = vec!["Spike".to_owned()];
     character_save.nicknames = vec!["Swimming Bird".to_owned()];
@@ -162,7 +161,8 @@ async fn read_visible_character_lists_only_visible_works_with_titles(pool: PgPoo
     save_character(&pool, &character_save)
         .await
         .expect("save character");
-    sqlx::query("UPDATE character SET spoilers = $1 WHERE id = $2")
+    sqlx::query("UPDATE character SET description = $1, spoilers = $2 WHERE id = $3")
+        .bind("Bounty hunter.")
         .bind("Collapses on the stairs after his final duel.")
         .bind(character_id)
         .execute(&pool)
@@ -173,7 +173,10 @@ async fn read_visible_character_lists_only_visible_works_with_titles(pool: PgPoo
         .await
         .expect("read character");
     assert_eq!(visible_character.name_native, character_save.name_native);
-    assert_eq!(visible_character.description, character_save.description);
+    assert_eq!(
+        visible_character.description.as_deref(),
+        Some("Bounty hunter.")
+    );
     assert_eq!(
         visible_character.spoilers.as_deref(),
         Some("Collapses on the stairs after his final duel.")

@@ -365,7 +365,7 @@ Each field is written once, and a blank field is tried again on the weekly sweep
 
 ~~The merge never falls back to a provider's synopsis.~~
 
-In the agent design the merge no longer sets the synopsis or any other AI-only field (ECHO-161). The methods that decide one write it, a correction first, then the AI value, then nothing, and the merge still never falls back to a provider's text: the Agent Service's save (ECHO-162), the feel pass (ECHO-163), an approval (ECHO-167) and a person's correction (ECHO-132). See [[agent_service#Who writes an AI-only field|Agent Service]].
+~~The merge sets no AI-only field, the synopsis included, and its load leaves out corrections of those fields (ECHO-161).~~ The methods that decide one write it, a correction first, then the AI value, then nothing, and the merge still never falls back to a provider's text: the Agent Service's save (ECHO-162), the feel pass (ECHO-163), an approval (ECHO-167) and a person's correction (ECHO-132). See [[agent_service#Who writes an AI-only field|Agent Service]].
 
 ### Still open
 

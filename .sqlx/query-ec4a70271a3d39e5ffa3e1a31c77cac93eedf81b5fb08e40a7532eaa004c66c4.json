@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT\n            field_name,\n            value_message,\n            value,\n            approved_by,\n            approved_at\n        FROM episode_field_correction\n        WHERE episode_id = $1\n        ORDER BY field_name\n        ",
+  "query": "\n        SELECT\n            field_name,\n            value_message,\n            value,\n            approved_by,\n            approved_at\n        FROM episode_field_correction\n        WHERE episode_id = $1 AND field_name <> ALL($2)\n        ORDER BY field_name\n        ",
   "describe": {
     "columns": [
       {
@@ -31,7 +31,8 @@
     ],
     "parameters": {
       "Left": [
-        "Uuid"
+        "Uuid",
+        "TextArray"
       ]
     },
     "nullable": [
@@ -42,5 +43,5 @@
       false
     ]
   },
-  "hash": "2d99530bb8bbb551cb88493358eb12f3104baaa53f250b082528d89e4674ca55"
+  "hash": "ec4a70271a3d39e5ffa3e1a31c77cac93eedf81b5fb08e40a7532eaa004c66c4"
 }

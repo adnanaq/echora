@@ -42,7 +42,8 @@ use postgres_db::LookupText as _;
 )]
 /// Maps a `SaveAnime` request into the work save of `postgres_db`.
 ///
-/// The merged record hash covers the work, its relation claims and its episode list.
+/// The merged record hash covers the work, its relation claims and its episode list. The
+/// AI-only fields are left out, since only the methods that decide them write them.
 ///
 /// # Errors
 ///
@@ -82,7 +83,7 @@ pub fn build_save_anime_input(
         season,
         source_material,
         status,
-        synopsis,
+        synopsis: _,
         title,
         title_english,
         title_japanese,
@@ -222,7 +223,6 @@ pub fn build_save_anime_input(
         duration_seconds,
         is_nsfw,
         country_of_origin,
-        synopsis,
         aired_from,
         aired_to,
         score_weighted,
@@ -299,7 +299,8 @@ fn build_anime_details(
 /// The hash covers the canonical [`Anime`], its sorted [`RelationClaim`] list and its sorted
 /// episode list, so a save whose hash matches the stored one changes nothing. An episode's
 /// pages count by their page keys alone: the save stores a listed page's URL and title only
-/// while the page has none, so a changed URL or title changes nothing stored.
+/// while the page has none, so a changed URL or title changes nothing stored. The AI-only
+/// fields are cleared, since the save never writes them.
 #[must_use]
 pub fn compute_save_record_hash(
     anime: &Anime,
@@ -307,6 +308,7 @@ pub fn compute_save_record_hash(
     episodes: &[EpisodeReference],
 ) -> String {
     let mut canonical_anime = anime.clone();
+    canonical_anime.synopsis = None;
     canonical_anime.plot = None;
     canonical_anime.setting = None;
     canonical_anime.spoilers = None;
@@ -580,6 +582,7 @@ mod tests {
             compute_save_record_hash(&second_anime, &[], &second_episodes)
         );
         let mut anime_with_ai_fields = first_anime.clone();
+        anime_with_ai_fields.synopsis = Some("A surgeon hunts the boy he saved.".to_owned());
         anime_with_ai_fields.plot = Some("Slow-burn thriller.".to_owned());
         anime_with_ai_fields.setting = Some("Post-reunification Germany.".to_owned());
         anime_with_ai_fields.spoilers = Some("Johan's hospital bed is empty.".to_owned());

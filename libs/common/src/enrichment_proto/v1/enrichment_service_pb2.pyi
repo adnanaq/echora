@@ -76,20 +76,18 @@ class FetchPageResponse(_message.Message):
     def __init__(self, page: _Optional[_Union[_merge_pb2.StoredPage, _Mapping]] = ...) -> None: ...
 
 class MergeAnimeRequest(_message.Message):
-    __slots__ = ("anime_id", "source_pages", "partial_source_pages", "corrections", "generated_texts", "known_episodes")
+    __slots__ = ("anime_id", "source_pages", "partial_source_pages", "corrections", "known_episodes")
     ANIME_ID_FIELD_NUMBER: _ClassVar[int]
     SOURCE_PAGES_FIELD_NUMBER: _ClassVar[int]
     PARTIAL_SOURCE_PAGES_FIELD_NUMBER: _ClassVar[int]
     CORRECTIONS_FIELD_NUMBER: _ClassVar[int]
-    GENERATED_TEXTS_FIELD_NUMBER: _ClassVar[int]
     KNOWN_EPISODES_FIELD_NUMBER: _ClassVar[int]
     anime_id: str
     source_pages: _containers.RepeatedCompositeFieldContainer[_merge_pb2.StoredPage]
     partial_source_pages: _containers.RepeatedCompositeFieldContainer[_merge_pb2.PageKey]
     corrections: _containers.RepeatedCompositeFieldContainer[_merge_pb2.FieldCorrection]
-    generated_texts: _containers.RepeatedCompositeFieldContainer[_merge_pb2.GeneratedText]
     known_episodes: _containers.RepeatedCompositeFieldContainer[_merge_pb2.EpisodeReference]
-    def __init__(self, anime_id: _Optional[str] = ..., source_pages: _Optional[_Iterable[_Union[_merge_pb2.StoredPage, _Mapping]]] = ..., partial_source_pages: _Optional[_Iterable[_Union[_merge_pb2.PageKey, _Mapping]]] = ..., corrections: _Optional[_Iterable[_Union[_merge_pb2.FieldCorrection, _Mapping]]] = ..., generated_texts: _Optional[_Iterable[_Union[_merge_pb2.GeneratedText, _Mapping]]] = ..., known_episodes: _Optional[_Iterable[_Union[_merge_pb2.EpisodeReference, _Mapping]]] = ...) -> None: ...
+    def __init__(self, anime_id: _Optional[str] = ..., source_pages: _Optional[_Iterable[_Union[_merge_pb2.StoredPage, _Mapping]]] = ..., partial_source_pages: _Optional[_Iterable[_Union[_merge_pb2.PageKey, _Mapping]]] = ..., corrections: _Optional[_Iterable[_Union[_merge_pb2.FieldCorrection, _Mapping]]] = ..., known_episodes: _Optional[_Iterable[_Union[_merge_pb2.EpisodeReference, _Mapping]]] = ...) -> None: ...
 
 class MergeAnimeResponse(_message.Message):
     __slots__ = ("anime", "episodes", "relation_claims", "provider_synopses_hash", "page_sources")

@@ -16,7 +16,6 @@ from enrichment_service.runtime import EnrichmentRuntime
 from shared_proto.v1 import anime_pb2
 from shared_proto.v1.merge_pb2 import (
     EpisodeReference,
-    GeneratedText,
     PageKey,
     PageResponse,
     StoredPage,
@@ -189,9 +188,6 @@ async def test_merge_anime_grpc_transport_returns_merged_anime() -> None:
                 MergeAnimeRequest(
                     anime_id="0195b42a-0000-7000-8000-000000000777",
                     source_pages=[anilist_page],
-                    generated_texts=[
-                        GeneratedText(field_path="synopsis", text="AI synopsis")
-                    ],
                     known_episodes=[
                         EpisodeReference(
                             episode_id="ep-1", episode_number=1, title="Ep 1"
@@ -200,7 +196,7 @@ async def test_merge_anime_grpc_transport_returns_merged_anime() -> None:
                 )
             )
             assert response.anime.id == "0195b42a-0000-7000-8000-000000000777"
-            assert response.anime.synopsis == "AI synopsis"
+            assert not response.anime.HasField("synopsis")
             assert response.provider_synopses_hash
     finally:
         await server.stop(grace=0)

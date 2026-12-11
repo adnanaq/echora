@@ -181,7 +181,8 @@ def test_merge_episode_with_mal_and_kitsu_pages_and_corrections() -> None:
     assert ep.title == "Corrected Episode Title"
     assert ep.title_japanese == "俺はルフィ!"
     assert ep.title_romaji == "Ore wa Luffy!"
-    assert ep.synopsis == "Kitsu synopsis."
+    assert not ep.HasField("synopsis")
+    assert not ep.HasField("spoilers")
     assert ep.is_filler is True
     assert ep.is_recap is False
     assert list(ep.images) == ["https://cdn.kitsu.app/ep1.jpg"]

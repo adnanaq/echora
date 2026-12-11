@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE episode\n        SET\n            season_number = $2,\n            title = $3,\n            title_japanese = $4,\n            title_romaji = $5,\n            aired_at = $6,\n            duration_seconds = $7,\n            is_filler = $8,\n            is_recap = $9,\n            score = $10::float8::numeric(5, 2),\n            version = $11,\n            merged_record_hash = $12,\n            hash_format = $13,\n            merge_version = $14,\n            merge_requested_at = NULL,\n            merged_at = COALESCE(merged_at, $15),\n            updated_at = $15\n        WHERE id = $1\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4",
+        "Text",
+        "Text",
+        "Text",
+        "Timestamptz",
+        "Int4",
+        "Bool",
+        "Bool",
+        "Float8",
+        "Int8",
+        "Text",
+        "Int2",
+        "Int4",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "be35ec2d975ecd14d81514e5599be55e7f5d68f36d6eaa597e822ce846d0e37e"
+}

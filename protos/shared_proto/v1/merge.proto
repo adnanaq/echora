@@ -47,13 +47,6 @@ message FieldCorrection {
   google.protobuf.Timestamp approved_at = 4;
 }
 
-// AI-written text for one field, passed into a merge.
-message GeneratedText {
-  string field_path = 1;
-  string text = 2;
-  google.protobuf.Timestamp written_at = 3;
-}
-
 // A list of terms, such as an AI value for atmosphere or mood, since protobuf has no list of its own.
 message StringList {
   repeated string values = 1;

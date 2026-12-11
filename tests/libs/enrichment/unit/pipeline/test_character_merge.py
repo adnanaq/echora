@@ -764,7 +764,8 @@ def test_merge_character_pages_unknown_provider_and_provider_priority_conflict()
         )
     )
     assert priority_response.character.name == "Monkey D. Luffy"
-    assert priority_response.character.description == "AniList description."
+    assert not priority_response.character.HasField("description")
+    assert not priority_response.character.HasField("spoilers")
 
 
 def test_merge_character_pages_repeated_page_provider_raises_value_error() -> None:

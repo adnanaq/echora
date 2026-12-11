@@ -1,4 +1,4 @@
-"""Merge an anime work from its stored provider pages, overrides, and generated text."""
+"""Merge an anime work from its stored provider pages and overrides."""
 
 from __future__ import annotations
 
@@ -41,7 +41,6 @@ from enrichment_proto.v1.enrichment_service_pb2 import (
 )
 from shared_proto.v1 import anime_pb2
 from shared_proto.v1.merge_pb2 import (
-    GeneratedText,
     PageKey,
     PageResponse,
     PageSource,
@@ -212,34 +211,6 @@ def _build_linked_page_sources(
     return source_page_sources, partial_page_sources
 
 
-def _latest_generated_synopsis(generated_texts: Sequence[GeneratedText]) -> str | None:
-    """Return the newest generated synopsis text by ``written_at`` timestamp.
-
-    An empty newest synopsis wins over older synopses and leaves synopsis unset.
-
-    Args:
-        generated_texts: Generated texts passed into the merge request.
-
-    Returns:
-        Latest non-empty synopsis string, or ``None`` when absent or cleared.
-    """
-    candidates = [
-        generated_text
-        for generated_text in generated_texts
-        if generated_text.field_path == "synopsis"
-    ]
-    if not candidates:
-        return None
-    latest = max(
-        candidates,
-        key=lambda generated_text: (
-            generated_text.written_at.seconds,
-            generated_text.written_at.nanos,
-        ),
-    )
-    return latest.text or None
-
-
 def _map_source_anime_records(request: MergeAnimeRequest) -> dict[str, dict[str, Any]]:
     """Map every mappable source page on ``request`` into provider records.
 
@@ -269,6 +240,10 @@ def _map_source_anime_records(request: MergeAnimeRequest) -> dict[str, dict[str,
 
 def merge_anime_pages(request: MergeAnimeRequest) -> MergeAnimeResponse:
     """Map stored pages, merge into one ``Anime``, and apply overrides.
+
+    The merged ``Anime`` leaves the AI-only fields empty, since only the Agent
+    Service's save, an approval and the feel pass write them. Provider synopses
+    feed only ``provider_synopses_hash``.
 
     Args:
         request: Incoming ``MergeAnimeRequest`` protobuf message.
@@ -302,11 +277,6 @@ def merge_anime_pages(request: MergeAnimeRequest) -> MergeAnimeResponse:
         merged["partial_sources"] = partial_sources
     else:
         merged.pop("partial_sources", None)
-    generated_synopsis = _latest_generated_synopsis(request.generated_texts)
-    if generated_synopsis is not None:
-        merged["synopsis"] = generated_synopsis
-    else:
-        merged.pop("synopsis", None)
 
     anime_proto = build_anime_proto(merged)
     apply_field_corrections(anime_proto, request.corrections)

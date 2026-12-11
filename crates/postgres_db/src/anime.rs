@@ -133,8 +133,6 @@ pub struct SaveAnimeInput {
     pub is_nsfw: Option<bool>,
     /// ISO 3166-1 alpha-2 country code, if known.
     pub country_of_origin: Option<String>,
-    /// Approved or AI-written synopsis, if present.
-    pub synopsis: Option<String>,
     /// Premiere timestamp, if known.
     pub aired_from: Option<DateTime<Utc>>,
     /// Finale timestamp, if known.
@@ -366,7 +364,9 @@ async fn load_source_responses_by_page(
     Ok(responses_by_page)
 }
 
-/// Loads a work's approved field corrections in field-path order.
+/// Loads a work's approved field corrections in field-name order.
+///
+/// Corrections of AI-only fields are left out, since the merge never writes those fields.
 ///
 /// # Errors
 ///
@@ -379,10 +379,11 @@ async fn load_anime_corrections(
         r#"
         SELECT field_name, value_message, value, approved_by, approved_at
         FROM anime_field_correction
-        WHERE anime_id = $1
+        WHERE anime_id = $1 AND field_name <> ALL($2)
         ORDER BY field_name
         "#,
-        anime_id
+        anime_id,
+        EntityType::Anime.get_ai_only_field_names() as &[&str]
     )
     .fetch_all(&mut **tx)
     .await?;
@@ -656,19 +657,18 @@ async fn update_anime_row(
             duration_seconds = $13,
             is_nsfw = $14,
             country_of_origin = $15,
-            synopsis = $16,
-            aired_from = $17,
-            aired_to = $18,
-            score_weighted = $19::float8::numeric(4, 2),
-            score_mean = $20::float8::numeric(4, 2),
-            score_median = $21::float8::numeric(4, 2),
-            version = $22,
-            merged_record_hash = $23,
-            hash_format = $24,
-            merge_version = $25,
+            aired_from = $16,
+            aired_to = $17,
+            score_weighted = $18::float8::numeric(4, 2),
+            score_mean = $19::float8::numeric(4, 2),
+            score_median = $20::float8::numeric(4, 2),
+            version = $21,
+            merged_record_hash = $22,
+            hash_format = $23,
+            merge_version = $24,
             merge_requested_at = NULL,
-            merged_at = COALESCE(merged_at, $26),
-            updated_at = $26
+            merged_at = COALESCE(merged_at, $25),
+            updated_at = $25
         WHERE id = $1
         "#,
         input.anime_id,
@@ -686,7 +686,6 @@ async fn update_anime_row(
         input.duration_seconds,
         input.is_nsfw,
         input.country_of_origin,
-        input.synopsis,
         input.aired_from,
         input.aired_to,
         input.score_weighted,
@@ -903,7 +902,6 @@ mod tests {
             duration_seconds: Some(1440),
             is_nsfw: Some(false),
             country_of_origin: Some("JP".to_owned()),
-            synopsis: Some("Dr. Kenzo Tenma saves a young boy's life.".to_owned()),
             aired_from: None,
             aired_to: None,
             score_weighted: Some(8.88),
@@ -1197,6 +1195,18 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
+        for ai_only_field_name in EntityType::Anime.get_ai_only_field_names() {
+            sqlx::query(
+                "INSERT INTO anime_field_correction (anime_id, field_name, value_message, value, approved_by)
+                 VALUES ($1, $2, 'google.protobuf.StringValue', $3, 'admin')",
+            )
+            .bind(anime_id)
+            .bind(ai_only_field_name)
+            .bind(b"\x0a\x02ok".as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
 
         let loaded = load_anime(&pool, anime_id).await.unwrap();
         assert_eq!(loaded.version, 1);
@@ -1259,12 +1269,50 @@ mod tests {
         .unwrap();
         assert!(merge_req.is_none());
 
+        sqlx::query(
+            "UPDATE anime SET synopsis = 'AI synopsis', plot = 'AI plot', setting = 'AI setting',
+                 spoilers = 'AI spoilers'
+             WHERE id = $1",
+        )
+        .bind(anime_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO atmosphere (name) VALUES ('bleak noir')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO mood (name) VALUES ('unsettling')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO anime_atmosphere (anime_id, atmosphere) VALUES ($1, 'bleak noir')",
+        )
+        .bind(anime_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO anime_mood (anime_id, mood) VALUES ($1, 'unsettling')")
+            .bind(anime_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+
         let mut second_input = sample_save_input(anime_id, 2);
         second_input.merged_record_hash = "hash_v2".to_owned();
         second_input.status = "CANCELLED".to_owned();
         let second_save = save_anime(&pool, &second_input).await.unwrap();
         assert!(second_save.has_changed);
         assert_eq!(second_save.version, 3);
+
+        let visible_anime = crate::read_visible_anime(&pool, anime_id).await.unwrap();
+        assert_eq!(visible_anime.synopsis.as_deref(), Some("AI synopsis"));
+        assert_eq!(visible_anime.plot.as_deref(), Some("AI plot"));
+        assert_eq!(visible_anime.setting.as_deref(), Some("AI setting"));
+        assert_eq!(visible_anime.spoilers.as_deref(), Some("AI spoilers"));
+        assert_eq!(visible_anime.atmosphere, vec!["bleak noir".to_owned()]);
+        assert_eq!(visible_anime.mood, vec!["unsettling".to_owned()]);
 
         let all_subjects: Vec<String> = sqlx::query_scalar!(
             "SELECT subject FROM outbox WHERE entity_id = $1 ORDER BY subject",

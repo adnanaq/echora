@@ -588,7 +588,6 @@ async fn load_and_save_anime_enforce_versions_hashes_visibility_and_outbox() -> 
         duration_seconds: Some(1440),
         is_nsfw: Some(false),
         country_of_origin: Some("JP".to_owned()),
-        synopsis: None,
         aired_from: None,
         aired_to: None,
         score_weighted: Some(8.88),
@@ -800,7 +799,6 @@ async fn store_page_bumps_linked_anime_version_and_blocks_stale_save() -> Result
             month: None,
             episode_count: 1,
             duration_seconds: None,
-            synopsis: None,
             source_material: None,
             country_of_origin: None,
             is_nsfw: Some(false),
@@ -877,7 +875,6 @@ async fn save_anime_replaces_names_classification_themes_and_images() -> Result<
         duration_seconds: Some(1440),
         is_nsfw: Some(false),
         country_of_origin: Some("JP".to_owned()),
-        synopsis: None,
         aired_from: None,
         aired_to: None,
         score_weighted: None,
@@ -1110,7 +1107,6 @@ async fn save_anime_stores_songs_links_streaming_stats_broadcast_and_hiatus() ->
         duration_seconds: Some(1440),
         is_nsfw: Some(false),
         country_of_origin: Some("JP".to_owned()),
-        synopsis: None,
         aired_from: None,
         aired_to: None,
         score_weighted: None,
@@ -1348,7 +1344,6 @@ async fn save_anime_and_link_page_persist_relations_xrefs_and_graph_edges() -> R
         duration_seconds: None,
         is_nsfw: Some(false),
         country_of_origin: Some("JP".to_owned()),
-        synopsis: None,
         aired_from: None,
         aired_to: None,
         score_weighted: None,
@@ -1618,7 +1613,6 @@ async fn save_anime_and_episode_lifecycle_load_save_mark_aired_and_delete()
         duration_seconds: Some(1440),
         is_nsfw: Some(false),
         country_of_origin: Some("JP".to_owned()),
-        synopsis: None,
         aired_from: None,
         aired_to: None,
         score_weighted: None,
@@ -1740,7 +1734,6 @@ async fn save_anime_and_episode_lifecycle_load_save_mark_aired_and_delete()
         title: "Herr Dr. Tenma".to_owned(),
         title_japanese: Some("テンマ先生".to_owned()),
         title_romaji: None,
-        synopsis: Some("Dr. Tenma saves Johan.".to_owned()),
         aired_at: Some(initial_aired_at),
         duration_seconds: Some(1445),
         is_filler: false,
@@ -1821,7 +1814,7 @@ async fn save_anime_and_episode_lifecycle_load_save_mark_aired_and_delete()
         &SaveEpisodeInput {
             expected_version: 4,
             merged_record_hash: "ep-hash-2".to_owned(),
-            synopsis: Some("Updated synopsis".to_owned()),
+            duration_seconds: Some(1500),
             ..episode_input
         },
     )
@@ -1938,7 +1931,6 @@ async fn sync_anime_episodes_validates_page_ownership_replacement_and_timestamp_
         duration_seconds: Some(1440),
         is_nsfw: Some(false),
         country_of_origin: Some("JP".to_owned()),
-        synopsis: None,
         aired_from: None,
         aired_to: None,
         score_weighted: None,
@@ -2060,6 +2052,35 @@ async fn migrations_every_identifier_fits_without_truncation(
     .fetch_all(&pool)
     .await?;
     assert_eq!(truncated_names, Vec::<String>::new());
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn get_ai_only_field_names_every_name_is_stored_column_or_entity_table(
+    pool: sqlx::PgPool,
+) -> Result<(), Error> {
+    let mut unstored_field_names = Vec::new();
+    for entity_type in EntityType::ALL {
+        for field_name in entity_type.get_ai_only_field_names() {
+            let is_stored: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                     SELECT 1 FROM information_schema.columns
+                     WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2
+                 ) OR EXISTS (
+                     SELECT 1 FROM information_schema.tables
+                     WHERE table_schema = 'public' AND table_name = $1 || '_' || $2
+                 )",
+            )
+            .bind(entity_type.as_str())
+            .bind(field_name)
+            .fetch_one(&pool)
+            .await?;
+            if !is_stored {
+                unstored_field_names.push(format!("{entity_type}.{field_name}"));
+            }
+        }
+    }
+    assert_eq!(unstored_field_names, Vec::<String>::new());
     Ok(())
 }
 

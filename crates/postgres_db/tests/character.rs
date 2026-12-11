@@ -36,7 +36,6 @@ fn build_character_save(
         expected_version,
         name: "Monkey D. Luffy".to_owned(),
         name_native: None,
-        description: None,
         favorites: None,
         name_variations: Vec::new(),
         nicknames: Vec::new(),
@@ -167,6 +166,18 @@ async fn load_character_returns_version_fetched_pages_and_corrections(pool: PgPo
     .execute(&pool)
     .await
     .expect("store a correction");
+    for ai_only_field_name in EntityType::Character.get_ai_only_field_names() {
+        sqlx::query(
+            "INSERT INTO character_field_correction
+                 (character_id, field_name, value_message, value, approved_by)
+             VALUES ($1, $2, 'google.protobuf.StringValue', '\\x0a024c75', 'reviewer')",
+        )
+        .bind(character_id)
+        .bind(ai_only_field_name)
+        .execute(&pool)
+        .await
+        .expect("store an AI-only field correction");
+    }
 
     let loaded = load_character(&pool, character_id)
         .await
@@ -223,7 +234,6 @@ async fn save_character_first_save_stores_every_field_and_sends_created(pool: Pg
     let character_id = insert_unmerged_character(&pool, "Luffy").await;
     let mut input = build_character_save(character_id, 1, "first-hash");
     input.name_native = Some("モンキー・D・ルフィ".to_owned());
-    input.description = Some("Captain of the Straw Hats".to_owned());
     input.favorites = Some(150_000);
     input.name_variations = vec!["Luffy".to_owned(), "Luffy".to_owned()];
     input.nicknames = vec!["Straw Hat".to_owned()];
@@ -267,7 +277,7 @@ async fn save_character_first_save_stores_every_field_and_sends_created(pool: Pg
         (
             "Monkey D. Luffy".to_owned(),
             Some("モンキー・D・ルフィ".to_owned()),
-            Some("Captain of the Straw Hats".to_owned()),
+            None,
             Some(150_000),
             CHARACTER_HASH_FORMAT,
             1,
@@ -407,12 +417,13 @@ async fn save_character_changed_save_replaces_details_and_sends_updated(pool: Pg
     save_character(&pool, &first_input)
         .await
         .expect("first save");
-    sqlx::query("UPDATE character SET spoilers = $1 WHERE id = $2")
+    sqlx::query("UPDATE character SET description = $1, spoilers = $2 WHERE id = $3")
+        .bind("Captain of the Straw Hats.")
         .bind("Awakens Gear 5 on Onigashima.")
         .bind(character_id)
         .execute(&pool)
         .await
-        .expect("set character spoilers");
+        .expect("set character AI-only fields");
 
     let mut second_input = build_character_save(character_id, 2, "second-hash");
     second_input.traits = vec!["Captain".to_owned()];
@@ -469,6 +480,10 @@ async fn save_character_changed_save_replaces_details_and_sends_updated(pool: Pg
     let visible_character = postgres_db::read_visible_character(&pool, character_id)
         .await
         .expect("read visible character after second save");
+    assert_eq!(
+        visible_character.description.as_deref(),
+        Some("Captain of the Straw Hats.")
+    );
     assert_eq!(
         visible_character.spoilers.as_deref(),
         Some("Awakens Gear 5 on Onigashima.")
@@ -644,7 +659,7 @@ async fn save_character_invalid_fields_return_invalid_argument(pool: PgPool) {
     let nul_byte_error = save_character(
         &pool,
         &SaveCharacterInput {
-            description: Some("before\0after".to_owned()),
+            name_native: Some("before\0after".to_owned()),
             ..valid_input.clone()
         },
     )

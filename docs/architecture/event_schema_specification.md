@@ -179,14 +179,6 @@ message FieldCorrection {  // (ECHO-98)
   google.protobuf.Timestamp approved_at = 4;
 }
 
-// Text the Agent Service wrote for a field, such as the synopsis. Always empty, and removed in the agent
-// design, since the merge no longer writes AI-only fields, see agent_service.md.
-message GeneratedText {  // (ECHO-161)
-  string field_path = 1;
-  string text = 2;
-  google.protobuf.Timestamp written_at = 3;
-}
-
 // A list of terms, such as an AI value for atmosphere or mood, since protobuf has no list of its own.
 message StringList {  // (ECHO-160)
   repeated string values = 1;
@@ -279,9 +271,8 @@ message MergeAnimeRequest {  // (ECHO-105)
   string anime_id = 1;                                        // the work's existing ID
   repeated shared_proto.v1.StoredPage source_pages = 2;
   repeated shared_proto.v1.PageKey partial_source_pages = 3;  // linked, not merged
-  repeated shared_proto.v1.FieldCorrection corrections = 4;
-  repeated shared_proto.v1.GeneratedText generated_texts = 5;   // removed in the agent design, with the later fields renumbered
-  repeated shared_proto.v1.EpisodeReference known_episodes = 6;
+  repeated shared_proto.v1.FieldCorrection corrections = 4;   // never of an AI-only field (ECHO-161)
+  repeated shared_proto.v1.EpisodeReference known_episodes = 5;
 }
 
 message MergeAnimeResponse {  // (ECHO-105)
@@ -334,12 +325,12 @@ message ProviderText {  // (ECHO-164)
 }
 ```
 
-- ~~**Mapping happens in the merge.** `MergeAnime` runs each provider's mapper on the stored responses, merges the results with `merge_provider_records` from `libs/enrichment`, then applies the corrections and the generated text. (ECHO-105)~~
+- ~~**Mapping happens in the merge.** `MergeAnime` runs each provider's mapper on the stored responses, merges the results with `merge_provider_records` from `libs/enrichment`, then applies the corrections. (ECHO-105)~~
   - ~~Nothing mapped is stored, because the fetchers return pages as received. AniList and Kitsu move first. (ECHO-89)~~
   - ~~MAL, Anime-Planet and aniSearch follow. (ECHO-94)~~
   - ~~AniDB, AnimeSchedule and Syoboi follow. (ECHO-99)~~
 - ~~**IDs are assigned at the merge.** The work's ID is passed in. An episode the pages list keeps its ID when `known_episodes` already has it, matched by page key or episode number. One the work has never listed gets a new UUIDv7. (ECHO-105)~~ A work's merge lists no characters: a character comes from the character list and is created by `CreateCharacter`. (ECHO-135)
-- ~~**The merge keeps no provider synopsis.** `Anime.synopsis` comes from a correction, else the latest generated text, else stays empty. (ECHO-105)~~ In the agent design, every AI-only field comes from a correction, else its AI value, see [[agent_service|Agent Service]].
+- ~~**The merges write no AI-only field.** A work's, episode's and character's merge leaves `synopsis`, `plot`, `setting`, `spoilers`, the feel terms and a character's `description` empty, and `LoadAnime`, `LoadEpisode` and `LoadCharacter` leave out corrections of those fields. Each comes from a correction, else its AI value, written by the method that decides it, see [[agent_service#Who writes an AI-only field|Agent Service]]. (ECHO-161)~~
 - ~~The work's `sources` and `partial_sources` come from the page links, so the merge no longer reads the offline database entry. (ECHO-105)~~
 
 ### AgentService (planned methods)
