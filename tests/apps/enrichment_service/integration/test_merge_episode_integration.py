@@ -103,7 +103,7 @@ async def test_merge_episode_with_postgres_store_page_end_to_end() -> None:
                 merged.episode.title
                 == "I'm Luffy! The Man Who's Gonna Be King of the Pirates!"
             )
-            assert merged.episode.synopsis == "Luffy sets out to sea."
+            assert not merged.episode.HasField("synopsis")
     finally:
         await server.stop(grace=0)
 

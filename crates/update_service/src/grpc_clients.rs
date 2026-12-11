@@ -431,7 +431,6 @@ async fn merge_anime_rpc(
                 source_pages: loaded.source_pages,
                 partial_source_pages: loaded.partial_source_pages,
                 corrections: loaded.corrections,
-                generated_texts: Vec::new(),
                 known_episodes: loaded.known_episodes,
             })
             .await,
@@ -453,8 +452,8 @@ async fn merge_anime_rpc(
             has_changed: saved.has_changed,
             created_episode_ids: parse_uuid_list("created_episode_ids", saved.created_episode_ids)?,
             updated_episode_ids: parse_uuid_list("updated_episode_ids", saved.updated_episode_ids)?,
-            // TODO(ECHO-115): compare `merged.provider_synopses_hash` against the
-            // stored synopsis input hash once `LoadAnimeResponse.generated_texts` lands.
+            // TODO(ECHO-165): remove with `provider_synopses_hash`, once every refresh
+            // starts the agent run and the run decides what is due.
             has_changed_synopses: false,
         })
     })

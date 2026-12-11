@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import uuid
-from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -16,13 +15,11 @@ from enrichment.pipeline.episode_reference_merger import (
 from enrichment_proto.v1.enrichment_service_pb2 import MergeAnimeRequest
 from google.protobuf import wrappers_pb2
 from google.protobuf.any_pb2 import Any as AnyProto
-from google.protobuf.timestamp_pb2 import Timestamp
 from shared_proto.v1 import anime_pb2
 from shared_proto.v1.merge_pb2 import (
     EpisodeListEntry,
     EpisodeReference,
     FieldCorrection,
-    GeneratedText,
     PageKey,
     PageResponse,
     PageSource,
@@ -116,22 +113,10 @@ def _kitsu_page(
     )
 
 
-def _pack_string(value: str) -> AnyProto:
-    packed = AnyProto()
-    packed.Pack(wrappers_pb2.StringValue(value=value))
-    return packed
-
-
 def _pack_int32(value: int) -> AnyProto:
     packed = AnyProto()
     packed.Pack(wrappers_pb2.Int32Value(value=value))
     return packed
-
-
-def _ts(year: int, month: int, day: int) -> Timestamp:
-    ts = Timestamp()
-    ts.FromDatetime(datetime(year, month, day, tzinfo=UTC))
-    return ts
 
 
 def test_merge_uses_passed_id_and_page_link_sources() -> None:
@@ -166,38 +151,12 @@ def test_merge_uses_passed_id_and_page_link_sources() -> None:
     ]
 
 
-def test_synopsis_precedence_correction_then_latest_generated_text() -> None:
-    base_pages = [_anilist_page(synopsis="Provider text should be ignored.")]
-
-    older = GeneratedText(
-        field_path="synopsis",
-        text="Older AI synopsis.",
-        written_at=_ts(2026, 1, 1),
-    )
-    newer = GeneratedText(
-        field_path="synopsis",
-        text="Newest AI synopsis.",
-        written_at=_ts(2026, 2, 1),
-    )
-    resp_ai = merge_anime_pages(
+def test_merge_anime_pages_provider_synopsis_leaves_synopsis_empty() -> None:
+    response = merge_anime_pages(
         MergeAnimeRequest(
             anime_id="0195b42a-0000-7000-8000-000000000002",
-            source_pages=base_pages,
-            generated_texts=[older, newer],
-        )
-    )
-    assert resp_ai.anime.synopsis == "Newest AI synopsis."
-
-    resp_corr = merge_anime_pages(
-        MergeAnimeRequest(
-            anime_id="0195b42a-0000-7000-8000-000000000002",
-            source_pages=base_pages,
-            generated_texts=[older, newer],
+            source_pages=[_anilist_page(synopsis="Provider text should be ignored.")],
             corrections=[
-                FieldCorrection(
-                    field_name="synopsis",
-                    value=_pack_string("Human-corrected synopsis."),
-                ),
                 FieldCorrection(
                     field_name="episode_count",
                     value=_pack_int32(1200),
@@ -205,8 +164,15 @@ def test_synopsis_precedence_correction_then_latest_generated_text() -> None:
             ],
         )
     )
-    assert resp_corr.anime.synopsis == "Human-corrected synopsis."
-    assert resp_corr.anime.episode_count == 1200
+
+    assert not response.anime.HasField("synopsis")
+    assert not response.anime.HasField("plot")
+    assert not response.anime.HasField("setting")
+    assert not response.anime.HasField("spoilers")
+    assert list(response.anime.atmosphere) == []
+    assert list(response.anime.mood) == []
+    assert response.anime.episode_count == 1200
+    assert response.provider_synopses_hash
 
 
 def test_provider_synopses_hash_detects_changes_deterministically() -> None:
@@ -565,50 +531,6 @@ def test_merge_anime_pages_no_mappable_pages_raises_clear_value_error() -> None:
     )
     with pytest.raises(ValueError, match="No mappable source pages for anime"):
         merge_anime_pages(request)
-
-
-def test_merge_anime_pages_empty_newest_generated_synopsis_clears_older_synopsis() -> (
-    None
-):
-    from google.protobuf.timestamp_pb2 import Timestamp
-
-    mal_html = Path(
-        "tests/libs/enrichment/unit/sources/mal/fixtures/mal_anime_21.html"
-    ).read_bytes()
-    response = merge_anime_pages(
-        MergeAnimeRequest(
-            anime_id="0195b42a-0000-7000-8000-000000000022",
-            source_pages=[
-                StoredPage(
-                    page_key=PageKey(
-                        provider="mal",
-                        entity_type=anime_pb2.ENTITY_TYPE_ANIME,
-                        address="21",
-                    ),
-                    responses=[
-                        PageResponse(
-                            request_name="main",
-                            content_type="text/html",
-                            body=mal_html,
-                        )
-                    ],
-                )
-            ],
-            generated_texts=[
-                GeneratedText(
-                    field_path="synopsis",
-                    text="Older synopsis",
-                    written_at=Timestamp(seconds=100),
-                ),
-                GeneratedText(
-                    field_path="synopsis",
-                    text="",
-                    written_at=Timestamp(seconds=200),
-                ),
-            ],
-        )
-    )
-    assert response.anime.synopsis == ""
 
 
 def test_anidb_and_anisearch_episode_extraction_and_page_key_matching() -> None:

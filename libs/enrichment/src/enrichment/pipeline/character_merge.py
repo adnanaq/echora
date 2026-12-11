@@ -443,6 +443,9 @@ def _build_character_proto(
 ) -> anime_pb2.Character:
     """Assemble and deterministically sort a ``shared_proto.v1.Character`` message.
 
+    The AI-only ``description`` and ``spoilers`` stay empty, since only the Agent
+    Service's save and an approval write them.
+
     Args:
         request: Incoming ``MergeCharacterRequest`` message.
         ranked_records: Ranked ``(provider, record)`` pairs.
@@ -465,10 +468,6 @@ def _build_character_proto(
         mangaography=_merge_ography(ranked_records, "mangaography"),
         voice_actors=collect_voice_actors(ranked_records),
     )
-    if (
-        description := _find_first_record_value(ranked_records, "description")
-    ) is not None:
-        character_message.description = str(description)
     if (
         native_name := _find_first_record_value(ranked_records, "name_native")
     ) is not None:

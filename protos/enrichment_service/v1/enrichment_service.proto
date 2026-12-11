@@ -84,14 +84,13 @@ message FetchPageResponse {
   shared_proto.v1.StoredPage page = 1;
 }
 
-// Request to merge one anime from its stored pages, corrections, and generated text.
+// Request to merge one anime from its stored pages and corrections.
 message MergeAnimeRequest {
   string anime_id = 1;
   repeated shared_proto.v1.StoredPage source_pages = 2;
   repeated shared_proto.v1.PageKey partial_source_pages = 3;
   repeated shared_proto.v1.FieldCorrection corrections = 4;
-  repeated shared_proto.v1.GeneratedText generated_texts = 5;
-  repeated shared_proto.v1.EpisodeReference known_episodes = 6;
+  repeated shared_proto.v1.EpisodeReference known_episodes = 5;
 }
 
 // Merged anime, its episode references, raw relation claims, synopsis hash, and the URL

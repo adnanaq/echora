@@ -146,6 +146,7 @@ async def test_merge_character_with_postgres_store_page_end_to_end() -> None:
             )
             assert merged.character.id == char_id
             assert merged.character.name == "Monkey D. Luffy"
+            assert not merged.character.HasField("description")
             assert merged.character.animeography[0].title == "One Piece"
             assert (
                 merged.character.animeography[0].role == anime_pb2.CHARACTER_ROLE_MAIN

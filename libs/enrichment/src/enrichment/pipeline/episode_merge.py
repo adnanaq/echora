@@ -233,6 +233,9 @@ def _build_episode_proto(
 ) -> anime_pb2.Episode:
     """Assemble and deterministically sort a ``shared_proto.v1.Episode`` message.
 
+    The AI-only ``synopsis`` and ``spoilers`` stay empty, since only the Agent
+    Service's save and an approval write them.
+
     Args:
         request: Incoming ``MergeEpisodeRequest`` message.
         ranked_records: Combined provider records in priority order.
@@ -262,7 +265,7 @@ def _build_episode_proto(
         characters=merge_episode_characters(ranked_records),
         staff=merge_episode_staff(ranked_records),
     )
-    for string_field in ("synopsis", "title_japanese", "title_romaji"):
+    for string_field in ("title_japanese", "title_romaji"):
         if (
             field_value := _find_first_present(ranked_records, string_field)
         ) is not None:
