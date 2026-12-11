@@ -1461,7 +1461,7 @@ CREATE TABLE character (
   id                   uuid PRIMARY KEY,                -- UUIDv7, assigned when the character is first created
   name                 text NOT NULL,                   -- from the character list until the first merge (ECHO-135)
   name_native          text,
-  description          text,                            -- AI-only in the agent design; provider spoiler prose is provider text for the judge; see spoilers
+  description          text,                            -- from a correction or an AI value only (ECHO-161); provider spoiler prose is provider text for the judge; see spoilers
   spoilers             text,                            -- from a correction or an AI value only, once the work has finished (ECHO-159)
   favorites            int CHECK (favorites >= 0),
   version              bigint NOT NULL DEFAULT 1,
@@ -2684,7 +2684,7 @@ Every field of the canonical models in `libs/common/src/common/models/anime.py` 
 - `entity_type` → *read*, always `episode`.
 - `sources` → `episode_source`. ~~Each URL → `provider_page.source` of the linked page (ECHO-108).~~
 - `titles` → `episode_title`, keyed by a code in `language`. `images` → `episode_image`. `streaming` → `episode_streaming`, with each URL's platform, the map's key, in `external_source`.
-- `synopsis`, `spoilers` → `episode.synopsis` (ECHO-161, which stops the merge copying provider prose into it), `episode.spoilers` (ECHO-159), from a correction or `episode_field_ai_value` only.
+- `synopsis`, `spoilers` → `episode.synopsis` ~~(ECHO-161)~~, `episode.spoilers` (ECHO-159), from a correction or `episode_field_ai_value` only.
 - `characters` → `episode_character`, by the character's page; the character is found by the join. Their voice actors → people tables, planned last.
 - `staff` → people tables, planned last.
 
