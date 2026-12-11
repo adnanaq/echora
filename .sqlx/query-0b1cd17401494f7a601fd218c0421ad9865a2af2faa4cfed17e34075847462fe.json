@@ -1,0 +1,38 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE anime\n        SET\n            title = $2,\n            title_english = $3,\n            title_japanese = $4,\n            type = $5,\n            status = $6,\n            rating = $7,\n            season = $8,\n            source_material = $9,\n            year = $10,\n            month = $11,\n            episode_count = $12,\n            duration_seconds = $13,\n            is_nsfw = $14,\n            country_of_origin = $15,\n            aired_from = $16,\n            aired_to = $17,\n            score_weighted = $18::float8::numeric(4, 2),\n            score_mean = $19::float8::numeric(4, 2),\n            score_median = $20::float8::numeric(4, 2),\n            version = $21,\n            merged_record_hash = $22,\n            hash_format = $23,\n            merge_version = $24,\n            merge_requested_at = NULL,\n            merged_at = COALESCE(merged_at, $25),\n            updated_at = $25\n        WHERE id = $1\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Int2",
+        "Int2",
+        "Int4",
+        "Int4",
+        "Bool",
+        "Text",
+        "Timestamptz",
+        "Timestamptz",
+        "Float8",
+        "Float8",
+        "Float8",
+        "Int8",
+        "Text",
+        "Int2",
+        "Int4",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0b1cd17401494f7a601fd218c0421ad9865a2af2faa4cfed17e34075847462fe"
+}

@@ -43,7 +43,6 @@ fn build_episode_save(
         title: "Placeholder episode 1".to_owned(),
         title_japanese: None,
         title_romaji: None,
-        synopsis: None,
         aired_at: None,
         duration_seconds: None,
         is_filler: false,
@@ -229,12 +228,13 @@ async fn save_episode_empty_lists_removes_previous_rows(pool: PgPool) {
         .await
         .expect("read the language codes");
     assert_eq!(stored_languages, vec!["en".to_owned()]);
-    sqlx::query("UPDATE episode SET spoilers = $1 WHERE id = $2")
+    sqlx::query("UPDATE episode SET synopsis = $1, spoilers = $2 WHERE id = $3")
+        .bind("Luffy meets Coby aboard Alvida's ship.")
         .bind("Alvida is launched over the horizon.")
         .bind(episode_id)
         .execute(&pool)
         .await
-        .expect("set episode spoilers");
+        .expect("set episode AI-only fields");
 
     save_episode(&pool, &build_episode_save(episode_id, 2, "episode-v2"))
         .await
@@ -255,6 +255,10 @@ async fn save_episode_empty_lists_removes_previous_rows(pool: PgPool) {
     let visible_episode = postgres_db::read_visible_episode(&pool, episode_id)
         .await
         .expect("read visible episode after second save");
+    assert_eq!(
+        visible_episode.synopsis.as_deref(),
+        Some("Luffy meets Coby aboard Alvida's ship.")
+    );
     assert_eq!(
         visible_episode.spoilers.as_deref(),
         Some("Alvida is launched over the horizon.")

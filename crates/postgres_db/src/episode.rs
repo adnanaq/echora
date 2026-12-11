@@ -130,8 +130,6 @@ pub struct SaveEpisodeInput {
     pub title_japanese: Option<String>,
     /// Romaji title, if known.
     pub title_romaji: Option<String>,
-    /// Synopsis text, if known.
-    pub synopsis: Option<String>,
     /// Air timestamp, if known.
     pub aired_at: Option<DateTime<Utc>>,
     /// Duration in seconds (`>= 0`), if known.
@@ -346,7 +344,9 @@ async fn load_episode_responses_by_page(
     Ok(responses_by_page)
 }
 
-/// Loads an episode's approved field corrections in field-path order.
+/// Loads an episode's approved field corrections in field-name order.
+///
+/// Corrections of AI-only fields are left out, since the merge never writes those fields.
 ///
 /// # Errors
 ///
@@ -364,10 +364,11 @@ async fn load_episode_corrections(
             approved_by,
             approved_at
         FROM episode_field_correction
-        WHERE episode_id = $1
+        WHERE episode_id = $1 AND field_name <> ALL($2)
         ORDER BY field_name
         "#,
-        episode_id
+        episode_id,
+        EntityType::Episode.get_ai_only_field_names() as &[&str]
     )
     .fetch_all(&mut **tx)
     .await?;
@@ -476,7 +477,6 @@ async fn record_episode_save_pages(
 ///     title: "Asteroid Blues".to_owned(),
 ///     title_japanese: None,
 ///     title_romaji: None,
-///     synopsis: None,
 ///     aired_at: None,
 ///     duration_seconds: Some(1440),
 ///     is_filler: false,
@@ -726,19 +726,18 @@ async fn update_episode_row(
             title = $3,
             title_japanese = $4,
             title_romaji = $5,
-            synopsis = $6,
-            aired_at = $7,
-            duration_seconds = $8,
-            is_filler = $9,
-            is_recap = $10,
-            score = $11::float8::numeric(5, 2),
-            version = $12,
-            merged_record_hash = $13,
-            hash_format = $14,
-            merge_version = $15,
+            aired_at = $6,
+            duration_seconds = $7,
+            is_filler = $8,
+            is_recap = $9,
+            score = $10::float8::numeric(5, 2),
+            version = $11,
+            merged_record_hash = $12,
+            hash_format = $13,
+            merge_version = $14,
             merge_requested_at = NULL,
-            merged_at = COALESCE(merged_at, $16),
-            updated_at = $16
+            merged_at = COALESCE(merged_at, $15),
+            updated_at = $15
         WHERE id = $1
         "#,
         input.episode_id,
@@ -746,7 +745,6 @@ async fn update_episode_row(
         (!input.title.trim().is_empty()).then_some(input.title.as_str()),
         input.title_japanese,
         input.title_romaji,
-        input.synopsis,
         input.aired_at,
         input.duration_seconds,
         input.is_filler,
@@ -1715,7 +1713,6 @@ mod tests {
             title: "Asteroid Blues".to_owned(),
             title_japanese: Some("アステロイド・ブルース".to_owned()),
             title_romaji: Some("Asteroid Blues".to_owned()),
-            synopsis: Some("Spike and Jet hunt Asimov Solensan.".to_owned()),
             aired_at: Some(Utc::now() - TimeDelta::days(30)),
             duration_seconds: Some(1440),
             is_filler: false,
@@ -2071,6 +2068,18 @@ mod tests {
         .execute(&pool)
         .await
         .unwrap();
+        for ai_only_field_name in EntityType::Episode.get_ai_only_field_names() {
+            sqlx::query(
+                "INSERT INTO episode_field_correction (episode_id, field_name, value_message, value, approved_by)
+                 VALUES ($1, $2, 'google.protobuf.StringValue', $3, 'mod_1')",
+            )
+            .bind(episode_id)
+            .bind(ai_only_field_name)
+            .bind(b"\x0a\x02ok".as_slice())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
 
         let loaded = load_episode(&pool, episode_id).await.unwrap();
         assert_eq!(loaded.anime_id, anime_id);

@@ -5,7 +5,7 @@
 //!
 //! - [`Provider`]: an external site whose anime pages the catalogue stores.
 //! - [`EntityType`]: the kind of catalogue entity, a work, character or episode, which is
-//!   also what a provider page describes.
+//!   also what a provider page describes, and the names of its AI-only fields.
 //! - [`ApprovalKind`]: the category of an item queued in the approval workflow.
 //! - [`Address`] and [`PageKey`]: one provider page, whose address has passed its provider's
 //!   rules for that entity type.

@@ -53,7 +53,7 @@ pub fn build_save_character_input(
     let merged_record_hash = compute_save_character_hash(&character);
 
     let Character {
-        description,
+        description: _,
         favorites,
         id: _,
         entity_type: _,
@@ -84,7 +84,6 @@ pub fn build_save_character_input(
         expected_version,
         name,
         name_native,
-        description,
         favorites,
         name_variations,
         nicknames,
@@ -175,12 +174,14 @@ fn map_character_mangaography(
 ///
 /// Lists are sorted, so the same record hashes the same whatever order the merge gave.
 /// `roles` and `anime_ids` are cleared, since the save reads them from the works the
-/// character's pages name and never stores them.
+/// character's pages name and never stores them. The AI-only `description` and `spoilers`
+/// are cleared too, since the save never writes them.
 #[must_use]
 pub fn compute_save_character_hash(character: &Character) -> String {
     let mut canonical_character = character.clone();
     canonical_character.roles.clear();
     canonical_character.anime_ids.clear();
+    canonical_character.description = None;
     canonical_character.spoilers = None;
     for list in [
         &mut canonical_character.traits,
@@ -467,8 +468,9 @@ mod tests {
         renamed_character.name = "Luffy".to_owned();
         let mut recast_character = character.clone();
         recast_character.animeography[0].role = CharacterRole::Supporting as i32;
-        let mut character_with_spoilers = character.clone();
-        character_with_spoilers.spoilers = Some("Awakens Gear 5 on Onigashima.".to_owned());
+        let mut character_with_ai_fields = character.clone();
+        character_with_ai_fields.description = Some("Rubber-bodied pirate captain.".to_owned());
+        character_with_ai_fields.spoilers = Some("Awakens Gear 5 on Onigashima.".to_owned());
         let mut changed_spoiler_attr_character = character.clone();
         changed_spoiler_attr_character
             .spoiler_attributes
@@ -483,7 +485,7 @@ mod tests {
         );
         assert_eq!(
             character_hash,
-            compute_save_character_hash(&character_with_spoilers)
+            compute_save_character_hash(&character_with_ai_fields)
         );
         assert_ne!(
             character_hash,

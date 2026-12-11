@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE character\n        SET\n            name = $2,\n            name_native = $3,\n            favorites = $4,\n            version = $5,\n            merged_record_hash = $6,\n            hash_format = $7,\n            merge_version = $8,\n            merge_requested_at = NULL,\n            merged_at = COALESCE(merged_at, $9),\n            updated_at = $9\n        WHERE id = $1\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Int4",
+        "Int8",
+        "Text",
+        "Int2",
+        "Int4",
+        "Timestamptz"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "76b9adb7ac8ccbfe4d4d8b3a67ad3b882b481cdfc7a31025ac5e7a79a3e74757"
+}
