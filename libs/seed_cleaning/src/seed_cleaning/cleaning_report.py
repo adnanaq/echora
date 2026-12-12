@@ -43,7 +43,8 @@ def build_entries_to_check_document(
         seed_schema: The seed file's ``$schema`` address naming the release, or
             None when the file has none.
         doubled_provider_entries: The seed entries holding a doubled provider.
-        candidate_groups: The split-work candidate groups found in the second pass.
+        candidate_groups: The split-work candidate groups found in the second
+            pass, those set aside to wait included, with their waiting reasons.
 
     Returns:
         The JSON-serialisable dictionary for ``entries_to_check.json``.
@@ -65,6 +66,7 @@ def build_entries_to_check_document(
                 "shared_provider": candidate_group.shared_provider,
                 "candidate_evidence": list(candidate_group.candidate_evidence),
                 "has_shared_tying_link": candidate_group.has_shared_tying_link,
+                "waiting_reasons": list(candidate_group.waiting_reasons),
                 "entries": [
                     {"reference_page": entry.reference_page_key}
                     | entry.model_dump(mode="json")

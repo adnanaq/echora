@@ -64,6 +64,7 @@ def _build_run_summary(**fields) -> RunSummary:
         rejected_answer_case_names=fields.get("rejected_answer_case_names", ()),
         conflicting_linked_page_keys=(),
         unused_answer_case_names=fields.get("unused_answer_case_names", ()),
+        held_back_entries={},
         case_names=(),
         new_case_names=fields.get("new_case_names", ()),
         original_answers=fields.get("original_answers", {}),

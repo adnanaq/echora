@@ -131,8 +131,12 @@ class ReviewFile:
           it was, never applied by its own name, so no answer is lost.
         - A kept answer a case carries as its previous answer is written back
           too, since the next run reads it again, but it is not reported as
-          unused. Once that case has an accepted answer of its own, the
-          previous answer is dropped, since the new answer replaces it.
+          unused. The previous answer is dropped once that case has an
+          accepted answer of its own and the previous answer applies there,
+          since the new answer then answers the same question. A previous
+          answer shown on a case of another kind, or no longer applying, is
+          kept: its own case may come up again, such as after an entry it
+          holds is no longer held back.
         - An unanswered case that did not come up is dropped.
 
         Args:
@@ -170,7 +174,9 @@ class ReviewFile:
         replaced_case_names = {
             case.previous_answer.case_name
             for case in cases_with_answers
-            if case.previous_answer is not None and case.accepted_answer is not None
+            if case.previous_answer is not None
+            and case.previous_answer.is_applied
+            and case.accepted_answer is not None
         }
         kept_case_names = sorted(
             self._answers_and_lines_by_case_name.keys()

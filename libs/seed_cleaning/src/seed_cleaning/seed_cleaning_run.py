@@ -6,6 +6,9 @@ RPC with ``no_fetch=True``. The run:
 
 Each item gives the rule, then the reason for it.
 
+- Takes the previous run's result as an input its caller reads before
+  anything else, the fetch included, so a result it cannot read stops the
+  run before any file in the folder changes.
 - Holds the review file's lock (``work_matching.hold_review_file_lock``) from reading
   the answers to rewriting the file. A save in between would be read by
   neither the run nor the file, and so lost.
@@ -16,9 +19,13 @@ Each item gives the rule, then the reason for it.
 - Writes the cleaned seed, ``cleaned_seed.jsonl``, from the entries every
   correction of the run leaves, never from the downloaded release edited in
   place.
+- Holds back from the cleaned seed every entry an unsettled case holds, read
+  from the cases as the passes leave them. Previous answers attached after
+  both passes are never applied, so they settle nothing.
 - Writes ``review_run.json`` beside the review file: what the run counted, the
-  answers it refused, the answers whose case no longer comes up, its case
-  names, the cases new since the previous run, and every answer as written.
+  answers it refused, the answers whose case no longer comes up, the entries
+  held back from the cleaned seed, its case names, the cases new since the
+  previous run, and every answer as written.
   The review page reads it: the answers as written are each case's original
   value until the next run, and the counts fill its results panel.
 - A first run has no previous run to compare with, so it marks no case new.
@@ -62,6 +69,7 @@ from seed_cleaning.models import (
     CorrectedEntry,
     CorrectedSeed,
     EntryGroup,
+    FirstPass,
     LinkedPageCorrections,
     PlacementCorrections,
     SeedCleaningRunResult,
@@ -75,7 +83,10 @@ from seed_cleaning.seed_corrections import (
     merge_corrections,
     write_corrections,
 )
-from seed_cleaning.split_work_pass import prepare_split_work_pass
+from seed_cleaning.split_work_pass import (
+    index_holding_reasons,
+    prepare_split_work_pass,
+)
 from work_matching import (
     KnownWorkEntriesFromSeed,
     ProviderPageStore,
@@ -85,6 +96,7 @@ from work_matching import (
     WorkEntry,
     find_doubled_provider_page_keys,
     hold_review_file_lock,
+    index_unsettled_case_names,
     replace_file_lines,
 )
 
@@ -100,6 +112,7 @@ def run_seed_cleaning(
     known_work_entries: KnownWorkEntriesFromSeed,
     store: ProviderPageStore,
     data_dir: Path,
+    previous_run_result: SeedCleaningRunResult | None,
     *,
     seconds_to_wait_for_lock: float = _SECONDS_TO_WAIT_FOR_SAVE,
 ) -> SeedCleaningRunResult:
@@ -112,6 +125,10 @@ def run_seed_cleaning(
         store: The provider page store.
         data_dir: The folder the review, corrections, entries and result
             files go to.
+        previous_run_result: The previous run's result, or None on the first
+            run. The caller reads it (``read_seed_cleaning_run_result``)
+            before anything else, so a result that cannot be read stops the
+            run before any file in the folder changes.
         seconds_to_wait_for_lock: How long to wait for a save holding the
             review file's lock.
 
@@ -122,41 +139,29 @@ def run_seed_cleaning(
         ReviewFileLockedError: Another writer still held the review file's lock.
     """
     started_at = datetime.now(UTC)
-    previous_run_result = read_seed_cleaning_run_result(data_dir)
     review_file_path = data_dir / REVIEW_FILE_NAME
     with hold_review_file_lock(
         review_file_path, seconds_to_wait=seconds_to_wait_for_lock
     ):
         review_file = ReviewFile(review_file_path)
-        group_corrections, linked_page_corrections = run_first_pass(
-            known_work_entries, store, review_file
-        )
-        first_pass_corrections = [
-            *group_corrections.corrections,
-            *linked_page_corrections.corrections,
-        ]
-        first_pass_cases = [
-            *group_corrections.review_cases,
-            *linked_page_corrections.review_cases,
-        ]
+        first_pass = run_first_pass(known_work_entries, store, review_file)
         split_work_pass = prepare_split_work_pass(
-            first_pass_corrections, first_pass_cases, known_work_entries, store
+            first_pass.corrections, first_pass.review_cases, known_work_entries, store
         )
         split_work_corrections = run_second_pass(split_work_pass, store, review_file)
         write_entries_to_check(
             seed_document,
             find_doubled_provider_entries(known_work_entries),
-            split_work_pass.candidates,
+            [*split_work_pass.candidates, *split_work_pass.waiting_candidates],
             data_dir,
         )
         return _merge_and_write_outputs(
             seed_file=seed_file,
             started_at=started_at,
             previous_run_result=previous_run_result,
-            first_pass_corrections=first_pass_corrections,
+            first_pass=first_pass,
+            split_work_pass=split_work_pass,
             split_work_corrections=split_work_corrections,
-            linked_page_corrections=linked_page_corrections,
-            first_pass_cases=first_pass_cases,
             known_work_entries=known_work_entries,
             store=store,
             review_file=review_file,
@@ -169,10 +174,9 @@ def _merge_and_write_outputs(
     seed_file: Path,
     started_at: datetime,
     previous_run_result: SeedCleaningRunResult | None,
-    first_pass_corrections: Sequence[SeedCorrection],
+    first_pass: FirstPass,
+    split_work_pass: SplitWorkPass,
     split_work_corrections: PlacementCorrections,
-    linked_page_corrections: LinkedPageCorrections,
-    first_pass_cases: Sequence[ReviewCase],
     known_work_entries: KnownWorkEntriesFromSeed,
     store: ProviderPageStore,
     review_file: ReviewFile,
@@ -184,11 +188,11 @@ def _merge_and_write_outputs(
         seed_file: The seed release file, kept in the result.
         started_at: UTC timestamp when the run began.
         previous_run_result: Previous run result, or None on the first run.
-        first_pass_corrections: Corrections from the first pass.
+        first_pass: The first pass's corrections, cases and linked-page
+            outcomes; the searched-page step's outcomes are added to them.
+        split_work_pass: The second pass, for the entries waiting for another
+            reason than a case of their own.
         split_work_corrections: Corrections and review cases from the second pass.
-        linked_page_corrections: Linked-page pass result and counts; the
-            searched-page step's are added to them.
-        first_pass_cases: Review cases from the first pass.
         known_work_entries: Every seed entry.
         store: The provider page store.
         review_file: The locked review file to write cases to.
@@ -197,14 +201,10 @@ def _merge_and_write_outputs(
     Returns:
         The written ``SeedCleaningRunResult``.
     """
-    pass_corrections = follow_named_entry_pages(
-        merge_corrections(first_pass_corrections, split_work_corrections.corrections)
-    )
-    pass_cases = [*first_pass_cases, *split_work_corrections.review_cases]
     merged_corrections, run_cases, linked_page_corrections = _add_searched_pages(
-        pass_corrections,
-        pass_cases,
-        linked_page_corrections,
+        first_pass,
+        split_work_pass,
+        split_work_corrections,
         known_work_entries,
         store,
         review_file,
@@ -216,8 +216,11 @@ def _merge_and_write_outputs(
     review_cases = attach_remaining_previous_answers(run_cases, review_file)
     unused_answer_case_names = review_file.write_cases(review_cases)
     write_corrections(data_dir / CORRECTIONS_FILE_NAME, corrections)
-    write_cleaned_seed(
-        data_dir / CLEANED_SEED_FILE_NAME, corrected_entries, known_work_entries
+    held_back_entries = write_cleaned_seed(
+        data_dir / CLEANED_SEED_FILE_NAME,
+        corrected_entries,
+        known_work_entries,
+        index_holding_reasons(run_cases, split_work_pass),
     )
     return _write_run_result(
         seed_file=seed_file,
@@ -228,28 +231,31 @@ def _merge_and_write_outputs(
         linked_page_corrections=linked_page_corrections,
         review_cases=review_cases,
         unused_answer_case_names=unused_answer_case_names,
+        held_back_entries=held_back_entries,
         original_answers=review_file.get_answers(),
         data_dir=data_dir,
     )
 
 
 def _add_searched_pages(
-    pass_corrections: Sequence[SeedCorrection],
-    pass_cases: Sequence[ReviewCase],
-    linked_page_corrections: LinkedPageCorrections,
+    first_pass: FirstPass,
+    split_work_pass: SplitWorkPass,
+    split_work_corrections: PlacementCorrections,
     known_work_entries: KnownWorkEntriesFromSeed,
     store: ProviderPageStore,
     review_file: ReviewFile,
 ) -> tuple[list[SeedCorrection], list[ReviewCase], LinkedPageCorrections]:
-    """Add the searched pages to the entries as both passes leave them.
+    """Merge both passes' corrections, and add searched pages to the entries left.
 
-    An entry holding a page of an open doubled-provider or split-work case is
-    left out, so the passes' linked-page cases do not hold any entry back.
+    An entry holding a page of an unsettled doubled-provider or split-work case,
+    or waiting for another reason than a case of its own, is left out, so the
+    passes' linked-page cases do not hold any entry back.
 
     Args:
-        pass_corrections: Both passes' corrections, merged.
-        pass_cases: Both passes' review cases.
-        linked_page_corrections: The linked-page step's outcomes.
+        first_pass: The first pass's corrections, cases and linked-page outcomes.
+        split_work_pass: The second pass, for the entries waiting for another
+            reason than a case of their own.
+        split_work_corrections: Corrections and review cases from the second pass.
         known_work_entries: Every seed entry.
         store: The provider page store.
         review_file: The locked review file, for the answers kept in it.
@@ -258,9 +264,20 @@ def _add_searched_pages(
         Every correction and review case of the run, and the linked-page
         outcomes with the searched pages' added.
     """
+    pass_corrections = follow_named_entry_pages(
+        merge_corrections(first_pass.corrections, split_work_corrections.corrections)
+    )
+    pass_cases = [*first_pass.review_cases, *split_work_corrections.review_cases]
     searched_page_corrections = correct_searched_pages(
         pass_corrections,
-        [case for case in pass_cases if case.kind is not ReviewCaseKind.LINKED_PAGE],
+        index_holding_reasons(
+            [
+                case
+                for case in pass_cases
+                if case.kind is not ReviewCaseKind.LINKED_PAGE
+            ],
+            split_work_pass,
+        ),
         known_work_entries,
         store,
         review_file,
@@ -269,7 +286,7 @@ def _add_searched_pages(
         [*pass_corrections, *searched_page_corrections.corrections],
         [*pass_cases, *searched_page_corrections.review_cases],
         combine_linked_page_corrections(
-            linked_page_corrections, searched_page_corrections
+            first_pass.linked_page_corrections, searched_page_corrections
         ),
     )
 
@@ -284,6 +301,7 @@ def _write_run_result(
     linked_page_corrections: LinkedPageCorrections,
     review_cases: Sequence[ReviewCase],
     unused_answer_case_names: tuple[str, ...],
+    held_back_entries: dict[str, tuple[str, ...]],
     original_answers: dict[str, Any],
     data_dir: Path,
 ) -> SeedCleaningRunResult:
@@ -298,6 +316,8 @@ def _write_run_result(
         linked_page_corrections: Linked-page pass result and counts.
         review_cases: Review cases written to ``review.jsonl``.
         unused_answer_case_names: Answered case names absent from this run.
+        held_back_entries: Each entry left out of the cleaned seed, by its
+            reference page, with the unsettled cases holding it.
         original_answers: Answers present in ``review_file`` after writing cases.
         data_dir: The folder ``review_run.json`` is written to.
 
@@ -315,6 +335,7 @@ def _write_run_result(
         rejected_answer_case_names=_list_rejected_answer_case_names(review_cases),
         conflicting_linked_page_keys=linked_page_corrections.conflicting_page_keys,
         unused_answer_case_names=unused_answer_case_names,
+        held_back_entries=held_back_entries,
         case_names=case_names,
         new_case_names=()
         if previous_run_result is None
@@ -328,28 +349,11 @@ def _write_run_result(
     return run_result
 
 
-def read_seed_cleaning_run_result(data_dir: Path) -> SeedCleaningRunResult | None:
-    """Read the last run's result from the data folder.
-
-    Args:
-        data_dir: The folder ``review_run.json`` is written to.
-
-    Returns:
-        The result, or None when no run has written one yet.
-    """
-    result_path = data_dir / RUN_RESULT_FILE_NAME
-    if not result_path.exists():
-        return None
-    return SeedCleaningRunResult.model_validate_json(
-        result_path.read_text(encoding="utf-8")
-    )
-
-
 def run_first_pass(
     known_work_entries: KnownWorkEntriesFromSeed,
     store: ProviderPageStore,
     review_file: ReviewFile,
-) -> tuple[PlacementCorrections, LinkedPageCorrections]:
+) -> FirstPass:
     """Drop dead pages, place the entries with a doubled provider, and add linked pages.
 
     Each item is one step, in order.
@@ -381,17 +385,8 @@ def run_first_pass(
         live_seed.known_work_entries
     )
     logger.info(f"Entries without a MAL page: {len(entries_without_mal_page)}")
-    entry_group_corrections = correct_entry_groups(
-        [EntryGroup((entry,)) for entry in doubled_provider_entries],
-        store,
-        live_seed.known_work_entries,
-        review_file,
-    )
-    entry_group_corrections = PlacementCorrections(
-        translate_corrected_seed_corrections(
-            entry_group_corrections.corrections, live_seed
-        ),
-        entry_group_corrections.review_cases,
+    entry_group_corrections = _place_doubled_provider_entries(
+        doubled_provider_entries, live_seed, store, review_file
     )
     linking_seed_entries_by_page_key = find_linking_seed_entries(
         list_entries_with_placed_pages(
@@ -400,7 +395,8 @@ def run_first_pass(
                 live_seed,
                 known_work_entries,
             ),
-            entry_group_corrections,
+            entry_group_corrections.corrections,
+            index_unsettled_case_names(entry_group_corrections.review_cases),
             known_work_entries,
             store,
         ),
@@ -410,11 +406,49 @@ def run_first_pass(
     linked_page_corrections = correct_linked_pages(
         linking_seed_entries_by_page_key, store, known_work_entries, review_file
     )
-    group_corrections = PlacementCorrections(
-        (*dead_page_corrections, *entry_group_corrections.corrections),
-        entry_group_corrections.review_cases,
+    return FirstPass(
+        PlacementCorrections(
+            (*dead_page_corrections, *entry_group_corrections.corrections),
+            entry_group_corrections.review_cases,
+        ),
+        linked_page_corrections,
     )
-    return group_corrections, linked_page_corrections
+
+
+def _place_doubled_provider_entries(
+    doubled_provider_entries: Sequence[WorkEntry],
+    live_seed: CorrectedSeed,
+    store: ProviderPageStore,
+    review_file: ReviewFile,
+) -> PlacementCorrections:
+    """Place each entry with a doubled provider as a group of its own.
+
+    The entries are checked as the dead-page corrections leave them, and the
+    corrections are translated back to the downloaded seed's names.
+
+    Args:
+        doubled_provider_entries: The entries with a doubled provider, as the
+            dead-page corrections leave them.
+        live_seed: The seed without dead pages, with how corrections name
+            each entry and page.
+        store: The provider page store, holding every page the step reads.
+        review_file: The review file, for the answers kept in it.
+
+    Returns:
+        The doubled-provider corrections, naming the downloaded seed, and cases.
+    """
+    placement_corrections = correct_entry_groups(
+        [EntryGroup((entry,)) for entry in doubled_provider_entries],
+        store,
+        live_seed.known_work_entries,
+        review_file,
+    )
+    return PlacementCorrections(
+        translate_corrected_seed_corrections(
+            placement_corrections.corrections, live_seed
+        ),
+        placement_corrections.review_cases,
+    )
 
 
 def run_second_pass(
@@ -458,7 +492,8 @@ def write_entries_to_check(
     Args:
         seed_document: The downloaded seed release, as read from its file.
         doubled_provider_entries: The first pass's entries.
-        candidate_groups: The second pass's groups of split-work candidates.
+        candidate_groups: The second pass's groups of split-work candidates,
+            those set aside to wait included.
         data_dir: The folder ``entries_to_check.json`` is written to.
     """
     entries_to_check = build_entries_to_check_document(
@@ -473,8 +508,12 @@ def write_entries_to_check(
         for candidate_group in candidate_groups
     )
     logger.info(f"Entries with a doubled provider: {len(doubled_provider_entries)}")
+    waiting_group_count = sum(
+        bool(candidate_group.waiting_reasons) for candidate_group in candidate_groups
+    )
     logger.info(
-        f"Split-work candidate groups: {len(candidate_groups)} ({marked_group_count} marked)"
+        f"Split-work candidate groups: {len(candidate_groups)} "
+        f"({marked_group_count} marked, {waiting_group_count} waiting)"
     )
 
 
@@ -566,6 +605,11 @@ def _log_run_result(
         logger.info(report_line)
     for case_name in run_result.unused_answer_case_names:
         logger.info(f"Unused answer, kept but not applied: {case_name}")
+    logger.info(
+        f"Entries held back from the cleaned seed: {len(run_result.held_back_entries)}"
+    )
+    for reference_page, case_names in run_result.held_back_entries.items():
+        logger.info(f"Held back {reference_page} by {', '.join(case_names)}")
     for count_name, entry_count in run_result.corrected_entry_counts.items():
         logger.info(f"{count_name.capitalize()}: {entry_count}")
 

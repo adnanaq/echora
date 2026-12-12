@@ -43,6 +43,7 @@ _ORDERED_MAPPING_FIELDS: dict[str, tuple[str, str]] = {
     "correction_counts": ("name", "count"),
     "corrected_entry_counts": ("name", "count"),
     "linked_page_counts": ("name", "count"),
+    "held_back_entries": ("reference_page", "reasons"),
 }
 _LINKED_PAGE_DECISIONS_FIELD = "linked_page_decisions"
 

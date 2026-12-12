@@ -10,6 +10,7 @@ from work_matching.models import (
     LinkedPageAnswerRule,
     LinkedPageReason,
     PlacementRule,
+    PreviousAnswer,
 )
 from work_matching.page_details_comparison import MalPageComparison
 from work_matching.page_placement import PagePlacement
@@ -19,6 +20,10 @@ from work_matching.review_cases import (
     ReviewCase,
     ReviewCaseKind,
     describe_case_reasons,
+    find_held_back_entries,
+    hold_back_entry_groups,
+    index_unsettled_case_names,
+    join_holding_reasons,
 )
 from work_matching.split_work_check import (
     SplitWorkReviewReason,
@@ -527,3 +532,191 @@ def test_review_case_placeable_page_keys_split_work_lists_every_entry_page(
         "mal:anime:63013",
         "anidb:anime:19895",
     )
+
+
+SPLIT_ANSWER = {"mal:anime:1": "work 1", "anilist:anime:1": "work 1"}
+SPLIT_CASE_NAME = "split work: anilist:anime:1 mal:anime:1"
+
+
+def _build_previous_answer(
+    *, added_page_keys: tuple[str, ...] = (), is_applied: bool = True
+) -> PreviousAnswer:
+    return PreviousAnswer(
+        case_name="split work: mal:anime:1",
+        answer={"mal:anime:1": "work 1"},
+        added_page_keys=added_page_keys,
+        is_applied=is_applied,
+    )
+
+
+@pytest.mark.parametrize(
+    ("answer", "previous_answer", "is_settled"),
+    [
+        (None, None, False),
+        (SPLIT_ANSWER, None, True),
+        ({"mal:anime:1": "work 1"}, None, False),
+        (None, _build_previous_answer(), True),
+        (None, _build_previous_answer(added_page_keys=("anilist:anime:1",)), False),
+        (None, _build_previous_answer(is_applied=False), False),
+        (SPLIT_ANSWER, _build_previous_answer(is_applied=False), True),
+    ],
+)
+def test_review_case_is_settled_entry_group_follows_own_or_previous_answer(
+    split_case,
+    answer: object,
+    previous_answer: PreviousAnswer | None,
+    is_settled: bool,
+) -> None:
+    assert (
+        split_case.model_copy(
+            update={"answer": answer, "previous_answer": previous_answer}
+        ).is_settled
+        is is_settled
+    )
+
+
+@pytest.mark.parametrize(
+    ("answer", "is_settled"),
+    [
+        (None, False),
+        ({"mal:anime:65144": "skip"}, True),
+        ({"mal:anime:65144": "add"}, True),
+        ({"mal:anime:65144": "work 1"}, False),
+    ],
+)
+def test_review_case_is_settled_linked_page_follows_accepted_answer(
+    linked_page_case, answer: object, is_settled: bool
+) -> None:
+    assert (
+        linked_page_case.model_copy(update={"answer": answer}).is_settled is is_settled
+    )
+
+
+def test_index_unsettled_case_names_lists_every_unsettled_case_per_page(
+    split_case, linked_page_case
+) -> None:
+    other_split_case = split_case.model_copy(update={"case_name": "split work: b"})
+    answered_linked_page_case = linked_page_case.model_copy(
+        update={"answer": {"mal:anime:65144": "skip"}}
+    )
+    assert index_unsettled_case_names(
+        [split_case, answered_linked_page_case, other_split_case]
+    ) == {
+        "mal:anime:1": [SPLIT_CASE_NAME, "split work: b"],
+        "anilist:anime:1": [SPLIT_CASE_NAME, "split work: b"],
+    }
+
+
+def test_index_unsettled_case_names_no_cases_gives_empty_index() -> None:
+    assert index_unsettled_case_names([]) == {}
+
+
+def test_find_held_back_entries_holds_entries_sharing_page_with_unsettled_case(
+    split_case, linked_page_case, work_entry
+) -> None:
+    other_split_case = split_case.model_copy(update={"case_name": "split work: b"})
+    entries = [
+        work_entry("https://kitsu.app/anime/7"),
+        work_entry("https://anilist.co/anime/1", "https://kitsu.app/anime/8"),
+        work_entry("https://anilist.co/anime/163794"),
+        work_entry("https://myanimelist.net/anime/1", "https://anilist.co/anime/1"),
+    ]
+    assert find_held_back_entries(
+        entries,
+        index_unsettled_case_names([other_split_case, split_case, linked_page_case]),
+    ) == {
+        "anilist:anime:1": (SPLIT_CASE_NAME, "split work: b"),
+        "anilist:anime:163794": (
+            "linked page: mal:anime:65144 from anilist:anime:163794",
+        ),
+        "mal:anime:1": (SPLIT_CASE_NAME, "split work: b"),
+    }
+
+
+def test_find_held_back_entries_keeps_entries_order(split_case, work_entry) -> None:
+    entries = [
+        work_entry("https://myanimelist.net/anime/1"),
+        work_entry("https://anilist.co/anime/1"),
+    ]
+    assert list(
+        find_held_back_entries(entries, index_unsettled_case_names([split_case]))
+    ) == [
+        "mal:anime:1",
+        "anilist:anime:1",
+    ]
+
+
+def test_find_held_back_entries_partial_source_only_not_held(
+    split_case, work_entry
+) -> None:
+    entry = work_entry("https://kitsu.app/anime/7").model_copy(
+        update={
+            "partial_addresses_by_page_key": {
+                "mal:anime:1": "https://myanimelist.net/anime/1"
+            }
+        }
+    )
+    assert (
+        find_held_back_entries([entry], index_unsettled_case_names([split_case])) == {}
+    )
+
+
+def test_find_held_back_entries_settled_case_holds_nothing(
+    split_case, work_entry
+) -> None:
+    answered_case = split_case.model_copy(update={"answer": SPLIT_ANSWER})
+    assert (
+        find_held_back_entries(
+            [work_entry("https://myanimelist.net/anime/1")],
+            index_unsettled_case_names([answered_case]),
+        )
+        == {}
+    )
+
+
+def test_join_holding_reasons_keeps_each_index_reasons_in_order() -> None:
+    assert join_holding_reasons(
+        {"mal:anime:1": ["split work: a"]},
+        {"mal:anime:1": ["seed conflict"], "kitsu:anime:1": ["seed conflict"]},
+    ) == {
+        "mal:anime:1": ["split work: a", "seed conflict"],
+        "kitsu:anime:1": ["seed conflict"],
+    }
+
+
+def test_join_holding_reasons_no_index_gives_empty_index() -> None:
+    assert join_holding_reasons() == {}
+
+
+def test_hold_back_entry_groups_sets_aside_group_and_holds_partners(
+    work_entry,
+) -> None:
+    held_entry = work_entry("https://myanimelist.net/anime/1")
+    partner = work_entry("https://anilist.co/anime/1", "https://kitsu.app/anime/1")
+    free_group = [
+        work_entry("https://myanimelist.net/anime/9"),
+        work_entry("https://anilist.co/anime/9"),
+    ]
+    assert hold_back_entry_groups(
+        [[held_entry, partner], free_group],
+        {"mal:anime:1": ["doubled provider: b", "doubled provider: a"]},
+    ) == (
+        [("doubled provider: a", "doubled provider: b"), ()],
+        {
+            "anilist:anime:1": ["doubled provider: a", "doubled provider: b"],
+            "kitsu:anime:1": ["doubled provider: a", "doubled provider: b"],
+        },
+    )
+
+
+def test_hold_back_entry_groups_group_of_held_entries_holds_no_partner(
+    work_entry,
+) -> None:
+    held_group = [
+        work_entry("https://myanimelist.net/anime/1"),
+        work_entry("https://anilist.co/anime/1"),
+    ]
+    assert hold_back_entry_groups(
+        [held_group],
+        {"mal:anime:1": ["case a"], "anilist:anime:1": ["case b"]},
+    ) == ([("case a", "case b")], {})

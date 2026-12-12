@@ -422,6 +422,8 @@ class RunSummary:
     rejected_answer_case_names: tuple[str, ...]
     conflicting_linked_page_keys: tuple[str, ...]
     unused_answer_case_names: tuple[str, ...]
+    # Each entry left out of the cleaned seed, with the reasons holding it.
+    held_back_entries: dict[str, tuple[str, ...]]
     case_names: tuple[str, ...]
     new_case_names: tuple[str, ...]
     # Every answer as the run wrote it: each case's original value.

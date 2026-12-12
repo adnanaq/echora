@@ -236,7 +236,7 @@ class NamedCount(_message.Message):
     def __init__(self, name: _Optional[str] = ..., count: _Optional[int] = ...) -> None: ...
 
 class SeedCleaningRunResult(_message.Message):
-    __slots__ = ("seed_file", "started_at", "finished_at", "correction_counts", "corrected_entry_counts", "linked_page_counts", "rejected_answer_case_names", "conflicting_linked_page_keys", "unused_answer_case_names", "case_names", "new_case_names", "original_answers")
+    __slots__ = ("seed_file", "started_at", "finished_at", "correction_counts", "corrected_entry_counts", "linked_page_counts", "rejected_answer_case_names", "conflicting_linked_page_keys", "unused_answer_case_names", "case_names", "new_case_names", "original_answers", "held_back_entries")
     class OriginalAnswersEntry(_message.Message):
         __slots__ = ("key", "value")
         KEY_FIELD_NUMBER: _ClassVar[int]
@@ -256,6 +256,7 @@ class SeedCleaningRunResult(_message.Message):
     CASE_NAMES_FIELD_NUMBER: _ClassVar[int]
     NEW_CASE_NAMES_FIELD_NUMBER: _ClassVar[int]
     ORIGINAL_ANSWERS_FIELD_NUMBER: _ClassVar[int]
+    HELD_BACK_ENTRIES_FIELD_NUMBER: _ClassVar[int]
     seed_file: str
     started_at: _timestamp_pb2.Timestamp
     finished_at: _timestamp_pb2.Timestamp
@@ -268,7 +269,16 @@ class SeedCleaningRunResult(_message.Message):
     case_names: _containers.RepeatedScalarFieldContainer[str]
     new_case_names: _containers.RepeatedScalarFieldContainer[str]
     original_answers: _containers.MessageMap[str, _struct_pb2.Value]
-    def __init__(self, seed_file: _Optional[str] = ..., started_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., finished_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., correction_counts: _Optional[_Iterable[_Union[NamedCount, _Mapping]]] = ..., corrected_entry_counts: _Optional[_Iterable[_Union[NamedCount, _Mapping]]] = ..., linked_page_counts: _Optional[_Iterable[_Union[NamedCount, _Mapping]]] = ..., rejected_answer_case_names: _Optional[_Iterable[str]] = ..., conflicting_linked_page_keys: _Optional[_Iterable[str]] = ..., unused_answer_case_names: _Optional[_Iterable[str]] = ..., case_names: _Optional[_Iterable[str]] = ..., new_case_names: _Optional[_Iterable[str]] = ..., original_answers: _Optional[_Mapping[str, _struct_pb2.Value]] = ...) -> None: ...
+    held_back_entries: _containers.RepeatedCompositeFieldContainer[HeldBackEntry]
+    def __init__(self, seed_file: _Optional[str] = ..., started_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., finished_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., correction_counts: _Optional[_Iterable[_Union[NamedCount, _Mapping]]] = ..., corrected_entry_counts: _Optional[_Iterable[_Union[NamedCount, _Mapping]]] = ..., linked_page_counts: _Optional[_Iterable[_Union[NamedCount, _Mapping]]] = ..., rejected_answer_case_names: _Optional[_Iterable[str]] = ..., conflicting_linked_page_keys: _Optional[_Iterable[str]] = ..., unused_answer_case_names: _Optional[_Iterable[str]] = ..., case_names: _Optional[_Iterable[str]] = ..., new_case_names: _Optional[_Iterable[str]] = ..., original_answers: _Optional[_Mapping[str, _struct_pb2.Value]] = ..., held_back_entries: _Optional[_Iterable[_Union[HeldBackEntry, _Mapping]]] = ...) -> None: ...
+
+class HeldBackEntry(_message.Message):
+    __slots__ = ("reference_page", "reasons")
+    REFERENCE_PAGE_FIELD_NUMBER: _ClassVar[int]
+    REASONS_FIELD_NUMBER: _ClassVar[int]
+    reference_page: str
+    reasons: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, reference_page: _Optional[str] = ..., reasons: _Optional[_Iterable[str]] = ...) -> None: ...
 
 class SeedCorrection(_message.Message):
     __slots__ = ("entry_reference_page", "page_key", "address", "placement_word", "renamed_to", "target_entry_reference_page", "new_entry_key", "is_added_page", "is_anime_id_page", "reason", "named_entry_page_key", "is_dead_page", "is_dropped_page", "partial_entry_reference_pages", "partial_new_entry_keys", "change", "reason_sentence", "is_from_answer")

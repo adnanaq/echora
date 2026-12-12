@@ -21,6 +21,7 @@ from work_matching.comparable_title import fold_title_for_comparison
 from work_matching.doubled_provider_check import decide_doubled_providers
 from work_matching.doubled_provider_matches import (
     find_doubled_provider_page_keys,
+    has_several_page_ids,
     resolve_decided_provider,
 )
 from work_matching.entry_group import (
@@ -119,6 +120,10 @@ from work_matching.review_cases import (
     ReviewCaseKind,
     TargetEntrySuggestion,
     describe_case_reasons,
+    find_held_back_entries,
+    hold_back_entry_groups,
+    index_unsettled_case_names,
+    join_holding_reasons,
 )
 from work_matching.review_file import (
     ReviewFile,
@@ -187,17 +192,22 @@ __all__ = [
     "describe_case_reasons",
     "find_doubled_provider_page_keys",
     "find_entry_episode_count",
+    "find_held_back_entries",
     "find_page_placement",
     "find_surviving_entries",
     "find_unheld_linked_page_keys",
     "find_unheld_searched_page_keys",
     "fold_title_for_comparison",
+    "has_several_page_ids",
+    "hold_back_entry_groups",
     "hold_review_file_lock",
     "index_pages_by_any_key",
     "index_pages_by_current_page_key",
+    "index_unsettled_case_names",
     "is_mal_page",
     "is_page_details_matching",
     "is_review_file_locked",
+    "join_holding_reasons",
     "list_mal_page_review_reasons",
     "list_named_entry_page_keys",
     "list_placeable_page_keys",

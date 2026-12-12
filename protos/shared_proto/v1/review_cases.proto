@@ -219,6 +219,15 @@ message SeedCleaningRunResult {
   repeated string new_case_names = 11;
   // Every answer as the run wrote it: each case's original value.
   map<string, google.protobuf.Value> original_answers = 12;
+  // Entries left out of the cleaned seed, in the seed's order.
+  repeated HeldBackEntry held_back_entries = 13;
+}
+
+// One entry a run left out of the cleaned seed, by its reference page, with
+// the reasons holding it: unsettled case names or seed conflicts.
+message HeldBackEntry {
+  string reference_page = 1;
+  repeated string reasons = 2;
 }
 
 // Where one checked page ends up after the last run, and why: one line of the

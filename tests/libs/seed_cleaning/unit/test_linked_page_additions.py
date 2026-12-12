@@ -18,7 +18,6 @@ from seed_cleaning.models import (
     EntryGroup,
     LinkedPageCorrections,
     LinkingSeedEntry,
-    PlacementCorrections,
     SeedCorrection,
 )
 from work_matching import (
@@ -28,6 +27,7 @@ from work_matching import (
     ProviderPageStore,
     ReviewFile,
     WorkEntry,
+    index_unsettled_case_names,
 )
 
 BOXER_ANILIST = "https://anilist.co/anime/163794"
@@ -193,7 +193,11 @@ def test_list_entries_with_placed_pages_corrected_entry_replaces_seed_entry(
         [EntryGroup((doubled_entry,))], store, works, review_file
     )
     placed_entries = list_entries_with_placed_pages(
-        list(works), doubled_corrections, works, store
+        list(works),
+        doubled_corrections.corrections,
+        index_unsettled_case_names(doubled_corrections.review_cases),
+        works,
+        store,
     )
     assert [
         (placed.seed_entry_reference_page, list(placed.entry.addresses_by_page_key))
@@ -219,7 +223,11 @@ def test_list_entries_with_placed_pages_entry_with_open_case_left_out(
         [EntryGroup((next(iter(works)),))], store, works, review_file
     )
     placed_entries = list_entries_with_placed_pages(
-        list(works), doubled_corrections, works, store
+        list(works),
+        doubled_corrections.corrections,
+        index_unsettled_case_names(doubled_corrections.review_cases),
+        works,
+        store,
     )
     assert [placed.seed_entry_reference_page for placed in placed_entries] == [
         "anilist:anime:163794"
@@ -499,7 +507,7 @@ def test_correct_searched_pages_page_passing_checks_added_to_entry(
 ) -> None:
     store.add_pages(_searched_page(TOWER_SCHEDULE, TOWER_MAL))
     assert correct_searched_pages(
-        [], [], tower_works, store, review_file
+        [], {}, tower_works, store, review_file
     ).corrections == (
         SeedCorrection(
             entry_reference_page="mal:anime:101",
@@ -517,7 +525,7 @@ def test_correct_searched_pages_type_differs_sent_to_review(
 ) -> None:
     store.add_pages(_searched_page(TOWER_SCHEDULE, TOWER_MAL, type="MOVIE"))
     searched_page_corrections = correct_searched_pages(
-        [], [], tower_works, store, review_file
+        [], {}, tower_works, store, review_file
     )
     assert (
         searched_page_corrections.corrections,
@@ -533,7 +541,7 @@ def test_correct_searched_pages_page_found_by_two_entries_sent_to_review(
         _searched_page(TOWER_SCHEDULE, TOWER_SPECIAL_ANILIST),
     )
     assert _review_reasons(
-        correct_searched_pages([], [], tower_works, store, review_file)
+        correct_searched_pages([], {}, tower_works, store, review_file)
     ) == [("animeschedule:anime:tower", ("SEVERAL_ENTRIES",))]
 
 
@@ -544,7 +552,7 @@ def test_correct_searched_pages_dead_page_counted_not_found(
         ProviderPage.build_dead_page(TOWER_SCHEDULE, searched_by_address=TOWER_MAL)
     )
     searched_page_corrections = correct_searched_pages(
-        [], [], tower_works, store, review_file
+        [], {}, tower_works, store, review_file
     )
     assert (
         searched_page_corrections.corrections,
@@ -557,7 +565,7 @@ def test_correct_searched_pages_page_follows_moved_page_into_entry(
 ) -> None:
     store.add_pages(_searched_page(TOWER_SPECIAL_SCHEDULE, TOWER_SPECIAL_ANILIST))
     [correction] = correct_searched_pages(
-        [TOWER_SPECIAL_MOVE], [], tower_works, store, review_file
+        [TOWER_SPECIAL_MOVE], {}, tower_works, store, review_file
     ).corrections
     assert (correction.entry_reference_page, correction.page_key) == (
         "mal:anime:101",
@@ -573,7 +581,7 @@ def test_correct_searched_pages_merged_work_with_two_pages_sent_to_review(
         _searched_page(TOWER_SPECIAL_SCHEDULE, TOWER_SPECIAL_ANILIST),
     )
     searched_page_corrections = correct_searched_pages(
-        [TOWER_SPECIAL_MOVE], [], tower_works, store, review_file
+        [TOWER_SPECIAL_MOVE], {}, tower_works, store, review_file
     )
     assert (
         searched_page_corrections.corrections,
@@ -600,7 +608,7 @@ def test_correct_searched_pages_new_entry_from_answer_left_out(
     )
     assert (
         correct_searched_pages(
-            [new_entry_move], [], tower_works, store, review_file
+            [new_entry_move], {}, tower_works, store, review_file
         ).corrections
         == ()
     )
@@ -625,7 +633,7 @@ def test_correct_searched_pages_entry_with_open_case_left_out(
         [EntryGroup(tuple(works))], store, works, review_file
     ).review_cases
     searched_page_corrections = correct_searched_pages(
-        [], open_cases, works, store, review_file
+        [], index_unsettled_case_names(open_cases), works, store, review_file
     )
     assert (
         searched_page_corrections.corrections,
@@ -653,7 +661,8 @@ def test_list_entries_with_placed_pages_case_naming_entry_by_other_page_left_out
     )
     placed_entries = list_entries_with_placed_pages(
         list(works),
-        PlacementCorrections(doubled_corrections.corrections, (renamed_case,)),
+        doubled_corrections.corrections,
+        index_unsettled_case_names([renamed_case]),
         works,
         store,
     )
