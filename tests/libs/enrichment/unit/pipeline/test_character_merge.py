@@ -246,7 +246,7 @@ def test_merge_character_across_providers_and_apply_corrections() -> None:
     resp = merge_character_pages(
         MergeCharacterRequest(
             character_id=char_id,
-            pages=[
+            source_pages=[
                 _anilist_character_page(),
                 _kitsu_character_page(),
                 anidb_page,
@@ -335,7 +335,7 @@ def test_merge_character_pages_not_found_with_stored_responses_still_merges() ->
     response = merge_character_pages(
         MergeCharacterRequest(
             character_id="0195b42a-0000-7000-8000-000000000801",
-            pages=[
+            source_pages=[
                 StoredPage(
                     page_key=PageKey(
                         provider="mal",
@@ -414,7 +414,7 @@ def test_merge_character_pages_merges_and_deduplicates_voice_actors_including_an
     response = merge_character_pages(
         MergeCharacterRequest(
             character_id="0195b42a-0000-7000-8000-000000000802",
-            pages=[
+            source_pages=[
                 StoredPage(
                     page_key=PageKey(
                         provider="mal",
@@ -513,7 +513,7 @@ def test_merge_character_pages_normalizes_attribute_keys_and_drops_whitespace_va
     response = merge_character_pages(
         MergeCharacterRequest(
             character_id="0195b42a-0000-7000-8000-000000000803",
-            pages=[
+            source_pages=[
                 StoredPage(
                     page_key=PageKey(
                         provider="mal",
@@ -735,7 +735,7 @@ def test_merge_character_pages_unknown_provider_and_provider_priority_conflict()
     empty_response = merge_character_pages(
         MergeCharacterRequest(
             character_id="0195b42a-0000-7000-8000-000000000809",
-            pages=[
+            source_pages=[
                 StoredPage(
                     page_key=PageKey(
                         provider="unknown_site",
@@ -760,7 +760,7 @@ def test_merge_character_pages_unknown_provider_and_provider_priority_conflict()
     priority_response = merge_character_pages(
         MergeCharacterRequest(
             character_id="0195b42a-0000-7000-8000-000000000810",
-            pages=[_kitsu_character_page(), _anilist_character_page()],
+            source_pages=[_kitsu_character_page(), _anilist_character_page()],
         )
     )
     assert priority_response.character.name == "Monkey D. Luffy"
@@ -771,7 +771,7 @@ def test_merge_character_pages_unknown_provider_and_provider_priority_conflict()
 def test_merge_character_pages_repeated_page_provider_raises_value_error() -> None:
     request = MergeCharacterRequest(
         character_id="0195b42a-0000-7000-8000-000000000201",
-        pages=[_anilist_character_page(), _anilist_character_page()],
+        source_pages=[_anilist_character_page(), _anilist_character_page()],
     )
     with pytest.raises(ValueError, match=r"^pages .* anilist$"):
         merge_character_pages(request)

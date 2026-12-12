@@ -10,10 +10,9 @@ mod support;
 use chrono::{Duration, Utc};
 use echora_domain::{EntityType, PageKey, Provider};
 use postgres_db::{
-    DueEntitiesQuery, MAX_OLDER_AFTER_YEARS, MAX_WINDOW_DAYS, RefreshOutcome, list_due_anime,
-    list_due_characters, list_due_episodes, list_due_pages, list_entity_pages,
-    list_entity_versions, list_requested_merges, list_score_anime, list_upcoming_episodes,
-    record_refresh, save_anime,
+    DueCursor, DueEntitiesQuery, MAX_ON_DEMAND_REFRESH_AGE_YEARS, MAX_PAGE_SIZE, MAX_WINDOW_DAYS,
+    RefreshOutcome, list_due_entities, list_due_pages, list_entity_versions, list_requested_merges,
+    list_upcoming_episodes, load_refresh_state, record_refresh, save_anime,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -59,7 +58,7 @@ async fn insert_page(
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn list_entity_pages_and_record_refresh_cover_all_entities_and_outcomes(pool: PgPool) {
+async fn load_refresh_state_and_record_refresh_cover_all_entities_and_outcomes(pool: PgPool) {
     let now = Utc::now();
     let anime_id = insert_unmerged_anime(&pool).await;
     insert_page(
@@ -124,7 +123,7 @@ async fn list_entity_pages_and_record_refresh_cover_all_entities_and_outcomes(po
     .await
     .expect("link anime partial source");
 
-    let anime_pages = list_entity_pages(&pool, EntityType::Anime, anime_id)
+    let anime_pages = load_refresh_state(&pool, EntityType::Anime, anime_id)
         .await
         .expect("list anime pages");
     assert_eq!(anime_pages.merge_version, None);
@@ -162,7 +161,7 @@ async fn list_entity_pages_and_record_refresh_cover_all_entities_and_outcomes(po
         .execute(&pool)
         .await
         .expect("link episode page");
-    let episode_pages = list_entity_pages(&pool, EntityType::Episode, episode_id)
+    let episode_pages = load_refresh_state(&pool, EntityType::Episode, episode_id)
         .await
         .expect("list episode pages");
     assert_eq!(episode_pages.pages.len(), 1);
@@ -171,7 +170,7 @@ async fn list_entity_pages_and_record_refresh_cover_all_entities_and_outcomes(po
     // Character pages
     let character_id = insert_unmerged_character(&pool, "Spike").await;
     link_character_page(&pool, character_id, "mal", "102").await;
-    let character_pages = list_entity_pages(&pool, EntityType::Character, character_id)
+    let character_pages = load_refresh_state(&pool, EntityType::Character, character_id)
         .await
         .expect("list character pages");
     assert_eq!(character_pages.pages.len(), 1);
@@ -179,7 +178,7 @@ async fn list_entity_pages_and_record_refresh_cover_all_entities_and_outcomes(po
 
     // Missing entity -> NotFound
     assert!(
-        list_entity_pages(&pool, EntityType::Anime, Uuid::now_v7())
+        load_refresh_state(&pool, EntityType::Anime, Uuid::now_v7())
             .await
             .expect_err("missing entity")
             .is_not_found()
@@ -204,7 +203,7 @@ async fn list_entity_pages_and_record_refresh_cover_all_entities_and_outcomes(po
     .execute(&pool)
     .await
     .expect("link malformed page");
-    let filtered_pages = list_entity_pages(&pool, EntityType::Anime, anime_id)
+    let filtered_pages = load_refresh_state(&pool, EntityType::Anime, anime_id)
         .await
         .expect("malformed page key must be skipped rather than failing the work");
     assert_eq!(filtered_pages.pages.len(), 4);
@@ -375,14 +374,14 @@ async fn list_due_entities_covers_paging_age_status_and_merge_version(pool: PgPo
         .expect("update finished_recent");
 
     // Page 1 (size 2)
-    let page1 = list_due_anime(
+    let page1 = list_due_entities(
         &pool,
+        EntityType::Anime,
         &DueEntitiesQuery {
             due_before: now,
-            older_after_years: 30,
+            on_demand_refresh_age_years: 30,
             page_size: 2,
-            after_next_refresh_at: None,
-            after_id: None,
+            previous_page_cursor: None,
             merge_version: 2,
         },
     )
@@ -393,14 +392,17 @@ async fn list_due_entities_covers_paging_age_status_and_merge_version(pool: PgPo
     assert_eq!(page1[1].entity_id, finished_recent);
 
     // Page 2 using keyset cursor
-    let page2 = list_due_anime(
+    let page2 = list_due_entities(
         &pool,
+        EntityType::Anime,
         &DueEntitiesQuery {
             due_before: now,
-            older_after_years: 30,
+            on_demand_refresh_age_years: 30,
             page_size: 2,
-            after_next_refresh_at: page1[1].next_refresh_at,
-            after_id: Some(page1[1].entity_id),
+            previous_page_cursor: Some(DueCursor {
+                next_refresh_at: page1[1].next_refresh_at,
+                entity_id: page1[1].entity_id,
+            }),
             merge_version: 2,
         },
     )
@@ -420,14 +422,14 @@ async fn list_due_entities_covers_paging_age_status_and_merge_version(pool: PgPo
         .execute(&pool)
         .await
         .expect("insert episodes");
-    let due_eps = list_due_episodes(
+    let due_eps = list_due_entities(
         &pool,
+        EntityType::Episode,
         &DueEntitiesQuery {
             due_before: now,
-            older_after_years: 30,
+            on_demand_refresh_age_years: 30,
             page_size: 10,
-            after_next_refresh_at: None,
-            after_id: None,
+            previous_page_cursor: None,
             merge_version: 2,
         },
     )
@@ -474,14 +476,14 @@ async fn list_due_entities_covers_paging_age_status_and_merge_version(pool: PgPo
         .execute(&pool)
         .await
         .expect("set current character merge version");
-    let due_chars = list_due_characters(
+    let due_chars = list_due_entities(
         &pool,
+        EntityType::Character,
         &DueEntitiesQuery {
             due_before: now,
-            older_after_years: 30,
+            on_demand_refresh_age_years: 30,
             page_size: 10,
-            after_next_refresh_at: None,
-            after_id: None,
+            previous_page_cursor: None,
             merge_version: 2,
         },
     )
@@ -494,14 +496,14 @@ async fn list_due_entities_covers_paging_age_status_and_merge_version(pool: PgPo
         .execute(&pool)
         .await
         .expect("set older character merge version");
-    let due_with_older_merge = list_due_characters(
+    let due_with_older_merge = list_due_entities(
         &pool,
+        EntityType::Character,
         &DueEntitiesQuery {
             due_before: now,
-            older_after_years: 30,
+            on_demand_refresh_age_years: 30,
             page_size: 10,
-            after_next_refresh_at: None,
-            after_id: None,
+            previous_page_cursor: None,
             merge_version: 2,
         },
     )
@@ -518,14 +520,14 @@ async fn list_due_entities_covers_paging_age_status_and_merge_version(pool: PgPo
 
     // Invalid parameters
     assert!(
-        list_due_anime(
+        list_due_entities(
             &pool,
+            EntityType::Anime,
             &DueEntitiesQuery {
                 due_before: now,
-                older_after_years: 30,
+                on_demand_refresh_age_years: 30,
                 page_size: 0,
-                after_next_refresh_at: None,
-                after_id: None,
+                previous_page_cursor: None,
                 merge_version: 1,
             },
         )
@@ -534,36 +536,36 @@ async fn list_due_entities_covers_paging_age_status_and_merge_version(pool: PgPo
         .is_invalid_argument()
     );
     assert!(
-        list_due_anime(
+        list_due_entities(
             &pool,
+            EntityType::Anime,
             &DueEntitiesQuery {
                 due_before: now,
-                older_after_years: -1,
+                on_demand_refresh_age_years: -1,
                 page_size: 10,
-                after_next_refresh_at: None,
-                after_id: None,
+                previous_page_cursor: None,
                 merge_version: 1,
             },
         )
         .await
-        .expect_err("negative older_after_years")
+        .expect_err("negative on_demand_refresh_age_years")
         .is_invalid_argument()
     );
-    for older_after_years in [MAX_OLDER_AFTER_YEARS + 1, i32::MAX] {
+    for on_demand_refresh_age_years in [MAX_ON_DEMAND_REFRESH_AGE_YEARS + 1, i32::MAX] {
         assert!(
-            list_due_characters(
+            list_due_entities(
                 &pool,
+                EntityType::Character,
                 &DueEntitiesQuery {
                     due_before: now,
-                    older_after_years,
+                    on_demand_refresh_age_years,
                     page_size: 10,
-                    after_next_refresh_at: None,
-                    after_id: None,
+                    previous_page_cursor: None,
                     merge_version: 1,
                 },
             )
             .await
-            .expect_err("older_after_years above bound")
+            .expect_err("on_demand_refresh_age_years above bound")
             .is_invalid_argument()
         );
     }
@@ -574,23 +576,63 @@ async fn list_due_entities_covers_paging_age_status_and_merge_version(pool: PgPo
                 .expect_err("window_days above bound")
                 .is_invalid_argument()
         );
+    }
+    assert!(list_upcoming_episodes(&pool, MAX_WINDOW_DAYS).await.is_ok());
+    for entity_type in EntityType::ALL {
         assert!(
-            list_score_anime(&pool, window_days, 10, None)
+            list_due_entities(
+                &pool,
+                entity_type,
+                &DueEntitiesQuery {
+                    due_before: now,
+                    on_demand_refresh_age_years: 30,
+                    page_size: MAX_PAGE_SIZE + 1,
+                    previous_page_cursor: None,
+                    merge_version: 1,
+                },
+            )
+            .await
+            .expect_err("page_size above bound")
+            .is_invalid_argument()
+        );
+        assert!(
+            list_due_entities(
+                &pool,
+                entity_type,
+                &DueEntitiesQuery {
+                    due_before: now,
+                    on_demand_refresh_age_years: 30,
+                    page_size: MAX_PAGE_SIZE,
+                    previous_page_cursor: None,
+                    merge_version: 1,
+                },
+            )
+            .await
+            .is_ok()
+        );
+        assert!(
+            list_entity_versions(&pool, entity_type, MAX_PAGE_SIZE + 1, None)
                 .await
-                .expect_err("lookback_days above bound")
+                .expect_err("versions page_size above bound")
+                .is_invalid_argument()
+        );
+        assert!(
+            list_requested_merges(&pool, entity_type, MAX_PAGE_SIZE + 1)
+                .await
+                .expect_err("limit above bound")
                 .is_invalid_argument()
         );
     }
-    assert!(list_upcoming_episodes(&pool, MAX_WINDOW_DAYS).await.is_ok());
     assert!(
-        list_score_anime(&pool, MAX_WINDOW_DAYS, 10, None)
+        list_due_pages(&pool, Provider::AniDb, MAX_PAGE_SIZE + 1)
             .await
-            .is_ok()
+            .expect_err("due pages page_size above bound")
+            .is_invalid_argument()
     );
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn list_due_anime_paging_through_tied_refresh_times_returns_each_work_once(pool: PgPool) {
+async fn list_due_entities_paging_through_tied_refresh_times_returns_each_work_once(pool: PgPool) {
     let now = Utc::now();
     let tied_refresh_at = now - Duration::hours(2);
     let mut never_refreshed = Vec::new();
@@ -614,21 +656,22 @@ async fn list_due_anime_paging_through_tied_refresh_times_returns_each_work_once
     let mut paged_ids = Vec::new();
     let mut query = DueEntitiesQuery {
         due_before: now,
-        older_after_years: 30,
+        on_demand_refresh_age_years: 30,
         page_size: 1,
-        after_next_refresh_at: None,
-        after_id: None,
+        previous_page_cursor: None,
         merge_version: 2,
     };
     for _ in 0..10 {
-        let due_page = list_due_anime(&pool, &query)
+        let due_page = list_due_entities(&pool, EntityType::Anime, &query)
             .await
             .expect("list_due_anime page");
         let Some(last_row) = due_page.last() else {
             break;
         };
-        query.after_next_refresh_at = last_row.next_refresh_at;
-        query.after_id = Some(last_row.entity_id);
+        query.previous_page_cursor = Some(DueCursor {
+            next_refresh_at: last_row.next_refresh_at,
+            entity_id: last_row.entity_id,
+        });
         paged_ids.extend(due_page.iter().map(|row| row.entity_id));
     }
 
@@ -642,7 +685,7 @@ async fn list_due_anime_paging_through_tied_refresh_times_returns_each_work_once
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn list_upcoming_score_requested_versions_and_due_pages_cover_all_rules(pool: PgPool) {
+async fn list_upcoming_requested_versions_and_due_pages_cover_all_rules(pool: PgPool) {
     let now = Utc::now();
     let ongoing_id = insert_unmerged_anime(&pool).await;
     let finished_recent_id = insert_unmerged_anime(&pool).await;
@@ -695,14 +738,6 @@ async fn list_upcoming_score_requested_versions_and_due_pages_cover_all_rules(po
     assert_eq!(upcoming[0].episode_id, Some(ep1));
     assert_eq!(upcoming[1].episode_id, None);
     assert_eq!(upcoming[1].episode_number, 2);
-
-    // Score anime: ongoing + recently finished
-    let score_ids = list_score_anime(&pool, 90, 10, None)
-        .await
-        .expect("list_score_anime");
-    assert_eq!(score_ids.len(), 2);
-    assert!(score_ids.contains(&ongoing_id));
-    assert!(score_ids.contains(&finished_recent_id));
 
     // Requested merges
     let requested = list_requested_merges(&pool, EntityType::Anime, 10)
@@ -779,18 +814,6 @@ async fn list_upcoming_score_requested_versions_and_due_pages_cover_all_rules(po
         list_upcoming_episodes(&pool, -1)
             .await
             .expect_err("neg window")
-            .is_invalid_argument()
-    );
-    assert!(
-        list_score_anime(&pool, -1, 10, None)
-            .await
-            .expect_err("neg lookback")
-            .is_invalid_argument()
-    );
-    assert!(
-        list_score_anime(&pool, 90, 0, None)
-            .await
-            .expect_err("zero page_size")
             .is_invalid_argument()
     );
     assert!(
@@ -1152,7 +1175,7 @@ async fn list_upcoming_episodes_broadcast_branch_follows_merged_air_dates(pool: 
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn list_due_episodes_older_merge_version_returns_episode_of_finished_work(pool: PgPool) {
+async fn list_due_entities_older_merge_version_returns_episode_of_finished_work(pool: PgPool) {
     let finished_work = insert_unmerged_anime(&pool).await;
     merge_test_anime(&pool, finished_work, "FINISHED").await;
     sqlx::query("UPDATE anime SET year = 1990 WHERE id = $1")
@@ -1173,14 +1196,14 @@ async fn list_due_episodes_older_merge_version_returns_episode_of_finished_work(
     .await
     .expect("set merge versions");
 
-    let due_episodes = list_due_episodes(
+    let due_episodes = list_due_entities(
         &pool,
+        EntityType::Episode,
         &DueEntitiesQuery {
             due_before: Utc::now(),
-            older_after_years: 10,
+            on_demand_refresh_age_years: 10,
             page_size: 10,
-            after_next_refresh_at: None,
-            after_id: None,
+            previous_page_cursor: None,
             merge_version: 2,
         },
     )
@@ -1192,43 +1215,6 @@ async fn list_due_episodes_older_merge_version_returns_episode_of_finished_work(
         .collect();
     assert_eq!(due_episode_ids, vec![stale_episode]);
     assert!(!due_episode_ids.contains(&current_episode));
-}
-
-#[sqlx::test(migrations = "./migrations")]
-async fn list_score_anime_skips_unmerged_and_undated_works_and_pages_by_id(pool: PgPool) {
-    let now = read_transaction_now(&pool).await;
-    let mut visible_ids = Vec::new();
-    for _ in 0..3 {
-        let anime_id = insert_unmerged_anime(&pool).await;
-        merge_test_anime(&pool, anime_id, "ONGOING").await;
-        visible_ids.push(anime_id);
-    }
-    let unmerged_id = insert_unmerged_anime(&pool).await;
-    sqlx::query("UPDATE anime SET status = 'ONGOING' WHERE id = $1")
-        .bind(unmerged_id)
-        .execute(&pool)
-        .await
-        .expect("set unmerged status");
-    let undated_id = insert_unmerged_anime(&pool).await;
-    merge_test_anime(&pool, undated_id, "FINISHED").await;
-    let deleted_id = insert_unmerged_anime(&pool).await;
-    merge_test_anime(&pool, deleted_id, "ONGOING").await;
-    sqlx::query("UPDATE anime SET deleted_at = $2 WHERE id = $1")
-        .bind(deleted_id)
-        .bind(now)
-        .execute(&pool)
-        .await
-        .expect("delete work");
-    visible_ids.sort();
-
-    let first_page = list_score_anime(&pool, 90, 2, None)
-        .await
-        .expect("first page");
-    let second_page = list_score_anime(&pool, 90, 2, first_page.last().copied())
-        .await
-        .expect("second page");
-    assert_eq!(first_page, visible_ids[..2]);
-    assert_eq!(second_page, visible_ids[2..]);
 }
 
 #[sqlx::test(migrations = "./migrations")]

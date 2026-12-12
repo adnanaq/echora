@@ -108,7 +108,7 @@ message MergeAnimeResponse {
 message MergeEpisodeRequest {
   string episode_id = 1;
   string anime_id = 2;
-  repeated shared_proto.v1.StoredPage pages = 3;
+  repeated shared_proto.v1.StoredPage source_pages = 3;
   repeated shared_proto.v1.FieldCorrection corrections = 4;
   repeated shared_proto.v1.EpisodeListEntry list_entries = 5;
   // Number the work's episode list assigned; the merged episode keeps it.
@@ -124,7 +124,7 @@ message MergeEpisodeResponse {
 // Request to merge one character from its stored pages and corrections.
 message MergeCharacterRequest {
   string character_id = 1;
-  repeated shared_proto.v1.StoredPage pages = 2;
+  repeated shared_proto.v1.StoredPage source_pages = 2;
   repeated shared_proto.v1.FieldCorrection corrections = 3;
 }
 

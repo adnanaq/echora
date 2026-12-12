@@ -9,8 +9,8 @@ mod support;
 
 use echora_domain::{EntityType, PageKey, Provider};
 use postgres_db::{
-    AnimeTitleInput, EPISODE_HASH_FORMAT, EpisodeCharacterInput, EpisodeListEntryInput,
-    EpisodeReferenceInput, EpisodeStreamingInput, EpisodeTitleInput, PageSource, SaveEpisodeInput,
+    AnimeTitleInput, EPISODE_HASH_FORMAT, EpisodeCharacterInput, EpisodeListEntry,
+    EpisodeReference, EpisodeStreamingInput, EpisodeTitleInput, PageSource, SaveEpisodeInput,
     delete_episode, load_anime, load_episode, mark_episode_aired, save_anime, save_episode,
 };
 use sqlx::PgPool;
@@ -20,8 +20,8 @@ use uuid::Uuid;
 
 use crate::support::{build_anime_save, insert_unmerged_anime};
 
-fn build_episode_reference(episode_id: Uuid, episode_number: i32) -> EpisodeReferenceInput {
-    EpisodeReferenceInput {
+fn build_episode_reference(episode_id: Uuid, episode_number: i32) -> EpisodeReference {
+    EpisodeReference {
         episode_id,
         episode_number,
         title: format!("Placeholder episode {episode_number}"),
@@ -62,7 +62,7 @@ fn build_episode_save(
 
 async fn create_listed_episode(
     pool: &PgPool,
-    episode_reference: EpisodeReferenceInput,
+    episode_reference: EpisodeReference,
 ) -> Result<Uuid, postgres_db::Error> {
     let anime_id = insert_unmerged_anime(pool).await;
     let episode_id = episode_reference.episode_id;
@@ -150,7 +150,7 @@ async fn load_episode_never_fetched_page_returns_no_pages(pool: PgPool) {
         .await
         .expect("load the new episode");
 
-    assert_eq!(loaded_episode.pages, Vec::new());
+    assert_eq!(loaded_episode.source_pages, Vec::new());
     assert_eq!(
         count_episode_rows(&pool, "episode_source", episode_id).await,
         1
@@ -483,7 +483,7 @@ async fn save_anime_and_save_episode_sharing_new_language_at_once_both_succeed(p
         .unwrap_or_else(|error| panic!("attempt {attempt}: first work save: {error}"));
 
         let mut changed_reference = build_episode_reference(episode_id, 1);
-        changed_reference.list_entries = vec![EpisodeListEntryInput {
+        changed_reference.list_entries = vec![EpisodeListEntry {
             provider: Provider::Mal,
             title: Some(format!("Listed title {attempt}")),
             aired_at: None,

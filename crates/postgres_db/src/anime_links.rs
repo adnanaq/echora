@@ -68,6 +68,17 @@ pub struct PageMoveInput {
     pub is_partial_source: bool,
 }
 
+/// The work to soft-delete, passed to [`delete_anime`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeleteAnimeInput {
+    /// The work to soft-delete.
+    pub anime_id: Uuid,
+    /// The version the caller read; a different stored version is a conflict.
+    pub expected_version: i64,
+    /// The work this one was merged into, or `None` when it was not merged.
+    pub merged_into_anime_id: Option<Uuid>,
+}
+
 /// Result returned by [`delete_anime`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeleteAnimeOutcome {
@@ -552,13 +563,18 @@ pub async fn relink_pages(
 /// ```no_run
 /// # use sqlx::PgPool;
 /// # use uuid::Uuid;
-/// # use postgres_db::{DeleteAnimeOutcome, delete_anime};
+/// # use postgres_db::{DeleteAnimeInput, DeleteAnimeOutcome, delete_anime};
 /// # async fn example(pool: &PgPool, removed_id: Uuid, survivor_id: Uuid) -> Result<(), postgres_db::Error> {
-/// let first_delete = delete_anime(pool, removed_id, 1, Some(survivor_id), None).await?;
+/// let input = DeleteAnimeInput {
+///     anime_id: removed_id,
+///     expected_version: 1,
+///     merged_into_anime_id: Some(survivor_id),
+/// };
+/// let first_delete = delete_anime(pool, &input, None).await?;
 /// assert_eq!(first_delete, DeleteAnimeOutcome { has_changed: true, version: 2 });
 ///
 /// // Retrying the exact same delete is an idempotent no-op.
-/// let retried_delete = delete_anime(pool, removed_id, 1, Some(survivor_id), None).await?;
+/// let retried_delete = delete_anime(pool, &input, None).await?;
 /// assert_eq!(retried_delete, DeleteAnimeOutcome { has_changed: false, version: 2 });
 /// # Ok(())
 /// # }
@@ -573,11 +589,14 @@ pub async fn relink_pages(
 /// different `merged_into_anime_id`; or a database error when any query fails.
 pub async fn delete_anime(
     pool: &PgPool,
-    anime_id: Uuid,
-    expected_version: i64,
-    merged_into_anime_id: Option<Uuid>,
+    input: &DeleteAnimeInput,
     traceparent: Option<&str>,
 ) -> Result<DeleteAnimeOutcome, Error> {
+    let DeleteAnimeInput {
+        anime_id,
+        expected_version,
+        merged_into_anime_id,
+    } = *input;
     if merged_into_anime_id == Some(anime_id) {
         return Err(Error::invalid_argument(format!(
             "anime {anime_id} cannot be merged into itself"

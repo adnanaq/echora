@@ -17,7 +17,7 @@ mod definitions {
 
     use crate::ports::{MergeAttemptOutcome, PortError, UpdateServicePorts};
     use crate::refresh_types::{
-        ListEntityPagesInput, ListEntityPagesOutput, MergeEntityOutput, RecordRefreshInput,
+        LoadRefreshStateInput, LoadRefreshStateOutput, MergeEntityOutput, RecordRefreshInput,
         RefreshPageInput, RefreshPageOutput, RefreshSettings, StartEntityWorkflowsInput,
     };
 
@@ -200,28 +200,29 @@ mod definitions {
 
     #[activities]
     impl UpdateServiceActivities {
-        /// Lists an entity's linked pages, stored `merge_version`, and worker refresh settings.
+        /// Loads where a refresh starts, with the worker's refresh settings.
+        ///
+        /// The refresh state holds the entity's linked pages and stored `merge_version`.
         ///
         /// # Errors
         ///
         /// Returns a non-retryable [`ActivityError`] on invalid arguments or missing entities,
         /// or a retryable [`ActivityError`] on transient transport/server failures.
         #[activity]
-        pub async fn list_pages(
+        pub async fn load_refresh_state(
             self: Arc<Self>,
             _ctx: ActivityContext,
-            input: ListEntityPagesInput,
-        ) -> Result<ListEntityPagesOutput, ActivityError> {
-            let entity_pages = self
+            input: LoadRefreshStateInput,
+        ) -> Result<LoadRefreshStateOutput, ActivityError> {
+            let refresh_state = self
                 .deps
                 .ports
                 .catalogue()
-                .list_entity_pages(input.entity_type, input.entity_id)
+                .load_refresh_state(input.entity_type, input.entity_id)
                 .await
                 .map_err(PortError::into_activity_error)?;
-            Ok(ListEntityPagesOutput {
-                pages: entity_pages.pages,
-                entity_merge_version: entity_pages.entity_merge_version,
+            Ok(LoadRefreshStateOutput {
+                refresh_state,
                 refresh_settings: self.deps.settings,
             })
         }

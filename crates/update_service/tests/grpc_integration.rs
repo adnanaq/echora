@@ -20,11 +20,11 @@ use futures::future::BoxFuture;
 use support::{MockCatalogueState, start_configurable_mock_grpc_server};
 use temporal_workflows::testing::start_local_environment;
 use temporal_workflows::{
-    CatalogueDataPort, CharacterFetchTarget, DEFAULT_ANIDB_DAILY_BUDGET, EntityPages,
-    FetchRequestedUpdate, MergeAttemptOutcome, MergeEntityOutput, PortError,
-    RefreshCharacterWorkflow, RefreshEpisodeWorkflow, RefreshOutcome, RefreshPageOutput,
-    RefreshSettings, RefreshTrigger, StartEntityWorkflowsInput, UpdateServicePorts,
-    UpdateServiceWorkerConfig, WorkerQueueSpec, WorkflowStarterPort, WriteSynopsisWorkflow,
+    CatalogueDataPort, CharacterFetchTarget, DEFAULT_ANIDB_DAILY_BUDGET, FetchRequestedUpdate,
+    MergeAttemptOutcome, MergeEntityOutput, PortError, RefreshCharacterWorkflow,
+    RefreshEpisodeWorkflow, RefreshOutcome, RefreshPageOutput, RefreshSettings, RefreshState,
+    RefreshTrigger, StartEntityWorkflowsInput, UpdateServicePorts, UpdateServiceWorkerConfig,
+    WorkerQueueSpec, WorkflowStarterPort, WriteSynopsisWorkflow,
     build_refresh_character_workflow_id, build_refresh_episode_workflow_id,
     build_update_service_worker_options, build_write_synopsis_workflow_id,
 };
@@ -154,15 +154,15 @@ async fn grpc_catalogue_adapter_covers_happy_blocked_transient_aborted_and_page_
         (EntityType::Episode, episode_id),
         (EntityType::Character, character_id),
     ] {
-        let listed = adapter.list_entity_pages(entity_type, entity_id).await?;
+        let listed = adapter.load_refresh_state(entity_type, entity_id).await?;
         assert_eq!(listed.pages.len(), 3);
-        assert_eq!(listed.entity_merge_version, Some(3));
+        assert_eq!(listed.merge_version, Some(3));
     }
     assert!(format!("{adapter:?}").contains("GrpcCatalogueAdapter"));
 
     state.lock().expect("lock").invalid_page_provider = true;
     let invalid_err = adapter
-        .list_entity_pages(EntityType::Anime, anime_id)
+        .load_refresh_state(EntityType::Anime, anime_id)
         .await
         .expect_err("unknown provider must fail non-retryably");
     assert!(invalid_err.is_non_retryable());
@@ -170,7 +170,7 @@ async fn grpc_catalogue_adapter_covers_happy_blocked_transient_aborted_and_page_
 
     state.lock().expect("lock").invalid_page_entity_type = true;
     let bad_entity_err = adapter
-        .list_entity_pages(EntityType::Anime, anime_id)
+        .load_refresh_state(EntityType::Anime, anime_id)
         .await
         .expect_err("unspecified entity_type must fail non-retryably");
     assert!(bad_entity_err.is_non_retryable());
@@ -178,7 +178,7 @@ async fn grpc_catalogue_adapter_covers_happy_blocked_transient_aborted_and_page_
 
     state.lock().expect("lock").missing_page_key = true;
     let missing_key_err = adapter
-        .list_entity_pages(EntityType::Anime, anime_id)
+        .load_refresh_state(EntityType::Anime, anime_id)
         .await
         .expect_err("missing page_key must fail non-retryably");
     assert!(missing_key_err.is_non_retryable());
@@ -347,7 +347,7 @@ async fn grpc_catalogue_adapter_covers_happy_blocked_transient_aborted_and_page_
     state.lock().expect("lock").fail_postgres_not_found = true;
     assert!(
         adapter
-            .list_entity_pages(EntityType::Anime, anime_id)
+            .load_refresh_state(EntityType::Anime, anime_id)
             .await
             .is_err()
     );
@@ -456,23 +456,23 @@ fn map_workflow_start_and_update_errors_classify_permanent_and_transient_variant
     assert!(update_inner_other.is_retryable());
 }
 
-/// Minimal `CatalogueDataPort` that pauses `list_entity_pages` until `release` is notified.
+/// Minimal `CatalogueDataPort` that pauses `load_refresh_state` until `release` is notified.
 struct HoldingCataloguePort {
     release: Arc<Notify>,
 }
 
 impl CatalogueDataPort for HoldingCataloguePort {
-    fn list_entity_pages(
+    fn load_refresh_state(
         &self,
         _entity_type: EntityType,
         _entity_id: Uuid,
-    ) -> BoxFuture<'_, Result<EntityPages, PortError>> {
+    ) -> BoxFuture<'_, Result<RefreshState, PortError>> {
         let release = self.release.clone();
         Box::pin(async move {
             release.notified().await;
-            Ok(EntityPages {
+            Ok(RefreshState {
                 pages: Vec::new(),
-                entity_merge_version: Some(1),
+                merge_version: Some(1),
             })
         })
     }

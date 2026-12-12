@@ -2,16 +2,18 @@
 //!
 //! The Update Service finds its work through these queries:
 //!
-//! - the weekly sweep pages [`list_due_anime`], [`list_due_episodes`] and
-//!   [`list_due_characters`] from a fixed cutoff, and reads [`list_requested_merges`] first;
-//! - a refresh reads [`list_entity_pages`] and ends with [`record_refresh`];
-//! - episode tracking reads [`list_upcoming_episodes`], the daily score refresh
-//!   [`list_score_anime`], and the budgeted fetcher [`list_due_pages`];
+//! - the weekly sweep pages [`list_due_entities`] for each entity type from a fixed cutoff, and
+//!   reads [`list_requested_merges`] first;
+//! - a refresh starts with [`load_refresh_state`] and ends with [`record_refresh`];
+//! - episode tracking reads [`list_upcoming_episodes`], and the budgeted fetcher
+//!   [`list_due_pages`];
 //! - the vector service's comparison job pages [`list_entity_versions`].
 //!
-//! The due queries, [`list_entity_pages`] and [`list_requested_merges`] read the tables, since an
-//! entity that was never merged is due. The other reads go through the `*_visible` views, which
-//! hold only merged, undeleted rows.
+//! The due queries, [`load_refresh_state`] and [`list_requested_merges`] read the tables, since
+//! an entity that was never merged is due. The other reads go through the `*_visible` views,
+//! which hold only merged, undeleted rows.
+//!
+//! Every paged list takes a `page_size` from 1 to [`MAX_PAGE_SIZE`].
 
 use chrono::{DateTime, Duration, Utc};
 use echora_domain::{EntityType, PageKey, Provider};
@@ -44,9 +46,9 @@ pub enum RefreshOutcome {
     Failed,
 }
 
-/// Linked provider pages and stored merge version of an entity.
+/// Where a refresh of an entity starts: its linked pages and stored merge version.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EntityPagesRecord {
+pub struct RefreshStateRecord {
     /// Linked provider pages with their last fetch state.
     pub pages: Vec<EntityPageRecord>,
     /// Merge code version that last saved the entity, or `None` when never merged.
@@ -70,18 +72,27 @@ pub struct EntityPageRecord {
     pub fetch_failures: i32,
 }
 
-/// Largest `older_after_years` a due query accepts.
+/// Largest `on_demand_refresh_age_years` a due query accepts.
 ///
 /// No anime first aired more than a thousand years ago, so a larger value means the same as
-/// this one. Bounding it keeps `extract(year FROM now())::int - older_after_years` inside
-/// PostgreSQL's integer range, so a caller's mistake is refused rather than failing the query.
-pub const MAX_OLDER_AFTER_YEARS: i32 = 1_000;
+/// this one. Bounding it keeps `extract(year FROM now())::int - on_demand_refresh_age_years`
+/// inside PostgreSQL's integer range, so a caller's mistake is refused rather than failing the
+/// query.
+pub const MAX_ON_DEMAND_REFRESH_AGE_YEARS: i32 = 1_000;
 
-/// Largest day window `ListUpcomingEpisodes` and `ListScoreAnime` accept.
+/// Largest day window `ListUpcomingEpisodes` accepts.
 ///
-/// A window of a hundred years covers every schedule and lookback the services use. Bounding
-/// it keeps `make_interval(days => ...)` added to `now()` inside PostgreSQL's timestamp range.
+/// A window of a hundred years covers every schedule the services use. Bounding it keeps
+/// `make_interval(days => ...)` added to `now()` inside PostgreSQL's timestamp range.
 pub const MAX_WINDOW_DAYS: i32 = 36_500;
+
+/// Largest `page_size` a paged list accepts, and the largest `limit` of requested merges.
+///
+/// Each call stays small however large the catalogue grows, so one request never makes
+/// PostgreSQL and the service build the whole result at once. A thousand rows is above any
+/// page the sweep, the vector comparison job or the budgeted fetcher asks for; the sweep keeps
+/// at most `MAX_PENDING_BULK_REFRESHES` (500) refreshes pending between its pages.
+pub const MAX_PAGE_SIZE: i32 = 1_000;
 
 /// Parameters of one page of a due query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,15 +100,22 @@ pub struct DueEntitiesQuery {
     /// The sweep's fixed cutoff, compared with `next_refresh_at`.
     pub due_before: DateTime<Utc>,
     /// Entities first aired more than this many years ago refresh only when opened.
-    pub older_after_years: i32,
-    /// Most rows to return.
+    pub on_demand_refresh_age_years: i32,
+    /// Most rows to return, from 1 to [`MAX_PAGE_SIZE`].
     pub page_size: i32,
-    /// Keyset cursor: `next_refresh_at` of the previous page's last row.
-    pub after_next_refresh_at: Option<DateTime<Utc>>,
-    /// Keyset cursor: ID of the previous page's last row.
-    pub after_id: Option<Uuid>,
+    /// The previous page's last row, or `None` for the first page.
+    pub previous_page_cursor: Option<DueCursor>,
     /// The current merge code version; entities merged by older code are always due.
     pub merge_version: i32,
+}
+
+/// The last row of a due page, where the next page starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DueCursor {
+    /// The row's `next_refresh_at`, or `None` when it was due now.
+    pub next_refresh_at: Option<DateTime<Utc>>,
+    /// The row's entity ID.
+    pub entity_id: Uuid,
 }
 
 /// A due entity and its keyset cursor value.
@@ -131,7 +149,7 @@ pub struct EntityVersionRecord {
     pub version: i64,
 }
 
-/// A budgeted provider's due page and the work it is merged into.
+/// A provider's due source page and the work it is merged into.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DuePageRecord {
     /// The page's provider, entity type and address.
@@ -140,9 +158,11 @@ pub struct DuePageRecord {
     pub anime_id: Uuid,
 }
 
-/// Lists an entity's linked provider pages, fetch state, and stored merge version.
+/// Loads where a refresh of an entity starts: its linked pages and stored merge version.
 ///
-/// Reads the link tables, not the visible views, so an entity that was never merged can be
+/// The pages come with their last fetch state, which decides what the refresh fetches, and an
+/// older merge version makes the refresh merge even when nothing is fetched. Reads the link
+/// tables, not the visible views, so an entity that was never merged can be
 /// refreshed. The entity check and the page rows come from one read-only snapshot, so an
 /// entity deleted between them is not reported as present with no pages. A work lists its
 /// source pages first, then its partial-source pages; episodes and characters have source
@@ -153,13 +173,13 @@ pub struct DuePageRecord {
 /// ```no_run
 /// # use uuid::Uuid;
 /// # async fn example(pool: &sqlx::PgPool, anime_id: Uuid) -> Result<(), postgres_db::Error> {
-/// let entity_pages =
-///     postgres_db::list_entity_pages(pool, echora_domain::EntityType::Anime, anime_id).await?;
-/// let due_pages = entity_pages
+/// let refresh_state =
+///     postgres_db::load_refresh_state(pool, echora_domain::EntityType::Anime, anime_id).await?;
+/// let due_pages = refresh_state
 ///     .pages
 ///     .iter()
 ///     .filter(|page| !page.is_partial_source && !page.is_dead);
-/// assert!(due_pages.count() <= entity_pages.pages.len());
+/// assert!(due_pages.count() <= refresh_state.pages.len());
 /// # Ok(())
 /// # }
 /// ```
@@ -169,11 +189,11 @@ pub struct DuePageRecord {
 /// Returns [`Error::not_found`] when the entity does not exist or is deleted, an
 /// invalid-argument error when a stored page key no longer passes validation, or a database
 /// error when a query fails.
-pub async fn list_entity_pages(
+pub async fn load_refresh_state(
     pool: &PgPool,
     entity_type: EntityType,
     entity_id: Uuid,
-) -> Result<EntityPagesRecord, Error> {
+) -> Result<RefreshStateRecord, Error> {
     let mut tx = begin_read_snapshot(pool).await?;
     let entity_row = sqlx::query!(
         r#"
@@ -237,7 +257,7 @@ pub async fn list_entity_pages(
             Ok(page_key) => page_key,
             Err(err) => {
                 tracing::event!(
-                    name: "postgres_db.list_entity_pages.invalid_page_key",
+                    name: "postgres_db.load_refresh_state.invalid_page_key",
                     tracing::Level::WARN,
                     entity.id = %entity_id,
                     provider = %page_row.provider.as_str(),
@@ -257,7 +277,7 @@ pub async fn list_entity_pages(
         });
     }
 
-    Ok(EntityPagesRecord {
+    Ok(RefreshStateRecord {
         pages,
         merge_version: entity_row.merge_version,
     })
@@ -502,46 +522,69 @@ async fn record_failed_refresh(
     Ok(update_outcome.rows_affected())
 }
 
+/// Refuses a `page_size` (or `limit`) named `field_name` outside 1 to [`MAX_PAGE_SIZE`].
+fn validate_page_size(field_name: &str, page_size: i32) -> Result<(), Error> {
+    if (1..=MAX_PAGE_SIZE).contains(&page_size) {
+        Ok(())
+    } else {
+        Err(Error::invalid_argument(format!(
+            "{field_name} must be between 1 and {MAX_PAGE_SIZE}"
+        )))
+    }
+}
+
 /// Checks the parameters every due query shares.
 fn validate_due_query(query: &DueEntitiesQuery) -> Result<(), Error> {
-    if query.page_size <= 0 {
-        return Err(Error::invalid_argument("page_size must be positive"));
-    }
-    if !(0..=MAX_OLDER_AFTER_YEARS).contains(&query.older_after_years) {
+    validate_page_size("page_size", query.page_size)?;
+    if !(0..=MAX_ON_DEMAND_REFRESH_AGE_YEARS).contains(&query.on_demand_refresh_age_years) {
         return Err(Error::invalid_argument(format!(
-            "older_after_years must be between 0 and {MAX_OLDER_AFTER_YEARS}"
+            "on_demand_refresh_age_years must be between 0 and {MAX_ON_DEMAND_REFRESH_AGE_YEARS}"
         )));
     }
     Ok(())
 }
 
-/// Lists works due for refresh, paged by `(next_refresh_at, id)` from a fixed cutoff.
+/// Lists one entity type's entities due for refresh, paged by `(next_refresh_at, id)`.
 ///
-/// A work is due when its `next_refresh_at` is before `due_before` and it is not older than
-/// `older_after_years`, or when older merge code merged it, whatever its age. A work that was
-/// never merged has no `next_refresh_at` and comes first. Deleted works are left out.
+/// Each type has its own rule for what is due, and every type pages from the fixed cutoff
+/// `due_before`. An entity with no `next_refresh_at` is due now, sorts first, and is passed on as
+/// a cursor with no time. Deleted entities are left out, and any entity merged by merge code
+/// older than `merge_version` is due whatever its age, status or `next_refresh_at`.
+///
+/// - **Works** are due when their `next_refresh_at` is before `due_before` and they are not
+///   older than `on_demand_refresh_age_years`.
+/// - **Episodes** are due the same way, and only those of ongoing and upcoming works. An episode
+///   is older when its work is. Those of finished works refresh when opened or when their work's
+///   save changes them.
+/// - **Characters** are due through a work the sweep refreshes itself, found through their
+///   `character_animeography` pages: an undeleted work that is ongoing or upcoming and not
+///   older. A character with no such work is left out.
 ///
 /// # Examples
 ///
 /// ```no_run
 /// # use chrono::Utc;
 /// # async fn example(pool: &sqlx::PgPool) -> Result<(), postgres_db::Error> {
-/// let query = postgres_db::DueEntitiesQuery {
+/// use echora_domain::EntityType;
+/// use postgres_db::{DueCursor, DueEntitiesQuery, list_due_entities};
+///
+/// let query = DueEntitiesQuery {
 ///     due_before: Utc::now(),
-///     older_after_years: 30,
+///     on_demand_refresh_age_years: 30,
 ///     page_size: 100,
-///     after_next_refresh_at: None,
-///     after_id: None,
+///     previous_page_cursor: None,
 ///     merge_version: 1,
 /// };
-/// let first_page = postgres_db::list_due_anime(pool, &query).await?;
+/// let first_page = list_due_entities(pool, EntityType::Anime, &query).await?;
 /// if let Some(last_row) = first_page.last() {
-///     let next_query = postgres_db::DueEntitiesQuery {
-///         after_next_refresh_at: last_row.next_refresh_at,
-///         after_id: Some(last_row.entity_id),
+///     let next_query = DueEntitiesQuery {
+///         previous_page_cursor: Some(DueCursor {
+///             next_refresh_at: last_row.next_refresh_at,
+///             entity_id: last_row.entity_id,
+///         }),
 ///         ..query
 ///     };
-///     let next_page = postgres_db::list_due_anime(pool, &next_query).await?;
+///     let next_page = list_due_entities(pool, EntityType::Anime, &next_query).await?;
 ///     assert!(next_page.iter().all(|row| row.entity_id != last_row.entity_id));
 /// }
 /// # Ok(())
@@ -550,13 +593,27 @@ fn validate_due_query(query: &DueEntitiesQuery) -> Result<(), Error> {
 ///
 /// # Errors
 ///
-/// Returns an invalid-argument error when `page_size` is not positive or `older_after_years`
-/// is negative or above [`MAX_OLDER_AFTER_YEARS`], or a database error when the query fails.
-pub async fn list_due_anime(
+/// Returns an invalid-argument error when `page_size` is outside 1 to [`MAX_PAGE_SIZE`] or
+/// `on_demand_refresh_age_years` is outside 0 to [`MAX_ON_DEMAND_REFRESH_AGE_YEARS`], or a
+/// database error when the query fails.
+pub async fn list_due_entities(
     pool: &PgPool,
+    entity_type: EntityType,
     query: &DueEntitiesQuery,
 ) -> Result<Vec<DueEntityRecord>, Error> {
     validate_due_query(query)?;
+    match entity_type {
+        EntityType::Anime => list_due_anime(pool, query).await,
+        EntityType::Episode => list_due_episodes(pool, query).await,
+        EntityType::Character => list_due_characters(pool, query).await,
+    }
+}
+
+/// Lists due works; see [`list_due_entities`] for the rule.
+async fn list_due_anime(
+    pool: &PgPool,
+    query: &DueEntitiesQuery,
+) -> Result<Vec<DueEntityRecord>, Error> {
     let due_records = sqlx::query_as!(
         DueEntityRecord,
         r#"
@@ -574,9 +631,9 @@ pub async fn list_due_anime(
         LIMIT $5
         "#,
         query.due_before,
-        query.older_after_years,
-        query.after_next_refresh_at,
-        query.after_id,
+        query.on_demand_refresh_age_years,
+        query.previous_page_cursor.and_then(|cursor| cursor.next_refresh_at),
+        query.previous_page_cursor.map(|cursor| cursor.entity_id),
         i64::from(query.page_size),
         query.merge_version
     )
@@ -585,39 +642,11 @@ pub async fn list_due_anime(
     Ok(due_records)
 }
 
-/// Lists due episodes of ongoing and upcoming works, paged like [`list_due_anime`].
-///
-/// An episode is older when its work is. Episodes of finished works are left out; they refresh
-/// when opened or when their work's save changes them, unless older merge code merged them.
-///
-/// # Examples
-///
-/// ```no_run
-/// # use chrono::Utc;
-/// # async fn example(pool: &sqlx::PgPool) -> Result<(), postgres_db::Error> {
-/// let query = postgres_db::DueEntitiesQuery {
-///     due_before: Utc::now(),
-///     older_after_years: 30,
-///     page_size: 100,
-///     after_next_refresh_at: None,
-///     after_id: None,
-///     merge_version: 1,
-/// };
-/// let due_episodes = postgres_db::list_due_episodes(pool, &query).await?;
-/// assert!(due_episodes.len() <= 100);
-/// # Ok(())
-/// # }
-/// ```
-///
-/// # Errors
-///
-/// Returns an invalid-argument error when `page_size` is not positive or `older_after_years`
-/// is negative or above [`MAX_OLDER_AFTER_YEARS`], or a database error when the query fails.
-pub async fn list_due_episodes(
+/// Lists due episodes; see [`list_due_entities`] for the rule.
+async fn list_due_episodes(
     pool: &PgPool,
     query: &DueEntitiesQuery,
 ) -> Result<Vec<DueEntityRecord>, Error> {
-    validate_due_query(query)?;
     let due_records = sqlx::query_as!(
         DueEntityRecord,
         r#"
@@ -638,9 +667,9 @@ pub async fn list_due_episodes(
         LIMIT $5
         "#,
         query.due_before,
-        query.older_after_years,
-        query.after_next_refresh_at,
-        query.after_id,
+        query.on_demand_refresh_age_years,
+        query.previous_page_cursor.and_then(|cursor| cursor.next_refresh_at),
+        query.previous_page_cursor.map(|cursor| cursor.entity_id),
         i64::from(query.page_size),
         query.merge_version
     )
@@ -649,42 +678,11 @@ pub async fn list_due_episodes(
     Ok(due_records)
 }
 
-/// Lists due characters of ongoing and upcoming works, paged like [`list_due_anime`].
-///
-/// A character's works are found through its `character_animeography` pages. A character is
-/// due through a work that the sweep refreshes itself: an undeleted work that is ongoing or
-/// upcoming and not older. A character whose ongoing works are all older is left out, as those
-/// works are, whatever its finished works' age. Unless older merge code merged it, a character
-/// with no such work is left out.
-///
-/// # Examples
-///
-/// ```no_run
-/// # use chrono::Utc;
-/// # async fn example(pool: &sqlx::PgPool) -> Result<(), postgres_db::Error> {
-/// let query = postgres_db::DueEntitiesQuery {
-///     due_before: Utc::now(),
-///     older_after_years: 30,
-///     page_size: 100,
-///     after_next_refresh_at: None,
-///     after_id: None,
-///     merge_version: 1,
-/// };
-/// let due_characters = postgres_db::list_due_characters(pool, &query).await?;
-/// assert!(due_characters.len() <= 100);
-/// # Ok(())
-/// # }
-/// ```
-///
-/// # Errors
-///
-/// Returns an invalid-argument error when `page_size` is not positive or `older_after_years`
-/// is negative or above [`MAX_OLDER_AFTER_YEARS`], or a database error when the query fails.
-pub async fn list_due_characters(
+/// Lists due characters; see [`list_due_entities`] for the rule.
+async fn list_due_characters(
     pool: &PgPool,
     query: &DueEntitiesQuery,
 ) -> Result<Vec<DueEntityRecord>, Error> {
-    validate_due_query(query)?;
     let due_records = sqlx::query_as!(
         DueEntityRecord,
         r#"
@@ -714,9 +712,9 @@ pub async fn list_due_characters(
         LIMIT $5
         "#,
         query.due_before,
-        query.older_after_years,
-        query.after_next_refresh_at,
-        query.after_id,
+        query.on_demand_refresh_age_years,
+        query.previous_page_cursor.and_then(|cursor| cursor.next_refresh_at),
+        query.previous_page_cursor.map(|cursor| cursor.entity_id),
         i64::from(query.page_size),
         query.merge_version
     )
@@ -805,64 +803,6 @@ pub async fn list_upcoming_episodes(
     Ok(upcoming_episodes)
 }
 
-/// Pages the works whose scores refresh daily, by ID.
-///
-/// A work qualifies when it is ongoing, or finished with an `aired_to` within `lookback_days`.
-/// A finished work without an end date is left to the weekly sweep. Only merged, undeleted
-/// works are read.
-///
-/// # Examples
-///
-/// ```no_run
-/// # async fn example(pool: &sqlx::PgPool) -> Result<(), postgres_db::Error> {
-/// let anime_ids = postgres_db::list_score_anime(pool, 90, 100, None).await?;
-/// if let Some(&last_id) = anime_ids.last() {
-///     let next_page = postgres_db::list_score_anime(pool, 90, 100, Some(last_id)).await?;
-///     assert!(next_page.iter().all(|&anime_id| anime_id > last_id));
-/// }
-/// # Ok(())
-/// # }
-/// ```
-///
-/// # Errors
-///
-/// Returns an invalid-argument error when `lookback_days` is negative or above
-/// [`MAX_WINDOW_DAYS`] or `page_size` is not positive, or a database error when the query
-/// fails.
-pub async fn list_score_anime(
-    pool: &PgPool,
-    lookback_days: i32,
-    page_size: i32,
-    after_id: Option<Uuid>,
-) -> Result<Vec<Uuid>, Error> {
-    if !(0..=MAX_WINDOW_DAYS).contains(&lookback_days) {
-        return Err(Error::invalid_argument(format!(
-            "lookback_days must be between 0 and {MAX_WINDOW_DAYS}"
-        )));
-    }
-    if page_size <= 0 {
-        return Err(Error::invalid_argument("page_size must be positive"));
-    }
-
-    let anime_ids = sqlx::query_scalar!(
-        r#"
-        SELECT id AS "id!"
-        FROM anime_visible
-        WHERE (status = 'ONGOING'
-               OR (status = 'FINISHED' AND aired_to >= now() - make_interval(days => $1)))
-          AND id > coalesce($2, '00000000-0000-0000-0000-000000000000'::uuid)
-        ORDER BY id
-        LIMIT $3
-        "#,
-        lookback_days,
-        after_id,
-        i64::from(page_size)
-    )
-    .fetch_all(pool)
-    .await?;
-    Ok(anime_ids)
-}
-
 /// Lists entities whose merge the database requested, oldest request first.
 ///
 /// Returns undeleted entities with `merge_requested_at` set, whatever their age, status or
@@ -881,16 +821,14 @@ pub async fn list_score_anime(
 ///
 /// # Errors
 ///
-/// Returns an invalid-argument error when `limit` is not positive, or a database error when
-/// the query fails.
+/// Returns an invalid-argument error when `limit` is outside 1 to [`MAX_PAGE_SIZE`], or a
+/// database error when the query fails.
 pub async fn list_requested_merges(
     pool: &PgPool,
     entity_type: EntityType,
     limit: i32,
 ) -> Result<Vec<Uuid>, Error> {
-    if limit <= 0 {
-        return Err(Error::invalid_argument("limit must be positive"));
-    }
+    validate_page_size("limit", limit)?;
     let entity_ids = sqlx::query_scalar!(
         r#"
         SELECT requested.id AS "id!"
@@ -933,17 +871,15 @@ pub async fn list_requested_merges(
 ///
 /// # Errors
 ///
-/// Returns an invalid-argument error when `page_size` is not positive, or a database error
-/// when the query fails.
+/// Returns an invalid-argument error when `page_size` is outside 1 to [`MAX_PAGE_SIZE`], or a
+/// database error when the query fails.
 pub async fn list_entity_versions(
     pool: &PgPool,
     entity_type: EntityType,
     page_size: i32,
     after_id: Option<Uuid>,
 ) -> Result<Vec<EntityVersionRecord>, Error> {
-    if page_size <= 0 {
-        return Err(Error::invalid_argument("page_size must be positive"));
-    }
+    validate_page_size("page_size", page_size)?;
     let versions = sqlx::query_as!(
         EntityVersionRecord,
         r#"
@@ -968,9 +904,10 @@ pub async fn list_entity_versions(
     Ok(versions)
 }
 
-/// Lists one budgeted provider's due source pages, never-fetched first, then oldest fetch.
+/// Lists one provider's due source pages, never-fetched first, then oldest fetch.
 ///
-/// Only source pages of undeleted works are listed, since a partial-source page is never
+/// The budgeted fetcher reads it for a provider whose daily requests are limited; the service
+/// itself does not know which providers are budgeted. Only source pages of undeleted works are listed, since a partial-source page is never
 /// merged. Dead pages are left out, and a page whose last fetch failed waits
 /// `2^fetch_failures` hours, at most a week, after the failure.
 ///
@@ -986,16 +923,14 @@ pub async fn list_entity_versions(
 ///
 /// # Errors
 ///
-/// Returns an invalid-argument error when `page_size` is not positive or a stored page key no
-/// longer passes validation, or a database error when the query fails.
+/// Returns an invalid-argument error when `page_size` is outside 1 to [`MAX_PAGE_SIZE`] or a
+/// stored page key no longer passes validation, or a database error when the query fails.
 pub async fn list_due_pages(
     pool: &PgPool,
     provider: Provider,
     page_size: i32,
 ) -> Result<Vec<DuePageRecord>, Error> {
-    if page_size <= 0 {
-        return Err(Error::invalid_argument("page_size must be positive"));
-    }
+    validate_page_size("page_size", page_size)?;
 
     let page_rows = sqlx::query!(
         r#"

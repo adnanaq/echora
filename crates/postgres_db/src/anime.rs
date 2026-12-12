@@ -27,8 +27,8 @@ use crate::episode::{
 use crate::outbox::{insert_catalogue_outbox_event, insert_outbox_row};
 use crate::provider_page::{record_page_sources, record_referenced_page_sources};
 use crate::{
-    AnimeDetailsInput, AnimeRelationsAndGraphInput, AnimeScheduleAndStatsInput,
-    EpisodeReferenceInput, Error, PageResponse, PageSource,
+    AnimeDetailsInput, AnimeRelationsAndGraphInput, AnimeScheduleAndStatsInput, EpisodeReference,
+    Error, PageResponse, PageSource,
 };
 use crate::{begin_read_snapshot, read_transaction_time};
 
@@ -95,7 +95,7 @@ pub struct LoadAnimeOutcome {
     /// Approved per-field corrections to apply after merging.
     pub corrections: Vec<FieldCorrectionRecord>,
     /// Undeleted episodes the work already lists, so the merge keeps their IDs.
-    pub known_episodes: Vec<EpisodeReferenceInput>,
+    pub known_episodes: Vec<EpisodeReference>,
 }
 
 /// Canonical work columns and merge metadata passed to [`save_anime`].
@@ -165,7 +165,7 @@ pub struct SaveAnimeInput {
     /// Relations, relation claims, source material, and companies.
     pub relations_and_graph: AnimeRelationsAndGraphInput,
     /// Episodes listed by the work's merge.
-    pub episodes: Vec<EpisodeReferenceInput>,
+    pub episodes: Vec<EpisodeReference>,
 }
 
 /// Result returned by [`save_anime`].

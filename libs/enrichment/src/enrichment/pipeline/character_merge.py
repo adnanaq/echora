@@ -369,7 +369,7 @@ def _build_character_page_sources(
         One ``PageSource`` per live linked page with a URL or title, in page order.
     """
     return build_page_sources(
-        collect_live_page_keys(request.pages),
+        collect_live_page_keys(request.source_pages),
         dict(ranked_records),
         _build_character_url,
         "name",
@@ -492,7 +492,7 @@ def merge_character_pages(request: MergeCharacterRequest) -> MergeCharacterRespo
         ``MergeCharacterResponse`` holding the merged ``Character`` message and the URL
         of each linked page.
     """
-    ranked_records = _rank_character_records(request.pages)
+    ranked_records = _rank_character_records(request.source_pages)
     page_sources = _build_character_page_sources(request, ranked_records)
     character_proto = _build_character_proto(request, ranked_records, page_sources)
     apply_field_corrections(character_proto, request.corrections)

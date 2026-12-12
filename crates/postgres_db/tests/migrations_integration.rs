@@ -1571,7 +1571,7 @@ async fn save_anime_and_link_page_persist_relations_xrefs_and_graph_edges() -> R
 async fn save_anime_and_episode_lifecycle_load_save_mark_aired_and_delete()
 -> Result<(), Box<dyn std::error::Error>> {
     use postgres_db::{
-        EpisodeCharacterInput, EpisodeListEntryInput, EpisodeReferenceInput, EpisodeStreamingInput,
+        EpisodeCharacterInput, EpisodeListEntry, EpisodeReference, EpisodeStreamingInput,
         EpisodeTitleInput, SaveEpisodeInput, delete_episode, load_episode, mark_episode_aired,
         save_episode,
     };
@@ -1627,7 +1627,7 @@ async fn save_anime_and_episode_lifecycle_load_save_mark_aired_and_delete()
         details: AnimeDetailsInput::default(),
         schedule_and_stats: AnimeScheduleAndStatsInput::default(),
         relations_and_graph: AnimeRelationsAndGraphInput::default(),
-        episodes: vec![EpisodeReferenceInput {
+        episodes: vec![EpisodeReference {
             episode_id,
             episode_number: 1,
             title: "Herr Dr. Tenma".to_owned(),
@@ -1636,7 +1636,7 @@ async fn save_anime_and_episode_lifecycle_load_save_mark_aired_and_delete()
                 source: None,
                 title: None,
             }],
-            list_entries: vec![EpisodeListEntryInput {
+            list_entries: vec![EpisodeListEntry {
                 provider: Provider::Mal,
                 title: Some("Herr Dr. Tenma".to_owned()),
                 aired_at: Some(initial_aired_at),
@@ -1668,7 +1668,7 @@ async fn save_anime_and_episode_lifecycle_load_save_mark_aired_and_delete()
     let second_anime_save = SaveAnimeInput {
         expected_version: 2,
         merged_record_hash: "ep-work-v2".to_owned(),
-        episodes: vec![EpisodeReferenceInput {
+        episodes: vec![EpisodeReference {
             episode_id,
             episode_number: 1,
             title: "Herr Dr. Tenma".to_owned(),
@@ -1677,7 +1677,7 @@ async fn save_anime_and_episode_lifecycle_load_save_mark_aired_and_delete()
                 source: None,
                 title: None,
             }],
-            list_entries: vec![EpisodeListEntryInput {
+            list_entries: vec![EpisodeListEntry {
                 provider: Provider::Mal,
                 title: Some("Herr Dr. Tenma (Revised)".to_owned()),
                 aired_at: Some(initial_aired_at),
@@ -1719,7 +1719,7 @@ async fn save_anime_and_episode_lifecycle_load_save_mark_aired_and_delete()
     let loaded_episode = load_episode(&pool, episode_id).await?;
     assert_eq!(loaded_episode.version, 3);
     assert_eq!(loaded_episode.anime_id, anime_id);
-    assert_eq!(loaded_episode.pages.len(), 1);
+    assert_eq!(loaded_episode.source_pages.len(), 1);
     assert_eq!(loaded_episode.list_entries.len(), 1);
     assert_eq!(
         loaded_episode.list_entries[0].title.as_deref(),
@@ -1891,7 +1891,7 @@ async fn save_anime_and_episode_lifecycle_load_save_mark_aired_and_delete()
 async fn sync_anime_episodes_validates_page_ownership_replacement_and_timestamp_precision()
 -> Result<(), Box<dyn std::error::Error>> {
     use chrono::Timelike as _;
-    use postgres_db::{EpisodeListEntryInput, EpisodeReferenceInput};
+    use postgres_db::{EpisodeListEntry, EpisodeReference};
 
     let Ok(database_url) = env::var("DATABASE_URL") else {
         return Ok(());
@@ -1945,7 +1945,7 @@ async fn sync_anime_episodes_validates_page_ownership_replacement_and_timestamp_
         details: AnimeDetailsInput::default(),
         schedule_and_stats: AnimeScheduleAndStatsInput::default(),
         relations_and_graph: AnimeRelationsAndGraphInput::default(),
-        episodes: vec![EpisodeReferenceInput {
+        episodes: vec![EpisodeReference {
             episode_id: first_episode_id,
             episode_number: 1,
             title: "Ep 1".to_owned(),
@@ -1954,7 +1954,7 @@ async fn sync_anime_episodes_validates_page_ownership_replacement_and_timestamp_
                 source: None,
                 title: None,
             }],
-            list_entries: vec![EpisodeListEntryInput {
+            list_entries: vec![EpisodeListEntry {
                 provider: Provider::Mal,
                 title: Some("Ep 1".to_owned()),
                 aired_at: aired_with_nanos,
@@ -1969,7 +1969,7 @@ async fn sync_anime_episodes_validates_page_ownership_replacement_and_timestamp_
     let replace_page_save = SaveAnimeInput {
         expected_version: 2,
         merged_record_hash: "prec-v2".to_owned(),
-        episodes: vec![EpisodeReferenceInput {
+        episodes: vec![EpisodeReference {
             episode_id: first_episode_id,
             episode_number: 1,
             title: "Ep 1".to_owned(),
@@ -1978,7 +1978,7 @@ async fn sync_anime_episodes_validates_page_ownership_replacement_and_timestamp_
                 source: None,
                 title: None,
             }],
-            list_entries: vec![EpisodeListEntryInput {
+            list_entries: vec![EpisodeListEntry {
                 provider: Provider::Mal,
                 title: Some("Ep 1".to_owned()),
                 aired_at: aired_with_nanos,
@@ -2004,7 +2004,7 @@ async fn sync_anime_episodes_validates_page_ownership_replacement_and_timestamp_
     let conflict_save = SaveAnimeInput {
         expected_version: 3,
         merged_record_hash: "prec-v3".to_owned(),
-        episodes: vec![EpisodeReferenceInput {
+        episodes: vec![EpisodeReference {
             episode_id: second_episode_id,
             episode_number: 2,
             title: "Ep 2".to_owned(),

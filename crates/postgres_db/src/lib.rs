@@ -27,8 +27,8 @@ pub use anime::{
 pub use anime_details::{AnimeDetailsInput, AnimeImageInput, AnimeThemeInput, AnimeTitleInput};
 #[doc(inline)]
 pub use anime_links::{
-    DeleteAnimeOutcome, NewAnimeInput, PageMoveInput, PageOwnerRecord, create_anime, delete_anime,
-    find_entities_by_pages, relink_pages,
+    DeleteAnimeInput, DeleteAnimeOutcome, NewAnimeInput, PageMoveInput, PageOwnerRecord,
+    create_anime, delete_anime, find_entities_by_pages, relink_pages,
 };
 #[doc(inline)]
 pub use anime_reads::{
@@ -56,7 +56,7 @@ pub use character_reads::{VisibleCharacterRecord, VisibleOgraphyEntry, read_visi
 use chrono::{DateTime, Utc};
 #[doc(inline)]
 pub use episode::{
-    EPISODE_HASH_FORMAT, EpisodeCharacterInput, EpisodeListEntryInput, EpisodeReferenceInput,
+    EPISODE_HASH_FORMAT, EpisodeCharacterInput, EpisodeListEntry, EpisodeReference,
     EpisodeStreamingInput, EpisodeTitleInput, LoadEpisodeOutcome, MarkEpisodeAiredOutcome,
     SaveEpisodeInput, SaveEpisodeOutcome, delete_episode, load_episode, mark_episode_aired,
     save_episode,
@@ -84,11 +84,11 @@ pub use provider_page::{
 };
 #[doc(inline)]
 pub use scheduling::{
-    DueEntitiesQuery, DueEntityRecord, DuePageRecord, EntityPageRecord, EntityPagesRecord,
-    EntityVersionRecord, MAX_OLDER_AFTER_YEARS, MAX_WINDOW_DAYS, RefreshOutcome,
-    UpcomingEpisodeRecord, list_due_anime, list_due_characters, list_due_episodes, list_due_pages,
-    list_entity_pages, list_entity_versions, list_requested_merges, list_score_anime,
-    list_upcoming_episodes, record_refresh,
+    DueCursor, DueEntitiesQuery, DueEntityRecord, DuePageRecord, EntityPageRecord,
+    EntityVersionRecord, MAX_ON_DEMAND_REFRESH_AGE_YEARS, MAX_PAGE_SIZE, MAX_WINDOW_DAYS,
+    RefreshOutcome, RefreshStateRecord, UpcomingEpisodeRecord, list_due_entities, list_due_pages,
+    list_entity_versions, list_requested_merges, list_upcoming_episodes, load_refresh_state,
+    record_refresh,
 };
 use sqlx::migrate::Migrator;
 use sqlx::postgres::PgPoolOptions;

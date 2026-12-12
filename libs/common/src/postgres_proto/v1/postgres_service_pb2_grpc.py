@@ -95,40 +95,25 @@ class PostgresServiceStub:
                 request_serializer=v1_dot_postgres__service__pb2.DeleteAnimeRequest.SerializeToString,
                 response_deserializer=v1_dot_postgres__service__pb2.DeleteAnimeResponse.FromString,
                 _registered_method=True)
-        self.ListEntityPages = channel.unary_unary(
-                '/postgres_service.v1.PostgresService/ListEntityPages',
-                request_serializer=v1_dot_postgres__service__pb2.ListEntityPagesRequest.SerializeToString,
-                response_deserializer=v1_dot_postgres__service__pb2.ListEntityPagesResponse.FromString,
+        self.LoadRefreshState = channel.unary_unary(
+                '/postgres_service.v1.PostgresService/LoadRefreshState',
+                request_serializer=v1_dot_postgres__service__pb2.LoadRefreshStateRequest.SerializeToString,
+                response_deserializer=v1_dot_postgres__service__pb2.LoadRefreshStateResponse.FromString,
                 _registered_method=True)
         self.RecordRefresh = channel.unary_unary(
                 '/postgres_service.v1.PostgresService/RecordRefresh',
                 request_serializer=v1_dot_postgres__service__pb2.RecordRefreshRequest.SerializeToString,
                 response_deserializer=v1_dot_postgres__service__pb2.RecordRefreshResponse.FromString,
                 _registered_method=True)
-        self.ListDueAnime = channel.unary_unary(
-                '/postgres_service.v1.PostgresService/ListDueAnime',
-                request_serializer=v1_dot_postgres__service__pb2.ListDueAnimeRequest.SerializeToString,
-                response_deserializer=v1_dot_postgres__service__pb2.ListDueAnimeResponse.FromString,
-                _registered_method=True)
-        self.ListDueEpisodes = channel.unary_unary(
-                '/postgres_service.v1.PostgresService/ListDueEpisodes',
-                request_serializer=v1_dot_postgres__service__pb2.ListDueEpisodesRequest.SerializeToString,
-                response_deserializer=v1_dot_postgres__service__pb2.ListDueEpisodesResponse.FromString,
-                _registered_method=True)
-        self.ListDueCharacters = channel.unary_unary(
-                '/postgres_service.v1.PostgresService/ListDueCharacters',
-                request_serializer=v1_dot_postgres__service__pb2.ListDueCharactersRequest.SerializeToString,
-                response_deserializer=v1_dot_postgres__service__pb2.ListDueCharactersResponse.FromString,
+        self.ListDueEntities = channel.unary_unary(
+                '/postgres_service.v1.PostgresService/ListDueEntities',
+                request_serializer=v1_dot_postgres__service__pb2.ListDueEntitiesRequest.SerializeToString,
+                response_deserializer=v1_dot_postgres__service__pb2.ListDueEntitiesResponse.FromString,
                 _registered_method=True)
         self.ListUpcomingEpisodes = channel.unary_unary(
                 '/postgres_service.v1.PostgresService/ListUpcomingEpisodes',
                 request_serializer=v1_dot_postgres__service__pb2.ListUpcomingEpisodesRequest.SerializeToString,
                 response_deserializer=v1_dot_postgres__service__pb2.ListUpcomingEpisodesResponse.FromString,
-                _registered_method=True)
-        self.ListScoreAnime = channel.unary_unary(
-                '/postgres_service.v1.PostgresService/ListScoreAnime',
-                request_serializer=v1_dot_postgres__service__pb2.ListScoreAnimeRequest.SerializeToString,
-                response_deserializer=v1_dot_postgres__service__pb2.ListScoreAnimeResponse.FromString,
                 _registered_method=True)
         self.ListRequestedMerges = channel.unary_unary(
                 '/postgres_service.v1.PostgresService/ListRequestedMerges',
@@ -255,8 +240,8 @@ class PostgresServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
-    def ListEntityPages(self, request, context):
-        """List an entity's linked provider pages and their last fetch state.
+    def LoadRefreshState(self, request, context):
+        """Load an entity's linked pages, their fetch state and its merge version, where a refresh starts.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -269,22 +254,8 @@ class PostgresServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
-    def ListDueAnime(self, request, context):
-        """Page through works due for refresh.
-        """
-        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
-        context.set_details('Method not implemented!')
-        raise NotImplementedError('Method not implemented!')
-
-    def ListDueEpisodes(self, request, context):
-        """Page through episodes due for refresh.
-        """
-        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
-        context.set_details('Method not implemented!')
-        raise NotImplementedError('Method not implemented!')
-
-    def ListDueCharacters(self, request, context):
-        """Page through characters due for refresh.
+    def ListDueEntities(self, request, context):
+        """Page through works, episodes or characters due for refresh.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -292,13 +263,6 @@ class PostgresServiceServicer:
 
     def ListUpcomingEpisodes(self, request, context):
         """List episodes of ongoing and upcoming works airing within the tracking window.
-        """
-        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
-        context.set_details('Method not implemented!')
-        raise NotImplementedError('Method not implemented!')
-
-    def ListScoreAnime(self, request, context):
-        """Page through works whose scores refresh daily.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -347,7 +311,7 @@ class PostgresServiceServicer:
         raise NotImplementedError('Method not implemented!')
 
     def ListDuePages(self, request, context):
-        """List due source pages of one budgeted provider in due order.
+        """List one provider's due source pages in due order, for the budgeted fetcher.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -416,40 +380,25 @@ def add_PostgresServiceServicer_to_server(servicer, server):
                     request_deserializer=v1_dot_postgres__service__pb2.DeleteAnimeRequest.FromString,
                     response_serializer=v1_dot_postgres__service__pb2.DeleteAnimeResponse.SerializeToString,
             ),
-            'ListEntityPages': grpc.unary_unary_rpc_method_handler(
-                    servicer.ListEntityPages,
-                    request_deserializer=v1_dot_postgres__service__pb2.ListEntityPagesRequest.FromString,
-                    response_serializer=v1_dot_postgres__service__pb2.ListEntityPagesResponse.SerializeToString,
+            'LoadRefreshState': grpc.unary_unary_rpc_method_handler(
+                    servicer.LoadRefreshState,
+                    request_deserializer=v1_dot_postgres__service__pb2.LoadRefreshStateRequest.FromString,
+                    response_serializer=v1_dot_postgres__service__pb2.LoadRefreshStateResponse.SerializeToString,
             ),
             'RecordRefresh': grpc.unary_unary_rpc_method_handler(
                     servicer.RecordRefresh,
                     request_deserializer=v1_dot_postgres__service__pb2.RecordRefreshRequest.FromString,
                     response_serializer=v1_dot_postgres__service__pb2.RecordRefreshResponse.SerializeToString,
             ),
-            'ListDueAnime': grpc.unary_unary_rpc_method_handler(
-                    servicer.ListDueAnime,
-                    request_deserializer=v1_dot_postgres__service__pb2.ListDueAnimeRequest.FromString,
-                    response_serializer=v1_dot_postgres__service__pb2.ListDueAnimeResponse.SerializeToString,
-            ),
-            'ListDueEpisodes': grpc.unary_unary_rpc_method_handler(
-                    servicer.ListDueEpisodes,
-                    request_deserializer=v1_dot_postgres__service__pb2.ListDueEpisodesRequest.FromString,
-                    response_serializer=v1_dot_postgres__service__pb2.ListDueEpisodesResponse.SerializeToString,
-            ),
-            'ListDueCharacters': grpc.unary_unary_rpc_method_handler(
-                    servicer.ListDueCharacters,
-                    request_deserializer=v1_dot_postgres__service__pb2.ListDueCharactersRequest.FromString,
-                    response_serializer=v1_dot_postgres__service__pb2.ListDueCharactersResponse.SerializeToString,
+            'ListDueEntities': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListDueEntities,
+                    request_deserializer=v1_dot_postgres__service__pb2.ListDueEntitiesRequest.FromString,
+                    response_serializer=v1_dot_postgres__service__pb2.ListDueEntitiesResponse.SerializeToString,
             ),
             'ListUpcomingEpisodes': grpc.unary_unary_rpc_method_handler(
                     servicer.ListUpcomingEpisodes,
                     request_deserializer=v1_dot_postgres__service__pb2.ListUpcomingEpisodesRequest.FromString,
                     response_serializer=v1_dot_postgres__service__pb2.ListUpcomingEpisodesResponse.SerializeToString,
-            ),
-            'ListScoreAnime': grpc.unary_unary_rpc_method_handler(
-                    servicer.ListScoreAnime,
-                    request_deserializer=v1_dot_postgres__service__pb2.ListScoreAnimeRequest.FromString,
-                    response_serializer=v1_dot_postgres__service__pb2.ListScoreAnimeResponse.SerializeToString,
             ),
             'ListRequestedMerges': grpc.unary_unary_rpc_method_handler(
                     servicer.ListRequestedMerges,
@@ -823,7 +772,7 @@ class PostgresService:
             _registered_method=True)
 
     @staticmethod
-    def ListEntityPages(request,
+    def LoadRefreshState(request,
             target,
             options=(),
             channel_credentials=None,
@@ -836,9 +785,9 @@ class PostgresService:
         return grpc.experimental.unary_unary(
             request,
             target,
-            '/postgres_service.v1.PostgresService/ListEntityPages',
-            v1_dot_postgres__service__pb2.ListEntityPagesRequest.SerializeToString,
-            v1_dot_postgres__service__pb2.ListEntityPagesResponse.FromString,
+            '/postgres_service.v1.PostgresService/LoadRefreshState',
+            v1_dot_postgres__service__pb2.LoadRefreshStateRequest.SerializeToString,
+            v1_dot_postgres__service__pb2.LoadRefreshStateResponse.FromString,
             options,
             channel_credentials,
             insecure,
@@ -877,7 +826,7 @@ class PostgresService:
             _registered_method=True)
 
     @staticmethod
-    def ListDueAnime(request,
+    def ListDueEntities(request,
             target,
             options=(),
             channel_credentials=None,
@@ -890,63 +839,9 @@ class PostgresService:
         return grpc.experimental.unary_unary(
             request,
             target,
-            '/postgres_service.v1.PostgresService/ListDueAnime',
-            v1_dot_postgres__service__pb2.ListDueAnimeRequest.SerializeToString,
-            v1_dot_postgres__service__pb2.ListDueAnimeResponse.FromString,
-            options,
-            channel_credentials,
-            insecure,
-            call_credentials,
-            compression,
-            wait_for_ready,
-            timeout,
-            metadata,
-            _registered_method=True)
-
-    @staticmethod
-    def ListDueEpisodes(request,
-            target,
-            options=(),
-            channel_credentials=None,
-            call_credentials=None,
-            insecure=False,
-            compression=None,
-            wait_for_ready=None,
-            timeout=None,
-            metadata=None):
-        return grpc.experimental.unary_unary(
-            request,
-            target,
-            '/postgres_service.v1.PostgresService/ListDueEpisodes',
-            v1_dot_postgres__service__pb2.ListDueEpisodesRequest.SerializeToString,
-            v1_dot_postgres__service__pb2.ListDueEpisodesResponse.FromString,
-            options,
-            channel_credentials,
-            insecure,
-            call_credentials,
-            compression,
-            wait_for_ready,
-            timeout,
-            metadata,
-            _registered_method=True)
-
-    @staticmethod
-    def ListDueCharacters(request,
-            target,
-            options=(),
-            channel_credentials=None,
-            call_credentials=None,
-            insecure=False,
-            compression=None,
-            wait_for_ready=None,
-            timeout=None,
-            metadata=None):
-        return grpc.experimental.unary_unary(
-            request,
-            target,
-            '/postgres_service.v1.PostgresService/ListDueCharacters',
-            v1_dot_postgres__service__pb2.ListDueCharactersRequest.SerializeToString,
-            v1_dot_postgres__service__pb2.ListDueCharactersResponse.FromString,
+            '/postgres_service.v1.PostgresService/ListDueEntities',
+            v1_dot_postgres__service__pb2.ListDueEntitiesRequest.SerializeToString,
+            v1_dot_postgres__service__pb2.ListDueEntitiesResponse.FromString,
             options,
             channel_credentials,
             insecure,
@@ -974,33 +869,6 @@ class PostgresService:
             '/postgres_service.v1.PostgresService/ListUpcomingEpisodes',
             v1_dot_postgres__service__pb2.ListUpcomingEpisodesRequest.SerializeToString,
             v1_dot_postgres__service__pb2.ListUpcomingEpisodesResponse.FromString,
-            options,
-            channel_credentials,
-            insecure,
-            call_credentials,
-            compression,
-            wait_for_ready,
-            timeout,
-            metadata,
-            _registered_method=True)
-
-    @staticmethod
-    def ListScoreAnime(request,
-            target,
-            options=(),
-            channel_credentials=None,
-            call_credentials=None,
-            insecure=False,
-            compression=None,
-            wait_for_ready=None,
-            timeout=None,
-            metadata=None):
-        return grpc.experimental.unary_unary(
-            request,
-            target,
-            '/postgres_service.v1.PostgresService/ListScoreAnime',
-            v1_dot_postgres__service__pb2.ListScoreAnimeRequest.SerializeToString,
-            v1_dot_postgres__service__pb2.ListScoreAnimeResponse.FromString,
             options,
             channel_credentials,
             insecure,

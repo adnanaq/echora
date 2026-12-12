@@ -30,7 +30,7 @@ const EPISODE_SCORE_OVERFLOW: f64 = 999.995;
 
 /// One provider's facts about an episode, sliced out of a work's page.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EpisodeListEntryInput {
+pub struct EpisodeListEntry {
     /// Provider whose work page lists the episode.
     pub provider: Provider,
     /// Episode title reported by the provider, if any.
@@ -47,7 +47,7 @@ pub struct EpisodeListEntryInput {
 
 /// Episode reference passed from `SaveAnime` to create or update episode list state.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EpisodeReferenceInput {
+pub struct EpisodeReference {
     /// Episode UUID assigned by the work merge (existing or newly generated `UUIDv7`).
     pub episode_id: Uuid,
     /// Episode number within the work (`>= 0`).
@@ -60,7 +60,7 @@ pub struct EpisodeReferenceInput {
     /// whose URL is not stored has no URL.
     pub page_sources: Vec<PageSource>,
     /// Per-provider episode list entries from the work's pages.
-    pub list_entries: Vec<EpisodeListEntryInput>,
+    pub list_entries: Vec<EpisodeListEntry>,
 }
 
 /// Localized episode title stored in `episode_title`.
@@ -102,12 +102,12 @@ pub struct LoadEpisodeOutcome {
     pub anime_id: Uuid,
     /// Episode number the work's episode list assigned, which the merge keeps.
     pub episode_number: i32,
-    /// Linked episode provider pages with their raw responses.
-    pub pages: Vec<LoadedSourcePage>,
+    /// Linked episode pages that were fetched, with their raw responses.
+    pub source_pages: Vec<LoadedSourcePage>,
     /// Approved per-field corrections to apply after merging.
     pub corrections: Vec<FieldCorrectionRecord>,
     /// Per-provider episode list entries from the work's merge.
-    pub list_entries: Vec<EpisodeListEntryInput>,
+    pub list_entries: Vec<EpisodeListEntry>,
 }
 
 /// Canonical episode columns and merge metadata passed to [`save_episode`].
@@ -202,7 +202,7 @@ pub(crate) struct SyncAnimeEpisodesOutcome {
 /// let outcome = load_episode(pool, episode_id).await?;
 /// assert_eq!(outcome.version, 1);
 /// assert_eq!(outcome.anime_id, anime_id);
-/// assert_eq!(outcome.pages, Vec::new(), "its pages are linked but not fetched yet");
+/// assert_eq!(outcome.source_pages, Vec::new(), "its pages are linked but not fetched yet");
 /// # Ok(())
 /// # }
 /// ```
@@ -225,7 +225,7 @@ pub async fn load_episode(pool: &PgPool, episode_id: Uuid) -> Result<LoadEpisode
     .await?
     .ok_or_else(Error::not_found)?;
 
-    let pages = load_episode_pages(&mut tx, episode_id).await?;
+    let source_pages = load_episode_pages(&mut tx, episode_id).await?;
     let corrections = load_episode_corrections(&mut tx, episode_id).await?;
     let list_entries = load_episode_list_entries(&mut tx, episode_id).await?;
     tx.commit().await?;
@@ -234,7 +234,7 @@ pub async fn load_episode(pool: &PgPool, episode_id: Uuid) -> Result<LoadEpisode
         version: episode_row.version,
         anime_id: episode_row.anime_id,
         episode_number: episode_row.episode_number,
-        pages,
+        source_pages,
         corrections,
         list_entries,
     })
@@ -394,7 +394,7 @@ async fn load_episode_corrections(
 async fn load_episode_list_entries(
     tx: &mut Transaction<'_, Postgres>,
     episode_id: Uuid,
-) -> Result<Vec<EpisodeListEntryInput>, Error> {
+) -> Result<Vec<EpisodeListEntry>, Error> {
     let rows = sqlx::query!(
         r#"
         SELECT
@@ -415,7 +415,7 @@ async fn load_episode_list_entries(
 
     rows.into_iter()
         .map(|row| {
-            Ok(EpisodeListEntryInput {
+            Ok(EpisodeListEntry {
                 provider: row.provider.parse()?,
                 title: row.title,
                 aired_at: row.aired_at,
@@ -1180,7 +1180,7 @@ pub async fn delete_episode(
 /// Returns an invalid-argument error for a negative episode number, a page key that is
 /// not an episode page, or a negative list entry duration.
 pub(crate) fn validate_anime_episode_references(
-    episodes: &[EpisodeReferenceInput],
+    episodes: &[EpisodeReference],
 ) -> Result<(), Error> {
     for episode in episodes {
         if episode.episode_number < 0 {
@@ -1220,9 +1220,9 @@ pub(crate) fn validate_anime_episode_references(
 pub(crate) async fn sync_anime_episodes(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-    episodes: &[EpisodeReferenceInput],
+    episodes: &[EpisodeReference],
 ) -> Result<SyncAnimeEpisodesOutcome, Error> {
-    let mut sorted_episodes: Vec<&EpisodeReferenceInput> = episodes.iter().collect();
+    let mut sorted_episodes: Vec<&EpisodeReference> = episodes.iter().collect();
     sorted_episodes.sort_by_key(|episode| episode.episode_id);
 
     let mut created_episode_ids = Vec::new();
@@ -1291,7 +1291,7 @@ pub(crate) async fn sync_anime_episodes(
 async fn insert_new_episode_from_anime(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-    episode: &EpisodeReferenceInput,
+    episode: &EpisodeReference,
 ) -> Result<(), Error> {
     let stored_title = (!episode.title.trim().is_empty()).then(|| episode.title.clone());
     sqlx::query!(
@@ -1417,7 +1417,7 @@ async fn link_episode_pages(
 async fn replace_list_entries_if_changed(
     tx: &mut Transaction<'_, Postgres>,
     episode_id: Uuid,
-    incoming_entries: &[EpisodeListEntryInput],
+    incoming_entries: &[EpisodeListEntry],
 ) -> Result<bool, Error> {
     let existing_entries = load_episode_list_entries(tx, episode_id).await?;
     let normalized_incoming = normalize_list_entries(incoming_entries);
@@ -1438,8 +1438,8 @@ async fn replace_list_entries_if_changed(
 /// Keeps one list entry per provider, with times cut to PostgreSQL's microsecond precision.
 ///
 /// Stored and incoming entries then compare equal when nothing changed.
-fn normalize_list_entries(entries: &[EpisodeListEntryInput]) -> Vec<EpisodeListEntryInput> {
-    let mut deduplicated_entries: BTreeMap<&'static str, EpisodeListEntryInput> = BTreeMap::new();
+fn normalize_list_entries(entries: &[EpisodeListEntry]) -> Vec<EpisodeListEntry> {
+    let mut deduplicated_entries: BTreeMap<&'static str, EpisodeListEntry> = BTreeMap::new();
     for entry in entries {
         let mut normalized_entry = entry.clone();
         normalized_entry.aired_at = normalized_entry.aired_at.map(truncate_to_micros);
@@ -1464,7 +1464,7 @@ fn truncate_to_micros(timestamp: DateTime<Utc>) -> DateTime<Utc> {
 async fn insert_episode_list_entries(
     tx: &mut Transaction<'_, Postgres>,
     episode_id: Uuid,
-    entries: &[EpisodeListEntryInput],
+    entries: &[EpisodeListEntry],
 ) -> Result<(), Error> {
     let normalized = normalize_list_entries(entries);
     if normalized.is_empty() {
@@ -1525,7 +1525,7 @@ async fn insert_episode_list_entries(
 pub(crate) async fn load_known_episodes(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-) -> Result<Vec<EpisodeReferenceInput>, Error> {
+) -> Result<Vec<EpisodeReference>, Error> {
     let episode_rows = sqlx::query!(
         r#"
         SELECT id, episode_number, title
@@ -1542,7 +1542,7 @@ pub(crate) async fn load_known_episodes(
 
     Ok(episode_rows
         .into_iter()
-        .map(|episode_row| EpisodeReferenceInput {
+        .map(|episode_row| EpisodeReference {
             episode_id: episode_row.id,
             episode_number: episode_row.episode_number,
             title: episode_row.title.unwrap_or_default(),
@@ -1619,7 +1619,7 @@ async fn load_page_sources_by_episode(
 async fn load_list_entries_by_episode(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-) -> Result<HashMap<Uuid, Vec<EpisodeListEntryInput>>, Error> {
+) -> Result<HashMap<Uuid, Vec<EpisodeListEntry>>, Error> {
     let entry_rows = sqlx::query!(
         r#"
         SELECT
@@ -1640,12 +1640,12 @@ async fn load_list_entries_by_episode(
     .fetch_all(&mut **tx)
     .await?;
 
-    let mut list_entries_by_episode: HashMap<Uuid, Vec<EpisodeListEntryInput>> = HashMap::new();
+    let mut list_entries_by_episode: HashMap<Uuid, Vec<EpisodeListEntry>> = HashMap::new();
     for entry_row in entry_rows {
         list_entries_by_episode
             .entry(entry_row.episode_id)
             .or_default()
-            .push(EpisodeListEntryInput {
+            .push(EpisodeListEntry {
                 provider: entry_row.provider.parse()?,
                 title: entry_row.title,
                 aired_at: entry_row.aired_at,
@@ -1939,7 +1939,7 @@ mod tests {
         let valid_page = PageKey::new(Provider::Mal, EntityType::Episode, "21:1").unwrap();
         let wrong_kind_page = PageKey::new(Provider::Mal, EntityType::Anime, "1").unwrap();
 
-        let neg_ep = EpisodeReferenceInput {
+        let neg_ep = EpisodeReference {
             episode_id: Uuid::now_v7(),
             episode_number: -1,
             title: "Ep -1".to_owned(),
@@ -1956,7 +1956,7 @@ mod tests {
                 .is_invalid_argument()
         );
 
-        let wrong_kind = EpisodeReferenceInput {
+        let wrong_kind = EpisodeReference {
             episode_id: Uuid::now_v7(),
             episode_number: 0,
             title: "Special".to_owned(),
@@ -1973,7 +1973,7 @@ mod tests {
                 .is_invalid_argument()
         );
 
-        let neg_entry_duration = EpisodeReferenceInput {
+        let neg_entry_duration = EpisodeReference {
             episode_id: Uuid::now_v7(),
             episode_number: 1,
             title: "Ep 1".to_owned(),
@@ -1982,7 +1982,7 @@ mod tests {
                 source: None,
                 title: None,
             }],
-            list_entries: vec![EpisodeListEntryInput {
+            list_entries: vec![EpisodeListEntry {
                 provider: Provider::Mal,
                 title: None,
                 aired_at: None,
@@ -2084,9 +2084,9 @@ mod tests {
         let loaded = load_episode(&pool, episode_id).await.unwrap();
         assert_eq!(loaded.anime_id, anime_id);
         assert_eq!(loaded.version, 1);
-        assert_eq!(loaded.pages.len(), 1);
-        assert_eq!(loaded.pages[0].page_key, episode_page_key);
-        assert_eq!(loaded.pages[0].responses[0].body, br#"{"mal_id":1}"#);
+        assert_eq!(loaded.source_pages.len(), 1);
+        assert_eq!(loaded.source_pages[0].page_key, episode_page_key);
+        assert_eq!(loaded.source_pages[0].responses[0].body, br#"{"mal_id":1}"#);
         assert_eq!(loaded.list_entries.len(), 1);
         assert_eq!(loaded.list_entries[0].provider, Provider::Mal);
         assert_eq!(loaded.corrections.len(), 1);
@@ -2293,7 +2293,7 @@ mod tests {
         let listed_episode_id = Uuid::now_v7();
         let aired_with_nanos = Utc::now();
 
-        let listed_episode_reference = EpisodeReferenceInput {
+        let listed_episode_reference = EpisodeReference {
             episode_id: listed_episode_id,
             episode_number: 2,
             title: "Stray Dog Strut".to_owned(),
@@ -2302,7 +2302,7 @@ mod tests {
                 source: None,
                 title: None,
             }],
-            list_entries: vec![EpisodeListEntryInput {
+            list_entries: vec![EpisodeListEntry {
                 provider: Provider::Mal,
                 title: Some("Stray Dog Strut".to_owned()),
                 aired_at: Some(aired_with_nanos),
@@ -2372,7 +2372,7 @@ mod tests {
         assert_eq!(linked_addresses, vec!["21:200".to_owned()]);
 
         let other_episode_id = Uuid::now_v7();
-        let conflicting_page_ref = EpisodeReferenceInput {
+        let conflicting_page_ref = EpisodeReference {
             episode_id: other_episode_id,
             episode_number: 3,
             title: "Honky Tonk Women".to_owned(),

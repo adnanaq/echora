@@ -142,7 +142,7 @@ async def test_merge_character_with_postgres_store_page_end_to_end() -> None:
 
             char_id = generate_entity_id()
             merged = await enrichment_stub.MergeCharacter(
-                MergeCharacterRequest(character_id=char_id, pages=[page])
+                MergeCharacterRequest(character_id=char_id, source_pages=[page])
             )
             assert merged.character.id == char_id
             assert merged.character.name == "Monkey D. Luffy"
@@ -210,11 +210,11 @@ async def test_merge_character_five_per_provider_end_to_end() -> None:
                     loaded = await postgres_stub.LoadCharacter(
                         LoadCharacterRequest(character_id=char_id)
                     )
-                    assert len(loaded.pages) == 1
+                    assert len(loaded.source_pages) == 1
                     merged = await enrichment_stub.MergeCharacter(
                         MergeCharacterRequest(
                             character_id=char_id,
-                            pages=loaded.pages,
+                            source_pages=loaded.source_pages,
                             corrections=loaded.corrections,
                         )
                     )
@@ -239,7 +239,7 @@ async def test_merge_character_five_per_provider_end_to_end() -> None:
                     merged_again = await enrichment_stub.MergeCharacter(
                         MergeCharacterRequest(
                             character_id=char_id,
-                            pages=loaded_again.pages,
+                            source_pages=loaded_again.source_pages,
                             corrections=loaded_again.corrections,
                         )
                     )

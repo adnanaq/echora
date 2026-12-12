@@ -219,7 +219,7 @@ def _build_episode_page_sources(
         One ``PageSource`` per live linked page with a URL or title, in page order.
     """
     return build_page_sources(
-        collect_live_page_keys(request.pages),
+        collect_live_page_keys(request.source_pages),
         dict(ranked_records),
         _build_episode_url,
         "title",
@@ -297,7 +297,9 @@ def merge_episode_pages(request: MergeEpisodeRequest) -> MergeEpisodeResponse:
         ``MergeEpisodeResponse`` holding the merged ``Episode`` message and the URL of
         each linked page.
     """
-    ranked_records = _combine_provider_sources(request.pages, request.list_entries)
+    ranked_records = _combine_provider_sources(
+        request.source_pages, request.list_entries
+    )
     page_sources = _build_episode_page_sources(request, ranked_records)
     episode_proto = _build_episode_proto(request, ranked_records, page_sources)
     apply_field_corrections(episode_proto, request.corrections)

@@ -10,22 +10,13 @@ use echora_protos::postgres_service_proto::v1::{
     RelinkPagesResponse,
 };
 use echora_protos::shared_proto::v1::PageKey as ProtoPageKey;
-use postgres_db::{DeleteAnimeOutcome, NewAnimeInput, PageMoveInput, PageOwnerRecord};
+use postgres_db::{
+    DeleteAnimeInput, DeleteAnimeOutcome, NewAnimeInput, PageMoveInput, PageOwnerRecord,
+};
 use tonic::Status;
 use uuid::{Uuid, Version};
 
 use crate::service::{parse_page_key, parse_uuid_arg};
-
-/// Validated arguments extracted from a [`DeleteAnimeRequest`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct DeleteAnimeArgs {
-    /// UUID of the work to soft-delete.
-    pub(crate) anime_id: Uuid,
-    /// Expected stored version for optimistic concurrency control.
-    pub(crate) expected_version: i64,
-    /// Optional surviving work UUID when the deletion represents a merge.
-    pub(crate) merged_into_anime_id: Option<Uuid>,
-}
 
 /// Parses an entity ID string field, rejecting malformed or non-UUIDv7 values.
 fn parse_entity_id(raw_value: &str, field_name: &str) -> Result<Uuid, Status> {
@@ -165,14 +156,14 @@ pub(crate) fn build_relink_pages_response(affected_anime_ids: Vec<Uuid>) -> Reli
     }
 }
 
-/// Parses a `DeleteAnimeRequest` into [`DeleteAnimeArgs`].
+/// Parses a `DeleteAnimeRequest` into [`DeleteAnimeInput`].
 ///
 /// # Errors
 ///
 /// Returns `INVALID_ARGUMENT` when `anime_id` or `merged_into_anime_id` is not a valid UUID.
 pub(crate) fn parse_delete_anime_request(
     request_payload: DeleteAnimeRequest,
-) -> Result<DeleteAnimeArgs, Status> {
+) -> Result<DeleteAnimeInput, Status> {
     let DeleteAnimeRequest {
         anime_id,
         expected_version,
@@ -183,7 +174,7 @@ pub(crate) fn parse_delete_anime_request(
         .as_deref()
         .map(|target_id| parse_uuid_arg(target_id, "merged_into_anime_id"))
         .transpose()?;
-    Ok(DeleteAnimeArgs {
+    Ok(DeleteAnimeInput {
         anime_id: parsed_anime_id,
         expected_version,
         merged_into_anime_id: parsed_merged_into,
@@ -397,7 +388,7 @@ mod tests {
         .expect("valid delete request with survivor");
         assert_eq!(
             parsed_with_survivor,
-            DeleteAnimeArgs {
+            DeleteAnimeInput {
                 anime_id,
                 expected_version: 3,
                 merged_into_anime_id: Some(survivor_id),

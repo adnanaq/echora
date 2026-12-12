@@ -93,20 +93,20 @@ class LoadEpisodeRequest(_message.Message):
     def __init__(self, episode_id: _Optional[str] = ...) -> None: ...
 
 class LoadEpisodeResponse(_message.Message):
-    __slots__ = ("version", "anime_id", "pages", "corrections", "list_entries", "episode_number")
+    __slots__ = ("version", "anime_id", "source_pages", "corrections", "list_entries", "episode_number")
     VERSION_FIELD_NUMBER: _ClassVar[int]
     ANIME_ID_FIELD_NUMBER: _ClassVar[int]
-    PAGES_FIELD_NUMBER: _ClassVar[int]
+    SOURCE_PAGES_FIELD_NUMBER: _ClassVar[int]
     CORRECTIONS_FIELD_NUMBER: _ClassVar[int]
     LIST_ENTRIES_FIELD_NUMBER: _ClassVar[int]
     EPISODE_NUMBER_FIELD_NUMBER: _ClassVar[int]
     version: int
     anime_id: str
-    pages: _containers.RepeatedCompositeFieldContainer[_merge_pb2.StoredPage]
+    source_pages: _containers.RepeatedCompositeFieldContainer[_merge_pb2.StoredPage]
     corrections: _containers.RepeatedCompositeFieldContainer[_merge_pb2.FieldCorrection]
     list_entries: _containers.RepeatedCompositeFieldContainer[_merge_pb2.EpisodeListEntry]
     episode_number: int
-    def __init__(self, version: _Optional[int] = ..., anime_id: _Optional[str] = ..., pages: _Optional[_Iterable[_Union[_merge_pb2.StoredPage, _Mapping]]] = ..., corrections: _Optional[_Iterable[_Union[_merge_pb2.FieldCorrection, _Mapping]]] = ..., list_entries: _Optional[_Iterable[_Union[_merge_pb2.EpisodeListEntry, _Mapping]]] = ..., episode_number: _Optional[int] = ...) -> None: ...
+    def __init__(self, version: _Optional[int] = ..., anime_id: _Optional[str] = ..., source_pages: _Optional[_Iterable[_Union[_merge_pb2.StoredPage, _Mapping]]] = ..., corrections: _Optional[_Iterable[_Union[_merge_pb2.FieldCorrection, _Mapping]]] = ..., list_entries: _Optional[_Iterable[_Union[_merge_pb2.EpisodeListEntry, _Mapping]]] = ..., episode_number: _Optional[int] = ...) -> None: ...
 
 class SaveEpisodeRequest(_message.Message):
     __slots__ = ("episode_id", "expected_version", "episode", "merge_version", "page_sources")
@@ -149,14 +149,14 @@ class LoadCharacterRequest(_message.Message):
     def __init__(self, character_id: _Optional[str] = ...) -> None: ...
 
 class LoadCharacterResponse(_message.Message):
-    __slots__ = ("version", "pages", "corrections")
+    __slots__ = ("version", "source_pages", "corrections")
     VERSION_FIELD_NUMBER: _ClassVar[int]
-    PAGES_FIELD_NUMBER: _ClassVar[int]
+    SOURCE_PAGES_FIELD_NUMBER: _ClassVar[int]
     CORRECTIONS_FIELD_NUMBER: _ClassVar[int]
     version: int
-    pages: _containers.RepeatedCompositeFieldContainer[_merge_pb2.StoredPage]
+    source_pages: _containers.RepeatedCompositeFieldContainer[_merge_pb2.StoredPage]
     corrections: _containers.RepeatedCompositeFieldContainer[_merge_pb2.FieldCorrection]
-    def __init__(self, version: _Optional[int] = ..., pages: _Optional[_Iterable[_Union[_merge_pb2.StoredPage, _Mapping]]] = ..., corrections: _Optional[_Iterable[_Union[_merge_pb2.FieldCorrection, _Mapping]]] = ...) -> None: ...
+    def __init__(self, version: _Optional[int] = ..., source_pages: _Optional[_Iterable[_Union[_merge_pb2.StoredPage, _Mapping]]] = ..., corrections: _Optional[_Iterable[_Union[_merge_pb2.FieldCorrection, _Mapping]]] = ...) -> None: ...
 
 class SaveCharacterRequest(_message.Message):
     __slots__ = ("character_id", "expected_version", "character", "merge_version", "page_sources")
@@ -268,7 +268,7 @@ class DeleteAnimeResponse(_message.Message):
     version: int
     def __init__(self, has_changed: _Optional[bool] = ..., version: _Optional[int] = ...) -> None: ...
 
-class ListEntityPagesRequest(_message.Message):
+class LoadRefreshStateRequest(_message.Message):
     __slots__ = ("entity_type", "entity_id")
     ENTITY_TYPE_FIELD_NUMBER: _ClassVar[int]
     ENTITY_ID_FIELD_NUMBER: _ClassVar[int]
@@ -276,7 +276,7 @@ class ListEntityPagesRequest(_message.Message):
     entity_id: str
     def __init__(self, entity_type: _Optional[_Union[_anime_pb2.EntityType, str]] = ..., entity_id: _Optional[str] = ...) -> None: ...
 
-class ListEntityPagesResponse(_message.Message):
+class LoadRefreshStateResponse(_message.Message):
     __slots__ = ("pages", "merge_version")
     PAGES_FIELD_NUMBER: _ClassVar[int]
     MERGE_VERSION_FIELD_NUMBER: _ClassVar[int]
@@ -316,53 +316,31 @@ class RecordRefreshResponse(_message.Message):
     __slots__ = ()
     def __init__(self) -> None: ...
 
-class DueEntitiesQuery(_message.Message):
-    __slots__ = ("due_before", "older_after_years", "page_size", "after_next_refresh_at", "after_id", "merge_version")
+class ListDueEntitiesRequest(_message.Message):
+    __slots__ = ("entity_type", "due_before", "on_demand_refresh_age_years", "page_size", "previous_page_cursor", "merge_version")
+    ENTITY_TYPE_FIELD_NUMBER: _ClassVar[int]
     DUE_BEFORE_FIELD_NUMBER: _ClassVar[int]
-    OLDER_AFTER_YEARS_FIELD_NUMBER: _ClassVar[int]
+    ON_DEMAND_REFRESH_AGE_YEARS_FIELD_NUMBER: _ClassVar[int]
     PAGE_SIZE_FIELD_NUMBER: _ClassVar[int]
-    AFTER_NEXT_REFRESH_AT_FIELD_NUMBER: _ClassVar[int]
-    AFTER_ID_FIELD_NUMBER: _ClassVar[int]
+    PREVIOUS_PAGE_CURSOR_FIELD_NUMBER: _ClassVar[int]
     MERGE_VERSION_FIELD_NUMBER: _ClassVar[int]
+    entity_type: _anime_pb2.EntityType
     due_before: _timestamp_pb2.Timestamp
-    older_after_years: int
+    on_demand_refresh_age_years: int
     page_size: int
-    after_next_refresh_at: _timestamp_pb2.Timestamp
-    after_id: str
+    previous_page_cursor: DueCursor
     merge_version: int
-    def __init__(self, due_before: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., older_after_years: _Optional[int] = ..., page_size: _Optional[int] = ..., after_next_refresh_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., after_id: _Optional[str] = ..., merge_version: _Optional[int] = ...) -> None: ...
+    def __init__(self, entity_type: _Optional[_Union[_anime_pb2.EntityType, str]] = ..., due_before: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., on_demand_refresh_age_years: _Optional[int] = ..., page_size: _Optional[int] = ..., previous_page_cursor: _Optional[_Union[DueCursor, _Mapping]] = ..., merge_version: _Optional[int] = ...) -> None: ...
 
-class ListDueAnimeRequest(_message.Message):
-    __slots__ = ("query",)
-    QUERY_FIELD_NUMBER: _ClassVar[int]
-    query: DueEntitiesQuery
-    def __init__(self, query: _Optional[_Union[DueEntitiesQuery, _Mapping]] = ...) -> None: ...
+class DueCursor(_message.Message):
+    __slots__ = ("next_refresh_at", "entity_id")
+    NEXT_REFRESH_AT_FIELD_NUMBER: _ClassVar[int]
+    ENTITY_ID_FIELD_NUMBER: _ClassVar[int]
+    next_refresh_at: _timestamp_pb2.Timestamp
+    entity_id: str
+    def __init__(self, next_refresh_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., entity_id: _Optional[str] = ...) -> None: ...
 
-class ListDueAnimeResponse(_message.Message):
-    __slots__ = ("entities",)
-    ENTITIES_FIELD_NUMBER: _ClassVar[int]
-    entities: _containers.RepeatedCompositeFieldContainer[DueEntity]
-    def __init__(self, entities: _Optional[_Iterable[_Union[DueEntity, _Mapping]]] = ...) -> None: ...
-
-class ListDueEpisodesRequest(_message.Message):
-    __slots__ = ("query",)
-    QUERY_FIELD_NUMBER: _ClassVar[int]
-    query: DueEntitiesQuery
-    def __init__(self, query: _Optional[_Union[DueEntitiesQuery, _Mapping]] = ...) -> None: ...
-
-class ListDueEpisodesResponse(_message.Message):
-    __slots__ = ("entities",)
-    ENTITIES_FIELD_NUMBER: _ClassVar[int]
-    entities: _containers.RepeatedCompositeFieldContainer[DueEntity]
-    def __init__(self, entities: _Optional[_Iterable[_Union[DueEntity, _Mapping]]] = ...) -> None: ...
-
-class ListDueCharactersRequest(_message.Message):
-    __slots__ = ("query",)
-    QUERY_FIELD_NUMBER: _ClassVar[int]
-    query: DueEntitiesQuery
-    def __init__(self, query: _Optional[_Union[DueEntitiesQuery, _Mapping]] = ...) -> None: ...
-
-class ListDueCharactersResponse(_message.Message):
+class ListDueEntitiesResponse(_message.Message):
     __slots__ = ("entities",)
     ENTITIES_FIELD_NUMBER: _ClassVar[int]
     entities: _containers.RepeatedCompositeFieldContainer[DueEntity]
@@ -399,22 +377,6 @@ class UpcomingEpisode(_message.Message):
     episode_number: int
     expected_air_at: _timestamp_pb2.Timestamp
     def __init__(self, anime_id: _Optional[str] = ..., episode_id: _Optional[str] = ..., episode_number: _Optional[int] = ..., expected_air_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
-
-class ListScoreAnimeRequest(_message.Message):
-    __slots__ = ("lookback_days", "page_size", "after_id")
-    LOOKBACK_DAYS_FIELD_NUMBER: _ClassVar[int]
-    PAGE_SIZE_FIELD_NUMBER: _ClassVar[int]
-    AFTER_ID_FIELD_NUMBER: _ClassVar[int]
-    lookback_days: int
-    page_size: int
-    after_id: str
-    def __init__(self, lookback_days: _Optional[int] = ..., page_size: _Optional[int] = ..., after_id: _Optional[str] = ...) -> None: ...
-
-class ListScoreAnimeResponse(_message.Message):
-    __slots__ = ("anime_ids",)
-    ANIME_IDS_FIELD_NUMBER: _ClassVar[int]
-    anime_ids: _containers.RepeatedScalarFieldContainer[str]
-    def __init__(self, anime_ids: _Optional[_Iterable[str]] = ...) -> None: ...
 
 class ListRequestedMergesRequest(_message.Message):
     __slots__ = ("entity_type", "limit")
@@ -454,7 +416,7 @@ class GetCharacterRequest(_message.Message):
     character_id: str
     def __init__(self, character_id: _Optional[str] = ...) -> None: ...
 
-class GetAnimeResponse(_message.Message):
+class VisibleAnime(_message.Message):
     __slots__ = ("anime", "version", "next_refresh_at")
     ANIME_FIELD_NUMBER: _ClassVar[int]
     VERSION_FIELD_NUMBER: _ClassVar[int]
@@ -464,7 +426,7 @@ class GetAnimeResponse(_message.Message):
     next_refresh_at: _timestamp_pb2.Timestamp
     def __init__(self, anime: _Optional[_Union[_anime_pb2.Anime, _Mapping]] = ..., version: _Optional[int] = ..., next_refresh_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
-class GetEpisodeResponse(_message.Message):
+class VisibleEpisode(_message.Message):
     __slots__ = ("episode", "version", "next_refresh_at")
     EPISODE_FIELD_NUMBER: _ClassVar[int]
     VERSION_FIELD_NUMBER: _ClassVar[int]
@@ -474,7 +436,7 @@ class GetEpisodeResponse(_message.Message):
     next_refresh_at: _timestamp_pb2.Timestamp
     def __init__(self, episode: _Optional[_Union[_anime_pb2.Episode, _Mapping]] = ..., version: _Optional[int] = ..., next_refresh_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
-class GetCharacterResponse(_message.Message):
+class VisibleCharacter(_message.Message):
     __slots__ = ("character", "version", "next_refresh_at")
     CHARACTER_FIELD_NUMBER: _ClassVar[int]
     VERSION_FIELD_NUMBER: _ClassVar[int]
@@ -484,11 +446,29 @@ class GetCharacterResponse(_message.Message):
     next_refresh_at: _timestamp_pb2.Timestamp
     def __init__(self, character: _Optional[_Union[_anime_pb2.Character, _Mapping]] = ..., version: _Optional[int] = ..., next_refresh_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
+class GetAnimeResponse(_message.Message):
+    __slots__ = ("visible_anime",)
+    VISIBLE_ANIME_FIELD_NUMBER: _ClassVar[int]
+    visible_anime: VisibleAnime
+    def __init__(self, visible_anime: _Optional[_Union[VisibleAnime, _Mapping]] = ...) -> None: ...
+
+class GetEpisodeResponse(_message.Message):
+    __slots__ = ("visible_episode",)
+    VISIBLE_EPISODE_FIELD_NUMBER: _ClassVar[int]
+    visible_episode: VisibleEpisode
+    def __init__(self, visible_episode: _Optional[_Union[VisibleEpisode, _Mapping]] = ...) -> None: ...
+
+class GetCharacterResponse(_message.Message):
+    __slots__ = ("visible_character",)
+    VISIBLE_CHARACTER_FIELD_NUMBER: _ClassVar[int]
+    visible_character: VisibleCharacter
+    def __init__(self, visible_character: _Optional[_Union[VisibleCharacter, _Mapping]] = ...) -> None: ...
+
 class ListEpisodesResponse(_message.Message):
     __slots__ = ("episodes",)
     EPISODES_FIELD_NUMBER: _ClassVar[int]
-    episodes: _containers.RepeatedCompositeFieldContainer[GetEpisodeResponse]
-    def __init__(self, episodes: _Optional[_Iterable[_Union[GetEpisodeResponse, _Mapping]]] = ...) -> None: ...
+    episodes: _containers.RepeatedCompositeFieldContainer[VisibleEpisode]
+    def __init__(self, episodes: _Optional[_Iterable[_Union[VisibleEpisode, _Mapping]]] = ...) -> None: ...
 
 class ListEntityVersionsRequest(_message.Message):
     __slots__ = ("entity_type", "page_size", "after_id")

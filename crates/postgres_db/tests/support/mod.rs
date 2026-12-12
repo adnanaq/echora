@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use echora_domain::{EntityType, PageKey, Provider};
 use postgres_db::{
     ANIME_HASH_FORMAT, AnimeDetailsInput, AnimeRelationsAndGraphInput, AnimeScheduleAndStatsInput,
-    EPISODE_HASH_FORMAT, EpisodeReferenceInput, PageSource, SaveAnimeInput, SaveCharacterInput,
+    EPISODE_HASH_FORMAT, EpisodeReference, PageSource, SaveAnimeInput, SaveCharacterInput,
     SaveEpisodeInput,
 };
 use sqlx::PgPool;
@@ -155,7 +155,7 @@ pub fn build_anime_save(
     anime_id: Uuid,
     expected_version: i64,
     merged_record_hash: &str,
-    episodes: Vec<EpisodeReferenceInput>,
+    episodes: Vec<EpisodeReference>,
 ) -> SaveAnimeInput {
     SaveAnimeInput {
         anime_id,
