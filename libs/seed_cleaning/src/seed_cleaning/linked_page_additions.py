@@ -41,7 +41,7 @@ these differences:
 import logging
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import fields, replace
+from dataclasses import replace
 from functools import partial
 from itertools import chain
 from operator import itemgetter
@@ -341,16 +341,22 @@ def combine_linked_page_corrections(
     Returns:
         Every field's items, each step's after the step before it.
     """
+    steps = linked_page_corrections
     return LinkedPageCorrections(
-        **{
-            field.name: tuple(
-                chain.from_iterable(
-                    getattr(step_corrections, field.name)
-                    for step_corrections in linked_page_corrections
-                )
-            )
-            for field in fields(LinkedPageCorrections)
-        }
+        corrections=tuple(chain.from_iterable(step.corrections for step in steps)),
+        review_cases=tuple(chain.from_iterable(step.review_cases for step in steps)),
+        waiting_page_keys=tuple(
+            chain.from_iterable(step.waiting_page_keys for step in steps)
+        ),
+        not_found_page_keys=tuple(
+            chain.from_iterable(step.not_found_page_keys for step in steps)
+        ),
+        held_page_keys=tuple(
+            chain.from_iterable(step.held_page_keys for step in steps)
+        ),
+        conflicting_page_keys=tuple(
+            chain.from_iterable(step.conflicting_page_keys for step in steps)
+        ),
     )
 
 
