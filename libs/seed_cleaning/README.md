@@ -51,6 +51,7 @@ doubled provider, split work, linked page, partial source) are defined in the
 | **Seed correction**          | One change to the seed, by page: where a page of an entry ends up, or a page added to an entry (`SeedCorrection`). Corrections are rebuilt on every run.                              |
 | **Provider page store**      | `data/seed_cleaning/provider_pages.jsonl`: every fetched page's details, kept beyond the 7-day HTTP cache, so a rerun fetches only what is missing.                                   |
 | **Review file**              | `data/seed_cleaning/review.jsonl`: one case per decision left to a person, with the answers kept across runs.                                                                         |
+| **Unsettled case**           | A review case that neither its own answer nor a previous answer seeing every page places (`work_matching.ReviewCase.is_settled`). Its entries wait for the answer.                    |
 
 ## The run
 
@@ -82,7 +83,7 @@ flowchart TD
 
     subgraph second["Second pass"]
         direction TB
-        corrected["6. Build the corrected seed (excluding entries with an open case)"]
+        corrected["6. Build the corrected seed (excluding entries with an unsettled case)"]
         candidates["7. Find split-work candidates by title and link"]
         split["8. Place candidate groups by an answer or a previous answer"]
         corrected --> candidates --> split
@@ -90,7 +91,7 @@ flowchart TD
 
     subgraph searched["Searched pages"]
         direction TB
-        searched_decide["9. Decide each entry's searched pages on the entries as both passes leave them (excluding entries with an open case)"]
+        searched_decide["9. Decide each entry's searched pages on the entries as both passes leave them (excluding entries with an unsettled case)"]
     end
 
     seed --> fetch --> first
@@ -107,7 +108,7 @@ flowchart TD
     first -- "cases and corrections" --> write
     second -- "candidates, cases, and corrections" --> write
     searched -- "cases and corrections" --> write
-    write["10. Attach remaining previous answers and write entries_to_check.json, review.jsonl, corrections.jsonl, cleaned_seed.jsonl, and review_run.json"]
+    write["10. Attach remaining previous answers and write entries_to_check.json, review.jsonl, corrections.jsonl, cleaned_seed.jsonl (holding back entries with an unsettled case), and review_run.json"]
 ```
 
 Solid arrows give the order of the steps; dotted arrows are what the steps
@@ -140,15 +141,15 @@ First pass:
 
 Second pass:
 
-6. **Build the corrected seed** from the first pass's corrections, and leave out the entries of every case still open. See [Second pass](#second-pass).
+6. **Build the corrected seed** from the first pass's corrections, and leave out the entries of every unsettled case and the entries waiting on them. See [Second pass](#second-pass).
 7. **Find split-work candidates** among those entries, by title and by link. See [Split-work candidates](#split-work-candidates).
 8. **Place the candidate groups:** every group is one review case.
 
 Searched pages:
 
-9. **Decide each entry's searched pages** (AnimeSchedule) by the linked-page rules, on the entries as both passes' corrections leave them. An entry holding a page of a doubled-provider or split-work case still open is left out. See [Adding searched pages](#adding-searched-pages).
+9. **Decide each entry's searched pages** (AnimeSchedule) by the linked-page rules, on the entries as both passes' corrections leave them. An entry holding a page of an unsettled doubled-provider or split-work case is left out. See [Adding searched pages](#adding-searched-pages).
 
-10. **Write** `entries_to_check.json`, `review.jsonl` and `corrections.jsonl`, the second pass's corrections standing in for the first's, then `cleaned_seed.jsonl`, every entry as all the corrections leave it, then `review_run.json`, what the run did, and log the counts. See [Output files](#output-files).
+10. **Write** `entries_to_check.json`, `review.jsonl` and `corrections.jsonl`, the second pass's corrections standing in for the first's, then `cleaned_seed.jsonl`, every entry as all the corrections leave it except the entries an unsettled case holds back, then `review_run.json`, what the run did, and log the counts. See [Output files](#output-files).
 
 Each step is described below.
 
@@ -198,15 +199,17 @@ Entries joined through a shared match, link or several-works page form one
 group, which keeps every title match and link as its evidence
 (`candidate_evidence`), and is flagged when a page tying it is also linked from
 entries outside it. A group found by title alone is then judged by the
-providers with pages in two or more of its entries; a group with a link is
-kept whatever they share, since the link is evidence enough to ask a person:
+providers that list its entries apart, holding different pages of the provider
+in two or more of its entries. Entries listing the same page are tied by it,
+not listed apart. A group with a link is kept whatever they share, since the
+link is evidence enough to ask a person:
 
-| Shared providers | Group                           | Why                                                                                                           |
-| ---------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------- |
-| none             | kept                            | Nothing says the entries are different works.                                                                 |
-| one              | kept, marked with that provider | One provider listing the entries apart does not decide: such groups are sometimes one work and sometimes not. |
-| two or more      | dropped and logged              | Two providers each listing the entries apart points to different works.                                       |
-| MAL              | dropped and logged              | A work holds one page of each provider, so entries holding different MAL pages are never one work.            |
+| Providers listing the entries apart | Group                                                      | Why                                                                                                           |
+| ----------------------------------- | ---------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| none                                | kept, marked when exactly one provider has a shared page   | Nothing says the entries are different works; a shared page ties them.                                        |
+| one                                 | kept, marked with that provider                            | One provider listing the entries apart does not decide: such groups are sometimes one work and sometimes not. |
+| two or more                         | dropped and logged                                         | Two providers each listing the entries apart points to different works.                                       |
+| MAL                                 | dropped and logged                                         | A work holds one page of each provider, so entries holding different MAL pages are never one work.            |
 
 Title, type and year only find candidates, never decide that entries are one
 work: every candidate group goes to review (see
@@ -296,7 +299,7 @@ An `EntryGroup` holds the entries one review case places, with the evidence
 that grouped them. The first pass makes one group per entry with a doubled
 provider; the second makes one group per set of split-work candidates
 (`EntryGroup.from_candidates`). Candidate groups never share an entry, and the
-second pass leaves out entries with an open first-pass case, so no page is
+second pass leaves out entries with an unsettled first-pass case, so no page is
 placed by two groups at once.
 
 `correct_entry_groups` checks each group's pages as one combined entry, from
@@ -329,6 +332,22 @@ which keeps how corrections name every entry and page, and
 first pass's correction of the same page of the same seed entry: the second
 pass placed the page where the first left it, so its correction already holds
 the final place.
+
+Seed entries that share their reference page are a seed conflict
+(`index_seed_conflicts`): seed cleaning tells entries apart by their reference
+page, so such entries cannot be placed, answered or written apart. They are
+held back, named `seed entries sharing reference page <page key>`, until a
+release lists the pages once.
+
+Candidate groups are found among every corrected entry, held ones included.
+A group holding an entry of an unsettled first-pass case or of a seed conflict
+is not placed: its other entries wait, held back by the reasons holding that
+entry (`work_matching.hold_back_entry_groups`), until it is settled and
+the group can be placed whole. Written alone, such an entry could become a
+work that the group's answer later merges away. The group is listed in
+`entries_to_check.json` with the reasons it waits for. `index_holding_reasons`
+joins these waiting entries' pages with the unsettled cases' pages, for the
+searched pages and the cleaned seed.
 
 ### Seed corrections
 
@@ -643,7 +662,7 @@ The table lists every scenario, with a real example where one is known.
 
 | Scenario                                                                                                                                                                                                        | Outcome                                                                                                                        |
 | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| An entry's group waits for a review answer                                                                                                                                                                      | Its links are not read: its pages are not placed yet, so a link on one of them may belong to another work.                     |
+| An entry's group case is unsettled                                                                                                                                                                              | Its links are not read: its pages are not placed yet, so a link on one of them may belong to another work.                     |
 | A new entry built from an answer, or an entry every page left                                                                                                                                                   | Not read: a correction must name a seed entry that still has pages.                                                            |
 | A link to a manga page, or to a page of a provider that is not fetched (ANN, LiveChart, Simkl, AnimeCountdown)                                                                                                  | Ignored: a manga link names source material, and the other pages cannot be checked live.                                       |
 | The linked page's fetch failed, or the run used `--no-fetch`                                                                                                                                                    | Waiting, with no decision; the next run that fetches tries it again.                                                           |
@@ -673,8 +692,8 @@ year or episode count disagrees with its entry goes to review as a
 - **When:** after both passes, on the entries as every correction leaves them.
   A split-work answer then never has to place a searched page, and the
   split-work cases keep their names and answers.
-- **Which entries:** every seed entry. An entry holding a page of a
-  doubled-provider or split-work case still open, in either pass, is left out
+- **Which entries:** every seed entry. An entry holding a page of an
+  unsettled doubled-provider or split-work case, in either pass, is left out
   until answered. New entries built from answers and removed entries are left
   out, as for linked pages.
 - **Which pages:** the pages searched by the entry's own pages
@@ -732,7 +751,8 @@ the chance of a ban.
 `enrichment-service` logs the fetch plan and progress per provider, a count per
 fetch outcome and the first failures, the entries found, the corrections by
 kind, the review cases open and answered, the open cases placed by a previous
-answer, and the linked pages waiting, not found, or held under another address.
+answer, the linked pages waiting, not found, or held under another address, and
+each entry held back from the cleaned seed with the cases holding it.
 
 Files are written to the `data_dir` passed in `StartSeedCleaningRequest`
 (typically `data/seed_cleaning/`, git-ignored). The provider page store is
@@ -741,9 +761,9 @@ Files are written to the `data_dir` passed in `StartSeedCleaningRequest`
 | File                        | Written                                                                                                                                                                     | Holds                                                                                                                                                                                                                                | Used for                                                                                                                                         |
 | --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `provider_pages.jsonl`      | During the run, a line per page as each fetch returns (steps 1 and 2); never when `no_fetch=true`. Added to across runs, never rewritten.                                   | Every fetched page's details, one per line, dead pages included; see `ProviderPageStore`.                                                                                                                                            | Read by every step that decides: links, episode counts and air dates. Kept beyond the 7-day HTTP cache, so a rerun fetches only what is missing. |
-| `entries_to_check.json`     | At the end of the run (step 10). Rewritten each run.                                                                                                                         | The seed's `$schema` (its address names the release), the doubled-provider entries with their doubled pages, and the split-work candidate groups with their entries, their evidence and whether a tying page is linked from outside. | Read by people, to see what a release holds to check, and by the review page, for the titles of corrected entries.                               |
+| `entries_to_check.json`     | At the end of the run (step 10). Rewritten each run.                                                                                                                         | The seed's `$schema` (its address names the release), the doubled-provider entries with their doubled pages, and the split-work candidate groups with their entries, their evidence, whether a tying page is linked from outside, and the reasons a group set aside waits for (`waiting_reasons`, empty for a group placed). | Read by people, to see what a release holds to check, and by the review page, for the titles of corrected entries.                               |
 | `review.jsonl`              | At the end of the run (step 10), after both passes; read at the start of the next. Rewritten each run, answers kept.                                                         | One case per entry group the rules cannot place and per linked page they cannot add, with the evidence, reasons and suggested answer; see `ReviewFile`.                                                                              | A person writes each case's `answer`; the next run reads the answers back and turns the valid ones into corrections.                             |
 | `corrections.jsonl`         | At the end of the run (step 10). Rewritten each run.                                                                                                                         | Every `SeedCorrection` of both passes, merged, sorted by entry reference page and page key.                                                                                                                                          | The review page's Corrections tab, and people reading what each correction did and why.             |
-| `cleaned_seed.jsonl`        | At the end of the run (step 10), after `corrections.jsonl`. Rewritten each run.                                                                                              | One line per work (`work_matching.WorkPageKeys`): its source page keys and partial-source page keys, every correction applied. Entries keep the seed's order, entries left without pages are dropped, and new entries come last. | The seed load (`LoadSeedReleaseWorkflow`), which creates new works and relinks moved pages. The downloaded release is never edited.              |
-| `review_run.json`           | At the end of the run (step 10). Rewritten each run.                                                                                                                         | What the run did (`SeedCleaningRunResult`): its seed file and times, the correction counts, the answers it rejected or found no case for, the case names and the new ones, and every answer as it wrote it.                          | The review page's run summary, each case's original value, and the seed file the page's Run reuses.                                              |
+| `cleaned_seed.jsonl`        | At the end of the run (step 10), after `corrections.jsonl`. Rewritten each run.                                                                                              | One line per work (`work_matching.WorkPageKeys`): its source page keys and partial-source page keys, every correction applied. Entries keep the seed's order, entries left without pages are dropped, and new entries come last. An entry whose own pages hold a page of an unsettled case has no line until the case is answered (`work_matching.find_held_back_entries`), and neither has a seed entry sharing its reference page with another, nor a split-work partner of a held entry; listing such a page only as a partial source does not hold an entry back. Same inputs write a byte-identical file. | The seed load (`LoadSeedReleaseWorkflow`), which creates new works and relinks moved pages. The downloaded release is never edited.              |
+| `review_run.json`           | At the end of the run (step 10). Rewritten each run. Read by the next run before anything else, the fetch included, so a result it cannot read stops that run with no file in the folder changed. | What the run did (`SeedCleaningRunResult`): its seed file and times, the correction counts, the answers it rejected or found no case for, each entry held back from the cleaned seed with the reasons holding it (unsettled cases or seed conflicts), the case names and the new ones, and every answer as it wrote it.                          | The review page's run summary, each case's original value, and the seed file the page's Run reuses.                                              |
 | `not_listed_searches.jsonl` | During the fetch, a line per AnimeSchedule search that finds nothing; never when `no_fetch=true`. Rewritten without other releases' lines when a new release is fetched.    | The page key each search was made by, and the release.                                                                                                                                                                               | Skipping those searches for the rest of the release.                                                                                             |

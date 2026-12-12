@@ -124,20 +124,35 @@ the local path does not.
 
 ### 2. Get the anime database
 
-`data/` is gitignored, so the seed dataset is **not** in the clone. The
-enrichment service reads it from:
+The seed release is **not** in the clone. Seed cleaning reads it from:
 
 ```text
-assets/seed_data/anime-offline-database.json
+assets/seed_data/anime-offline-database-minified.json
 ```
 
-Download it from the [manami-project/anime-offline-database](https://github.com/manami-project/anime-offline-database)
-project (this repo was last built against the `2026-02` tag — the tag is
-recorded in the file's own `$schema` field) and place it at that path.
+Download `anime-offline-database-minified.json` from a release of
+[cedya77/anime-offline-database](https://github.com/cedya77/anime-offline-database/releases)
+and place it at that path. The release tag is recorded in the file's own
+`$schema` field.
 
-Skip this only if you will not run the enrichment pipeline. Without it the
-enrichment service still starts and reports healthy — `RunPipeline` is what
-fails.
+Seed cleaning runs in `enrichment-service` and is started through
+`EnrichmentService/StartSeedCleaning`. With the Docker stack up (Path A):
+
+```bash
+grpcurl -plaintext -import-path protos \
+  -proto enrichment_service/v1/enrichment_service.proto \
+  -d '{"seed_file": "/app/assets/seed_data/anime-offline-database-minified.json", "data_dir": "/app/data/seed_cleaning"}' \
+  localhost:8002 enrichment_service.v1.EnrichmentService/StartSeedCleaning
+```
+
+The run writes `cleaned_seed.jsonl` to `data/seed_cleaning/`, beside the review
+cases the [review page](apps/review_page/README.md) shows. An entry with an open
+review case is left out of `cleaned_seed.jsonl` until the case is answered. The
+run's options and files are described in the
+[`libs/seed_cleaning` README](libs/seed_cleaning/README.md#running-it).
+
+Skip this only if you will not run seed cleaning. The services start and report
+healthy without it.
 
 ---
 
