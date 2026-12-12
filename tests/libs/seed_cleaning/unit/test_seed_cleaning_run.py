@@ -428,6 +428,20 @@ def test_run_seed_cleaning_answered_case_releases_searched_page(
     ]
 
 
+def test_run_seed_cleaning_page_linked_and_searched_added_once(
+    seed_document, store, data_dir
+) -> None:
+    anilist = "https://anilist.co/anime/77"
+    schedule = "https://animeschedule.net/anime/linked-show"
+    seed_document["data"].append(_seed_entry("Linked Show", anilist))
+    store.add_pages(
+        _page(anilist, schedule),
+        ProviderPage.read_canonical_record(schedule, {"title": "Linked Show"}, anilist),
+    )
+    _run(seed_document, store, data_dir)
+    assert _read_correction_page_keys(data_dir) == ["animeschedule:anime:linked-show"]
+
+
 def test_run_seed_cleaning_same_inputs_write_same_files(
     seed_document, store, data_dir
 ) -> None:
