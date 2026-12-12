@@ -10,18 +10,20 @@ The service is defined in `protos/postgres_service/v1/postgres_service.proto`.
 | --- | --- |
 | `StorePage` | Stores one fetch of a provider page, and reports whether the page changed |
 | `LoadAnime` | Returns a work's pages, corrections, known episodes and version, for its merge |
-| `SaveAnime` | Saves a merged work, creates the episodes it newly lists, and returns their IDs |
-| `LoadEpisode` | Returns an episode's pages, list entries, corrections and version |
+| `SaveAnime` | Saves a merged work, creates the episodes it newly lists, and returns their IDs; a work whose `id` differs from the request's is refused |
+| `LoadEpisode` | Returns an episode's source pages, list entries, corrections and version |
 | `SaveEpisode` | Saves a merged episode |
 | `MarkEpisodeAired` | Writes the episode's aired notification once |
-| `LoadCharacter` | Returns a character's pages, corrections and version |
+| `LoadCharacter` | Returns a character's source pages, corrections and version |
 | `SaveCharacter` | Saves a merged character, with the works its `animeography` names, each by its work page |
 | `FindEntitiesByPages` | Batch-looks up undeleted anime, episode and character owners of provider pages with their roles and versions |
 | `CreateAnime`, `RelinkPages`, `DeleteAnime` | Creates unmerged works with UUIDv7 IDs and page links, links or moves pages between works, and soft-deletes works (cascading to child episodes) with optimistic version checking and idempotent retries |
-| `ListEntityPages`, `RecordRefresh` | Lists linked provider pages for an entity, and records refresh outcomes |
-| `ListDueAnime`, `ListDueEpisodes`, `ListDueCharacters` | Pages through due works, ongoing/upcoming episodes, and characters |
-| `ListUpcomingEpisodes`, `ListScoreAnime`, `ListRequestedMerges`, `ListDuePages` | Lists upcoming episodes, daily score works, pending merges, and budgeted provider due pages |
-| `GetAnime`, `GetEpisode`, `ListEpisodes`, `GetCharacter`, `ListEntityVersions` | Reads visible merged entities with `version` and `next_refresh_at`, and pages entity versions |
+| `LoadRefreshState`, `RecordRefresh` | Loads where a refresh starts (an entity's linked pages with their fetch state, and its merge version), and records refresh outcomes |
+| `ListDueEntities` | Pages through one entity type's due entities: works, episodes and characters of ongoing and upcoming works |
+| `ListUpcomingEpisodes`, `ListRequestedMerges`, `ListDuePages` | Lists upcoming episodes, pending merges, and one provider's due source pages for the budgeted fetcher |
+| `GetAnime`, `GetEpisode`, `ListEpisodes`, `GetCharacter`, `ListEntityVersions` | Reads visible entities (`VisibleAnime`, `VisibleEpisode`, `VisibleCharacter`: merged and undeleted, with `version` and `next_refresh_at`), and pages entity versions |
+
+Every paged list takes a `page_size` from 1 to 1,000, and `ListRequestedMerges` a `limit` in the same range. Each save refuses an entity whose `id` is set and differs from the request's.
 
 The server also answers `grpc.health.v1.Health`.
 

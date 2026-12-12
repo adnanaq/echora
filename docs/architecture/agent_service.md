@@ -1076,7 +1076,7 @@ Since a value is written once, these two columns are the only way to find, and w
 
 ### PostgreSQL Service methods
 
-The agent methods follow the service's existing verbs: `Get` reads one entity, `List` reads several rows, `Save` writes, `Create` opens an approval item and `Add` inserts into a lookup. Methods the generic workflows call take an `entity_type`, as `ListEntityPages` does. A field is named by `field_name`, and a list of fields by `field_names`. Each method returns only what its caller acts on.
+The agent methods follow the service's existing verbs: `Get` reads one entity, `List` reads several rows, `Save` writes, `Create` opens an approval item and `Add` inserts into a lookup. Methods the generic workflows call take an `entity_type`, as `LoadRefreshState` and `ListDueEntities` do. A field is named by `field_name`, and a list of fields by `field_names`. Each method returns only what its caller acts on.
 
 | Method | Called by | Request | Response |
 |---|---|---|---|

@@ -286,7 +286,7 @@ message MergeAnimeResponse {  // (ECHO-105)
 message MergeEpisodeRequest {  // (ECHO-109)
   string episode_id = 1;
   string anime_id = 2;
-  repeated shared_proto.v1.StoredPage pages = 3;
+  repeated shared_proto.v1.StoredPage source_pages = 3;          // from LoadEpisodeResponse ~~(ECHO-176)~~
   repeated shared_proto.v1.FieldCorrection corrections = 4;
   repeated shared_proto.v1.EpisodeListEntry list_entries = 5;  // merged with the pages, so an episode with no page of its own still merges
   int32 episode_number = 6;                                    // from LoadEpisodeResponse (ECHO-108)
@@ -299,7 +299,7 @@ message MergeEpisodeResponse {  // (ECHO-109)
 
 message MergeCharacterRequest {  // (ECHO-110)
   string character_id = 1;
-  repeated shared_proto.v1.StoredPage pages = 2;
+  repeated shared_proto.v1.StoredPage source_pages = 2;          // from LoadCharacterResponse ~~(ECHO-176)~~
   repeated shared_proto.v1.FieldCorrection corrections = 3;
 }
 
@@ -397,13 +397,10 @@ service PostgresService {
   rpc DeleteAnime(DeleteAnimeRequest) returns (DeleteAnimeResponse);  // ~~(ECHO-107)~~
 
   // What is due
-  rpc ListEntityPages(ListEntityPagesRequest) returns (ListEntityPagesResponse);  // ~~(ECHO-108)~~
+  rpc LoadRefreshState(LoadRefreshStateRequest) returns (LoadRefreshStateResponse);  // ~~(ECHO-108)~~ ~~(ECHO-176)~~
   rpc RecordRefresh(RecordRefreshRequest) returns (RecordRefreshResponse);  // ~~(ECHO-108)~~
-  rpc ListDueAnime(ListDueAnimeRequest) returns (ListDueAnimeResponse);  // ~~(ECHO-108)~~ ~~(ECHO-90)~~
-  rpc ListDueEpisodes(ListDueEpisodesRequest) returns (ListDueEpisodesResponse);  // ~~(ECHO-108)~~ ~~(ECHO-90)~~
-  rpc ListDueCharacters(ListDueCharactersRequest) returns (ListDueCharactersResponse);  // ~~(ECHO-108)~~ ~~(ECHO-90)~~
+  rpc ListDueEntities(ListDueEntitiesRequest) returns (ListDueEntitiesResponse);  // ~~(ECHO-108)~~ ~~(ECHO-176)~~
   rpc ListUpcomingEpisodes(ListUpcomingEpisodesRequest) returns (ListUpcomingEpisodesResponse);  // ~~(ECHO-108)~~
-  rpc ListScoreAnime(ListScoreAnimeRequest) returns (ListScoreAnimeResponse);  // ~~(ECHO-108)~~
   rpc ListRequestedMerges(ListRequestedMergesRequest) returns (ListRequestedMergesResponse);  // ~~(ECHO-108)~~
   rpc MarkEpisodeAired(MarkEpisodeAiredRequest) returns (MarkEpisodeAiredResponse);  // (ECHO-103)
 
@@ -471,7 +468,7 @@ message LoadAnimeResponse {  // (ECHO-98)
 message SaveAnimeRequest {  // (ECHO-98)
   string anime_id = 1;
   int64 expected_version = 2;
-  shared_proto.v1.Anime anime = 3;
+  shared_proto.v1.Anime anime = 3;           // an anime.id that is set must equal anime_id, else INVALID_ARGUMENT ~~(ECHO-176)~~
   int32 merge_version = 4;                   // the mapping and merge code that produced the save; must be positive (> 0), else INVALID_ARGUMENT (~~ECHO-111~~)
   repeated shared_proto.v1.RelationClaim relation_claims = 5;  // stored in anime_related_anime_claim (ECHO-102) (ECHO-133)
   repeated shared_proto.v1.EpisodeReference episodes = 6;      // (ECHO-103)
@@ -492,7 +489,7 @@ message LoadEpisodeRequest {  // (ECHO-103)
 message LoadEpisodeResponse {  // (ECHO-103)
   int64 version = 1;
   string anime_id = 2;
-  repeated shared_proto.v1.StoredPage pages = 3;
+  repeated shared_proto.v1.StoredPage source_pages = 3;  // the episode's fetched source pages ~~(ECHO-176)~~
   repeated shared_proto.v1.FieldCorrection corrections = 4;
   repeated shared_proto.v1.EpisodeListEntry list_entries = 5;
   int32 episode_number = 6;                  // the number the work's list assigned; the merge keeps it (ECHO-108)
@@ -501,7 +498,7 @@ message LoadEpisodeResponse {  // (ECHO-103)
 message SaveEpisodeRequest {  // (ECHO-103)
   string episode_id = 1;
   int64 expected_version = 2;
-  shared_proto.v1.Episode episode = 3;
+  shared_proto.v1.Episode episode = 3;       // an episode.id that is set must equal episode_id, else INVALID_ARGUMENT ~~(ECHO-176)~~
   int32 merge_version = 4;
   repeated shared_proto.v1.PageSource page_sources = 5;  // from MergeEpisodeResponse (ECHO-108)
 }
@@ -512,14 +509,14 @@ message LoadCharacterRequest {  // (ECHO-104)
 
 message LoadCharacterResponse {  // (ECHO-104)
   int64 version = 1;
-  repeated shared_proto.v1.StoredPage pages = 2;
+  repeated shared_proto.v1.StoredPage source_pages = 2;  // the character's fetched source pages ~~(ECHO-176)~~
   repeated shared_proto.v1.FieldCorrection corrections = 3;
 }
 
 message SaveCharacterRequest {  // (ECHO-104)
   string character_id = 1;
   int64 expected_version = 2;
-  shared_proto.v1.Character character = 3;
+  shared_proto.v1.Character character = 3;   // a character.id that is set must equal character_id, else INVALID_ARGUMENT ~~(ECHO-176)~~
   int32 merge_version = 4;
   repeated shared_proto.v1.PageSource page_sources = 5;  // from MergeCharacterResponse (ECHO-108)
 }
@@ -527,7 +524,7 @@ message SaveCharacterRequest {  // (ECHO-104)
 // Every RPC has its own request and response, since buf's STANDARD lint
 // (RPC_REQUEST_STANDARD_NAME, RPC_RESPONSE_STANDARD_NAME, RPC_REQUEST_RESPONSE_UNIQUE)
 // refuses a shared one. Fields several RPCs need live in one shared message they wrap,
-// such as DueEntitiesQuery. (ECHO-90)
+// such as VisibleEpisode. (ECHO-90) ~~(ECHO-176)~~
 message SaveEpisodeResponse {  // (ECHO-103)
   bool has_changed = 1;
   int64 version = 2;
@@ -603,22 +600,24 @@ message DeleteAnimeRequest {  // ~~(ECHO-107)~~
   optional string merged_into_anime_id = 3;
 }
 
-message DueEntitiesQuery {  // (ECHO-108) (ECHO-90)
-  google.protobuf.Timestamp due_before = 1;  // the sweep's fixed cutoff, compared with next_refresh_at
-  int32 older_after_years = 2;               // entities older than this refresh only when opened; 0 to 1000
-  int32 page_size = 3;
-  optional google.protobuf.Timestamp after_next_refresh_at = 4;  // keyset: the last row of the previous page
-  optional string after_id = 5;
-  int32 merge_version = 6;                   // the current merge code; entities merged by older code are due whatever their age
+message ListDueEntitiesRequest {  // ~~(ECHO-108)~~ ~~(ECHO-176)~~
+  shared_proto.v1.EntityType entity_type = 1;    // UNSPECIFIED is INVALID_ARGUMENT
+  google.protobuf.Timestamp due_before = 2;      // the sweep's fixed cutoff, compared with next_refresh_at; required
+  int32 on_demand_refresh_age_years = 3;         // ON_DEMAND_REFRESH_AGE_YEARS: entities first aired longer ago refresh only when opened; 0 to 1000
+  int32 page_size = 4;                           // 1 to 1000
+  optional DueCursor previous_page_cursor = 5;   // the previous page's last row; unset on the first page
+  int32 merge_version = 6;                       // the current merge code; entities merged by older code are due whatever their age
 }
 
-// Each ListDue RPC wraps the shared query, and lists the due entities in (next_refresh_at, id) order.
-message ListDueAnimeRequest { DueEntitiesQuery query = 1; }            // (ECHO-90); a missing query is INVALID_ARGUMENT
-message ListDueAnimeResponse { repeated DueEntity entities = 1; }      // (ECHO-90)
-message ListDueEpisodesRequest { DueEntitiesQuery query = 1; }         // (ECHO-90)
-message ListDueEpisodesResponse { repeated DueEntity entities = 1; }   // (ECHO-90)
-message ListDueCharactersRequest { DueEntitiesQuery query = 1; }       // (ECHO-90)
-message ListDueCharactersResponse { repeated DueEntity entities = 1; } // (ECHO-90)
+// The last row of a due page: where the next page starts in (next_refresh_at, id) order.
+message DueCursor {  // ~~(ECHO-176)~~
+  optional google.protobuf.Timestamp next_refresh_at = 1;  // unset when that row was due now
+  string entity_id = 2;                                    // required, so a time is never sent without its row
+}
+
+message ListDueEntitiesResponse {  // ~~(ECHO-176)~~
+  repeated DueEntity entities = 1;               // in (next_refresh_at, id) order
+}
 
 message DueEntity {  // (ECHO-108)
   string entity_id = 1;
@@ -640,12 +639,12 @@ message UpcomingEpisode {  // (ECHO-108)
   google.protobuf.Timestamp expected_air_at = 4;
 }
 
-message ListEntityPagesRequest {  // (ECHO-108)
+message LoadRefreshStateRequest {  // (ECHO-108) ~~(ECHO-176)~~
   shared_proto.v1.EntityType entity_type = 1;
   string entity_id = 2;
 }
 
-message ListEntityPagesResponse {  // (~~ECHO-108~~, ~~ECHO-111~~)
+message LoadRefreshStateResponse {  // (~~ECHO-108~~, ~~ECHO-111~~, ~~ECHO-176~~)
   repeated EntityPage pages = 1;             // malformed stored page keys are skipped and logged rather than blocking the entity
   optional int32 merge_version = 2;          // entity's stored merge_version; unset before first merge
 }
@@ -675,19 +674,9 @@ enum RefreshOutcome {  // (ECHO-108)
 
 message RecordRefreshResponse {}  // (ECHO-108)
 
-message ListScoreAnimeRequest {  // (ECHO-108)
-  int32 lookback_days = 1;                   // finished works stay in for this many days after aired_to; 0 to 36500
-  int32 page_size = 2;
-  optional string after_id = 3;              // keyset: the last ID of the previous page
-}
-
-message ListScoreAnimeResponse {  // (ECHO-108)
-  repeated string anime_ids = 1;
-}
-
 message ListRequestedMergesRequest {  // (ECHO-108)
   shared_proto.v1.EntityType entity_type = 1;
-  int32 limit = 2;
+  int32 limit = 2;                           // 1 to 1000; not paged, since merged entities leave the list ~~(ECHO-176)~~
 }
 
 message ListRequestedMergesResponse {  // (ECHO-108)
@@ -880,31 +869,33 @@ message GetEpisodeRequest { string episode_id = 1; }      // (ECHO-108) (ECHO-90
 message ListEpisodesRequest { string anime_id = 1; }      // (ECHO-108) (ECHO-90); the work whose episodes to list
 message GetCharacterRequest { string character_id = 1; }  // (ECHO-108) (ECHO-90)
 
-message GetAnimeResponse {  // (ECHO-108)
+// A visible entity is merged at least once and not deleted, read through the *_visible views.
+message VisibleAnime {  // ~~(ECHO-176)~~
   shared_proto.v1.Anime anime = 1;
   int64 version = 2;                         // the version the vector service stores in the point
   google.protobuf.Timestamp next_refresh_at = 3;  // unset when due now; the backend decides an open's refresh from it
 }
 
-message GetEpisodeResponse {  // (ECHO-108)
+message VisibleEpisode {  // ~~(ECHO-176)~~
   shared_proto.v1.Episode episode = 1;
   int64 version = 2;
   google.protobuf.Timestamp next_refresh_at = 3;  // unset when due now; the backend decides an open's refresh from it
 }
 
-message GetCharacterResponse {  // (ECHO-108)
+message VisibleCharacter {  // ~~(ECHO-176)~~
   shared_proto.v1.Character character = 1;
   int64 version = 2;
   google.protobuf.Timestamp next_refresh_at = 3;  // unset when due now; the backend decides an open's refresh from it
 }
 
-message ListEpisodesResponse {  // (ECHO-108)
-  repeated GetEpisodeResponse episodes = 1;
-}
+message GetAnimeResponse { VisibleAnime visible_anime = 1; }               // (ECHO-108) ~~(ECHO-176)~~
+message GetEpisodeResponse { VisibleEpisode visible_episode = 1; }         // (ECHO-108) ~~(ECHO-176)~~
+message GetCharacterResponse { VisibleCharacter visible_character = 1; }   // (ECHO-108) ~~(ECHO-176)~~
+message ListEpisodesResponse { repeated VisibleEpisode episodes = 1; }     // (ECHO-108) ~~(ECHO-176)~~
 
 message ListEntityVersionsRequest {  // (ECHO-108)
   shared_proto.v1.EntityType entity_type = 1;
-  int32 page_size = 2;
+  int32 page_size = 2;                       // 1 to 1000 ~~(ECHO-176)~~
   optional string after_id = 3;              // keyset: the last ID of the previous page
 }
 
@@ -918,8 +909,8 @@ message EntityVersion {  // (ECHO-108)
 }
 
 message ListDuePagesRequest {  // (ECHO-108)
-  string provider = 1;                       // 'anidb'
-  int32 page_size = 2;
+  string provider = 1;                       // any provider; the budgeted fetcher asks for 'anidb'
+  int32 page_size = 2;                       // 1 to 1000 ~~(ECHO-176)~~
 }
 
 message ListDuePagesResponse {  // (ECHO-108)
@@ -957,14 +948,14 @@ message DuePage {  // (ECHO-108)
 - ~~**`LoadAnime` returns the work's known episodes.** `known_episodes` holds every undeleted episode with its page keys and list entries, so the merge keeps their IDs. (ECHO-103)~~
 - ~~**Rule violations are not retried.** A unique violation returns `FAILED_PRECONDITION`, such as a new episode ID for a number an undeleted episode holds, and a foreign-key violation returns `INVALID_ARGUMENT`, such as an unknown lookup value. Both are permanent, so the activity does not retry them, where `INTERNAL` would be retried. (ECHO-103)~~
 - ~~**`MarkEpisodeAired`** writes `notification.episode.aired` once, when the episode's `aired_at` has passed and `aired_notified_at` is unset. The tracker calls it at air time, so the notification does not depend on a save changing something. (ECHO-103)~~
-- **`ListDuePages`** lists one budgeted provider's pages in due order with their work, for the budgeted fetcher. (ECHO-108)
+- **`ListDuePages`** lists one provider's source pages in due order with their work, for the budgeted fetcher. The service does not know which providers are budgeted. (ECHO-108) ~~(ECHO-176)~~
 - ~~**`SaveAnime` stores each episode's list entries** in `episode_list_entry`.~~
   - ~~An existing episode whose entries changed is made due at once and returned in `updated_episode_ids`, so the refresh starts it. (ECHO-103)~~
 - **Works exist before their first merge.** See [[Database Schema#4. Writes and Deletes|Database Schema]].
   - ~~`CreateAnime` writes the work's ID and page links with `merged_at` unset, and links pages that were never fetched. (ECHO-107)~~
   - The `Get*` and listing methods skip such works. (ECHO-108)
   - ~~The save that first sets `merged_at` writes `anime.created`. (ECHO-98)~~
-- **`ListEntityPages` and `RecordRefresh`** give a refresh its due pages and record its outcome, including a refresh that changed nothing, one that left pages failed, and one that failed. (ECHO-108)
+- **`LoadRefreshState` and `RecordRefresh`** load where a refresh starts (the entity's pages with their fetch state, and its merge version) and record where it ended, including a refresh that changed nothing, one that left pages failed, and one that failed. (ECHO-108)
 - **Message size.** Every method that carries page bodies (`StorePage`, `LoadAnime`, `MergeAnime`, `MergeEpisode`, `MergeCharacter` and their loads) runs with a 64 MB limit, set on every server and every client: `max_decoding_message_size` and `max_encoding_message_size` in `tonic`, whose decoding limit defaults to 4 MB on both ends, and `grpc.max_receive_message_length` and `grpc.max_send_message_length` in `grpcio`. Messages are gzip-compressed.
   - ~~The PostgreSQL Service sets the limit and compression on its server. It returns `RESOURCE_EXHAUSTED` only for a message over the limit, never for a passing condition, so it is not retried. (ECHO-97)~~
   - The Enrichment Service sets them on its server, and returns a provider's throttling as `UNAVAILABLE`. (ECHO-99)
@@ -973,9 +964,10 @@ message DuePage {  // (ECHO-108)
 - **A page view writes nothing.** The backend decides from `next_refresh_at` in the `Get*` response whether an opened entity is due, so a view costs one read, and a cached one none. (ECHO-108)
 - **`ListRequestedMerges`** returns the entities whose `merge_requested_at` is set, through a partial index. The sweep starts their refreshes before paging the due queries. (ECHO-108)
 - **`DecideApproval`** (planned with the approval queue) records a reviewer's decision and, when approved, applies it in the same transaction: a correction, a page move, a dead page or a character merge. It sets `merge_requested_at` on every entity it touched, except for an AI-only field, which it writes into the visible field itself with the entity's version and outbox row, see [[agent_service#Who writes an AI-only field|Agent Service]]. It refuses a correction whose field name the model does not have. An approved `ai_draft` saves its AI value, and an approved feel term joins its list and is given to the works that proposed it by the same rule as `AssignFeelTerms`: only a work with that field's AI value, no correction of that field, and fewer than 7 terms in `anime_atmosphere` or `anime_mood`, in chunks of about 100 works, each its own transaction. (P-ECHO-15; ECHO-167 for AI drafts and feel terms, ECHO-132 for corrections)
-- **`ListDueAnime`, `ListDueEpisodes` and `ListDueCharacters`** page by `(next_refresh_at, id)` from a fixed cutoff. `RecordRefresh` sets `next_refresh_at` past the cutoff for every refresh that finishes, so a sweep never picks the same entity twice. (ECHO-108)
+- **`ListDueEntities`** pages one entity type's due entities by `(next_refresh_at, id)` from a fixed cutoff, through a `DueCursor` holding the previous page's last row. `RecordRefresh` sets `next_refresh_at` past the cutoff for every refresh that finishes, so a sweep never picks the same entity twice. (ECHO-108) ~~(ECHO-176)~~
+- ~~**Paged lists are bounded.** Every `page_size`, and the `limit` of `ListRequestedMerges`, is 1 to 1,000, so one call never returns everything at once. A larger value is `INVALID_ARGUMENT`. (ECHO-176)~~
+- ~~**A save keeps its entity's ID.** `SaveAnime`, `SaveEpisode` and `SaveCharacter` refuse with `INVALID_ARGUMENT` an entity whose `id` is set and differs from the request's, since an ID is assigned once and never changes. (ECHO-176)~~
 - **`ListUpcomingEpisodes`** returns the listed episodes airing in the window, and also the next episode a work's broadcast announces before any provider lists it, with `episode_id` unset. (ECHO-108)
-- **`ListScoreAnime`** pages the works whose scores refresh daily, ongoing or finished within `lookback_days`. A finished work without an end date is left to the weekly sweep. (ECHO-108)
 - **`GetEntityFieldStates` to `AddFeelTerms`** serve the Agent Service's workflows (ECHO-162) and its feel pass (ECHO-163). What each reads and writes, and why, is in [[agent_service|Agent Service]]'s PostgreSQL Service methods. `SaveAiFieldOutcomes` writes a run's fields in one transaction and skips a field that already holds a value or an open draft, so a retried save writes nothing twice.
 - **`ListFranchiseLinks`** streams one row per pair of works joined by a franchise link, after the crossover rule, with whether a reviewer confirmed it. **`CreateLinkCheckApprovals`** writes a `link_check` approval request per candidate and skips a candidate that already has an open request. See [[Database Schema#Link check|Database Schema]]. (P-ECHO-22)
 - **`ExportCorrections`** streams every correction, crossover mark and confirmed link, for a file kept in the repository. **`ImportCorrections`** loads that file into a rebuilt database, skipping rows it already holds. (P-ECHO-15)

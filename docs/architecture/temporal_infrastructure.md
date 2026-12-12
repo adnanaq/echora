@@ -77,7 +77,7 @@ The Agent Service is a second worker, written in Python with the [Temporal Pytho
 | **Workflow** | A durable, resumable run: one refresh of a work, an episode or a character, a sweep, a seed load, one tracked episode, or an agent branch run or fill pass. |
 | **Activity** | One step of a workflow, a gRPC call to another service. Retried on its own when it fails. |
 | **Timer** | A durable wait, such as a tracked episode sleeping until its air time. |
-| **Schedule** | A recurring start: the weekly sweep, the daily score refresh, the daily episode tracking, and the 15-minute requested merges, each with the `Skip` overlap policy so a run still going is never started twice. |
+| **Schedule** | A recurring start: the weekly sweep, the daily episode tracking, and the 15-minute requested merges, each with the `Skip` overlap policy so a run still going is never started twice. |
 | **Signal** | A fire-and-forget message to a running workflow, such as `merge_requested` sent to a work's refresh after an agent branch run saves a value. |
 | **Update** | A validated request to a running workflow, such as `fetch_requested` (rejected before history if its payload is malformed). |
 | **Priority and fairness** | The order tasks leave a queue: user requests first, then episode tracking, then the sweep and the seed load sharing what is left. |
