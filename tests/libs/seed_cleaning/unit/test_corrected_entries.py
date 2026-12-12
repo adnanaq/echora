@@ -196,6 +196,55 @@ def test_build_corrected_entries_renamed_old_address_dropped(
 
 
 @pytest.mark.parametrize(
+    ("destination_fields", "destination_page_keys"),
+    [
+        (
+            {"placement_word": "work 2", "new_entry_key": "mal:anime:1 work 2"},
+            ["anime_planet:anime:new-name"],
+        ),
+        (
+            {
+                "placement_word": "other work",
+                "target_entry_reference_page": "mal:anime:9",
+            },
+            ["mal:anime:9", "anime_planet:anime:new-name"],
+        ),
+    ],
+)
+def test_build_corrected_entries_renamed_page_moving_joins_under_current_key_only(
+    store, destination_fields, destination_page_keys
+) -> None:
+    works = KnownWorkEntriesFromSeed(
+        [
+            _build_seed_entry("Show", MAL, NEW_PLANET, OLD_PLANET),
+            _build_seed_entry("Show Movie", TARGET_MAL),
+        ]
+    )
+    corrections = [
+        SeedCorrection(
+            entry_reference_page="mal:anime:1",
+            page_key="anime_planet:anime:new-name",
+            address=NEW_PLANET,
+            reason="review answer",
+            **destination_fields,
+        ),
+        SeedCorrection(
+            entry_reference_page="mal:anime:1",
+            page_key="anime_planet:anime:old-name",
+            address=OLD_PLANET,
+            renamed_to="anime_planet:anime:new-name",
+            reason="review answer",
+            **destination_fields,
+        ),
+    ]
+    assert [
+        list(corrected_entry.entry.addresses_by_page_key)
+        for corrected_entry in build_corrected_entries(corrections, works, store)
+        if corrected_entry.entry is not None
+    ] == [["mal:anime:1"], destination_page_keys]
+
+
+@pytest.mark.parametrize(
     ("placement_word", "page_drop_fields"),
     [
         (None, {"is_dead_page": True, "reason": "dead page"}),
