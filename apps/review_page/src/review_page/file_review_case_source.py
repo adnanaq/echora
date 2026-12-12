@@ -44,14 +44,17 @@ from review_page.answer_checks import (
     read_case_answer,
     read_seen_saved_answers,
 )
-from review_page.correction_loader import CorrectionLoader
 from review_page.enrichment_run_client import (
     GrpcSeedCleaningRunClient,
     SeedCleaningRunClient,
 )
 from review_page.errors import RunSeedFileUnknownError, SeedFileUnavailableError
 from review_page.models import InvalidNamedPageKeyReason
-from review_page.review_case_loader import ReviewCaseLoader
+from review_page.review_case_loader import (
+    FileVersion,
+    ReviewCaseLoader,
+    find_file_version,
+)
 from review_page.review_case_source import ReviewCaseSource
 from seed_cleaning import (
     CORRECTIONS_FILE_NAME,
@@ -100,9 +103,7 @@ class FileReviewCaseSource(ReviewCaseSource):
         self._seed_file = seed_file
         self._review_file_path = data_dir / REVIEW_FILE_NAME
         self._review_case_loader = ReviewCaseLoader(self._review_file_path)
-        self._correction_loader = CorrectionLoader(
-            data_dir / CORRECTIONS_FILE_NAME, _convert_correction_line
-        )
+        self._correction_loader = CorrectionLoader(data_dir / CORRECTIONS_FILE_NAME)
         self._run_client = run_client or GrpcSeedCleaningRunClient("127.0.0.1:8002")
 
     def list_cases(self) -> list[review_cases_pb2.ReviewCase]:
@@ -387,6 +388,69 @@ class FileReviewCaseSource(ReviewCaseSource):
         return Path(last_run_result.seed_file)
 
 
+class CorrectionLoader:
+    """Load the last run's corrections, converting ``corrections.jsonl`` once per file version.
+
+    The case panel and the Corrections tab need every correction on every
+    request, and a run writes tens of thousands of them. Each rule reads
+    ``<rule>: <reason>``.
+
+    - One conversion per file version (``find_file_version``): the messages are
+      kept until the file changes, because converting every line is the slowest
+      step of a request. Only a run rewrites the file.
+    - The file stays the only source of truth: nothing is kept that the file
+      does not hold, and a changed file is always read again.
+    - One reader at a time: a lock keeps two requests from converting the same
+      version twice.
+    - Shared results: callers receive the kept tuple and must not change the
+      messages in it.
+    """
+
+    def __init__(self, corrections_path: Path) -> None:
+        """Keep the corrections file's path, with nothing read yet.
+
+        Args:
+            corrections_path: The corrections file, ``corrections.jsonl``.
+        """
+        self._corrections_path = corrections_path
+        self._read_lock = threading.Lock()
+        self._read_version: FileVersion | None = None
+        self._corrections: tuple[review_cases_pb2.SeedCorrection, ...] = ()
+
+    def load_corrections(self) -> tuple[review_cases_pb2.SeedCorrection, ...]:
+        """Load the corrections, converting them again only after the file changes.
+
+        Returns:
+            The correction messages in file order; none when the file does not
+            exist.
+        """
+        with self._read_lock:
+            file_version = find_file_version(self._corrections_path)
+            if file_version is None:
+                self._read_version = None
+                self._corrections = ()
+            elif file_version != self._read_version:
+                self._corrections = self._convert_lines()
+                self._read_version = file_version
+            return self._corrections
+
+    def _convert_lines(self) -> tuple[review_cases_pb2.SeedCorrection, ...]:
+        """Convert every non-blank line of the corrections file.
+
+        Lines end at ``\\n`` only: a value may hold U+2028 or U+0085 unescaped,
+        which ``str.splitlines`` would also split at.
+
+        Returns:
+            The correction messages in file order.
+        """
+        with self._corrections_path.open(encoding="utf-8") as corrections_file:
+            return tuple(
+                convert_correction_to_message(SeedCorrection.model_validate_json(line))
+                for line in corrections_file
+                if line.strip()
+            )
+
+
 def convert_run_result_to_message(
     run_result: SeedCleaningRunResult,
 ) -> review_cases_pb2.SeedCleaningRunResult:
@@ -402,18 +466,6 @@ def convert_run_result_to_message(
         list_ordered_mappings(run_result.model_dump(mode="json")),
         review_cases_pb2.SeedCleaningRunResult(),
     )
-
-
-def _convert_correction_line(line: str) -> review_cases_pb2.SeedCorrection:
-    """Convert one line of the corrections file into its message.
-
-    Args:
-        line: One JSON line of ``corrections.jsonl``.
-
-    Returns:
-        The populated ``SeedCorrection`` protobuf message.
-    """
-    return convert_correction_to_message(SeedCorrection.model_validate_json(line))
 
 
 def convert_correction_to_message(

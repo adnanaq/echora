@@ -45,6 +45,7 @@ from work_matching import (
     ReviewCase,
     ReviewFileLockedError,
     hold_review_file_lock,
+    replace_file_lines,
 )
 
 ATASHINCHI_ANSWER = {
@@ -638,6 +639,45 @@ def test_file_review_case_source_list_corrections_before_any_run_gives_none(
     source,
 ) -> None:
     assert source.list_corrections() == []
+
+
+def test_file_review_case_source_list_corrections_unchanged_file_reuses_messages(
+    source, data_dir, correction_lines
+) -> None:
+    replace_file_lines(data_dir / "corrections.jsonl", correction_lines)
+    first_corrections = source.list_corrections()
+    second_corrections = source.list_corrections()
+    assert all(
+        second is first
+        for first, second in zip(first_corrections, second_corrections, strict=True)
+    )
+
+
+def test_file_review_case_source_list_corrections_replaced_file_reads_new_lines(
+    source, data_dir, correction_lines
+) -> None:
+    replace_file_lines(data_dir / "corrections.jsonl", correction_lines)
+    first_count = len(source.list_corrections())
+    replace_file_lines(data_dir / "corrections.jsonl", correction_lines[:1])
+    assert (first_count, len(source.list_corrections())) == (len(correction_lines), 1)
+
+
+def test_file_review_case_source_list_corrections_removed_file_gives_none(
+    source, data_dir, correction_lines
+) -> None:
+    replace_file_lines(data_dir / "corrections.jsonl", correction_lines)
+    source.list_corrections()
+    (data_dir / "corrections.jsonl").unlink()
+    assert source.list_corrections() == []
+
+
+def test_file_review_case_source_list_corrections_skips_blank_lines(
+    source, data_dir, correction_lines
+) -> None:
+    replace_file_lines(
+        data_dir / "corrections.jsonl", [correction_lines[0], "\n", " \n"]
+    )
+    assert len(source.list_corrections()) == 1
 
 
 def test_file_review_case_source_list_checked_entries_reads_both_passes(

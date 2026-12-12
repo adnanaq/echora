@@ -12,8 +12,11 @@ Each rule reads ``<rule>: <reason>``.
   parses and converts only new or changed lines. A case depends only on its
   line, so the same text always gives the same case. Only the current
   version's lines are kept.
-- Version by inode, modification time and size (``find_file_version``): a save
-  or run that changes the file always gives it a new version.
+- Version by inode, modification time and size (``find_file_version``): saves
+  and runs replace the file through ``replace_file_lines``, which gives it a
+  new inode, so a change made within one clock tick is still noticed. A hand
+  edit changes the time or size. The corrections file is versioned the same
+  way.
 - The file stays the only source of truth: nothing is kept that the file does
   not hold, and a changed file is always read again.
 - One reader at a time: a lock keeps two requests from parsing the same version
@@ -29,10 +32,29 @@ from typing import NamedTuple
 
 from pydantic import ValidationError
 from review_page.errors import UnreadableReviewFileError
-from review_page.file_version import FileVersion, find_file_version
 from shared_proto.v1 import review_cases_pb2
 from work_matching import ReviewCase
 from work_matching.review_case_messages import convert_case_to_message
+
+# The inode, modification time in nanoseconds, and size that identify one
+# version of a file.
+type FileVersion = tuple[int, int, int]
+
+
+def find_file_version(file_path: Path) -> FileVersion | None:
+    """Return a file's current version, or None when the file does not exist.
+
+    Args:
+        file_path: The file to identify.
+
+    Returns:
+        The file's inode, modification time in nanoseconds and size.
+    """
+    try:
+        file_status = file_path.stat()
+    except FileNotFoundError:
+        return None
+    return (file_status.st_ino, file_status.st_mtime_ns, file_status.st_size)
 
 
 @dataclass(frozen=True, slots=True)
