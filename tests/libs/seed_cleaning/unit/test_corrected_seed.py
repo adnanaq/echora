@@ -8,7 +8,14 @@ from seed_cleaning.corrected_seed import (
     write_cleaned_seed,
 )
 from seed_cleaning.models import EntryIdentity, PageOrigin, SeedCorrection
-from work_matching import KnownWorkEntriesFromSeed, ProviderPageStore
+from work_matching import (
+    KnownWorkEntriesFromSeed,
+    PreviousAnswer,
+    ProviderPageStore,
+    ReviewCase,
+    WorkEntry,
+    index_unsettled_case_names,
+)
 
 CUE_ANN = "https://animenewsnetwork.com/encyclopedia/anime.php?id=24629"
 CUE_MAL = "https://myanimelist.net/anime/43735"
@@ -180,21 +187,42 @@ def test_translate_corrected_seed_corrections_rewrites_origins_and_destinations(
     ) == ("mal:anime:9", True, None, None)
 
 
-def _write_and_read_cleaned_seed(
-    tmp_path, corrections, known_work_entries, store
-) -> list[tuple[list[str], list[str]]]:
-    cleaned_seed_path = tmp_path / "cleaned_seed.jsonl"
-    write_cleaned_seed(
-        cleaned_seed_path,
-        build_corrected_entries(corrections, known_work_entries, store),
-        known_work_entries,
-    )
+def _read_cleaned_seed(cleaned_seed_path) -> list[tuple[list[str], list[str]]]:
     return [
         (work["source_pages"], work["partial_source_pages"])
         for work in map(
             json.loads, cleaned_seed_path.read_text(encoding="utf-8").splitlines()
         )
     ]
+
+
+def _write_and_read_cleaned_seed(
+    tmp_path, corrections, known_work_entries, store
+) -> list[tuple[list[str], list[str]]]:
+    cleaned_seed_path = tmp_path / "cleaned_seed.jsonl"
+    assert (
+        write_cleaned_seed(
+            cleaned_seed_path,
+            build_corrected_entries(corrections, known_work_entries, store),
+            known_work_entries,
+            index_unsettled_case_names([]),
+        )
+        == {}
+    )
+    return _read_cleaned_seed(cleaned_seed_path)
+
+
+def _build_open_case(case_name: str, *entry_addresses: tuple[str, ...]) -> ReviewCase:
+    entries = [
+        WorkEntry.read_seed_entry(_build_seed_entry("Cue", *addresses))
+        for addresses in entry_addresses
+    ]
+    return ReviewCase(
+        case_name=case_name,
+        reasons=(),
+        entries={entry.reference_page_key: entry for entry in entries},
+        decisions=(),
+    )
 
 
 def test_write_cleaned_seed_without_corrections_writes_seed_entries_in_order(
@@ -261,7 +289,10 @@ def test_write_cleaned_seed_empty_seed_replaces_previous_file_with_empty_file(
     cleaned_seed_path.write_text(
         '{"source_pages": ["mal:anime:1"]}\n', encoding="utf-8"
     )
-    write_cleaned_seed(cleaned_seed_path, [], KnownWorkEntriesFromSeed([]))
+    assert (
+        write_cleaned_seed(cleaned_seed_path, [], KnownWorkEntriesFromSeed([]), {})
+        == {}
+    )
     assert cleaned_seed_path.read_text(encoding="utf-8") == ""
 
 
@@ -364,3 +395,194 @@ def test_write_cleaned_seed_partial_source_of_new_entry_listed_on_new_entry(
         (["mal:anime:9"], []),
         (["kitsu:anime:44979"], ["mal:anime:43735"]),
     ]
+
+
+def test_write_cleaned_seed_unsettled_case_holds_back_its_entries(
+    tmp_path, known_work_entries, store
+) -> None:
+    cleaned_seed_path = tmp_path / "cleaned_seed.jsonl"
+    open_case = _build_open_case("split work: cue", (CUE_ANN,), (CUE_MAL, CUE_KITSU))
+    held_back_entries = write_cleaned_seed(
+        cleaned_seed_path,
+        build_corrected_entries([], known_work_entries, store),
+        known_work_entries,
+        index_unsettled_case_names([open_case]),
+    )
+    assert held_back_entries == {
+        "ann:anime:24629": ("split work: cue",),
+        "mal:anime:43735": ("split work: cue",),
+    }
+    assert _read_cleaned_seed(cleaned_seed_path) == [(["mal:anime:9"], [])]
+
+
+def test_write_cleaned_seed_case_settled_by_previous_answer_writes_entries(
+    tmp_path, known_work_entries, store
+) -> None:
+    cleaned_seed_path = tmp_path / "cleaned_seed.jsonl"
+    settled_case = _build_open_case(
+        "split work: cue", (CUE_ANN,), (CUE_MAL, CUE_KITSU)
+    ).model_copy(
+        update={
+            "previous_answer": PreviousAnswer(
+                case_name="split work: old cue",
+                answer={"ann:anime:24629": "work 1"},
+                is_applied=True,
+            )
+        }
+    )
+    assert (
+        write_cleaned_seed(
+            cleaned_seed_path,
+            build_corrected_entries([], known_work_entries, store),
+            known_work_entries,
+            index_unsettled_case_names([settled_case]),
+        )
+        == {}
+    )
+    assert len(_read_cleaned_seed(cleaned_seed_path)) == 3
+
+
+def test_write_cleaned_seed_new_entry_holding_unsettled_page_held_back(
+    tmp_path, known_work_entries, store
+) -> None:
+    cleaned_seed_path = tmp_path / "cleaned_seed.jsonl"
+    corrections = [
+        _build_correction(
+            entry_reference_page="mal:anime:43735",
+            page_key="kitsu:anime:44979",
+            address=CUE_KITSU,
+            placement_word="work 2",
+            new_entry_key="mal:anime:43735 work 2",
+        )
+    ]
+    open_case = _build_open_case(
+        "linked page: mal:anime:5 from kitsu:anime:44979", (CUE_KITSU,)
+    )
+    held_back_entries = write_cleaned_seed(
+        cleaned_seed_path,
+        build_corrected_entries(corrections, known_work_entries, store),
+        known_work_entries,
+        index_unsettled_case_names([open_case]),
+    )
+    assert held_back_entries == {"kitsu:anime:44979": (open_case.case_name,)}
+    assert _read_cleaned_seed(cleaned_seed_path) == [
+        (["ann:anime:24629"], []),
+        (["mal:anime:43735"], []),
+        (["mal:anime:9"], []),
+    ]
+
+
+def test_write_cleaned_seed_partial_source_of_unsettled_page_still_written(
+    tmp_path, known_work_entries, store
+) -> None:
+    cleaned_seed_path = tmp_path / "cleaned_seed.jsonl"
+    corrections = [
+        _build_correction(
+            entry_reference_page="mal:anime:43735",
+            page_key="kitsu:anime:44979",
+            address=CUE_KITSU,
+            partial_entry_reference_pages=("mal:anime:9",),
+        )
+    ]
+    open_case = _build_open_case("doubled provider: cue", (CUE_MAL, CUE_KITSU))
+    held_back_entries = write_cleaned_seed(
+        cleaned_seed_path,
+        build_corrected_entries(corrections, known_work_entries, store),
+        known_work_entries,
+        index_unsettled_case_names([open_case]),
+    )
+    assert held_back_entries == {"mal:anime:43735": ("doubled provider: cue",)}
+    assert _read_cleaned_seed(cleaned_seed_path) == [
+        (["ann:anime:24629"], []),
+        (["mal:anime:9"], ["kitsu:anime:44979"]),
+    ]
+
+
+def test_write_cleaned_seed_open_case_listing_old_and_current_key_holds_renamed_entry(
+    tmp_path, store
+) -> None:
+    cleaned_seed_path = tmp_path / "cleaned_seed.jsonl"
+    old_planet = "https://anime-planet.com/anime/old-name"
+    new_planet = "https://anime-planet.com/anime/new-name"
+    known_work_entries = KnownWorkEntriesFromSeed(
+        [_build_seed_entry("Show", OTHER_MAL, new_planet, old_planet)]
+    )
+    corrections = [
+        _build_correction(
+            entry_reference_page="mal:anime:9",
+            page_key="anime_planet:anime:old-name",
+            address=old_planet,
+            renamed_to="anime_planet:anime:new-name",
+        )
+    ]
+    open_case = _build_open_case(
+        "doubled provider: renamed", (OTHER_MAL, new_planet, old_planet)
+    )
+    held_back_entries = write_cleaned_seed(
+        cleaned_seed_path,
+        build_corrected_entries(corrections, known_work_entries, store),
+        known_work_entries,
+        index_unsettled_case_names([open_case]),
+    )
+    assert held_back_entries == {"mal:anime:9": ("doubled provider: renamed",)}
+    assert _read_cleaned_seed(cleaned_seed_path) == []
+
+
+def test_write_cleaned_seed_added_page_of_held_entry_not_written(
+    tmp_path, known_work_entries, store
+) -> None:
+    cleaned_seed_path = tmp_path / "cleaned_seed.jsonl"
+    corrections = [
+        _build_correction(
+            entry_reference_page="mal:anime:43735",
+            page_key="anilist:anime:9",
+            address=ADDED_ANILIST,
+            is_added_page=True,
+            reason="linked page",
+        )
+    ]
+    open_case = _build_open_case("split work: cue", (CUE_ANN,), (CUE_MAL, CUE_KITSU))
+    write_cleaned_seed(
+        cleaned_seed_path,
+        build_corrected_entries(corrections, known_work_entries, store),
+        known_work_entries,
+        index_unsettled_case_names([open_case]),
+    )
+    assert _read_cleaned_seed(cleaned_seed_path) == [(["mal:anime:9"], [])]
+
+
+def test_write_cleaned_seed_settled_work_held_only_by_unsettled_case_covering_it(
+    tmp_path, known_work_entries, store
+) -> None:
+    cleaned_seed_path = tmp_path / "cleaned_seed.jsonl"
+    corrections = [
+        _build_correction(
+            entry_reference_page="ann:anime:24629",
+            page_key="ann:anime:24629",
+            address=CUE_ANN,
+            target_entry_reference_page="mal:anime:43735",
+        )
+    ]
+    answered_case = _build_open_case(
+        "split work: cue", (CUE_ANN,), (CUE_MAL, CUE_KITSU)
+    ).model_copy(
+        update={
+            "previous_answer": PreviousAnswer(
+                case_name="split work: old cue",
+                answer={"ann:anime:24629": "work 1"},
+                is_applied=True,
+            )
+        }
+    )
+    open_linked_case = _build_open_case(
+        "linked page: animeschedule:anime:cue from mal:anime:43735",
+        (CUE_MAL, CUE_KITSU),
+    )
+    held_back_entries = write_cleaned_seed(
+        cleaned_seed_path,
+        build_corrected_entries(corrections, known_work_entries, store),
+        known_work_entries,
+        index_unsettled_case_names([answered_case, open_linked_case]),
+    )
+    assert held_back_entries == {"mal:anime:43735": (open_linked_case.case_name,)}
+    assert _read_cleaned_seed(cleaned_seed_path) == [(["mal:anime:9"], [])]

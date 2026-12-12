@@ -56,6 +56,25 @@ def test_build_entries_to_check_document_names_entries_by_reference_page() -> No
     assert candidates["shared_provider"] is None
     assert candidates["candidate_evidence"] == ["same title: 'CUE!' and 'Cue!'"]
     assert candidates["has_shared_tying_link"] is False
+    assert candidates["waiting_reasons"] == []
+
+
+def test_build_entries_to_check_document_lists_waiting_group_with_reasons() -> None:
+    waiting_group = SplitWorkCandidates(
+        entries=(
+            _entry("CUE!", "https://animenewsnetwork.com/encyclopedia/anime.php?id=1"),
+            _entry("Cue!", "https://myanimelist.net/anime/43735"),
+        ),
+        waiting_reasons=(
+            "doubled provider: kitsu:anime:1 kitsu:anime:2 in mal:anime:43735",
+        ),
+    )
+    [candidates] = build_entries_to_check_document(None, [], [waiting_group])[
+        "split_work_candidates"
+    ]
+    assert candidates["waiting_reasons"] == [
+        "doubled provider: kitsu:anime:1 kitsu:anime:2 in mal:anime:43735"
+    ]
     assert [entry["reference_page"] for entry in candidates["entries"]] == [
         "ann:anime:1",
         "mal:anime:43735",

@@ -290,6 +290,10 @@ def build_run_summary(message: review_cases_pb2.SeedCleaningRunResult) -> RunSum
         rejected_answer_case_names=tuple(fields["rejected_answer_case_names"]),
         conflicting_linked_page_keys=tuple(fields["conflicting_linked_page_keys"]),
         unused_answer_case_names=tuple(fields["unused_answer_case_names"]),
+        held_back_entries={
+            reference_page: tuple(reasons)
+            for reference_page, reasons in fields["held_back_entries"].items()
+        },
         case_names=tuple(fields["case_names"]),
         new_case_names=tuple(fields["new_case_names"]),
         original_answers=fields["original_answers"],

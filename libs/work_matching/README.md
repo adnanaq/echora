@@ -50,6 +50,7 @@ Whatever the rules cannot settle becomes a review case, answered by a person
   - [Lines of the review file](#lines-of-the-review-file)
   - [Case fields](#case-fields)
   - [Accepted answers](#accepted-answers)
+  - [Settled cases](#settled-cases)
   - [Across runs](#across-runs)
 - [Use](#use)
   - [Decide an entry's doubled providers](#decide-an-entrys-doubled-providers)
@@ -888,6 +889,35 @@ An answer that is not valid, such as a missing page, a misspelt word or two
 pages of one provider in one work, leaves the case open and the text in place
 to correct.
 
+### Settled cases
+
+`is_settled` says whether an answer settles a case, either the case's own
+accepted answer or a previous answer that still applies and saw every page. A
+previous answer that no longer applies, or that never saw a page the release
+added, leaves the case unsettled. A page the release adds without renaming the
+case, such as a page that is not doubled in a doubled-provider case, leaves the
+case's own answer in force, and the page stays where the seed lists it.
+
+An unsettled case's entries are not final, so they are held back from becoming
+works:
+
+- `index_unsettled_case_names` maps each page of an unsettled case's entries to
+  the cases listing it. Pages are matched rather than reference pages, because
+  a case names its entries as they stood when it was made.
+- `join_holding_reasons` joins such indexes, so a caller can add pages held
+  for another reason, such as seed cleaning's seed conflicts.
+- `hold_back_entry_groups` tells which groups that may be one work, such as
+  split-work candidates, hold a held entry and so wait, and holds back their
+  other entries with the same reasons. The group is placed together, so written alone, one of its entries
+  could become a work that the group's answer later merges away.
+- `find_held_back_entries` takes the joined index and returns each entry whose
+  own pages hold one of its pages, with the reasons holding it. An entry
+  listing the page only as a partial source is not held back, since the case
+  changes the entry's own pages only.
+
+Seed cleaning leaves these entries out of `cleaned_seed.jsonl`, and discovery
+holds back its unsettled works the same way.
+
 ### Across runs
 
 `ReviewFile` reads only each line's `case_name` and `answer`.
@@ -902,7 +932,9 @@ file in one step, so an interrupted run leaves the old file:
   its own name, and returned, so it can be reported, unless a case carries it
   as its previous answer;
 - a previous answer is dropped once the case carrying it has an accepted answer
-  of its own;
+  of its own and the previous answer applies there; one shown on a case of
+  another kind, or no longer applying, is kept, since its own case may come up
+  again;
 - an unanswered case that did not come up is dropped.
 
 Only `answer` is kept from a line; anything else written in it is rebuilt. An
@@ -943,7 +975,7 @@ The table lists every case the review file meets across runs.
 | A provider gains a page, so the case's pages change                 | The case gets a new name and is asked again; the answer of the case it replaces keeps placing the pages it saw. |
 | A case's doubled pages move to another entry                        | The case gets a new name and is asked again, showing the previous answer, which no longer applies.              |
 | An answer whose case no longer comes up                             | Kept as written, never applied, and reported, so a seed release that brings the case back meets its answer.     |
-| An answer a renamed case carries as its previous answer             | Kept and not reported; dropped once the renamed case has an accepted answer of its own.                         |
+| An answer a renamed case carries as its previous answer             | Kept and not reported; dropped once the renamed case has an accepted answer of its own and the previous answer applies there. |
 | An unanswered case that no longer comes up                          | Dropped.                                                                                                        |
 | An answer that is not valid                                         | Kept in the file to correct, the case left open, and a warning logged.                                          |
 | A case answered on two lines                                        | The last line is kept, and a warning logged.                                                                    |

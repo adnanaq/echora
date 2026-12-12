@@ -23,7 +23,9 @@ from http_cache import HTTPCacheManager
 from seed_cleaning import (
     REVIEW_FILE_NAME,
     NotListedSearchFile,
+    SeedCleaningRunResult,
     fetch_seed_and_linked_pages,
+    read_seed_cleaning_run_result,
     read_seed_release_name,
     run_seed_cleaning,
 )
@@ -172,9 +174,12 @@ class SeedCleaningRunner:
         no_fetch: bool,
         refetch_stored: bool,
     ) -> None:
-        seed_document, known_work_entries, store = await asyncio.to_thread(
-            _load_seed_inputs, seed_file, data_dir
-        )
+        (
+            seed_document,
+            known_work_entries,
+            store,
+            previous_run_result,
+        ) = await asyncio.to_thread(_load_seed_inputs, seed_file, data_dir)
         if not no_fetch:
             release_name = read_seed_release_name(seed_document)
             await self._fetch_pages(
@@ -191,6 +196,7 @@ class SeedCleaningRunner:
             known_work_entries,
             store,
             data_dir,
+            previous_run_result,
         )
         await self._judge_open_cases(data_dir)
 
@@ -352,11 +358,17 @@ def _list_paired_pages(cases: list[ReviewCase]) -> dict[str, ProviderPage]:
 
 def _load_seed_inputs(
     seed_file: Path, data_dir: Path
-) -> tuple[dict[str, Any], KnownWorkEntriesFromSeed, ProviderPageStore]:
+) -> tuple[
+    dict[str, Any],
+    KnownWorkEntriesFromSeed,
+    ProviderPageStore,
+    SeedCleaningRunResult | None,
+]:
+    previous_run_result = read_seed_cleaning_run_result(data_dir)
     seed_document = json.loads(seed_file.read_text(encoding="utf-8"))
     known_work_entries = KnownWorkEntriesFromSeed(seed_document["data"])
     store = ProviderPageStore(data_dir / _PROVIDER_PAGES_FILE_NAME)
-    return seed_document, known_work_entries, store
+    return seed_document, known_work_entries, store, previous_run_result
 
 
 def _load_open_review_cases(data_dir: Path) -> list[ReviewCase]:

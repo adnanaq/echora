@@ -10,7 +10,7 @@ Each item gives the rule, then the reason for it.
 - Read the links of each entry to check and each entry without a MAL page, as
   the entry group corrections leave the entry. A page moved to another
   entry is read under that entry.
-- Leave out an entry whose entry group waits for a review answer. The
+- Leave out an entry whose entry group case is unsettled. The
   entry's pages are not placed yet, so a link on one of them may belong to
   another work.
 - Leave out new entries built from answers. A correction must name a seed entry.
@@ -34,7 +34,7 @@ these differences:
 - Check every entry, after both passes, as every correction leaves it. A
   split-work answer then never has to place a searched page, and a merged work
   that ends up with two searched pages of one provider goes to review.
-- Leave out an entry holding a page of an open doubled-provider or split-work
+- Leave out an entry holding a page of an unsettled doubled-provider or split-work
   case of either pass, for the reason linked pages leave such entries out.
 """
 
@@ -56,7 +56,6 @@ from seed_cleaning.models import (
     LinkedPageCorrections,
     LinkedPageGroup,
     LinkingSeedEntry,
-    PlacementCorrections,
     SeedCorrection,
 )
 from seed_cleaning.seed_corrections import (
@@ -79,6 +78,7 @@ from work_matching import (
     build_page_address,
     decide_linked_page,
     find_entry_episode_count,
+    find_held_back_entries,
     find_unheld_linked_page_keys,
     find_unheld_searched_page_keys,
     is_mal_page,
@@ -134,7 +134,8 @@ def find_entries_without_mal_page(entries: Iterable[WorkEntry]) -> list[WorkEntr
 
 def list_entries_with_placed_pages(
     entries: Iterable[WorkEntry],
-    group_corrections: PlacementCorrections,
+    group_corrections: Iterable[SeedCorrection],
+    reasons_by_page_key: Mapping[str, Sequence[str]],
     known_work_entries: KnownWorkEntries,
     store: ProviderPageStore,
 ) -> list[CorrectedEntry]:
@@ -142,30 +143,23 @@ def list_entries_with_placed_pages(
 
     Args:
         entries: The entries whose links to read.
-        group_corrections: The corrections and review cases of the entry
-            groups.
+        group_corrections: The corrections of the entry groups.
+        reasons_by_page_key: The cases holding each page back, as
+            ``index_unsettled_case_names`` gives them for the entry group
+            cases.
         known_work_entries: Every seed entry.
         store: The fetched pages.
 
     Returns:
         Each seed entry once, corrected where the corrections change it: the
         given entries in their order, then the entries pages moved into. An
-        entry holding a page of an unanswered entry group case is left out,
-        and so are new entries. Pages, not reference pages, tell the case's
-        entries, since a second-pass case names an entry by its reference page
-        after the first pass, which can differ from its seed entry's.
+        entry the cases hold back is left out (``find_held_back_entries``),
+        and so are new entries.
     """
-    unplaced_page_keys = {
-        page_key
-        for review_case in group_corrections.review_cases
-        if review_case.accepted_answer is None
-        for case_entry in review_case.entries.values()
-        for page_key in case_entry.addresses_by_page_key
-    }
     corrected_entries = {
         corrected_entry.seed_entry_reference_page: corrected_entry
         for corrected_entry in build_corrected_entries(
-            group_corrections.corrections, known_work_entries, store
+            group_corrections, known_work_entries, store
         )
         if corrected_entry.seed_entry_reference_page is not None
     }
@@ -175,11 +169,19 @@ def list_entries_with_placed_pages(
         )
         for entry in entries
     } | corrected_entries
+    held_back_entries = find_held_back_entries(
+        (
+            placed_entry.entry
+            for placed_entry in placed_entries.values()
+            if placed_entry.entry is not None
+        ),
+        reasons_by_page_key,
+    )
     return [
         placed_entry
         for placed_entry in placed_entries.values()
         if placed_entry.entry is None
-        or unplaced_page_keys.isdisjoint(placed_entry.entry.addresses_by_page_key)
+        or placed_entry.entry.reference_page_key not in held_back_entries
     ]
 
 
@@ -293,7 +295,7 @@ def correct_linked_pages(
 
 def correct_searched_pages(
     corrections: Sequence[SeedCorrection],
-    entry_group_cases: Sequence[ReviewCase],
+    reasons_by_page_key: Mapping[str, Sequence[str]],
     known_work_entries: KnownWorkEntriesFromSeed,
     store: ProviderPageStore,
     review_file: ReviewFile,
@@ -302,9 +304,9 @@ def correct_searched_pages(
 
     Args:
         corrections: Both passes' corrections, merged.
-        entry_group_cases: Both passes' doubled-provider and split-work cases,
-            with their kept answers; an entry holding a page of an open one is
-            left out.
+        reasons_by_page_key: The cases holding each page back: both passes'
+            unsettled doubled-provider and split-work cases, and the entries
+            waiting on them; an entry they hold back is left out.
         known_work_entries: Every seed entry.
         store: The fetched pages, holding the searched pages.
         review_file: The review file, for the answers kept in it.
@@ -315,7 +317,8 @@ def correct_searched_pages(
     """
     placed_entries = list_entries_with_placed_pages(
         known_work_entries,
-        PlacementCorrections(tuple(corrections), tuple(entry_group_cases)),
+        corrections,
+        reasons_by_page_key,
         known_work_entries,
         store,
     )

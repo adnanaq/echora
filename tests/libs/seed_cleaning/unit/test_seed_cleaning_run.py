@@ -1,13 +1,14 @@
 import copy
 import json
+import logging
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
+from seed_cleaning.models import read_seed_cleaning_run_result
 from seed_cleaning.seed_cleaning_run import (
     find_doubled_provider_entries,
-    read_seed_cleaning_run_result,
     run_seed_cleaning,
 )
 from work_matching import (
@@ -79,6 +80,7 @@ def _run(seed_document, store, data_dir, **options):
         KnownWorkEntriesFromSeed(seed_document["data"]),
         store,
         data_dir,
+        read_seed_cleaning_run_result(data_dir),
         **options,
     )
 
@@ -220,11 +222,30 @@ def test_run_seed_cleaning_release_adding_doubled_page_keeps_previous_answer_app
         is_applied=True,
     )
     assert dropped_page_keys == ["kitsu:anime:2"]
+    assert run_result.held_back_entries == {"mal:anime:1": (carrying_case.case_name,)}
+    assert _read_cleaned_seed(data_dir) == []
+
+
+def test_run_seed_cleaning_release_adding_undoubled_page_keeps_own_answer_settled(
+    seed_document, store, data_dir
+) -> None:
+    _run(seed_document, store, data_dir)
+    ReviewFile(data_dir / "review.jsonl").save_answers(
+        {DOUBLED_CASE_NAME: {"kitsu:anime:1": "work 1", "kitsu:anime:2": "dropped"}}
+    )
+    seed_document["data"][0]["sources"].append("https://anilist.co/anime/1")
+    run_result = _run(seed_document, store, data_dir)
+    assert run_result.case_names == (DOUBLED_CASE_NAME,)
+    assert run_result.held_back_entries == {}
+    assert _read_cleaned_seed(data_dir) == [
+        (["mal:anime:1", "kitsu:anime:1", "anilist:anime:1"], [])
+    ]
 
 
 def test_run_seed_cleaning_previous_answer_naming_removed_page_places_remaining_pages(
     seed_document, store, data_dir
 ) -> None:
+    _add_searched_pages(seed_document, store)
     seed_document["data"][0]["sources"].append(KITSU_THREE)
     store.add_pages(_page(KITSU_THREE, MAL))
     [case_name] = _run(seed_document, store, data_dir).case_names
@@ -248,6 +269,11 @@ def test_run_seed_cleaning_previous_answer_naming_removed_page_places_remaining_
     assert answer_corrections == [
         ("kitsu:anime:1", "work 1"),
         ("kitsu:anime:3", "dropped"),
+    ]
+    assert run_result.held_back_entries == {}
+    assert _read_cleaned_seed(data_dir) == [
+        (["mal:anime:1", "kitsu:anime:1", "animeschedule:anime:show"], []),
+        (["mal:anime:9", "animeschedule:anime:other"], []),
     ]
 
 
@@ -289,6 +315,25 @@ def test_run_seed_cleaning_release_merging_split_work_shows_previous_answer_not_
         is_applied=False,
     )
     assert answer_reasons == []
+    assert run_result.held_back_entries == {"mal:anime:1": (DOUBLED_CASE_NAME,)}
+    ReviewFile(data_dir / "review.jsonl").save_answers(
+        {DOUBLED_CASE_NAME: {"kitsu:anime:1": "work 1", "kitsu:anime:2": "dropped"}}
+    )
+    _run(seed_document, store, data_dir)
+    assert split_case_name in {
+        json.loads(line)["case_name"]
+        for line in (data_dir / "review.jsonl").read_text(encoding="utf-8").splitlines()
+    }
+    seed_document["data"] = [
+        _seed_entry("Show", MAL, KITSU_ONE),
+        _seed_entry("Show", KITSU_TWO),
+    ]
+    split_run_result = _run(seed_document, store, data_dir)
+    assert split_run_result.held_back_entries == {}
+    assert _read_cleaned_seed(data_dir) == [
+        (["mal:anime:1", "kitsu:anime:1"], []),
+        (["kitsu:anime:2"], []),
+    ]
 
 
 def test_run_seed_cleaning_dead_pages_dropped_before_any_case(
@@ -459,16 +504,38 @@ def test_run_seed_cleaning_same_inputs_write_same_files(
     seed_document, store, data_dir
 ) -> None:
     _add_searched_pages(seed_document, store)
+    seed_document["data"] += [
+        _seed_entry("Twin", OTHER_KITSU_ONE),
+        _seed_entry("Twin", "https://anilist.co/anime/91"),
+    ]
     _run(seed_document, store, data_dir)
+    ReviewFile(data_dir / "review.jsonl").save_answers(
+        {
+            "split work: anilist:anime:91 kitsu:anime:91": {
+                "kitsu:anime:91": "work 1",
+                "anilist:anime:91": "work 1",
+            }
+        }
+    )
+    first_result = _run(seed_document, store, data_dir)
     first_files = [
         (data_dir / name).read_bytes()
         for name in ("corrections.jsonl", "review.jsonl", "cleaned_seed.jsonl")
     ]
-    _run(seed_document, store, data_dir)
+    second_result = _run(seed_document, store, data_dir)
     assert [
         (data_dir / name).read_bytes()
         for name in ("corrections.jsonl", "review.jsonl", "cleaned_seed.jsonl")
     ] == first_files
+    assert (
+        second_result.held_back_entries
+        == first_result.held_back_entries
+        == {"mal:anime:1": (DOUBLED_CASE_NAME,)}
+    )
+    assert _read_cleaned_seed(data_dir) == [
+        (["mal:anime:9", "animeschedule:anime:other"], []),
+        (["anilist:anime:91", "kitsu:anime:91"], []),
+    ]
 
 
 def test_run_seed_cleaning_cleaned_seed_applies_answer_and_searched_pages(
@@ -488,12 +555,45 @@ def test_run_seed_cleaning_cleaned_seed_applies_answer_and_searched_pages(
     assert seed_document == downloaded_seed
 
 
-def test_run_seed_cleaning_cleaned_seed_keeps_open_case_entry_as_release_lists_it(
+def test_run_seed_cleaning_cleaned_seed_holds_back_open_case_entry(
     seed_document, store, data_dir
 ) -> None:
-    _run(seed_document, store, data_dir)
-    assert _read_cleaned_seed(data_dir) == [
-        (["mal:anime:1", "kitsu:anime:1", "kitsu:anime:2"], [])
+    run_result = _run(seed_document, store, data_dir)
+    assert run_result.held_back_entries == {"mal:anime:1": (DOUBLED_CASE_NAME,)}
+    assert _read_cleaned_seed(data_dir) == []
+
+
+def test_run_seed_cleaning_cleaned_seed_writes_answered_case_and_holds_back_open_case(
+    seed_document, store, data_dir, caplog
+) -> None:
+    seed_document["data"] += [
+        _seed_entry("Other", OTHER_MAL),
+        _seed_entry("Other", OTHER_KITSU_ONE),
+    ]
+    split_case_name = "split work: kitsu:anime:91 mal:anime:9"
+    assert _run(seed_document, store, data_dir).case_names == (
+        DOUBLED_CASE_NAME,
+        split_case_name,
+    )
+    ReviewFile(data_dir / "review.jsonl").save_answers(
+        {DOUBLED_CASE_NAME: {"kitsu:anime:1": "work 1", "kitsu:anime:2": "dropped"}}
+    )
+    with caplog.at_level(logging.INFO, logger="seed_cleaning.seed_cleaning_run"):
+        run_result = _run(seed_document, store, data_dir)
+    assert run_result.held_back_entries == {
+        "mal:anime:9": (split_case_name,),
+        "kitsu:anime:91": (split_case_name,),
+    }
+    assert read_seed_cleaning_run_result(data_dir) == run_result
+    assert _read_cleaned_seed(data_dir) == [(["mal:anime:1", "kitsu:anime:1"], [])]
+    assert [
+        message
+        for message in caplog.messages
+        if message.startswith(("Held", "Entries held"))
+    ] == [
+        "Entries held back from the cleaned seed: 2",
+        f"Held back mal:anime:9 by {split_case_name}",
+        f"Held back kitsu:anime:91 by {split_case_name}",
     ]
 
 
@@ -520,7 +620,7 @@ def test_run_seed_cleaning_cleaned_seed_follows_each_changed_split_work_answer(
         ({"mal:anime:1": "work 1", "kitsu:anime:1": "work 1"}, [one_work]),
         ({"mal:anime:1": "work 1", "kitsu:anime:1": "work 2"}, two_works),
         ({"mal:anime:1": "work 1", "kitsu:anime:1": "work 1"}, [one_work]),
-        (None, two_works),
+        (None, []),
     ]
     for answer, cleaned_seed_lines in answers_and_lines:
         ReviewFile(data_dir / "review.jsonl").save_answers({split_case_name: answer})
@@ -548,7 +648,7 @@ def test_run_seed_cleaning_cleaned_seed_follows_each_changed_linked_page_answer(
         ({"mal:anime:5": "add as partial"}, [(["anilist:anime:5"], ["mal:anime:5"])]),
         ({"mal:anime:5": "skip"}, [(["anilist:anime:5"], [])]),
         ({"mal:anime:5": "add"}, [(["anilist:anime:5", "mal:anime:5"], [])]),
-        (None, [(["anilist:anime:5"], [])]),
+        (None, []),
     ]
     for answer, cleaned_seed_lines in answers_and_lines:
         ReviewFile(data_dir / "review.jsonl").save_answers({case_name: answer})
@@ -556,7 +656,86 @@ def test_run_seed_cleaning_cleaned_seed_follows_each_changed_linked_page_answer(
         assert _read_cleaned_seed(data_dir) == cleaned_seed_lines
 
 
-def test_run_seed_cleaning_cleaned_seed_refused_answer_keeps_entry_as_listed(
+def test_run_seed_cleaning_added_linked_page_entry_in_open_split_work_held_back(
+    data_dir, tmp_path
+) -> None:
+    anilist = "https://anilist.co/anime/5"
+    linked_mal = "https://myanimelist.net/anime/5"
+    seed_document = {"data": [_seed_entry("Show", anilist)]}
+    store = ProviderPageStore(tmp_path / "linked_pages.jsonl")
+    store.add_pages(
+        _page(anilist, linked_mal),
+        ProviderPage.read_canonical_record(
+            linked_mal, {"title": "Show", "type": "MOVIE", "year": 2020}
+        ),
+    )
+    linked_case_name = "linked page: mal:anime:5 from anilist:anime:5"
+    _run(seed_document, store, data_dir)
+    ReviewFile(data_dir / "review.jsonl").save_answers(
+        {linked_case_name: {"mal:anime:5": "add"}}
+    )
+    seed_document["data"].append(_seed_entry("Show", KITSU_ONE))
+    run_result = _run(seed_document, store, data_dir)
+    split_case_name = "split work: anilist:anime:5 kitsu:anime:1 mal:anime:5"
+    assert run_result.held_back_entries == {
+        "mal:anime:5": (split_case_name,),
+        "kitsu:anime:1": (split_case_name,),
+    }
+    assert _read_cleaned_seed(data_dir) == []
+    seed_document["data"].pop()
+    _run(seed_document, store, data_dir)
+    assert _read_cleaned_seed(data_dir) == [(["anilist:anime:5", "mal:anime:5"], [])]
+
+
+def test_run_seed_cleaning_answered_split_partner_held_when_other_entry_gains_doubled_page(
+    store, data_dir
+) -> None:
+    seed_document = {"data": [_seed_entry("Show", MAL), _seed_entry("Show", KITSU_ONE)]}
+    [split_case_name] = _run(seed_document, store, data_dir).case_names
+    ReviewFile(data_dir / "review.jsonl").save_answers(
+        {split_case_name: {"mal:anime:1": "work 1", "kitsu:anime:1": "work 1"}}
+    )
+    _run(seed_document, store, data_dir)
+    assert _read_cleaned_seed(data_dir) == [(["mal:anime:1", "kitsu:anime:1"], [])]
+    seed_document["data"][1]["sources"].append(KITSU_TWO)
+    run_result = _run(seed_document, store, data_dir)
+    [doubled_case_name] = [
+        case_name
+        for case_name in run_result.case_names
+        if case_name.startswith("doubled provider")
+    ]
+    assert run_result.held_back_entries == {
+        "mal:anime:1": (doubled_case_name,),
+        "kitsu:anime:1": (doubled_case_name,),
+    }
+    assert _read_cleaned_seed(data_dir) == []
+    [waiting_group] = json.loads(
+        (data_dir / "entries_to_check.json").read_text(encoding="utf-8")
+    )["split_work_candidates"]
+    assert waiting_group["waiting_reasons"] == [doubled_case_name]
+
+
+def test_run_seed_cleaning_duplicated_seed_entry_held_back_until_listed_once(
+    store, data_dir
+) -> None:
+    seed_document = {
+        "data": [_seed_entry("Show", MAL, OTHER_KITSU_ONE)] * 2
+        + [_seed_entry("Other", OTHER_MAL)]
+    }
+    run_result = _run(seed_document, store, data_dir)
+    assert run_result.held_back_entries == {
+        "mal:anime:1": ("seed entries sharing reference page mal:anime:1",)
+    }
+    assert _read_cleaned_seed(data_dir) == [(["mal:anime:9"], [])]
+    seed_document["data"].pop(0)
+    assert _run(seed_document, store, data_dir).held_back_entries == {}
+    assert _read_cleaned_seed(data_dir) == [
+        (["mal:anime:1", "kitsu:anime:91"], []),
+        (["mal:anime:9"], []),
+    ]
+
+
+def test_run_seed_cleaning_cleaned_seed_refused_answer_holds_back_entry(
     seed_document, store, data_dir
 ) -> None:
     _run(seed_document, store, data_dir)
@@ -565,13 +744,8 @@ def test_run_seed_cleaning_cleaned_seed_refused_answer_keeps_entry_as_listed(
     )
     run_result = _run(seed_document, store, data_dir)
     assert run_result.rejected_answer_case_names == (DOUBLED_CASE_NAME,)
-    assert _read_cleaned_seed(data_dir) == [
-        (["mal:anime:1", "kitsu:anime:1", "kitsu:anime:2"], [])
-    ]
-
-
-def test_read_seed_cleaning_run_result_no_run_yet_gives_none(data_dir) -> None:
-    assert read_seed_cleaning_run_result(data_dir) is None
+    assert run_result.held_back_entries == {"mal:anime:1": (DOUBLED_CASE_NAME,)}
+    assert _read_cleaned_seed(data_dir) == []
 
 
 def test_find_doubled_provider_entries_lists_entry_with_two_pages_of_one_provider(

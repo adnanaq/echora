@@ -91,6 +91,8 @@ What the rules cannot settle becomes a review case, answered on the review page.
 
 The run ends by writing the cleaned seed to `cleaned_seed.jsonl` in its data folder, one line per work with its source page keys and its partial-source page keys (`work_matching.WorkPageKeys`). Entries keep the seed's order, an entry left without pages is dropped, and new entries come last. That file is what the load step reads, and discovery feeds the load works of the same shape. (~~ECHO-92~~)
 
+An entry with an unsettled review case is held back from the file. An unsettled case is one that neither its own answer nor a previous answer seeing every page places. The entry may still be a season, a duplicate or part of another work, so loading it would create a work that a later answer has to merge away. An entry that may be one work with a held entry, by title or link, waits with it, so the two are never written apart. Seed entries that share their reference page contradict each other about which work the pages belong to, so they are held back until a release lists the pages once. Once the case is answered, the next run writes the entry as the answer places it. The run lists each held-back entry with the cases holding it in `review_run.json` and its log. The rule lives in `libs/work_matching` (`find_held_back_entries`), so discovery holds back its unsettled works the same way. Two runs with the same release and the same answers write byte-identical files. (~~ECHO-66~~)
+
 The details of each step are in the `libs/seed_cleaning` and `libs/work_matching` READMEs.
 
 ---

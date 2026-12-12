@@ -51,6 +51,7 @@ def test_load_last_run_summary_reads_run_result(source) -> None:
                 "rejected_answer_case_names": [],
                 "conflicting_linked_page_keys": [],
                 "unused_answer_case_names": [],
+                "held_back_entries": {},
                 "case_names": ["split work: b"],
                 "new_case_names": ["split work: b"],
                 "original_answers": {},
@@ -75,6 +76,10 @@ def _run_result() -> SeedCleaningRunResult:
         rejected_answer_case_names=("linked page: a",),
         conflicting_linked_page_keys=(),
         unused_answer_case_names=("split work: c",),
+        held_back_entries={
+            "mal:anime:9": ("linked page: a", "split work: b"),
+            "anilist:anime:1": ("linked page: a",),
+        },
         case_names=("linked page: a", "split work: b"),
         new_case_names=("split work: b",),
         original_answers={"linked page: a": {"anilist:anime:1": "skip"}},
@@ -93,6 +98,11 @@ def test_build_run_summary_keeps_count_order() -> None:
         "pages moved to a seed entry",
         "review cases open",
     ]
+
+
+def test_build_run_summary_keeps_held_back_entry_order() -> None:
+    summary = build_run_summary(convert_run_result_to_message(_run_result()))
+    assert list(summary.held_back_entries) == ["mal:anime:9", "anilist:anime:1"]
 
 
 def test_run_summary_fields_match_run_result_fields() -> None:

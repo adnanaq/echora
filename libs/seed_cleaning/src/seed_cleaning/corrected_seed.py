@@ -2,7 +2,8 @@
 
 The cleaned seed, ``cleaned_seed.jsonl``, is every work entry as all of the
 run's corrections leave it, one work per line with its source and
-partial-source page keys (``write_cleaned_seed``). The seed load reads it.
+partial-source page keys (``write_cleaned_seed``), leaving out the entries
+an unsettled review case still holds. The seed load reads it.
 
 Split works are looked for in a second pass, over the entries the first pass
 leaves (doubled providers resolved, linked pages added), so a page moved or
@@ -23,7 +24,7 @@ Entries keep the seed's order; corrected entries take their seed entry's place,
 entries left without pages are dropped, and new entries come last.
 """
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
 from seed_cleaning.corrected_entries import build_corrected_entries
@@ -39,6 +40,7 @@ from work_matching import (
     ProviderPageStore,
     WorkEntry,
     WorkPageKeys,
+    find_held_back_entries,
     replace_file_lines,
 )
 
@@ -139,27 +141,43 @@ def write_cleaned_seed(
     path: str | Path,
     corrected_entries: Iterable[CorrectedEntry],
     known_work_entries: KnownWorkEntriesFromSeed,
-) -> None:
+    reasons_by_page_key: Mapping[str, Sequence[str]],
+) -> dict[str, tuple[str, ...]]:
     """Write the cleaned seed in place of its file, one work per line.
 
     The downloaded release is only read: the cleaned seed is the release with
     every correction applied, written to a file of its own.
+
+    The entries the cases hold back have no line
+    (``work_matching.find_held_back_entries``).
 
     Args:
         path: The cleaned seed JSON Lines file path.
         corrected_entries: The entries every correction of the run changes or
             creates.
         known_work_entries: Every seed entry.
+        reasons_by_page_key: The cases holding each page back: the
+            unsettled cases the corrections were built from, and the entries
+            waiting on them (``split_work_pass.index_holding_reasons``).
+
+    Returns:
+        Each held-back entry's reference page, mapped to the sorted names of
+        the cases holding it, in the seed's order.
     """
+    entries = [
+        entry
+        for entry, _ in list_identified_entries(corrected_entries, known_work_entries)
+    ]
+    held_back_entries = find_held_back_entries(entries, reasons_by_page_key)
     replace_file_lines(
         path,
         (
             WorkPageKeys.from_work_entry(entry).model_dump_json() + "\n"
-            for entry, _ in list_identified_entries(
-                corrected_entries, known_work_entries
-            )
+            for entry in entries
+            if entry.reference_page_key not in held_back_entries
         ),
     )
+    return held_back_entries
 
 
 def find_move_destination(correction: SeedCorrection) -> EntryIdentity | None:

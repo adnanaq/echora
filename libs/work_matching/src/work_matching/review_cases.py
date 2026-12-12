@@ -30,6 +30,11 @@ line, and the next run hands it back to the caller, who applies it. The rules:
   them rather than from nothing.
 - Kept answers: an answer whose case no longer comes up is kept as written,
   never applied, and reported.
+- Settled: a case is settled by its own accepted answer, or by a previous
+  answer that still applies and saw every page. An unsettled case's entries
+  are not final, so they are held back from becoming works
+  (``find_held_back_entries``), and so are the other entries of a group that
+  may be one work with one of them (``hold_back_entry_groups``).
 - Rewrite: the file is rewritten whole on each run, because people edit lines in
   place; only each line's case name and answer are read back.
 
@@ -38,7 +43,8 @@ review file".
 """
 
 import logging
-from collections.abc import Iterable, Sequence
+from collections import defaultdict
+from collections.abc import Iterable, Mapping, Sequence
 from enum import StrEnum
 from typing import Self
 
@@ -366,6 +372,31 @@ class ReviewCase(BaseModel):
             return answer_check.accepted_answer
         return answer_check.placements if answer_check.is_valid else None
 
+    @property
+    def is_settled(self) -> bool:
+        """Report whether an answer settles the case.
+
+        Each item gives the rule, then the reason for it.
+
+        - The case's own accepted answer settles it. A page the release adds
+          without renaming the case, such as a page that is not doubled in a
+          doubled-provider case, needs no placement and stays where the seed
+          lists it, so the answer still holds.
+        - A previous answer settles it while the answer still applies and the
+          release added no page. The case was renamed because its pages
+          changed, so an added page waits for a person to answer again.
+
+        Returns:
+            True when the case's own accepted answer, or a previous answer
+            seeing every page, settles the case.
+        """
+        previous_answer = self.previous_answer
+        return self.accepted_answer is not None or (
+            previous_answer is not None
+            and previous_answer.is_applied
+            and not previous_answer.added_page_keys
+        )
+
     def list_broken_answer_rules(
         self, answer: JsonValue
     ) -> tuple[PlacementRule, ...] | tuple[LinkedPageAnswerRule, ...]:
@@ -506,6 +537,128 @@ _SENTENCE_BY_LATER_REASON_NAME: dict[str, str] = {
     **{reason.name: reason.value for reason in SplitWorkReviewReason},
     **{comparison.name: comparison.value for comparison in MalPageComparison},
 }
+
+
+def index_unsettled_case_names(
+    review_cases: Iterable[ReviewCase],
+) -> dict[str, list[str]]:
+    """Index the names of the unsettled cases by each page their entries list.
+
+    A caller holds back every entry listing one of these pages. Pages are
+    matched rather than reference pages, since a case names its entries as
+    they stood when it was made, and later corrections can change an
+    entry's reference page.
+
+    Args:
+        review_cases: The review cases, with their kept and previous answers.
+
+    Returns:
+        Each page key an unsettled case's entries list, mapped to the names of
+        the unsettled cases listing it, in the cases' order.
+    """
+    return join_holding_reasons(
+        *(
+            dict.fromkeys(review_case.entry_page_keys, [review_case.case_name])
+            for review_case in review_cases
+            if not review_case.is_settled
+        )
+    )
+
+
+def join_holding_reasons(
+    *reasons_by_page_key: Mapping[str, Sequence[str]],
+) -> dict[str, list[str]]:
+    """Join indexes of the reasons holding each page back.
+
+    A reason is an unsettled case's name, or another reason a caller holds
+    entries back for, such as a seed conflict.
+
+    Args:
+        reasons_by_page_key: Indexes mapping each page to the reasons holding it.
+
+    Returns:
+        Each page mapped to every index's reasons for it, in the indexes' order.
+    """
+    joined_reasons_by_page_key: defaultdict[str, list[str]] = defaultdict(list)
+    for index in reasons_by_page_key:
+        for page_key, reasons in index.items():
+            joined_reasons_by_page_key[page_key].extend(reasons)
+    return dict(joined_reasons_by_page_key)
+
+
+def find_held_back_entries(
+    entries: Iterable[WorkEntry], reasons_by_page_key: Mapping[str, Sequence[str]]
+) -> dict[str, tuple[str, ...]]:
+    """Find the entries held back from becoming works, with the reasons holding them.
+
+    Each item gives the rule, then the reason for it.
+
+    - An entry whose own pages hold a page of an unsettled case is held back.
+      A work is created from every entry loaded, and the case's answer may
+      still merge the entry into another work.
+    - An entry listing such a page only as a partial source is not held back.
+      The case changes the entry's own pages, not the works the page covers
+      too.
+
+    Args:
+        entries: The work entries to load.
+        reasons_by_page_key: The reasons holding each page back, as
+            ``index_unsettled_case_names`` gives them, joined with any other
+            reasons a caller holds entries back for (``join_holding_reasons``).
+
+    Returns:
+        Each held-back entry's reference page, mapped to the sorted reasons
+        holding it, in the entries' order.
+    """
+    held_back_entries: dict[str, tuple[str, ...]] = {}
+    for entry in entries:
+        holding_reasons = {
+            reason
+            for page_key in entry.addresses_by_page_key
+            for reason in reasons_by_page_key.get(page_key, ())
+        }
+        if holding_reasons:
+            held_back_entries[entry.reference_page_key] = tuple(sorted(holding_reasons))
+    return held_back_entries
+
+
+def hold_back_entry_groups(
+    entry_groups: Iterable[Sequence[WorkEntry]],
+    reasons_by_page_key: Mapping[str, Sequence[str]],
+) -> tuple[list[tuple[str, ...]], dict[str, list[str]]]:
+    """Find which groups wait on a held entry, and index the entries waiting with it.
+
+    A group is entries that may be one work, such as split-work candidates.
+    A group's entries are placed together, so a group holding a held entry
+    waits as a whole: written alone, another entry of the group could become a
+    work that the group's answer later merges away.
+
+    Args:
+        entry_groups: The groups of entries that may be one work.
+        reasons_by_page_key: The reasons holding each page back.
+
+    Returns:
+        Each group's sorted waiting reasons, the reasons holding its held
+        entries (empty for a group to place), in the groups' order; and each
+        page of a waiting group's entry that is not held itself, mapped to
+        the group's reasons.
+    """
+    waiting_reasons_by_group: list[tuple[str, ...]] = []
+    waiting_reasons_by_page_key: dict[str, list[str]] = {}
+    for entry_group in entry_groups:
+        held_back_entries = find_held_back_entries(entry_group, reasons_by_page_key)
+        group_reasons = tuple(
+            sorted(
+                {reason for reasons in held_back_entries.values() for reason in reasons}
+            )
+        )
+        waiting_reasons_by_group.append(group_reasons)
+        for entry in entry_group:
+            if group_reasons and entry.reference_page_key not in held_back_entries:
+                waiting_reasons_by_page_key |= dict.fromkeys(
+                    entry.addresses_by_page_key, list(group_reasons)
+                )
+    return waiting_reasons_by_group, waiting_reasons_by_page_key
 
 
 def describe_case_reasons(case: ReviewCase) -> tuple[str, ...]:

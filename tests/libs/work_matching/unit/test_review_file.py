@@ -179,6 +179,28 @@ def test_review_file_write_cases_previous_answer_kept_and_not_reported(
     ] == [split_case.case_name, doubled_case.case_name]
 
 
+def test_review_file_write_cases_previous_answer_not_applied_kept_after_case_answered(
+    tmp_path, doubled_case, split_case
+) -> None:
+    path = tmp_path / "review.jsonl"
+    ReviewFile(path).write_cases([split_case])
+    answer = {"mal:anime:1": "work 1", "anilist:anime:1": "work 1"}
+    _write_answer_in_file(path, split_case.case_name, answer)
+    answered_case = doubled_case.model_copy(
+        update={
+            "answer": {SIGEWINNE: "work 1", VARESA: "work 2"},
+            "previous_answer": PreviousAnswer(
+                case_name=split_case.case_name, answer=answer, is_applied=False
+            ),
+        }
+    )
+    assert answered_case.accepted_answer is not None
+    assert ReviewFile(path).write_cases([answered_case]) == ()
+    assert [
+        json.loads(line)["case_name"] for line in path.read_text().splitlines()
+    ] == [doubled_case.case_name, split_case.case_name]
+
+
 def test_review_file_write_cases_previous_answer_dropped_once_case_answered(
     tmp_path, doubled_case, split_case
 ) -> None:

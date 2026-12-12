@@ -33,12 +33,14 @@ Each item gives the rule, then the reason for it.
 - Groups: entries joined through a shared title match, link or
   several-works page form one group, and the group keeps every match and
   link as its evidence.
-- Providers: a group found by title alone whose entries share two or more
-  providers, or share MAL, is dropped and logged. Two providers listing
-  the entries apart points to different works, and entries holding
-  different MAL pages are never one work. A group with a link is kept: the
-  link is evidence enough to ask a person. Simkl and AnimeCountdown count
-  as one provider.
+- Providers: a group found by title alone whose entries two or more
+  providers list apart, or MAL lists apart, is dropped and logged. A
+  provider lists entries apart when they hold different pages of it. Two
+  providers listing the entries apart points to different works, and
+  entries holding different MAL pages are never one work. Entries listing
+  the same page are not listed apart: the page ties them, so the group is
+  kept for a person. A group with a link is kept: the link is evidence
+  enough to ask a person. Simkl and AnimeCountdown count as one provider.
 """
 
 import logging
@@ -49,7 +51,12 @@ from typing import NamedTuple
 
 from networkx.utils import UnionFind
 from seed_cleaning.models import SplitWorkCandidates, SplitWorkLink, SplitWorkLinks
-from work_matching import KnownWorkEntriesFromSeed, WorkEntry, resolve_decided_provider
+from work_matching import (
+    KnownWorkEntriesFromSeed,
+    WorkEntry,
+    has_several_page_ids,
+    resolve_decided_provider,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -261,15 +268,19 @@ def _build_candidates(
 
     Returns:
         The candidates, or None for a group found by title alone whose entries
-        share two or more providers or share MAL; that drop is logged.
+        two or more providers, or MAL, list apart; that drop is logged.
     """
     entries = tuple(work_entries[position] for position in positions)
     shared_providers = _find_shared_providers(entries)
+    providers_listing_apart = _find_providers_listing_entries_apart(
+        entries, shared_providers
+    )
     if not group_evidence.linked_page_keys and (
-        len(shared_providers) > 1 or _MAL_PROVIDER in shared_providers
+        len(providers_listing_apart) > 1 or _MAL_PROVIDER in providers_listing_apart
     ):
         logger.warning(
-            f"Split-work group dropped, its entries share {', '.join(shared_providers)}: "
+            "Split-work group dropped, "
+            f"{', '.join(providers_listing_apart)} list its entries apart: "
             f"{', '.join(entry.title for entry in entries)}"
         )
         return None
@@ -361,6 +372,35 @@ def _find_shared_providers(entries: Sequence[WorkEntry]) -> list[str]:
         for provider, entry_count in entry_count_by_provider.items()
         if entry_count > 1
     )
+
+
+def _find_providers_listing_entries_apart(
+    entries: Sequence[WorkEntry], shared_providers: Sequence[str]
+) -> list[str]:
+    """Return the shared providers whose pages tell the entries apart, sorted.
+
+    A provider with pages in two or more entries lists them apart only when
+    those pages differ (``has_several_page_ids``). Entries listing the same
+    page are tied by it, not told apart.
+
+    Args:
+        entries: The candidate entries in the group.
+        shared_providers: The providers with pages in two or more of the
+            entries, as ``_find_shared_providers`` gives them.
+
+    Returns:
+        Sorted provider names whose pages in the entries carry more than one id.
+    """
+    return [
+        provider
+        for provider in shared_providers
+        if has_several_page_ids(
+            page_key
+            for entry in entries
+            for page_key in entry.addresses_by_page_key
+            if resolve_decided_provider(page_key) == provider
+        )
+    ]
 
 
 def _list_entry_providers(entry: WorkEntry) -> set[str]:

@@ -51,7 +51,7 @@ def test_find_split_work_candidates_entries_sharing_two_providers_dropped_and_lo
     assert any("Hanasaka" in message for message in caplog.messages)
 
 
-def test_find_split_work_candidates_entries_sharing_mal_dropped_and_logged(
+def test_find_split_work_candidates_entries_with_different_mal_pages_dropped_and_logged(
     caplog,
 ) -> None:
     works = KnownWorkEntriesFromSeed(
@@ -84,6 +84,39 @@ def test_find_split_work_candidates_entries_listing_same_page_marked_with_provid
     )
     [candidates] = find_split_work_candidates(works, NO_SPLIT_WORK_LINKS)
     assert candidates.shared_provider == "kitsu"
+
+
+@pytest.mark.parametrize(
+    ("first_sources", "second_sources", "shared_provider"),
+    [
+        (
+            ["https://myanimelist.net/anime/5", "https://anilist.co/anime/5"],
+            ["https://myanimelist.net/anime/5", "https://kitsu.app/anime/5"],
+            "mal",
+        ),
+        (
+            ["https://myanimelist.net/anime/5", "https://kitsu.app/anime/5"],
+            ["https://myanimelist.net/anime/5", "https://kitsu.app/anime/5"],
+            None,
+        ),
+        (
+            ["https://anilist.co/anime/5", "https://simkl.com/anime/7"],
+            ["https://kitsu.app/anime/5", "https://animecountdown.com/7"],
+            "simkl",
+        ),
+    ],
+)
+def test_find_split_work_candidates_entries_listing_same_pages_kept_for_review(
+    first_sources: list[str], second_sources: list[str], shared_provider: str | None
+) -> None:
+    works = KnownWorkEntriesFromSeed(
+        [
+            {"title": "Twin", "type": "TV", "sources": sources}
+            for sources in (first_sources, second_sources)
+        ]
+    )
+    [candidates] = find_split_work_candidates(works, NO_SPLIT_WORK_LINKS)
+    assert candidates.shared_provider == shared_provider
 
 
 def test_find_split_work_candidates_seasons_far_apart_not_grouped(seed_works) -> None:

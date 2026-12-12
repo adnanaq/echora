@@ -82,6 +82,9 @@ class SplitWorkCandidates(BaseModel):
     # Whether a page tying the entries is also linked from entries outside the
     # group, so its link is weaker evidence; the review case warns about it.
     has_shared_tying_link: bool = False
+    # The reasons a held entry of the group is held for, when the group is set
+    # aside to wait; empty for a group to place.
+    waiting_reasons: tuple[str, ...] = ()
 
 
 class EntryGroup(NamedTuple):
@@ -299,15 +302,57 @@ class LinkedPageCorrections:
 
 
 @dataclass(frozen=True)
+class FirstPass:
+    """Hold the first pass's outcome, the entry groups placed and linked pages added."""
+
+    # The dead-page and doubled-provider corrections, with the doubled-provider cases.
+    group_corrections: PlacementCorrections
+    # The linked pages added, their cases, and the linked pages not added.
+    linked_page_corrections: LinkedPageCorrections
+
+    @property
+    def corrections(self) -> list[SeedCorrection]:
+        """Return every correction of the first pass, the entry groups' first.
+
+        Returns:
+            The entry group corrections, then the linked-page corrections.
+        """
+        return [
+            *self.group_corrections.corrections,
+            *self.linked_page_corrections.corrections,
+        ]
+
+    @property
+    def review_cases(self) -> list[ReviewCase]:
+        """Return every review case of the first pass, the entry groups' first.
+
+        Returns:
+            The entry group cases, then the linked-page cases.
+        """
+        return [
+            *self.group_corrections.review_cases,
+            *self.linked_page_corrections.review_cases,
+        ]
+
+
+@dataclass(frozen=True)
 class SplitWorkPass:
     """Hold the second pass's entries and candidates, and how corrections name them."""
 
     # Every entry as the first pass leaves it, for naming pages and entries.
     corrected_seed: CorrectedSeed
     # The entries the second pass groups: the corrected seed without the
-    # entries of open first-pass cases.
+    # entries of unsettled first-pass cases, seed conflicts, and the entries
+    # waiting on them.
     known_work_entries: KnownWorkEntriesFromSeed
+    # The groups to place.
     candidates: list[SplitWorkCandidates]
+    # The groups holding a held entry, set aside with the reasons they wait for.
+    waiting_candidates: list[SplitWorkCandidates]
+    # Each page of an entry held back for a reason other than a case of its
+    # own, mapped to that reason: a seed entry sharing its reference page with
+    # another, or an entry whose candidate group holds a held entry.
+    waiting_reasons_by_page_key: dict[str, list[str]]
 
 
 @dataclass(frozen=True)
@@ -341,6 +386,9 @@ class SeedCleaningRunResult(BaseModel):
     conflicting_linked_page_keys: tuple[str, ...]
     # Kept answers whose case did not come up in this run.
     unused_answer_case_names: tuple[str, ...]
+    # Each entry left out of the cleaned seed, by its reference page, mapped to
+    # the unsettled cases or seed conflicts holding it, in the seed's order.
+    held_back_entries: dict[str, tuple[str, ...]]
     # Every case of this run, sorted.
     case_names: tuple[str, ...]
     # Cases of this run that the previous run did not have, sorted.

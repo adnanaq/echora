@@ -17,7 +17,7 @@ from enrichment_service.seed_cleaning_runner import (
     SeedFetchPacing,
 )
 from http_cache import HTTPCacheManager
-from pydantic import SecretStr
+from pydantic import SecretStr, ValidationError
 from seed_cleaning.models import SeedFetchSummary
 from work_matching import (
     LinkedPageDecision,
@@ -215,6 +215,36 @@ async def test_seed_cleaning_runner_fetch_mode_fetches_and_restores_pacer(
     assert cache.network_request_pacer.get_seconds_between_requests("anilist") == 0.0
     clean_fn.assert_called_once()
     judge_fn.assert_awaited_once_with(data_dir)
+
+
+@pytest.mark.asyncio
+async def test_seed_cleaning_runner_unreadable_previous_result_stops_before_fetch(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "seed_cleaning"
+    data_dir.mkdir()
+    (data_dir / "review_run.json").write_text('{"seed_file": "old"}', encoding="utf-8")
+    seed_file = tmp_path / "seed.json"
+    _write_seed_file(seed_file)
+    runner = SeedCleaningRunner(
+        enrichment=EnrichmentConfig(animeschedule_token=SecretStr("app-token")),
+        cache=_build_uncached_manager(),
+        agent_service_address="127.0.0.1:8005",
+    )
+
+    with (
+        patch.object(
+            runner_module, "fetch_seed_and_linked_pages", autospec=True
+        ) as fetch_fn,
+        patch.object(runner_module, "run_seed_cleaning", autospec=True) as clean_fn,
+        pytest.raises(ValidationError),
+    ):
+        await runner._execute_run(
+            seed_file, data_dir, no_fetch=False, refetch_stored=False
+        )
+
+    fetch_fn.assert_not_awaited()
+    clean_fn.assert_not_called()
 
 
 @pytest.mark.asyncio
