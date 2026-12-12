@@ -5,8 +5,9 @@ outputs, and ``EnrichmentService`` seed-cleaning RPCs.
 
 Each operational rule reads `<rule>: <reason>`:
 - File-backed reads: Cases come from ``review.jsonl`` through ``ReviewCaseLoader``,
-  which converts them once per file version and reads the file again whenever
-  it changes, so the page always shows what the file holds.
+  and the last run's corrections from ``corrections.jsonl`` through
+  ``CorrectionLoader``. Each converts its file once per file version and reads
+  it again whenever it changes, so the page always shows what the files hold.
 - Pre-save rule validation: Every submitted answer is validated through
   ``answer_checks`` using domain placement rules before writing to disk.
 - Seed entry resolution: Answers referencing an external seed entry via
@@ -43,6 +44,7 @@ from review_page.answer_checks import (
     read_case_answer,
     read_seen_saved_answers,
 )
+from review_page.correction_loader import CorrectionLoader
 from review_page.enrichment_run_client import (
     GrpcSeedCleaningRunClient,
     SeedCleaningRunClient,
@@ -98,6 +100,9 @@ class FileReviewCaseSource(ReviewCaseSource):
         self._seed_file = seed_file
         self._review_file_path = data_dir / REVIEW_FILE_NAME
         self._review_case_loader = ReviewCaseLoader(self._review_file_path)
+        self._correction_loader = CorrectionLoader(
+            data_dir / CORRECTIONS_FILE_NAME, _convert_correction_line
+        )
         self._run_client = run_client or GrpcSeedCleaningRunClient("127.0.0.1:8002")
 
     def list_cases(self) -> list[review_cases_pb2.ReviewCase]:
@@ -275,17 +280,7 @@ class FileReviewCaseSource(ReviewCaseSource):
         Returns:
             All seed correction messages, or an empty list before the first run.
         """
-        corrections_path = self._data_dir / CORRECTIONS_FILE_NAME
-        if not corrections_path.exists():
-            return []
-        # Lines end at "\n" only: a value may hold U+2028 or U+0085
-        # unescaped, which str.splitlines would also split at.
-        with corrections_path.open(encoding="utf-8") as corrections_file:
-            return [
-                convert_correction_to_message(SeedCorrection.model_validate_json(line))
-                for line in corrections_file
-                if line.strip()
-            ]
+        return list(self._correction_loader.load_corrections())
 
     def list_checked_entries(self) -> list[review_cases_pb2.CheckedEntry]:
         """Read deduplicated checked entries from ``entries_to_check.json``.
@@ -407,6 +402,18 @@ def convert_run_result_to_message(
         list_ordered_mappings(run_result.model_dump(mode="json")),
         review_cases_pb2.SeedCleaningRunResult(),
     )
+
+
+def _convert_correction_line(line: str) -> review_cases_pb2.SeedCorrection:
+    """Convert one line of the corrections file into its message.
+
+    Args:
+        line: One JSON line of ``corrections.jsonl``.
+
+    Returns:
+        The populated ``SeedCorrection`` protobuf message.
+    """
+    return convert_correction_to_message(SeedCorrection.model_validate_json(line))
 
 
 def convert_correction_to_message(
