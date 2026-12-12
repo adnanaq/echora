@@ -137,7 +137,7 @@
 <h3 class="case-section-title">Entry and linked page</h3>
 <div class="table-scroll">
 <table class="page-table">
-  <thead><tr><th></th><th>Entry "{{ decision.linking_entries[0].title }}"<br>{{ page_link(view.linking_entry_link.page_key, view.linking_entry_link.address) }}</th><th>Linked page<br>{{ page_link(view.linked_page_link.page_key, view.linked_page_link.address) }}</th></tr></thead>
+  <thead><tr><th></th><th>Entry<br>{{ page_link(view.linking_entry_link.page_key, view.linking_entry_link.address) }}</th><th>Linked page<br>{{ page_link(view.linked_page_link.page_key, view.linked_page_link.address) }}</th></tr></thead>
   <tbody>
     {% for row in view.comparison_rows %}
     <tr class="{% if row.is_different %}is-changed{% endif %}"><td>{{ row.label }}</td><td>{{ row.entry_value }}</td><td>{{ row.page_value }}{% if row.is_different %} ≠{% endif %}</td></tr>
