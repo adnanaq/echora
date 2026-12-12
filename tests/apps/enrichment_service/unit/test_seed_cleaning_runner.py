@@ -26,6 +26,7 @@ from work_matching import (
     ProviderPageStore,
     ReviewCase,
     WorkEntry,
+    hold_review_file_lock,
 )
 
 
@@ -633,7 +634,7 @@ def test_seed_cleaning_runner_read_run_state_without_exit_code_file_reports_idle
     assert not state.HasField("last_exit_code")
 
 
-def test_seed_cleaning_runner_external_lock_reports_running(
+def test_seed_cleaning_runner_held_review_file_lock_reports_running_and_starts_nothing(
     tmp_path: Path,
 ) -> None:
     data_dir = tmp_path / "seed_cleaning"
@@ -644,16 +645,20 @@ def test_seed_cleaning_runner_external_lock_reports_running(
         agent_service_address="127.0.0.1:8005",
     )
 
-    with patch.object(
-        runner_module,
-        "is_review_file_locked",
-        return_value=True,
-        autospec=True,
-    ):
+    with hold_review_file_lock(data_dir / "review.jsonl"):
         state = runner.read_run_state(data_dir)
+        start_state = runner.start_run(
+            seed_file=tmp_path / "seed.json", data_dir=data_dir, no_fetch=True
+        )
 
-    assert state.is_running is True
-    assert not state.HasField("last_exit_code")
+    released_state = runner.read_run_state(data_dir)
+    assert (
+        state.is_running,
+        state.HasField("last_exit_code"),
+        start_state.is_running,
+        released_state.is_running,
+        released_state.HasField("last_exit_code"),
+    ) == (True, False, True, False, False)
 
 
 @pytest.mark.asyncio

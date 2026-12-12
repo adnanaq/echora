@@ -258,7 +258,8 @@ the summary, the lists, the original answers, and the Corrections tab refresh au
 While its tab is visible, the page asks `/run-state` every few seconds, and once
 more as soon as a hidden tab is shown again, so a pipeline run started from the
 terminal or another browser tab is tracked identically. A hidden tab does not
-ask. A failed run
+ask. The answer comes from `EnrichmentService`, which runs every seed cleaning
+and counts a held review file lock as a run. A failed run
 reports its exit code. Subprocess output is written to
 `data/seed_cleaning/logs/review_page_runs.log`, which rotates to
 `review_page_runs.log.1` once it exceeds 1 MB before starting a new run.

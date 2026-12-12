@@ -48,6 +48,7 @@ from work_matching.linked_page_check import (
     decide_linked_page,
     find_entry_episode_count,
     find_unheld_linked_page_keys,
+    find_unheld_searched_page_keys,
     read_linked_page_answer,
     suggest_linked_page_answer,
 )
@@ -187,6 +188,7 @@ __all__ = [
     "find_page_placement",
     "find_surviving_entries",
     "find_unheld_linked_page_keys",
+    "find_unheld_searched_page_keys",
     "fold_title_for_comparison",
     "hold_review_file_lock",
     "index_pages_by_any_key",

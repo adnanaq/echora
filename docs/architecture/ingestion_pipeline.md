@@ -85,6 +85,7 @@ flowchart TD
 - **Doubled providers.** An entry listing two pages of one provider is split into the works those pages belong to.
 - **Split works.** Entries that may be one work told apart by a provider are grouped, and each page is placed in a work or as a partial source.
 - **Linked pages.** A page an entry links, but no entry holds, is added to the entry when the rules confirm it.
+- **Searched pages.** No release lists AnimeSchedule, so it is searched with each entry's MAL, AniList or AniDB page. Once both steps above are done, each page found is checked like a linked page and added to the entry's sources when the rules confirm it. (~~ECHO-170~~)
 
 What the rules cannot settle becomes a review case, answered on the review page. Answers are kept across runs and seed releases. The result is a list of seed corrections, and the cleaned seed is the release with those corrections applied. The release itself is never edited.
 

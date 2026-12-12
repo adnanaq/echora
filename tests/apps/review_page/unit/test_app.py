@@ -845,18 +845,20 @@ def test_case_list_chip_count_shown_in_brackets(client) -> None:
     assert re.search(r'<span class="control-chip-count">\(\d+\)</span>', chip)
 
 
-def test_case_panel_linked_page_heading_links_entry_and_page_below_titles(
+def test_case_panel_linked_page_heading_links_entry_and_page_without_entry_title(
     client, review_cases
 ) -> None:
+    nami = review_cases["nami"]
     panel = client.post(
-        "/fragments/case-panel",
-        data=_state(open_case_name=review_cases["nami"].case_name),
+        "/fragments/case-panel", data=_state(open_case_name=nami.case_name)
     ).text
     heading = panel[panel.index("<thead>") : panel.index("</thead>")]
     assert (
-        '<br><a class="page-key" href="https://kitsu.app/anime/10561"' in heading,
+        '<th>Entry<br><a class="page-key" href="https://kitsu.app/anime/10561"'
+        in heading,
         '<br><a class="page-key" href="https://anilist.co/anime/102289"' in heading,
-    ) == (True, True)
+        nami.decisions[0].linking_entries[0].title in heading,
+    ) == (True, True, False)
 
 
 def test_run_state_reports_run_started_elsewhere(client, source) -> None:

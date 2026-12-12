@@ -659,6 +659,12 @@ link that no known work holds and the entry does not hold. It keeps only anime
 pages (a manga link names source material, not a page of the work) of
 providers whose pages can be fetched, so each can be checked live.
 
+`find_unheld_searched_page_keys` lists the entry's searched pages
+(AnimeSchedule, found by the entry's MAL, AniList or AniDB page) that no known
+work holds and the entry does not hold. No seed release lists them, so each is
+decided as a linked page of its entry, by the same checks and answers. A page
+whose type, year or episode count disagrees goes to review like any other.
+
 ### Spellings
 
 A link can spell a page another way than the seed does:

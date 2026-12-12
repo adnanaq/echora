@@ -12,9 +12,11 @@ Each rule reads ``<rule>: <reason>``.
   parses and converts only new or changed lines. A case depends only on its
   line, so the same text always gives the same case. Only the current
   version's lines are kept.
-- Version by inode, modification time and size: saves and runs replace the file
-  through ``replace_file_lines``, which gives it a new inode, so a change made
-  within one clock tick is still noticed. A hand edit changes the time or size.
+- Version by inode, modification time and size (``find_file_version``): saves
+  and runs replace the file through ``replace_file_lines``, which gives it a
+  new inode, so a change made within one clock tick is still noticed. A hand
+  edit changes the time or size. The corrections file is versioned the same
+  way.
 - The file stays the only source of truth: nothing is kept that the file does
   not hold, and a changed file is always read again.
 - One reader at a time: a lock keeps two requests from parsing the same version
@@ -35,8 +37,24 @@ from work_matching import ReviewCase
 from work_matching.review_case_messages import convert_case_to_message
 
 # The inode, modification time in nanoseconds, and size that identify one
-# version of the review file.
-type ReviewFileVersion = tuple[int, int, int]
+# version of a file.
+type FileVersion = tuple[int, int, int]
+
+
+def find_file_version(file_path: Path) -> FileVersion | None:
+    """Return a file's current version, or None when the file does not exist.
+
+    Args:
+        file_path: The file to identify.
+
+    Returns:
+        The file's inode, modification time in nanoseconds and size.
+    """
+    try:
+        file_status = file_path.stat()
+    except FileNotFoundError:
+        return None
+    return (file_status.st_ino, file_status.st_mtime_ns, file_status.st_size)
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,7 +84,7 @@ class ReviewCaseLoader:
         """
         self._review_file_path = review_file_path
         self._read_lock = threading.Lock()
-        self._read_version: ReviewFileVersion | None = None
+        self._read_version: FileVersion | None = None
         self._review_file_cases = ReviewFileCases(cases=(), case_messages=())
         # The case and message of each line of the version read last, by the
         # line's text, so an unchanged line is not parsed again.
@@ -84,7 +102,7 @@ class ReviewCaseLoader:
                 error names the line.
         """
         with self._read_lock:
-            file_version = self._find_file_version()
+            file_version = find_file_version(self._review_file_path)
             if file_version is None:
                 self._read_version = None
                 self._parsed_line_by_text = {}
@@ -99,18 +117,6 @@ class ReviewCaseLoader:
                 )
                 self._read_version = file_version
             return self._review_file_cases
-
-    def _find_file_version(self) -> ReviewFileVersion | None:
-        """Return the review file's current version, or None when it does not exist.
-
-        Returns:
-            The file's inode, modification time in nanoseconds and size.
-        """
-        try:
-            file_status = self._review_file_path.stat()
-        except FileNotFoundError:
-            return None
-        return (file_status.st_ino, file_status.st_mtime_ns, file_status.st_size)
 
     def _parse_lines(self) -> list[_ParsedReviewLine]:
         """Parse every case in the review file, reusing the lines read before.

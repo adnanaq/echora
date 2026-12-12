@@ -10,8 +10,9 @@ Each item gives the rule, then the reason for it.
   the answers to rewriting the file. A save in between would be read by
   neither the run nor the file, and so lost.
 - Runs the first pass (doubled providers and linked pages), then the second
-  (split works) on the entries as the first leaves them, and writes the review,
-  corrections and entries-to-check files, as the script did.
+  (split works) on the entries as the first leaves them, then adds the searched
+  pages to the entries as both passes leave them, and writes the review,
+  corrections and entries-to-check files.
 - Writes ``review_run.json`` beside the review file: what the run counted, the
   answers it refused, the answers whose case no longer comes up, its case
   names, the cases new since the previous run, and every answer as written.
@@ -41,7 +42,9 @@ from seed_cleaning.corrected_seed import (
 )
 from seed_cleaning.group_placement import correct_entry_groups
 from seed_cleaning.linked_page_additions import (
+    combine_linked_page_corrections,
     correct_linked_pages,
+    correct_searched_pages,
     find_entries_without_mal_page,
     find_linking_seed_entries,
     list_entries_with_placed_pages,
@@ -68,6 +71,7 @@ from work_matching import (
     KnownWorkEntriesFromSeed,
     ProviderPageStore,
     ReviewCase,
+    ReviewCaseKind,
     ReviewFile,
     WorkEntry,
     find_doubled_provider_page_keys,
@@ -169,7 +173,7 @@ def _merge_and_write_outputs(
     review_file: ReviewFile,
     data_dir: Path,
 ) -> SeedCleaningRunResult:
-    """Merge pass corrections, write review/correction files, and record the run result.
+    """Merge pass corrections, add searched pages, write the files, and record the run result.
 
     Args:
         seed_file: The seed release file, kept in the result.
@@ -177,7 +181,8 @@ def _merge_and_write_outputs(
         previous_run_result: Previous run result, or None on the first run.
         first_pass_corrections: Corrections from the first pass.
         split_work_corrections: Corrections and review cases from the second pass.
-        linked_page_corrections: Linked-page pass result and counts.
+        linked_page_corrections: Linked-page pass result and counts; the
+            searched-page step's are added to them.
         first_pass_cases: Review cases from the first pass.
         known_work_entries: Every seed entry.
         store: The provider page store.
@@ -187,15 +192,27 @@ def _merge_and_write_outputs(
     Returns:
         The written ``SeedCleaningRunResult``.
     """
-    merged_corrections = follow_named_entry_pages(
+    pass_corrections = follow_named_entry_pages(
         merge_corrections(first_pass_corrections, split_work_corrections.corrections)
     )
+    pass_cases = [*first_pass_cases, *split_work_corrections.review_cases]
+    searched_page_corrections = correct_searched_pages(
+        pass_corrections,
+        [case for case in pass_cases if case.kind is not ReviewCaseKind.LINKED_PAGE],
+        known_work_entries,
+        store,
+        review_file,
+    )
+    linked_page_corrections = combine_linked_page_corrections(
+        linked_page_corrections, searched_page_corrections
+    )
+    merged_corrections = [*pass_corrections, *searched_page_corrections.corrections]
     corrected_entries = build_corrected_entries(
         merged_corrections, known_work_entries, store
     )
     corrections = mark_anime_id_pages(merged_corrections, corrected_entries)
     review_cases = attach_remaining_previous_answers(
-        [*first_pass_cases, *split_work_corrections.review_cases], review_file
+        [*pass_cases, *searched_page_corrections.review_cases], review_file
     )
     unused_answer_case_names = review_file.write_cases(review_cases)
     write_corrections(data_dir / CORRECTIONS_FILE_NAME, corrections)

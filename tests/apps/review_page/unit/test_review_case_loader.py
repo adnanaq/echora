@@ -2,7 +2,7 @@ import os
 
 import pytest
 from review_page.errors import UnreadableReviewFileError
-from review_page.review_case_loader import ReviewCaseLoader
+from review_page.review_case_loader import ReviewCaseLoader, find_file_version
 from work_matching import replace_file_lines
 
 
@@ -105,3 +105,21 @@ def test_load_cases_skips_blank_lines(review_file_path, review_case_lines) -> No
     )
     loaded = ReviewCaseLoader(review_file_path).load_cases()
     assert len(loaded.cases) == 2
+
+
+def test_find_file_version_missing_file_gives_none(tmp_path) -> None:
+    assert find_file_version(tmp_path / "corrections.jsonl") is None
+
+
+def test_find_file_version_same_file_gives_same_version(tmp_path) -> None:
+    file_path = tmp_path / "corrections.jsonl"
+    replace_file_lines(file_path, ["line\n"])
+    assert find_file_version(file_path) == find_file_version(file_path)
+
+
+def test_find_file_version_replaced_file_gives_new_version(tmp_path) -> None:
+    file_path = tmp_path / "corrections.jsonl"
+    replace_file_lines(file_path, ["line\n"])
+    first_version = find_file_version(file_path)
+    replace_file_lines(file_path, ["line\n"])
+    assert find_file_version(file_path) != first_version

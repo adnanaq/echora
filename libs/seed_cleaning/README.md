@@ -30,6 +30,7 @@ discovery replaces the seed; `libs/work_matching` stays.
 - [Adding linked pages](#adding-linked-pages)
   - [Linked-page rules](#linked-page-rules)
   - [Every linked-page scenario](#every-linked-page-scenario)
+- [Adding searched pages](#adding-searched-pages)
 - [Running it](#running-it)
   - [AniDB limits](#anidb-limits)
   - [Output files](#output-files)
@@ -52,8 +53,9 @@ doubled provider, split work, linked page, partial source) are defined in the
 
 ## The run
 
-`EnrichmentService/StartSeedCleaning` runs these steps in order: a fetch, then
-two passes, followed by `AgentService/JudgeOpenCases` for open cases. With
+`EnrichmentService/StartSeedCleaning` runs these steps in order: a fetch, two
+passes, then the searched pages, followed by `AgentService/JudgeOpenCases` for
+open cases. With
 `no_fetch=true` it skips the fetch and works from the pages already stored.
 
 ```mermaid
@@ -85,34 +87,44 @@ flowchart TD
         corrected --> candidates --> split
     end
 
+    subgraph searched["Searched pages"]
+        direction TB
+        searched_decide["9. Decide each entry's searched pages on the entries as both passes leave them (excluding entries with an open case)"]
+    end
+
     seed --> fetch --> first
     first -- "corrections and open cases" --> second
+    second -- "corrections and open cases" --> searched
     fetch -. "pages" .-> store
     store -. "pages" .-> first
     store -. "pages" .-> second
+    store -. "pages" .-> searched
     answers -. "read" .-> first
     answers -. "read" .-> second
+    answers -. "read" .-> searched
     answers -. "read" .-> write
     first -- "cases and corrections" --> write
     second -- "candidates, cases, and corrections" --> write
-    write["9. Attach remaining previous answers and write entries_to_check.json, review.jsonl, corrections.jsonl, and review_run.json"]
+    searched -- "cases and corrections" --> write
+    write["10. Attach remaining previous answers and write entries_to_check.json, review.jsonl, corrections.jsonl, and review_run.json"]
 ```
 
 Solid arrows give the order of the steps; dotted arrows are what the steps
 write to and read from the store and the review file:
 
 - Steps 1 and 2 add pages to the store; the passes only read it.
-- Steps 4, 5 and 8 read the answers kept in `review.jsonl`. Steps 4 and 8
+- Steps 4, 5, 8 and 9 read the answers kept in `review.jsonl`. Steps 4 and 8
   also give a case a seed release renamed the answer of the case it replaces,
   which keeps placing the pages it saw (see [Placing entry groups](#placing-entry-groups)).
-- Step 9 reads them once more, to show a previous answer neither pass took on
+- Step 10 reads them once more, to show a previous answer neither pass took on
   a case of another kind, such as a split-work group the release merged into
   one entry with a doubled provider.
 - Step 6 reads the downloaded seed again, to rebuild the entries the first
   pass's corrections change.
-- Step 9 writes both passes' results: the first pass's cases and corrections,
-  the candidate groups, and the second pass's cases and corrections, which
-  stand in for the first pass's.
+- Step 10 writes every step's results: the first pass's cases and
+  corrections, the candidate groups, the second pass's cases and corrections,
+  which stand in for the first pass's, and the searched pages' cases and
+  corrections.
 
 Fetch:
 
@@ -130,7 +142,12 @@ Second pass:
 6. **Build the corrected seed** from the first pass's corrections, and leave out the entries of every case still open. See [Second pass](#second-pass).
 7. **Find split-work candidates** among those entries, by title and by link. See [Split-work candidates](#split-work-candidates).
 8. **Place the candidate groups:** every group is one review case.
-9. **Write** `entries_to_check.json`, `review.jsonl` and `corrections.jsonl`, the second pass's corrections standing in for the first's, then `review_run.json`, what the run did, and log the counts. See [Output files](#output-files).
+
+Searched pages:
+
+9. **Decide each entry's searched pages** (AnimeSchedule) by the linked-page rules, on the entries as both passes' corrections leave them. An entry holding a page of a doubled-provider or split-work case still open is left out. See [Adding searched pages](#adding-searched-pages).
+
+10. **Write** `entries_to_check.json`, `review.jsonl` and `corrections.jsonl`, the second pass's corrections standing in for the first's, then `review_run.json`, what the run did, and log the counts. See [Output files](#output-files).
 
 Each step is described below.
 
@@ -551,9 +568,11 @@ the checks and the answers).
 
 - **Which entries:** the entries with a doubled provider and the entries without a MAL page
   (`find_entries_without_mal_page`), as the entry group corrections leave them
-  (`list_entries_with_placed_pages`). An entry whose entry group waits for an
-  answer is left out until answered: its pages are not placed yet, so a link on
-  one of them may belong to another work. New entries and removed entries are
+  (`list_entries_with_placed_pages`). An entry holding a page of an entry
+  group that waits for an answer is left out until answered: its pages are not
+  placed yet, so a link on one of them may belong to another work. Pages, not
+  reference pages, tell the group's entries, since a second-pass case names an
+  entry by its reference page after the first pass. New entries and removed entries are
   left out, since a correction must name a seed entry that still has pages.
 - **Which links:** links to anime pages of providers whose pages are fetched,
   so each linked page can be checked live. ANN, LiveChart, Simkl and
@@ -639,6 +658,35 @@ The table lists every scenario, with a real example where one is known.
 | An added page's own links                                                                                                                                                                                       | Never followed: corrections are rebuilt from the downloaded seed on every run, so additions never chain.                       |
 | An answer that is not valid: `add` while the entry holds a page of the provider, `add` with no entry named when several link the page, `add to` an entry that does not link it, or an answer naming other pages | The case stays open; nothing is added.                                                                                         |
 | `add as partial` while the entry holds a page of the provider                                                                                                                                                   | Accepted: a partial source is never fetched, so it makes no doubled provider.                                                  |
+
+## Adding searched pages
+
+No seed release lists AnimeSchedule pages, so the fetch finds them by searching
+AnimeSchedule with each entry's MAL pages, else AniList, else AniDB, and stores
+each page found with the page it was found by (`searched_by`). Each found page
+is then decided by the same checks, answers and corrections as a linked page
+(`correct_searched_pages` in `linked_page_additions`), so a page whose type,
+year or episode count disagrees with its entry goes to review as a
+`linked page` case.
+
+- **When:** after both passes, on the entries as every correction leaves them.
+  A split-work answer then never has to place a searched page, and the
+  split-work cases keep their names and answers.
+- **Which entries:** every seed entry. An entry holding a page of a
+  doubled-provider or split-work case still open, in either pass, is left out
+  until answered. New entries built from answers and removed entries are left
+  out, as for linked pages.
+- **Which pages:** the pages searched by the entry's own pages
+  (`find_unheld_searched_page_keys`), never the pages their links name, which
+  the linked-page step reads.
+- **A page found by a moved page** joins the entry the page it was found by
+  moved to, since the step reads the entries as the corrections leave them.
+- **A merged work with two searched pages of one provider**, each found by a
+  page of one of the merged entries, sends both pages to review
+  (`SEVERAL_PAGES_OF_PROVIDER`).
+- **One page found by two entries** goes to review (`SEVERAL_ENTRIES`).
+- **Reported with the linked pages:** the pages not found and held elsewhere
+  are counted with the linked pages in `review_run.json` and the log.
 
 ## Running it
 
