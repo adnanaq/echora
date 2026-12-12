@@ -44,6 +44,7 @@ from work_matching import (
     PlacementRule,
     ReviewCase,
     ReviewFileLockedError,
+    hold_review_file_lock,
 )
 
 ATASHINCHI_ANSWER = {
@@ -349,7 +350,6 @@ def test_file_review_case_source_save_answers_while_run_holds_lock_raises(
     try:
         assert holder.stdout is not None
         assert holder.stdout.readline().strip() == "held"
-        assert source.get_run_state().is_running
         with pytest.raises(ReviewFileLockedError):
             source.save_answers(
                 [_case_answer(review_cases["atashinchi_next"].case_name, None)]
@@ -412,7 +412,7 @@ def test_file_review_case_source_start_run_delegates_to_run_client(
     )
 
 
-def test_file_review_case_source_get_run_state_delegates_to_run_client(
+def test_file_review_case_source_get_run_state_held_lock_reports_run_client_state(
     data_dir,
 ) -> None:
     run_client = create_autospec(SeedCleaningRunClient, instance=True)
@@ -421,7 +421,8 @@ def test_file_review_case_source_get_run_state_delegates_to_run_client(
     )
     source = FileReviewCaseSource(data_dir, run_client=run_client)
 
-    state = source.get_run_state()
+    with hold_review_file_lock(data_dir / "review.jsonl"):
+        state = source.get_run_state()
 
     assert (state.is_running, state.last_exit_code) == (False, 0)
     run_client.get_run_state.assert_called_once_with(data_dir)

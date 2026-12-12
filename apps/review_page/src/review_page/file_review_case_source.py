@@ -68,7 +68,6 @@ from work_matching import (
     ReviewCase,
     ReviewFile,
     build_target_entry_suggestion,
-    is_review_file_locked,
     list_named_entry_page_keys,
     resolve_named_entries,
 )
@@ -207,13 +206,13 @@ class FileReviewCaseSource(ReviewCaseSource):
     def get_run_state(self) -> review_cases_pb2.RunState:
         """Report whether a pipeline run is active and the exit code of the last run.
 
+        ``EnrichmentService`` runs every seed cleaning and counts a held review
+        file lock as a run, so its answer is used as given.
+
         Returns:
             The current run state message with active status and last exit code.
         """
-        run_state = self._run_client.get_run_state(self._data_dir)
-        if not run_state.is_running and is_review_file_locked(self._review_file_path):
-            return review_cases_pb2.RunState(is_running=True)
-        return run_state
+        return self._run_client.get_run_state(self._data_dir)
 
     def find_invalid_named_page_keys(
         self, page_keys: Sequence[str]
