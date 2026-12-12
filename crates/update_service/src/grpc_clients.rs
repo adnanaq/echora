@@ -14,7 +14,7 @@ use echora_protos::enrichment_service_proto::v1::{
 };
 use echora_protos::postgres_service_proto::v1::postgres_service_client::PostgresServiceClient;
 use echora_protos::postgres_service_proto::v1::{
-    ListEntityPagesRequest, LoadAnimeRequest, LoadCharacterRequest, LoadEpisodeRequest,
+    LoadAnimeRequest, LoadCharacterRequest, LoadEpisodeRequest, LoadRefreshStateRequest,
     RecordRefreshRequest, RefreshOutcome as ProtoRefreshOutcome, SaveAnimeRequest,
     SaveCharacterRequest, SaveEpisodeRequest, StorePageRequest,
 };
@@ -27,10 +27,10 @@ use opentelemetry::global;
 use opentelemetry::metrics::Gauge;
 use prost::Message;
 use temporal_workflows::{
-    CatalogueDataPort, CharacterFetchTarget, EntityPageSummary, EntityPages, FetchRequestedUpdate,
+    CatalogueDataPort, CharacterFetchTarget, EntityPageSummary, FetchRequestedUpdate,
     MergeAttemptOutcome, MergeEntityOutput, PortError, REFRESH_TRIGGER_SEARCH_ATTRIBUTE,
     RefreshCharacterWorkflow, RefreshEntityInput, RefreshEpisodeWorkflow, RefreshOutcome,
-    RefreshPageOutput, RefreshTrigger, SECONDS_PER_DAY, StartEntityWorkflowsInput,
+    RefreshPageOutput, RefreshState, RefreshTrigger, SECONDS_PER_DAY, StartEntityWorkflowsInput,
     SynopsisWorkflowInput, UPDATE_SERVICE_TASK_QUEUE, WorkflowStarterPort, WriteSynopsisWorkflow,
     build_priority, build_refresh_character_workflow_id, build_refresh_episode_workflow_id,
     build_write_synopsis_workflow_id, encode_workflow_input, merge_priority,
@@ -481,7 +481,7 @@ async fn merge_episode_rpc(
             .merge_episode(MergeEpisodeRequest {
                 episode_id: episode_id_text.clone(),
                 anime_id: loaded.anime_id,
-                pages: loaded.pages,
+                source_pages: loaded.source_pages,
                 corrections: loaded.corrections,
                 list_entries: loaded.list_entries,
                 episode_number: loaded.episode_number,
@@ -524,7 +524,7 @@ async fn merge_character_rpc(
         enrichment
             .merge_character(MergeCharacterRequest {
                 character_id: character_id_text.clone(),
-                pages: loaded.pages,
+                source_pages: loaded.source_pages,
                 corrections: loaded.corrections,
             })
             .await,
@@ -545,15 +545,15 @@ async fn merge_character_rpc(
 }
 
 impl CatalogueDataPort for GrpcCatalogueAdapter {
-    fn list_entity_pages(
+    fn load_refresh_state(
         &self,
         entity_type: EntityType,
         entity_id: Uuid,
-    ) -> BoxFuture<'_, Result<EntityPages, PortError>> {
+    ) -> BoxFuture<'_, Result<RefreshState, PortError>> {
         let mut postgres = self.postgres.clone();
         Box::pin(async move {
             let response = postgres
-                .list_entity_pages(ListEntityPagesRequest {
+                .load_refresh_state(LoadRefreshStateRequest {
                     entity_type: ProtoEntityType::from(entity_type).into(),
                     entity_id: entity_id.to_string(),
                 })
@@ -566,7 +566,7 @@ impl CatalogueDataPort for GrpcCatalogueAdapter {
                 .into_iter()
                 .map(|page| {
                     let raw_key = page.page_key.ok_or_else(|| {
-                        PortError::non_retryable("ListEntityPages response item missing page_key")
+                        PortError::non_retryable("LoadRefreshState response item missing page_key")
                     })?;
                     Ok(EntityPageSummary {
                         page_key: PageKey::try_from(raw_key)?,
@@ -579,9 +579,9 @@ impl CatalogueDataPort for GrpcCatalogueAdapter {
                 })
                 .collect::<Result<Vec<_>, PortError>>()?;
 
-            Ok(EntityPages {
+            Ok(RefreshState {
                 pages,
-                entity_merge_version: response.merge_version,
+                merge_version: response.merge_version,
             })
         })
     }

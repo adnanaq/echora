@@ -17,12 +17,12 @@ use echora_domain::{EntityType, PageKey, Provider};
 use postgres_db::{
     AnimeCompanyInput, AnimeRelationClaimInput, AnimeRelationInput, AnimeRelationsAndGraphInput,
     AnimeSourceMaterialInput, CHARACTER_HASH_FORMAT, CharacterAppearanceInput, CompanyXrefInput,
-    DeleteAnimeOutcome, EPISODE_HASH_FORMAT, EpisodeReferenceInput, FetchOutcome, NewAnimeInput,
-    PageMoveInput, PageObservation, PageOwnerRecord, PageResponse, PageSource, SaveCharacterInput,
-    SaveEpisodeInput, SourceMaterialXrefInput, create_anime, delete_anime, delete_episode,
-    find_entities_by_pages, link_anime_source_page, list_character_anime, read_visible_anime,
-    read_visible_episode, record_page_observation, relink_pages, save_anime, save_character,
-    save_episode,
+    DeleteAnimeInput, DeleteAnimeOutcome, EPISODE_HASH_FORMAT, EpisodeReference, FetchOutcome,
+    NewAnimeInput, PageMoveInput, PageObservation, PageOwnerRecord, PageResponse, PageSource,
+    SaveCharacterInput, SaveEpisodeInput, SourceMaterialXrefInput, create_anime, delete_anime,
+    delete_episode, find_entities_by_pages, link_anime_source_page, list_character_anime,
+    read_visible_anime, read_visible_episode, record_page_observation, relink_pages, save_anime,
+    save_character, save_episode,
 };
 use sqlx::PgPool;
 use tokio::sync::Barrier;
@@ -206,7 +206,7 @@ async fn find_entities_by_pages_returns_anime_episode_and_character_owners_with_
 
     let mut first_work_save = build_anime_save(first_work_id, 1, "first-v1", Vec::new());
     first_work_save.episodes = vec![
-        postgres_db::EpisodeReferenceInput {
+        postgres_db::EpisodeReference {
             episode_id: active_episode_id,
             episode_number: 1,
             title: "Episode 1".to_owned(),
@@ -217,7 +217,7 @@ async fn find_entities_by_pages_returns_anime_episode_and_character_owners_with_
             )],
             list_entries: Vec::new(),
         },
-        postgres_db::EpisodeReferenceInput {
+        postgres_db::EpisodeReference {
             episode_id: removed_episode_id,
             episode_number: 2,
             title: "Episode 2".to_owned(),
@@ -239,7 +239,7 @@ async fn find_entities_by_pages_returns_anime_episode_and_character_owners_with_
     let deleted_work_episode_id = Uuid::now_v7();
     let deleted_work_episode_page = build_page_key(Provider::Mal, EntityType::Episode, "99:1");
     let mut deleted_work_save = build_anime_save(deleted_work_id, 1, "del-v1", Vec::new());
-    deleted_work_save.episodes = vec![postgres_db::EpisodeReferenceInput {
+    deleted_work_save.episodes = vec![postgres_db::EpisodeReference {
         episode_id: deleted_work_episode_id,
         episode_number: 1,
         title: "Orphan Episode".to_owned(),
@@ -253,9 +253,17 @@ async fn find_entities_by_pages_returns_anime_episode_and_character_owners_with_
     save_anime(&pool, &deleted_work_save)
         .await
         .expect("save work to delete");
-    delete_anime(&pool, deleted_work_id, 2, None, None)
-        .await
-        .expect("delete third work");
+    delete_anime(
+        &pool,
+        &DeleteAnimeInput {
+            anime_id: deleted_work_id,
+            expected_version: 2,
+            merged_into_anime_id: None,
+        },
+        None,
+    )
+    .await
+    .expect("delete third work");
 
     let active_character_id = insert_unmerged_character(&pool, "Luffy").await;
     let deleted_character_id = insert_unmerged_character(&pool, "Removed Character").await;
@@ -1121,9 +1129,17 @@ async fn relink_pages_errors_on_missing_deleted_and_ownership_conflicts(pool: Pg
     )
     .await
     .expect("create works");
-    delete_anime(&pool, deleted_work_id, 1, None, None)
-        .await
-        .expect("delete fourth work");
+    delete_anime(
+        &pool,
+        &DeleteAnimeInput {
+            anime_id: deleted_work_id,
+            expected_version: 1,
+            merged_into_anime_id: None,
+        },
+        None,
+    )
+    .await
+    .expect("delete fourth work");
 
     let missing_error = relink_pages(
         &pool,
@@ -1348,9 +1364,11 @@ async fn delete_anime_cleans_links_relations_edges_notifies_dependents_and_suppo
     let traceparent = "00-cccccccccccccccccccccccccccccccc-dddddddddddddddd-01";
     let delete_outcome = delete_anime(
         &pool,
-        removed_work_id,
-        2,
-        Some(survivor_work_id),
+        &DeleteAnimeInput {
+            anime_id: removed_work_id,
+            expected_version: 2,
+            merged_into_anime_id: Some(survivor_work_id),
+        },
         Some(traceparent),
     )
     .await
@@ -1442,9 +1460,11 @@ async fn delete_anime_cleans_links_relations_edges_notifies_dependents_and_suppo
     // Exact retry returns has_changed = false without writing a second event.
     let retry_outcome = delete_anime(
         &pool,
-        removed_work_id,
-        2,
-        Some(survivor_work_id),
+        &DeleteAnimeInput {
+            anime_id: removed_work_id,
+            expected_version: 2,
+            merged_into_anime_id: Some(survivor_work_id),
+        },
         Some(traceparent),
     )
     .await
@@ -1483,47 +1503,119 @@ async fn delete_anime_errors_on_invalid_merge_target_missing_stale_and_conflict(
     let first_survivor_id = insert_unmerged_anime(&pool).await;
     let second_survivor_id = insert_unmerged_anime(&pool).await;
     let deleted_survivor_id = insert_unmerged_anime(&pool).await;
-    delete_anime(&pool, deleted_survivor_id, 1, None, None)
-        .await
-        .expect("delete target work");
+    delete_anime(
+        &pool,
+        &DeleteAnimeInput {
+            anime_id: deleted_survivor_id,
+            expected_version: 1,
+            merged_into_anime_id: None,
+        },
+        None,
+    )
+    .await
+    .expect("delete target work");
 
-    let self_merge = delete_anime(&pool, active_work_id, 1, Some(active_work_id), None)
-        .await
-        .expect_err("self-merge rejected");
+    let self_merge = delete_anime(
+        &pool,
+        &DeleteAnimeInput {
+            anime_id: active_work_id,
+            expected_version: 1,
+            merged_into_anime_id: Some(active_work_id),
+        },
+        None,
+    )
+    .await
+    .expect_err("self-merge rejected");
     assert!(self_merge.is_invalid_argument());
 
-    let missing_work = delete_anime(&pool, Uuid::now_v7(), 1, None, None)
-        .await
-        .expect_err("missing work rejected");
+    let missing_work = delete_anime(
+        &pool,
+        &DeleteAnimeInput {
+            anime_id: Uuid::now_v7(),
+            expected_version: 1,
+            merged_into_anime_id: None,
+        },
+        None,
+    )
+    .await
+    .expect_err("missing work rejected");
     assert!(missing_work.is_not_found());
 
-    let stale_active = delete_anime(&pool, active_work_id, 99, None, None)
-        .await
-        .expect_err("stale version rejected");
+    let stale_active = delete_anime(
+        &pool,
+        &DeleteAnimeInput {
+            anime_id: active_work_id,
+            expected_version: 99,
+            merged_into_anime_id: None,
+        },
+        None,
+    )
+    .await
+    .expect_err("stale version rejected");
     assert!(stale_active.is_version_conflict());
 
-    let missing_survivor = delete_anime(&pool, active_work_id, 1, Some(Uuid::now_v7()), None)
-        .await
-        .expect_err("missing merge target rejected");
+    let missing_survivor = delete_anime(
+        &pool,
+        &DeleteAnimeInput {
+            anime_id: active_work_id,
+            expected_version: 1,
+            merged_into_anime_id: Some(Uuid::now_v7()),
+        },
+        None,
+    )
+    .await
+    .expect_err("missing merge target rejected");
     assert!(missing_survivor.is_invalid_argument());
 
-    let deleted_survivor = delete_anime(&pool, active_work_id, 1, Some(deleted_survivor_id), None)
-        .await
-        .expect_err("deleted merge target rejected");
+    let deleted_survivor = delete_anime(
+        &pool,
+        &DeleteAnimeInput {
+            anime_id: active_work_id,
+            expected_version: 1,
+            merged_into_anime_id: Some(deleted_survivor_id),
+        },
+        None,
+    )
+    .await
+    .expect_err("deleted merge target rejected");
     assert!(deleted_survivor.is_invalid_argument());
 
-    delete_anime(&pool, active_work_id, 1, Some(first_survivor_id), None)
-        .await
-        .expect("valid delete succeeds");
+    delete_anime(
+        &pool,
+        &DeleteAnimeInput {
+            anime_id: active_work_id,
+            expected_version: 1,
+            merged_into_anime_id: Some(first_survivor_id),
+        },
+        None,
+    )
+    .await
+    .expect("valid delete succeeds");
 
-    let different_target = delete_anime(&pool, active_work_id, 1, Some(second_survivor_id), None)
-        .await
-        .expect_err("different merge target on deleted work rejected");
+    let different_target = delete_anime(
+        &pool,
+        &DeleteAnimeInput {
+            anime_id: active_work_id,
+            expected_version: 1,
+            merged_into_anime_id: Some(second_survivor_id),
+        },
+        None,
+    )
+    .await
+    .expect_err("different merge target on deleted work rejected");
     assert!(different_target.is_precondition_failed());
 
-    let stale_deleted = delete_anime(&pool, active_work_id, 5, Some(first_survivor_id), None)
-        .await
-        .expect_err("wrong version on already-deleted work rejected");
+    let stale_deleted = delete_anime(
+        &pool,
+        &DeleteAnimeInput {
+            anime_id: active_work_id,
+            expected_version: 5,
+            merged_into_anime_id: Some(first_survivor_id),
+        },
+        None,
+    )
+    .await
+    .expect_err("wrong version on already-deleted work rejected");
     assert!(stale_deleted.is_version_conflict());
 }
 
@@ -1705,8 +1797,13 @@ async fn delete_anime_concurrent_with_saves_never_deadlocks(pool: PgPool) {
             vec![build_character_appearance(Provider::Mal, &address, "MAIN")],
         );
 
+        let delete_input = DeleteAnimeInput {
+            anime_id: removed_work_id,
+            expected_version: 1,
+            merged_into_anime_id: None,
+        };
         let (delete_outcome, anime_save_outcome, char_save_outcome) = tokio::join!(
-            delete_anime(&pool, removed_work_id, 1, None, None),
+            delete_anime(&pool, &delete_input, None),
             save_anime(&pool, &second_relating_save),
             save_character(&pool, &second_character_save),
         );
@@ -1799,11 +1896,29 @@ async fn concurrent_delete_anime_on_mutually_related_works_never_deadlocks(pool:
 
         let first_task = tokio::spawn(async move {
             first_barrier.wait().await;
-            delete_anime(&first_pool, first_work_id, 2, None, None).await
+            delete_anime(
+                &first_pool,
+                &DeleteAnimeInput {
+                    anime_id: first_work_id,
+                    expected_version: 2,
+                    merged_into_anime_id: None,
+                },
+                None,
+            )
+            .await
         });
         let second_task = tokio::spawn(async move {
             second_barrier.wait().await;
-            delete_anime(&second_pool, second_work_id, 2, None, None).await
+            delete_anime(
+                &second_pool,
+                &DeleteAnimeInput {
+                    anime_id: second_work_id,
+                    expected_version: 2,
+                    merged_into_anime_id: None,
+                },
+                None,
+            )
+            .await
         });
 
         let (first_outcome, second_outcome) = tokio::join!(first_task, second_task);
@@ -2079,7 +2194,7 @@ async fn delete_anime_soft_deletes_child_episodes_and_allows_survivor_to_reclaim
         1,
         "removed-with-episodes",
         vec![
-            EpisodeReferenceInput {
+            EpisodeReference {
                 episode_id: merged_episode_id,
                 episode_number: 1,
                 title: "Episode 1".to_owned(),
@@ -2092,7 +2207,7 @@ async fn delete_anime_soft_deletes_child_episodes_and_allows_survivor_to_reclaim
                 }],
                 list_entries: Vec::new(),
             },
-            EpisodeReferenceInput {
+            EpisodeReference {
                 episode_id: unmerged_episode_id,
                 episode_number: 2,
                 title: "Episode 2".to_owned(),
@@ -2143,9 +2258,11 @@ async fn delete_anime_soft_deletes_child_episodes_and_allows_survivor_to_reclaim
 
     let delete_outcome = delete_anime(
         &pool,
-        removed_work_id,
-        2,
-        Some(survivor_work_id),
+        &DeleteAnimeInput {
+            anime_id: removed_work_id,
+            expected_version: 2,
+            merged_into_anime_id: Some(survivor_work_id),
+        },
         Some(traceparent),
     )
     .await
@@ -2206,7 +2323,7 @@ async fn delete_anime_soft_deletes_child_episodes_and_allows_survivor_to_reclaim
         survivor_work_id,
         2,
         "survivor-reclaiming-episodes",
-        vec![EpisodeReferenceInput {
+        vec![EpisodeReference {
             episode_id: survivor_episode_id,
             episode_number: 1,
             title: "Episode 1 Reclaimed".to_owned(),
@@ -2316,7 +2433,16 @@ async fn delete_anime_rechecks_source_pages_under_concurrent_relink(pool: PgPool
         });
         let delete_task = tokio::spawn(async move {
             delete_barrier.wait().await;
-            delete_anime(&delete_pool, target_work_id, 2, None, None).await
+            delete_anime(
+                &delete_pool,
+                &DeleteAnimeInput {
+                    anime_id: target_work_id,
+                    expected_version: 2,
+                    merged_into_anime_id: None,
+                },
+                None,
+            )
+            .await
         });
 
         let (relink_outcome, delete_outcome) = tokio::join!(relink_task, delete_task);
@@ -2570,9 +2696,17 @@ async fn delete_anime_handles_i64_max_version_and_inbound_one_way_graph_edges(po
     .execute(&pool)
     .await
     .expect("insert deleted max-version anime");
-    let max_retry_error = delete_anime(&pool, max_work_id, i64::MAX, None, None)
-        .await
-        .expect_err("i64::MAX expected_version must not falsely match i64::MAX stored version");
+    let max_retry_error = delete_anime(
+        &pool,
+        &DeleteAnimeInput {
+            anime_id: max_work_id,
+            expected_version: i64::MAX,
+            merged_into_anime_id: None,
+        },
+        None,
+    )
+    .await
+    .expect_err("i64::MAX expected_version must not falsely match i64::MAX stored version");
     assert!(max_retry_error.is_version_conflict());
 
     // M6: inbound one-way ADAPTATION edge (other -> target, no reverse edge) is cleaned cleanly.
@@ -2611,9 +2745,17 @@ async fn delete_anime_handles_i64_max_version_and_inbound_one_way_graph_edges(po
         1
     );
 
-    let outcome = delete_anime(&pool, target_work_id, 1, None, None)
-        .await
-        .expect("delete target work");
+    let outcome = delete_anime(
+        &pool,
+        &DeleteAnimeInput {
+            anime_id: target_work_id,
+            expected_version: 1,
+            merged_into_anime_id: None,
+        },
+        None,
+    )
+    .await
+    .expect("delete target work");
     assert!(outcome.has_changed);
     assert_eq!(
         count_anime_pair_edges(&pool, other_work_id, target_work_id).await,

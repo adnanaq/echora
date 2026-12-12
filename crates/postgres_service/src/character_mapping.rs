@@ -21,7 +21,7 @@ use crate::anime_relations_mapping::{
 use crate::episode_mapping::map_character_role;
 use crate::service::postgres_service_proto::v1::SaveCharacterRequest;
 use crate::service::shared_proto::v1::{Character, Ography};
-use crate::service::{parse_page_sources, validate_merge_version};
+use crate::service::{parse_page_sources, validate_body_entity_id, validate_merge_version};
 
 /// Maps a `SaveCharacterRequest` payload into [`SaveCharacterInput`].
 ///
@@ -55,7 +55,7 @@ pub fn build_save_character_input(
     let Character {
         description: _,
         favorites,
-        id: _,
+        id: body_character_id,
         entity_type: _,
         name,
         name_native,
@@ -73,6 +73,11 @@ pub fn build_save_character_input(
         spoiler_attributes,
         spoilers: _,
     } = character;
+    validate_body_entity_id(
+        "character.id",
+        body_character_id.as_deref().unwrap_or_default(),
+        character_id,
+    )?;
 
     let favorites = favorites
         .map(i32::try_from)
@@ -404,6 +409,8 @@ mod tests {
         unknown_manga_role.mangaography[0].role = 99;
         let mut oversized_favorites = build_character();
         oversized_favorites.favorites = Some(i64::from(i32::MAX) + 1);
+        let mut other_character_id = build_character();
+        other_character_id.id = Some(Uuid::now_v7().to_string());
         let valid_id = Uuid::now_v7().to_string();
 
         for (character_id_text, character) in [
@@ -411,6 +418,7 @@ mod tests {
             (valid_id.as_str(), unspecified_role),
             (valid_id.as_str(), unknown_manga_role),
             (valid_id.as_str(), oversized_favorites),
+            (valid_id.as_str(), other_character_id),
         ] {
             let status = build_save_character_input(
                 SaveCharacterRequest {
@@ -437,6 +445,19 @@ mod tests {
         )
         .expect_err("a request without a character is refused");
         assert_eq!(missing_character_status.code(), Code::InvalidArgument);
+        let mut matching_character_id = build_character();
+        matching_character_id.id = Some(valid_id.clone());
+        build_save_character_input(
+            SaveCharacterRequest {
+                character_id: valid_id.clone(),
+                expected_version: 1,
+                character: Some(matching_character_id),
+                merge_version: 1,
+                page_sources: Vec::new(),
+            },
+            None,
+        )
+        .expect("a character whose ID matches the request is saved");
 
         for invalid_version in [0, -1] {
             let status = build_save_character_input(

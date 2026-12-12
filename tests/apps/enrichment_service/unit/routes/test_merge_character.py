@@ -93,7 +93,7 @@ async def test_merge_character_malformed_json_payloads_abort_invalid_argument(
     context = _build_context()
     request = MergeCharacterRequest(
         character_id="char-bad",
-        pages=[
+        source_pages=[
             StoredPage(
                 page_key=PageKey(
                     provider=provider,
@@ -157,7 +157,7 @@ async def test_merge_character_grpc_transport_merges_stored_pages() -> None:
             response = await stub.MergeCharacter(
                 MergeCharacterRequest(
                     character_id="char-40",
-                    pages=[
+                    source_pages=[
                         StoredPage(
                             page_key=PageKey(
                                 provider="anilist",

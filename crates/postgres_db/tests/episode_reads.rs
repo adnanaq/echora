@@ -4,8 +4,8 @@ mod support;
 
 use echora_domain::{EntityType, PageKey, Provider};
 use postgres_db::{
-    EpisodeCharacterInput, EpisodeReferenceInput, EpisodeStreamingInput, EpisodeTitleInput,
-    PageSource, VisibleEpisodeCharacter, list_visible_episodes, read_visible_episode, save_anime,
+    EpisodeCharacterInput, EpisodeReference, EpisodeStreamingInput, EpisodeTitleInput, PageSource,
+    VisibleEpisodeCharacter, list_visible_episodes, read_visible_episode, save_anime,
     save_character, save_episode,
 };
 use sqlx::PgPool;
@@ -27,7 +27,7 @@ async fn read_visible_episode_returns_saved_fields_with_platform_and_character(p
             anime_id,
             1,
             "work-v1",
-            vec![EpisodeReferenceInput {
+            vec![EpisodeReference {
                 episode_id,
                 episode_number: 1,
                 title: "Asteroid Blues".to_owned(),
@@ -165,7 +165,7 @@ async fn list_visible_episodes_keeps_child_rows_with_their_episode(pool: PgPool)
     let references = episode_ids
         .iter()
         .zip(1..)
-        .map(|(episode_id, episode_number)| EpisodeReferenceInput {
+        .map(|(episode_id, episode_number)| EpisodeReference {
             episode_id: *episode_id,
             episode_number,
             title: format!("Episode {episode_number}"),
@@ -237,7 +237,7 @@ async fn read_and_list_visible_episodes_omit_dead_source_pages(pool: PgPool) {
             anime_id,
             1,
             "work-dead-ep-v1",
-            vec![EpisodeReferenceInput {
+            vec![EpisodeReference {
                 episode_id,
                 episode_number: 1,
                 title: "Asteroid Blues".to_owned(),

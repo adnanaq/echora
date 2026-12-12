@@ -104,20 +104,20 @@ class MergeAnimeResponse(_message.Message):
     def __init__(self, anime: _Optional[_Union[_anime_pb2.Anime, _Mapping]] = ..., episodes: _Optional[_Iterable[_Union[_merge_pb2.EpisodeReference, _Mapping]]] = ..., relation_claims: _Optional[_Iterable[_Union[_merge_pb2.RelationClaim, _Mapping]]] = ..., provider_synopses_hash: _Optional[str] = ..., page_sources: _Optional[_Iterable[_Union[_merge_pb2.PageSource, _Mapping]]] = ...) -> None: ...
 
 class MergeEpisodeRequest(_message.Message):
-    __slots__ = ("episode_id", "anime_id", "pages", "corrections", "list_entries", "episode_number")
+    __slots__ = ("episode_id", "anime_id", "source_pages", "corrections", "list_entries", "episode_number")
     EPISODE_ID_FIELD_NUMBER: _ClassVar[int]
     ANIME_ID_FIELD_NUMBER: _ClassVar[int]
-    PAGES_FIELD_NUMBER: _ClassVar[int]
+    SOURCE_PAGES_FIELD_NUMBER: _ClassVar[int]
     CORRECTIONS_FIELD_NUMBER: _ClassVar[int]
     LIST_ENTRIES_FIELD_NUMBER: _ClassVar[int]
     EPISODE_NUMBER_FIELD_NUMBER: _ClassVar[int]
     episode_id: str
     anime_id: str
-    pages: _containers.RepeatedCompositeFieldContainer[_merge_pb2.StoredPage]
+    source_pages: _containers.RepeatedCompositeFieldContainer[_merge_pb2.StoredPage]
     corrections: _containers.RepeatedCompositeFieldContainer[_merge_pb2.FieldCorrection]
     list_entries: _containers.RepeatedCompositeFieldContainer[_merge_pb2.EpisodeListEntry]
     episode_number: int
-    def __init__(self, episode_id: _Optional[str] = ..., anime_id: _Optional[str] = ..., pages: _Optional[_Iterable[_Union[_merge_pb2.StoredPage, _Mapping]]] = ..., corrections: _Optional[_Iterable[_Union[_merge_pb2.FieldCorrection, _Mapping]]] = ..., list_entries: _Optional[_Iterable[_Union[_merge_pb2.EpisodeListEntry, _Mapping]]] = ..., episode_number: _Optional[int] = ...) -> None: ...
+    def __init__(self, episode_id: _Optional[str] = ..., anime_id: _Optional[str] = ..., source_pages: _Optional[_Iterable[_Union[_merge_pb2.StoredPage, _Mapping]]] = ..., corrections: _Optional[_Iterable[_Union[_merge_pb2.FieldCorrection, _Mapping]]] = ..., list_entries: _Optional[_Iterable[_Union[_merge_pb2.EpisodeListEntry, _Mapping]]] = ..., episode_number: _Optional[int] = ...) -> None: ...
 
 class MergeEpisodeResponse(_message.Message):
     __slots__ = ("episode", "page_sources")
@@ -128,14 +128,14 @@ class MergeEpisodeResponse(_message.Message):
     def __init__(self, episode: _Optional[_Union[_anime_pb2.Episode, _Mapping]] = ..., page_sources: _Optional[_Iterable[_Union[_merge_pb2.PageSource, _Mapping]]] = ...) -> None: ...
 
 class MergeCharacterRequest(_message.Message):
-    __slots__ = ("character_id", "pages", "corrections")
+    __slots__ = ("character_id", "source_pages", "corrections")
     CHARACTER_ID_FIELD_NUMBER: _ClassVar[int]
-    PAGES_FIELD_NUMBER: _ClassVar[int]
+    SOURCE_PAGES_FIELD_NUMBER: _ClassVar[int]
     CORRECTIONS_FIELD_NUMBER: _ClassVar[int]
     character_id: str
-    pages: _containers.RepeatedCompositeFieldContainer[_merge_pb2.StoredPage]
+    source_pages: _containers.RepeatedCompositeFieldContainer[_merge_pb2.StoredPage]
     corrections: _containers.RepeatedCompositeFieldContainer[_merge_pb2.FieldCorrection]
-    def __init__(self, character_id: _Optional[str] = ..., pages: _Optional[_Iterable[_Union[_merge_pb2.StoredPage, _Mapping]]] = ..., corrections: _Optional[_Iterable[_Union[_merge_pb2.FieldCorrection, _Mapping]]] = ...) -> None: ...
+    def __init__(self, character_id: _Optional[str] = ..., source_pages: _Optional[_Iterable[_Union[_merge_pb2.StoredPage, _Mapping]]] = ..., corrections: _Optional[_Iterable[_Union[_merge_pb2.FieldCorrection, _Mapping]]] = ...) -> None: ...
 
 class MergeCharacterResponse(_message.Message):
     __slots__ = ("character", "page_sources")

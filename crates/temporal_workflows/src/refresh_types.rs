@@ -101,7 +101,7 @@ pub(crate) fn validate_priority_key(priority: Option<NonZeroU32>) -> Result<(), 
 ///
 /// Refresh workflows accept [`RawValue`] so malformed external payloads fail cleanly inside
 /// `#[run]` instead of looping inside the SDK's workflow factory. Typed Rust callers use this
-/// helper to serialize [`RefreshAnimeInput`] or [`RefreshEntityInput`] with the client's
+/// helper to serialize [`RefreshEntityInput`] with the client's
 /// [`PayloadConverter`].
 ///
 /// # Errors
@@ -455,7 +455,7 @@ struct RawRefreshSettings {
     refresh_page_timeout_seconds: Option<u64>,
 }
 
-/// Worker-level refresh policy settings applied deterministically via `list_pages`.
+/// Worker-level refresh policy settings applied deterministically via `load_refresh_state`.
 ///
 /// Guarantees `refresh_after_days >= 1` and `merge_version >= 1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
@@ -739,7 +739,7 @@ impl HasWorkflowDefinition for WriteSynopsisWorkflow {
     type Run = Self;
 }
 
-/// Page metadata returned by the `list_pages` activity.
+/// Page metadata returned by the `load_refresh_state` activity.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct EntityPageSummary {
     /// Provider page reference.
@@ -761,35 +761,35 @@ pub struct EntityPageSummary {
     pub fetch_failures: i32,
 }
 
-/// Input passed to the `list_pages` activity.
+/// Input passed to the `load_refresh_state` activity.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-pub struct ListEntityPagesInput {
+pub struct LoadRefreshStateInput {
     /// Catalogue entity type (`anime`, `episode`, or `character`).
     pub entity_type: EntityType,
     /// Target entity UUID.
     pub entity_id: Uuid,
 }
 
-/// Entity page list and stored `merge_version` returned by [`crate::CatalogueDataPort::list_entity_pages`].
+/// Where a refresh of an entity starts, returned by [`crate::CatalogueDataPort::load_refresh_state`].
+///
+/// The pages decide what the refresh fetches, and a stored `merge_version` older than the
+/// worker's makes the first cycle merge even when nothing is fetched.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-pub struct EntityPages {
-    /// All linked pages of the entity.
+pub struct RefreshState {
+    /// All linked pages of the entity, with their last fetch state.
     #[serde(default)]
     pub pages: Vec<EntityPageSummary>,
     /// Stored `merge_version` of the entity (`None` when never merged).
     #[serde(default)]
-    pub entity_merge_version: Option<i32>,
+    pub merge_version: Option<i32>,
 }
 
-/// Output returned by the `list_pages` activity, combining stored pages with worker settings.
+/// Output of the `load_refresh_state` activity: the entity's refresh state and worker settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-pub struct ListEntityPagesOutput {
-    /// All linked pages of the entity.
+pub struct LoadRefreshStateOutput {
+    /// Where the refresh starts.
     #[serde(default)]
-    pub pages: Vec<EntityPageSummary>,
-    /// Stored `merge_version` of the entity (`None` when never merged).
-    #[serde(default)]
-    pub entity_merge_version: Option<i32>,
+    pub refresh_state: RefreshState,
     /// Worker refresh policy settings recorded deterministically in workflow history.
     #[serde(default)]
     pub refresh_settings: RefreshSettings,
@@ -936,34 +936,6 @@ pub struct FetchRequestedUpdate {
     pub priority: Option<NonZeroU32>,
 }
 
-/// Input passed when starting `RefreshAnimeWorkflow`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct RefreshAnimeInput {
-    /// Target work UUID.
-    pub anime_id: Uuid,
-    /// `RefreshTrigger` search attribute value (`user`, `episode`, `review`, `fanout`, `sweep`, `seed`, `remerge`).
-    #[serde(default)]
-    pub trigger: RefreshTrigger,
-    /// Initial priority key (`1..=5`, `None` uses `trigger.default_priority_key()`).
-    #[serde(default)]
-    pub priority: Option<NonZeroU32>,
-    /// Whether the work's pages were recently relinked and require a merge even without fetches.
-    #[serde(default)]
-    pub pages_relinked: bool,
-}
-
-impl From<RefreshAnimeInput> for RefreshEntityInput {
-    fn from(input: RefreshAnimeInput) -> Self {
-        Self {
-            entity_id: input.anime_id,
-            trigger: input.trigger,
-            priority: input.priority,
-            pages_relinked: input.pages_relinked,
-        }
-    }
-}
-
 /// Final summary returned by `RefreshAnimeWorkflow::run`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct RefreshAnimeOutcome {
@@ -983,11 +955,11 @@ pub struct RefreshAnimeOutcome {
     pub final_outcome: RefreshOutcome,
 }
 
-/// Input passed when starting `RefreshEpisodeWorkflow` or `RefreshCharacterWorkflow`.
+/// Input passed when starting `RefreshAnimeWorkflow`, `RefreshEpisodeWorkflow` or `RefreshCharacterWorkflow`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RefreshEntityInput {
-    /// Target episode or character UUID.
+    /// Target work, episode or character UUID.
     pub entity_id: Uuid,
     /// `RefreshTrigger` search attribute value (`user`, `episode`, `review`, `fanout`, `sweep`, `seed`, `remerge`).
     #[serde(default)]

@@ -186,14 +186,14 @@ async fn load_character_returns_version_fetched_pages_and_corrections(pool: PgPo
     assert_eq!(loaded.version, 1);
     assert_eq!(
         loaded
-            .pages
+            .source_pages
             .iter()
             .map(|page| (page.page_key.clone(), page.responses.len()))
             .collect::<Vec<_>>(),
         vec![(fetched_page, 1)]
     );
     assert_eq!(
-        loaded.pages[0].responses[0].body,
+        loaded.source_pages[0].responses[0].body,
         b"<h1>Luffy</h1>".to_vec()
     );
     assert_eq!(

@@ -32,23 +32,22 @@ use echora_protos::postgres_service_proto::v1::{
     CreateAnimeRequest, CreateAnimeResponse, DeleteAnimeRequest, DeleteAnimeResponse, EntityPage,
     FindEntitiesByPagesRequest, FindEntitiesByPagesResponse, GetAnimeRequest, GetAnimeResponse,
     GetCharacterRequest, GetCharacterResponse, GetEpisodeRequest, GetEpisodeResponse,
-    ListDueAnimeRequest, ListDueAnimeResponse, ListDueCharactersRequest, ListDueCharactersResponse,
-    ListDueEpisodesRequest, ListDueEpisodesResponse, ListDuePagesRequest, ListDuePagesResponse,
-    ListEntityPagesRequest, ListEntityPagesResponse, ListEntityVersionsRequest,
-    ListEntityVersionsResponse, ListEpisodesRequest, ListEpisodesResponse,
-    ListRequestedMergesRequest, ListRequestedMergesResponse, ListScoreAnimeRequest,
-    ListScoreAnimeResponse, ListUpcomingEpisodesRequest, ListUpcomingEpisodesResponse,
-    LoadAnimeRequest, LoadAnimeResponse, LoadCharacterRequest, LoadCharacterResponse,
-    LoadEpisodeRequest, LoadEpisodeResponse, MarkEpisodeAiredRequest, MarkEpisodeAiredResponse,
-    RecordRefreshRequest, RecordRefreshResponse, RelinkPagesRequest, RelinkPagesResponse,
-    SaveAnimeRequest, SaveAnimeResponse, SaveCharacterRequest, SaveCharacterResponse,
-    SaveEpisodeRequest, SaveEpisodeResponse, StorePageRequest, StorePageResponse,
+    ListDueEntitiesRequest, ListDueEntitiesResponse, ListDuePagesRequest, ListDuePagesResponse,
+    ListEntityVersionsRequest, ListEntityVersionsResponse, ListEpisodesRequest,
+    ListEpisodesResponse, ListRequestedMergesRequest, ListRequestedMergesResponse,
+    ListUpcomingEpisodesRequest, ListUpcomingEpisodesResponse, LoadAnimeRequest, LoadAnimeResponse,
+    LoadCharacterRequest, LoadCharacterResponse, LoadEpisodeRequest, LoadEpisodeResponse,
+    LoadRefreshStateRequest, LoadRefreshStateResponse, MarkEpisodeAiredRequest,
+    MarkEpisodeAiredResponse, RecordRefreshRequest, RecordRefreshResponse, RelinkPagesRequest,
+    RelinkPagesResponse, SaveAnimeRequest, SaveAnimeResponse, SaveCharacterRequest,
+    SaveCharacterResponse, SaveEpisodeRequest, SaveEpisodeResponse, StorePageRequest,
+    StorePageResponse,
 };
 use echora_protos::shared_proto::v1::{
     EntityType as ProtoEntityType, PageKey, PageResponse, PageSource, RunState, StoredPage,
 };
 use temporal_workflows::{
-    RefreshAnimeInput, RefreshAnimeOutcome, RefreshAnimeWorkflow, RefreshOutcome, RefreshTrigger,
+    RefreshAnimeOutcome, RefreshAnimeWorkflow, RefreshEntityInput, RefreshOutcome, RefreshTrigger,
     UPDATE_SERVICE_TASK_QUEUE, build_refresh_anime_workflow_id, encode_workflow_input,
 };
 use temporalio_client::{
@@ -126,10 +125,10 @@ struct ConfigurableCatalogueMock {
 
 #[tonic::async_trait]
 impl PostgresService for ConfigurableCatalogueMock {
-    async fn list_entity_pages(
+    async fn load_refresh_state(
         &self,
-        _request: Request<ListEntityPagesRequest>,
-    ) -> Result<Response<ListEntityPagesResponse>, Status> {
+        _request: Request<LoadRefreshStateRequest>,
+    ) -> Result<Response<LoadRefreshStateResponse>, Status> {
         let (
             fail_not_found,
             invalid_provider,
@@ -166,7 +165,7 @@ impl PostgresService for ConfigurableCatalogueMock {
         {
             key.entity_type = ProtoEntityType::Unspecified as i32;
         }
-        Ok(Response::new(ListEntityPagesResponse {
+        Ok(Response::new(LoadRefreshStateResponse {
             pages,
             merge_version,
         }))
@@ -281,7 +280,7 @@ impl PostgresService for ConfigurableCatalogueMock {
         Ok(Response::new(LoadEpisodeResponse {
             version: 1,
             anime_id: Uuid::nil().to_string(),
-            pages: Vec::new(),
+            source_pages: Vec::new(),
             corrections: Vec::new(),
             list_entries: Vec::new(),
             episode_number: guard.episode_number,
@@ -327,7 +326,7 @@ impl PostgresService for ConfigurableCatalogueMock {
         }
         Ok(Response::new(LoadCharacterResponse {
             version: 1,
-            pages: Vec::new(),
+            source_pages: Vec::new(),
             corrections: Vec::new(),
         }))
     }
@@ -355,24 +354,10 @@ impl PostgresService for ConfigurableCatalogueMock {
         }))
     }
 
-    async fn list_due_anime(
+    async fn list_due_entities(
         &self,
-        _request: Request<ListDueAnimeRequest>,
-    ) -> Result<Response<ListDueAnimeResponse>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-
-    async fn list_due_episodes(
-        &self,
-        _request: Request<ListDueEpisodesRequest>,
-    ) -> Result<Response<ListDueEpisodesResponse>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-
-    async fn list_due_characters(
-        &self,
-        _request: Request<ListDueCharactersRequest>,
-    ) -> Result<Response<ListDueCharactersResponse>, Status> {
+        _request: Request<ListDueEntitiesRequest>,
+    ) -> Result<Response<ListDueEntitiesResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
 
@@ -380,13 +365,6 @@ impl PostgresService for ConfigurableCatalogueMock {
         &self,
         _request: Request<ListUpcomingEpisodesRequest>,
     ) -> Result<Response<ListUpcomingEpisodesResponse>, Status> {
-        Err(Status::unimplemented("unused"))
-    }
-
-    async fn list_score_anime(
-        &self,
-        _request: Request<ListScoreAnimeRequest>,
-    ) -> Result<Response<ListScoreAnimeResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
 
@@ -656,7 +634,7 @@ pub async fn start_configurable_mock_grpc_server(
     Ok(format!("http://{addr}"))
 }
 
-/// Starts an in-process gzip gRPC server answering `ListEntityPages` and `RecordRefresh`.
+/// Starts an in-process gzip gRPC server answering `LoadRefreshState` and `RecordRefresh`.
 pub async fn start_mock_grpc_server() -> anyhow::Result<String> {
     start_configurable_mock_grpc_server(Arc::new(Mutex::new(MockCatalogueState::default()))).await
 }
@@ -670,8 +648,8 @@ pub async fn complete_refresh_workflow(
     let workflow_id = build_refresh_anime_workflow_id(anime_id);
     let raw_input = encode_workflow_input(
         client.data_converter().payload_converter(),
-        &RefreshAnimeInput {
-            anime_id,
+        &RefreshEntityInput {
+            entity_id: anime_id,
             trigger: RefreshTrigger::User,
             priority: NonZeroU32::new(1),
             pages_relinked: false,

@@ -21,20 +21,19 @@ use futures::future::{BoxFuture, join_all};
 use temporal_workflows::testing::start_local_environment;
 use temporal_workflows::{
     CatalogueDataPort, CharacterFetchTarget, DEFAULT_ANIDB_DAILY_BUDGET,
-    DEFAULT_CAPPED_PROVIDER_ACTIVITY_SLOTS, EntityPageSummary, EntityPages, FetchRequestedUpdate,
+    DEFAULT_CAPPED_PROVIDER_ACTIVITY_SLOTS, EntityPageSummary, FetchRequestedUpdate,
     MAX_ABORTED_RETRIES_PER_ATTEMPT, MAX_PAGE_RETRY_BACKOFF_HOURS, MergeAttemptOutcome,
-    MergeEntityOutput, PAGE_FETCH_PROVIDERS, PortError, ProviderActivities, RefreshAnimeInput,
-    RefreshAnimeOutcome, RefreshAnimeWorkflow, RefreshCharacterWorkflow, RefreshEntityInput,
-    RefreshEntityOutcome, RefreshEpisodeWorkflow, RefreshOutcome, RefreshPageInput,
-    RefreshPageOutput, RefreshSettings, RefreshTrigger, StartEntityWorkflowsInput,
-    UPDATE_SERVICE_TASK_QUEUE, UpdateServiceActivities, UpdateServicePorts,
-    UpdateServiceWorkerConfig, WorkerQueueSpec, WorkflowStarterPort, WriteSynopsisWorkflow,
-    build_priority, build_refresh_anime_workflow_id, build_refresh_character_workflow_id,
-    build_refresh_entity_workflow_id, build_refresh_episode_workflow_id,
-    build_update_service_worker_options, build_worker_options, build_write_synopsis_workflow_id,
-    compute_page_backoff_seconds, encode_workflow_input, find_providers_without_page_fetcher,
-    has_page_fetcher, is_page_due, matches_fetch_request, merge_priority,
-    resolve_provider_worker_policy, select_pages_to_refresh,
+    MergeEntityOutput, PAGE_FETCH_PROVIDERS, PortError, ProviderActivities, RefreshAnimeOutcome,
+    RefreshAnimeWorkflow, RefreshCharacterWorkflow, RefreshEntityInput, RefreshEntityOutcome,
+    RefreshEpisodeWorkflow, RefreshOutcome, RefreshPageInput, RefreshPageOutput, RefreshSettings,
+    RefreshState, RefreshTrigger, StartEntityWorkflowsInput, UPDATE_SERVICE_TASK_QUEUE,
+    UpdateServiceActivities, UpdateServicePorts, UpdateServiceWorkerConfig, WorkerQueueSpec,
+    WorkflowStarterPort, WriteSynopsisWorkflow, build_priority, build_refresh_anime_workflow_id,
+    build_refresh_character_workflow_id, build_refresh_entity_workflow_id,
+    build_refresh_episode_workflow_id, build_update_service_worker_options, build_worker_options,
+    build_write_synopsis_workflow_id, compute_page_backoff_seconds, encode_workflow_input,
+    find_providers_without_page_fetcher, has_page_fetcher, is_page_due, matches_fetch_request,
+    merge_priority, resolve_provider_worker_policy, select_pages_to_refresh,
 };
 use temporalio_client::{
     Client, NamespacedClient as _, WorkflowCancelOptions, WorkflowDescribeOptions,
@@ -92,7 +91,7 @@ fn ensure_tracing_enabled() {
 
 #[derive(Default)]
 struct FakeState {
-    pages: EntityPages,
+    pages: RefreshState,
     list_pages_fail: bool,
     aborted_remaining: usize,
     merge_fail_non_retryable: bool,
@@ -137,15 +136,15 @@ struct FakePorts {
 }
 
 impl CatalogueDataPort for FakePorts {
-    fn list_entity_pages(
+    fn load_refresh_state(
         &self,
         _entity_type: EntityType,
         _entity_id: Uuid,
-    ) -> BoxFuture<'_, Result<EntityPages, PortError>> {
+    ) -> BoxFuture<'_, Result<RefreshState, PortError>> {
         let guard = self.state.lock().expect("lock");
         if guard.list_pages_fail {
             return Box::pin(async {
-                Err(PortError::non_retryable("list_entity_pages unavailable"))
+                Err(PortError::non_retryable("load_refresh_state unavailable"))
             });
         }
         let output = guard.pages.clone();
@@ -1307,7 +1306,7 @@ async fn noop_ports_reject_all_operations() {
     assert!(
         ports
             .catalogue()
-            .list_entity_pages(EntityType::Anime, entity_id)
+            .load_refresh_state(EntityType::Anime, entity_id)
             .await
             .is_err()
     );
@@ -1373,13 +1372,13 @@ async fn refresh_anime_workflow_refreshes_due_pages_retries_aborted_and_starts_d
         guard.has_changed_synopses = true;
         guard.created_episode_ids = vec![created_ep];
         guard.updated_episode_ids = vec![updated_ep];
-        guard.pages = EntityPages {
+        guard.pages = RefreshState {
             pages: vec![
                 build_page_summary(Provider::Mal, "1", false, None),
                 build_page_summary(Provider::Kitsu, "2", true, None),
                 build_page_summary(Provider::Ann, "3", false, None),
             ],
-            entity_merge_version: Some(1),
+            merge_version: Some(1),
         };
     }
 
@@ -1396,8 +1395,8 @@ async fn refresh_anime_workflow_refreshes_due_pages_retries_aborted_and_starts_d
                     RefreshAnimeWorkflow::run,
                     encode_raw(
                         &client,
-                        &RefreshAnimeInput {
-                            anime_id,
+                        &RefreshEntityInput {
+                            entity_id: anime_id,
                             trigger: RefreshTrigger::User,
                             priority: NonZeroU32::new(1),
                             pages_relinked: false,
@@ -1461,14 +1460,14 @@ async fn refresh_anime_workflow_default_input_uses_worker_merge_version_and_swee
     let fake = FakePorts::default();
     {
         let mut guard = fake.state.lock().expect("lock");
-        guard.pages = EntityPages {
+        guard.pages = RefreshState {
             pages: vec![build_page_summary(
                 Provider::Mal,
                 "1",
                 false,
                 Some(i64::MAX / 2),
             )],
-            entity_merge_version: Some(1),
+            merge_version: Some(1),
         };
     }
 
@@ -1489,9 +1488,9 @@ async fn refresh_anime_workflow_default_input_uses_worker_merge_version_and_swee
                     RefreshAnimeWorkflow::run,
                     encode_raw(
                         &client,
-                        &RefreshAnimeInput {
-                            anime_id,
-                            ..RefreshAnimeInput::default()
+                        &RefreshEntityInput {
+                            entity_id: anime_id,
+                            ..RefreshEntityInput::default()
                         },
                     ),
                     WorkflowStartOptions::new(
@@ -1530,9 +1529,9 @@ async fn refresh_anime_workflow_remerge_trigger_skips_due_pages_and_merges_store
     let fake = FakePorts::default();
     {
         let mut guard = fake.state.lock().expect("lock");
-        guard.pages = EntityPages {
+        guard.pages = RefreshState {
             pages: vec![build_page_summary(Provider::Mal, "1", false, Some(1_000))],
-            entity_merge_version: Some(1),
+            merge_version: Some(1),
         };
     }
 
@@ -1549,8 +1548,8 @@ async fn refresh_anime_workflow_remerge_trigger_skips_due_pages_and_merges_store
                     RefreshAnimeWorkflow::run,
                     encode_raw(
                         &client,
-                        &RefreshAnimeInput {
-                            anime_id,
+                        &RefreshEntityInput {
+                            entity_id: anime_id,
                             trigger: RefreshTrigger::Remerge,
                             priority: None,
                             pages_relinked: false,
@@ -1589,12 +1588,12 @@ async fn refresh_anime_workflow_signals_during_record_refresh_and_synopsis_trigg
     {
         let mut guard = fake.state.lock().expect("lock");
         guard.has_changed_synopses = true;
-        guard.pages = EntityPages {
+        guard.pages = RefreshState {
             pages: vec![
                 build_page_summary(Provider::Mal, "1", false, None),
                 build_page_summary(Provider::Kitsu, "2", false, Some(i64::MAX / 2)),
             ],
-            entity_merge_version: Some(1),
+            merge_version: Some(1),
         };
         guard.synopsis_delay = Duration::from_millis(600);
         guard.synopsis_entered = Some(synopsis_entered.clone());
@@ -1615,8 +1614,8 @@ async fn refresh_anime_workflow_signals_during_record_refresh_and_synopsis_trigg
                     RefreshAnimeWorkflow::run,
                     encode_raw(
                         &client,
-                        &RefreshAnimeInput {
-                            anime_id,
+                        &RefreshEntityInput {
+                            entity_id: anime_id,
                             trigger: RefreshTrigger::User,
                             priority: NonZeroU32::new(1),
                             pages_relinked: false,
@@ -1684,12 +1683,12 @@ async fn refresh_anime_workflow_handles_early_merge_wait_condition_and_blocked_p
         guard
             .page_errors
             .insert(Provider::AniList, PageErrorMode::Blocked);
-        guard.pages = EntityPages {
+        guard.pages = RefreshState {
             pages: vec![
                 build_page_summary(Provider::Mal, "1", false, None),
                 build_page_summary(Provider::AniList, "2", false, None),
             ],
-            entity_merge_version: Some(2),
+            merge_version: Some(2),
         };
     }
 
@@ -1710,8 +1709,8 @@ async fn refresh_anime_workflow_handles_early_merge_wait_condition_and_blocked_p
                     RefreshAnimeWorkflow::run,
                     encode_raw(
                         &client,
-                        &RefreshAnimeInput {
-                            anime_id,
+                        &RefreshEntityInput {
+                            entity_id: anime_id,
                             trigger: RefreshTrigger::Sweep,
                             priority: NonZeroU32::new(3),
                             pages_relinked: false,
@@ -1775,12 +1774,12 @@ async fn refresh_anime_workflow_records_page_failures_for_non_retryable_and_time
         guard
             .page_delays
             .insert(Provider::Mal, Duration::from_secs(5));
-        guard.pages = EntityPages {
+        guard.pages = RefreshState {
             pages: vec![
                 build_page_summary(Provider::AniList, "1", false, None),
                 build_page_summary(Provider::Mal, "2", false, None),
             ],
-            entity_merge_version: Some(1),
+            merge_version: Some(1),
         };
     }
 
@@ -1797,9 +1796,9 @@ async fn refresh_anime_workflow_records_page_failures_for_non_retryable_and_time
                     RefreshAnimeWorkflow::run,
                     encode_raw(
                         &client,
-                        &RefreshAnimeInput {
-                            anime_id,
-                            ..RefreshAnimeInput::default()
+                        &RefreshEntityInput {
+                            entity_id: anime_id,
+                            ..RefreshEntityInput::default()
                         },
                     ),
                     WorkflowStartOptions::new(
@@ -1857,8 +1856,8 @@ async fn assert_workflow_failure_records_failed(
                     RefreshAnimeWorkflow::run,
                     encode_raw(
                         &client,
-                        &RefreshAnimeInput {
-                            anime_id,
+                        &RefreshEntityInput {
+                            entity_id: anime_id,
                             trigger: RefreshTrigger::User,
                             priority: NonZeroU32::new(1),
                             pages_relinked: true,
@@ -1901,14 +1900,14 @@ async fn refresh_anime_workflow_records_failed_when_merge_fails_non_retryably() 
 {
     assert_workflow_failure_records_failed("test-fail-merge", |guard| {
         guard.merge_fail_non_retryable = true;
-        guard.pages = EntityPages {
+        guard.pages = RefreshState {
             pages: vec![build_page_summary(
                 Provider::Mal,
                 "1",
                 false,
                 Some(i64::MAX / 2),
             )],
-            entity_merge_version: Some(0),
+            merge_version: Some(0),
         };
     })
     .await
@@ -1919,14 +1918,14 @@ async fn refresh_anime_workflow_records_failed_when_synopsis_start_fails() -> an
     assert_workflow_failure_records_failed("test-fail-synopsis", |guard| {
         guard.has_changed_synopses = true;
         guard.synopsis_start_fail = true;
-        guard.pages = EntityPages {
+        guard.pages = RefreshState {
             pages: vec![build_page_summary(
                 Provider::Mal,
                 "1",
                 false,
                 Some(i64::MAX / 2),
             )],
-            entity_merge_version: Some(0),
+            merge_version: Some(0),
         };
     })
     .await
@@ -1955,12 +1954,12 @@ async fn refresh_anime_workflow_cancellation_cancels_in_flight_pages_and_records
         guard
             .page_started
             .insert(Provider::Mal, mal_started.clone());
-        guard.pages = EntityPages {
+        guard.pages = RefreshState {
             pages: vec![
                 build_page_summary(Provider::Kitsu, "1", false, None),
                 build_page_summary(Provider::Mal, "2", false, None),
             ],
-            entity_merge_version: Some(1),
+            merge_version: Some(1),
         };
     }
 
@@ -1981,9 +1980,9 @@ async fn refresh_anime_workflow_cancellation_cancels_in_flight_pages_and_records
                     RefreshAnimeWorkflow::run,
                     encode_raw(
                         &client,
-                        &RefreshAnimeInput {
-                            anime_id,
-                            ..RefreshAnimeInput::default()
+                        &RefreshEntityInput {
+                            entity_id: anime_id,
+                            ..RefreshEntityInput::default()
                         },
                     ),
                     WorkflowStartOptions::new(
@@ -2029,13 +2028,13 @@ async fn refresh_anime_workflow_coalesces_late_pages_and_cancels_unused_timer() 
             .page_delays
             .insert(Provider::AniList, Duration::from_millis(1_700));
         guard.page_changes.insert(Provider::AniList, false);
-        guard.pages = EntityPages {
+        guard.pages = RefreshState {
             pages: vec![
                 build_page_summary(Provider::Mal, "1", false, None),
                 build_page_summary(Provider::Kitsu, "2", false, None),
                 build_page_summary(Provider::AniList, "3", false, None),
             ],
-            entity_merge_version: Some(1),
+            merge_version: Some(1),
         };
     }
 
@@ -2056,9 +2055,9 @@ async fn refresh_anime_workflow_coalesces_late_pages_and_cancels_unused_timer() 
                     RefreshAnimeWorkflow::run,
                     encode_raw(
                         &client,
-                        &RefreshAnimeInput {
-                            anime_id,
-                            ..RefreshAnimeInput::default()
+                        &RefreshEntityInput {
+                            entity_id: anime_id,
+                            ..RefreshEntityInput::default()
                         },
                     ),
                     WorkflowStartOptions::new(
@@ -2091,9 +2090,9 @@ async fn refresh_anime_workflow_record_refresh_failure_does_not_double_record() 
     {
         let mut guard = fake.state.lock().expect("lock");
         guard.record_refresh_fail = true;
-        guard.pages = EntityPages {
+        guard.pages = RefreshState {
             pages: Vec::new(),
-            entity_merge_version: Some(1),
+            merge_version: Some(1),
         };
     }
 
@@ -2110,9 +2109,9 @@ async fn refresh_anime_workflow_record_refresh_failure_does_not_double_record() 
                     RefreshAnimeWorkflow::run,
                     encode_raw(
                         &client,
-                        &RefreshAnimeInput {
-                            anime_id,
-                            ..RefreshAnimeInput::default()
+                        &RefreshEntityInput {
+                            entity_id: anime_id,
+                            ..RefreshEntityInput::default()
                         },
                     ),
                     WorkflowStartOptions::new(
@@ -2147,12 +2146,12 @@ async fn refresh_anime_workflow_mid_batch_merge_failure_cancels_remaining_pages(
         guard
             .page_delays
             .insert(Provider::AniList, Duration::from_secs(10));
-        guard.pages = EntityPages {
+        guard.pages = RefreshState {
             pages: vec![
                 build_page_summary(Provider::Mal, "1", false, None),
                 build_page_summary(Provider::AniList, "2", false, None),
             ],
-            entity_merge_version: Some(1),
+            merge_version: Some(1),
         };
     }
 
@@ -2173,9 +2172,9 @@ async fn refresh_anime_workflow_mid_batch_merge_failure_cancels_remaining_pages(
                     RefreshAnimeWorkflow::run,
                     encode_raw(
                         &client,
-                        &RefreshAnimeInput {
-                            anime_id,
-                            ..RefreshAnimeInput::default()
+                        &RefreshEntityInput {
+                            entity_id: anime_id,
+                            ..RefreshEntityInput::default()
                         },
                     ),
                     WorkflowStartOptions::new(
@@ -2217,12 +2216,12 @@ async fn refresh_anime_workflow_mid_batch_merge_signal_cancels_timer_and_tracks_
             .page_started
             .insert(Provider::Kitsu, kitsu_started.clone());
         guard.page_reported_failed.insert(Provider::Kitsu, true);
-        guard.pages = EntityPages {
+        guard.pages = RefreshState {
             pages: vec![
                 build_page_summary(Provider::Mal, "1", false, None),
                 build_page_summary(Provider::Kitsu, "2", false, None),
             ],
-            entity_merge_version: Some(1),
+            merge_version: Some(1),
         };
     }
 
@@ -2243,9 +2242,9 @@ async fn refresh_anime_workflow_mid_batch_merge_signal_cancels_timer_and_tracks_
                     RefreshAnimeWorkflow::run,
                     encode_raw(
                         &client,
-                        &RefreshAnimeInput {
-                            anime_id,
-                            ..RefreshAnimeInput::default()
+                        &RefreshEntityInput {
+                            entity_id: anime_id,
+                            ..RefreshEntityInput::default()
                         },
                     ),
                     WorkflowStartOptions::new(
@@ -2293,12 +2292,12 @@ async fn refresh_anime_workflow_record_page_failure_error_cancels_remaining_page
         guard
             .page_delays
             .insert(Provider::Mal, Duration::from_secs(10));
-        guard.pages = EntityPages {
+        guard.pages = RefreshState {
             pages: vec![
                 build_page_summary(Provider::AniList, "1", false, None),
                 build_page_summary(Provider::Mal, "2", false, None),
             ],
-            entity_merge_version: Some(1),
+            merge_version: Some(1),
         };
     }
 
@@ -2315,9 +2314,9 @@ async fn refresh_anime_workflow_record_page_failure_error_cancels_remaining_page
                     RefreshAnimeWorkflow::run,
                     encode_raw(
                         &client,
-                        &RefreshAnimeInput {
-                            anime_id,
-                            ..RefreshAnimeInput::default()
+                        &RefreshEntityInput {
+                            entity_id: anime_id,
+                            ..RefreshEntityInput::default()
                         },
                     ),
                     WorkflowStartOptions::new(
@@ -2351,7 +2350,7 @@ async fn refresh_episode_workflow_executes_end_to_end_with_aborted_retry() -> an
     {
         let mut guard = fake.state.lock().expect("lock");
         guard.aborted_remaining = 1;
-        guard.pages = EntityPages {
+        guard.pages = RefreshState {
             pages: vec![EntityPageSummary {
                 page_key: PageKey::new(Provider::Mal, EntityType::Episode, "1:1")
                     .expect("valid page key"),
@@ -2361,7 +2360,7 @@ async fn refresh_episode_workflow_executes_end_to_end_with_aborted_retry() -> an
                 fetch_failed_at_epoch_seconds: None,
                 fetch_failures: 0,
             }],
-            entity_merge_version: Some(1),
+            merge_version: Some(1),
         };
     }
 
@@ -2428,7 +2427,7 @@ async fn refresh_character_workflow_executes_end_to_end_with_signals() -> anyhow
     let fake = FakePorts::default();
     {
         let mut guard = fake.state.lock().expect("lock");
-        guard.pages = EntityPages {
+        guard.pages = RefreshState {
             pages: vec![EntityPageSummary {
                 page_key: PageKey::new(Provider::Mal, EntityType::Character, "1")
                     .expect("valid page key"),
@@ -2438,7 +2437,7 @@ async fn refresh_character_workflow_executes_end_to_end_with_signals() -> anyhow
                 fetch_failed_at_epoch_seconds: None,
                 fetch_failures: 0,
             }],
-            entity_merge_version: Some(1),
+            merge_version: Some(1),
         };
     }
 
@@ -2525,9 +2524,9 @@ async fn refresh_episode_workflow_with_no_pages_merges_when_signaled_with_start(
     let fake = FakePorts::default();
     {
         let mut guard = fake.state.lock().expect("lock");
-        guard.pages = EntityPages {
+        guard.pages = RefreshState {
             pages: Vec::new(),
-            entity_merge_version: Some(1),
+            merge_version: Some(1),
         };
     }
 
@@ -2593,7 +2592,7 @@ async fn refresh_episode_workflow_handles_fetch_requested_signal() -> anyhow::Re
     let fake = FakePorts::default();
     {
         let mut guard = fake.state.lock().expect("lock");
-        guard.pages = EntityPages {
+        guard.pages = RefreshState {
             pages: vec![EntityPageSummary {
                 page_key: PageKey::new(Provider::Mal, EntityType::Episode, "2:1")
                     .expect("valid page key"),
@@ -2603,7 +2602,7 @@ async fn refresh_episode_workflow_handles_fetch_requested_signal() -> anyhow::Re
                 fetch_failed_at_epoch_seconds: None,
                 fetch_failures: 0,
             }],
-            entity_merge_version: Some(1),
+            merge_version: Some(1),
         };
     }
 
@@ -2667,7 +2666,7 @@ async fn refresh_episode_and_character_workflows_record_failed_on_merge_error() 
     {
         let mut guard = fake.state.lock().expect("lock");
         guard.merge_fail_non_retryable = true;
-        guard.pages = EntityPages {
+        guard.pages = RefreshState {
             pages: vec![EntityPageSummary {
                 page_key: PageKey::new(Provider::Mal, EntityType::Character, "1")
                     .expect("valid page key"),
@@ -2677,7 +2676,7 @@ async fn refresh_episode_and_character_workflows_record_failed_on_merge_error() 
                 fetch_failed_at_epoch_seconds: None,
                 fetch_failures: 0,
             }],
-            entity_merge_version: Some(0),
+            merge_version: Some(0),
         };
     }
 
@@ -2952,9 +2951,9 @@ async fn bad_fetch_requested_updates_are_rejected_without_wedging_all_three_work
             // 1. Anime workflow
             {
                 let mut guard = fake_for_setup.state.lock().expect("lock");
-                guard.pages = EntityPages {
+                guard.pages = RefreshState {
                     pages: vec![build_page_summary(Provider::Mal, "1", false, None)],
-                    entity_merge_version: Some(1),
+                    merge_version: Some(1),
                 };
             }
             let anime_wf_id = build_refresh_anime_workflow_id(anime_id);
@@ -2963,9 +2962,9 @@ async fn bad_fetch_requested_updates_are_rejected_without_wedging_all_three_work
                     RefreshAnimeWorkflow::run,
                     encode_raw(
                         &client,
-                        &RefreshAnimeInput {
-                            anime_id,
-                            ..RefreshAnimeInput::default()
+                        &RefreshEntityInput {
+                            entity_id: anime_id,
+                            ..RefreshEntityInput::default()
                         },
                     ),
                     WorkflowStartOptions::new(UPDATE_SERVICE_TASK_QUEUE, anime_wf_id.clone())
@@ -3034,13 +3033,13 @@ async fn bad_fetch_requested_updates_are_rejected_without_wedging_episode_and_ch
         |client| async move {
             {
                 let mut guard = fake_for_setup.state.lock().expect("lock");
-                guard.pages = EntityPages {
+                guard.pages = RefreshState {
                     pages: vec![build_entity_page_summary(
                         Provider::Mal,
                         EntityType::Episode,
                         "1:1",
                     )],
-                    entity_merge_version: Some(1),
+                    merge_version: Some(1),
                 };
             }
             let ep_wf_id = build_refresh_episode_workflow_id(episode_id);
@@ -3072,13 +3071,13 @@ async fn bad_fetch_requested_updates_are_rejected_without_wedging_episode_and_ch
 
             {
                 let mut guard = fake_for_setup.state.lock().expect("lock");
-                guard.pages = EntityPages {
+                guard.pages = RefreshState {
                     pages: vec![build_entity_page_summary(
                         Provider::Mal,
                         EntityType::Character,
                         "1",
                     )],
-                    entity_merge_version: Some(1),
+                    merge_version: Some(1),
                 };
             }
             let ch_wf_id = build_refresh_character_workflow_id(character_id);
@@ -3124,7 +3123,7 @@ async fn unmerged_character_and_anime_skip_merge_when_all_fetches_fail_or_not_fo
             .page_errors
             .insert(Provider::AniList, PageErrorMode::NonRetryable);
         guard.merge_fail_non_retryable = true;
-        guard.pages = EntityPages {
+        guard.pages = RefreshState {
             pages: vec![EntityPageSummary {
                 page_key: PageKey::new(Provider::AniList, EntityType::Character, "99")
                     .expect("valid page key"),
@@ -3134,7 +3133,7 @@ async fn unmerged_character_and_anime_skip_merge_when_all_fetches_fail_or_not_fo
                 fetch_failed_at_epoch_seconds: None,
                 fetch_failures: 0,
             }],
-            entity_merge_version: None,
+            merge_version: None,
         };
     }
     let ch_fail_id = Uuid::now_v7();
@@ -3186,9 +3185,9 @@ async fn unmerged_anime_skips_merge_when_all_fetches_return_not_found() -> anyho
         guard.page_changes.insert(Provider::Mal, false);
         guard.page_has_stored_responses.insert(Provider::Mal, false);
         guard.merge_fail_non_retryable = true;
-        guard.pages = EntityPages {
+        guard.pages = RefreshState {
             pages: vec![build_page_summary(Provider::Mal, "999", false, None)],
-            entity_merge_version: None,
+            merge_version: None,
         };
     }
     let anime_nf_id = Uuid::now_v7();
@@ -3204,9 +3203,9 @@ async fn unmerged_anime_skips_merge_when_all_fetches_return_not_found() -> anyho
                     RefreshAnimeWorkflow::run,
                     encode_raw(
                         &client,
-                        &RefreshAnimeInput {
-                            anime_id: anime_nf_id,
-                            ..RefreshAnimeInput::default()
+                        &RefreshEntityInput {
+                            entity_id: anime_nf_id,
+                            ..RefreshEntityInput::default()
                         },
                     ),
                     WorkflowStartOptions::new(
@@ -3239,7 +3238,7 @@ async fn refresh_episode_workflow_skips_anidb_episode_and_preserves_backoff() ->
     let skip_ports = FakePorts::default();
     {
         let mut guard = skip_ports.state.lock().expect("lock");
-        guard.pages = EntityPages {
+        guard.pages = RefreshState {
             pages: vec![
                 EntityPageSummary {
                     page_key: PageKey::new(Provider::AniDb, EntityType::Episode, "877")
@@ -3260,7 +3259,7 @@ async fn refresh_episode_workflow_skips_anidb_episode_and_preserves_backoff() ->
                     fetch_failures: 0,
                 },
             ],
-            entity_merge_version: Some(1),
+            merge_version: Some(1),
         };
     }
     let skipped_episode_id = Uuid::now_v7();
@@ -3310,7 +3309,7 @@ async fn followup_refresh_during_page_backoff_preserves_pages_failed_outcome() -
     let backoff_ports = FakePorts::default();
     {
         let mut guard = backoff_ports.state.lock().expect("lock");
-        guard.pages = EntityPages {
+        guard.pages = RefreshState {
             pages: vec![
                 EntityPageSummary {
                     page_key: PageKey::new(Provider::Kitsu, EntityType::Episode, "229113")
@@ -3331,7 +3330,7 @@ async fn followup_refresh_during_page_backoff_preserves_pages_failed_outcome() -
                     fetch_failures: 0,
                 },
             ],
-            entity_merge_version: Some(1),
+            merge_version: Some(1),
         };
     }
     let backoff_episode_id = Uuid::now_v7();
@@ -3387,7 +3386,7 @@ async fn refresh_character_workflow_clears_failed_outcome_when_second_cycle_reco
             .insert(Provider::Kitsu, PageErrorMode::NonRetryable);
         guard.record_refresh_delay = Duration::from_millis(500);
         guard.record_refresh_entered = Some(record_entered.clone());
-        guard.pages = EntityPages {
+        guard.pages = RefreshState {
             pages: vec![EntityPageSummary {
                 page_key: PageKey::new(Provider::Kitsu, EntityType::Character, "1")
                     .expect("valid page key"),
@@ -3397,7 +3396,7 @@ async fn refresh_character_workflow_clears_failed_outcome_when_second_cycle_reco
                 fetch_failed_at_epoch_seconds: None,
                 fetch_failures: 0,
             }],
-            entity_merge_version: Some(1),
+            merge_version: Some(1),
         };
     }
     let character_id = Uuid::now_v7();
@@ -3479,9 +3478,9 @@ async fn refresh_character_workflow_prunes_dead_and_unlinked_failed_pages_on_sec
             .insert(Provider::AniList, PageErrorMode::NonRetryable);
         guard.record_refresh_delay = Duration::from_millis(500);
         guard.record_refresh_entered = Some(record_entered.clone());
-        guard.pages = EntityPages {
+        guard.pages = RefreshState {
             pages: vec![mal_page.clone(), kitsu_page.clone(), anilist_page],
-            entity_merge_version: Some(1),
+            merge_version: Some(1),
         };
     }
     let character_id = Uuid::now_v7();
@@ -3556,12 +3555,12 @@ async fn merge_first_wait_zero_runs_early_merge_before_slow_page_finishes() -> a
             .insert(Provider::Kitsu, release_kitsu.clone());
         guard.merge_entered = Some(release_kitsu);
         guard.page_changes.insert(Provider::Kitsu, false);
-        guard.pages = EntityPages {
+        guard.pages = RefreshState {
             pages: vec![
                 build_page_summary(Provider::Mal, "1", false, None),
                 build_page_summary(Provider::Kitsu, "2", false, None),
             ],
-            entity_merge_version: Some(1),
+            merge_version: Some(1),
         };
     }
     let anime_f3_id = Uuid::now_v7();
@@ -3577,9 +3576,9 @@ async fn merge_first_wait_zero_runs_early_merge_before_slow_page_finishes() -> a
                     RefreshAnimeWorkflow::run,
                     encode_raw(
                         &client,
-                        &RefreshAnimeInput {
-                            anime_id: anime_f3_id,
-                            ..RefreshAnimeInput::default()
+                        &RefreshEntityInput {
+                            entity_id: anime_f3_id,
+                            ..RefreshEntityInput::default()
                         },
                     ),
                     WorkflowStartOptions::new(
@@ -3617,7 +3616,7 @@ async fn refresh_episode_workflow_cancellation_records_failed_via_detached_token
         guard
             .page_started
             .insert(Provider::Mal, mal_started.clone());
-        guard.pages = EntityPages {
+        guard.pages = RefreshState {
             pages: vec![EntityPageSummary {
                 page_key: PageKey::new(Provider::Mal, EntityType::Episode, "1:5")
                     .expect("valid page key"),
@@ -3627,7 +3626,7 @@ async fn refresh_episode_workflow_cancellation_records_failed_via_detached_token
                 fetch_failed_at_epoch_seconds: None,
                 fetch_failures: 0,
             }],
-            entity_merge_version: Some(1),
+            merge_version: Some(1),
         };
     }
     let ep_cancel_id = Uuid::now_v7();
@@ -3680,9 +3679,9 @@ async fn refresh_episode_workflow_cancellation_records_failed_via_detached_token
 async fn refresh_workflow_records_activity_priority_and_fairness_weight_in_history()
 -> anyhow::Result<()> {
     let fake_ports = FakePorts::default();
-    fake_ports.state.lock().expect("lock").pages = EntityPages {
+    fake_ports.state.lock().expect("lock").pages = RefreshState {
         pages: vec![build_page_summary(Provider::AniList, "1", false, None)],
-        entity_merge_version: Some(1),
+        merge_version: Some(1),
     };
     let sweep_id = Uuid::now_v7();
     let user_id = Uuid::now_v7();
@@ -3777,9 +3776,9 @@ async fn escalated_sweep_work_refresh_does_not_leak_priority_one_to_episode_fano
     let fake_ports = FakePorts::default();
     {
         let mut guard = fake_ports.state.lock().expect("lock");
-        guard.pages = EntityPages {
+        guard.pages = RefreshState {
             pages: vec![build_page_summary(Provider::AniList, "1", false, None)],
-            entity_merge_version: Some(1),
+            merge_version: Some(1),
         };
         guard.created_episode_ids = vec![created_episode_id];
         guard
@@ -3803,10 +3802,10 @@ async fn escalated_sweep_work_refresh_does_not_leak_priority_one_to_episode_fano
                     RefreshAnimeWorkflow::run,
                     encode_raw(
                         &client,
-                        &RefreshAnimeInput {
-                            anime_id,
+                        &RefreshEntityInput {
+                            entity_id: anime_id,
                             trigger: RefreshTrigger::Sweep,
-                            ..RefreshAnimeInput::default()
+                            ..RefreshEntityInput::default()
                         },
                     ),
                     WorkflowStartOptions::new(

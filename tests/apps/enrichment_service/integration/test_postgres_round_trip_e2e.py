@@ -196,17 +196,17 @@ async def test_merge_anime_postgres_full_round_trip_end_to_end() -> None:
             ] == [("anilist", test_address)]
 
             got_1 = await postgres_stub.GetAnime(GetAnimeRequest(anime_id=anime_id))
-            assert got_1.version == saved_1.version
-            assert list(got_1.anime.sources) == [
+            assert got_1.visible_anime.version == saved_1.version
+            assert list(got_1.visible_anime.anime.sources) == [
                 page_source.source for page_source in merged_1.page_sources
             ]
             assert (
-                got_1.anime.type
+                got_1.visible_anime.anime.type
                 == merged_1.anime.type
                 != anime_pb2.ANIME_TYPE_UNSPECIFIED
             )
             assert (
-                got_1.anime.status
+                got_1.visible_anime.anime.status
                 == merged_1.anime.status
                 != anime_pb2.ANIME_STATUS_UNSPECIFIED
             )
@@ -236,11 +236,22 @@ async def test_merge_anime_postgres_full_round_trip_end_to_end() -> None:
             got_with_ai_fields = await postgres_stub.GetAnime(
                 GetAnimeRequest(anime_id=anime_id)
             )
-            assert got_with_ai_fields.anime.plot == "Crew crosses the Grand Line."
-            assert got_with_ai_fields.anime.setting == "Ocean world of islands."
-            assert got_with_ai_fields.anime.spoilers == "Luffy awakens Gear 5."
-            assert list(got_with_ai_fields.anime.atmosphere) == [test_atmosphere]
-            assert list(got_with_ai_fields.anime.mood) == [test_mood]
+            assert (
+                got_with_ai_fields.visible_anime.anime.plot
+                == "Crew crosses the Grand Line."
+            )
+            assert (
+                got_with_ai_fields.visible_anime.anime.setting
+                == "Ocean world of islands."
+            )
+            assert (
+                got_with_ai_fields.visible_anime.anime.spoilers
+                == "Luffy awakens Gear 5."
+            )
+            assert list(got_with_ai_fields.visible_anime.anime.atmosphere) == [
+                test_atmosphere
+            ]
+            assert list(got_with_ai_fields.visible_anime.anime.mood) == [test_mood]
 
             loaded_2 = await postgres_stub.LoadAnime(
                 LoadAnimeRequest(anime_id=anime_id)
@@ -311,11 +322,20 @@ async def test_merge_anime_postgres_full_round_trip_end_to_end() -> None:
             got_after_save = await postgres_stub.GetAnime(
                 GetAnimeRequest(anime_id=anime_id)
             )
-            assert got_after_save.anime.plot == "Crew crosses the Grand Line."
-            assert got_after_save.anime.setting == "Ocean world of islands."
-            assert got_after_save.anime.spoilers == "Luffy awakens Gear 5."
-            assert list(got_after_save.anime.atmosphere) == [test_atmosphere]
-            assert list(got_after_save.anime.mood) == [test_mood]
+            assert (
+                got_after_save.visible_anime.anime.plot
+                == "Crew crosses the Grand Line."
+            )
+            assert (
+                got_after_save.visible_anime.anime.setting == "Ocean world of islands."
+            )
+            assert (
+                got_after_save.visible_anime.anime.spoilers == "Luffy awakens Gear 5."
+            )
+            assert list(got_after_save.visible_anime.anime.atmosphere) == [
+                test_atmosphere
+            ]
+            assert list(got_after_save.visible_anime.anime.mood) == [test_mood]
 
             with pytest.raises(grpc.aio.AioRpcError) as stale_exc:
                 await postgres_stub.SaveAnime(
@@ -437,14 +457,14 @@ async def test_merge_episode_postgres_full_round_trip_end_to_end() -> None:
                 LoadEpisodeRequest(episode_id=episode_id)
             )
             assert loaded_1.anime_id == anime_id
-            assert len(loaded_1.pages) == 1
+            assert len(loaded_1.source_pages) == 1
 
             merged_1 = await enrichment_stub.MergeEpisode(
                 MergeEpisodeRequest(
                     episode_id=episode_id,
                     anime_id=loaded_1.anime_id,
                     episode_number=loaded_1.episode_number,
-                    pages=loaded_1.pages,
+                    source_pages=loaded_1.source_pages,
                     corrections=loaded_1.corrections,
                     list_entries=loaded_1.list_entries,
                 )
@@ -471,7 +491,9 @@ async def test_merge_episode_postgres_full_round_trip_end_to_end() -> None:
             got_episode = await postgres_stub.GetEpisode(
                 GetEpisodeRequest(episode_id=episode_id)
             )
-            assert got_episode.episode.spoilers == "Luffy punches Alvida."
+            assert (
+                got_episode.visible_episode.episode.spoilers == "Luffy punches Alvida."
+            )
             listed_episodes = await postgres_stub.ListEpisodes(
                 ListEpisodesRequest(anime_id=anime_id)
             )
@@ -488,7 +510,7 @@ async def test_merge_episode_postgres_full_round_trip_end_to_end() -> None:
                     episode_id=episode_id,
                     anime_id=loaded_2.anime_id,
                     episode_number=loaded_2.episode_number,
-                    pages=loaded_2.pages,
+                    source_pages=loaded_2.source_pages,
                     corrections=loaded_2.corrections,
                     list_entries=loaded_2.list_entries,
                 )
@@ -534,7 +556,7 @@ async def test_merge_episode_postgres_full_round_trip_end_to_end() -> None:
                     episode_id=episode_id,
                     anime_id=loaded_3.anime_id,
                     episode_number=loaded_3.episode_number,
-                    pages=loaded_3.pages,
+                    source_pages=loaded_3.source_pages,
                     corrections=loaded_3.corrections,
                     list_entries=loaded_3.list_entries,
                 )
@@ -554,7 +576,10 @@ async def test_merge_episode_postgres_full_round_trip_end_to_end() -> None:
             got_episode_after_save = await postgres_stub.GetEpisode(
                 GetEpisodeRequest(episode_id=episode_id)
             )
-            assert got_episode_after_save.episode.spoilers == "Luffy punches Alvida."
+            assert (
+                got_episode_after_save.visible_episode.episode.spoilers
+                == "Luffy punches Alvida."
+            )
 
             with pytest.raises(grpc.aio.AioRpcError) as stale_exc:
                 await postgres_stub.SaveEpisode(
@@ -646,7 +671,7 @@ async def test_merge_character_postgres_full_scenarios_end_to_end() -> None:
             merged = await enrichment_stub.MergeCharacter(
                 MergeCharacterRequest(
                     character_id=char_id,
-                    pages=loaded.pages,
+                    source_pages=loaded.source_pages,
                     corrections=loaded.corrections,
                 )
             )
@@ -682,12 +707,20 @@ async def test_merge_character_postgres_full_scenarios_end_to_end() -> None:
             got_character = await postgres_stub.GetCharacter(
                 GetCharacterRequest(character_id=char_id)
             )
-            assert got_character.character.spoilers == "Final duel with Vicious."
             assert (
-                got_character.character.spoiler_attributes["former_syndicate"]
+                got_character.visible_character.character.spoilers
+                == "Final duel with Vicious."
+            )
+            assert (
+                got_character.visible_character.character.spoiler_attributes[
+                    "former_syndicate"
+                ]
                 == "Red Dragon"
             )
-            assert "description" not in got_character.character.spoiler_attributes
+            assert (
+                "description"
+                not in got_character.visible_character.character.spoiler_attributes
+            )
 
             outbox_subjects = await asyncio.to_thread(
                 _run_psql,
@@ -715,7 +748,7 @@ async def test_merge_character_postgres_full_scenarios_end_to_end() -> None:
             merged_with_corr = await enrichment_stub.MergeCharacter(
                 MergeCharacterRequest(
                     character_id=char_id,
-                    pages=loaded_with_corr.pages,
+                    source_pages=loaded_with_corr.source_pages,
                     corrections=loaded_with_corr.corrections,
                 )
             )
@@ -735,7 +768,7 @@ async def test_merge_character_postgres_full_scenarios_end_to_end() -> None:
             got_character_after_save = await postgres_stub.GetCharacter(
                 GetCharacterRequest(character_id=char_id)
             )
-            assert got_character_after_save.character.spoilers == (
+            assert got_character_after_save.visible_character.character.spoilers == (
                 "Final duel with Vicious."
             )
 
@@ -758,7 +791,9 @@ async def test_merge_character_postgres_full_scenarios_end_to_end() -> None:
 
             with pytest.raises(grpc.aio.AioRpcError) as invalid_merge_exc:
                 await enrichment_stub.MergeCharacter(
-                    MergeCharacterRequest(character_id="", pages=loaded.pages)
+                    MergeCharacterRequest(
+                        character_id="", source_pages=loaded.source_pages
+                    )
                 )
             assert invalid_merge_exc.value.code() == grpc.StatusCode.INVALID_ARGUMENT
     finally:

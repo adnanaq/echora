@@ -12,7 +12,7 @@ mod definitions {
         SyncWorkflowContext, WorkflowContext, WorkflowContextView, WorkflowResult,
     };
 
-    use crate::refresh_types::{FetchRequestedUpdate, RefreshEntityInput, RefreshEntityOutcome};
+    use crate::refresh_types::{FetchRequestedUpdate, RefreshEntityOutcome};
     use crate::refresh_workflow::{
         EntityRefreshWorkflowState, RefreshCoreState, run_entity_refresh, validate_fetch_request,
     };
@@ -87,13 +87,11 @@ mod definitions {
         /// # Errors
         ///
         /// Returns a non-retryable workflow failure on invalid input, or a workflow failure or
-        /// cancellation when `list_pages`, `merge_episode`, `record_page_failure`, or
+        /// cancellation when `load_refresh_state`, `merge_episode`, `record_page_failure`, or
         /// `record_refresh` fails, or when the workflow is cancelled.
         #[run]
         pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<RefreshEntityOutcome> {
-            Ok(run_entity_refresh::<Self, RefreshEntityInput>(ctx)
-                .await?
-                .outcome)
+            Ok(run_entity_refresh(ctx).await?.outcome)
         }
     }
 
@@ -167,13 +165,11 @@ mod definitions {
         /// # Errors
         ///
         /// Returns a non-retryable workflow failure on invalid input, or a workflow failure or
-        /// cancellation when `list_pages`, `merge_character`, `record_page_failure`, or
+        /// cancellation when `load_refresh_state`, `merge_character`, `record_page_failure`, or
         /// `record_refresh` fails, or when the workflow is cancelled.
         #[run]
         pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<RefreshEntityOutcome> {
-            Ok(run_entity_refresh::<Self, RefreshEntityInput>(ctx)
-                .await?
-                .outcome)
+            Ok(run_entity_refresh(ctx).await?.outcome)
         }
     }
 }

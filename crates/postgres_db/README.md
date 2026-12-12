@@ -38,9 +38,11 @@ A migration that builds an index with `CREATE INDEX CONCURRENTLY` starts with `-
 | `claim_outbox_rows`, `mark_outbox_rows_published`, `record_outbox_publish_failures`, `release_outbox_claims` | The outbox relay's statements: claim a batch of due rows, mark the confirmed ones, count refusals and park a row at the limit, and hand back rows NATS was unavailable for |
 | `delete_episode` | Remove an episode, its page links and its graph edges, and send `episode.deleted` |
 | `compute_responses_hash` | Hash a page's responses the way `record_page_observation` compares them |
-| `list_entity_pages`, `record_refresh` | List an entity's linked pages with fetch metadata, and record refresh outcomes onto `next_refresh_at` |
-| `list_due_anime`, `list_due_episodes`, `list_due_characters` | Keyset-paged due queries with `older_after_years` and `merge_version` filters |
-| `list_upcoming_episodes`, `list_score_anime`, `list_requested_merges`, `list_due_pages` | Tracking window episodes, daily score works, pending merge requests, and budgeted provider due pages |
+| `load_refresh_state`, `record_refresh` | Load where a refresh starts (an entity's linked pages with fetch metadata, and its stored merge version), and record refresh outcomes onto `next_refresh_at` |
+| `list_due_entities` | Keyset-paged due query for one entity type, from a fixed cutoff, through a `DueCursor`, with `on_demand_refresh_age_years` and `merge_version` filters |
+| `list_upcoming_episodes`, `list_requested_merges`, `list_due_pages` | Tracking window episodes, pending merge requests, and one provider's due source pages for the budgeted fetcher |
+
+Every paged list takes a `page_size` from 1 to `MAX_PAGE_SIZE`, and `list_requested_merges` a `limit` in the same range.
 | `read_visible_anime`, `read_visible_episode`, `list_visible_episodes`, `read_visible_character`, `list_entity_versions` | Read merged, undeleted entities through `*_visible` views, each in one read-only snapshot, with page URLs from `provider_page.source` and the rows that name one target grouped into one entry; and page visible entity versions |
 
 ## Rules Every Save Follows

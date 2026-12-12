@@ -2,7 +2,7 @@
 
 use echora_domain::EntityType as DbEntityType;
 use postgres_db::{
-    EPISODE_HASH_FORMAT, EpisodeCharacterInput, EpisodeListEntryInput, EpisodeReferenceInput,
+    EPISODE_HASH_FORMAT, EpisodeCharacterInput, EpisodeListEntry, EpisodeReference,
     EpisodeStreamingInput, EpisodeTitleInput, PageSource, SaveEpisodeInput,
 };
 use prost::Message as _;
@@ -14,15 +14,17 @@ use crate::anime_mapping::parse_proto_timestamp;
 use crate::anime_relations_mapping::{build_page_source_from_url, parse_character_target_from_url};
 use crate::service::postgres_service_proto::v1::SaveEpisodeRequest;
 use crate::service::shared_proto::v1::{
-    CharacterRole, Episode, EpisodeCharacter, EpisodeListEntry, EpisodeReference,
-    PageKey as ProtoPageKey, PageSource as ProtoPageSource,
+    CharacterRole, Episode, EpisodeCharacter, EpisodeListEntry as ProtoEpisodeListEntry,
+    EpisodeReference as ProtoEpisodeReference, PageKey as ProtoPageKey,
+    PageSource as ProtoPageSource,
 };
 use crate::service::{
-    map_key_error, parse_page_sources, to_proto_episode_list_entry, validate_merge_version,
+    map_key_error, parse_page_sources, to_proto_episode_list_entry, validate_body_entity_id,
+    validate_merge_version,
 };
 use postgres_db::LookupText as _;
 
-/// Maps repeated `EpisodeReference` proto messages into [`EpisodeReferenceInput`]s.
+/// Maps repeated proto `EpisodeReference` messages into `postgres_db` [`EpisodeReference`]s.
 ///
 /// # Errors
 ///
@@ -30,12 +32,12 @@ use postgres_db::LookupText as _;
 /// UUID, a provider is unknown, a `page_key` is not `EntityType::Episode`, or a timestamp
 /// is invalid.
 pub fn build_episode_references(
-    episodes: Vec<EpisodeReference>,
-) -> Result<Vec<EpisodeReferenceInput>, Status> {
+    episodes: Vec<ProtoEpisodeReference>,
+) -> Result<Vec<EpisodeReference>, Status> {
     episodes
         .into_iter()
         .map(
-            |EpisodeReference {
+            |ProtoEpisodeReference {
                  episode_id,
                  episode_number,
                  title,
@@ -59,7 +61,7 @@ pub fn build_episode_references(
                 let mapped_list_entries = list_entries
                     .into_iter()
                     .map(
-                        |EpisodeListEntry {
+                        |ProtoEpisodeListEntry {
                              provider,
                              title: entry_title,
                              aired_at,
@@ -72,7 +74,7 @@ pub fn build_episode_references(
                                     parse_proto_timestamp("list_entry.aired_at", proto_timestamp)
                                 })
                                 .transpose()?;
-                            Ok(EpisodeListEntryInput {
+                            Ok(EpisodeListEntry {
                                 provider: provider.parse().map_err(map_key_error)?,
                                 title: entry_title,
                                 aired_at: parsed_aired_at,
@@ -84,7 +86,7 @@ pub fn build_episode_references(
                     )
                     .collect::<Result<Vec<_>, Status>>()?;
 
-                Ok(EpisodeReferenceInput {
+                Ok(EpisodeReference {
                     episode_id: parsed_episode_id,
                     episode_number,
                     title,
@@ -101,15 +103,15 @@ pub fn build_episode_references(
 /// The work's merge reads these to keep each episode's ID, matching by episode number or
 /// page key, so the reference carries the episode's pages with their stored URLs and its
 /// list entries.
-pub fn to_proto_episode_reference(known_episode: EpisodeReferenceInput) -> EpisodeReference {
-    let EpisodeReferenceInput {
+pub fn to_proto_episode_reference(known_episode: EpisodeReference) -> ProtoEpisodeReference {
+    let EpisodeReference {
         episode_id,
         episode_number,
         title,
         page_sources,
         list_entries,
     } = known_episode;
-    EpisodeReference {
+    ProtoEpisodeReference {
         episode_id: episode_id.to_string(),
         episode_number,
         title,
@@ -166,7 +168,7 @@ pub fn build_save_episode_input(
         duration_seconds,
         episode_number,
         is_filler,
-        id: _,
+        id: body_episode_id,
         entity_type: _,
         is_recap,
         score,
@@ -183,6 +185,11 @@ pub fn build_save_episode_input(
         titles,
         spoilers: _,
     } = episode;
+    validate_body_entity_id(
+        "episode.id",
+        body_episode_id.as_deref().unwrap_or_default(),
+        episode_id,
+    )?;
 
     let aired_at = aired_at
         .map(|proto_timestamp| parse_proto_timestamp("episode.aired_at", proto_timestamp))
@@ -462,15 +469,15 @@ mod tests {
         );
     }
 
-    fn first_page_key(reference: &mut EpisodeReference) -> &mut ProtoPageKey {
+    fn first_page_key(reference: &mut ProtoEpisodeReference) -> &mut ProtoPageKey {
         reference.page_sources[0]
             .page_key
             .as_mut()
             .expect("the valid reference names one page")
     }
 
-    fn build_valid_reference() -> EpisodeReference {
-        EpisodeReference {
+    fn build_valid_reference() -> ProtoEpisodeReference {
+        ProtoEpisodeReference {
             episode_id: Uuid::now_v7().to_string(),
             episode_number: 1,
             title: "Placeholder".to_owned(),
@@ -483,9 +490,9 @@ mod tests {
                 source: String::new(),
                 title: String::new(),
             }],
-            list_entries: vec![EpisodeListEntry {
+            list_entries: vec![ProtoEpisodeListEntry {
                 provider: "mal".to_owned(),
-                ..EpisodeListEntry::default()
+                ..ProtoEpisodeListEntry::default()
             }],
         }
     }
@@ -493,7 +500,7 @@ mod tests {
     #[test]
     fn build_episode_references_invalid_reference_returns_invalid_argument() {
         assert!(build_episode_references(vec![build_valid_reference()]).is_ok());
-        let breaking_changes: Vec<fn(&mut EpisodeReference)> = vec![
+        let breaking_changes: Vec<fn(&mut ProtoEpisodeReference)> = vec![
             |reference| reference.episode_id = "not-a-uuid".to_owned(),
             |reference| first_page_key(reference).provider = "not_a_provider".to_owned(),
             |reference| first_page_key(reference).entity_type = EntityType::Anime as i32,
@@ -525,6 +532,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "One table of refused episodes, then the accepted matching ID"
+    )]
     fn build_save_episode_input_invalid_input_returns_invalid_argument() {
         let valid_episode = Episode {
             episode_number: 1,
@@ -560,7 +571,14 @@ mod tests {
                         role: CharacterRole::Unspecified as i32,
                         ..EpisodeCharacter::default()
                     }],
-                    ..valid_episode
+                    ..valid_episode.clone()
+                },
+            ),
+            (
+                Uuid::now_v7().to_string(),
+                Episode {
+                    id: Some(Uuid::now_v7().to_string()),
+                    ..valid_episode.clone()
                 },
             ),
         ];
@@ -579,6 +597,22 @@ mod tests {
             .expect_err("an invalid episode must be refused");
             assert_eq!(status.code(), Code::InvalidArgument);
         }
+        let episode_id = Uuid::now_v7();
+        let matching_id_input = build_save_episode_input(
+            SaveEpisodeRequest {
+                episode_id: episode_id.to_string(),
+                expected_version: 1,
+                episode: Some(Episode {
+                    id: Some(episode_id.to_string()),
+                    ..valid_episode
+                }),
+                merge_version: 1,
+                page_sources: Vec::new(),
+            },
+            None,
+        )
+        .expect("an episode whose ID matches the request is saved");
+        assert_eq!(matching_id_input.episode_id, episode_id);
         let missing_episode_status = build_save_episode_input(
             SaveEpisodeRequest {
                 episode_id: Uuid::now_v7().to_string(),
@@ -614,7 +648,7 @@ mod tests {
 
     #[test]
     fn to_proto_episode_reference_round_trips_through_build_episode_references() {
-        let known_episode = EpisodeReferenceInput {
+        let known_episode = EpisodeReference {
             episode_id: Uuid::now_v7(),
             episode_number: 3,
             title: "Placeholder episode 3".to_owned(),
@@ -623,7 +657,7 @@ mod tests {
                 source: Some(Url::parse("https://anidb.net/episode/3").expect("valid URL")),
                 title: None,
             }],
-            list_entries: vec![EpisodeListEntryInput {
+            list_entries: vec![EpisodeListEntry {
                 provider: Provider::Mal,
                 title: Some("Placeholder episode 3".to_owned()),
                 aired_at: chrono::DateTime::from_timestamp(1_700_000_000, 0),

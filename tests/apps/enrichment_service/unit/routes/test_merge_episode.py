@@ -120,7 +120,7 @@ async def test_merge_episode_malformed_kitsu_alongside_good_mal_aborts_invalid_a
         episode_id="ep-1",
         anime_id="anime-21",
         episode_number=1,
-        pages=[
+        source_pages=[
             StoredPage(
                 page_key=PageKey(
                     provider="mal",
@@ -200,7 +200,7 @@ async def test_merge_episode_grpc_transport_merges_pages_and_list_entries() -> N
                     episode_id="ep-1",
                     anime_id="anime-1",
                     episode_number=1,
-                    pages=[
+                    source_pages=[
                         StoredPage(
                             page_key=PageKey(
                                 provider="kitsu",

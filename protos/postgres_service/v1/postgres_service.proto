@@ -45,26 +45,17 @@ service PostgresService {
   // Soft-delete a work with version checking, remove its links and graph edges, and emit anime.deleted.
   rpc DeleteAnime(DeleteAnimeRequest) returns (DeleteAnimeResponse);
 
-  // List an entity's linked provider pages and their last fetch state.
-  rpc ListEntityPages(ListEntityPagesRequest) returns (ListEntityPagesResponse);
+  // Load an entity's linked pages, their fetch state and its merge version, where a refresh starts.
+  rpc LoadRefreshState(LoadRefreshStateRequest) returns (LoadRefreshStateResponse);
 
   // Record a completed or failed refresh and update next_refresh_at.
   rpc RecordRefresh(RecordRefreshRequest) returns (RecordRefreshResponse);
 
-  // Page through works due for refresh.
-  rpc ListDueAnime(ListDueAnimeRequest) returns (ListDueAnimeResponse);
-
-  // Page through episodes due for refresh.
-  rpc ListDueEpisodes(ListDueEpisodesRequest) returns (ListDueEpisodesResponse);
-
-  // Page through characters due for refresh.
-  rpc ListDueCharacters(ListDueCharactersRequest) returns (ListDueCharactersResponse);
+  // Page through works, episodes or characters due for refresh.
+  rpc ListDueEntities(ListDueEntitiesRequest) returns (ListDueEntitiesResponse);
 
   // List episodes of ongoing and upcoming works airing within the tracking window.
   rpc ListUpcomingEpisodes(ListUpcomingEpisodesRequest) returns (ListUpcomingEpisodesResponse);
-
-  // Page through works whose scores refresh daily.
-  rpc ListScoreAnime(ListScoreAnimeRequest) returns (ListScoreAnimeResponse);
 
   // List entities whose merge_requested_at timestamp is set.
   rpc ListRequestedMerges(ListRequestedMergesRequest) returns (ListRequestedMergesResponse);
@@ -84,7 +75,7 @@ service PostgresService {
   // Page through visible entity versions for vector comparison.
   rpc ListEntityVersions(ListEntityVersionsRequest) returns (ListEntityVersionsResponse);
 
-  // List due source pages of one budgeted provider in due order.
+  // List one provider's due source pages in due order, for the budgeted fetcher.
   rpc ListDuePages(ListDuePagesRequest) returns (ListDuePagesResponse);
 }
 
@@ -113,6 +104,7 @@ message LoadAnimeResponse {
 }
 
 // Request to save a merged work if stored version matches expected_version.
+// An anime.id that is set must equal anime_id, else the save is INVALID_ARGUMENT.
 message SaveAnimeRequest {
   string anime_id = 1;
   int64 expected_version = 2;
@@ -140,7 +132,7 @@ message LoadEpisodeRequest {
 message LoadEpisodeResponse {
   int64 version = 1;
   string anime_id = 2;
-  repeated shared_proto.v1.StoredPage pages = 3;
+  repeated shared_proto.v1.StoredPage source_pages = 3;
   repeated shared_proto.v1.FieldCorrection corrections = 4;
   repeated shared_proto.v1.EpisodeListEntry list_entries = 5;
   // Number the work's episode list assigned; the merged episode keeps it.
@@ -148,6 +140,7 @@ message LoadEpisodeResponse {
 }
 
 // Request to save a merged episode if stored version matches expected_version.
+// An episode.id that is set must equal episode_id, else the save is INVALID_ARGUMENT.
 message SaveEpisodeRequest {
   string episode_id = 1;
   int64 expected_version = 2;
@@ -180,12 +173,13 @@ message LoadCharacterRequest {
 // Stored pages, corrections, and version for a character merge.
 message LoadCharacterResponse {
   int64 version = 1;
-  repeated shared_proto.v1.StoredPage pages = 2;
+  repeated shared_proto.v1.StoredPage source_pages = 2;
   repeated shared_proto.v1.FieldCorrection corrections = 3;
 }
 
 // Request to save a merged character if stored version matches expected_version.
 // The works it appears in come from character.animeography, each by its work page URLs.
+// A character.id that is set must equal character_id, else the save is INVALID_ARGUMENT.
 message SaveCharacterRequest {
   string character_id = 1;
   int64 expected_version = 2;
@@ -266,19 +260,19 @@ message DeleteAnimeResponse {
   int64 version = 2;
 }
 
-// Request to list an entity's linked provider pages.
-message ListEntityPagesRequest {
+// Request to load where a refresh of an entity starts.
+message LoadRefreshStateRequest {
   shared_proto.v1.EntityType entity_type = 1;
   string entity_id = 2;
 }
 
-// Linked provider pages, their last fetch state, and stored merge version for an entity.
-message ListEntityPagesResponse {
+// An entity's linked provider pages with their last fetch state, and its stored merge version.
+message LoadRefreshStateResponse {
   repeated EntityPage pages = 1;
-  optional int32 merge_version = 2;
+  optional int32 merge_version = 2;  // unset before the first merge
 }
 
-// Provider page metadata returned by ListEntityPages.
+// Provider page metadata returned by LoadRefreshState.
 message EntityPage {
   shared_proto.v1.PageKey page_key = 1;
   bool is_partial_source = 2;
@@ -307,43 +301,24 @@ enum RefreshOutcome {
 // Empty response for RecordRefresh.
 message RecordRefreshResponse {}
 
-// Keyset-paged query for due entities, shared by the three ListDue requests.
-message DueEntitiesQuery {
-  google.protobuf.Timestamp due_before = 1;
-  int32 older_after_years = 2;
-  int32 page_size = 3;
-  optional google.protobuf.Timestamp after_next_refresh_at = 4;
-  optional string after_id = 5;
-  int32 merge_version = 6;
+// Keyset-paged request for one entity type's due entities, from a fixed cutoff.
+message ListDueEntitiesRequest {
+  shared_proto.v1.EntityType entity_type = 1;
+  google.protobuf.Timestamp due_before = 2;  // the sweep's fixed cutoff, compared with next_refresh_at
+  int32 on_demand_refresh_age_years = 3;     // entities first aired longer ago refresh only when opened; 0 to 1000
+  int32 page_size = 4;                       // 1 to 1000
+  optional DueCursor previous_page_cursor = 5;  // the previous page's last row; unset on the first page
+  int32 merge_version = 6;                   // entities merged by older code are due whatever their age
 }
 
-// Request for works due for refresh.
-message ListDueAnimeRequest {
-  DueEntitiesQuery query = 1;
+// The last row of a due page, where the next page starts.
+message DueCursor {
+  optional google.protobuf.Timestamp next_refresh_at = 1;  // unset when that row was due now
+  string entity_id = 2;
 }
 
-// Works due for refresh, in (next_refresh_at, id) order.
-message ListDueAnimeResponse {
-  repeated DueEntity entities = 1;
-}
-
-// Request for episodes due for refresh.
-message ListDueEpisodesRequest {
-  DueEntitiesQuery query = 1;
-}
-
-// Episodes due for refresh, in (next_refresh_at, id) order.
-message ListDueEpisodesResponse {
-  repeated DueEntity entities = 1;
-}
-
-// Request for characters due for refresh.
-message ListDueCharactersRequest {
-  DueEntitiesQuery query = 1;
-}
-
-// Characters due for refresh, in (next_refresh_at, id) order.
-message ListDueCharactersResponse {
+// Due entities in (next_refresh_at, id) order.
+message ListDueEntitiesResponse {
   repeated DueEntity entities = 1;
 }
 
@@ -371,22 +346,10 @@ message UpcomingEpisode {
   google.protobuf.Timestamp expected_air_at = 4;
 }
 
-// Keyset-paged request for works whose scores refresh daily.
-message ListScoreAnimeRequest {
-  int32 lookback_days = 1;
-  int32 page_size = 2;
-  optional string after_id = 3;
-}
-
-// Keyset-paged response of work IDs for daily score refresh.
-message ListScoreAnimeResponse {
-  repeated string anime_ids = 1;
-}
-
 // Request for entities with merge_requested_at set.
 message ListRequestedMergesRequest {
   shared_proto.v1.EntityType entity_type = 1;
-  int32 limit = 2;
+  int32 limit = 2;  // 1 to 1000
 }
 
 // Entity IDs waiting on a requested merge.
@@ -414,36 +377,51 @@ message GetCharacterRequest {
   string character_id = 1;
 }
 
-// Visible work with its version and next_refresh_at.
-message GetAnimeResponse {
+// A merged, undeleted work with its version and next_refresh_at.
+message VisibleAnime {
   shared_proto.v1.Anime anime = 1;
   int64 version = 2;
-  optional google.protobuf.Timestamp next_refresh_at = 3;
+  optional google.protobuf.Timestamp next_refresh_at = 3;  // unset when due now
 }
 
-// Visible episode with its version and next_refresh_at.
-message GetEpisodeResponse {
+// A merged, undeleted episode with its version and next_refresh_at.
+message VisibleEpisode {
   shared_proto.v1.Episode episode = 1;
   int64 version = 2;
-  optional google.protobuf.Timestamp next_refresh_at = 3;
+  optional google.protobuf.Timestamp next_refresh_at = 3;  // unset when due now
 }
 
-// Visible character with its version and next_refresh_at.
-message GetCharacterResponse {
+// A merged, undeleted character with its version and next_refresh_at.
+message VisibleCharacter {
   shared_proto.v1.Character character = 1;
   int64 version = 2;
-  optional google.protobuf.Timestamp next_refresh_at = 3;
+  optional google.protobuf.Timestamp next_refresh_at = 3;  // unset when due now
+}
+
+// The visible work GetAnime read.
+message GetAnimeResponse {
+  VisibleAnime visible_anime = 1;
+}
+
+// The visible episode GetEpisode read.
+message GetEpisodeResponse {
+  VisibleEpisode visible_episode = 1;
+}
+
+// The visible character GetCharacter read.
+message GetCharacterResponse {
+  VisibleCharacter visible_character = 1;
 }
 
 // Visible episodes belonging to a work.
 message ListEpisodesResponse {
-  repeated GetEpisodeResponse episodes = 1;
+  repeated VisibleEpisode episodes = 1;
 }
 
 // Keyset-paged request for visible entity versions.
 message ListEntityVersionsRequest {
   shared_proto.v1.EntityType entity_type = 1;
-  int32 page_size = 2;
+  int32 page_size = 2;  // 1 to 1000
   optional string after_id = 3;
 }
 
@@ -458,13 +436,13 @@ message EntityVersion {
   int64 version = 2;
 }
 
-// Request for due source pages of one budgeted provider.
+// Request for one provider's due source pages.
 message ListDuePagesRequest {
   string provider = 1;
-  int32 page_size = 2;
+  int32 page_size = 2;  // 1 to 1000
 }
 
-// Due source pages of one budgeted provider in due order.
+// One provider's due source pages in due order.
 message ListDuePagesResponse {
   repeated DuePage pages = 1;
 }

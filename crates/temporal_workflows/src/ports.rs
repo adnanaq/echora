@@ -13,7 +13,7 @@ use temporalio_sdk::activities::ActivityError;
 use uuid::Uuid;
 
 use crate::refresh_types::{
-    EntityPages, MergeEntityOutput, RefreshOutcome, RefreshPageOutput, StartEntityWorkflowsInput,
+    MergeEntityOutput, RefreshOutcome, RefreshPageOutput, RefreshState, StartEntityWorkflowsInput,
 };
 
 /// Result of one `Load*` -> `Merge*` -> `Save*` attempt.
@@ -203,17 +203,17 @@ impl From<PortError> for ApplicationFailure {
 
 /// Port wrapping `PostgresService` and `EnrichmentService` gRPC calls used by activities.
 pub trait CatalogueDataPort: Send + Sync {
-    /// Lists an entity's linked provider pages and stored `merge_version`.
+    /// Loads where a refresh of an entity starts: its linked pages and stored `merge_version`.
     ///
     /// # Errors
     ///
     /// Returns a non-retryable [`PortError`] if the entity does not exist or its stored
     /// page metadata cannot be decoded, or a retryable [`PortError`] on transient RPC errors.
-    fn list_entity_pages(
+    fn load_refresh_state(
         &self,
         entity_type: EntityType,
         entity_id: Uuid,
-    ) -> BoxFuture<'_, Result<EntityPages, PortError>>;
+    ) -> BoxFuture<'_, Result<RefreshState, PortError>>;
 
     /// Fetches a page via `EnrichmentService.FetchPage` and stores it via `PostgresService.StorePage`.
     ///
@@ -344,11 +344,11 @@ fn not_configured<T: Send + 'static>(
 
 #[cfg(feature = "test-util")]
 impl CatalogueDataPort for NoopPort {
-    fn list_entity_pages(
+    fn load_refresh_state(
         &self,
         _entity_type: EntityType,
         _entity_id: Uuid,
-    ) -> BoxFuture<'_, Result<EntityPages, PortError>> {
+    ) -> BoxFuture<'_, Result<RefreshState, PortError>> {
         not_configured("CatalogueDataPort")
     }
 

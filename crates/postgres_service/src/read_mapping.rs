@@ -12,9 +12,7 @@ use postgres_db::{
 use tonic::Status;
 
 use crate::lookup_text::read_enum_number;
-use crate::service::postgres_service_proto::v1::{
-    GetAnimeResponse, GetCharacterResponse, GetEpisodeResponse, ListEpisodesResponse,
-};
+use crate::service::postgres_service_proto::v1::{VisibleAnime, VisibleCharacter, VisibleEpisode};
 use crate::service::shared_proto::v1::{
     AiredDates, Anime, AnimeHiatus, AnimeImages, AnimeRating, AnimeSeason, AnimeStatus, AnimeType,
     Broadcast, Character, CharacterRole, CompanyEntry, CompanyRole, ContextualRank,
@@ -25,7 +23,7 @@ use crate::service::shared_proto::v1::{
 };
 use postgres_db::to_proto_timestamp;
 
-/// Converts a stored work into a [`GetAnimeResponse`].
+/// Converts a stored work into the [`VisibleAnime`] reads return.
 ///
 /// # Errors
 ///
@@ -34,9 +32,7 @@ use postgres_db::to_proto_timestamp;
     clippy::cast_possible_truncation,
     reason = "proto score fields are f32, and stored scores hold two decimals between 0 and 10"
 )]
-pub(crate) fn build_get_anime_response(
-    record: VisibleAnimeRecord,
-) -> Result<GetAnimeResponse, Status> {
+pub(crate) fn build_visible_anime(record: VisibleAnimeRecord) -> Result<VisibleAnime, Status> {
     let anime_type = read_enum_number::<AnimeType>(&record.anime_type, "anime.type")?;
     let status = read_enum_number::<AnimeStatus>(&record.status, "anime.status")?;
     let rating = read_enum_number::<AnimeRating>(&record.rating, "anime.rating")?;
@@ -127,14 +123,14 @@ pub(crate) fn build_get_anime_response(
         production_staff: None,
     };
 
-    Ok(GetAnimeResponse {
+    Ok(VisibleAnime {
         anime: Some(anime),
         version: record.version,
         next_refresh_at: record.next_refresh_at.map(to_proto_timestamp),
     })
 }
 
-/// Converts a stored episode into a [`GetEpisodeResponse`].
+/// Converts a stored episode into the [`VisibleEpisode`] reads return.
 ///
 /// # Errors
 ///
@@ -143,9 +139,9 @@ pub(crate) fn build_get_anime_response(
     clippy::cast_possible_truncation,
     reason = "proto score fields are f32, and stored scores hold two decimals between 0 and 10"
 )]
-pub(crate) fn build_get_episode_response(
+pub(crate) fn build_visible_episode(
     record: VisibleEpisodeRecord,
-) -> Result<GetEpisodeResponse, Status> {
+) -> Result<VisibleEpisode, Status> {
     let characters = record
         .characters
         .into_iter()
@@ -184,30 +180,14 @@ pub(crate) fn build_get_episode_response(
             .collect(),
     };
 
-    Ok(GetEpisodeResponse {
+    Ok(VisibleEpisode {
         episode: Some(episode),
         version: record.version,
         next_refresh_at: record.next_refresh_at.map(to_proto_timestamp),
     })
 }
 
-/// Converts a work's stored episodes into a [`ListEpisodesResponse`].
-///
-/// # Errors
-///
-/// Returns `INTERNAL` when a stored character role has no proto enum value.
-pub(crate) fn build_list_episodes_response(
-    records: Vec<VisibleEpisodeRecord>,
-) -> Result<ListEpisodesResponse, Status> {
-    Ok(ListEpisodesResponse {
-        episodes: records
-            .into_iter()
-            .map(build_get_episode_response)
-            .collect::<Result<Vec<_>, Status>>()?,
-    })
-}
-
-/// Converts a stored character into a [`GetCharacterResponse`].
+/// Converts a stored character into the [`VisibleCharacter`] reads return.
 ///
 /// `roles` lists each distinct role once, in the order of the character's most prominent role
 /// per work, and `anime_ids` lists the visible works in the same order.
@@ -215,9 +195,9 @@ pub(crate) fn build_list_episodes_response(
 /// # Errors
 ///
 /// Returns `INTERNAL` when a stored character role has no proto enum value.
-pub(crate) fn build_get_character_response(
+pub(crate) fn build_visible_character(
     record: VisibleCharacterRecord,
-) -> Result<GetCharacterResponse, Status> {
+) -> Result<VisibleCharacter, Status> {
     let mut roles = Vec::new();
     let mut anime_ids = Vec::with_capacity(record.anime.len());
     for character_anime in record.anime {
@@ -250,7 +230,7 @@ pub(crate) fn build_get_character_response(
         spoilers: record.spoilers,
     };
 
-    Ok(GetCharacterResponse {
+    Ok(VisibleCharacter {
         character: Some(character),
         version: record.version,
         next_refresh_at: record.next_refresh_at.map(to_proto_timestamp),
@@ -652,7 +632,7 @@ mod tests {
         clippy::too_many_lines,
         reason = "one record covers every lookup field, relation, source material and company"
     )]
-    fn build_get_anime_response_stored_lookup_text_returns_proto_values() {
+    fn build_visible_anime_stored_lookup_text_returns_proto_values() {
         let mut record = build_anime_record("TV SPECIAL", "PG-13 - Teens 13 or older");
         let sequel_id = Uuid::now_v7();
         record.related_anime = vec![
@@ -704,7 +684,7 @@ mod tests {
             }],
         }];
 
-        let anime = build_get_anime_response(record)
+        let anime = build_visible_anime(record)
             .expect("map anime")
             .anime
             .expect("anime");
@@ -783,19 +763,19 @@ mod tests {
     }
 
     #[test]
-    fn build_get_anime_response_unknown_stored_text_returns_internal() {
+    fn build_visible_anime_unknown_stored_text_returns_internal() {
         for record in [
             build_anime_record("ANIME_TYPE_TV", "UNKNOWN"),
             build_anime_record("TV", "PG_13"),
         ] {
-            let status = build_get_anime_response(record).expect_err("unknown text");
+            let status = build_visible_anime(record).expect_err("unknown text");
             assert_eq!(status.code(), Code::Internal);
         }
     }
 
     #[test]
-    fn build_get_episode_response_maps_characters_streaming_and_sources() {
-        let episode = build_get_episode_response(VisibleEpisodeRecord {
+    fn build_visible_episode_maps_characters_streaming_and_sources() {
+        let episode = build_visible_episode(VisibleEpisodeRecord {
             episode_id: Uuid::now_v7(),
             anime_id: Uuid::now_v7(),
             version: 1,
@@ -866,11 +846,11 @@ mod tests {
     }
 
     #[test]
-    fn build_get_character_response_lists_each_role_once_in_prominence_order() {
+    fn build_visible_character_lists_each_role_once_in_prominence_order() {
         let first_anime_id = Uuid::now_v7();
         let second_anime_id = Uuid::now_v7();
         let third_anime_id = Uuid::now_v7();
-        let character = build_get_character_response(VisibleCharacterRecord {
+        let character = build_visible_character(VisibleCharacterRecord {
             character_id: Uuid::now_v7(),
             version: 1,
             next_refresh_at: None,
@@ -956,8 +936,8 @@ mod tests {
     }
 
     #[test]
-    fn build_get_character_response_unknown_role_returns_internal() {
-        let status = build_get_character_response(VisibleCharacterRecord {
+    fn build_visible_character_unknown_role_returns_internal() {
+        let status = build_visible_character(VisibleCharacterRecord {
             character_id: Uuid::now_v7(),
             version: 1,
             next_refresh_at: None,
@@ -989,7 +969,7 @@ mod tests {
         clippy::too_many_lines,
         reason = "one record fills every detail list and compares each mapped message"
     )]
-    fn build_get_anime_response_maps_every_detail_field() {
+    fn build_visible_anime_maps_every_detail_field() {
         let aired_from = chrono::Utc::now();
         let mut record = build_anime_record("TV", "UNKNOWN");
         record.aired_from = Some(aired_from);
@@ -1073,7 +1053,7 @@ mod tests {
             hiatus_until: chrono::NaiveDate::from_ymd_opt(1998, 6, 8),
         });
 
-        let anime = build_get_anime_response(record)
+        let anime = build_visible_anime(record)
             .expect("map anime")
             .anime
             .expect("anime");
@@ -1197,7 +1177,7 @@ mod tests {
     }
 
     #[test]
-    fn build_get_anime_response_unknown_nested_lookup_text_returns_internal() {
+    fn build_visible_anime_unknown_nested_lookup_text_returns_internal() {
         let mut unknown_season = build_anime_record("TV", "UNKNOWN");
         unknown_season.season = Some("AUTUMN".to_owned());
         let mut unknown_source_material = build_anime_record("TV", "UNKNOWN");
@@ -1278,13 +1258,13 @@ mod tests {
             unknown_company_role,
             unknown_image_type,
         ] {
-            let status = build_get_anime_response(record).expect_err("unknown stored text");
+            let status = build_visible_anime(record).expect_err("unknown stored text");
             assert_eq!(status.code(), Code::Internal, "{}", status.message());
         }
     }
 
     #[test]
-    fn build_list_episodes_response_unknown_character_role_returns_internal() {
+    fn build_visible_episode_unknown_character_role_returns_internal() {
         let episode = VisibleEpisodeRecord {
             episode_id: Uuid::now_v7(),
             anime_id: Uuid::now_v7(),
@@ -1311,13 +1291,13 @@ mod tests {
             sources: Vec::new(),
             characters: Vec::new(),
         };
-        let listed = build_list_episodes_response(vec![episode.clone()]).expect("list episodes");
+        let listed = build_visible_episode(episode.clone()).expect("visible episode");
         assert_eq!(
-            listed.episodes[0].episode.as_ref().expect("episode").titles,
+            listed.episode.as_ref().expect("episode").titles,
             BTreeMap::from([("en".to_owned(), "Asteroid Blues".to_owned())])
         );
         assert_eq!(
-            listed.episodes[0]
+            listed
                 .episode
                 .as_ref()
                 .expect("episode")
@@ -1325,20 +1305,20 @@ mod tests {
                 .as_deref(),
             Some("Episode twist.")
         );
-        let status = build_list_episodes_response(vec![VisibleEpisodeRecord {
+        let status = build_visible_episode(VisibleEpisodeRecord {
             characters: vec![VisibleEpisodeCharacter {
                 name: None,
                 role: "HERO".to_owned(),
                 sources: Vec::new(),
             }],
             ..episode
-        }])
+        })
         .expect_err("unknown role");
         assert_eq!(status.code(), Code::Internal);
     }
 
     #[test]
-    fn build_get_character_response_unknown_ography_role_returns_internal() {
+    fn build_visible_character_unknown_ography_role_returns_internal() {
         let character = VisibleCharacterRecord {
             character_id: Uuid::now_v7(),
             version: 1,
@@ -1374,7 +1354,7 @@ mod tests {
                 ..character
             },
         ] {
-            let status = build_get_character_response(record).expect_err("unknown role");
+            let status = build_visible_character(record).expect_err("unknown role");
             assert_eq!(status.code(), Code::Internal);
         }
     }

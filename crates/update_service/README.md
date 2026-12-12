@@ -6,7 +6,7 @@ The Temporal worker binary for Echora's Update Service. It opens one Temporal cl
 
 | Queue | What runs on it |
 | --- | --- |
-| `update-service` | `RefreshAnimeWorkflow`, `RefreshEpisodeWorkflow`, `RefreshCharacterWorkflow`, `list_pages`, `record_page_failure`, `merge_anime`, `merge_episode`, `merge_character`, `start_entity_workflows`, and `record_refresh` |
+| `update-service` | `RefreshAnimeWorkflow`, `RefreshEpisodeWorkflow`, `RefreshCharacterWorkflow`, `load_refresh_state`, `record_page_failure`, `merge_anime`, `merge_episode`, `merge_character`, `start_entity_workflows`, and `record_refresh` |
 | `provider-<name>` | `refresh_page` fetches for that provider, one queue per provider the enrichment service fetches |
 
 ## Configuration

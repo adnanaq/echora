@@ -729,7 +729,7 @@ WHERE r.from_anime_id = 'uuid-a';
 - ~~The seed load creates the work with its ID and page links, and nothing has been fetched. A linked page that was never fetched has a NULL `fetched_at` and `responses_hash`, which also makes it due. (ECHO-107)~~
 - ~~An episode's number is the one its work's episode list assigned. `LoadEpisode` returns it and the episode merge keeps it; `SaveEpisode` refuses a different number, so only the work's save renumbers. (ECHO-108)~~
 - ~~The work's `merged_at` is NULL, so `title`, `type` and `status` may be empty, and a check constraint requires all three once `merged_at` is set. The save that first sets `merged_at` writes the `created` event; every later changing save writes `updated`. (ECHO-98)~~
-- ~~Every read for consumers and the backend (`Get*`, `ListEpisodes`, `ListScoreAnime`, `ListUpcomingEpisodes`, the graph primitives) reads the `*_visible` views, which skip rows whose `merged_at` is NULL. The due queries do not: an unmerged work has never been refreshed, so it is due. (ECHO-108)~~
+- ~~Every read for consumers and the backend (`Get*`, `ListEpisodes`, `ListUpcomingEpisodes`, the graph primitives) reads the `*_visible` views, which skip rows whose `merged_at` is NULL. The due queries do not: an unmerged work has never been refreshed, so it is due. (ECHO-108)~~
 
 **Reading an entity.** ~~`GetAnime`, `GetEpisode`, `ListEpisodes` and `GetCharacter` return the stored entity in the shape of its merged model. (ECHO-108)~~
 
@@ -759,7 +759,7 @@ When a refresh only fetches a subset of providers (`fetch_requested`) or only me
 **Visible rows.** Reads for consumers and the backend go through the `anime_visible`, `episode_visible` and `character_visible` views, which hold only merged, undeleted rows.
 
 - ~~The views are created with their tables. (ECHO-98)~~
-- ~~Loads for merging, `ListEntityPages` and the due queries read the tables, since unmerged entities must be loaded and are due. (ECHO-108)~~
+- ~~Loads for merging, `LoadRefreshState` and the due queries read the tables, since unmerged entities must be loaded and are due. (ECHO-108)~~
 
 **Purging deleted rows.** A deleted entity keeps its own row for good, with its ID, version, `deleted_at` and `merged_into_anime_id`, so old links and users' lists can be redirected. Its detail rows (titles, genres, images and the others) are purged 30 days after the delete by the cleanup job. Unique constraints that a deleted row could block, such as an episode's number, count only undeleted rows. (ECHO-116)
 
@@ -1058,9 +1058,6 @@ CREATE INDEX anime_refresh_order_idx  -- (ECHO-98)
 CREATE VIEW anime_visible AS  -- (ECHO-98)
   SELECT * FROM anime WHERE merged_at IS NOT NULL AND deleted_at IS NULL;
 
--- ~~The daily score refresh reads ongoing and recently finished works~~
-CREATE INDEX anime_score_sync_idx ON anime(status, aired_to)  -- ~~(ECHO-108)~~
-  WHERE deleted_at IS NULL AND status IN ('ONGOING', 'FINISHED');
 
 CREATE TABLE anime_title (  -- (ECHO-100) (ECHO-133)
   anime_id  uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
@@ -2061,24 +2058,25 @@ Until then, those model fields are not stored.
 > **Linear:** ~~ECHO-108~~
 
 ```sql
--- ListDueAnime: works the weekly sweep refreshes, with keyset paging and a fixed cutoff per sweep.
+-- ListDueEntities for works: those the weekly sweep refreshes, with keyset paging and a fixed cutoff.
 -- next_refresh_at already holds every rule: the refresh interval after a success, the earliest
 -- retry of a failed page, and the backoff after a failed refresh. NULL means due now, and sorts
 -- as '-infinity', so no part of the sort key is NULL. Unmerged works are due, and are included.
 -- Works first aired more than ON_DEMAND_REFRESH_AGE_YEARS ago refresh only when opened.
--- The first page passes ('-infinity', the nil UUID) as the cursor.
+-- The first page, with no previous_page_cursor, passes ('-infinity', the nil UUID); a cursor whose
+-- row was due now has no time, and passes '-infinity' with its ID.
 -- A work merged by older code is due whatever its age, so a mapping fix reaches every work.
 SELECT id, next_refresh_at FROM anime
 WHERE deleted_at IS NULL
   AND (   (coalesce(next_refresh_at, '-infinity') < $1             -- the sweep's cutoff
            AND (year IS NULL OR year > extract(year FROM now()) - $2))  -- ON_DEMAND_REFRESH_AGE_YEARS
        OR coalesce(merge_version, 0) < $6)                         -- the current merge version
-  AND (coalesce(next_refresh_at, '-infinity'), id) > ($3, $4)     -- the last row of the previous page
+  AND (coalesce(next_refresh_at, '-infinity'), id) > ($3, $4)     -- previous_page_cursor (DueCursor)
 ORDER BY coalesce(next_refresh_at, '-infinity'), id
-LIMIT $5;
+LIMIT $5;                                                         -- page_size, 1 to 1000
 
 -- ListRequestedMerges: works whose merge a change in the database requested, read through
--- anime_merge_requested_idx before the sweep pages ListDueAnime. Kept out of ListDueAnime, since
+-- anime_merge_requested_idx before the sweep pages ListDueEntities. Kept out of the due query, since
 -- such a work can sit anywhere in the refresh order, and an OR there would walk the whole order index.
 SELECT id FROM anime
 WHERE merge_requested_at IS NOT NULL AND deleted_at IS NULL
@@ -2113,22 +2111,12 @@ WHERE a.status IN ('ONGOING', 'UPCOMING')
       AND dated.aired_at IS NOT NULL
   )
 ORDER BY expected_air_at, anime_id, episode_number;
-
--- ListScoreAnime: merged works whose scores refresh daily, ongoing or finished within the lookback.
--- A finished work with no end date is left out; its scores refresh in the weekly sweep.
-SELECT id FROM anime_visible
-WHERE (status = 'ONGOING'
-       OR (status = 'FINISHED' AND aired_to >= now() - make_interval(days => $1)))
-  AND id > $2                                                    -- keyset: the last id of the previous page
-ORDER BY id
-LIMIT $3;
 ```
 
 ~~The same due queries exist for `episode` and `character`. An episode is older when its work is. A character is due only through a work that is due itself, one that is ongoing or upcoming and not older. An entity merged by older code is due whatever its age or its works' status, as for works. (ECHO-108)~~
 
 ```sql
--- ListDuePages: the pages of one budgeted provider (AniDB) in due order, for the budgeted
--- fetcher, with the work each page is merged into. Never-fetched pages come first. Only source
+-- ListDuePages: one provider's source pages in due order, for the budgeted fetcher (AniDB), with the work each page is merged into. Never-fetched pages come first. Only source
 -- pages are listed, since a partial-source page is never merged. (ECHO-133)
 SELECT p.provider, p.entity_type, p.address, ap.anime_id
 FROM provider_page p
@@ -2140,7 +2128,7 @@ ORDER BY p.fetched_at NULLS FIRST, p.address
 LIMIT $2;
 ```
 
-`ListDueEpisodes` and `ListDueCharacters` return only the episodes and characters of ongoing and upcoming works. A character shared by several works is due when any of its undeleted works is ongoing or upcoming and not older. Those of finished works refresh when a user opens them, or when the work's weekly merge changes what it says about them: a changed `episode_list_entry` row, or a character added to or changed in the work's cast, sets that entity's `next_refresh_at` to NULL in the same save, and `SaveAnime` returns its ID so the work's refresh starts its refresh at once. The sweep does not pick up these entities, so the returned ID is what refreshes them. MAL alone lists about 420,000 episodes, and refreshing them all weekly at MAL's pace of one request every 1.5 seconds would need more than a day's capacity every day.
+For episodes and characters, `ListDueEntities` returns only those of ongoing and upcoming works. A character shared by several works is due when any of its undeleted works is ongoing or upcoming and not older. Those of finished works refresh when a user opens them, or when the work's weekly merge changes what it says about them: a changed `episode_list_entry` row, or a character added to or changed in the work's cast, sets that entity's `next_refresh_at` to NULL in the same save, and `SaveAnime` returns its ID so the work's refresh starts its refresh at once. The sweep does not pick up these entities, so the returned ID is what refreshes them. MAL alone lists about 420,000 episodes, and refreshing them all weekly at MAL's pace of one request every 1.5 seconds would need more than a day's capacity every day.
 
 ### Airing Schedule Queries
 

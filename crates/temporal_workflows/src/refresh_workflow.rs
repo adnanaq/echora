@@ -29,11 +29,11 @@ use uuid::Uuid;
 
 use crate::activities::{ProviderActivities, UpdateServiceActivities};
 use crate::refresh_types::{
-    EntityPageSummary, FetchRequestedUpdate, ListEntityPagesInput, ListEntityPagesOutput,
+    EntityPageSummary, FetchRequestedUpdate, LoadRefreshStateInput, LoadRefreshStateOutput,
     MAX_PAGE_RETRY_BACKOFF_HOURS, MAX_PRIORITY_KEY, MIN_PRIORITY_KEY, MergeEntityOutput,
-    RecordRefreshInput, RefreshAnimeInput, RefreshAnimeOutcome, RefreshEntityInput,
-    RefreshEntityOutcome, RefreshOutcome, RefreshPageInput, RefreshPageOutput, RefreshSettings,
-    RefreshTrigger, SECONDS_PER_DAY, StartEntityWorkflowsInput, validate_priority_key,
+    RecordRefreshInput, RefreshAnimeOutcome, RefreshEntityInput, RefreshEntityOutcome,
+    RefreshOutcome, RefreshPageInput, RefreshPageOutput, RefreshSettings, RefreshTrigger,
+    SECONDS_PER_DAY, StartEntityWorkflowsInput, validate_priority_key,
 };
 use crate::{UPDATE_SERVICE_TASK_QUEUE, WorkerQueueSpec, has_page_fetcher};
 
@@ -45,8 +45,8 @@ const SECONDS_PER_HOUR: i64 = 3_600;
 /// `2^10 = 1024` already exceeds 168 hours (one week), preventing integer shift overflow.
 const MAX_BACKOFF_EXPONENT: u32 = 10;
 
-/// Start-to-close timeout for `list_pages` (`docs/architecture/update_service.md`).
-const LIST_PAGES_TIMEOUT: Duration = Duration::from_secs(30);
+/// Start-to-close timeout for `load_refresh_state` (`docs/architecture/update_service.md`).
+const LOAD_REFRESH_STATE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Start-to-close timeout for `refresh_page` (browser-crawled pages can take minutes).
 const REFRESH_PAGE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -566,7 +566,7 @@ pub(crate) struct SharedRefreshSummary {
 )]
 mod workflow_impl {
     use super::{
-        EntityRefreshWorkflowState, EntityType, FetchRequestedUpdate, RawValue, RefreshAnimeInput,
+        EntityRefreshWorkflowState, EntityType, FetchRequestedUpdate, RawValue,
         RefreshAnimeOutcome, RefreshCoreState, SyncWorkflowContext, WorkflowContext,
         WorkflowContextView, WorkflowResult, run_entity_refresh, validate_fetch_request, workflow,
         workflow_methods,
@@ -642,11 +642,11 @@ mod workflow_impl {
         /// # Errors
         ///
         /// Returns a non-retryable workflow failure on invalid input, or a workflow failure or
-        /// cancellation when `list_pages`, `merge_anime`, `record_page_failure`,
+        /// cancellation when `load_refresh_state`, `merge_anime`, `record_page_failure`,
         /// `start_entity_workflows`, or `record_refresh` fails, or when the workflow is cancelled.
         #[run]
         pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<RefreshAnimeOutcome> {
-            let summary = run_entity_refresh::<Self, RefreshAnimeInput>(ctx).await?;
+            let summary = run_entity_refresh(ctx).await?;
             Ok(RefreshAnimeOutcome {
                 anime_id: summary.outcome.entity_id,
                 pages_refreshed: summary.outcome.pages_refreshed,
@@ -712,19 +712,18 @@ fn log_page_failure_recording(
 }
 
 /// Decodes the start input, runs the entity refresh lifecycle, and records `Failed` on error.
-pub(crate) async fn run_entity_refresh<W, Input>(
+pub(crate) async fn run_entity_refresh<W>(
     ctx: &mut WorkflowContext<W>,
 ) -> WorkflowResult<SharedRefreshSummary>
 where
     W: EntityRefreshWorkflowState,
-    Input: TemporalDeserializable + Into<RefreshEntityInput> + 'static,
 {
     let raw_input = ctx
         .state_mut(|state| state.core_state_mut().raw_input.take())
         .unwrap_or_default();
-    let decoded: Input = decode_raw_workflow_input(ctx.payload_converter(), raw_input)
-        .map_err(|err| invalid_start_input_failure(W::ENTITY_TYPE, &err))?;
-    let input: RefreshEntityInput = decoded.into();
+    let input: RefreshEntityInput =
+        decode_raw_workflow_input(ctx.payload_converter(), raw_input)
+            .map_err(|err| invalid_start_input_failure(W::ENTITY_TYPE, &err))?;
     if let Err(err) = validate_priority_key(input.priority) {
         return Err(invalid_start_input_failure(W::ENTITY_TYPE, &err));
     }
@@ -768,15 +767,18 @@ async fn run_refresh_cycles<W: EntityRefreshWorkflowState>(
 
     loop {
         let priority_key = ctx.state(|state| state.core_state().current_priority);
-        let list_output: ListEntityPagesOutput = ctx
+        let LoadRefreshStateOutput {
+            refresh_state,
+            refresh_settings: settings,
+        } = ctx
             .execute_activity(
-                UpdateServiceActivities::list_pages,
-                ListEntityPagesInput {
+                UpdateServiceActivities::load_refresh_state,
+                LoadRefreshStateInput {
                     entity_type: W::ENTITY_TYPE,
                     entity_id: input.entity_id,
                 },
                 build_update_service_activity_options(
-                    LIST_PAGES_TIMEOUT,
+                    LOAD_REFRESH_STATE_TIMEOUT,
                     priority_key,
                     input.trigger,
                     None,
@@ -785,24 +787,23 @@ async fn run_refresh_cycles<W: EntityRefreshWorkflowState>(
             .await
             .map_err(|err| RefreshBodyError::NeedsFailureRecord(WorkflowTermination::from(err)))?;
 
-        progress.sync_from_listed_pages(&list_output.pages);
+        progress.sync_from_listed_pages(&refresh_state.pages);
 
-        let settings = list_output.refresh_settings;
         let needs_remerge = is_first_cycle
-            && list_output
-                .entity_merge_version
+            && refresh_state
+                .merge_version
                 .is_none_or(|stored_version| stored_version < settings.merge_version());
 
         let pending_requests = ctx
             .state_mut(|state| std::mem::take(&mut state.core_state_mut().pending_fetch_requests));
         let include_due_pages = is_first_cycle && input.trigger != RefreshTrigger::Remerge;
         let now_epoch_seconds = to_epoch_seconds(ctx.workflow_time());
-        let skipped_providers = find_providers_without_page_fetcher(&list_output.pages);
+        let skipped_providers = find_providers_without_page_fetcher(&refresh_state.pages);
         if !skipped_providers.is_empty() && !ctx.is_replaying() {
             log_skipped_providers(W::ENTITY_TYPE, input.entity_id, &skipped_providers);
         }
         let pages_to_refresh = select_pages_to_refresh(
-            &list_output.pages,
+            &refresh_state.pages,
             now_epoch_seconds,
             settings.refresh_after_days(),
             &pending_requests,

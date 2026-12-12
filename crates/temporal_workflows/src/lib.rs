@@ -53,16 +53,15 @@ pub use refresh_entity_workflows::{RefreshCharacterWorkflow, RefreshEpisodeWorkf
 #[doc(inline)]
 pub use refresh_types::{
     CharacterFetchTarget, DEFAULT_MERGE_COALESCE_WAIT_SECONDS, DEFAULT_MERGE_FIRST_WAIT_MINUTES,
-    DEFAULT_MERGE_VERSION, DEFAULT_REFRESH_AFTER_DAYS, EntityPageSummary, EntityPages,
-    FetchRequestedUpdate, InvalidRefreshSettingsError, ListEntityPagesInput, ListEntityPagesOutput,
+    DEFAULT_MERGE_VERSION, DEFAULT_REFRESH_AFTER_DAYS, EntityPageSummary, FetchRequestedUpdate,
+    InvalidRefreshSettingsError, LoadRefreshStateInput, LoadRefreshStateOutput,
     MAX_PAGE_RETRY_BACKOFF_HOURS, MAX_PRIORITY_KEY, MIN_PRIORITY_KEY, MergeEntityOutput,
-    ParseTriggerError, RecordRefreshInput, RefreshAnimeInput, RefreshAnimeOutcome,
-    RefreshEntityInput, RefreshEntityOutcome, RefreshOutcome, RefreshPageInput, RefreshPageOutput,
-    RefreshSettings, RefreshTrigger, SECONDS_PER_DAY, SECONDS_PER_MINUTE,
-    StartEntityWorkflowsInput, SynopsisWorkflowInput, WriteSynopsisWorkflow,
-    build_refresh_anime_workflow_id, build_refresh_character_workflow_id,
-    build_refresh_entity_workflow_id, build_refresh_episode_workflow_id,
-    build_write_synopsis_workflow_id, encode_workflow_input,
+    ParseTriggerError, RecordRefreshInput, RefreshAnimeOutcome, RefreshEntityInput,
+    RefreshEntityOutcome, RefreshOutcome, RefreshPageInput, RefreshPageOutput, RefreshSettings,
+    RefreshState, RefreshTrigger, SECONDS_PER_DAY, SECONDS_PER_MINUTE, StartEntityWorkflowsInput,
+    SynopsisWorkflowInput, WriteSynopsisWorkflow, build_refresh_anime_workflow_id,
+    build_refresh_character_workflow_id, build_refresh_entity_workflow_id,
+    build_refresh_episode_workflow_id, build_write_synopsis_workflow_id, encode_workflow_input,
 };
 #[doc(inline)]
 pub use refresh_workflow::{

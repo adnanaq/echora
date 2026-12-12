@@ -49,7 +49,7 @@ The full DDL, normalized to fifth normal form with no JSONB: provider pages and 
 ### Update Service
 🔄 **[[update_service|Update Service]]**
 
-The Temporal workflows, written in Rust, that keep works, episodes and characters current: how a refresh runs, why only references pass through Temporal, one door per entity with version-checked saves, per-provider rate limits with priority and fairness, the weekly sweep and the 30-year rule, refresh on open, episode tracking, daily scores and the AI-written synopsis.
+The Temporal workflows, written in Rust, that keep works, episodes and characters current: how a refresh runs, why only references pass through Temporal, one door per entity with version-checked saves, per-provider rate limits with priority and fairness, the weekly sweep and the 30-year rule, refresh on open, episode tracking, daily scores (later) and the AI-written synopsis.
 
 ### Ingestion Pipeline
 🔄 **[[ingestion_pipeline|Ingestion Pipeline]]**

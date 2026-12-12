@@ -116,7 +116,7 @@ def test_merge_episode_with_mal_and_kitsu_pages_and_corrections() -> None:
         episode_id="0195b42a-0000-7000-8000-000000000102",
         anime_id="0195b42a-0000-7000-8000-000000000001",
         episode_number=1,
-        pages=[
+        source_pages=[
             StoredPage(
                 page_key=PageKey(
                     provider="mal",
@@ -219,7 +219,7 @@ def test_merge_episode_score_titles_streaming_and_unknown_provider() -> None:
         episode_id="ep-3",
         anime_id="anime-3",
         episode_number=3,
-        pages=[
+        source_pages=[
             StoredPage(
                 page_key=PageKey(
                     provider="custom_provider",
@@ -272,7 +272,7 @@ def test_merge_episode_mal_page_stores_og_url_with_slug() -> None:
         episode_id="ep-7",
         anime_id="anime-21",
         episode_number=7,
-        pages=[
+        source_pages=[
             StoredPage(
                 page_key=PageKey(
                     provider="mal",
@@ -316,7 +316,7 @@ def test_merge_episode_pages_not_found_with_responses_and_dead_anidb_excluded() 
             episode_id="ep-1-not-found",
             anime_id="anime-21",
             episode_number=1,
-            pages=[
+            source_pages=[
                 StoredPage(
                     page_key=PageKey(
                         provider="mal",
@@ -359,7 +359,7 @@ def test_merge_episode_pages_real_mal_episode_populates_sorted_characters_and_st
             episode_id="ep-1-cast",
             anime_id="anime-21",
             episode_number=1,
-            pages=[
+            source_pages=[
                 StoredPage(
                     page_key=PageKey(
                         provider="mal",
@@ -509,7 +509,7 @@ def test_merge_episode_pages_kitsu_page_preserves_list_entry_filler_and_recap_fl
             episode_id="ep-50-kitsu",
             anime_id="anime-21",
             episode_number=50,
-            pages=[
+            source_pages=[
                 StoredPage(
                     page_key=PageKey(
                         provider="kitsu",
@@ -552,7 +552,7 @@ def test_merge_episode_pages_repeated_page_provider_raises_value_error() -> None
         episode_id="0195b42a-0000-7000-8000-000000000101",
         anime_id="0195b42a-0000-7000-8000-000000000001",
         episode_number=1,
-        pages=[mal_page, mal_page],
+        source_pages=[mal_page, mal_page],
     )
     with pytest.raises(ValueError, match=r"^pages .* mal$"):
         merge_episode_pages(request)

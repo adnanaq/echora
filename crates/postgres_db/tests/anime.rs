@@ -4,8 +4,7 @@ mod support;
 
 use echora_domain::{EntityType, PageKey, Provider};
 use postgres_db::{
-    EpisodeListEntryInput, EpisodeReferenceInput, PageSource, delete_episode, load_anime,
-    save_anime,
+    EpisodeListEntry, EpisodeReference, PageSource, delete_episode, load_anime, save_anime,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -15,7 +14,7 @@ use crate::support::{build_anime_save, insert_unmerged_anime};
 #[sqlx::test(migrations = "./migrations")]
 async fn load_anime_returns_undeleted_known_episodes(pool: PgPool) {
     let anime_id = insert_unmerged_anime(&pool).await;
-    let listed_episode = EpisodeReferenceInput {
+    let listed_episode = EpisodeReference {
         episode_id: Uuid::now_v7(),
         episode_number: 1,
         title: "Placeholder episode 1".to_owned(),
@@ -24,7 +23,7 @@ async fn load_anime_returns_undeleted_known_episodes(pool: PgPool) {
             source: None,
             title: None,
         }],
-        list_entries: vec![EpisodeListEntryInput {
+        list_entries: vec![EpisodeListEntry {
             provider: Provider::Mal,
             title: Some("Placeholder episode 1".to_owned()),
             aired_at: None,
@@ -33,7 +32,7 @@ async fn load_anime_returns_undeleted_known_episodes(pool: PgPool) {
             is_recap: Some(false),
         }],
     };
-    let removed_episode = EpisodeReferenceInput {
+    let removed_episode = EpisodeReference {
         episode_id: Uuid::now_v7(),
         episode_number: 2,
         title: "Placeholder episode 2".to_owned(),
@@ -123,7 +122,7 @@ async fn load_anime_stored_invalid_episode_address_returns_invalid_argument(pool
 #[sqlx::test(migrations = "./migrations")]
 async fn save_anime_timestamps_share_transaction_time(pool: PgPool) {
     let anime_id = insert_unmerged_anime(&pool).await;
-    let new_episode = EpisodeReferenceInput {
+    let new_episode = EpisodeReference {
         episode_id: Uuid::now_v7(),
         episode_number: 1,
         title: "Placeholder episode 1".to_owned(),

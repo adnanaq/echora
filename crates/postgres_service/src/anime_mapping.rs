@@ -21,7 +21,7 @@ use crate::service::shared_proto::v1::{
     Anime, AnimeImages, AnimeRating, AnimeSeason, AnimeStatus, AnimeType, EntityType,
     EpisodeReference, RelationClaim, SourceMaterialType, ThemeEntry,
 };
-use crate::service::{parse_page_sources, validate_merge_version};
+use crate::service::{parse_page_sources, validate_body_entity_id, validate_merge_version};
 use postgres_db::LookupText as _;
 
 /// Maps a `shared_proto.v1.Anime` and save metadata into [`SaveAnimeInput`].
@@ -75,7 +75,7 @@ pub fn build_save_anime_input(
         country_of_origin,
         duration_seconds,
         episode_count,
-        id: _,
+        id: body_anime_id,
         entity_type,
         month,
         is_nsfw,
@@ -119,6 +119,7 @@ pub fn build_save_anime_input(
         atmosphere: _,
         mood: _,
     } = anime;
+    validate_body_entity_id("anime.id", &body_anime_id, anime_id)?;
     let partial_page_sources = partial_sources
         .iter()
         .filter_map(|source_url| {
@@ -665,6 +666,8 @@ mod tests {
             |anime| anime.source_material = Some(SourceMaterialType::Unspecified as i32),
             |anime| anime.year = Some(70_000),
             |anime| anime.month = Some(70_000),
+            |anime| anime.id = Uuid::now_v7().to_string(),
+            |anime| anime.id = "not-a-uuid".to_owned(),
             |anime| {
                 anime.aired_dates = Some(AiredDates {
                     aired_from: Some(prost_types::Timestamp {
@@ -702,6 +705,23 @@ mod tests {
 
             assert_eq!(status.code(), Code::InvalidArgument);
         }
+
+        let anime_id = Uuid::now_v7();
+        let matching_id_input = build_save_anime_input(
+            SaveAnimeRequest {
+                anime_id: anime_id.to_string(),
+                expected_version: 1,
+                anime: Some(Anime {
+                    id: anime_id.to_string(),
+                    ..build_valid_anime()
+                }),
+                merge_version: 1,
+                ..SaveAnimeRequest::default()
+            },
+            None,
+        )
+        .expect("a work whose ID matches the request is saved");
+        assert_eq!(matching_id_input.anime_id, anime_id);
     }
 
     async fn assert_lookup_values_exist(

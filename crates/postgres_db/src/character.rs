@@ -70,7 +70,7 @@ pub struct LoadCharacterOutcome {
     /// Current optimistic-locking version of the character.
     pub version: i64,
     /// Linked character pages that were fetched, with their raw responses.
-    pub pages: Vec<LoadedSourcePage>,
+    pub source_pages: Vec<LoadedSourcePage>,
     /// Approved per-field corrections to apply after merging.
     pub corrections: Vec<FieldCorrectionRecord>,
 }
@@ -137,7 +137,7 @@ pub struct SaveCharacterOutcome {
 /// // A character the character load just created, before its own first merge.
 /// let outcome = load_character(pool, character_id).await?;
 /// assert_eq!(outcome.version, 1);
-/// assert_eq!(outcome.pages, Vec::new(), "its pages are linked but not fetched yet");
+/// assert_eq!(outcome.source_pages, Vec::new(), "its pages are linked but not fetched yet");
 /// assert_eq!(outcome.corrections, Vec::new());
 /// # Ok(())
 /// # }
@@ -161,13 +161,13 @@ pub async fn load_character(
     .await?
     .ok_or_else(Error::not_found)?;
 
-    let pages = load_character_pages(&mut tx, character_id).await?;
+    let source_pages = load_character_pages(&mut tx, character_id).await?;
     let corrections = load_character_corrections(&mut tx, character_id).await?;
     tx.commit().await?;
 
     Ok(LoadCharacterOutcome {
         version,
-        pages,
+        source_pages,
         corrections,
     })
 }

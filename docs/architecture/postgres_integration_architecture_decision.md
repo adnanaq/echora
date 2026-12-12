@@ -51,7 +51,7 @@ The service exposes gRPC only. The planned methods are listed in [[event_schema_
 |---|---|---|
 | ~~Update Service activities (Temporal)~~ | ~~`StorePage`~~ | ~~Store each fetched page (ECHO-97)~~ |
 | ~~Update Service activities (Temporal)~~ | ~~`LoadAnime`, `SaveAnime`~~ | ~~Load, merge and save a work (ECHO-98)~~ |
-| ~~Update Service activities (Temporal)~~ | ~~`ListDueAnime`~~ | ~~Find the works the sweep refreshes (ECHO-108)~~ |
+| ~~Update Service activities (Temporal)~~ | ~~`ListDueEntities`~~ | ~~Find the works, episodes and characters the sweep refreshes (ECHO-108) (ECHO-176)~~ |
 | ~~Vector Service~~ | ~~`GetAnime`, `GetEpisode`, `GetCharacter`, `ListEntityVersions`~~ | ~~Read the current state after an event, and compare Qdrant with PostgreSQL (ECHO-108)~~ |
 | Backend | Reads for pages the frontend shows, defined with the backend | Serve the frontend (P-ECHO-16) |
 | Backend | Knowledge graph reads (`FindNeighbors`, `FindReachable`, `FindPath`, `CompareEntities`) | Franchise pages, related works, a studio's other works (P-ECHO-22) |
