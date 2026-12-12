@@ -10,7 +10,7 @@
 		{"id":"providers","type":"text","text":"# External Providers\n\nMAL, AniList, Kitsu, AniDB, Anime-Planet, AniSearch, AnimeSchedule, Syoboi (Simkl, LiveChart, ANN planned)\n(HTTP / CDP)","x":3000,"y":-440,"width":420,"height":180},
 		{"id":"frontend","type":"text","text":"# Frontend\n\n**Status**: Planned\n**Talks to**: Backend only","x":-40,"y":-20,"width":320,"height":170},
 		{"id":"reviewer","type":"text","text":"# Reviewer\n\nHuman reviewer (local HTTP now, multi-user later)","x":-40,"y":200,"width":320,"height":100},
-		{"id":"f01f785e132f115e","type":"text","x":-40,"y":340,"width":320,"height":190,"text":"# Operator\n\nRuns by hand: `clean_seed.py`, the feel pass (`group_feel_proposals.py`), and Temporal CLI starts of the seed load and the fill pass"},
+		{"id":"f01f785e132f115e","type":"text","x":-40,"y":340,"width":320,"height":190,"text":"# Operator\n\nRuns by hand: seed cleaning (`StartSeedCleaning`), the feel pass (`group_feel_proposals.py`), and Temporal CLI starts of the seed load and the fill pass"},
 		{"id":"backend","type":"text","text":"# Backend\n\n**Tech**: Rust (`axum`, `async-graphql`, `tonic`)\n**Status**: Planned\n**Role**: The frontend's single entry point\n**API**: GraphQL\n**Starts**: refresh on open (Temporal client)","x":560,"y":-20,"width":400,"height":260},
 		{"id":"temporal","type":"text","text":"# Temporal Server\n\n**Version**: 1.32+\n**Databases**: `temporal`, `temporal_visibility`\n**Namespace**: `echora`\n**Keeps**: every run's history, episode timers, task queues with priority and fairness","x":-40,"y":760,"width":340,"height":240},
 		{"id":"47b807f4787734fa","type":"text","x":-40,"y":1030,"width":340,"height":110,"text":"# Seed files\n\nSeed release, cleaned seed, review cases and answers, load plan"},
