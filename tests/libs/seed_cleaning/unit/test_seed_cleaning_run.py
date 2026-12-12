@@ -377,6 +377,71 @@ def test_run_seed_cleaning_review_file_locked_by_other_process_raises(
         holder.wait()
 
 
+def _add_searched_pages(seed_document, store) -> None:
+    seed_document["data"].append(_seed_entry("Other", OTHER_MAL))
+    store.add_pages(
+        ProviderPage.read_canonical_record(
+            "https://animeschedule.net/anime/show", {"title": "Show"}, MAL
+        ),
+        ProviderPage.read_canonical_record(
+            "https://animeschedule.net/anime/other", {"title": "Other"}, OTHER_MAL
+        ),
+    )
+
+
+def _read_correction_page_keys(data_dir: Path) -> list[str]:
+    return [
+        correction["page_key"]
+        for correction in map(
+            json.loads,
+            (data_dir / "corrections.jsonl").read_text(encoding="utf-8").splitlines(),
+        )
+    ]
+
+
+def test_run_seed_cleaning_adds_searched_page_of_placed_entry_only(
+    seed_document, store, data_dir
+) -> None:
+    _add_searched_pages(seed_document, store)
+    run_result = _run(seed_document, store, data_dir)
+    assert (
+        run_result.case_names,
+        run_result.correction_counts["pages added"],
+        _read_correction_page_keys(data_dir),
+    ) == ((DOUBLED_CASE_NAME,), 1, ["animeschedule:anime:other"])
+
+
+def test_run_seed_cleaning_answered_case_releases_searched_page(
+    seed_document, store, data_dir
+) -> None:
+    _add_searched_pages(seed_document, store)
+    _run(seed_document, store, data_dir)
+    ReviewFile(data_dir / "review.jsonl").save_answers(
+        {DOUBLED_CASE_NAME: {"kitsu:anime:1": "work 1", "kitsu:anime:2": "dropped"}}
+    )
+    _run(seed_document, store, data_dir)
+    assert _read_correction_page_keys(data_dir) == [
+        "animeschedule:anime:show",
+        "kitsu:anime:1",
+        "kitsu:anime:2",
+        "animeschedule:anime:other",
+    ]
+
+
+def test_run_seed_cleaning_same_inputs_write_same_files(
+    seed_document, store, data_dir
+) -> None:
+    _add_searched_pages(seed_document, store)
+    _run(seed_document, store, data_dir)
+    first_files = [
+        (data_dir / name).read_bytes() for name in ("corrections.jsonl", "review.jsonl")
+    ]
+    _run(seed_document, store, data_dir)
+    assert [
+        (data_dir / name).read_bytes() for name in ("corrections.jsonl", "review.jsonl")
+    ] == first_files
+
+
 def test_read_seed_cleaning_run_result_no_run_yet_gives_none(data_dir) -> None:
     assert read_seed_cleaning_run_result(data_dir) is None
 

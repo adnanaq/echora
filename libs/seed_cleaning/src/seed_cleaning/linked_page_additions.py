@@ -25,12 +25,25 @@ Each item gives the rule, then the reason for it.
   downloaded seed on every run, so additions never chain.
 - Add neither page when answers add two whole pages of one provider to one
   entry. Both pages would make a doubled provider; a warning names the entry.
+
+Searched pages, such as AnimeSchedule's, are found by searching their provider
+with an entry's pages, since no seed release lists them. Each one is checked
+and added by the same rules as a linked page (``correct_searched_pages``), with
+these differences:
+
+- Check every entry, after both passes, as every correction leaves it. A
+  split-work answer then never has to place a searched page, and a merged work
+  that ends up with two searched pages of one provider goes to review.
+- Leave out an entry holding a page of an open doubled-provider or split-work
+  case of either pass, for the reason linked pages leave such entries out.
 """
 
 import logging
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import replace
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import fields, replace
+from functools import partial
+from itertools import chain
 from operator import itemgetter
 from typing import NamedTuple
 
@@ -52,6 +65,7 @@ from seed_cleaning.seed_corrections import (
 from work_matching import (
     FIRST_WORK,
     KnownWorkEntries,
+    KnownWorkEntriesFromSeed,
     LinkedPageAddition,
     LinkedPageDecision,
     LinkedPageOutcome,
@@ -66,11 +80,23 @@ from work_matching import (
     decide_linked_page,
     find_entry_episode_count,
     find_unheld_linked_page_keys,
+    find_unheld_searched_page_keys,
     is_mal_page,
     read_page_provider,
 )
 
 logger = logging.getLogger(__name__)
+
+# Finds the pages to check for one entry, from the entry's fetched pages and
+# the pages searched by them.
+type PageKeyFinder = Callable[
+    [WorkEntry, Sequence[ProviderPage], KnownWorkEntries], frozenset[str]
+]
+# Linked pages are kept only for providers whose pages are fetched, so each one
+# can be checked live.
+_find_fetched_linked_page_keys: PageKeyFinder = partial(
+    find_unheld_linked_page_keys, providers=FETCHED_PROVIDERS
+)
 
 
 class _PageAddition(NamedTuple):
@@ -124,14 +150,17 @@ def list_entries_with_placed_pages(
     Returns:
         Each seed entry once, corrected where the corrections change it: the
         given entries in their order, then the entries pages moved into. An
-        entry with an unanswered entry group case is left out, and so are
-        new entries.
+        entry holding a page of an unanswered entry group case is left out,
+        and so are new entries. Pages, not reference pages, tell the case's
+        entries, since a second-pass case names an entry by its reference page
+        after the first pass, which can differ from its seed entry's.
     """
-    unplaced_reference_pages = {
-        reference_page
+    unplaced_page_keys = {
+        page_key
         for review_case in group_corrections.review_cases
         if review_case.accepted_answer is None
-        for reference_page in review_case.entries
+        for case_entry in review_case.entries.values()
+        for page_key in case_entry.addresses_by_page_key
     }
     corrected_entries = {
         corrected_entry.seed_entry_reference_page: corrected_entry
@@ -148,8 +177,9 @@ def list_entries_with_placed_pages(
     } | corrected_entries
     return [
         placed_entry
-        for reference_page, placed_entry in placed_entries.items()
-        if reference_page not in unplaced_reference_pages
+        for placed_entry in placed_entries.values()
+        if placed_entry.entry is None
+        or unplaced_page_keys.isdisjoint(placed_entry.entry.addresses_by_page_key)
     ]
 
 
@@ -157,6 +187,7 @@ def find_linking_seed_entries(
     entries: Iterable[CorrectedEntry],
     store: ProviderPageStore,
     known_work_entries: KnownWorkEntries,
+    find_page_keys: PageKeyFinder = _find_fetched_linked_page_keys,
 ) -> dict[str, tuple[LinkingSeedEntry, ...]]:
     """Return the entries linking each page that no seed entry holds, by page key.
 
@@ -165,6 +196,9 @@ def find_linking_seed_entries(
             ``list_entries_with_placed_pages`` gives them.
         store: The fetched pages, whose links are read.
         known_work_entries: Every seed entry.
+        find_page_keys: Finds an entry's pages to check from the entry's
+            fetched and searched pages, either the pages its links name or its
+            searched pages.
 
     Returns:
         Each linked page's key, sorted, mapped to the entries linking it. A
@@ -181,9 +215,7 @@ def find_linking_seed_entries(
         ):
             continue
         entry_pages = store.get_entry_pages(entry)
-        linked_page_keys = find_unheld_linked_page_keys(
-            entry, entry_pages, known_work_entries, FETCHED_PROVIDERS
-        )
+        linked_page_keys = find_page_keys(entry, entry_pages, known_work_entries)
         entry_details = LinkingEntryDetails(
             entry, find_entry_episode_count(entry, entry_pages), linked_page_keys
         )
@@ -256,6 +288,69 @@ def correct_linked_pages(
             skipped_page_keys[LinkedPageReason.HELD_UNDER_OTHER_ADDRESS]
         ),
         conflicting_page_keys=conflicting_page_keys,
+    )
+
+
+def correct_searched_pages(
+    corrections: Sequence[SeedCorrection],
+    entry_group_cases: Sequence[ReviewCase],
+    known_work_entries: KnownWorkEntriesFromSeed,
+    store: ProviderPageStore,
+    review_file: ReviewFile,
+) -> LinkedPageCorrections:
+    """Decide each searched page on the entries every correction leaves, as a linked page.
+
+    Args:
+        corrections: Both passes' corrections, merged.
+        entry_group_cases: Both passes' doubled-provider and split-work cases,
+            with their kept answers; an entry holding a page of an open one is
+            left out.
+        known_work_entries: Every seed entry.
+        store: The fetched pages, holding the searched pages.
+        review_file: The review file, for the answers kept in it.
+
+    Returns:
+        The corrections adding searched pages, their review cases, and the
+        searched pages not added.
+    """
+    placed_entries = list_entries_with_placed_pages(
+        known_work_entries,
+        PlacementCorrections(tuple(corrections), tuple(entry_group_cases)),
+        known_work_entries,
+        store,
+    )
+    return correct_linked_pages(
+        find_linking_seed_entries(
+            placed_entries, store, known_work_entries, find_unheld_searched_page_keys
+        ),
+        store,
+        known_work_entries,
+        review_file,
+    )
+
+
+def combine_linked_page_corrections(
+    *linked_page_corrections: LinkedPageCorrections,
+) -> LinkedPageCorrections:
+    """Combine the outcomes of the linked-page and searched-page steps, for the run's report.
+
+    Args:
+        *linked_page_corrections: Each step's outcomes, in the order the run
+            makes them.
+
+    Returns:
+        Every field's items, each step's after the step before it.
+    """
+    return LinkedPageCorrections(
+        **{
+            field.name: tuple(
+                chain.from_iterable(
+                    getattr(step_corrections, field.name)
+                    for step_corrections in linked_page_corrections
+                )
+            )
+            for field in fields(LinkedPageCorrections)
+        }
     )
 
 

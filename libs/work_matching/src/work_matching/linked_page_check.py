@@ -27,6 +27,10 @@ Each item reads ``<check>: <outcome>. <reason for the check>``.
 
 Other rules:
 
+- A searched page, found by searching its provider with one of the entry's
+  pages (AnimeSchedule, searched by MAL id), runs through the same checks as a
+  page the entry links. A different type or year still goes to review, since a
+  person fixes a wrong match there.
 - Only anime pages are linked pages: a manga link names source material.
 - Episode counts and air dates never decide a match; they only stop an addition.
 
@@ -107,8 +111,34 @@ def find_unheld_linked_page_keys(
         for linked_page_key in page.linked_page_keys
         if read_page_provider(linked_page_key) in providers
         and read_page_kind(linked_page_key) == "anime"
-        and linked_page_key not in entry.addresses_by_page_key
-        and known_work_entries.find_by_page_key(linked_page_key) is None
+        and _is_unheld_page_key(linked_page_key, entry, known_work_entries)
+    )
+
+
+def find_unheld_searched_page_keys(
+    entry: WorkEntry,
+    pages: Iterable[ProviderPage],
+    known_work_entries: KnownWorkEntries,
+) -> frozenset[str]:
+    """Return the keys of searched pages that neither a known work nor the entry holds.
+
+    A searched page, such as AnimeSchedule's, is found by searching its
+    provider with one of the entry's pages, and is then checked as a page the
+    entry links.
+
+    Args:
+        entry: The work entry.
+        pages: The fetched details of the entry's pages and of pages searched
+            by them; only the searched pages are returned.
+        known_work_entries: The work entries already known.
+
+    Returns:
+        The page keys of the searched pages.
+    """
+    return frozenset(
+        page.key
+        for page in pages
+        if page.searched_by and _is_unheld_page_key(page.key, entry, known_work_entries)
     )
 
 
@@ -337,6 +367,25 @@ def _choose_single_entry_reason(
     ):
         return LinkedPageReason.EPISODE_COUNTS_DIFFER
     return LinkedPageReason.CHECKS_PASSED
+
+
+def _is_unheld_page_key(
+    page_key: str, entry: WorkEntry, known_work_entries: KnownWorkEntries
+) -> bool:
+    """Report whether neither the entry nor a known work holds the page.
+
+    Args:
+        page_key: The page key to look up.
+        entry: The work entry the page may join.
+        known_work_entries: The work entries already known.
+
+    Returns:
+        True when no entry holds the page.
+    """
+    return (
+        page_key not in entry.addresses_by_page_key
+        and known_work_entries.find_by_page_key(page_key) is None
+    )
 
 
 def _find_target_entry(

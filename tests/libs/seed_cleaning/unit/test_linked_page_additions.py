@@ -4,7 +4,9 @@ import logging
 import pytest
 from seed_cleaning.group_placement import correct_entry_groups
 from seed_cleaning.linked_page_additions import (
+    combine_linked_page_corrections,
     correct_linked_pages,
+    correct_searched_pages,
     find_entries_without_mal_page,
     find_linking_seed_entries,
     group_linked_pages_by_current_key,
@@ -16,6 +18,7 @@ from seed_cleaning.models import (
     EntryGroup,
     LinkedPageCorrections,
     LinkingSeedEntry,
+    PlacementCorrections,
     SeedCorrection,
 )
 from work_matching import (
@@ -452,3 +455,235 @@ def test_group_linked_pages_by_current_key_waiting_page_keys_sorted(
         {"mal:anime:9": [boxer], "mal:anime:10": [boxer]}, linked_page_groups_store
     )
     assert waiting_page_keys == ("mal:anime:10", "mal:anime:9")
+
+
+TOWER_MAL = "https://myanimelist.net/anime/101"
+TOWER_SCHEDULE = "https://animeschedule.net/anime/tower"
+TOWER_SPECIAL_ANILIST = "https://anilist.co/anime/202"
+TOWER_SPECIAL_SCHEDULE = "https://animeschedule.net/anime/tower-special"
+TOWER_SPECIAL_MOVE = SeedCorrection(
+    entry_reference_page="anilist:anime:202",
+    page_key="anilist:anime:202",
+    address=TOWER_SPECIAL_ANILIST,
+    placement_word="other work",
+    target_entry_reference_page="mal:anime:101",
+    reason="review answer",
+)
+
+
+def _searched_page(address: str, searched_by_address: str, **details) -> ProviderPage:
+    return ProviderPage.read_canonical_record(
+        address, {"title": "Tower", "type": "TV"} | details, searched_by_address
+    )
+
+
+@pytest.fixture
+def tower_works() -> KnownWorkEntriesFromSeed:
+    return KnownWorkEntriesFromSeed(
+        [
+            _seed_entry("Tower", "TV", TOWER_MAL),
+            _seed_entry("Tower Special", "TV", TOWER_SPECIAL_ANILIST),
+        ]
+    )
+
+
+def _review_reasons(linked_page_corrections: LinkedPageCorrections) -> list[tuple]:
+    return [
+        (review_case.case_name.split()[2], review_case.reasons)
+        for review_case in linked_page_corrections.review_cases
+    ]
+
+
+def test_correct_searched_pages_page_passing_checks_added_to_entry(
+    store, tower_works, review_file
+) -> None:
+    store.add_pages(_searched_page(TOWER_SCHEDULE, TOWER_MAL))
+    assert correct_searched_pages(
+        [], [], tower_works, store, review_file
+    ).corrections == (
+        SeedCorrection(
+            entry_reference_page="mal:anime:101",
+            page_key="animeschedule:anime:tower",
+            address=TOWER_SCHEDULE,
+            placement_word="work 1",
+            is_added_page=True,
+            reason="CHECKS_PASSED",
+        ),
+    )
+
+
+def test_correct_searched_pages_type_differs_sent_to_review(
+    store, tower_works, review_file
+) -> None:
+    store.add_pages(_searched_page(TOWER_SCHEDULE, TOWER_MAL, type="MOVIE"))
+    searched_page_corrections = correct_searched_pages(
+        [], [], tower_works, store, review_file
+    )
+    assert (
+        searched_page_corrections.corrections,
+        _review_reasons(searched_page_corrections),
+    ) == ((), [("animeschedule:anime:tower", ("DETAILS_DIFFER",))])
+
+
+def test_correct_searched_pages_page_found_by_two_entries_sent_to_review(
+    store, tower_works, review_file
+) -> None:
+    store.add_pages(
+        _searched_page(TOWER_SCHEDULE, TOWER_MAL),
+        _searched_page(TOWER_SCHEDULE, TOWER_SPECIAL_ANILIST),
+    )
+    assert _review_reasons(
+        correct_searched_pages([], [], tower_works, store, review_file)
+    ) == [("animeschedule:anime:tower", ("SEVERAL_ENTRIES",))]
+
+
+def test_correct_searched_pages_dead_page_counted_not_found(
+    store, tower_works, review_file
+) -> None:
+    store.add_pages(
+        ProviderPage.build_dead_page(TOWER_SCHEDULE, searched_by_address=TOWER_MAL)
+    )
+    searched_page_corrections = correct_searched_pages(
+        [], [], tower_works, store, review_file
+    )
+    assert (
+        searched_page_corrections.corrections,
+        searched_page_corrections.not_found_page_keys,
+    ) == ((), ("animeschedule:anime:tower",))
+
+
+def test_correct_searched_pages_page_follows_moved_page_into_entry(
+    store, tower_works, review_file
+) -> None:
+    store.add_pages(_searched_page(TOWER_SPECIAL_SCHEDULE, TOWER_SPECIAL_ANILIST))
+    [correction] = correct_searched_pages(
+        [TOWER_SPECIAL_MOVE], [], tower_works, store, review_file
+    ).corrections
+    assert (correction.entry_reference_page, correction.page_key) == (
+        "mal:anime:101",
+        "animeschedule:anime:tower-special",
+    )
+
+
+def test_correct_searched_pages_merged_work_with_two_pages_sent_to_review(
+    store, tower_works, review_file
+) -> None:
+    store.add_pages(
+        _searched_page(TOWER_SCHEDULE, TOWER_MAL),
+        _searched_page(TOWER_SPECIAL_SCHEDULE, TOWER_SPECIAL_ANILIST),
+    )
+    searched_page_corrections = correct_searched_pages(
+        [TOWER_SPECIAL_MOVE], [], tower_works, store, review_file
+    )
+    assert (
+        searched_page_corrections.corrections,
+        _review_reasons(searched_page_corrections),
+    ) == (
+        (),
+        [
+            ("animeschedule:anime:tower", ("SEVERAL_PAGES_OF_PROVIDER",)),
+            ("animeschedule:anime:tower-special", ("SEVERAL_PAGES_OF_PROVIDER",)),
+        ],
+    )
+
+
+def test_correct_searched_pages_new_entry_from_answer_left_out(
+    store, tower_works, review_file
+) -> None:
+    store.add_pages(_searched_page(TOWER_SPECIAL_SCHEDULE, TOWER_SPECIAL_ANILIST))
+    new_entry_move = TOWER_SPECIAL_MOVE.model_copy(
+        update={
+            "placement_word": "work 2",
+            "target_entry_reference_page": None,
+            "new_entry_key": "anilist:anime:202 work 2",
+        }
+    )
+    assert (
+        correct_searched_pages(
+            [new_entry_move], [], tower_works, store, review_file
+        ).corrections
+        == ()
+    )
+
+
+def test_correct_searched_pages_entry_with_open_case_left_out(
+    store, review_file
+) -> None:
+    works = KnownWorkEntriesFromSeed(
+        [
+            _seed_entry(
+                "Tower",
+                "TV",
+                TOWER_MAL,
+                "https://kitsu.app/anime/1",
+                "https://kitsu.app/anime/2",
+            )
+        ]
+    )
+    store.add_pages(_searched_page(TOWER_SCHEDULE, TOWER_MAL))
+    open_cases = correct_entry_groups(
+        [EntryGroup(tuple(works))], store, works, review_file
+    ).review_cases
+    searched_page_corrections = correct_searched_pages(
+        [], open_cases, works, store, review_file
+    )
+    assert (
+        searched_page_corrections.corrections,
+        searched_page_corrections.review_cases,
+    ) == ((), ())
+
+
+def test_list_entries_with_placed_pages_case_naming_entry_by_other_page_left_out(
+    store, review_file
+) -> None:
+    works = KnownWorkEntriesFromSeed(
+        [
+            _seed_entry(
+                "Show", "TV", "https://kitsu.app/anime/1", "https://kitsu.app/anime/2"
+            ),
+            BOXER_SEED_ENTRY,
+        ]
+    )
+    doubled_corrections = correct_entry_groups(
+        [EntryGroup((next(iter(works)),))], store, works, review_file
+    )
+    [open_case] = doubled_corrections.review_cases
+    renamed_case = open_case.model_copy(
+        update={"entries": {"kitsu:anime:2": next(iter(open_case.entries.values()))}}
+    )
+    placed_entries = list_entries_with_placed_pages(
+        list(works),
+        PlacementCorrections(doubled_corrections.corrections, (renamed_case,)),
+        works,
+        store,
+    )
+    assert [placed.seed_entry_reference_page for placed in placed_entries] == [
+        "anilist:anime:163794"
+    ]
+
+
+def test_combine_linked_page_corrections_items_kept_in_step_order() -> None:
+    linked_page_step = LinkedPageCorrections(
+        corrections=(),
+        review_cases=(),
+        waiting_page_keys=("mal:anime:9",),
+        not_found_page_keys=("mal:anime:8",),
+        conflicting_page_keys=("kitsu:anime:7",),
+    )
+    searched_page_step = LinkedPageCorrections(
+        corrections=(TOWER_SPECIAL_MOVE,),
+        review_cases=(),
+        waiting_page_keys=(),
+        not_found_page_keys=("animeschedule:anime:tower",),
+        held_page_keys=("animeschedule:anime:tower-special",),
+    )
+    assert combine_linked_page_corrections(
+        linked_page_step, searched_page_step
+    ) == LinkedPageCorrections(
+        corrections=(TOWER_SPECIAL_MOVE,),
+        review_cases=(),
+        waiting_page_keys=("mal:anime:9",),
+        not_found_page_keys=("mal:anime:8", "animeschedule:anime:tower"),
+        held_page_keys=("animeschedule:anime:tower-special",),
+        conflicting_page_keys=("kitsu:anime:7",),
+    )

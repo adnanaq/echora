@@ -8,6 +8,7 @@ from work_matching.linked_page_check import (
     decide_linked_page,
     find_entry_episode_count,
     find_unheld_linked_page_keys,
+    find_unheld_searched_page_keys,
     read_linked_page_answer,
     suggest_linked_page_answer,
 )
@@ -267,6 +268,85 @@ def test_find_unheld_linked_page_keys_link_to_entry_own_page_left_out(
             entry, [BOXER_ANILIST_PAGE], known_work_entries, LINKED_PROVIDERS
         )
         == frozenset()
+    )
+
+
+BOXER_ANIMESCHEDULE_PAGE = ProviderPage(
+    key="animeschedule:anime:the-boxer",
+    address="https://animeschedule.net/anime/the-boxer",
+    titles=("The Boxer",),
+    type="TV",
+    linked_page_keys=("anilist:anime:163794", "mal:anime:65144"),
+    searched_by=("anilist:anime:163794",),
+)
+
+
+def test_find_unheld_searched_page_keys_searched_page_returned_without_entry_links(
+    known_work_entries,
+) -> None:
+    assert find_unheld_searched_page_keys(
+        _build_entry(BOXER_SEED_ENTRY),
+        [BOXER_ANILIST_PAGE, BOXER_ANIMESCHEDULE_PAGE],
+        known_work_entries,
+    ) == frozenset({"animeschedule:anime:the-boxer"})
+
+
+def test_find_unheld_searched_page_keys_page_held_by_entry_left_out(
+    known_work_entries,
+) -> None:
+    entry = WorkEntry.read_seed_entry(
+        {
+            **BOXER_SEED_ENTRY,
+            "sources": [
+                *BOXER_SEED_ENTRY["sources"],
+                BOXER_ANIMESCHEDULE_PAGE.address,
+            ],
+        }
+    )
+    assert (
+        find_unheld_searched_page_keys(
+            entry, [BOXER_ANIMESCHEDULE_PAGE], known_work_entries
+        )
+        == frozenset()
+    )
+
+
+def test_find_unheld_searched_page_keys_page_held_by_seed_entry_left_out() -> None:
+    holding_seed_entry = {
+        **YAMATO_SEED_ENTRY,
+        "sources": [BOXER_ANIMESCHEDULE_PAGE.address],
+    }
+    assert (
+        find_unheld_searched_page_keys(
+            _build_entry(BOXER_SEED_ENTRY),
+            [BOXER_ANIMESCHEDULE_PAGE],
+            KnownWorkEntriesFromSeed([BOXER_SEED_ENTRY, holding_seed_entry]),
+        )
+        == frozenset()
+    )
+
+
+def test_decide_linked_page_searched_page_type_differs_reviewed() -> None:
+    decision = _decide_page(
+        BOXER_ANIMESCHEDULE_PAGE.model_copy(update={"type": "ONA"}),
+        _build_entry(BOXER_SEED_ENTRY),
+        entry_episode_count=None,
+    )
+    assert (decision.outcome, decision.reason) == (
+        LinkedPageOutcome.REVIEW,
+        LinkedPageReason.DETAILS_DIFFER,
+    )
+
+
+def test_decide_linked_page_searched_page_episode_counts_differ_reviewed() -> None:
+    decision = _decide_page(
+        BOXER_ANIMESCHEDULE_PAGE.model_copy(update={"episode_count": 24}),
+        _build_entry(BOXER_SEED_ENTRY),
+        entry_episode_count=12,
+    )
+    assert (decision.outcome, decision.reason) == (
+        LinkedPageOutcome.REVIEW,
+        LinkedPageReason.EPISODE_COUNTS_DIFFER,
     )
 
 
