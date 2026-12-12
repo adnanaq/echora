@@ -244,6 +244,45 @@ def test_build_corrected_entries_renamed_page_moving_joins_under_current_key_onl
     ] == [["mal:anime:1"], destination_page_keys]
 
 
+def test_build_corrected_entries_renamed_page_answered_as_moving_partial_source_keeps_current_key_only(
+    store, review_file
+) -> None:
+    works = KnownWorkEntriesFromSeed(
+        [_build_seed_entry("Show", MAL, KITSU_ONE, KITSU_TWO, NEW_PLANET, OLD_PLANET)]
+    )
+    store.add_pages(
+        _build_page(KITSU_ONE, MAL),
+        _build_page(KITSU_TWO, MAL),
+        _build_page(NEW_PLANET),
+        _build_page(OLD_PLANET, sources=[OLD_PLANET, NEW_PLANET]),
+    )
+    entry = next(iter(works))
+    [review_case] = _correct_entry(entry, store, works, review_file).review_cases
+    review_file.write_cases([review_case])
+    review_file.save_answers(
+        {
+            review_case.case_name: {
+                "mal:anime:1": "work 1",
+                "kitsu:anime:1": "work 1",
+                "kitsu:anime:2": "work 2",
+                "anime_planet:anime:new-name": "work 2, partial in work 1",
+            }
+        }
+    )
+    corrections = _correct_entry(entry, store, works, review_file).corrections
+    assert [
+        (
+            list(corrected_entry.entry.addresses_by_page_key),
+            list(corrected_entry.entry.partial_addresses_by_page_key),
+        )
+        for corrected_entry in build_corrected_entries(corrections, works, store)
+        if corrected_entry.entry is not None
+    ] == [
+        (["mal:anime:1", "kitsu:anime:1"], ["anime_planet:anime:new-name"]),
+        (["kitsu:anime:2", "anime_planet:anime:new-name"], []),
+    ]
+
+
 @pytest.mark.parametrize(
     ("placement_word", "page_drop_fields"),
     [
