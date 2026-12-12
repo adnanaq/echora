@@ -1,12 +1,16 @@
+import json
+
 import pytest
 from work_matching.models import (
     DoubledProviderDecision,
     DoubledProviderOutcome,
     DoubledProviderReviewReason,
     LinkedPageReason,
+    WorkPageKeys,
     read_member_by_name,
     write_member_name,
 )
+from work_matching.work_entry import WorkEntry
 
 
 @pytest.mark.parametrize(
@@ -109,3 +113,31 @@ def test_read_member_by_name_stored_enum_names_unchanged(
     stored_enum, member_names
 ) -> None:
     assert [member.name for member in stored_enum] == member_names
+
+
+def test_work_page_keys_from_work_entry_keeps_page_keys_in_entry_order() -> None:
+    entry = WorkEntry(
+        title="Show",
+        type="TV",
+        addresses_by_page_key={
+            "mal:anime:1": "https://myanimelist.net/anime/1",
+            "anilist:anime:1": "https://anilist.co/anime/1",
+        },
+        partial_addresses_by_page_key={"kitsu:anime:1": "https://kitsu.app/anime/1"},
+    )
+    assert WorkPageKeys.from_work_entry(entry) == WorkPageKeys(
+        source_pages=("mal:anime:1", "anilist:anime:1"),
+        partial_source_pages=("kitsu:anime:1",),
+    )
+
+
+def test_work_page_keys_without_partial_sources_dumps_empty_list() -> None:
+    entry = WorkEntry(
+        title="Show",
+        type="TV",
+        addresses_by_page_key={"mal:anime:1": "https://myanimelist.net/anime/1"},
+    )
+    assert json.loads(WorkPageKeys.from_work_entry(entry).model_dump_json()) == {
+        "source_pages": ["mal:anime:1"],
+        "partial_source_pages": [],
+    }

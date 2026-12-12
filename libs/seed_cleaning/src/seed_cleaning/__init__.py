@@ -27,6 +27,7 @@ from seed_cleaning.cleaning_report import (
 )
 from seed_cleaning.group_placement import correct_entry_groups
 from seed_cleaning.models import (
+    CLEANED_SEED_FILE_NAME,
     CORRECTIONS_FILE_NAME,
     ENTRIES_TO_CHECK_FILE_NAME,
     REVIEW_FILE_NAME,
@@ -137,6 +138,7 @@ __all__ = [
     "run_seed_cleaning",
     "ANSWER_REASON_SENTENCE",
     "CORRECTION_COUNT_NAMES",
+    "CLEANED_SEED_FILE_NAME",
     "CORRECTIONS_FILE_NAME",
     "ENTRIES_TO_CHECK_FILE_NAME",
     "build_entries_to_check_document",

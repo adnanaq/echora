@@ -21,6 +21,7 @@ from enrichment.sources.anidb.anidb_helper import AniDBHelper
 from enrichment.sources.animeschedule.animeschedule_helper import require_app_token
 from http_cache import HTTPCacheManager
 from seed_cleaning import (
+    REVIEW_FILE_NAME,
     NotListedSearchFile,
     fetch_seed_and_linked_pages,
     read_seed_release_name,
@@ -44,7 +45,6 @@ from work_matching.review_case_messages import convert_case_to_message
 logger = logging.getLogger(__name__)
 
 _EXIT_CODE_FILE_NAME = "review_run.exit_code"
-_REVIEW_FILE_NAME = "review.jsonl"
 _PROVIDER_PAGES_FILE_NAME = "provider_pages.jsonl"
 _NOT_LISTED_SEARCHES_FILE_NAME = "not_listed_searches.jsonl"
 _JUDGE_TIMEOUT_SECONDS = 600.0
@@ -293,7 +293,7 @@ class SeedCleaningRunner:
         active_task = self._active_tasks.get(data_dir)
         if active_task is not None and not active_task.done():
             return True
-        return is_review_file_locked(data_dir / _REVIEW_FILE_NAME)
+        return is_review_file_locked(data_dir / REVIEW_FILE_NAME)
 
     def _acquire_bulk_fetch_pacing(self) -> None:
         pacer = self._cache.network_request_pacer
@@ -360,7 +360,7 @@ def _load_seed_inputs(
 
 
 def _load_open_review_cases(data_dir: Path) -> list[ReviewCase]:
-    review_path = data_dir / _REVIEW_FILE_NAME
+    review_path = data_dir / REVIEW_FILE_NAME
     if not review_path.exists():
         return []
     return [

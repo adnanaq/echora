@@ -12,12 +12,14 @@ Each model group reads ``<group>: <purpose>``:
   Decisions and validated answers for linked pages not held by any known work.
 - ``PreviousAnswer``: An answered case's answer carried over to the replacement
   case after a seed release adds pages.
+- ``WorkPageKeys``: A work's source and partial-source page keys, as the load
+  reads them.
 """
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum, StrEnum
-from typing import Annotated
+from typing import Annotated, Self
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, JsonValue, PlainSerializer
 from work_matching.errors import UnknownMemberNameError
@@ -345,3 +347,34 @@ class PreviousAnswer(BaseModel):
     answer: JsonValue
     added_page_keys: tuple[str, ...] = ()
     is_applied: bool
+
+
+class WorkPageKeys(BaseModel):
+    """Hold one work's source and partial-source page keys, as the load reads them.
+
+    Seed cleaning writes one per line of ``cleaned_seed.jsonl``, and discovery
+    feeds the same load. The field names match ``NewAnime`` in the PostgreSQL
+    Service contract, since the load turns each into one.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    # The work's source page keys, in the order its entry lists them.
+    source_pages: tuple[str, ...]
+    # The work's partial-source page keys, in the order its entry lists them.
+    partial_source_pages: tuple[str, ...] = ()
+
+    @classmethod
+    def from_work_entry(cls, entry: WorkEntry) -> Self:
+        """Read a work's source and partial-source page keys from its entry.
+
+        Args:
+            entry: The work entry.
+
+        Returns:
+            The entry's page keys.
+        """
+        return cls(
+            source_pages=tuple(entry.addresses_by_page_key),
+            partial_source_pages=tuple(entry.partial_addresses_by_page_key),
+        )

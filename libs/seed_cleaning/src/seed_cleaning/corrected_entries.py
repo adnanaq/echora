@@ -6,8 +6,9 @@ module rebuilds each entry the corrections touch:
 - Moves: a page placed in ``other work`` joins the seed entry its sure move
   names (``UnrelatedPage.move_target_entry``); otherwise it starts a new entry.
   Pages a review answer puts in the same ``work N`` form one new entry.
-- Renamed pages: an old address is dropped, because the entry also lists the
-  page under its current address.
+- Renamed pages: an old address is dropped, because the group also lists the
+  page under its current address. The old address joins no other entry, not
+  even when the page moves: the current address's correction places the page.
 - Added pages: a page the corrections add joins the entry they add it to,
   unless its correction also moves it; then it joins only the entry it moves
   to, as a page the seed lists would.
@@ -248,6 +249,9 @@ def _find_most_trusted_reference_page(corrections: Iterable[SeedCorrection]) -> 
 def _group_corrections(corrections: Iterable[SeedCorrection]) -> _GroupedCorrections:
     """Group the corrections by the entry each one changes or creates.
 
+    A renamed page's correction is grouped only under the entry listing it,
+    which it leaves; it joins no entry, as the module docstring explains.
+
     Args:
         corrections: The seed corrections to group.
 
@@ -268,6 +272,11 @@ def _group_corrections(corrections: Iterable[SeedCorrection]) -> _GroupedCorrect
         str, list[SeedCorrection]
     ] = defaultdict(list)
     for correction in corrections:
+        corrections_by_reference_page[correction.entry_reference_page].append(
+            correction
+        )
+        if correction.renamed_to:
+            continue
         for reference_page in correction.partial_entry_reference_pages:
             partial_source_corrections_by_reference_page[reference_page].append(
                 correction
@@ -276,9 +285,6 @@ def _group_corrections(corrections: Iterable[SeedCorrection]) -> _GroupedCorrect
             partial_source_corrections_by_new_entry_key[new_entry_key].append(
                 correction
             )
-        corrections_by_reference_page[correction.entry_reference_page].append(
-            correction
-        )
         if correction.target_entry_reference_page:
             moved_in_corrections_by_reference_page[
                 correction.target_entry_reference_page

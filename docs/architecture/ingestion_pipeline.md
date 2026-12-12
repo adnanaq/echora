@@ -21,7 +21,7 @@ related:
 
 Ingestion fills the catalogue from a seed release, the offline anime database. It has four steps:
 
-1. **Clean the seed.** Seed cleaning decides which provider pages make up each work, and sends what the rules cannot settle to review. (ECHO-92)
+1. **Clean the seed.** Seed cleaning decides which provider pages make up each work, and sends what the rules cannot settle to review. (~~ECHO-92~~)
 2. **Load the works.** A Temporal workflow turns the cleaned seed into works and page links in PostgreSQL. (ECHO-120)
 3. **Enrich each new work.**
    - The same `RefreshAnimeWorkflow` that keeps works current fetches every page of a new work, merges it and saves it. (~~ECHO-111~~)
@@ -35,11 +35,11 @@ Seed cleaning is temporary. Once discovery finds new works and pages directly fr
 ```mermaid
 flowchart TD
     seed["Seed release"]
-    cleaning["1. clean_seed.py
+    cleaning["1. Seed cleaning (StartSeedCleaning)
     fetch pages, place entry groups, add linked pages"]
     review["Review page
     answers to review cases"]
-    cleaned["Cleaned seed
+    cleaned["cleaned_seed.jsonl
     release plus corrections"]
     seedwf["2. LoadSeedReleaseWorkflow
     create works, relink moved pages"]
@@ -80,7 +80,7 @@ flowchart TD
 
 ## 1. Clean the Seed
 
-`scripts/clean_seed.py` runs `libs/seed_cleaning` on a downloaded seed release. It fetches every page of the release, and every page those pages link that no entry holds, then applies the `libs/work_matching` rules:
+`EnrichmentService/StartSeedCleaning` runs `libs/seed_cleaning` on a downloaded seed release. It fetches every page of the release, and every page those pages link that no entry holds, then applies the `libs/work_matching` rules:
 
 - **Doubled providers.** An entry listing two pages of one provider is split into the works those pages belong to.
 - **Split works.** Entries that may be one work told apart by a provider are grouped, and each page is placed in a work or as a partial source.
@@ -89,7 +89,7 @@ flowchart TD
 
 What the rules cannot settle becomes a review case, answered on the review page. Answers are kept across runs and seed releases. The result is a list of seed corrections, and the cleaned seed is the release with those corrections applied. The release itself is never edited.
 
-The run ends by writing the cleaned seed to `cleaned_seed.jsonl` in its data folder, one line per work: its source page keys and its partial-source page keys. That file is what the load step reads. (ECHO-92)
+The run ends by writing the cleaned seed to `cleaned_seed.jsonl` in its data folder, one line per work with its source page keys and its partial-source page keys (`work_matching.WorkPageKeys`). Entries keep the seed's order, an entry left without pages is dropped, and new entries come last. That file is what the load step reads, and discovery feeds the load works of the same shape. (~~ECHO-92~~)
 
 The details of each step are in the `libs/seed_cleaning` and `libs/work_matching` READMEs.
 
@@ -97,7 +97,7 @@ The details of each step are in the `libs/seed_cleaning` and `libs/work_matching
 
 ## 2. Load the Works
 
-A `LoadSeedReleaseWorkflow`, with the workflow ID `seed-release`, loads one cleaned seed file. Its conflict policy is `FAIL`, so a second load is refused while one runs. The workflow receives only the file's path and its hash, never its contents, since a seed of tens of thousands of works is far beyond Temporal's 2 MB payload limit. Every activity that reads the file checks the hash and refuses a file that changed during the load. The worker and `clean_seed.py` share the folder it sits in. (ECHO-120)
+A `LoadSeedReleaseWorkflow`, with the workflow ID `seed-release`, loads one cleaned seed file. Its conflict policy is `FAIL`, so a second load is refused while one runs. The workflow receives only the file's path and its hash, never its contents, since a seed of tens of thousands of works is far beyond Temporal's 2 MB payload limit. Every activity that reads the file checks the hash and refuses a file that changed during the load. The worker and seed cleaning share the folder it sits in. (ECHO-120)
 
 **A release only adds and moves.**
 
@@ -184,7 +184,6 @@ A full seed load starts tens of thousands of these workflows. They share the pro
 
 What exists today, and what the plan above still needs:
 
-- **The cleaned seed is built only in memory, and only after the first pass.** `build_corrected_seed` in `libs/seed_cleaning` applies the first pass's corrections so the second pass can group split works. A cleaned seed with every correction applied, written to `cleaned_seed.jsonl`, is still to be added. (ECHO-92)
 - **Enrichment reads the raw seed.** `scripts/run_enrichment.py` reads `assets/seed_data/anime-offline-database.json` directly, one entry at a time, and writes per-agent folders under `temp/`. The script is removed once the new methods replace it. (ECHO-123)
   - ~~The merge (`merge_provider_records`) has no command-line entry point, derives the work's ID from its source URLs, reads `sources` from the offline database entry and merges provider synopses. All three change when `MergeAnime` is built. (ECHO-105)~~
 - **Pages are fetched twice.** Seed cleaning fetches pages for their details (titles, type, links, episode counts) and keeps them in `data/seed_cleaning/provider_pages.jsonl`. Enrichment fetches the same pages again for their full responses. The shared HTTP cache serves the second fetch while its entries last, and the planned `StorePage` makes PostgreSQL the one page store. (~~ECHO-97~~) (~~ECHO-111~~)

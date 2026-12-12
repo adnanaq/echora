@@ -1,4 +1,8 @@
-"""Build the corrected seed holding every work entry as the first pass leaves it.
+"""Build the corrected seed for the second pass, and write the cleaned seed.
+
+The cleaned seed, ``cleaned_seed.jsonl``, is every work entry as all of the
+run's corrections leave it, one work per line with its source and
+partial-source page keys (``write_cleaned_seed``). The seed load reads it.
 
 Split works are looked for in a second pass, over the entries the first pass
 leaves (doubled providers resolved, linked pages added), so a page moved or
@@ -20,15 +24,23 @@ entries left without pages are dropped, and new entries come last.
 """
 
 from collections.abc import Iterable
+from pathlib import Path
 
 from seed_cleaning.corrected_entries import build_corrected_entries
 from seed_cleaning.models import (
+    CorrectedEntry,
     CorrectedSeed,
     EntryIdentity,
     PageOrigin,
     SeedCorrection,
 )
-from work_matching import KnownWorkEntriesFromSeed, ProviderPageStore, WorkEntry
+from work_matching import (
+    KnownWorkEntriesFromSeed,
+    ProviderPageStore,
+    WorkEntry,
+    WorkPageKeys,
+    replace_file_lines,
+)
 
 
 class UnknownPageOriginError(LookupError):
@@ -63,23 +75,9 @@ def build_corrected_seed(
         The corrected seed, in the order the module docstring gives.
     """
     corrections = list(corrections)
-    corrected_entries = build_corrected_entries(corrections, known_work_entries, store)
-    corrected_entry_by_seed_reference_page = {
-        corrected_entry.seed_entry_reference_page: corrected_entry.entry
-        for corrected_entry in corrected_entries
-        if corrected_entry.seed_entry_reference_page is not None
-    }
-    identified_entries: list[tuple[WorkEntry, EntryIdentity]] = []
-    for seed_entry in known_work_entries:
-        reference_page = seed_entry.reference_page_key
-        entry = corrected_entry_by_seed_reference_page.get(reference_page, seed_entry)
-        if entry is not None:
-            identified_entries.append((entry, EntryIdentity(reference_page, None)))
-    identified_entries.extend(
-        (corrected_entry.entry, EntryIdentity(None, corrected_entry.new_entry_key))
-        for corrected_entry in corrected_entries
-        if corrected_entry.seed_entry_reference_page is None
-        and corrected_entry.entry is not None
+    identified_entries = list_identified_entries(
+        build_corrected_entries(corrections, known_work_entries, store),
+        known_work_entries,
     )
     joining_corrections = _index_joining_corrections(corrections)
     return CorrectedSeed(
@@ -94,6 +92,73 @@ def build_corrected_seed(
             for entry, identity in identified_entries
             for page_key, address in entry.addresses_by_page_key.items()
         },
+    )
+
+
+def list_identified_entries(
+    corrected_entries: Iterable[CorrectedEntry],
+    known_work_entries: KnownWorkEntriesFromSeed,
+) -> list[tuple[WorkEntry, EntryIdentity]]:
+    """List every work entry the corrected entries leave, with its identity.
+
+    Args:
+        corrected_entries: The entries some corrections change or create.
+        known_work_entries: Every seed entry.
+
+    Returns:
+        Each entry with its identity, in the order the module docstring gives.
+    """
+    corrected_entry_by_seed_reference_page: dict[str, WorkEntry | None] = {}
+    identified_new_entries: list[tuple[WorkEntry, EntryIdentity]] = []
+    for corrected_entry in corrected_entries:
+        if corrected_entry.seed_entry_reference_page is not None:
+            corrected_entry_by_seed_reference_page[
+                corrected_entry.seed_entry_reference_page
+            ] = corrected_entry.entry
+        elif corrected_entry.entry is not None:
+            identified_new_entries.append(
+                (
+                    corrected_entry.entry,
+                    EntryIdentity(None, corrected_entry.new_entry_key),
+                )
+            )
+    identified_seed_entries = [
+        (entry, EntryIdentity(seed_entry.reference_page_key, None))
+        for seed_entry in known_work_entries
+        if (
+            entry := corrected_entry_by_seed_reference_page.get(
+                seed_entry.reference_page_key, seed_entry
+            )
+        )
+        is not None
+    ]
+    return identified_seed_entries + identified_new_entries
+
+
+def write_cleaned_seed(
+    path: str | Path,
+    corrected_entries: Iterable[CorrectedEntry],
+    known_work_entries: KnownWorkEntriesFromSeed,
+) -> None:
+    """Write the cleaned seed in place of its file, one work per line.
+
+    The downloaded release is only read: the cleaned seed is the release with
+    every correction applied, written to a file of its own.
+
+    Args:
+        path: The cleaned seed JSON Lines file path.
+        corrected_entries: The entries every correction of the run changes or
+            creates.
+        known_work_entries: Every seed entry.
+    """
+    replace_file_lines(
+        path,
+        (
+            WorkPageKeys.from_work_entry(entry).model_dump_json() + "\n"
+            for entry, _ in list_identified_entries(
+                corrected_entries, known_work_entries
+            )
+        ),
     )
 
 

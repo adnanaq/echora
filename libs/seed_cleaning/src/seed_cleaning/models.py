@@ -349,6 +349,7 @@ class SeedCleaningRunResult(BaseModel):
     original_answers: dict[str, JsonValue]
 
 
+CLEANED_SEED_FILE_NAME = "cleaned_seed.jsonl"
 CORRECTIONS_FILE_NAME = "corrections.jsonl"
 ENTRIES_TO_CHECK_FILE_NAME = "entries_to_check.json"
 REVIEW_FILE_NAME = "review.jsonl"
