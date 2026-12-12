@@ -66,6 +66,7 @@ from work_matching.models import (
     PlacementRule,
     PreviousAnswer,
     UnrelatedPage,
+    WorkPageKeys,
 )
 from work_matching.named_entries import (
     MAX_TARGET_ENTRY_SUGGESTIONS,
@@ -172,6 +173,7 @@ __all__ = [
     "UnknownMemberNameError",
     "UnrelatedPage",
     "WorkEntry",
+    "WorkPageKeys",
     "WorkMatchingError",
     "build_page_address",
     "check_answer_placements",

@@ -1,7 +1,11 @@
+import json
+
 import pytest
+from seed_cleaning.corrected_entries import build_corrected_entries
 from seed_cleaning.corrected_seed import (
     build_corrected_seed,
     translate_corrected_seed_corrections,
+    write_cleaned_seed,
 )
 from seed_cleaning.models import EntryIdentity, PageOrigin, SeedCorrection
 from work_matching import KnownWorkEntriesFromSeed, ProviderPageStore
@@ -174,3 +178,189 @@ def test_translate_corrected_seed_corrections_rewrites_origins_and_destinations(
         staying_in_seed_entry.target_entry_reference_page,
         staying_in_seed_entry.new_entry_key,
     ) == ("mal:anime:9", True, None, None)
+
+
+def _write_and_read_cleaned_seed(
+    tmp_path, corrections, known_work_entries, store
+) -> list[tuple[list[str], list[str]]]:
+    cleaned_seed_path = tmp_path / "cleaned_seed.jsonl"
+    write_cleaned_seed(
+        cleaned_seed_path,
+        build_corrected_entries(corrections, known_work_entries, store),
+        known_work_entries,
+    )
+    return [
+        (work["source_pages"], work["partial_source_pages"])
+        for work in map(
+            json.loads, cleaned_seed_path.read_text(encoding="utf-8").splitlines()
+        )
+    ]
+
+
+def test_write_cleaned_seed_without_corrections_writes_seed_entries_in_order(
+    tmp_path, known_work_entries, store
+) -> None:
+    assert _write_and_read_cleaned_seed(tmp_path, [], known_work_entries, store) == [
+        (["ann:anime:24629"], []),
+        (["mal:anime:43735", "kitsu:anime:44979"], []),
+        (["mal:anime:9"], []),
+    ]
+
+
+def test_write_cleaned_seed_drops_emptied_entry_and_appends_new_entry(
+    tmp_path, known_work_entries, store
+) -> None:
+    corrections = [
+        _build_correction(
+            entry_reference_page="ann:anime:24629",
+            page_key="ann:anime:24629",
+            address=CUE_ANN,
+            target_entry_reference_page="mal:anime:43735",
+        ),
+        _build_correction(
+            entry_reference_page="mal:anime:43735",
+            page_key="kitsu:anime:44979",
+            address=CUE_KITSU,
+            placement_word="work 2",
+            new_entry_key="mal:anime:43735 work 2",
+        ),
+    ]
+    assert _write_and_read_cleaned_seed(
+        tmp_path, corrections, known_work_entries, store
+    ) == [
+        (["mal:anime:43735", "ann:anime:24629"], []),
+        (["mal:anime:9"], []),
+        (["kitsu:anime:44979"], []),
+    ]
+
+
+def test_write_cleaned_seed_lists_partial_sources_apart_from_sources(
+    tmp_path, known_work_entries, store
+) -> None:
+    corrections = [
+        _build_correction(
+            entry_reference_page="mal:anime:43735",
+            page_key="kitsu:anime:44979",
+            address=CUE_KITSU,
+            partial_entry_reference_pages=("mal:anime:9",),
+        )
+    ]
+    assert _write_and_read_cleaned_seed(
+        tmp_path, corrections, known_work_entries, store
+    ) == [
+        (["ann:anime:24629"], []),
+        (["mal:anime:43735", "kitsu:anime:44979"], []),
+        (["mal:anime:9"], ["kitsu:anime:44979"]),
+    ]
+
+
+def test_write_cleaned_seed_empty_seed_replaces_previous_file_with_empty_file(
+    tmp_path, store
+) -> None:
+    cleaned_seed_path = tmp_path / "cleaned_seed.jsonl"
+    cleaned_seed_path.write_text(
+        '{"source_pages": ["mal:anime:1"]}\n', encoding="utf-8"
+    )
+    write_cleaned_seed(cleaned_seed_path, [], KnownWorkEntriesFromSeed([]))
+    assert cleaned_seed_path.read_text(encoding="utf-8") == ""
+
+
+@pytest.mark.parametrize(
+    "page_drop_fields",
+    [
+        {"placement_word": None, "is_dead_page": True, "reason": "dead page"},
+        {"placement_word": "dropped", "is_dropped_page": True},
+    ],
+)
+def test_write_cleaned_seed_dead_or_dropped_page_left_out(
+    tmp_path, known_work_entries, store, page_drop_fields
+) -> None:
+    corrections = [
+        _build_correction(
+            entry_reference_page="mal:anime:43735",
+            page_key="kitsu:anime:44979",
+            address=CUE_KITSU,
+            **page_drop_fields,
+        )
+    ]
+    assert _write_and_read_cleaned_seed(
+        tmp_path, corrections, known_work_entries, store
+    )[1] == (["mal:anime:43735"], [])
+
+
+def test_write_cleaned_seed_renamed_page_written_under_current_key_only(
+    tmp_path, store
+) -> None:
+    old_planet = "https://anime-planet.com/anime/old-name"
+    new_planet = "https://anime-planet.com/anime/new-name"
+    known_work_entries = KnownWorkEntriesFromSeed(
+        [_build_seed_entry("Show", OTHER_MAL, new_planet, old_planet)]
+    )
+    corrections = [
+        _build_correction(
+            entry_reference_page="mal:anime:9",
+            page_key="anime_planet:anime:old-name",
+            address=old_planet,
+            renamed_to="anime_planet:anime:new-name",
+        )
+    ]
+    assert _write_and_read_cleaned_seed(
+        tmp_path, corrections, known_work_entries, store
+    ) == [(["mal:anime:9", "anime_planet:anime:new-name"], [])]
+
+
+@pytest.mark.parametrize(
+    ("addition_fields", "cleaned_seed_line"),
+    [
+        ({}, (["mal:anime:9", "anilist:anime:9"], [])),
+        (
+            {"placement_word": None, "partial_entry_reference_pages": ("mal:anime:9",)},
+            (["mal:anime:9"], ["anilist:anime:9"]),
+        ),
+    ],
+)
+def test_write_cleaned_seed_added_page_written_as_source_or_partial_source(
+    tmp_path, known_work_entries, store, addition_fields, cleaned_seed_line
+) -> None:
+    corrections = [
+        _build_correction(
+            entry_reference_page="mal:anime:9",
+            page_key="anilist:anime:9",
+            address=ADDED_ANILIST,
+            is_added_page=True,
+            **addition_fields,
+        )
+    ]
+    assert (
+        _write_and_read_cleaned_seed(tmp_path, corrections, known_work_entries, store)[
+            2
+        ]
+        == cleaned_seed_line
+    )
+
+
+def test_write_cleaned_seed_partial_source_of_new_entry_listed_on_new_entry(
+    tmp_path, known_work_entries, store
+) -> None:
+    corrections = [
+        _build_correction(
+            entry_reference_page="mal:anime:43735",
+            page_key="mal:anime:43735",
+            address=CUE_MAL,
+            partial_new_entry_keys=("mal:anime:43735 work 2",),
+        ),
+        _build_correction(
+            entry_reference_page="mal:anime:43735",
+            page_key="kitsu:anime:44979",
+            address=CUE_KITSU,
+            placement_word="work 2",
+            new_entry_key="mal:anime:43735 work 2",
+        ),
+    ]
+    assert _write_and_read_cleaned_seed(
+        tmp_path, corrections, known_work_entries, store
+    )[1:] == [
+        (["mal:anime:43735"], []),
+        (["mal:anime:9"], []),
+        (["kitsu:anime:44979"], ["mal:anime:43735"]),
+    ]

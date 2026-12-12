@@ -1,3 +1,4 @@
+import copy
 import json
 import subprocess
 import sys
@@ -313,6 +314,7 @@ def test_run_seed_cleaning_dead_pages_dropped_before_any_case(
     ]
     assert run_result.correction_counts["dead pages dropped"] == 2
     assert run_result.corrected_entry_counts["entries removed, no page left"] == 1
+    assert _read_cleaned_seed(data_dir) == [(["mal:anime:1", "kitsu:anime:1"], [])]
 
 
 def test_run_seed_cleaning_dead_reference_page_corrections_name_seed_entry(
@@ -372,6 +374,7 @@ def test_run_seed_cleaning_review_file_locked_by_other_process_raises(
         assert holder.stdout.readline().strip() == "held"
         with pytest.raises(ReviewFileLockedError):
             _run(seed_document, store, data_dir, seconds_to_wait_for_lock=0)
+        assert sorted(path.name for path in data_dir.iterdir()) == ["review.jsonl.lock"]
     finally:
         holder.kill()
         holder.wait()
@@ -395,6 +398,16 @@ def _read_correction_page_keys(data_dir: Path) -> list[str]:
         for correction in map(
             json.loads,
             (data_dir / "corrections.jsonl").read_text(encoding="utf-8").splitlines(),
+        )
+    ]
+
+
+def _read_cleaned_seed(data_dir: Path) -> list[tuple[list[str], list[str]]]:
+    return [
+        (work["source_pages"], work["partial_source_pages"])
+        for work in map(
+            json.loads,
+            (data_dir / "cleaned_seed.jsonl").read_text(encoding="utf-8").splitlines(),
         )
     ]
 
@@ -448,12 +461,113 @@ def test_run_seed_cleaning_same_inputs_write_same_files(
     _add_searched_pages(seed_document, store)
     _run(seed_document, store, data_dir)
     first_files = [
-        (data_dir / name).read_bytes() for name in ("corrections.jsonl", "review.jsonl")
+        (data_dir / name).read_bytes()
+        for name in ("corrections.jsonl", "review.jsonl", "cleaned_seed.jsonl")
     ]
     _run(seed_document, store, data_dir)
     assert [
-        (data_dir / name).read_bytes() for name in ("corrections.jsonl", "review.jsonl")
+        (data_dir / name).read_bytes()
+        for name in ("corrections.jsonl", "review.jsonl", "cleaned_seed.jsonl")
     ] == first_files
+
+
+def test_run_seed_cleaning_cleaned_seed_applies_answer_and_searched_pages(
+    seed_document, store, data_dir
+) -> None:
+    _add_searched_pages(seed_document, store)
+    _run(seed_document, store, data_dir)
+    ReviewFile(data_dir / "review.jsonl").save_answers(
+        {DOUBLED_CASE_NAME: {"kitsu:anime:1": "work 1", "kitsu:anime:2": "dropped"}}
+    )
+    downloaded_seed = copy.deepcopy(seed_document)
+    _run(seed_document, store, data_dir)
+    assert _read_cleaned_seed(data_dir) == [
+        (["mal:anime:1", "kitsu:anime:1", "animeschedule:anime:show"], []),
+        (["mal:anime:9", "animeschedule:anime:other"], []),
+    ]
+    assert seed_document == downloaded_seed
+
+
+def test_run_seed_cleaning_cleaned_seed_keeps_open_case_entry_as_release_lists_it(
+    seed_document, store, data_dir
+) -> None:
+    _run(seed_document, store, data_dir)
+    assert _read_cleaned_seed(data_dir) == [
+        (["mal:anime:1", "kitsu:anime:1", "kitsu:anime:2"], [])
+    ]
+
+
+def test_run_seed_cleaning_cleaned_seed_joins_split_work_answered_as_one(
+    store, data_dir
+) -> None:
+    seed_document = {"data": [_seed_entry("Show", MAL), _seed_entry("Show", KITSU_ONE)]}
+    [split_case_name] = _run(seed_document, store, data_dir).case_names
+    ReviewFile(data_dir / "review.jsonl").save_answers(
+        {split_case_name: {"mal:anime:1": "work 1", "kitsu:anime:1": "work 1"}}
+    )
+    _run(seed_document, store, data_dir)
+    assert _read_cleaned_seed(data_dir) == [(["mal:anime:1", "kitsu:anime:1"], [])]
+
+
+def test_run_seed_cleaning_cleaned_seed_follows_each_changed_split_work_answer(
+    store, data_dir
+) -> None:
+    seed_document = {"data": [_seed_entry("Show", MAL), _seed_entry("Show", KITSU_ONE)]}
+    [split_case_name] = _run(seed_document, store, data_dir).case_names
+    one_work = (["mal:anime:1", "kitsu:anime:1"], [])
+    two_works = [(["mal:anime:1"], []), (["kitsu:anime:1"], [])]
+    answers_and_lines = [
+        ({"mal:anime:1": "work 1", "kitsu:anime:1": "work 1"}, [one_work]),
+        ({"mal:anime:1": "work 1", "kitsu:anime:1": "work 2"}, two_works),
+        ({"mal:anime:1": "work 1", "kitsu:anime:1": "work 1"}, [one_work]),
+        (None, two_works),
+    ]
+    for answer, cleaned_seed_lines in answers_and_lines:
+        ReviewFile(data_dir / "review.jsonl").save_answers({split_case_name: answer})
+        _run(seed_document, store, data_dir)
+        assert _read_cleaned_seed(data_dir) == cleaned_seed_lines
+
+
+def test_run_seed_cleaning_cleaned_seed_follows_each_changed_linked_page_answer(
+    data_dir, tmp_path
+) -> None:
+    anilist = "https://anilist.co/anime/5"
+    linked_mal = "https://myanimelist.net/anime/5"
+    seed_document = {"data": [_seed_entry("Show", anilist)]}
+    store = ProviderPageStore(tmp_path / "linked_pages.jsonl")
+    store.add_pages(
+        _page(anilist, linked_mal),
+        ProviderPage.read_canonical_record(
+            linked_mal, {"title": "Show", "type": "MOVIE", "year": 2020}
+        ),
+    )
+    case_name = "linked page: mal:anime:5 from anilist:anime:5"
+    assert _run(seed_document, store, data_dir).case_names == (case_name,)
+    answers_and_lines = [
+        ({"mal:anime:5": "add"}, [(["anilist:anime:5", "mal:anime:5"], [])]),
+        ({"mal:anime:5": "add as partial"}, [(["anilist:anime:5"], ["mal:anime:5"])]),
+        ({"mal:anime:5": "skip"}, [(["anilist:anime:5"], [])]),
+        ({"mal:anime:5": "add"}, [(["anilist:anime:5", "mal:anime:5"], [])]),
+        (None, [(["anilist:anime:5"], [])]),
+    ]
+    for answer, cleaned_seed_lines in answers_and_lines:
+        ReviewFile(data_dir / "review.jsonl").save_answers({case_name: answer})
+        _run(seed_document, store, data_dir)
+        assert _read_cleaned_seed(data_dir) == cleaned_seed_lines
+
+
+def test_run_seed_cleaning_cleaned_seed_refused_answer_keeps_entry_as_listed(
+    seed_document, store, data_dir
+) -> None:
+    _run(seed_document, store, data_dir)
+    ReviewFile(data_dir / "review.jsonl").save_answers(
+        {DOUBLED_CASE_NAME: {"kitsu:anime:1": "work 7"}}
+    )
+    run_result = _run(seed_document, store, data_dir)
+    assert run_result.rejected_answer_case_names == (DOUBLED_CASE_NAME,)
+    assert _read_cleaned_seed(data_dir) == [
+        (["mal:anime:1", "kitsu:anime:1", "kitsu:anime:2"], [])
+    ]
 
 
 def test_read_seed_cleaning_run_result_no_run_yet_gives_none(data_dir) -> None:
