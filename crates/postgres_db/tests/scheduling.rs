@@ -215,7 +215,7 @@ async fn load_refresh_state_and_record_refresh_cover_all_entities_and_outcomes(p
     .await
     .expect("unlink malformed page");
 
-    // RecordRefresh: PagesFailed picks earliest failed non-dead source page (2^2 = 4h after fetch_failed_at)
+    // RecordRefresh: PagesFailed sets the workflow's refresh_after, whatever failed pages store
     record_refresh(
         &pool,
         EntityType::Anime,
@@ -231,8 +231,7 @@ async fn load_refresh_state_and_record_refresh_cover_all_entities_and_outcomes(p
             .fetch_one(&pool)
             .await
             .expect("read next_refresh_at");
-    assert!(next_after_pages_failed < now + Duration::hours(5));
-    assert!(next_after_pages_failed > now + Duration::hours(3));
+    assert!(next_after_pages_failed > now + Duration::days(6));
     record_refresh(
         &pool,
         EntityType::Anime,
@@ -959,19 +958,17 @@ async fn record_refresh_pages_failed_without_failed_page_uses_refresh_interval(p
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn record_refresh_pages_failed_takes_earliest_retry_capped_at_week(pool: PgPool) {
+async fn record_refresh_pages_failed_ignores_stored_page_failures(pool: PgPool) {
     let anime_id = insert_unmerged_anime(&pool).await;
     let now = read_transaction_now(&pool).await;
-    let long_failed_at = now - Duration::days(1);
-    let recent_failed_at = now - Duration::hours(1);
     insert_page(
         &pool,
-        "mal",
+        "anidb",
         "anime",
         "1",
         None,
         false,
-        Some(long_failed_at),
+        Some(now - Duration::days(1)),
         30,
     )
     .await;
@@ -982,13 +979,13 @@ async fn record_refresh_pages_failed_takes_earliest_retry_capped_at_week(pool: P
         "2",
         None,
         false,
-        Some(recent_failed_at),
+        Some(now - Duration::hours(1)),
         2,
     )
     .await;
     sqlx::query(
         "INSERT INTO anime_source (anime_id, provider, entity_type, address)
-         VALUES ($1, 'mal', 'anime', '1'), ($1, 'kitsu', 'anime', '2')",
+         VALUES ($1, 'anidb', 'anime', '1'), ($1, 'kitsu', 'anime', '2')",
     )
     .bind(anime_id)
     .execute(&pool)
@@ -1004,24 +1001,21 @@ async fn record_refresh_pages_failed_takes_earliest_retry_capped_at_week(pool: P
     )
     .await
     .expect("record pages failed");
-    let (next_refresh_at, _) = read_anime_refresh_state(&pool, anime_id).await;
-    assert_close(next_refresh_at, recent_failed_at + Duration::hours(4));
+    let (next_refresh_at, refresh_failures) = read_anime_refresh_state(&pool, anime_id).await;
+    assert_close(next_refresh_at, now + Duration::days(7));
+    assert_eq!(refresh_failures, 0);
 
-    sqlx::query("DELETE FROM anime_source WHERE address = '2'")
-        .execute(&pool)
-        .await
-        .expect("unlink recent page");
     record_refresh(
         &pool,
         EntityType::Anime,
         anime_id,
         RefreshOutcome::PagesFailed,
-        Duration::days(7),
+        Duration::hours(3),
     )
     .await
-    .expect("record pages failed");
-    let (capped_refresh_at, _) = read_anime_refresh_state(&pool, anime_id).await;
-    assert_close(capped_refresh_at, long_failed_at + Duration::hours(168));
+    .expect("record pages failed with the workflow's retry time");
+    let (retry_refresh_at, _) = read_anime_refresh_state(&pool, anime_id).await;
+    assert_close(retry_refresh_at, now + Duration::hours(3));
 }
 
 #[sqlx::test(migrations = "./migrations")]

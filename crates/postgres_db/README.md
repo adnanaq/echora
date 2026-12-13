@@ -38,7 +38,7 @@ A migration that builds an index with `CREATE INDEX CONCURRENTLY` starts with `-
 | `claim_outbox_rows`, `mark_outbox_rows_published`, `record_outbox_publish_failures`, `release_outbox_claims` | The outbox relay's statements: claim a batch of due rows, mark the confirmed ones, count refusals and park a row at the limit, and hand back rows NATS was unavailable for |
 | `delete_episode` | Remove an episode, its page links and its graph edges, and send `episode.deleted` |
 | `compute_responses_hash` | Hash a page's responses the way `record_page_observation` compares them |
-| `load_refresh_state`, `record_refresh` | Load where a refresh starts (an entity's linked pages with fetch metadata, and its stored merge version), and record refresh outcomes onto `next_refresh_at` |
+| `load_refresh_state`, `record_refresh` | Load where a refresh starts (an entity's linked pages with fetch metadata, and its stored merge version), and record refresh outcomes: `next_refresh_at = now() + refresh_after`, which the refresh workflow computes, or a backoff after a failed refresh |
 | `list_due_entities` | Keyset-paged due query for one entity type, from a fixed cutoff, through a `DueCursor`, with `on_demand_refresh_age_years` and `merge_version` filters |
 | `list_upcoming_episodes`, `list_requested_merges`, `list_due_pages` | Tracking window episodes, pending merge requests, and one provider's due source pages for the budgeted fetcher |
 

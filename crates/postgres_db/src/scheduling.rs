@@ -287,17 +287,16 @@ pub async fn load_refresh_state(
 ///
 /// Each outcome writes one statement, timed by the transaction's `now()`:
 ///
-/// - `Succeeded`: `refreshed_at = now()`, `refresh_failures = 0`, and
+/// - `Succeeded` and `PagesFailed`: `refreshed_at = now()`, `refresh_failures = 0`, and
 ///   `next_refresh_at = now() + refresh_after`.
-/// - `PagesFailed`: the same, except `next_refresh_at` is the earliest time a failed source
-///   page may be fetched again, `2^fetch_failures` hours after its failure and at most a week.
-///   Dead and partial-source pages are left out. It is never later than
-///   `now() + refresh_after`, so a page's long backoff does not delay the entity's healthy
-///   pages past their normal refresh, and with no failed page left it is that time.
 /// - `Failed`: `refresh_failed_at = now()`, one more `refresh_failures`, and
-///   `next_refresh_at = now() + 2^refresh_failures` hours, at most a week.
+///   `next_refresh_at = now() + 2^refresh_failures` hours, at most a week; `refresh_after`
+///   is ignored.
 ///
-/// `refresh_after` is the Update Service's `REFRESH_AFTER_DAYS`.
+/// `refresh_after` comes from the refresh workflow, which knows which providers it fetches:
+/// `REFRESH_AFTER_DAYS` after a full success, and otherwise the earliest retry or due time
+/// among the pages it fetches. Budgeted and fetcher-less pages, which this crate cannot tell
+/// apart, therefore never move `next_refresh_at`.
 ///
 /// # Examples
 ///
@@ -341,15 +340,7 @@ pub async fn record_refresh(
 
     let rows_affected = match outcome {
         RefreshOutcome::Succeeded | RefreshOutcome::PagesFailed => {
-            let has_failed_pages = outcome == RefreshOutcome::PagesFailed;
-            record_finished_refresh(
-                pool,
-                entity_type,
-                entity_id,
-                has_failed_pages,
-                refresh_interval,
-            )
-            .await?
+            record_finished_refresh(pool, entity_type, entity_id, refresh_interval).await?
         }
         RefreshOutcome::Failed => record_failed_refresh(pool, entity_type, entity_id).await?,
     };
@@ -360,12 +351,11 @@ pub async fn record_refresh(
     Ok(())
 }
 
-/// Writes a refresh that merged, with or without failed pages, and returns the rows updated.
+/// Writes a refresh that finished, with or without failed pages, and returns the rows updated.
 async fn record_finished_refresh(
     pool: &PgPool,
     entity_type: EntityType,
     entity_id: Uuid,
-    has_failed_pages: bool,
     refresh_interval: PgInterval,
 ) -> Result<u64, Error> {
     let update_outcome = match entity_type {
@@ -375,25 +365,11 @@ async fn record_finished_refresh(
                 UPDATE anime
                 SET refreshed_at = now(),
                     refresh_failures = 0,
-                    next_refresh_at = CASE
-                        WHEN $2 THEN least(coalesce(
-                            (SELECT min(page.fetch_failed_at + make_interval(
-                                        hours => least(power(2, least(page.fetch_failures, $4))::int, $5)))
-                             FROM anime_source link
-                             JOIN provider_page page USING (provider, entity_type, address)
-                             WHERE link.anime_id = anime.id
-                               AND NOT page.is_dead
-                               AND page.fetch_failed_at IS NOT NULL),
-                            now() + $3), now() + $3)
-                        ELSE now() + $3
-                    END
+                    next_refresh_at = now() + $2
                 WHERE id = $1 AND deleted_at IS NULL
                 "#,
                 entity_id,
-                has_failed_pages,
                 refresh_interval,
-                MAX_BACKOFF_EXPONENT,
-                MAX_BACKOFF_HOURS
             )
             .execute(pool)
             .await?
@@ -404,25 +380,11 @@ async fn record_finished_refresh(
                 UPDATE episode
                 SET refreshed_at = now(),
                     refresh_failures = 0,
-                    next_refresh_at = CASE
-                        WHEN $2 THEN least(coalesce(
-                            (SELECT min(page.fetch_failed_at + make_interval(
-                                        hours => least(power(2, least(page.fetch_failures, $4))::int, $5)))
-                             FROM episode_source link
-                             JOIN provider_page page USING (provider, entity_type, address)
-                             WHERE link.episode_id = episode.id
-                               AND NOT page.is_dead
-                               AND page.fetch_failed_at IS NOT NULL),
-                            now() + $3), now() + $3)
-                        ELSE now() + $3
-                    END
+                    next_refresh_at = now() + $2
                 WHERE id = $1 AND deleted_at IS NULL
                 "#,
                 entity_id,
-                has_failed_pages,
                 refresh_interval,
-                MAX_BACKOFF_EXPONENT,
-                MAX_BACKOFF_HOURS
             )
             .execute(pool)
             .await?
@@ -433,25 +395,11 @@ async fn record_finished_refresh(
                 UPDATE character
                 SET refreshed_at = now(),
                     refresh_failures = 0,
-                    next_refresh_at = CASE
-                        WHEN $2 THEN least(coalesce(
-                            (SELECT min(page.fetch_failed_at + make_interval(
-                                        hours => least(power(2, least(page.fetch_failures, $4))::int, $5)))
-                             FROM character_source link
-                             JOIN provider_page page USING (provider, entity_type, address)
-                             WHERE link.character_id = character.id
-                               AND NOT page.is_dead
-                               AND page.fetch_failed_at IS NOT NULL),
-                            now() + $3), now() + $3)
-                        ELSE now() + $3
-                    END
+                    next_refresh_at = now() + $2
                 WHERE id = $1 AND deleted_at IS NULL
                 "#,
                 entity_id,
-                has_failed_pages,
                 refresh_interval,
-                MAX_BACKOFF_EXPONENT,
-                MAX_BACKOFF_HOURS
             )
             .execute(pool)
             .await?

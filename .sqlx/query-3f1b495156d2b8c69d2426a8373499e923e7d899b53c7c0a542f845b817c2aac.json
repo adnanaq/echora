@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                UPDATE character\n                SET refreshed_at = now(),\n                    refresh_failures = 0,\n                    next_refresh_at = now() + $2\n                WHERE id = $1 AND deleted_at IS NULL\n                ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Interval"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "3f1b495156d2b8c69d2426a8373499e923e7d899b53c7c0a542f845b817c2aac"
+}
