@@ -1,0 +1,309 @@
+//! The daily catalogue sweep and the 15-minute requested-merge pass.
+//!
+//! Both are started by schedules the Update Service creates at startup. The sweep pages
+//! through every due work, episode and character from a fixed cutoff, starting one page of
+//! refreshes at a time and continuing as new between pages. The requested-merge pass sends
+//! `merge_requested` to every entity whose database row still asks for a merge.
+
+use std::time::Duration;
+
+use temporalio_common::WorkflowDefinition as _;
+use temporalio_sdk::{ContinueAsNewOptions, WorkflowContext, WorkflowResult};
+use temporalio_workflow::{TimerResult, WorkflowTermination};
+
+use crate::REFRESH_TRIGGER_SEARCH_ATTRIBUTE;
+use crate::activities::UpdateServiceActivities;
+use crate::refresh_entity_workflows::{RefreshCharacterWorkflow, RefreshEpisodeWorkflow};
+use crate::refresh_types::RefreshTrigger;
+use crate::refresh_workflow::{
+    RefreshAnimeWorkflow, build_update_service_activity_options, to_epoch_seconds,
+};
+use crate::sweep_types::{
+    BULK_CAPACITY_CHECK_INTERVAL, DueCursor, RequestedMergesOutcome, SWEEP_ENTITY_TYPE_ORDER,
+    StartDueRefreshesInput, SweepCatalogueInput, SweepCatalogueOutcome,
+};
+
+/// Start-to-close timeout for `start_due_refreshes`.
+///
+/// One page lists up to 1,000 entities and starts their refreshes 16 at a time, which takes
+/// seconds; two minutes leaves room for a slow PostgreSQL Service or Temporal frontend.
+const START_DUE_REFRESHES_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Start-to-close timeout for `signal_requested_merges`, sized like [`START_DUE_REFRESHES_TIMEOUT`].
+const SIGNAL_REQUESTED_MERGES_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Start-to-close timeout for `has_bulk_refresh_capacity`, one visibility count query.
+const BULK_CAPACITY_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Builds the visibility query counting the running refreshes a bulk `trigger` started.
+///
+/// The query names the three refresh workflow types, so other workflows carrying the same
+/// `RefreshTrigger`, such as Agent Service runs, are never counted.
+///
+/// # Examples
+///
+/// ```
+/// use temporal_workflows::{RefreshTrigger, build_running_refreshes_query};
+///
+/// assert_eq!(
+///     build_running_refreshes_query(RefreshTrigger::Sweep),
+///     "RefreshTrigger = 'sweep' AND ExecutionStatus = 'Running' AND WorkflowType IN \
+///      ('RefreshAnimeWorkflow', 'RefreshEpisodeWorkflow', 'RefreshCharacterWorkflow')"
+/// );
+/// ```
+#[must_use]
+pub fn build_running_refreshes_query(trigger: RefreshTrigger) -> String {
+    format!(
+        "{REFRESH_TRIGGER_SEARCH_ATTRIBUTE} = '{trigger}' AND ExecutionStatus = 'Running' \
+         AND WorkflowType IN ('{}', '{}', '{}')",
+        RefreshAnimeWorkflow::run.name(),
+        RefreshEpisodeWorkflow::run.name(),
+        RefreshCharacterWorkflow::run.name(),
+    )
+}
+
+/// Finds the sweep input of the page after one that ended with `next_page_cursor`.
+///
+/// A cursor continues the same entity type; without one the sweep moves to the next entity
+/// type in [`SWEEP_ENTITY_TYPE_ORDER`], from its first page. `None` means every entity type
+/// is paged and the sweep is finished.
+///
+/// # Examples
+///
+/// ```
+/// use echora_domain::EntityType;
+/// use temporal_workflows::{SweepCatalogueInput, find_next_sweep_input};
+///
+/// let input = SweepCatalogueInput {
+///     due_before_epoch_seconds: Some(1_700_000_000),
+///     ..SweepCatalogueInput::default()
+/// };
+/// let next_input = find_next_sweep_input(input, None, 3).expect("episodes follow works");
+/// assert_eq!(next_input.entity_type, EntityType::Episode);
+/// assert_eq!(next_input.refreshes_started, 3);
+///
+/// let last_input = SweepCatalogueInput { entity_type: EntityType::Character, ..input };
+/// assert_eq!(find_next_sweep_input(last_input, None, 3), None);
+/// ```
+#[must_use]
+pub fn find_next_sweep_input(
+    input: SweepCatalogueInput,
+    next_page_cursor: Option<DueCursor>,
+    refreshes_started: u64,
+) -> Option<SweepCatalogueInput> {
+    if next_page_cursor.is_some() {
+        return Some(SweepCatalogueInput {
+            previous_page_cursor: next_page_cursor,
+            refreshes_started,
+            ..input
+        });
+    }
+    let next_entity_type = SWEEP_ENTITY_TYPE_ORDER
+        .iter()
+        .skip_while(|&&entity_type| entity_type != input.entity_type)
+        .nth(1)
+        .copied()?;
+    Some(SweepCatalogueInput {
+        entity_type: next_entity_type,
+        previous_page_cursor: None,
+        refreshes_started,
+        ..input
+    })
+}
+
+/// How a wait for bulk refresh capacity ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CapacityWait {
+    /// Fewer than `MAX_PENDING_BULK_REFRESHES` of the trigger's refreshes are running.
+    Ready,
+    /// Temporal suggested continuing as new before capacity freed up.
+    ContinueAsNew,
+}
+
+/// Waits until fewer than `MAX_PENDING_BULK_REFRESHES` of `trigger`'s refreshes are running.
+///
+/// Checks with `has_bulk_refresh_capacity` and sleeps [`BULK_CAPACITY_CHECK_INTERVAL`] on a
+/// workflow timer between checks, so a long wait costs a few events per check and never
+/// polls the visibility store in a tight loop. Returns [`CapacityWait::ContinueAsNew`] when
+/// Temporal suggests it, so a wait of hours never grows one run's history without bound.
+pub(crate) async fn wait_for_bulk_refresh_capacity<W>(
+    ctx: &WorkflowContext<W>,
+    trigger: RefreshTrigger,
+) -> WorkflowResult<CapacityWait> {
+    loop {
+        let has_capacity = ctx
+            .execute_activity(
+                UpdateServiceActivities::has_bulk_refresh_capacity,
+                trigger,
+                build_update_service_activity_options(
+                    BULK_CAPACITY_CHECK_TIMEOUT,
+                    None,
+                    trigger,
+                    None,
+                ),
+            )
+            .await?;
+        if has_capacity {
+            return Ok(CapacityWait::Ready);
+        }
+        if ctx.continue_as_new_suggested() {
+            return Ok(CapacityWait::ContinueAsNew);
+        }
+        match ctx.timer(BULK_CAPACITY_CHECK_INTERVAL).await {
+            TimerResult::Fired => {}
+            TimerResult::Cancelled => return Err(WorkflowTermination::cancelled()),
+        }
+    }
+}
+
+#[expect(
+    missing_docs,
+    reason = "temporalio_macros generates undocumented associated constants"
+)]
+mod workflow_impl {
+    use temporalio_macros::{workflow, workflow_methods};
+    use temporalio_sdk::{WorkflowContext, WorkflowContextView, WorkflowResult};
+
+    use super::{
+        RequestedMergesOutcome, SweepCatalogueInput, SweepCatalogueOutcome, run_requested_merges,
+        run_sweep_page,
+    };
+
+    /// Daily sweep refreshing every due work, episode and character, one page per run.
+    #[workflow]
+    #[derive(Debug)]
+    pub struct SweepCatalogueWorkflow {
+        pub(super) input: SweepCatalogueInput,
+    }
+
+    #[workflow_methods]
+    impl SweepCatalogueWorkflow {
+        /// Stores the input the run continues from.
+        #[init]
+        fn new(_ctx: &WorkflowContextView, input: SweepCatalogueInput) -> Self {
+            Self { input }
+        }
+
+        /// Starts one page of due refreshes, then continues as new with the next page.
+        ///
+        /// # Errors
+        ///
+        /// Returns a workflow failure when an activity fails after its retries, a
+        /// continue-as-new termination between pages, or a cancellation.
+        #[run]
+        pub async fn run(ctx: &mut WorkflowContext<Self>) -> WorkflowResult<SweepCatalogueOutcome> {
+            run_sweep_page(ctx).await
+        }
+    }
+
+    /// Pass sending `merge_requested` to every entity whose row still asks for a merge.
+    #[workflow]
+    #[derive(Debug, Default)]
+    pub struct RequestedMergesWorkflow;
+
+    #[workflow_methods]
+    impl RequestedMergesWorkflow {
+        /// Creates the pass, which carries no state.
+        #[init]
+        fn new(_ctx: &WorkflowContextView) -> Self {
+            Self
+        }
+
+        /// Signals the requested merges of works, episodes and characters.
+        ///
+        /// # Errors
+        ///
+        /// Returns a workflow failure when `signal_requested_merges` fails after its retries.
+        #[run]
+        pub async fn run(
+            ctx: &mut WorkflowContext<Self>,
+        ) -> WorkflowResult<RequestedMergesOutcome> {
+            run_requested_merges(ctx).await
+        }
+    }
+}
+
+#[doc(inline)]
+pub use workflow_impl::{RequestedMergesWorkflow, SweepCatalogueWorkflow};
+
+/// Runs one sweep page: waits for capacity, starts the page, and continues as new.
+async fn run_sweep_page(
+    ctx: &mut WorkflowContext<SweepCatalogueWorkflow>,
+) -> WorkflowResult<SweepCatalogueOutcome> {
+    let stored_input = ctx.state(|state| state.input);
+    let input = SweepCatalogueInput {
+        due_before_epoch_seconds: Some(
+            stored_input
+                .due_before_epoch_seconds
+                .unwrap_or_else(|| to_epoch_seconds(ctx.workflow_time())),
+        ),
+        ..stored_input
+    };
+    let due_before_epoch_seconds = input.due_before_epoch_seconds.unwrap_or_default();
+
+    if wait_for_bulk_refresh_capacity(ctx, RefreshTrigger::Sweep).await?
+        == CapacityWait::ContinueAsNew
+    {
+        return continue_sweep_as_new(ctx, input);
+    }
+
+    let page = ctx
+        .execute_activity(
+            UpdateServiceActivities::start_due_refreshes,
+            StartDueRefreshesInput {
+                entity_type: input.entity_type,
+                due_before_epoch_seconds,
+                previous_page_cursor: input.previous_page_cursor,
+            },
+            build_update_service_activity_options(
+                START_DUE_REFRESHES_TIMEOUT,
+                None,
+                RefreshTrigger::Sweep,
+                None,
+            ),
+        )
+        .await?;
+    let refreshes_started = input
+        .refreshes_started
+        .saturating_add(u64::try_from(page.refreshes_started).unwrap_or(u64::MAX));
+
+    match find_next_sweep_input(input, page.next_page_cursor, refreshes_started) {
+        Some(next_input) => continue_sweep_as_new(ctx, next_input),
+        None => Ok(SweepCatalogueOutcome { refreshes_started }),
+    }
+}
+
+/// Ends the run by continuing the sweep as new with `next_input`.
+fn continue_sweep_as_new(
+    ctx: &WorkflowContext<SweepCatalogueWorkflow>,
+    next_input: SweepCatalogueInput,
+) -> WorkflowResult<SweepCatalogueOutcome> {
+    match ctx.continue_as_new(next_input, ContinueAsNewOptions::default()) {
+        Ok(never) => match never {},
+        Err(termination) => Err(termination),
+    }
+}
+
+/// Signals the requested merges of every entity type, works first.
+async fn run_requested_merges(
+    ctx: &mut WorkflowContext<RequestedMergesWorkflow>,
+) -> WorkflowResult<RequestedMergesOutcome> {
+    let mut merges_requested: u64 = 0;
+    for entity_type in SWEEP_ENTITY_TYPE_ORDER {
+        let signalled_count = ctx
+            .execute_activity(
+                UpdateServiceActivities::signal_requested_merges,
+                entity_type,
+                build_update_service_activity_options(
+                    SIGNAL_REQUESTED_MERGES_TIMEOUT,
+                    None,
+                    RefreshTrigger::Review,
+                    None,
+                ),
+            )
+            .await?;
+        merges_requested =
+            merges_requested.saturating_add(u64::try_from(signalled_count).unwrap_or(u64::MAX));
+    }
+    Ok(RequestedMergesOutcome { merges_requested })
+}

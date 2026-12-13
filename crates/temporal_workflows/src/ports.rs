@@ -13,8 +13,10 @@ use temporalio_sdk::activities::ActivityError;
 use uuid::Uuid;
 
 use crate::refresh_types::{
-    MergeEntityOutput, RefreshOutcome, RefreshPageOutput, RefreshState, StartEntityWorkflowsInput,
+    MergeEntityOutput, RefreshOutcome, RefreshPageOutput, RefreshState, RefreshTrigger,
+    StartEntityWorkflowsInput,
 };
+use crate::sweep_types::{DueEntitiesRequest, DueEntity};
 
 /// Result of one `Load*` -> `Merge*` -> `Save*` attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -255,6 +257,8 @@ pub trait CatalogueDataPort: Send + Sync {
 
     /// Records the final refresh outcome via `PostgresService.RecordRefresh`.
     ///
+    /// `refresh_after` is how long until the entity is next due; a `Failed` outcome ignores it.
+    ///
     /// # Errors
     ///
     /// Returns a non-retryable [`PortError`] when the entity is missing or arguments are
@@ -264,13 +268,36 @@ pub trait CatalogueDataPort: Send + Sync {
         entity_type: EntityType,
         entity_id: Uuid,
         outcome: RefreshOutcome,
-        refresh_after_days: i64,
+        refresh_after: Duration,
     ) -> BoxFuture<'_, Result<(), PortError>>;
+
+    /// Lists one page of due entities via `PostgresService.ListDueEntities`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a non-retryable [`PortError`] on invalid arguments or a malformed response, or
+    /// a retryable [`PortError`] on transient `PostgresService` failures.
+    fn list_due_entities(
+        &self,
+        request: DueEntitiesRequest,
+    ) -> BoxFuture<'_, Result<Vec<DueEntity>, PortError>>;
+
+    /// Lists up to `limit` entities with a requested merge via `PostgresService.ListRequestedMerges`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a non-retryable [`PortError`] on invalid arguments or a malformed response, or
+    /// a retryable [`PortError`] on transient `PostgresService` failures.
+    fn list_requested_merges(
+        &self,
+        entity_type: EntityType,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<Vec<Uuid>, PortError>>;
 }
 
-/// Port wrapping top-level Temporal workflow starts with `USE_EXISTING` conflict policy.
+/// Port wrapping top-level Temporal workflow starts and the count of refreshes still running.
 pub trait WorkflowStarterPort: Send + Sync {
-    /// Starts top-level episode, character, and synopsis workflows with `USE_EXISTING`.
+    /// Starts or signals top-level refresh workflows and the synopsis workflow with `USE_EXISTING`.
     ///
     /// # Errors
     ///
@@ -279,6 +306,19 @@ pub trait WorkflowStarterPort: Send + Sync {
     fn start_entity_workflows(
         &self,
         input: StartEntityWorkflowsInput,
+    ) -> BoxFuture<'_, Result<usize, PortError>>;
+
+    /// Counts the running refresh workflows a bulk `trigger` started, with a visibility query.
+    ///
+    /// Only the refresh workflow types are counted, so other workflows carrying the same
+    /// `RefreshTrigger`, such as Agent Service runs, never hold a bulk starter back.
+    ///
+    /// # Errors
+    ///
+    /// Returns a retryable [`PortError`] if Temporal's visibility store cannot be queried.
+    fn count_running_refreshes(
+        &self,
+        trigger: RefreshTrigger,
     ) -> BoxFuture<'_, Result<usize, PortError>>;
 }
 
@@ -382,8 +422,23 @@ impl CatalogueDataPort for NoopPort {
         _entity_type: EntityType,
         _entity_id: Uuid,
         _outcome: RefreshOutcome,
-        _refresh_after_days: i64,
+        _refresh_after: Duration,
     ) -> BoxFuture<'_, Result<(), PortError>> {
+        not_configured("CatalogueDataPort")
+    }
+
+    fn list_due_entities(
+        &self,
+        _request: DueEntitiesRequest,
+    ) -> BoxFuture<'_, Result<Vec<DueEntity>, PortError>> {
+        not_configured("CatalogueDataPort")
+    }
+
+    fn list_requested_merges(
+        &self,
+        _entity_type: EntityType,
+        _limit: u32,
+    ) -> BoxFuture<'_, Result<Vec<Uuid>, PortError>> {
         not_configured("CatalogueDataPort")
     }
 }
@@ -393,6 +448,13 @@ impl WorkflowStarterPort for NoopPort {
     fn start_entity_workflows(
         &self,
         _input: StartEntityWorkflowsInput,
+    ) -> BoxFuture<'_, Result<usize, PortError>> {
+        not_configured("WorkflowStarterPort")
+    }
+
+    fn count_running_refreshes(
+        &self,
+        _trigger: RefreshTrigger,
     ) -> BoxFuture<'_, Result<usize, PortError>> {
         not_configured("WorkflowStarterPort")
     }
