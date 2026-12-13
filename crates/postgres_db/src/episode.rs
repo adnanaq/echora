@@ -179,7 +179,7 @@ pub struct MarkEpisodeAiredOutcome {
 /// The episodes a work's save created and the existing ones whose list entries changed.
 #[derive(Debug)]
 pub(crate) struct SyncAnimeEpisodesOutcome {
-    /// Episodes the save created, to refresh next.
+    /// Episodes the save created or brought back, to refresh next.
     pub created_episode_ids: Vec<Uuid>,
     /// Existing episodes whose list entries changed.
     pub updated_episode_ids: Vec<Uuid>,
@@ -1126,51 +1126,81 @@ pub async fn delete_episode(
         )));
     }
 
-    let next_version = existing.version + 1;
     let now = read_transaction_time(&mut tx).await?;
+    soft_delete_episodes(&mut tx, existing.anime_id, &[episode_id], now, traceparent).await?;
 
-    sqlx::query!(
+    tx.commit().await?;
+    Ok(existing.version + 1)
+}
+
+/// Soft-deletes locked episodes of `anime_id` and writes `episode.deleted` for each.
+///
+/// Every episode gets `deleted_at` and a new version, loses its page links, so another
+/// episode can claim its pages, and loses its graph edges. The row stays with its
+/// corrections, list entries and AI values, so the episode comes back with them when its
+/// work's merge lists its number again. The result holds each deleted
+/// episode's ID and new version, in ID order. The caller locks `episode_ids` first.
+///
+/// # Errors
+///
+/// Returns a database error when a query fails.
+pub(crate) async fn soft_delete_episodes(
+    tx: &mut Transaction<'_, Postgres>,
+    anime_id: Uuid,
+    episode_ids: &[Uuid],
+    now: DateTime<Utc>,
+    traceparent: Option<&str>,
+) -> Result<Vec<(Uuid, i64)>, Error> {
+    if episode_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut deleted_episodes: Vec<(Uuid, i64)> = sqlx::query!(
         r#"
         UPDATE episode
         SET deleted_at = $2,
-            version = $3,
+            version = version + 1,
+            merge_requested_at = NULL,
             updated_at = $2
-        WHERE id = $1
+        WHERE id = ANY($1) AND deleted_at IS NULL
+        RETURNING id, version
         "#,
-        episode_id,
+        episode_ids,
         now,
-        next_version,
     )
-    .execute(&mut *tx)
-    .await?;
+    .fetch_all(&mut **tx)
+    .await?
+    .into_iter()
+    .map(|row| (row.id, row.version))
+    .collect();
+    deleted_episodes.sort_unstable();
 
     sqlx::query!(
-        "DELETE FROM episode_source WHERE episode_id = $1",
-        episode_id
+        "DELETE FROM episode_source WHERE episode_id = ANY($1)",
+        episode_ids,
     )
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-
     sqlx::query!(
-        "DELETE FROM graph_edge WHERE from_id = $1 OR to_id = $1",
-        episode_id
+        "DELETE FROM graph_edge WHERE from_id = ANY($1) OR to_id = ANY($1)",
+        episode_ids,
     )
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
 
-    insert_catalogue_outbox_event(
-        &mut tx,
-        catalogue_subject(EntityType::Episode, CatalogueChange::Deleted),
-        episode_id,
-        next_version,
-        Some(existing.anime_id),
-        now,
-        traceparent,
-    )
-    .await?;
-
-    tx.commit().await?;
-    Ok(next_version)
+    for &(episode_id, version) in &deleted_episodes {
+        insert_catalogue_outbox_event(
+            tx,
+            catalogue_subject(EntityType::Episode, CatalogueChange::Deleted),
+            episode_id,
+            version,
+            Some(anime_id),
+            now,
+            traceparent,
+        )
+        .await?;
+    }
+    Ok(deleted_episodes)
 }
 
 /// Checks the episodes a work save lists before any write.
@@ -1204,23 +1234,32 @@ pub(crate) fn validate_anime_episode_references(
     Ok(())
 }
 
-/// Creates the episodes a work newly lists and updates those it already has.
+/// Creates the episodes a work newly lists, updates those it already has, and removes those
+/// no provider lists any more.
 ///
 /// - A new episode gets its row, page links and list entries, with `merged_at` empty.
+/// - A soft-deleted episode of the work comes back under its ID, as if new: `merged_at`
+///   empty, so its next merge writes `episode.created` again.
 /// - An existing episode whose page links or list entries changed gets a new version and a
 ///   merge request.
 /// - An existing episode whose list entries changed is also made due at once, since the sweep
 ///   skips episodes of finished works.
+/// - An episode the save does not list, with no page links, no list entries and no
+///   corrections, is soft-deleted. This happens after a source page moved to
+///   another work and took its episode pages along. An episode with corrections stays, since
+///   the corrections are data of its own.
 ///
 /// # Errors
 ///
-/// Returns an invalid-argument error when an episode belongs to another work or is deleted,
-/// or when a page already belongs to another episode, a unique violation when a new episode
+/// Returns an invalid-argument error when an episode belongs to another work or a page
+/// already belongs to another episode, a unique violation when a new or returning episode
 /// takes a number an undeleted episode holds, or a database error when a query fails.
 pub(crate) async fn sync_anime_episodes(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
     episodes: &[EpisodeReference],
+    now: DateTime<Utc>,
+    traceparent: Option<&str>,
 ) -> Result<SyncAnimeEpisodesOutcome, Error> {
     let mut sorted_episodes: Vec<&EpisodeReference> = episodes.iter().collect();
     sorted_episodes.sort_by_key(|episode| episode.episode_id);
@@ -1241,13 +1280,17 @@ pub(crate) async fn sync_anime_episodes(
                 insert_new_episode_from_anime(tx, anime_id, episode).await?;
                 created_episode_ids.push(episode.episode_id);
             }
-            Some(row) => {
-                if row.deleted_at.is_some() || row.anime_id != anime_id {
-                    return Err(Error::invalid_argument(format!(
-                        "episode_id {} cannot be updated by anime {}",
-                        episode.episode_id, anime_id
-                    )));
-                }
+            Some(row) if row.anime_id != anime_id => {
+                return Err(Error::invalid_argument(format!(
+                    "episode_id {} cannot be updated by anime {}",
+                    episode.episode_id, anime_id
+                )));
+            }
+            Some(row) if row.deleted_at.is_some() => {
+                restore_deleted_episode(tx, episode).await?;
+                created_episode_ids.push(episode.episode_id);
+            }
+            Some(_) => {
                 let pages_changed =
                     link_episode_pages(tx, episode.episode_id, &episode.page_sources).await?;
                 let entries_changed =
@@ -1276,10 +1319,181 @@ pub(crate) async fn sync_anime_episodes(
         }
     }
 
+    let listed_episode_ids: Vec<Uuid> = episodes.iter().map(|episode| episode.episode_id).collect();
+    let unlisted_episode_ids = lock_unlisted_episodes(tx, anime_id, &listed_episode_ids).await?;
+    soft_delete_episodes(tx, anime_id, &unlisted_episode_ids, now, traceparent).await?;
+
     Ok(SyncAnimeEpisodesOutcome {
         created_episode_ids,
         updated_episode_ids,
     })
+}
+
+/// Brings back a soft-deleted episode, which its work's merge lists again.
+///
+/// The episode keeps its ID, corrections and AI values and is treated as new: `merged_at`,
+/// the stored hash and `merge_version` are cleared, so the refresh the work's save starts
+/// merges it even when its pages were fetched recently, and the merge saves in full and
+/// writes `episode.created`. It is also due and marked for a merge at once.
+///
+/// # Errors
+///
+/// Returns a unique violation when an undeleted episode of the work holds its number, an
+/// invalid-argument error when a page already belongs to another episode, or a database
+/// error when a query fails.
+async fn restore_deleted_episode(
+    tx: &mut Transaction<'_, Postgres>,
+    episode: &EpisodeReference,
+) -> Result<(), Error> {
+    sqlx::query!(
+        r#"
+        UPDATE episode
+        SET deleted_at = NULL,
+            version = version + 1,
+            merged_at = NULL,
+            merged_record_hash = NULL,
+            hash_format = NULL,
+            merge_version = NULL,
+            merge_requested_at = now(),
+            next_refresh_at = NULL,
+            updated_at = now()
+        WHERE id = $1
+        "#,
+        episode.episode_id,
+    )
+    .execute(&mut **tx)
+    .await?;
+
+    link_episode_pages(tx, episode.episode_id, &episode.page_sources).await?;
+    replace_list_entries_if_changed(tx, episode.episode_id, &episode.list_entries).await?;
+    Ok(())
+}
+
+/// Locks the undeleted episodes of `anime_id` that nothing ties to a provider any more.
+///
+/// An episode qualifies when the work's save does not list it and it has no page links, no
+/// list entries and no corrections. The IDs come in ID order, the order every episode lock
+/// is taken in.
+///
+/// # Errors
+///
+/// Returns a database error when the query fails.
+async fn lock_unlisted_episodes(
+    tx: &mut Transaction<'_, Postgres>,
+    anime_id: Uuid,
+    listed_episode_ids: &[Uuid],
+) -> Result<Vec<Uuid>, Error> {
+    let unlisted_episode_ids = sqlx::query_scalar!(
+        r#"
+        SELECT e.id
+        FROM episode e
+        WHERE e.anime_id = $1
+          AND e.deleted_at IS NULL
+          AND e.id <> ALL($2)
+          AND NOT EXISTS (SELECT 1 FROM episode_source link WHERE link.episode_id = e.id)
+          AND NOT EXISTS (SELECT 1 FROM episode_list_entry entry WHERE entry.episode_id = e.id)
+          AND NOT EXISTS (
+              SELECT 1 FROM episode_field_correction correction
+              WHERE correction.episode_id = e.id
+          )
+        ORDER BY e.id
+        FOR NO KEY UPDATE OF e
+        "#,
+        anime_id,
+        listed_episode_ids,
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    Ok(unlisted_episode_ids)
+}
+
+/// Frees the episode pages and list entries works held through source pages they lost.
+///
+/// A work holds at most one source page per provider, and its episodes get that provider's
+/// episode pages and list entries only from that page. When the page leaves the work, those
+/// rows go with it, so the work gaining the page can link the episode pages to its own
+/// episodes. Each episode that lost a row gets a new version, so a merge that loaded it
+/// before fails its version check. An episode that keeps pages, list entries or corrections
+/// is also marked for a merge. One left with nothing is not: the losing work's next save
+/// deletes it, and a refresh started for it would only find it gone. The statement's
+/// subqueries read the rows as they were before its deletes, so they skip the lost
+/// providers' rows themselves.
+///
+/// # Errors
+///
+/// Returns a database error when the query fails.
+pub(crate) async fn release_lost_source_episodes(
+    tx: &mut Transaction<'_, Postgres>,
+    lost_sources: &[(Uuid, Provider)],
+) -> Result<(), Error> {
+    if lost_sources.is_empty() {
+        return Ok(());
+    }
+
+    let (anime_ids, provider_names): (Vec<Uuid>, Vec<&str>) = lost_sources
+        .iter()
+        .map(|&(anime_id, provider)| (anime_id, provider.as_str()))
+        .unzip();
+    sqlx::query!(
+        r#"
+        WITH lost AS (
+            SELECT anime_id, provider
+            FROM UNNEST($1::uuid[], $2::text[]) AS lost(anime_id, provider)
+        ),
+        released_pages AS (
+            DELETE FROM episode_source link
+            USING episode e, lost
+            WHERE link.episode_id = e.id
+              AND e.anime_id = lost.anime_id
+              AND link.provider = lost.provider
+            RETURNING link.episode_id
+        ),
+        released_entries AS (
+            DELETE FROM episode_list_entry entry
+            USING episode e, lost
+            WHERE entry.episode_id = e.id
+              AND e.anime_id = lost.anime_id
+              AND entry.provider = lost.provider
+            RETURNING entry.episode_id
+        )
+        UPDATE episode e
+        SET version = e.version + 1,
+            merge_requested_at = CASE
+                WHEN EXISTS (
+                    SELECT 1 FROM episode_source kept
+                    WHERE kept.episode_id = e.id
+                      AND NOT EXISTS (
+                          SELECT 1 FROM lost
+                          WHERE lost.anime_id = e.anime_id AND lost.provider = kept.provider
+                      )
+                ) OR EXISTS (
+                    SELECT 1 FROM episode_list_entry kept
+                    WHERE kept.episode_id = e.id
+                      AND NOT EXISTS (
+                          SELECT 1 FROM lost
+                          WHERE lost.anime_id = e.anime_id AND lost.provider = kept.provider
+                      )
+                ) OR EXISTS (
+                    SELECT 1 FROM episode_field_correction correction
+                    WHERE correction.episode_id = e.id
+                )
+                THEN COALESCE(e.merge_requested_at, now())
+                ELSE e.merge_requested_at
+            END,
+            updated_at = now()
+        WHERE e.deleted_at IS NULL
+          AND e.id IN (
+              SELECT episode_id FROM released_pages
+              UNION
+              SELECT episode_id FROM released_entries
+          )
+        "#,
+        &anime_ids,
+        &provider_names as &[&str],
+    )
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 /// Creates an episode listed by its work, with its page links and list entries.
@@ -1513,10 +1727,15 @@ async fn insert_episode_list_entries(
     Ok(())
 }
 
-/// Loads the undeleted episodes of `anime_id` with their page keys and list entries.
+/// Loads the episodes of `anime_id` the merge may keep IDs for, with their page keys and list
+/// entries.
 ///
-/// Episodes come in episode-number order, and each episode's page keys and list entries
-/// in provider order, so two loads of the same rows give the same list.
+/// These are the undeleted episodes, then the soft-deleted ones, so the merge can bring one
+/// back when a provider lists its number again. The merge keeps the first episode per
+/// number, so an undeleted episode always wins over a deleted one, and of two deleted ones
+/// the later delete wins. Within each group
+/// episodes come in episode-number order, and each episode's page keys and list entries in
+/// provider order, so two loads of the same rows give the same list.
 ///
 /// # Errors
 ///
@@ -1530,8 +1749,8 @@ pub(crate) async fn load_known_episodes(
         r#"
         SELECT id, episode_number, title
         FROM episode
-        WHERE anime_id = $1 AND deleted_at IS NULL
-        ORDER BY episode_number, id
+        WHERE anime_id = $1
+        ORDER BY deleted_at IS NOT NULL, episode_number, deleted_at DESC, id
         "#,
         anime_id
     )
@@ -2317,6 +2536,8 @@ mod tests {
             &mut tx,
             anime_id,
             std::slice::from_ref(&listed_episode_reference),
+            Utc::now(),
+            None,
         )
         .await
         .unwrap();
@@ -2329,6 +2550,8 @@ mod tests {
             &mut tx,
             anime_id,
             std::slice::from_ref(&listed_episode_reference),
+            Utc::now(),
+            None,
         )
         .await
         .unwrap();
@@ -2347,6 +2570,8 @@ mod tests {
             &mut tx,
             anime_id,
             std::slice::from_ref(&moved_page_reference),
+            Utc::now(),
+            None,
         )
         .await
         .unwrap();
@@ -2384,9 +2609,10 @@ mod tests {
             list_entries: Vec::new(),
         };
         let mut tx = pool.begin().await.unwrap();
-        let page_owner_error = sync_anime_episodes(&mut tx, anime_id, &[conflicting_page_ref])
-            .await
-            .unwrap_err();
+        let page_owner_error =
+            sync_anime_episodes(&mut tx, anime_id, &[conflicting_page_ref], Utc::now(), None)
+                .await
+                .unwrap_err();
         assert!(page_owner_error.is_invalid_argument());
         tx.rollback().await.unwrap();
 
@@ -2400,10 +2626,15 @@ mod tests {
         .unwrap();
 
         let mut tx = pool.begin().await.unwrap();
-        let other_anime_error =
-            sync_anime_episodes(&mut tx, other_anime_id, &[moved_page_reference])
-                .await
-                .unwrap_err();
+        let other_anime_error = sync_anime_episodes(
+            &mut tx,
+            other_anime_id,
+            &[moved_page_reference],
+            Utc::now(),
+            None,
+        )
+        .await
+        .unwrap_err();
         assert!(other_anime_error.is_invalid_argument());
         tx.rollback().await.unwrap();
     }

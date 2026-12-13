@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        UPDATE episode\n        SET deleted_at = $2,\n            version = version + 1,\n            merge_requested_at = NULL,\n            updated_at = $2\n        WHERE id = ANY($1)\n        RETURNING id, version\n        ",
+  "query": "\n        UPDATE episode\n        SET deleted_at = $2,\n            version = version + 1,\n            merge_requested_at = NULL,\n            updated_at = $2\n        WHERE id = ANY($1) AND deleted_at IS NULL\n        RETURNING id, version\n        ",
   "describe": {
     "columns": [
       {
@@ -25,5 +25,5 @@
       false
     ]
   },
-  "hash": "dd73738e87d9178a3817727cf015807786b4ee89523bf1a9432247ea52a13c63"
+  "hash": "79ebaff60710705aa5837d389a57f9fa9b6ad9694938e9b370f87a2d15d12477"
 }

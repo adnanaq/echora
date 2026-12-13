@@ -24,6 +24,7 @@ use crate::anime_relations::{
     lock_anime_pages_exclusive, read_graph_neighbor_anime_ids, read_relating_anime_for_pages,
 };
 use crate::character::notify_characters_naming_anime_pages;
+use crate::episode::{release_lost_source_episodes, soft_delete_episodes};
 use crate::graph_projection::recompute_anime_pair_graph_edges;
 use crate::outbox::insert_catalogue_outbox_event;
 use crate::{Error, begin_read_snapshot, read_transaction_time};
@@ -910,53 +911,14 @@ async fn soft_delete_child_episodes(
     .fetch_all(&mut **transaction)
     .await?;
 
-    if locked_episode_ids.is_empty() {
-        return Ok(());
-    }
-
-    let mut deleted_episodes = sqlx::query!(
-        r#"
-        UPDATE episode
-        SET deleted_at = $2,
-            version = version + 1,
-            merge_requested_at = NULL,
-            updated_at = $2
-        WHERE id = ANY($1)
-        RETURNING id, version
-        "#,
+    soft_delete_episodes(
+        transaction,
+        anime_id,
         &locked_episode_ids,
         transaction_time,
+        traceparent,
     )
-    .fetch_all(&mut **transaction)
     .await?;
-    deleted_episodes.sort_unstable_by_key(|row| row.id);
-
-    sqlx::query!(
-        "DELETE FROM episode_source WHERE episode_id = ANY($1)",
-        &locked_episode_ids,
-    )
-    .execute(&mut **transaction)
-    .await?;
-
-    sqlx::query!(
-        "DELETE FROM graph_edge WHERE from_id = ANY($1) OR to_id = ANY($1)",
-        &locked_episode_ids,
-    )
-    .execute(&mut **transaction)
-    .await?;
-
-    for deleted_episode in deleted_episodes {
-        insert_catalogue_outbox_event(
-            transaction,
-            catalogue_subject(EntityType::Episode, CatalogueChange::Deleted),
-            deleted_episode.id,
-            deleted_episode.version,
-            Some(anime_id),
-            transaction_time,
-            traceparent,
-        )
-        .await?;
-    }
     Ok(())
 }
 
@@ -1707,6 +1669,9 @@ async fn insert_relinked_rows(
 }
 
 /// Updates versions, outbox events, character edges, and anime graph pairs for source-page changes.
+///
+/// A work losing a source page also loses the episode pages and list entries its episodes
+/// held from that page, so the gaining work can link them ([`release_lost_source_episodes`]).
 async fn apply_source_owner_changes(
     transaction: &mut Transaction<'_, Postgres>,
     notification: SourceChangeNotification<'_>,
@@ -1742,6 +1707,17 @@ async fn apply_source_owner_changes(
             }
         }
     }
+
+    let lost_sources: Vec<(Uuid, Provider)> = notification
+        .source_owner_changes
+        .iter()
+        .filter_map(|(&(provider, _), owner_change)| {
+            owner_change
+                .previous_owner_id
+                .map(|previous_owner_id| (previous_owner_id, provider))
+        })
+        .collect();
+    release_lost_source_episodes(transaction, &lost_sources).await?;
 
     let anime_ids_to_bump: Vec<Uuid> = notification
         .page_affected_anime_ids

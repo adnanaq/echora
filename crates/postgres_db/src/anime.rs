@@ -20,10 +20,7 @@ use crate::LookupText as _;
 use crate::anime_details::{replace_anime_details, validate_anime_details};
 use crate::anime_relations::{replace_relations_and_graph, validate_relations_and_graph};
 use crate::anime_schedule_and_stats::{replace_schedule_and_stats, validate_schedule_and_stats};
-use crate::episode::{
-    SyncAnimeEpisodesOutcome, load_known_episodes, sync_anime_episodes,
-    validate_anime_episode_references,
-};
+use crate::episode::{load_known_episodes, sync_anime_episodes, validate_anime_episode_references};
 use crate::outbox::{insert_catalogue_outbox_event, insert_outbox_row};
 use crate::provider_page::{record_page_sources, record_referenced_page_sources};
 use crate::{
@@ -94,7 +91,8 @@ pub struct LoadAnimeOutcome {
     pub partial_source_pages: Vec<PageKey>,
     /// Approved per-field corrections to apply after merging.
     pub corrections: Vec<FieldCorrectionRecord>,
-    /// Undeleted episodes the work already lists, so the merge keeps their IDs.
+    /// Episodes the work already lists, then its soft-deleted ones, so the merge keeps their IDs
+    /// and brings a deleted one back when a provider lists its number again.
     pub known_episodes: Vec<EpisodeReference>,
 }
 
@@ -175,7 +173,7 @@ pub struct SaveAnimeOutcome {
     pub has_changed: bool,
     /// Work version after the save attempt.
     pub version: i64,
-    /// Newly created episode IDs to refresh next.
+    /// Created or brought-back episode IDs to refresh next.
     pub created_episode_ids: Vec<Uuid>,
     /// Existing episode IDs whose list entries changed.
     pub updated_episode_ids: Vec<Uuid>,
@@ -561,10 +559,14 @@ async fn save_anime_in_tx(
     replace_anime_details(tx, input.anime_id, &input.details).await?;
     replace_schedule_and_stats(tx, input.anime_id, &input.schedule_and_stats).await?;
     replace_relations_and_graph(tx, input.anime_id, &input.relations_and_graph).await?;
-    let SyncAnimeEpisodesOutcome {
-        created_episode_ids,
-        updated_episode_ids,
-    } = sync_anime_episodes(tx, input.anime_id, &input.episodes).await?;
+    let synced_episodes = sync_anime_episodes(
+        tx,
+        input.anime_id,
+        &input.episodes,
+        now,
+        input.traceparent.as_deref(),
+    )
+    .await?;
     emit_anime_outbox_events(
         tx,
         input,
@@ -578,8 +580,8 @@ async fn save_anime_in_tx(
     Ok(SaveAnimeOutcome {
         has_changed: true,
         version: next_version,
-        created_episode_ids,
-        updated_episode_ids,
+        created_episode_ids: synced_episodes.created_episode_ids,
+        updated_episode_ids: synced_episodes.updated_episode_ids,
     })
 }
 
