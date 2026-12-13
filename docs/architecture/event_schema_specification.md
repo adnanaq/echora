@@ -581,6 +581,12 @@ message CreateAnimeResponse {  // ~~(ECHO-107)~~
 
 message RelinkPagesRequest {  // ~~(ECHO-107)~~
   repeated PageMove page_moves = 1;
+  repeated PageRename page_renames = 2;      // (ECHO-120)
+}
+
+message PageRename {  // (ECHO-120)
+  shared_proto.v1.PageKey old_page_key = 1;  // the address the provider no longer uses
+  shared_proto.v1.PageKey new_page_key = 2;  // same provider and entity type
 }
 
 message PageMove {  // ~~(ECHO-107)~~
@@ -938,6 +944,7 @@ message DuePage {  // (ECHO-108)
 - ~~**`StorePage`** stores a page and its responses only when its `fetched_at` is newer than the stored one, so a retried or late fetch never replaces newer data. It reports the page as changed when the hash of the responses differs, without reading the stored bodies. (ECHO-97)~~
 - ~~**`CreateAnime` and `RelinkPages`** recompute, in the same transaction, the `graph_edge` rows of every pair a linked or moved page touches: the pairs of the work that gains the page and those of the work that loses it. A relation stores only its target page, so it follows the page with no update. They also increase the version of every work that gains or loses a page, and of every work whose relation now points at a different work, so a merge that loaded before the move starts again. (ECHO-107) (ECHO-133)~~
 - ~~**`CreateAnime` writes partial-source links** from the cleaned seed. `SaveAnime` never writes them. (ECHO-107)~~
+- **`RelinkPages` renames pages.** Each `PageRename` moves every row naming the old work page key to the new key, in the same transaction as the moves: the source link in `anime_source`, the partial-source links in `anime_partial_source`, the relations other works store by that page (`anime_related_anime`, `anime_related_anime_claim`) and the appearances characters store by it (`character_animeography`). A row already naming the new key is kept once. The work keeps the page, so no graph edge changes, but its version increases, `merge_requested_at` is set and it is returned in `affected_anime_ids`, since its new page has never been fetched. The old `provider_page` row stays with no work, and a rename already applied is a no-op on retry. (ECHO-120)
 - **`Get*` answers `NOT_FOUND`** for an entity that is deleted or not merged yet, so consumers confirm deletes by reading back. Otherwise they return the entity with its version, which the vector service stores in the point. (ECHO-108)
 - **`ListEntityVersions`** pages through the visible entities of one kind with their versions, for the vector service's comparison job. (ECHO-108)
 - ~~**`StorePage` records a missing page instead of deleting it.** A fetch with `is_not_found` sets `missing_since` and counts the answer, and keeps the stored responses. Two answers a day apart create a `dead_page` review item, or, once the provider is trusted, set `is_dead`. Seed releases never remove pages. See [[Database Schema#4. Writes and Deletes|Database Schema]]. (ECHO-97)~~

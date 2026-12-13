@@ -640,6 +640,7 @@ Each entity is stored **once** under a UUIDv7 ID:
 
 - ~~A provider page is stored once under its page key: provider, entity type and address, such as `mal`, `anime`, `21`. (ECHO-97)~~
 - ~~When a seed release or discovery brings page keys, a key already linked as a source belongs to that entity. A key never seen before is a new entity, unless the matching rules or a review answer place it elsewhere. (ECHO-107)~~
+- A provider that changes a page's address, as Anime-Planet does when it changes a slug, gives the page a new key. When a release lists the new key for a stored work in place of the old one, every link naming the old key moves to the new key in one transaction, and the old `provider_page` row stays with no work. (ECHO-120)
 
 A work page is linked to a work in one of two tables, one per model field:
 - ~~**`anime_source`** (`Anime.sources`): the page lists this work. The page is merged into the work. A work has at most one source page per provider, and a page is the source of at most one work; both are plain unique constraints. (ECHO-97) (ECHO-133)~~
@@ -708,6 +709,10 @@ WHERE r.from_anime_id = 'uuid-a';
   - ~~Moving or removing the page does the same for those characters, in `RelinkPages` and `DeleteAnime`. (ECHO-107)~~
   - ~~A save that names a work page holds the page's advisory lock shared and a page link holds it exclusively, so saves naming one page run side by side and a link waits for them, and they for it. (ECHO-104)~~
 
+**A renamed page in stored responses.** A rename moves every link row from the old page key to the new one (ECHO-120), but the stored responses of other works' and characters' pages are kept as the provider sent them. A page fetched before the rename still names the old address, so the next merge of its work or character writes a row naming the old key again, which no work holds. The row resolves once that page is fetched again with the new address, and the relation or appearance still resolves through the entity's other providers' rows meanwhile. A provider that never updates its own link leaves that one row unresolved for good.
+
+**Later: an alias for renamed pages.** The old `provider_page` row could record the key it was renamed to, and the joins that find a target page's work would follow it, so a row naming the old key resolves. Built only if unresolved rows from renamed pages show up in practice.
+
 ---
 
 ### 4. Writes and Deletes
@@ -746,13 +751,10 @@ WHERE r.from_anime_id = 'uuid-a';
 
 **Recording a refresh.** `RecordRefresh`, the last activity of every refresh, sets `next_refresh_at`, the one column every due check reads:
 
-- **Every page fetched or not due:** ~~`refreshed_at = now()`, `refresh_failures = 0`, and `next_refresh_at = now() + REFRESH_AFTER_DAYS`, whether the merge changed something, changed nothing or did not run. (ECHO-108)~~
-- **Some pages failed:** ~~the same, except `next_refresh_at` is the earliest time a failed page may be tried again, `2^fetch_failures` hours after its failure, at most a week. A page that failed is not hidden until the next weekly sweep. It is never later than `now() + refresh_after`, so one page's long backoff does not hold back the entity's healthy pages. (ECHO-108)~~
+- **The refresh finished, with or without failed pages:** `refreshed_at = now()`, `refresh_failures = 0`, and `next_refresh_at = now() + refresh_after`, whether the merge changed something, changed nothing or did not run. `PagesFailed` is recorded as its own outcome but sets the same columns. (~~ECHO-117~~)
 - **The refresh failed:** ~~`refresh_failed_at = now()`, one more `refresh_failures`, and `next_refresh_at = now() + 2^refresh_failures` hours, at most a week, so a work that keeps failing is not picked by every sweep and every open. (ECHO-108)~~
 
-~~The workflow passes `REFRESH_AFTER_DAYS` with the call, since the setting belongs to the Update Service. (ECHO-108)~~
-
-When a refresh only fetches a subset of providers (`fetch_requested`) or only merges (`merge_requested`), the workflow — not `RecordRefresh` SQL — computes the `refresh_after` duration passed to `RecordRefresh` from the earliest remaining due (`fetched_at + REFRESH_AFTER_DAYS`) or retry (`fetch_failed_at + backoff`) time across live, fetchable, non-budgeted source pages, clamped to `(0, REFRESH_AFTER_DAYS]` (and passes `PagesFailed` when any such page still has an unresolved failure). `RecordRefresh` SQL must **not** compute `min(page.fetched_at)` across all linked rows directly, because `postgres_db` does not own `has_page_fetcher(provider, entity_type)` or `BUDGETED_PROVIDERS` and unfetchable (`fetched_at IS NULL`) or budgeted (`anidb`) pages would otherwise pin `next_refresh_at` in the past. (ECHO-117)
+The workflow computes `refresh_after` and passes it with the call: `REFRESH_AFTER_DAYS` after a full success, the earliest retry time of a failed page, and after a partial run, such as a remerge, the earliest due or retry time of its untouched pages, clamped to `[1 second, REFRESH_AFTER_DAYS]`. It counts only live source pages that have a page fetcher and are not budgeted. `RecordRefresh` SQL never computes a time from the stored pages itself, because `postgres_db` does not know `has_page_fetcher(provider, entity_type)` or `BUDGETED_PROVIDERS`, and unfetchable (`fetched_at IS NULL`) or budgeted (`anidb`) pages would otherwise pull `next_refresh_at` earlier or pin it in the past. See [[update_service#How a Refresh Runs|Update Service]]. (~~ECHO-117~~)
 
 ~~A page that fails every fetch attempt records `fetch_failed_at` and `fetch_failures` through `StorePage`, and the refresh goes on without it. (ECHO-97)~~
 
@@ -763,7 +765,7 @@ When a refresh only fetches a subset of providers (`fetch_requested`) or only me
 
 **Purging deleted rows.** A deleted entity keeps its own row for good, with its ID, version, `deleted_at` and `merged_into_anime_id`, so old links and users' lists can be redirected. Its detail rows (titles, genres, images and the others) are purged 30 days after the delete by the cleanup job. Unique constraints that a deleted row could block, such as an episode's number, count only undeleted rows. (ECHO-116)
 
-**Missing and dead pages.** A seed release never removes a work or a page; it only adds them and moves pages between works. A page is found to be gone only by a refresh. When `FetchPage` reports the provider's own "not found" (not a block or an error), `StorePage` records `missing_since` and counts `missing_answers`, and keeps the page's last stored responses, which still take part in merges. After two such answers at least a day apart, with no successful fetch between them, the page becomes a `dead_page` approval item. A reviewer's approval sets `is_dead`, which takes the page out of merges and refreshes; a rejection clears the count. Once reviews of a provider's dead pages keep being confirmed, its `DEAD_PAGE_REVIEW` setting is turned off and two answers a day apart set `is_dead` directly. A successful fetch clears both `missing_since` and `missing_answers`, so two isolated answers months apart never add up to a review item. (ECHO-97) (ECHO-131)
+**Missing and dead pages.** A seed release never removes a work or a page; it only adds them and moves pages between works. A renamed page is the one case where a release replaces a page key, and its old `provider_page` row still stays (see [[#1. Entities Built From Provider Pages|Entities Built From Provider Pages]]). (ECHO-120) A page is found to be gone only by a refresh. When `FetchPage` reports the provider's own "not found" (not a block or an error), `StorePage` records `missing_since` and counts `missing_answers`, and keeps the page's last stored responses, which still take part in merges. After two such answers at least a day apart, with no successful fetch between them, the page becomes a `dead_page` approval item. A reviewer's approval sets `is_dead`, which takes the page out of merges and refreshes; a rejection clears the count. Once reviews of a provider's dead pages keep being confirmed, its `DEAD_PAGE_REVIEW` setting is turned off and two answers a day apart set `is_dead` directly. A successful fetch clears both `missing_since` and `missing_answers`, so two isolated answers months apart never add up to a review item. (ECHO-97) (ECHO-131)
 
 **Merges the database requests.** A change made in the database that the next merge must see sets `merge_requested_at` on the entity in the same transaction: `CreateAnime`, `RelinkPages`, and an approved correction of a provider field, dead page or character merge. An AI-written text, or a correction of an AI-only field, writes the visible field itself and sets nothing (ECHO-162). The caller also sends the entity's refresh `merge_requested` at once, so the merge usually runs within seconds. The column guarantees it runs even when that signal is lost or nothing is refreshing the entity, such as a finished work's episode the sweep skips.
 
@@ -1039,7 +1041,7 @@ CREATE TABLE anime (  -- (ECHO-98)
   CHECK (merged_at IS NULL OR (title IS NOT NULL AND type IS NOT NULL AND status IS NOT NULL))
 );
 
--- The weekly sweep pages through active works in this order. A work due now (NULL) sorts
+-- The daily sweep pages through active works in this order. A work due now (NULL) sorts
 -- first as '-infinity', so the sort key has no NULL and keyset paging works on every page.
 -- Works whose merge the database requested; few at a time, so a partial index finds them
 CREATE INDEX anime_merge_requested_idx ON anime(merge_requested_at) WHERE merge_requested_at IS NOT NULL;  -- (ECHO-98)
@@ -2058,7 +2060,7 @@ Until then, those model fields are not stored.
 > **Linear:** ~~ECHO-108~~
 
 ```sql
--- ListDueEntities for works: those the weekly sweep refreshes, with keyset paging and a fixed cutoff.
+-- ListDueEntities for works: those the daily sweep refreshes, with keyset paging and a fixed cutoff.
 -- next_refresh_at already holds every rule: the refresh interval after a success, the earliest
 -- retry of a failed page, and the backoff after a failed refresh. NULL means due now, and sorts
 -- as '-infinity', so no part of the sort key is NULL. Unmerged works are due, and are included.

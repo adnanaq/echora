@@ -113,7 +113,7 @@ Every part of the service uses a feature of a library we already use, or of one 
 | Size of each tool result | None needed: `read_page` returns parts of a fixed length and `search_web` caps its results | The caps |
 | Instructions hidden in web text | Harness [`PromptInjectionDefender`](https://pydantic.dev/docs/ai/harness/prompt-injection-defender/), with its pattern check only, inside the writer attempt | An `id`, and the `on_detection` log |
 | Infrastructure retries | The Temporal activity retry policy, with the model client's own retries turned off | None |
-| The 7-day retry | The Update Service's existing weekly sweep, which already refreshes every work that is not older every 7 days, and each refresh starts the agent run | None |
+| The 7-day retry | The Update Service's existing daily sweep, which already refreshes every work that is not older every 7 days, and each refresh starts the agent run | None |
 | Blocked sources | SearXNG's `hostnames` plugin for search results, and the reader's `blocked_domains` for every redirect | The blocklist, and its suffix and path check in `read_page` |
 | Traces and metrics | Pydantic AI's OpenTelemetry instrumentation, sent to the existing collector through `libs/observability` | None |
 | Models | Pydantic AI's `VLLMProvider` | Configuration |
@@ -434,7 +434,7 @@ This replaces the earlier trigger, a change in the hash of the provider synopses
 
 - **Every refresh cycle starts it, except a remerge.** A cycle that only merges can still make a field due, such as an episode merged from its work's list, which has no page to fetch, so no cycle is skipped for fetching nothing. A remerge after a merge-version raise reaches every entity at once and changes no field's state, so it starts none. A save writes its fields itself, see [[#Who writes an AI-only field]], so it starts no refresh and no run.
 
-- **The 7-day rule comes from the weekly sweep.** The sweep already refreshes every work that is not older every 7 days, with the episodes and characters of ongoing and upcoming works, so a blank field of those is tried again on that cadence.
+- **The 7-day rule comes from the daily sweep.** The sweep already refreshes every work that is not older every 7 days, with the episodes and characters of ongoing and upcoming works, so a blank field of those is tried again on that cadence.
 - **A status change is seen by the refresh that saves it.**
 - **The rest is tried when opened.** Works older than 30 years, and the episodes and characters of finished works, refresh only when a user opens them, so their blank fields are tried then. This includes the `spoilers` of a finished work's characters, which become due when the work finishes but fill only once a character is opened. The [[#The fill pass|fill pass]] starts their runs without an open, in the first fill and when an agent branch is turned on.
 - **No provider load is added.** A run reads stored data, and goes to the `agent-service` queue.
@@ -446,7 +446,7 @@ The catalogue is filled in three phases, works, then episodes, then characters, 
 **The approval queue comes first.** Every kind of output starts at 100% review and the first feel list needs approvals, so `DecideApproval` and the review page's approval queue (P-ECHO-15) exist before the fill starts. (ECHO-167)
 
 1. **A pre-production stack.** PostgreSQL, Temporal, the Update Service, the Enrichment Service, the Agent Service and vLLM run outside production, on the production GPU or one like it, so the text is written by the models production uses.
-2. **Works.** `enabled_agent_branches` lists only the work's agent branch, and the seed load starts a refresh for every new work. Each refresh starts its run, and the refreshes of the new episodes and characters start theirs, which end at once with no agent branch turned on. Runs carry the `RefreshTrigger` search attribute of the refresh that started them, so before each page of refreshes the seed load also waits until its open runs fall below a limit, and Temporal never holds hundreds of thousands of open runs. The weekly sweep does not wait on runs, so a stopped GPU never stalls the provider refreshes, and its count of open refreshes names the refresh workflow types, since runs carry `sweep` too.
+2. **Works.** `enabled_agent_branches` lists only the work's agent branch, and the seed load starts a refresh for every new work. Each refresh starts its run, and the refreshes of the new episodes and characters start theirs, which end at once with no agent branch turned on. Runs carry the `RefreshTrigger` search attribute of the refresh that started them, so before each page of refreshes the seed load also waits until its open runs fall below a limit, and Temporal never holds hundreds of thousands of open runs. The daily sweep does not wait on runs, so a stopped GPU never stalls the provider refreshes, and its count of open refreshes names the refresh workflow types, since runs carry `sweep` too.
 3. **Waiting for the queue.** The works are done once the `agent-service` queue is empty. Open `ai_draft` items are reviewed before launch or carried over with the data.
 4. **Copying the data.** The PostgreSQL database is copied into production with `pg_dump` and `pg_restore`, and Qdrant's vectors from a snapshot or rebuilt from PostgreSQL. Temporal's history is not copied, since every run has finished or was stopped.
 5. **Launch.** From then on, refreshes, the sweep and the queue's priority and fairness keys start every run.
@@ -1466,7 +1466,7 @@ What Temporal offers for this kind of work, from its [Durable AI](https://docs.t
 - integrations with agent frameworks, Pydantic AI among them, not used here, see [[#Why one activity per attempt]];
 - `temporalio-mcp`, which runs MCP calls from workflow code as activities, not needed since no MCP server is used;
 - external payload storage for large inputs and outputs, not needed while a conversation stays below the payload limit;
-- Schedules, not used by the Agent Service: the Update Service's weekly sweep sets the 7-day cadence of the runs, and the feel pass is run by hand until its review policy moves past review all;
+- Schedules, not used by the Agent Service: the Update Service's daily sweep sets the 7-day cadence of the runs, and the feel pass is run by hand until its review policy moves past review all;
 - an AI cookbook, including a guardrail recipe that lays fixed code rules over an LLM verdict, as the code checks and the judge do here.
 
 ## Operations
