@@ -13,26 +13,30 @@
 //! - Downstream gRPC addresses and refresh defaults:
 //!   `POSTGRES_SERVICE_ADDRESS`, `ENRICHMENT_SERVICE_ADDRESS`, optional split
 //!   `ENRICHMENT_FETCH_SERVICE_ADDRESS` and `ENRICHMENT_MERGE_SERVICE_ADDRESS`,
-//!   `REFRESH_AFTER_DAYS`, `MERGE_VERSION`, `MERGE_FIRST_WAIT_MINUTES`, and
-//!   `ANIDB_DAILY_BUDGET`.
+//!   `REFRESH_AFTER_DAYS`, `MERGE_VERSION`, `MERGE_FIRST_WAIT_MINUTES`,
+//!   `BUDGETED_PROVIDERS`, and `ANIDB_DAILY_BUDGET`.
+//! - The sweep and other bulk refresh starters: `SWEEP_PAGE_SIZE`,
+//!   `ON_DEMAND_REFRESH_AGE_YEARS`, and `MAX_PENDING_BULK_REFRESHES`.
 //!
 //! Temporal SDK Core OTLP metrics reuse [`common::CommonSettings`] (`OTEL_ENABLED`,
 //! `OTEL_ENABLE_METRICS`, `OTEL_EXPORTER_OTLP_ENDPOINT`, and `ENVIRONMENT`) rather than
 //! reparsing OpenTelemetry settings.
 //!
 //! [`run_workers`] connects one Temporal client and lazy gRPC channels to `postgres_service`
-//! and `enrichment_service`, runs one worker per task queue the Update Service owns
+//! and `enrichment_service`, creates the daily sweep and 15-minute requested-merge schedules
+//! when they are missing, runs one worker per task queue the Update Service owns
 //! ([`list_worker_queue_specs`]), and drains every worker cleanly when the shutdown future
 //! resolves or any worker stops. [`configure_provider_queues`] applies the authoritative
 //! per-provider queue RPS limits to Temporal via `UpdateTaskQueueConfig` during deployment.
 
 mod grpc_clients;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::future::Future;
 use std::num::NonZeroU32;
 use std::pin::pin;
+use std::str::FromStr as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -48,11 +52,18 @@ pub use grpc_clients::{
     map_workflow_update_with_start_error,
 };
 use temporal_workflows::{
-    DEFAULT_ANIDB_DAILY_BUDGET, DEFAULT_MERGE_FIRST_WAIT_MINUTES, DEFAULT_MERGE_VERSION,
-    DEFAULT_REFRESH_AFTER_DAYS, DEFAULT_TEMPORAL_NAMESPACE, PAGE_FETCH_PROVIDERS,
-    REFRESH_TRIGGER_SEARCH_ATTRIBUTE, RefreshSettings, SECONDS_PER_MINUTE,
+    BulkRefreshSettings, DEFAULT_ANIDB_DAILY_BUDGET, DEFAULT_BUDGETED_PROVIDERS,
+    DEFAULT_MAX_PENDING_BULK_REFRESHES, DEFAULT_MERGE_FIRST_WAIT_MINUTES, DEFAULT_MERGE_VERSION,
+    DEFAULT_ON_DEMAND_REFRESH_AGE_YEARS, DEFAULT_REFRESH_AFTER_DAYS, DEFAULT_SWEEP_PAGE_SIZE,
+    DEFAULT_TEMPORAL_NAMESPACE, PAGE_FETCH_PROVIDERS, REFRESH_TRIGGER_SEARCH_ATTRIBUTE,
+    REQUESTED_MERGES_INTERVAL, REQUESTED_MERGES_SCHEDULE_ID, RefreshSettings,
+    RequestedMergesWorkflow, SECONDS_PER_MINUTE, SWEEP_CATALOGUE_INTERVAL,
+    SWEEP_CATALOGUE_SCHEDULE_ID, SweepCatalogueInput, SweepCatalogueWorkflow,
     UPDATE_SERVICE_TASK_QUEUE, UpdateServicePorts, UpdateServiceWorkerConfig, WorkerQueueSpec,
     build_update_service_worker_options, resolve_provider_worker_policy,
+};
+use temporalio_client::schedules::{
+    CreateScheduleOptions, ScheduleAction, ScheduleError, ScheduleOverlapPolicy, ScheduleSpec,
 };
 use temporalio_client::tonic::{Code, Request};
 use temporalio_client::{Client, ClientOptions, ConnectionOptions};
@@ -234,6 +245,10 @@ pub struct UpdateServiceSettings {
     pub merge_first_wait_minutes: u64,
     /// Daily `AniDB` request budget used to pace `provider-anidb` (`ANIDB_DAILY_BUDGET`, default `150`).
     pub anidb_daily_budget: NonZeroU32,
+    /// Providers whose pages refreshes never fetch (`BUDGETED_PROVIDERS`, default `anidb`).
+    pub budgeted_providers: BTreeSet<Provider>,
+    /// Page size, on-demand age and pending cap of the sweep and other bulk refresh starters.
+    pub bulk_refresh_settings: BulkRefreshSettings,
     /// Grace period before in-flight activities receive cancellation on worker shutdown.
     pub graceful_shutdown_period: Duration,
 }
@@ -272,7 +287,10 @@ impl UpdateServiceSettings {
     ///   valid URL without a path;
     /// - `REFRESH_AFTER_DAYS`, `MERGE_VERSION`, `MERGE_FIRST_WAIT_MINUTES`,
     ///   `ANIDB_DAILY_BUDGET`, or `WORKER_GRACEFUL_SHUTDOWN_SECONDS` is not a valid
-    ///   positive/non-negative integer.
+    ///   positive/non-negative integer;
+    /// - `BUDGETED_PROVIDERS` names an unknown provider;
+    /// - `SWEEP_PAGE_SIZE` is outside `1..=1000`, `ON_DEMAND_REFRESH_AGE_YEARS` is above
+    ///   `1000`, or `MAX_PENDING_BULK_REFRESHES` is `0`.
     ///
     /// # Examples
     ///
@@ -351,6 +369,8 @@ impl UpdateServiceSettings {
             DEFAULT_GRACEFUL_SHUTDOWN_SECONDS,
             0,
         )?;
+        let budgeted_providers = parse_budgeted_providers(lookup("BUDGETED_PROVIDERS"))?;
+        let bulk_refresh_settings = load_bulk_refresh_settings(&lookup)?;
 
         Ok(Self {
             connection: queue_settings.connection,
@@ -365,6 +385,8 @@ impl UpdateServiceSettings {
             merge_version,
             merge_first_wait_minutes,
             anidb_daily_budget: queue_settings.anidb_daily_budget,
+            budgeted_providers,
+            bulk_refresh_settings,
             graceful_shutdown_period: Duration::from_secs(graceful_shutdown_seconds),
         })
     }
@@ -394,6 +416,7 @@ impl UpdateServiceSettings {
                 self.merge_first_wait_minutes
                     .saturating_mul(SECONDS_PER_MINUTE),
             )
+            .with_budgeted_providers(self.budgeted_providers.iter().copied())
     }
 }
 
@@ -429,6 +452,8 @@ impl fmt::Debug for UpdateServiceSettings {
             .field("merge_version", &self.merge_version)
             .field("merge_first_wait_minutes", &self.merge_first_wait_minutes)
             .field("anidb_daily_budget", &self.anidb_daily_budget)
+            .field("budgeted_providers", &self.budgeted_providers)
+            .field("bulk_refresh_settings", &self.bulk_refresh_settings)
             .field("graceful_shutdown_period", &self.graceful_shutdown_period)
             .finish_non_exhaustive()
     }
@@ -539,6 +564,7 @@ pub fn build_all_worker_options(
         graceful_shutdown_period: Some(settings.graceful_shutdown_period),
         ports: ports.clone(),
         refresh_settings: settings.refresh_settings(),
+        bulk_refresh_settings: settings.bulk_refresh_settings,
         anidb_daily_budget: settings.anidb_daily_budget,
     };
     list_worker_queue_specs()
@@ -563,7 +589,8 @@ pub fn build_all_worker_options(
 ///
 /// Returns an error if the Temporal runtime or connection fails, the namespace does not
 /// exist, the `RefreshTrigger` search attribute has the wrong type or cannot be created,
-/// a worker cannot be created, or any worker fails while running.
+/// a schedule cannot be created, a worker cannot be created, or any worker fails while
+/// running.
 ///
 /// # Examples
 ///
@@ -853,6 +880,7 @@ async fn start_workers(
 ) -> anyhow::Result<Vec<Worker>> {
     let client = connect_temporal_client(&settings.connection, &settings.namespace).await?;
     register_refresh_trigger_attribute(&client, &settings.namespace).await?;
+    create_missing_schedules(&client).await?;
 
     let postgres_channel = Endpoint::from_shared(settings.postgres_service_address.to_string())
         .context("invalid POSTGRES_SERVICE_ADDRESS endpoint")?
@@ -941,6 +969,142 @@ async fn register_refresh_trigger_attribute(
             "failed to create search attribute {REFRESH_TRIGGER_SEARCH_ATTRIBUTE} in {namespace}"
         ))),
     }
+}
+
+/// Creates the daily sweep and 15-minute requested-merge schedules when they are missing.
+///
+/// Temporal's databases can be lost, so the Update Service recreates its schedules instead of
+/// relying on server setup. A schedule that exists is left as it is, so an operator's change,
+/// such as a pause, survives restarts, and a second replica creating it at the same moment
+/// gets `ALREADY_EXISTS`, which counts as done. Both schedules set the `Skip` overlap policy
+/// explicitly, so a run still going when the next is due is not started twice.
+///
+/// # Errors
+///
+/// Returns an error if Temporal refuses to create a schedule for any other reason.
+///
+/// # Examples
+///
+/// ```no_run
+/// use temporalio_client::Client;
+/// use update_service::create_missing_schedules;
+///
+/// # async fn example(client: &Client) -> anyhow::Result<()> {
+/// create_missing_schedules(client).await?;
+/// # Ok(())
+/// # }
+/// ```
+pub async fn create_missing_schedules(client: &Client) -> anyhow::Result<()> {
+    create_schedule_when_missing(
+        client,
+        SWEEP_CATALOGUE_SCHEDULE_ID,
+        ScheduleAction::start_workflow(
+            SweepCatalogueWorkflow::run,
+            SweepCatalogueInput::default(),
+            UPDATE_SERVICE_TASK_QUEUE,
+            SWEEP_CATALOGUE_SCHEDULE_ID,
+        ),
+        SWEEP_CATALOGUE_INTERVAL,
+    )
+    .await?;
+    create_schedule_when_missing(
+        client,
+        REQUESTED_MERGES_SCHEDULE_ID,
+        ScheduleAction::start_workflow(
+            RequestedMergesWorkflow::run,
+            (),
+            UPDATE_SERVICE_TASK_QUEUE,
+            REQUESTED_MERGES_SCHEDULE_ID,
+        ),
+        REQUESTED_MERGES_INTERVAL,
+    )
+    .await
+}
+
+/// Creates the schedule `schedule_id` running `action` every `interval`, unless it exists.
+async fn create_schedule_when_missing(
+    client: &Client,
+    schedule_id: &str,
+    action: ScheduleAction,
+    interval: Duration,
+) -> anyhow::Result<()> {
+    let options = CreateScheduleOptions::builder()
+        .action(action)
+        .spec(ScheduleSpec::from_interval(interval))
+        .overlap_policy(ScheduleOverlapPolicy::Skip)
+        .build();
+    match client.create_schedule(schedule_id, options).await {
+        Ok(_) => {
+            event!(
+                name: "update_service.schedule.created",
+                Level::INFO,
+                schedule.id = schedule_id,
+                schedule.interval_seconds = interval.as_secs(),
+                "created schedule {{schedule.id}} every {{schedule.interval_seconds}} seconds",
+            );
+            Ok(())
+        }
+        Err(ScheduleError::Rpc(status)) if status.code() == Code::AlreadyExists => Ok(()),
+        Err(other) => {
+            Err(anyhow::Error::from(other)
+                .context(format!("failed to create schedule {schedule_id}")))
+        }
+    }
+}
+
+/// Parses `BUDGETED_PROVIDERS`, a comma-separated list of provider names.
+///
+/// Unset keeps [`DEFAULT_BUDGETED_PROVIDERS`]; a set but blank value budgets no provider, so
+/// refreshes fetch every provider's pages.
+fn parse_budgeted_providers(raw_value: Option<String>) -> anyhow::Result<BTreeSet<Provider>> {
+    let Some(provider_list) = raw_value else {
+        return Ok(DEFAULT_BUDGETED_PROVIDERS.into_iter().collect());
+    };
+    provider_list
+        .split(',')
+        .map(str::trim)
+        .filter(|provider_name| !provider_name.is_empty())
+        .map(|provider_name| {
+            Provider::from_str(provider_name).map_err(|parse_error| {
+                anyhow!(
+                    "invalid BUDGETED_PROVIDERS: {provider_name:?} is not a provider: {parse_error}"
+                )
+            })
+        })
+        .collect()
+}
+
+/// Loads `SWEEP_PAGE_SIZE`, `ON_DEMAND_REFRESH_AGE_YEARS` and `MAX_PENDING_BULK_REFRESHES`.
+fn load_bulk_refresh_settings(
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<BulkRefreshSettings> {
+    let page_size = parse_min_int(
+        "SWEEP_PAGE_SIZE",
+        find_non_blank(lookup, "SWEEP_PAGE_SIZE"),
+        DEFAULT_SWEEP_PAGE_SIZE,
+        1,
+    )?;
+    let on_demand_refresh_age_years = parse_min_int(
+        "ON_DEMAND_REFRESH_AGE_YEARS",
+        find_non_blank(lookup, "ON_DEMAND_REFRESH_AGE_YEARS"),
+        DEFAULT_ON_DEMAND_REFRESH_AGE_YEARS,
+        0,
+    )?;
+    let max_pending_bulk_refreshes = parse_min_int(
+        "MAX_PENDING_BULK_REFRESHES",
+        find_non_blank(lookup, "MAX_PENDING_BULK_REFRESHES"),
+        DEFAULT_MAX_PENDING_BULK_REFRESHES,
+        1,
+    )?;
+    BulkRefreshSettings::new()
+        .try_with_page_size(page_size)
+        .and_then(|settings| {
+            settings.try_with_on_demand_refresh_age_years(on_demand_refresh_age_years)
+        })
+        .and_then(|settings| {
+            settings.try_with_max_pending_bulk_refreshes(max_pending_bulk_refreshes)
+        })
+        .map_err(|settings_error| anyhow!("invalid sweep settings: {settings_error}"))
 }
 
 fn find_non_blank(lookup: impl Fn(&str) -> Option<String>, key: &str) -> Option<String> {

@@ -14,19 +14,21 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::Context as _;
 use echora_domain::{EntityType, PageKey, Provider};
-use echora_protos::postgres_service_proto::v1::EntityPage;
+use echora_protos::postgres_service_proto::v1::{DueEntity as ProtoDueEntity, EntityPage};
 use echora_protos::shared_proto::v1::{EntityType as ProtoEntityType, PageKey as ProtoPageKey};
 use futures::future::BoxFuture;
 use support::{MockCatalogueState, start_configurable_mock_grpc_server};
 use temporal_workflows::testing::start_local_environment;
 use temporal_workflows::{
-    CatalogueDataPort, CharacterFetchTarget, DEFAULT_ANIDB_DAILY_BUDGET, FetchRequestedUpdate,
-    MergeAttemptOutcome, MergeEntityOutput, PortError, RefreshCharacterWorkflow,
+    BulkRefreshSettings, CatalogueDataPort, CharacterFetchTarget, DEFAULT_ANIDB_DAILY_BUDGET,
+    DueCursor, DueEntitiesRequest, DueEntity, FetchRequestedUpdate, MergeAttemptOutcome,
+    MergeEntityOutput, PortError, RefreshAnimeWorkflow, RefreshCharacterWorkflow,
     RefreshEpisodeWorkflow, RefreshOutcome, RefreshPageOutput, RefreshSettings, RefreshState,
-    RefreshTrigger, StartEntityWorkflowsInput, UpdateServicePorts, UpdateServiceWorkerConfig,
-    WorkerQueueSpec, WorkflowStarterPort, WriteSynopsisWorkflow,
-    build_refresh_character_workflow_id, build_refresh_episode_workflow_id,
-    build_update_service_worker_options, build_write_synopsis_workflow_id,
+    RefreshTarget, RefreshTrigger, StartEntityWorkflowsInput, UpdateServicePorts,
+    UpdateServiceWorkerConfig, WorkerQueueSpec, WorkflowStarterPort, WriteSynopsisWorkflow,
+    build_refresh_anime_workflow_id, build_refresh_character_workflow_id,
+    build_refresh_episode_workflow_id, build_update_service_worker_options,
+    build_write_synopsis_workflow_id,
 };
 use temporalio_client::errors::{
     WorkflowStartError, WorkflowUpdateError, WorkflowUpdateWithStartError,
@@ -311,16 +313,181 @@ async fn grpc_catalogue_adapter_covers_happy_blocked_transient_aborted_and_page_
     }
     state.lock().expect("lock").fail_save_invalid = false;
 
-    for (entity_type, entity_id, outcome) in [
-        (EntityType::Anime, anime_id, RefreshOutcome::Succeeded),
-        (EntityType::Episode, episode_id, RefreshOutcome::PagesFailed),
-        (EntityType::Character, character_id, RefreshOutcome::Failed),
+    for (entity_type, entity_id, outcome, refresh_after) in [
+        (
+            EntityType::Anime,
+            anime_id,
+            RefreshOutcome::Succeeded,
+            Duration::from_hours(168),
+        ),
+        (
+            EntityType::Episode,
+            episode_id,
+            RefreshOutcome::PagesFailed,
+            Duration::from_secs(7_200),
+        ),
+        (
+            EntityType::Character,
+            character_id,
+            RefreshOutcome::Failed,
+            Duration::ZERO,
+        ),
     ] {
         adapter
-            .record_refresh(entity_type, entity_id, outcome, 7)
+            .record_refresh(entity_type, entity_id, outcome, refresh_after)
             .await?;
     }
-    assert_eq!(state.lock().expect("lock").recorded.len(), 3);
+    {
+        let guard = state.lock().expect("lock");
+        assert_eq!(guard.recorded.len(), 3);
+        assert_eq!(
+            guard.recorded_refresh_after_seconds,
+            vec![604_800, 7_200, 0]
+        );
+    }
+
+    let cursor_entity_id = Uuid::now_v7();
+    let due_now_id = Uuid::now_v7();
+    let due_later_id = Uuid::now_v7();
+    state.lock().expect("lock").due_entities = vec![
+        ProtoDueEntity {
+            entity_id: due_now_id.to_string(),
+            next_refresh_at: None,
+        },
+        ProtoDueEntity {
+            entity_id: due_later_id.to_string(),
+            next_refresh_at: Some(prost_types::Timestamp {
+                seconds: 1_700_000_100,
+                nanos: 0,
+            }),
+        },
+    ];
+    let due_entities = adapter
+        .list_due_entities(DueEntitiesRequest {
+            entity_type: EntityType::Episode,
+            due_before_epoch_seconds: 1_700_000_500,
+            on_demand_refresh_age_years: 30,
+            page_size: 2,
+            previous_page_cursor: Some(DueCursor {
+                next_refresh_at_epoch_seconds: Some(1_700_000_000),
+                entity_id: cursor_entity_id,
+            }),
+            merge_version: 4,
+        })
+        .await?;
+    assert_eq!(
+        due_entities,
+        vec![
+            DueEntity {
+                entity_id: due_now_id,
+                next_refresh_at_epoch_seconds: None,
+            },
+            DueEntity {
+                entity_id: due_later_id,
+                next_refresh_at_epoch_seconds: Some(1_700_000_100),
+            },
+        ]
+    );
+    {
+        let guard = state.lock().expect("lock");
+        let due_request = guard.due_requests.last().expect("due request sent");
+        assert_eq!(due_request.entity_type, i32::from(ProtoEntityType::Episode));
+        assert_eq!(
+            due_request.due_before.map(|timestamp| timestamp.seconds),
+            Some(1_700_000_500)
+        );
+        assert_eq!(due_request.on_demand_refresh_age_years, 30);
+        assert_eq!(due_request.page_size, 2);
+        assert_eq!(due_request.merge_version, 4);
+        let sent_cursor = due_request
+            .previous_page_cursor
+            .as_ref()
+            .expect("cursor sent");
+        assert_eq!(sent_cursor.entity_id, cursor_entity_id.to_string());
+        assert_eq!(
+            sent_cursor
+                .next_refresh_at
+                .map(|timestamp| timestamp.seconds),
+            Some(1_700_000_000)
+        );
+    }
+    let first_page = adapter
+        .list_due_entities(DueEntitiesRequest {
+            entity_type: EntityType::Anime,
+            due_before_epoch_seconds: 1_700_000_500,
+            on_demand_refresh_age_years: 0,
+            page_size: 1_000,
+            previous_page_cursor: None,
+            merge_version: 1,
+        })
+        .await?;
+    assert_eq!(first_page.len(), 2);
+    assert!(
+        state
+            .lock()
+            .expect("lock")
+            .due_requests
+            .last()
+            .is_some_and(|due_request| due_request.previous_page_cursor.is_none())
+    );
+    let oversized_page_err = adapter
+        .list_due_entities(DueEntitiesRequest {
+            entity_type: EntityType::Anime,
+            due_before_epoch_seconds: 0,
+            on_demand_refresh_age_years: 0,
+            page_size: u32::MAX,
+            previous_page_cursor: None,
+            merge_version: 1,
+        })
+        .await
+        .expect_err("a page size beyond int32 must be refused before sending");
+    assert!(oversized_page_err.is_non_retryable());
+    state.lock().expect("lock").due_entities = vec![ProtoDueEntity {
+        entity_id: "not-a-uuid".to_owned(),
+        next_refresh_at: None,
+    }];
+    let malformed_due_err = adapter
+        .list_due_entities(DueEntitiesRequest {
+            entity_type: EntityType::Anime,
+            due_before_epoch_seconds: 0,
+            on_demand_refresh_age_years: 0,
+            page_size: 1,
+            previous_page_cursor: None,
+            merge_version: 1,
+        })
+        .await
+        .expect_err("a malformed entity ID must fail non-retryably");
+    assert!(malformed_due_err.is_non_retryable());
+
+    let requested_merge_id = Uuid::now_v7();
+    state.lock().expect("lock").requested_merge_ids = vec![requested_merge_id.to_string()];
+    let requested_merges = adapter
+        .list_requested_merges(EntityType::Character, 250)
+        .await?;
+    assert_eq!(requested_merges, vec![requested_merge_id]);
+    {
+        let guard = state.lock().expect("lock");
+        let merge_request = guard
+            .requested_merge_requests
+            .last()
+            .expect("requested-merge request sent");
+        assert_eq!(
+            merge_request.entity_type,
+            i32::from(ProtoEntityType::Character)
+        );
+        assert_eq!(merge_request.limit, 250);
+    }
+    let oversized_limit_err = adapter
+        .list_requested_merges(EntityType::Anime, u32::MAX)
+        .await
+        .expect_err("a limit beyond int32 must be refused before sending");
+    assert!(oversized_limit_err.is_non_retryable());
+    state.lock().expect("lock").requested_merge_ids = vec!["bad".to_owned()];
+    let malformed_merge_err = adapter
+        .list_requested_merges(EntityType::Anime, 1)
+        .await
+        .expect_err("a malformed entity ID must fail non-retryably");
+    assert!(malformed_merge_err.is_non_retryable());
 
     state.lock().expect("lock").empty_fetch_page = true;
     let missing_page_err = adapter
@@ -371,10 +538,32 @@ async fn grpc_catalogue_adapter_covers_happy_blocked_transient_aborted_and_page_
     }
     assert!(
         adapter
-            .record_refresh(EntityType::Anime, anime_id, RefreshOutcome::Succeeded, 7)
+            .record_refresh(
+                EntityType::Anime,
+                anime_id,
+                RefreshOutcome::Succeeded,
+                Duration::from_secs(60)
+            )
             .await
             .is_err()
     );
+    let refused_due_err = adapter
+        .list_due_entities(DueEntitiesRequest {
+            entity_type: EntityType::Anime,
+            due_before_epoch_seconds: 0,
+            on_demand_refresh_age_years: 0,
+            page_size: 1,
+            previous_page_cursor: None,
+            merge_version: 1,
+        })
+        .await
+        .expect_err("INVALID_ARGUMENT from ListDueEntities must fail");
+    assert!(refused_due_err.is_non_retryable());
+    let refused_merge_err = adapter
+        .list_requested_merges(EntityType::Anime, 1)
+        .await
+        .expect_err("INVALID_ARGUMENT from ListRequestedMerges must fail");
+    assert!(refused_merge_err.is_non_retryable());
 
     Ok(())
 }
@@ -514,9 +703,24 @@ impl CatalogueDataPort for HoldingCataloguePort {
         _entity_type: EntityType,
         _entity_id: Uuid,
         _outcome: RefreshOutcome,
-        _refresh_after_days: i64,
+        _refresh_after: Duration,
     ) -> BoxFuture<'_, Result<(), PortError>> {
         Box::pin(async { Ok(()) })
+    }
+
+    fn list_due_entities(
+        &self,
+        _request: DueEntitiesRequest,
+    ) -> BoxFuture<'_, Result<Vec<DueEntity>, PortError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn list_requested_merges(
+        &self,
+        _entity_type: EntityType,
+        _limit: u32,
+    ) -> BoxFuture<'_, Result<Vec<Uuid>, PortError>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 }
 
@@ -601,6 +805,7 @@ async fn temporal_workflow_starter_starts_and_deduplicates_downstream_workflows(
         graceful_shutdown_period: None,
         ports,
         refresh_settings: RefreshSettings::default(),
+        bulk_refresh_settings: BulkRefreshSettings::default(),
         anidb_daily_budget: DEFAULT_ANIDB_DAILY_BUDGET,
     };
     let mut worker = Worker::new(
@@ -612,19 +817,34 @@ async fn temporal_workflow_starter_starts_and_deduplicates_downstream_workflows(
     let starter = TemporalWorkflowStarter::new(client.clone());
     assert!(format!("{starter:?}").contains("TemporalWorkflowStarter"));
     let anime_id = Uuid::now_v7();
+    let anime_started = Uuid::now_v7();
+    let anime_merged = Uuid::now_v7();
     let ep_created = Uuid::now_v7();
     let ep_overlap = Uuid::now_v7();
     let ep_updated = Uuid::now_v7();
     let ch_created = Uuid::now_v7();
     let ch_fetch = Uuid::now_v7();
+    let ch_merged = Uuid::now_v7();
 
     let (worker_res, test_res): (_, anyhow::Result<()>) = tokio::join!(worker.run(), async {
         let input = StartEntityWorkflowsInput {
-            synopsis_anime_id: Some(anime_id),
             // Intentionally includes duplicate and overlapping IDs to verify deduplication.
-            created_episode_ids: vec![ep_created, ep_created, ep_overlap],
-            updated_episode_ids: vec![ep_overlap, ep_updated],
-            character_ids: vec![ch_created, ch_created, ch_fetch],
+            refresh_starts: vec![
+                RefreshTarget::new(EntityType::Episode, ep_created),
+                RefreshTarget::new(EntityType::Episode, ep_created),
+                RefreshTarget::new(EntityType::Episode, ep_overlap),
+                RefreshTarget::new(EntityType::Character, ch_created),
+                RefreshTarget::new(EntityType::Character, ch_created),
+                RefreshTarget::new(EntityType::Character, ch_fetch),
+                RefreshTarget::new(EntityType::Anime, anime_started),
+                RefreshTarget::new(EntityType::Anime, anime_merged),
+            ],
+            merge_requests: vec![
+                RefreshTarget::new(EntityType::Episode, ep_overlap),
+                RefreshTarget::new(EntityType::Episode, ep_updated),
+                RefreshTarget::new(EntityType::Anime, anime_merged),
+                RefreshTarget::new(EntityType::Character, ch_merged),
+            ],
             character_fetch_requests: vec![
                 CharacterFetchTarget {
                     character_id: ch_fetch,
@@ -642,13 +862,23 @@ async fn temporal_workflow_starter_starts_and_deduplicates_downstream_workflows(
                         priority: NonZeroU32::new(2),
                     },
                 },
+                CharacterFetchTarget {
+                    character_id: ch_merged,
+                    fetch: FetchRequestedUpdate {
+                        providers: vec![Provider::Mal],
+                        max_age: Duration::ZERO,
+                        priority: None,
+                    },
+                },
             ],
+            synopsis_anime_id: Some(anime_id),
             trigger: RefreshTrigger::Fanout,
             priority: None,
         };
-        // 1 synopsis + 3 unique episodes + 1 plain character + 1 fetched character = 6 actions.
+        // 3 episodes + 2 characters started or merged (the fetched one is covered by its
+        // update) + 1 merged character + 2 works + 2 character fetches + 1 synopsis = 10.
         let started_count = starter.start_entity_workflows(input.clone()).await?;
-        assert_eq!(started_count, 6);
+        assert_eq!(started_count, 10);
 
         let ep_handle = client.get_workflow_handle::<RefreshEpisodeWorkflow>(
             build_refresh_episode_workflow_id(ep_created),
@@ -656,19 +886,35 @@ async fn temporal_workflow_starter_starts_and_deduplicates_downstream_workflows(
         let ch_handle = client.get_workflow_handle::<RefreshCharacterWorkflow>(
             build_refresh_character_workflow_id(ch_fetch),
         );
+        let anime_handle = client.get_workflow_handle::<RefreshAnimeWorkflow>(
+            build_refresh_anime_workflow_id(anime_merged),
+        );
         let syn_handle = client.get_workflow_handle::<WriteSynopsisWorkflow>(
             build_write_synopsis_workflow_id(anime_id),
         );
         let ep_run_before = fetch_run_id(&ep_handle).await?;
         let ch_run_before = fetch_run_id(&ch_handle).await?;
+        let anime_run_before = fetch_run_id(&anime_handle).await?;
         let syn_run_before = fetch_run_id(&syn_handle).await?;
 
         let deduplicated_count = starter.start_entity_workflows(input).await?;
-        assert_eq!(deduplicated_count, 6);
+        assert_eq!(deduplicated_count, 10);
 
         assert_eq!(fetch_run_id(&ep_handle).await?, ep_run_before);
         assert_eq!(fetch_run_id(&ch_handle).await?, ch_run_before);
+        assert_eq!(fetch_run_id(&anime_handle).await?, anime_run_before);
         assert_eq!(fetch_run_id(&syn_handle).await?, syn_run_before);
+
+        // Eight refresh workflows run under `fanout`; the synopsis workflow carries the same
+        // trigger but is not a refresh, so the count leaves it out.
+        let fanout_count = wait_for_running_refreshes(&starter, RefreshTrigger::Fanout, 8).await?;
+        assert_eq!(fanout_count, 8);
+        assert_eq!(
+            starter
+                .count_running_refreshes(RefreshTrigger::Sweep)
+                .await?,
+            0
+        );
 
         // Invalid update priority (> 5) must be rejected non-retryably by #[update_validator].
         let rejected_err = starter
@@ -702,12 +948,36 @@ async fn temporal_workflow_starter_starts_and_deduplicates_downstream_workflows(
 
     let stopped_err = starter
         .start_entity_workflows(StartEntityWorkflowsInput {
-            created_episode_ids: vec![Uuid::now_v7()],
+            refresh_starts: vec![RefreshTarget::new(EntityType::Episode, Uuid::now_v7())],
             ..StartEntityWorkflowsInput::default()
         })
         .await
         .expect_err("starting workflow after server shutdown must fail retryably");
     assert!(stopped_err.is_retryable());
     assert!(stopped_err.source().is_some());
+    let stopped_count_err = starter
+        .count_running_refreshes(RefreshTrigger::Sweep)
+        .await
+        .expect_err("counting after server shutdown must fail retryably");
+    assert!(stopped_count_err.is_retryable());
     Ok(())
+}
+
+/// Polls `count_running_refreshes` until it reaches `expected_count` or the wait runs out.
+///
+/// Temporal's visibility store is eventually consistent, so a just-started workflow can take
+/// a moment to be counted.
+async fn wait_for_running_refreshes(
+    starter: &TemporalWorkflowStarter,
+    trigger: RefreshTrigger,
+    expected_count: usize,
+) -> anyhow::Result<usize> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let running_count = starter.count_running_refreshes(trigger).await?;
+        if running_count >= expected_count || tokio::time::Instant::now() >= deadline {
+            return Ok(running_count);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }

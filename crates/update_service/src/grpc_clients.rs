@@ -1,6 +1,6 @@
 //! gRPC service clients (`64 MiB` + gzip) and Temporal workflow starter adapters.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -14,6 +14,7 @@ use echora_protos::enrichment_service_proto::v1::{
 };
 use echora_protos::postgres_service_proto::v1::postgres_service_client::PostgresServiceClient;
 use echora_protos::postgres_service_proto::v1::{
+    DueCursor as ProtoDueCursor, ListDueEntitiesRequest, ListRequestedMergesRequest,
     LoadAnimeRequest, LoadCharacterRequest, LoadEpisodeRequest, LoadRefreshStateRequest,
     RecordRefreshRequest, RefreshOutcome as ProtoRefreshOutcome, SaveAnimeRequest,
     SaveCharacterRequest, SaveEpisodeRequest, StorePageRequest,
@@ -27,24 +28,25 @@ use opentelemetry::global;
 use opentelemetry::metrics::Gauge;
 use prost::Message;
 use temporal_workflows::{
-    CatalogueDataPort, CharacterFetchTarget, EntityPageSummary, FetchRequestedUpdate,
-    MergeAttemptOutcome, MergeEntityOutput, PortError, REFRESH_TRIGGER_SEARCH_ATTRIBUTE,
-    RefreshCharacterWorkflow, RefreshEntityInput, RefreshEpisodeWorkflow, RefreshOutcome,
-    RefreshPageOutput, RefreshState, RefreshTrigger, SECONDS_PER_DAY, StartEntityWorkflowsInput,
+    CatalogueDataPort, CharacterFetchTarget, DueCursor, DueEntitiesRequest, DueEntity,
+    EntityPageSummary, FetchRequestedUpdate, MergeAttemptOutcome, MergeEntityOutput, PortError,
+    REFRESH_TRIGGER_SEARCH_ATTRIBUTE, RefreshAnimeWorkflow, RefreshCharacterWorkflow,
+    RefreshEntityInput, RefreshEpisodeWorkflow, RefreshOutcome, RefreshPageOutput, RefreshState,
+    RefreshTarget, RefreshTrigger, SECONDS_PER_DAY, StartEntityWorkflowsInput,
     SynopsisWorkflowInput, UPDATE_SERVICE_TASK_QUEUE, WorkflowStarterPort, WriteSynopsisWorkflow,
-    build_priority, build_refresh_character_workflow_id, build_refresh_episode_workflow_id,
+    build_priority, build_refresh_entity_workflow_id, build_running_refreshes_query,
     build_write_synopsis_workflow_id, encode_workflow_input, merge_priority,
 };
 use temporalio_client::errors::{
     WorkflowStartError, WorkflowUpdateError, WorkflowUpdateWithStartError,
 };
 use temporalio_client::{
-    Client, NamespacedClient as _, WorkflowIdConflictPolicy, WorkflowStartOptions,
-    WorkflowUpdateWithStartOptions,
+    Client, NamespacedClient as _, WorkflowCountOptions, WorkflowIdConflictPolicy,
+    WorkflowStartOptions, WorkflowUpdateWithStartOptions,
 };
-use temporalio_common::Priority;
 use temporalio_common::data_converters::RawValue;
 use temporalio_common::search_attributes::{SearchAttributeKey, SearchAttributes};
+use temporalio_common::{HasWorkflowDefinition, Priority, SignalDefinition};
 use tonic::Code;
 use tonic::codec::CompressionEncoding;
 use tonic::transport::Channel;
@@ -369,17 +371,19 @@ fn to_proto_duration(duration: Duration) -> prost_types::Duration {
     })
 }
 
+/// Parses one UUID string returned by `PostgresService`.
+fn parse_uuid(field_name: &str, raw_id: &str) -> Result<Uuid, PortError> {
+    Uuid::parse_str(raw_id).map_err(|err| {
+        PortError::non_retryable(format!("invalid UUID in {field_name} ({raw_id:?}): {err}"))
+            .with_source(err)
+    })
+}
+
 /// Parses a list of UUID strings returned by `PostgresService`.
-fn parse_uuid_list(field_name: &str, raw_ids: Vec<String>) -> Result<Vec<Uuid>, PortError> {
+fn parse_uuid_list(field_name: &str, raw_ids: &[String]) -> Result<Vec<Uuid>, PortError> {
     raw_ids
-        .into_iter()
-        .map(|raw_id| {
-            Uuid::parse_str(&raw_id).map_err(|err| {
-                PortError::non_retryable(format!(
-                    "invalid UUID in {field_name} ({raw_id:?}): {err}"
-                ))
-            })
-        })
+        .iter()
+        .map(|raw_id| parse_uuid(field_name, raw_id))
         .collect()
 }
 
@@ -450,8 +454,14 @@ async fn merge_anime_rpc(
     map_save_result(postgres.save_anime(save_request).await, |saved| {
         Ok(MergeEntityOutput {
             has_changed: saved.has_changed,
-            created_episode_ids: parse_uuid_list("created_episode_ids", saved.created_episode_ids)?,
-            updated_episode_ids: parse_uuid_list("updated_episode_ids", saved.updated_episode_ids)?,
+            created_episode_ids: parse_uuid_list(
+                "created_episode_ids",
+                &saved.created_episode_ids,
+            )?,
+            updated_episode_ids: parse_uuid_list(
+                "updated_episode_ids",
+                &saved.updated_episode_ids,
+            )?,
             // TODO(ECHO-165): remove with `provider_synopses_hash`, once every refresh
             // starts the agent run and the run decides what is due.
             has_changed_synopses: false,
@@ -681,7 +691,7 @@ impl CatalogueDataPort for GrpcCatalogueAdapter {
         entity_type: EntityType,
         entity_id: Uuid,
         outcome: RefreshOutcome,
-        refresh_after_days: i64,
+        refresh_after: Duration,
     ) -> BoxFuture<'_, Result<(), PortError>> {
         let mut postgres = self.postgres.clone();
         Box::pin(async move {
@@ -690,22 +700,101 @@ impl CatalogueDataPort for GrpcCatalogueAdapter {
                 RefreshOutcome::PagesFailed => ProtoRefreshOutcome::PagesFailed,
                 RefreshOutcome::Failed => ProtoRefreshOutcome::Failed,
             };
-            let refresh_seconds = refresh_after_days.max(1).saturating_mul(SECONDS_PER_DAY);
             postgres
                 .record_refresh(RecordRefreshRequest {
                     entity_type: ProtoEntityType::from(entity_type).into(),
                     entity_id: entity_id.to_string(),
                     outcome: proto_outcome.into(),
-                    refresh_after: Some(prost_types::Duration {
-                        seconds: refresh_seconds,
-                        nanos: 0,
-                    }),
+                    refresh_after: Some(to_proto_duration(refresh_after)),
                 })
                 .await
                 .map_err(map_grpc_status)?;
             Ok(())
         })
     }
+
+    fn list_due_entities(
+        &self,
+        request: DueEntitiesRequest,
+    ) -> BoxFuture<'_, Result<Vec<DueEntity>, PortError>> {
+        let mut postgres = self.postgres.clone();
+        Box::pin(async move {
+            let response = postgres
+                .list_due_entities(build_list_due_entities_request(request)?)
+                .await
+                .map_err(map_grpc_status)?
+                .into_inner();
+            response
+                .entities
+                .into_iter()
+                .map(|due_entity| {
+                    Ok(DueEntity {
+                        entity_id: parse_uuid("ListDueEntities entity_id", &due_entity.entity_id)?,
+                        next_refresh_at_epoch_seconds: due_entity
+                            .next_refresh_at
+                            .map(|timestamp| timestamp.seconds),
+                    })
+                })
+                .collect()
+        })
+    }
+
+    fn list_requested_merges(
+        &self,
+        entity_type: EntityType,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<Vec<Uuid>, PortError>> {
+        let mut postgres = self.postgres.clone();
+        Box::pin(async move {
+            let response = postgres
+                .list_requested_merges(ListRequestedMergesRequest {
+                    entity_type: ProtoEntityType::from(entity_type).into(),
+                    limit: to_proto_count("limit", limit)?,
+                })
+                .await
+                .map_err(map_grpc_status)?
+                .into_inner();
+            parse_uuid_list("ListRequestedMerges entity_ids", &response.entity_ids)
+        })
+    }
+}
+
+/// Builds the `ListDueEntities` request for one page of `request`.
+fn build_list_due_entities_request(
+    request: DueEntitiesRequest,
+) -> Result<ListDueEntitiesRequest, PortError> {
+    Ok(ListDueEntitiesRequest {
+        entity_type: ProtoEntityType::from(request.entity_type).into(),
+        due_before: Some(prost_types::Timestamp {
+            seconds: request.due_before_epoch_seconds,
+            nanos: 0,
+        }),
+        on_demand_refresh_age_years: to_proto_count(
+            "on_demand_refresh_age_years",
+            request.on_demand_refresh_age_years,
+        )?,
+        page_size: to_proto_count("page_size", request.page_size)?,
+        previous_page_cursor: request.previous_page_cursor.map(build_proto_due_cursor),
+        merge_version: request.merge_version,
+    })
+}
+
+/// Converts a [`DueCursor`] into its proto message.
+fn build_proto_due_cursor(cursor: DueCursor) -> ProtoDueCursor {
+    ProtoDueCursor {
+        next_refresh_at: cursor
+            .next_refresh_at_epoch_seconds
+            .map(|seconds| prost_types::Timestamp { seconds, nanos: 0 }),
+        entity_id: cursor.entity_id.to_string(),
+    }
+}
+
+/// Converts a count setting into the proto's `int32`, refusing a value that does not fit.
+fn to_proto_count(field_name: &str, count: u32) -> Result<i32, PortError> {
+    i32::try_from(count).map_err(|err| {
+        PortError::non_retryable(format!("{field_name} {count} does not fit an int32: {err}"))
+            .with_source(err)
+    })
 }
 
 /// Temporal-client-backed [`WorkflowStarterPort`] starting top-level downstream workflows.
@@ -779,40 +868,50 @@ impl StartDispatchContext {
     /// Executes one downstream workflow start, signal-with-start, or update-with-start.
     async fn execute(&self, client: &Client, action: WorkflowStartAction) -> Result<(), PortError> {
         match action {
-            WorkflowStartAction::StartEpisode(episode_id) => {
-                let raw_input = self.encode_entity_input(client, episode_id)?;
-                client
-                    .start_workflow(
-                        RefreshEpisodeWorkflow::run,
-                        raw_input,
-                        self.build_start_options(build_refresh_episode_workflow_id(episode_id)),
-                    )
-                    .await
-                    .map_err(map_workflow_start_error)?;
-            }
-            WorkflowStartAction::SignalMergeEpisode(episode_id) => {
-                let raw_input = self.encode_entity_input(client, episode_id)?;
-                client
-                    .signal_with_start_workflow(
-                        RefreshEpisodeWorkflow::run,
-                        raw_input,
-                        RefreshEpisodeWorkflow::merge_requested,
-                        (),
-                        self.build_start_options(build_refresh_episode_workflow_id(episode_id)),
-                    )
-                    .await
-                    .map_err(map_workflow_start_error)?;
-            }
-            WorkflowStartAction::StartCharacter(character_id) => {
-                let raw_input = self.encode_entity_input(client, character_id)?;
-                client
-                    .start_workflow(
-                        RefreshCharacterWorkflow::run,
-                        raw_input,
-                        self.build_start_options(build_refresh_character_workflow_id(character_id)),
-                    )
-                    .await
-                    .map_err(map_workflow_start_error)?;
+            WorkflowStartAction::Refresh {
+                target,
+                needs_merge,
+            } => {
+                let raw_input = self.encode_entity_input(client, target.entity_id)?;
+                let options = self.build_start_options(build_refresh_entity_workflow_id(
+                    target.entity_type,
+                    target.entity_id,
+                ));
+                match target.entity_type {
+                    EntityType::Anime => {
+                        dispatch_refresh(
+                            client,
+                            RefreshAnimeWorkflow::run,
+                            RefreshAnimeWorkflow::merge_requested,
+                            raw_input,
+                            needs_merge,
+                            options,
+                        )
+                        .await
+                    }
+                    EntityType::Episode => {
+                        dispatch_refresh(
+                            client,
+                            RefreshEpisodeWorkflow::run,
+                            RefreshEpisodeWorkflow::merge_requested,
+                            raw_input,
+                            needs_merge,
+                            options,
+                        )
+                        .await
+                    }
+                    EntityType::Character => {
+                        dispatch_refresh(
+                            client,
+                            RefreshCharacterWorkflow::run,
+                            RefreshCharacterWorkflow::merge_requested,
+                            raw_input,
+                            needs_merge,
+                            options,
+                        )
+                        .await
+                    }
+                }
             }
             WorkflowStartAction::UpdateFetchCharacter(target) => {
                 let raw_input = self.encode_entity_input(client, target.character_id)?;
@@ -822,12 +921,14 @@ impl StartDispatchContext {
                         raw_input,
                         RefreshCharacterWorkflow::fetch_requested,
                         target.fetch,
-                        self.build_update_with_start_options(build_refresh_character_workflow_id(
+                        self.build_update_with_start_options(build_refresh_entity_workflow_id(
+                            EntityType::Character,
                             target.character_id,
                         )),
                     )
                     .await
                     .map_err(map_workflow_update_with_start_error)?;
+                Ok(())
             }
             WorkflowStartAction::StartSynopsis(anime_id) => {
                 client
@@ -842,17 +943,49 @@ impl StartDispatchContext {
                     )
                     .await
                     .map_err(map_workflow_start_error)?;
+                Ok(())
             }
         }
-        Ok(())
     }
+}
+
+/// Starts a refresh, or signals `merge_requested` with signal-with-start when `needs_merge`.
+///
+/// One function serves the work, episode and character refreshes, which differ only in their
+/// workflow and signal definitions.
+async fn dispatch_refresh<W, S>(
+    client: &Client,
+    workflow: W,
+    merge_signal: S,
+    raw_input: RawValue,
+    needs_merge: bool,
+    options: WorkflowStartOptions,
+) -> Result<(), PortError>
+where
+    W: HasWorkflowDefinition<Input = RawValue>,
+    S: SignalDefinition<Workflow = W::Run, Input = ()>,
+{
+    if needs_merge {
+        client
+            .signal_with_start_workflow(workflow, raw_input, merge_signal, (), options)
+            .await
+            .map_err(map_workflow_start_error)?;
+    } else {
+        client
+            .start_workflow(workflow, raw_input, options)
+            .await
+            .map_err(map_workflow_start_error)?;
+    }
+    Ok(())
 }
 
 /// One downstream workflow start, signal-with-start, or update-with-start action.
 enum WorkflowStartAction {
-    StartEpisode(Uuid),
-    SignalMergeEpisode(Uuid),
-    StartCharacter(Uuid),
+    /// Starts the target's refresh, or signals `merge_requested` when `needs_merge`.
+    Refresh {
+        target: RefreshTarget,
+        needs_merge: bool,
+    },
     UpdateFetchCharacter(CharacterFetchTarget),
     StartSynopsis(Uuid),
 }
@@ -874,48 +1007,48 @@ fn merge_fetch_requests(existing: &mut FetchRequestedUpdate, incoming: FetchRequ
 
 /// Deduplicates downstream workflow dispatch actions so conflicting IDs run once.
 ///
-/// If an episode appears in both `created_episode_ids` and `updated_episode_ids`,
-/// `SignalMergeEpisode` wins. If a character appears in both `character_ids` and
-/// `character_fetch_requests`, `UpdateFetchCharacter` wins.
+/// Each item reads `<overlap>: <action sent>`.
+///
+/// - A target in both `refresh_starts` and `merge_requests`: one signal-with-start of
+///   `merge_requested`, since a plain start could join a running refresh without the merge.
+/// - A character in `refresh_starts` and `character_fetch_requests`: one update-with-start,
+///   which starts the refresh when none runs.
+/// - A character in `merge_requests` and `character_fetch_requests`: both, since a fetch only
+///   merges when a page changed.
+/// - Repeated fetch requests for one character: one request with the union of providers, the
+///   smallest `max_age` and the highest priority.
 fn build_deduplicated_actions(input: StartEntityWorkflowsInput) -> Vec<WorkflowStartAction> {
-    let mut episode_needs_merge: BTreeMap<Uuid, bool> = BTreeMap::new();
-    for episode_id in input.created_episode_ids {
-        episode_needs_merge.entry(episode_id).or_insert(false);
+    let mut merge_needed_by_target: BTreeMap<RefreshTarget, bool> = BTreeMap::new();
+    for target in input.refresh_starts {
+        merge_needed_by_target.entry(target).or_insert(false);
     }
-    for episode_id in input.updated_episode_ids {
-        episode_needs_merge.insert(episode_id, true);
+    for target in input.merge_requests {
+        merge_needed_by_target.insert(target, true);
     }
 
     let mut character_fetches: BTreeMap<Uuid, FetchRequestedUpdate> = BTreeMap::new();
-    for target in input.character_fetch_requests {
+    for fetch_target in input.character_fetch_requests {
         character_fetches
-            .entry(target.character_id)
-            .and_modify(|existing| merge_fetch_requests(existing, target.fetch.clone()))
-            .or_insert(target.fetch);
-    }
-
-    let mut plain_characters: BTreeSet<Uuid> = BTreeSet::new();
-    for character_id in input.character_ids {
-        if !character_fetches.contains_key(&character_id) {
-            plain_characters.insert(character_id);
-        }
+            .entry(fetch_target.character_id)
+            .and_modify(|existing| merge_fetch_requests(existing, fetch_target.fetch.clone()))
+            .or_insert(fetch_target.fetch);
     }
 
     let mut actions = Vec::with_capacity(
-        episode_needs_merge.len()
-            + plain_characters.len()
+        merge_needed_by_target.len()
             + character_fetches.len()
             + usize::from(input.synopsis_anime_id.is_some()),
     );
-    for (episode_id, needs_merge) in episode_needs_merge {
-        if needs_merge {
-            actions.push(WorkflowStartAction::SignalMergeEpisode(episode_id));
-        } else {
-            actions.push(WorkflowStartAction::StartEpisode(episode_id));
+    for (target, needs_merge) in merge_needed_by_target {
+        let is_covered_by_fetch = !needs_merge
+            && target.entity_type == EntityType::Character
+            && character_fetches.contains_key(&target.entity_id);
+        if !is_covered_by_fetch {
+            actions.push(WorkflowStartAction::Refresh {
+                target,
+                needs_merge,
+            });
         }
-    }
-    for character_id in plain_characters {
-        actions.push(WorkflowStartAction::StartCharacter(character_id));
     }
     for (character_id, fetch) in character_fetches {
         actions.push(WorkflowStartAction::UpdateFetchCharacter(
@@ -957,6 +1090,24 @@ impl WorkflowStarterPort for TemporalWorkflowStarter {
                 .await?;
 
             Ok(dispatched_count)
+        })
+    }
+
+    fn count_running_refreshes(
+        &self,
+        trigger: RefreshTrigger,
+    ) -> BoxFuture<'_, Result<usize, PortError>> {
+        let client = self.client.clone();
+        Box::pin(async move {
+            let running_count = client
+                .count_workflows(
+                    build_running_refreshes_query(trigger),
+                    WorkflowCountOptions::default(),
+                )
+                .await
+                .map_err(|err| PortError::retryable(err.to_string()).with_source(err))?
+                .count();
+            Ok(running_count)
         })
     }
 }

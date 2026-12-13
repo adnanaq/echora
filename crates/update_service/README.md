@@ -6,7 +6,7 @@ The Temporal worker binary for Echora's Update Service. It opens one Temporal cl
 
 | Queue | What runs on it |
 | --- | --- |
-| `update-service` | `RefreshAnimeWorkflow`, `RefreshEpisodeWorkflow`, `RefreshCharacterWorkflow`, `load_refresh_state`, `record_page_failure`, `merge_anime`, `merge_episode`, `merge_character`, `start_entity_workflows`, and `record_refresh` |
+| `update-service` | `RefreshAnimeWorkflow`, `RefreshEpisodeWorkflow`, `RefreshCharacterWorkflow`, `SweepCatalogueWorkflow`, `RequestedMergesWorkflow`, `load_refresh_state`, `record_page_failure`, `merge_anime`, `merge_episode`, `merge_character`, `start_entity_workflows`, `record_refresh`, `start_due_refreshes`, `signal_requested_merges`, and `has_bulk_refresh_capacity` |
 | `provider-<name>` | `refresh_page` fetches for that provider, one queue per provider the enrichment service fetches |
 
 ## Configuration
@@ -42,8 +42,16 @@ Worker Versioning, shutdown drain, downstream gRPC endpoints, and refresh defaul
 | `MERGE_VERSION` | `1` | Current mapping/merge code version |
 | `MERGE_FIRST_WAIT_MINUTES` | `10` | Wait after the first stored page before merging |
 | `ANIDB_DAILY_BUDGET` | `150` | Daily AniDB request budget used to pace `provider-anidb` (`budget / 86_400` RPS) |
+| `BUDGETED_PROVIDERS` | `anidb` | Comma-separated providers whose work and character pages refreshes never fetch; a set but blank value budgets none |
+| `SWEEP_PAGE_SIZE` | `500` | Entities the sweep lists and starts per page, and requested merges signalled per kind per pass; 1 to 1000 |
+| `ON_DEMAND_REFRESH_AGE_YEARS` | `30` | Works first aired longer ago, with their episodes and characters, refresh only when opened; 0 to 1000 |
+| `MAX_PENDING_BULK_REFRESHES` | `500` | Running refreshes a sweep or seed load allows before it waits |
 
 The binary refuses to start when a value is not one it accepts, when `WORKER_VERSIONING_BEHAVIOR` is set with versioning off, when the namespace does not exist on the server, or when `RefreshTrigger` exists with a non-`Keyword` type.
+
+## Schedules
+
+At startup the binary creates two schedules when they are missing: `sweep-catalogue`, which starts `SweepCatalogueWorkflow` daily, and `requested-merges`, which starts `RequestedMergesWorkflow` every 15 minutes, both with the `Skip` overlap policy. An existing schedule is left as it is, so an operator's pause or change survives restarts, and a lost Temporal database needs no manual setup.
 
 ## Shutdown
 
@@ -72,11 +80,11 @@ Run `update_service configure-queues` once per deploy (for example as a pre-depl
 ## Layout
 
 - `src/main.rs` sets `MiMalloc` as the allocator, parses the optional `configure-queues` subcommand, starts telemetry, loads the settings, and runs either queue configuration or the worker fleet until `SIGINT` or `SIGTERM`.
-- `src/lib.rs` defines `QueueConfigSettings`, `UpdateServiceSettings`, `ConfiguredProviderQueue`, `configure_provider_queues`, `configure_provider_queues_with_client`, `build_runtime_options`, `list_worker_queue_specs`, `build_all_worker_options`, and `run_workers`.
+- `src/lib.rs` defines `QueueConfigSettings`, `UpdateServiceSettings`, `ConfiguredProviderQueue`, `configure_provider_queues`, `configure_provider_queues_with_client`, `create_missing_schedules`, `build_runtime_options`, `list_worker_queue_specs`, `build_all_worker_options`, and `run_workers`.
 - `src/grpc_clients.rs` defines `GrpcCatalogueAdapter`, `TemporalWorkflowStarter` (with batch target deduplication and `execute_update_with_start_workflow` for `fetch_requested` updates), gzip/64 MiB tonic client builders, and exhaustive gRPC and Temporal client error mapping (`map_workflow_start_error`, `map_workflow_update_with_start_error`) using shared protobuf stubs from `crates/echora_protos`.
 - `tests/support/mod.rs` holds the shared in-process gRPC mock server and workflow-completion helpers.
-- `tests/worker_config.rs` covers settings, worker options, OpenTelemetry runtime options, and `run_workers` against a local dev server.
-- `tests/grpc_integration.rs` tests `GrpcCatalogueAdapter` (anime, episode, character merges and scheduling), `TemporalWorkflowStarter`, gzip round-trips, and `ServiceBlockedError` metadata against in-process gRPC mocks.
+- `tests/worker_config.rs` covers settings, worker options, OpenTelemetry runtime options, the startup schedules, and `run_workers` against a local dev server.
+- `tests/grpc_integration.rs` tests `GrpcCatalogueAdapter` (anime, episode, character merges, due and requested-merge listing, and scheduling), `TemporalWorkflowStarter` (deduplication and the running-refresh count), gzip round-trips, and `ServiceBlockedError` metadata against in-process gRPC mocks.
 - `tests/server.rs` runs the binary and covers both shutdown signals and startup failures.
 
 ## Tests
