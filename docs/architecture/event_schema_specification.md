@@ -78,7 +78,7 @@ message CatalogueEvent {  // (ECHO-90)
   - ~~Episodes are removed this way. (ECHO-103)~~
   - Characters are removed this way, by the character merge and the cleanup job. (P-ECHO-23) (ECHO-116)
   - A consumer reads a deleted entity back like any other, and `Get*` answers `NOT_FOUND`, which confirms the delete. (ECHO-114)
-- **Removing an episode.** When an episode is removed and `episode.deleted` is sent, for example when a work's merge no longer lists it, is not decided yet. (ECHO-103) (no issue yet)
+- **Removing an episode.** A work's save removes an episode it does not list that has no page links, no list entries and no corrections, and sends `episode.deleted`. The soft-deleted episode keeps its ID and comes back, with `episode.created` at its next merge, when a provider lists its number again. See [[Database Schema#4. Writes and Deletes|Database Schema]]. (~~ECHO-117~~)
 
 ## Notification Events
 
@@ -462,7 +462,7 @@ message LoadAnimeResponse {  // (ECHO-98)
   repeated shared_proto.v1.StoredPage source_pages = 2;
   repeated shared_proto.v1.PageKey partial_source_pages = 3;
   repeated shared_proto.v1.FieldCorrection corrections = 4;
-  repeated shared_proto.v1.EpisodeReference known_episodes = 5;      // undeleted episodes, so the merge keeps their IDs (ECHO-103)
+  repeated shared_proto.v1.EpisodeReference known_episodes = 5;      // undeleted episodes, then soft-deleted ones, so the merge keeps their IDs (ECHO-103) (~~ECHO-117~~)
 }
 
 message SaveAnimeRequest {  // (ECHO-98)
@@ -944,6 +944,7 @@ message DuePage {  // (ECHO-108)
 - ~~**`StorePage`** stores a page and its responses only when its `fetched_at` is newer than the stored one, so a retried or late fetch never replaces newer data. It reports the page as changed when the hash of the responses differs, without reading the stored bodies. (ECHO-97)~~
 - ~~**`CreateAnime` and `RelinkPages`** recompute, in the same transaction, the `graph_edge` rows of every pair a linked or moved page touches: the pairs of the work that gains the page and those of the work that loses it. A relation stores only its target page, so it follows the page with no update. They also increase the version of every work that gains or loses a page, and of every work whose relation now points at a different work, so a merge that loaded before the move starts again. (ECHO-107) (ECHO-133)~~
 - ~~**`CreateAnime` writes partial-source links** from the cleaned seed. `SaveAnime` never writes them. (ECHO-107)~~
+- **`RelinkPages` frees the episode pages of a lost source page.** When a work loses a source page, by a move or a demotion to partial source, the same transaction deletes the episode pages and list entries its episodes held from that page, and increases those episodes' versions, so the work gaining the page can link them. An episode that keeps pages, list entries or corrections is marked for a merge; the losing work's next save deletes one left with nothing. (~~ECHO-117~~)
 - **`RelinkPages` renames pages.** Each `PageRename` moves every row naming the old work page key to the new key, in the same transaction as the moves: the source link in `anime_source`, the partial-source links in `anime_partial_source`, the relations other works store by that page (`anime_related_anime`, `anime_related_anime_claim`) and the appearances characters store by it (`character_animeography`). A row already naming the new key is kept once. The work keeps the page, so no graph edge changes, but its version increases, `merge_requested_at` is set and it is returned in `affected_anime_ids`, since its new page has never been fetched. The old `provider_page` row stays with no work, and a rename already applied is a no-op on retry. (ECHO-120)
 - **`Get*` answers `NOT_FOUND`** for an entity that is deleted or not merged yet, so consumers confirm deletes by reading back. Otherwise they return the entity with its version, which the vector service stores in the point. (ECHO-108)
 - **`ListEntityVersions`** pages through the visible entities of one kind with their versions, for the vector service's comparison job. (ECHO-108)
