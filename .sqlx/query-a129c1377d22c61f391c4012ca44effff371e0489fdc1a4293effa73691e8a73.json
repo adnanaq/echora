@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                UPDATE anime\n                SET refreshed_at = now(),\n                    refresh_failures = 0,\n                    next_refresh_at = now() + $2,\n                    refreshed_version = coalesce($3, version),\n                    merge_requested_at = CASE\n                        WHEN $4 AND version = $3 THEN NULL\n                        ELSE merge_requested_at\n                    END\n                WHERE id = $1 AND deleted_at IS NULL\n                ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Interval",
+        "Int8",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a129c1377d22c61f391c4012ca44effff371e0489fdc1a4293effa73691e8a73"
+}

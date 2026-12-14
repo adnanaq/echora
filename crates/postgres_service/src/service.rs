@@ -468,10 +468,15 @@ impl PostgresService for PostgresGrpcService {
                 })
                 .collect(),
             merge_version: refresh_state.merge_version,
+            version: refresh_state.version,
+            is_merge_requested: refresh_state.is_merge_requested,
         }))
     }
 
     /// Records the outcome of an entity refresh and updates `next_refresh_at`.
+    ///
+    /// Stores `loaded_version` as the entity's `refreshed_version`, and a finished refresh with
+    /// `has_nothing_to_merge` clears a merge request the entity still holds at that version.
     ///
     /// # Errors
     ///
@@ -488,9 +493,17 @@ impl PostgresService for PostgresGrpcService {
         let outcome = map_refresh_outcome(req.outcome)?;
         let refresh_after = parse_proto_duration(req.refresh_after)?;
 
-        record_refresh(&self.pool, entity_type, entity_id, outcome, refresh_after)
-            .await
-            .map_err(|err| map_db_error(&err))?;
+        record_refresh(
+            &self.pool,
+            entity_type,
+            entity_id,
+            outcome,
+            refresh_after,
+            req.loaded_version,
+            req.has_nothing_to_merge,
+        )
+        .await
+        .map_err(|err| map_db_error(&err))?;
 
         Ok(Response::new(RecordRefreshResponse {}))
     }
@@ -2070,11 +2083,14 @@ mod tests {
         assert_eq!(pages_resp.pages.len(), 1);
         assert_eq!(pages_resp.merge_version, Some(1));
 
-        // RecordRefresh (Succeeded, PagesFailed, Failed)
-        for outcome in [
-            ProtoRefreshOutcome::Succeeded as i32,
-            ProtoRefreshOutcome::PagesFailed as i32,
-            ProtoRefreshOutcome::Failed as i32,
+        // RecordRefresh (Failed, PagesFailed, Succeeded)
+        for (outcome, loaded_version) in [
+            (ProtoRefreshOutcome::Failed as i32, None),
+            (ProtoRefreshOutcome::PagesFailed as i32, None),
+            (
+                ProtoRefreshOutcome::Succeeded as i32,
+                Some(pages_resp.version),
+            ),
         ] {
             service
                 .record_refresh(Request::new(RecordRefreshRequest {
@@ -2085,6 +2101,8 @@ mod tests {
                         seconds: 7 * 86_400,
                         nanos: 0,
                     }),
+                    loaded_version,
+                    has_nothing_to_merge: loaded_version.is_some(),
                 }))
                 .await
                 .expect("record_refresh");
@@ -2138,12 +2156,14 @@ mod tests {
         .execute(&pool)
         .await
         .expect("insert broadcast");
-        sqlx::query("UPDATE anime SET merge_requested_at = $2 WHERE id = $1")
-            .bind(anime_id)
-            .bind(now)
-            .execute(&pool)
-            .await
-            .expect("set merge_requested_at");
+        sqlx::query(
+            "UPDATE anime SET version = version + 1, merge_requested_at = $2 WHERE id = $1",
+        )
+        .bind(anime_id)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .expect("request a merge");
 
         let upcoming = service
             .list_upcoming_episodes(Request::new(ListUpcomingEpisodesRequest { window_days: 7 }))
@@ -2260,6 +2280,8 @@ mod tests {
                     entity_id: anime_id.to_string(),
                     outcome: ProtoRefreshOutcome::Unspecified as i32,
                     refresh_after: None,
+                    loaded_version: None,
+                    has_nothing_to_merge: false,
                 }))
                 .await
                 .expect_err("unspecified outcome")
@@ -2273,6 +2295,8 @@ mod tests {
                     entity_id: anime_id.to_string(),
                     outcome: ProtoRefreshOutcome::Succeeded as i32,
                     refresh_after: None,
+                    loaded_version: None,
+                    has_nothing_to_merge: false,
                 }))
                 .await
                 .expect_err("missing refresh_after")
@@ -2474,6 +2498,8 @@ mod tests {
                         seconds: 60,
                         nanos: 0,
                     }),
+                    loaded_version: None,
+                    has_nothing_to_merge: false,
                 }))
                 .await
                 .map(|_| ()),
@@ -2640,6 +2666,63 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../postgres_db/migrations")]
+    async fn list_due_entities_page_size_one_returns_sub_second_cursor_times(pool: PgPool) {
+        let first_work = Uuid::now_v7();
+        let second_work = Uuid::now_v7();
+        for (anime_id, next_refresh_at) in [
+            (first_work, "2026-01-01 00:00:00.250+00"),
+            (second_work, "2026-01-01 00:00:00.750+00"),
+        ] {
+            sqlx::query(
+                "INSERT INTO anime (id, merge_version, next_refresh_at)
+                 VALUES ($1, 1, $2::timestamptz)",
+            )
+            .bind(anime_id)
+            .bind(next_refresh_at)
+            .execute(&pool)
+            .await
+            .expect("insert due work");
+        }
+        let service = build_service(pool);
+        let mut listed_rows = Vec::new();
+        let mut previous_page_cursor = None;
+        loop {
+            let due_page = service
+                .list_due_entities(Request::new(ListDueEntitiesRequest {
+                    entity_type: ProtoEntityType::Anime as i32,
+                    due_before: Some(to_proto_timestamp(Utc::now())),
+                    on_demand_refresh_age_years: 30,
+                    page_size: 1,
+                    previous_page_cursor: previous_page_cursor.take(),
+                    merge_version: 1,
+                }))
+                .await
+                .expect("list_due_entities")
+                .into_inner();
+            let Some(last_row) = due_page.entities.last() else {
+                break;
+            };
+            previous_page_cursor = Some(ProtoDueCursor {
+                next_refresh_at: last_row.next_refresh_at,
+                entity_id: last_row.entity_id.clone(),
+            });
+            listed_rows.extend(due_page.entities.into_iter().map(|row| {
+                (
+                    row.entity_id,
+                    row.next_refresh_at.map(|timestamp| timestamp.nanos),
+                )
+            }));
+        }
+        assert_eq!(
+            listed_rows,
+            vec![
+                (first_work.to_string(), Some(250_000_000)),
+                (second_work.to_string(), Some(750_000_000)),
+            ]
+        );
+    }
+
+    #[sqlx::test(migrations = "../postgres_db/migrations")]
     async fn list_due_entities_invalid_request_returns_invalid_argument(pool: PgPool) {
         let service = build_service(pool);
         let valid_request = ListDueEntitiesRequest {
@@ -2688,7 +2771,7 @@ mod tests {
                 ..valid_request.clone()
             },
             ListDueEntitiesRequest {
-                page_size: postgres_db::MAX_PAGE_SIZE + 1,
+                page_size: i32::from(echora_domain::MAX_PAGE_SIZE) + 1,
                 ..valid_request
             },
         ] {

@@ -277,12 +277,16 @@ class LoadRefreshStateRequest(_message.Message):
     def __init__(self, entity_type: _Optional[_Union[_anime_pb2.EntityType, str]] = ..., entity_id: _Optional[str] = ...) -> None: ...
 
 class LoadRefreshStateResponse(_message.Message):
-    __slots__ = ("pages", "merge_version")
+    __slots__ = ("pages", "merge_version", "version", "is_merge_requested")
     PAGES_FIELD_NUMBER: _ClassVar[int]
     MERGE_VERSION_FIELD_NUMBER: _ClassVar[int]
+    VERSION_FIELD_NUMBER: _ClassVar[int]
+    IS_MERGE_REQUESTED_FIELD_NUMBER: _ClassVar[int]
     pages: _containers.RepeatedCompositeFieldContainer[EntityPage]
     merge_version: int
-    def __init__(self, pages: _Optional[_Iterable[_Union[EntityPage, _Mapping]]] = ..., merge_version: _Optional[int] = ...) -> None: ...
+    version: int
+    is_merge_requested: bool
+    def __init__(self, pages: _Optional[_Iterable[_Union[EntityPage, _Mapping]]] = ..., merge_version: _Optional[int] = ..., version: _Optional[int] = ..., is_merge_requested: _Optional[bool] = ...) -> None: ...
 
 class EntityPage(_message.Message):
     __slots__ = ("page_key", "is_partial_source", "fetched_at", "is_dead", "fetch_failed_at", "fetch_failures")
@@ -301,16 +305,20 @@ class EntityPage(_message.Message):
     def __init__(self, page_key: _Optional[_Union[_merge_pb2.PageKey, _Mapping]] = ..., is_partial_source: _Optional[bool] = ..., fetched_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., is_dead: _Optional[bool] = ..., fetch_failed_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., fetch_failures: _Optional[int] = ...) -> None: ...
 
 class RecordRefreshRequest(_message.Message):
-    __slots__ = ("entity_type", "entity_id", "outcome", "refresh_after")
+    __slots__ = ("entity_type", "entity_id", "outcome", "refresh_after", "loaded_version", "has_nothing_to_merge")
     ENTITY_TYPE_FIELD_NUMBER: _ClassVar[int]
     ENTITY_ID_FIELD_NUMBER: _ClassVar[int]
     OUTCOME_FIELD_NUMBER: _ClassVar[int]
     REFRESH_AFTER_FIELD_NUMBER: _ClassVar[int]
+    LOADED_VERSION_FIELD_NUMBER: _ClassVar[int]
+    HAS_NOTHING_TO_MERGE_FIELD_NUMBER: _ClassVar[int]
     entity_type: _anime_pb2.EntityType
     entity_id: str
     outcome: RefreshOutcome
     refresh_after: _duration_pb2.Duration
-    def __init__(self, entity_type: _Optional[_Union[_anime_pb2.EntityType, str]] = ..., entity_id: _Optional[str] = ..., outcome: _Optional[_Union[RefreshOutcome, str]] = ..., refresh_after: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ...) -> None: ...
+    loaded_version: int
+    has_nothing_to_merge: bool
+    def __init__(self, entity_type: _Optional[_Union[_anime_pb2.EntityType, str]] = ..., entity_id: _Optional[str] = ..., outcome: _Optional[_Union[RefreshOutcome, str]] = ..., refresh_after: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ..., loaded_version: _Optional[int] = ..., has_nothing_to_merge: _Optional[bool] = ...) -> None: ...
 
 class RecordRefreshResponse(_message.Message):
     __slots__ = ()

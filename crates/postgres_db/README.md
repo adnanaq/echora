@@ -38,11 +38,11 @@ A migration that builds an index with `CREATE INDEX CONCURRENTLY` starts with `-
 | `claim_outbox_rows`, `mark_outbox_rows_published`, `record_outbox_publish_failures`, `release_outbox_claims` | The outbox relay's statements: claim a batch of due rows, mark the confirmed ones, count refusals and park a row at the limit, and hand back rows NATS was unavailable for |
 | `delete_episode` | Remove an episode, its page links and its graph edges, and send `episode.deleted` |
 | `compute_responses_hash` | Hash a page's responses the way `record_page_observation` compares them |
-| `load_refresh_state`, `record_refresh` | Load where a refresh starts (an entity's linked pages with fetch metadata, and its stored merge version), and record refresh outcomes: `next_refresh_at = now() + refresh_after`, which the refresh workflow computes, or a backoff after a failed refresh |
-| `list_due_entities` | Keyset-paged due query for one entity type, from a fixed cutoff, through a `DueCursor`, with `on_demand_refresh_age_years` and `merge_version` filters |
-| `list_upcoming_episodes`, `list_requested_merges`, `list_due_pages` | Tracking window episodes, pending merge requests, and one provider's due source pages for the budgeted fetcher |
+| `load_refresh_state`, `record_refresh` | Load where a refresh starts (an entity's linked pages with fetch metadata, its stored merge version and its version), and record refresh outcomes: `next_refresh_at = now() + refresh_after`, which the refresh workflow computes, or a backoff after a failed refresh. Every outcome stores the version the refresh loaded as `refreshed_version`, and a finished refresh that had nothing to merge clears a merge request still at that version |
+| `list_due_entities` | Keyset-paged due query for one entity type, from a fixed cutoff, through a `DueCursor`, with `on_demand_refresh_age_years` and `merge_version` filters. An entity merged by older code is due once per sweep, after failure backoff, and once refreshed only while it has a stored source page |
+| `list_upcoming_episodes`, `list_requested_merges`, `list_due_pages` | Tracking window episodes, pending merge requests (an entity whose last refresh loaded its current version waits for its `next_refresh_at`), and one provider's due source pages for the budgeted fetcher |
 
-Every paged list takes a `page_size` from 1 to `MAX_PAGE_SIZE`, and `list_requested_merges` a `limit` in the same range.
+Every paged list takes a `page_size` from 1 to `echora_domain::MAX_PAGE_SIZE`, and `list_requested_merges` a `limit` in the same range.
 | `read_visible_anime`, `read_visible_episode`, `list_visible_episodes`, `read_visible_character`, `list_entity_versions` | Read merged, undeleted entities through `*_visible` views, each in one read-only snapshot, with page URLs from `provider_page.source` and the rows that name one target grouped into one entry; and page visible entity versions |
 
 ## Rules Every Save Follows

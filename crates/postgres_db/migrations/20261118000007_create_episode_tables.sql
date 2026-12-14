@@ -26,6 +26,7 @@ CREATE TABLE episode (
   refresh_failed_at   timestamptz,
   next_refresh_at     timestamptz,
   refresh_failures    int NOT NULL DEFAULT 0 CHECK (refresh_failures >= 0),
+  refreshed_version   bigint,
   deleted_at          timestamptz,
   created_at          timestamptz NOT NULL DEFAULT now(),
   updated_at          timestamptz NOT NULL DEFAULT now()

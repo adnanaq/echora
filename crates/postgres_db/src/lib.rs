@@ -85,10 +85,9 @@ pub use provider_page::{
 #[doc(inline)]
 pub use scheduling::{
     DueCursor, DueEntitiesQuery, DueEntityRecord, DuePageRecord, EntityPageRecord,
-    EntityVersionRecord, MAX_ON_DEMAND_REFRESH_AGE_YEARS, MAX_PAGE_SIZE, MAX_WINDOW_DAYS,
-    RefreshOutcome, RefreshStateRecord, UpcomingEpisodeRecord, list_due_entities, list_due_pages,
-    list_entity_versions, list_requested_merges, list_upcoming_episodes, load_refresh_state,
-    record_refresh,
+    EntityVersionRecord, MAX_WINDOW_DAYS, RefreshOutcome, RefreshStateRecord,
+    UpcomingEpisodeRecord, list_due_entities, list_due_pages, list_entity_versions,
+    list_requested_merges, list_upcoming_episodes, load_refresh_state, record_refresh,
 };
 use sqlx::migrate::Migrator;
 use sqlx::postgres::PgPoolOptions;

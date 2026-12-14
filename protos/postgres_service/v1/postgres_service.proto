@@ -270,6 +270,8 @@ message LoadRefreshStateRequest {
 message LoadRefreshStateResponse {
   repeated EntityPage pages = 1;
   optional int32 merge_version = 2;  // unset before the first merge
+  int64 version = 3;                  // raised by every write that requests a merge
+  bool is_merge_requested = 4;        // the database holds a merge request the refresh must serve
 }
 
 // Provider page metadata returned by LoadRefreshState.
@@ -288,6 +290,12 @@ message RecordRefreshRequest {
   string entity_id = 2;
   RefreshOutcome outcome = 3;
   google.protobuf.Duration refresh_after = 4;
+  // The version LoadRefreshState returned, stored as refreshed_version; unset when the refresh
+  // failed before loading one, and the current version is stored instead.
+  optional int64 loaded_version = 5;
+  // Every page the refresh fetches was stored but the entity could not merge: a merge request
+  // still at loaded_version is cleared. Ignored for a failed refresh.
+  bool has_nothing_to_merge = 6;
 }
 
 // Outcome of a refresh run recorded by RecordRefresh.
