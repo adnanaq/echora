@@ -19,9 +19,16 @@ use support::{
 };
 use temporal_workflows::testing::start_local_environment;
 use temporal_workflows::{
-    DEFAULT_ANIDB_DAILY_BUDGET, DEFAULT_TEMPORAL_NAMESPACE, PAGE_FETCH_PROVIDERS,
-    REFRESH_TRIGGER_SEARCH_ATTRIBUTE, UpdateServicePorts, WorkerQueueSpec, has_page_fetcher,
-    resolve_provider_worker_policy,
+    BulkRefreshSettings, DEFAULT_ANIDB_DAILY_BUDGET, DEFAULT_TEMPORAL_NAMESPACE,
+    PAGE_FETCH_PROVIDERS, REFRESH_TRIGGER_SEARCH_ATTRIBUTE, REQUESTED_MERGES_INTERVAL,
+    REQUESTED_MERGES_SCHEDULE_ID, SWEEP_CATALOGUE_INTERVAL, SWEEP_CATALOGUE_SCHEDULE_ID,
+    SweepCatalogueInput, SweepCatalogueWorkflow, UPDATE_SERVICE_TASK_QUEUE, UpdateServicePorts,
+    WorkerQueueSpec, has_page_fetcher, resolve_provider_worker_policy,
+};
+use temporalio_client::RpcOptions;
+use temporalio_client::schedules::{
+    PauseScheduleOptions, ScheduleAction, ScheduleDescriptionAction, ScheduleOverlapPolicy,
+    ScheduleSpec,
 };
 use temporalio_client::tonic::Request;
 use temporalio_client::{Client, ClientOptions};
@@ -35,8 +42,8 @@ use temporalio_common::worker::VersioningBehavior;
 use temporalio_sdk::testing::{LocalServer, LocalWorkflowEnvironmentOptions, WorkflowEnvironment};
 use update_service::{
     QueueConfigSettings, UpdateServiceSettings, build_all_worker_options, build_runtime_options,
-    configure_provider_queues, configure_provider_queues_with_client, list_worker_queue_specs,
-    run_workers,
+    configure_provider_queues, configure_provider_queues_with_client, create_or_update_schedules,
+    list_worker_queue_specs, run_workers,
 };
 use uuid::Uuid;
 
@@ -146,6 +153,22 @@ fn settings_from_vars_no_vars_uses_defaults() -> anyhow::Result<()> {
     assert_eq!(settings.merge_first_wait_minutes, 10);
     assert_eq!(settings.anidb_daily_budget, DEFAULT_ANIDB_DAILY_BUDGET);
     assert_eq!(settings.graceful_shutdown_period, Duration::from_secs(20));
+    assert_eq!(
+        settings
+            .budgeted_providers
+            .iter()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![Provider::AniDb]
+    );
+    assert_eq!(
+        settings.bulk_refresh_settings,
+        BulkRefreshSettings::default()
+    );
+    assert_eq!(
+        settings.refresh_settings().budgeted_providers(),
+        &settings.budgeted_providers
+    );
     Ok(())
 }
 
@@ -169,7 +192,34 @@ fn settings_from_vars_overrides_replace_defaults() -> anyhow::Result<()> {
         ("WORKER_DEPLOYMENT_NAME", "custom-worker"),
         ("WORKER_BUILD_ID", "build-42"),
         ("WORKER_VERSIONING_ENABLED", "true"),
+        ("BUDGETED_PROVIDERS", " anidb , mal ,"),
+        ("SWEEP_PAGE_SIZE", "250"),
+        ("ON_DEMAND_REFRESH_AGE_YEARS", "0"),
+        ("MAX_PENDING_BULK_REFRESHES", "100"),
     ])?;
+    assert_eq!(
+        settings
+            .budgeted_providers
+            .iter()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![Provider::Mal, Provider::AniDb]
+    );
+    assert_eq!(settings.bulk_refresh_settings.page_size(), 250);
+    assert_eq!(
+        settings.bulk_refresh_settings.on_demand_refresh_age_years(),
+        0
+    );
+    assert_eq!(
+        settings.bulk_refresh_settings.max_pending_bulk_refreshes(),
+        100
+    );
+    assert!(
+        settings
+            .refresh_settings()
+            .budgeted_providers()
+            .contains(&Provider::Mal)
+    );
     assert_eq!(settings.connection.target.as_str(), "http://temporal:7233/");
     assert_eq!(settings.namespace, "echora");
     assert_eq!(
@@ -203,7 +253,65 @@ fn settings_from_vars_overrides_replace_defaults() -> anyhow::Result<()> {
     assert!(debug_output.contains("enrichment_fetch_service_address"));
     assert!(debug_output.contains("enrichment_merge_service_address"));
     assert!(debug_output.contains("anidb_daily_budget"));
+    assert!(debug_output.contains("budgeted_providers"));
+    assert!(debug_output.contains("bulk_refresh_settings"));
     Ok(())
+}
+
+#[test]
+fn settings_from_vars_blank_budgeted_providers_budget_no_provider() -> anyhow::Result<()> {
+    for blank_value in ["", " ", " , "] {
+        let settings = load_settings(&[("BUDGETED_PROVIDERS", blank_value)])?;
+        assert!(
+            settings.budgeted_providers.is_empty(),
+            "{blank_value:?} must budget no provider"
+        );
+        assert!(settings.refresh_settings().budgeted_providers().is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn settings_from_vars_invalid_budget_and_sweep_values_fail() {
+    for (setting_name, raw_value, expected_message) in [
+        (
+            "BUDGETED_PROVIDERS",
+            "anidb,bogus",
+            "invalid BUDGETED_PROVIDERS: \"bogus\" is not a provider",
+        ),
+        (
+            "SWEEP_PAGE_SIZE",
+            "0",
+            "invalid sweep settings: page_size must be between 1 and 1000, got 0",
+        ),
+        (
+            "SWEEP_PAGE_SIZE",
+            "1001",
+            "invalid sweep settings: page_size must be between 1 and 1000, got 1001",
+        ),
+        ("SWEEP_PAGE_SIZE", "many", "invalid SWEEP_PAGE_SIZE"),
+        (
+            "ON_DEMAND_REFRESH_AGE_YEARS",
+            "1001",
+            "on_demand_refresh_age_years must be between 0 and 1000, got 1001",
+        ),
+        (
+            "ON_DEMAND_REFRESH_AGE_YEARS",
+            "-1",
+            "invalid ON_DEMAND_REFRESH_AGE_YEARS",
+        ),
+        (
+            "MAX_PENDING_BULK_REFRESHES",
+            "0",
+            "invalid sweep settings: max_pending_bulk_refreshes must be >= 1, got 0",
+        ),
+    ] {
+        let error_message = load_settings_error(&[(setting_name, raw_value)]);
+        assert!(
+            error_message.contains(expected_message),
+            "{setting_name}={raw_value:?} produced {error_message:?}"
+        );
+    }
 }
 
 #[test]
@@ -562,6 +670,162 @@ async fn run_workers_running_workers_complete_workflow_then_stop_cleanly() -> an
     );
     check_outcome?;
     run_outcome?;
+    environment.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one Temporal server checks creation, update, no rewrite and a refused create"
+)]
+async fn create_or_update_schedules_creates_then_updates_interval_keeping_pause()
+-> anyhow::Result<()> {
+    let environment = start_local_environment(None).await?;
+    let client = environment.client().clone();
+    create_or_update_schedules(&client).await?;
+
+    for (schedule_id, workflow_type, interval) in [
+        (
+            SWEEP_CATALOGUE_SCHEDULE_ID,
+            "SweepCatalogueWorkflow",
+            SWEEP_CATALOGUE_INTERVAL,
+        ),
+        (
+            REQUESTED_MERGES_SCHEDULE_ID,
+            "RequestedMergesWorkflow",
+            REQUESTED_MERGES_INTERVAL,
+        ),
+    ] {
+        let description = client
+            .get_schedule_handle(schedule_id)
+            .describe(RpcOptions::default())
+            .await?;
+        let ScheduleDescriptionAction::StartWorkflow(start_action) = description.action() else {
+            anyhow::bail!("{schedule_id} must start a workflow");
+        };
+        ensure!(start_action.workflow_type() == workflow_type);
+        ensure!(start_action.task_queue() == UPDATE_SERVICE_TASK_QUEUE);
+        ensure!(start_action.workflow_id() == schedule_id);
+        let schedule = description
+            .raw()
+            .schedule
+            .as_ref()
+            .context("described schedule has a definition")?;
+        let interval_seconds = schedule
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.interval.first())
+            .and_then(|interval_spec| interval_spec.interval)
+            .map(|interval_duration| interval_duration.seconds);
+        ensure!(interval_seconds == Some(i64::try_from(interval.as_secs())?));
+        ensure!(
+            schedule
+                .policies
+                .as_ref()
+                .is_some_and(|policies| policies.overlap_policy == 1),
+            "{schedule_id} must set the Skip overlap policy"
+        );
+        ensure!(!description.paused());
+    }
+    ensure!(SWEEP_CATALOGUE_INTERVAL == Duration::from_hours(24));
+    ensure!(REQUESTED_MERGES_INTERVAL == Duration::from_mins(15));
+
+    let sweep_schedule = client.get_schedule_handle(SWEEP_CATALOGUE_SCHEDULE_ID);
+    sweep_schedule
+        .pause(Some("operator pause"), PauseScheduleOptions::default())
+        .await?;
+    sweep_schedule
+        .update(
+            |update| {
+                update
+                    .set_spec(ScheduleSpec::from_interval(Duration::from_hours(168)))
+                    .set_overlap_policy(ScheduleOverlapPolicy::AllowAll)
+                    .set_action(ScheduleAction::start_workflow(
+                        SweepCatalogueWorkflow::run,
+                        SweepCatalogueInput {
+                            refreshes_started: 7,
+                            ..SweepCatalogueInput::default()
+                        },
+                        UPDATE_SERVICE_TASK_QUEUE,
+                        SWEEP_CATALOGUE_SCHEDULE_ID,
+                    ));
+            },
+            RpcOptions::default(),
+        )
+        .await?;
+    create_or_update_schedules(&client).await?;
+    let updated_sweep = sweep_schedule.describe(RpcOptions::default()).await?;
+    ensure!(
+        updated_sweep.paused(),
+        "an update must keep the operator's pause"
+    );
+    ensure!(updated_sweep.note() == Some("operator pause"));
+    let ScheduleDescriptionAction::StartWorkflow(updated_action) = updated_sweep.action() else {
+        anyhow::bail!("the sweep schedule must start a workflow");
+    };
+    ensure!(
+        updated_action.args::<SweepCatalogueInput>().await? == Some(SweepCatalogueInput::default()),
+        "an update must replace an outdated workflow input"
+    );
+    let updated_schedule = updated_sweep
+        .raw()
+        .schedule
+        .as_ref()
+        .context("described schedule has a definition")?;
+    ensure!(
+        updated_schedule
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.interval.first())
+            .and_then(|interval_spec| interval_spec.interval)
+            .map(|interval_duration| interval_duration.seconds)
+            == Some(86_400)
+    );
+    ensure!(
+        updated_schedule
+            .policies
+            .as_ref()
+            .is_some_and(|policies| policies.overlap_policy == 1)
+    );
+
+    let merge_pass_schedule = client.get_schedule_handle(REQUESTED_MERGES_SCHEDULE_ID);
+    let sweep_update_time = updated_sweep.update_time();
+    let merge_pass_update_time = merge_pass_schedule
+        .describe(RpcOptions::default())
+        .await?
+        .update_time();
+    create_or_update_schedules(&client).await?;
+    ensure!(
+        sweep_schedule
+            .describe(RpcOptions::default())
+            .await?
+            .update_time()
+            == sweep_update_time,
+        "an unchanged sweep schedule must not be rewritten"
+    );
+    ensure!(
+        merge_pass_schedule
+            .describe(RpcOptions::default())
+            .await?
+            .update_time()
+            == merge_pass_update_time,
+        "an unchanged merge pass schedule must not be rewritten"
+    );
+
+    let missing_namespace_client = Client::new(
+        client.connection().clone(),
+        ClientOptions::new("missing-namespace").build(),
+    )?;
+    let create_error = create_or_update_schedules(&missing_namespace_client)
+        .await
+        .expect_err("a missing namespace must refuse the schedule");
+    let create_message = format!("{create_error:#}");
+    ensure!(
+        create_message.contains("failed to create schedule sweep-catalogue"),
+        "{create_message}"
+    );
+
     environment.shutdown().await?;
     Ok(())
 }

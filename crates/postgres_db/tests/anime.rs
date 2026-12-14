@@ -1,5 +1,10 @@
 //! Integration tests for work loads against PostgreSQL.
 
+#![expect(
+    clippy::expect_used,
+    reason = "a failed setup step stops the test, as a test's own expect does"
+)]
+
 mod support;
 
 use echora_domain::{EntityType, PageKey, Provider};
@@ -12,7 +17,7 @@ use uuid::Uuid;
 use crate::support::{build_anime_save, insert_unmerged_anime};
 
 #[sqlx::test(migrations = "./migrations")]
-async fn load_anime_returns_undeleted_known_episodes(pool: PgPool) {
+async fn load_anime_returns_undeleted_then_deleted_known_episodes(pool: PgPool) {
     let anime_id = insert_unmerged_anime(&pool).await;
     let listed_episode = EpisodeReference {
         episode_id: Uuid::now_v7(),
@@ -56,7 +61,10 @@ async fn load_anime_returns_undeleted_known_episodes(pool: PgPool) {
 
     let loaded_anime = load_anime(&pool, anime_id).await.expect("load the work");
 
-    assert_eq!(loaded_anime.known_episodes, vec![listed_episode]);
+    assert_eq!(
+        loaded_anime.known_episodes,
+        vec![listed_episode, removed_episode]
+    );
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -186,4 +194,196 @@ async fn save_anime_unchanged_hash_from_newer_merge_records_merge_version(pool: 
     assert_eq!(stored_version, 2);
     assert_eq!(stored_merge_version, Some(2));
     assert_eq!(event_count, 1);
+}
+
+fn build_mal_episode(episode_number: i32, page_address: Option<&str>) -> EpisodeReference {
+    let page_sources: Vec<PageSource> = page_address
+        .map(|address| PageSource {
+            page_key: PageKey::new(Provider::Mal, EntityType::Episode, address).expect("valid key"),
+            source: None,
+            title: None,
+        })
+        .into_iter()
+        .collect();
+    let list_entries = page_sources
+        .iter()
+        .map(|_| EpisodeListEntry {
+            provider: Provider::Mal,
+            title: None,
+            aired_at: None,
+            duration_seconds: Some(1440),
+            is_filler: None,
+            is_recap: None,
+        })
+        .collect();
+    EpisodeReference {
+        episode_id: Uuid::now_v7(),
+        episode_number,
+        title: format!("Episode {episode_number}"),
+        page_sources,
+        list_entries,
+    }
+}
+
+async fn read_is_deleted(pool: &PgPool, episode_id: Uuid) -> bool {
+    sqlx::query_scalar("SELECT deleted_at IS NOT NULL FROM episode WHERE id = $1")
+        .bind(episode_id)
+        .fetch_one(pool)
+        .await
+        .expect("read episode deletion")
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_removes_only_unlisted_episodes_without_pages_entries_or_corrections(
+    pool: PgPool,
+) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    let listed_episode = build_mal_episode(1, Some("21:1"));
+    let empty_episode = build_mal_episode(2, None);
+    let corrected_episode = build_mal_episode(3, None);
+    let paged_episode = build_mal_episode(4, Some("21:4"));
+    save_anime(
+        &pool,
+        &build_anime_save(
+            anime_id,
+            1,
+            "work-v1",
+            vec![
+                listed_episode.clone(),
+                empty_episode.clone(),
+                corrected_episode.clone(),
+                paged_episode.clone(),
+            ],
+        ),
+    )
+    .await
+    .expect("save all four episodes");
+    sqlx::query(
+        "INSERT INTO episode_field_correction (episode_id, field_name, value_message, value, approved_by)
+         VALUES ($1, 'title', 'google.protobuf.StringValue', '\\x00'::bytea, 'operator')",
+    )
+    .bind(corrected_episode.episode_id)
+    .execute(&pool)
+    .await
+    .expect("insert a correction");
+
+    save_anime(
+        &pool,
+        &build_anime_save(anime_id, 2, "work-v2", vec![listed_episode.clone()]),
+    )
+    .await
+    .expect("save only the first episode");
+
+    assert!(read_is_deleted(&pool, empty_episode.episode_id).await);
+    assert!(!read_is_deleted(&pool, corrected_episode.episode_id).await);
+    assert!(!read_is_deleted(&pool, paged_episode.episode_id).await);
+    assert!(!read_is_deleted(&pool, listed_episode.episode_id).await);
+    let deleted_subjects: Vec<String> = sqlx::query_scalar(
+        "SELECT subject FROM outbox WHERE subject = 'episode.deleted' ORDER BY id",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read deletion events");
+    assert_eq!(deleted_subjects, vec!["episode.deleted".to_owned()]);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_lists_deleted_episode_again_brings_it_back(pool: PgPool) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    let removed_episode = build_mal_episode(1, Some("21:1"));
+    save_anime(
+        &pool,
+        &build_anime_save(anime_id, 1, "work-v1", vec![removed_episode.clone()]),
+    )
+    .await
+    .expect("save the episode");
+    delete_episode(&pool, removed_episode.episode_id, 1, None)
+        .await
+        .expect("delete the episode");
+
+    let restored_outcome = save_anime(
+        &pool,
+        &build_anime_save(anime_id, 2, "work-v2", vec![removed_episode.clone()]),
+    )
+    .await
+    .expect("list the deleted episode again");
+
+    assert_eq!(
+        restored_outcome.created_episode_ids,
+        vec![removed_episode.episode_id]
+    );
+    assert!(!read_is_deleted(&pool, removed_episode.episode_id).await);
+    let restored_version: i64 = sqlx::query_scalar("SELECT version FROM episode WHERE id = $1")
+        .bind(removed_episode.episode_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read the episode version");
+    assert_eq!(restored_version, 3);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn load_anime_lists_deleted_episodes_after_undeleted_ones_and_refuses_number_clash(
+    pool: PgPool,
+) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    let first_episode = build_mal_episode(1, Some("21:1"));
+    let unlisted_episode = build_mal_episode(3, None);
+    save_anime(
+        &pool,
+        &build_anime_save(
+            anime_id,
+            1,
+            "work-v1",
+            vec![first_episode.clone(), unlisted_episode.clone()],
+        ),
+    )
+    .await
+    .expect("save both episodes");
+    save_anime(
+        &pool,
+        &build_anime_save(anime_id, 2, "work-v2", vec![first_episode.clone()]),
+    )
+    .await
+    .expect("stop listing the third episode");
+    let replacing_episode = build_mal_episode(3, Some("21:3"));
+    save_anime(
+        &pool,
+        &build_anime_save(
+            anime_id,
+            3,
+            "work-v3",
+            vec![first_episode.clone(), replacing_episode.clone()],
+        ),
+    )
+    .await
+    .expect("list a new third episode");
+
+    let known_episodes = load_anime(&pool, anime_id)
+        .await
+        .expect("load the work")
+        .known_episodes;
+
+    assert_eq!(
+        known_episodes
+            .iter()
+            .map(|episode| (episode.episode_id, episode.episode_number))
+            .collect::<Vec<_>>(),
+        vec![
+            (first_episode.episode_id, 1),
+            (replacing_episode.episode_id, 3),
+            (unlisted_episode.episode_id, 3),
+        ]
+    );
+    let clash_error = save_anime(
+        &pool,
+        &build_anime_save(
+            anime_id,
+            4,
+            "work-v4",
+            vec![first_episode, replacing_episode, unlisted_episode],
+        ),
+    )
+    .await
+    .expect_err("two undeleted episodes cannot share a number");
+    assert!(clash_error.is_unique_violation());
 }

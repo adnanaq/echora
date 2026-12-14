@@ -1,6 +1,7 @@
 //! Serializable workflow, update, signal, and activity payloads for entity refresh workflows.
 
 use std::backtrace::{Backtrace, BacktraceStatus};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::num::NonZeroU32;
 use std::str::FromStr;
@@ -42,6 +43,13 @@ pub const DEFAULT_MERGE_FIRST_WAIT_MINUTES: u64 = 10;
 /// Keeps pages finishing close together grouped into one follow-up merge without making
 /// a fast late page wait indefinitely for a slow provider.
 pub const DEFAULT_MERGE_COALESCE_WAIT_SECONDS: u64 = 5;
+
+/// Default providers whose pages a refresh leaves to the budgeted fetcher.
+///
+/// Matches `BUDGETED_PROVIDERS` in `docs/architecture/update_service.md`. `AniDB` bans on daily
+/// volume near 200 requests, so its 150-a-day queue cannot keep up with a weekly cycle of its
+/// pages; `FetchBudgetedPagesWorkflow` fetches them at the budget's pace.
+pub const DEFAULT_BUDGETED_PROVIDERS: [Provider; 1] = [Provider::AniDb];
 
 /// Maximum exponential backoff hours (7 days = 168 hours) for failed page retries.
 ///
@@ -184,19 +192,35 @@ impl fmt::Display for ParseTriggerError {
 
 impl std::error::Error for ParseTriggerError {}
 
-/// Error returned when constructing [`RefreshSettings`] with out-of-range values.
+/// Error returned when constructing refresh or sweep settings with out-of-range values.
 pub struct InvalidRefreshSettingsError {
     setting: &'static str,
     value: i64,
+    minimum: i64,
+    maximum: Option<i64>,
     backtrace: Backtrace,
 }
 
 impl InvalidRefreshSettingsError {
+    /// Creates an error for `setting`, which must be at least `1`.
     #[must_use]
     fn new(setting: &'static str, value: i64) -> Self {
+        Self::out_of_range(setting, value, 1, None)
+    }
+
+    /// Creates an error for `setting`, which must lie in `minimum..=maximum`.
+    #[must_use]
+    pub(crate) fn out_of_range(
+        setting: &'static str,
+        value: i64,
+        minimum: i64,
+        maximum: Option<i64>,
+    ) -> Self {
         Self {
             setting,
             value,
+            minimum,
+            maximum,
             backtrace: Backtrace::capture(),
         }
     }
@@ -216,7 +240,10 @@ impl InvalidRefreshSettingsError {
 
 impl PartialEq for InvalidRefreshSettingsError {
     fn eq(&self, other: &Self) -> bool {
-        self.setting == other.setting && self.value == other.value
+        self.setting == other.setting
+            && self.value == other.value
+            && self.minimum == other.minimum
+            && self.maximum == other.maximum
     }
 }
 
@@ -227,17 +254,33 @@ impl fmt::Debug for InvalidRefreshSettingsError {
         f.debug_struct("InvalidRefreshSettingsError")
             .field("setting", &self.setting)
             .field("value", &self.value)
+            .field("minimum", &self.minimum)
+            .field("maximum", &self.maximum)
             .finish_non_exhaustive()
     }
 }
 
 impl fmt::Display for InvalidRefreshSettingsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} must be >= 1, got {}", self.setting, self.value)?;
-        if self.backtrace.status() == BacktraceStatus::Captured {
-            write!(f, "\n{}", self.backtrace)?;
-        }
-        Ok(())
+        let message_written = match self.maximum {
+            Some(maximum) => write!(
+                f,
+                "{} must be between {} and {maximum}, got {}",
+                self.setting, self.minimum, self.value
+            ),
+            None => write!(
+                f,
+                "{} must be >= {}, got {}",
+                self.setting, self.minimum, self.value
+            ),
+        };
+        message_written.and_then(|()| {
+            if self.backtrace.status() == BacktraceStatus::Captured {
+                write!(f, "\n{}", self.backtrace)
+            } else {
+                Ok(())
+            }
+        })
     }
 }
 
@@ -255,7 +298,7 @@ pub enum RefreshTrigger {
     Review,
     /// Background episode or character fan-out started from a user refresh (priority 3, fairness `fanout`).
     Fanout,
-    /// Weekly catalogue sweep or daily score refresh (priority 3, fairness `sweep`).
+    /// Daily catalogue sweep (priority 3, fairness `sweep`).
     #[default]
     Sweep,
     /// Cleaned seed release load (priority 3, fairness `seed`).
@@ -450,6 +493,7 @@ struct RawRefreshSettings {
     merge_version: i32,
     merge_first_wait_seconds: u64,
     merge_coalesce_wait_seconds: u64,
+    budgeted_providers: BTreeSet<Provider>,
     #[cfg(feature = "test-util")]
     #[serde(default)]
     refresh_page_timeout_seconds: Option<u64>,
@@ -458,7 +502,7 @@ struct RawRefreshSettings {
 /// Worker-level refresh policy settings applied deterministically via `load_refresh_state`.
 ///
 /// Guarantees `refresh_after_days >= 1` and `merge_version >= 1`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(try_from = "RawRefreshSettings")]
 pub struct RefreshSettings {
     /// Age in days before a stored page or entity counts as due (`REFRESH_AFTER_DAYS`).
@@ -469,6 +513,8 @@ pub struct RefreshSettings {
     merge_first_wait_seconds: u64,
     /// Seconds to coalesce late-arriving pages after the first merge has run.
     merge_coalesce_wait_seconds: u64,
+    /// Providers whose pages a refresh never fetches (`BUDGETED_PROVIDERS`).
+    budgeted_providers: BTreeSet<Provider>,
     #[cfg(feature = "test-util")]
     #[serde(default)]
     pub(crate) refresh_page_timeout_seconds: Option<u64>,
@@ -482,7 +528,8 @@ impl TryFrom<RawRefreshSettings> for RefreshSettings {
             .try_with_refresh_after_days(raw.refresh_after_days)?
             .try_with_merge_version(raw.merge_version)?
             .with_merge_first_wait_seconds(raw.merge_first_wait_seconds)
-            .with_merge_coalesce_wait_seconds(raw.merge_coalesce_wait_seconds);
+            .with_merge_coalesce_wait_seconds(raw.merge_coalesce_wait_seconds)
+            .with_budgeted_providers(raw.budgeted_providers);
         #[cfg(feature = "test-util")]
         let settings = if let Some(timeout) = raw.refresh_page_timeout_seconds {
             settings.with_refresh_page_timeout(timeout)
@@ -496,12 +543,13 @@ impl TryFrom<RawRefreshSettings> for RefreshSettings {
 impl RefreshSettings {
     /// Creates [`RefreshSettings`] populated with the documented default values.
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             refresh_after_days: DEFAULT_REFRESH_AFTER_DAYS,
             merge_version: DEFAULT_MERGE_VERSION,
             merge_first_wait_seconds: DEFAULT_MERGE_FIRST_WAIT_MINUTES * SECONDS_PER_MINUTE,
             merge_coalesce_wait_seconds: DEFAULT_MERGE_COALESCE_WAIT_SECONDS,
+            budgeted_providers: DEFAULT_BUDGETED_PROVIDERS.into_iter().collect(),
             #[cfg(feature = "test-util")]
             refresh_page_timeout_seconds: None,
         }
@@ -509,26 +557,67 @@ impl RefreshSettings {
 
     /// Returns the age in days before a stored page or entity counts as due.
     #[must_use]
-    pub const fn refresh_after_days(self) -> i64 {
+    pub const fn refresh_after_days(&self) -> i64 {
         self.refresh_after_days
+    }
+
+    /// Returns `refresh_after_days` as a [`Duration`].
+    #[must_use]
+    pub fn refresh_after(&self) -> Duration {
+        Duration::from_secs(
+            u64::try_from(self.refresh_after_days.saturating_mul(SECONDS_PER_DAY)).unwrap_or(0),
+        )
     }
 
     /// Returns the current mapping and merge code version (`>= 1`).
     #[must_use]
-    pub const fn merge_version(self) -> i32 {
+    pub const fn merge_version(&self) -> i32 {
         self.merge_version
     }
 
     /// Returns the seconds to wait after the first stored page before running the first merge.
     #[must_use]
-    pub const fn merge_first_wait_seconds(self) -> u64 {
+    pub const fn merge_first_wait_seconds(&self) -> u64 {
         self.merge_first_wait_seconds
     }
 
     /// Returns the seconds to coalesce late-arriving pages after the first merge has run.
     #[must_use]
-    pub const fn merge_coalesce_wait_seconds(self) -> u64 {
+    pub const fn merge_coalesce_wait_seconds(&self) -> u64 {
         self.merge_coalesce_wait_seconds
+    }
+
+    /// Returns the providers whose pages a refresh never fetches.
+    #[must_use]
+    pub const fn budgeted_providers(&self) -> &BTreeSet<Provider> {
+        &self.budgeted_providers
+    }
+
+    /// Returns whether a refresh leaves `page_key` to the budgeted fetcher.
+    ///
+    /// Every page of a budgeted provider is left out, work and character pages alike, since
+    /// they share the provider's queue and its daily budget. Emptying `BUDGETED_PROVIDERS`
+    /// makes refreshes fetch them again.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use echora_domain::{EntityType, PageKey, Provider};
+    /// use temporal_workflows::RefreshSettings;
+    ///
+    /// let settings = RefreshSettings::default();
+    /// let work_page = PageKey::new(Provider::AniDb, EntityType::Anime, "1").expect("valid key");
+    /// let character_page =
+    ///     PageKey::new(Provider::AniDb, EntityType::Character, "2").expect("valid key");
+    /// let mal_page = PageKey::new(Provider::Mal, EntityType::Anime, "3").expect("valid key");
+    /// assert!(settings.is_budgeted_page(&work_page));
+    /// assert!(settings.is_budgeted_page(&character_page));
+    /// assert!(!settings.is_budgeted_page(&mal_page));
+    /// assert!(!settings.with_budgeted_providers([]).is_budgeted_page(&work_page));
+    /// ```
+    #[must_use]
+    pub fn is_budgeted_page(&self, page_key: &PageKey) -> bool {
+        self.budgeted_providers.contains(&page_key.provider())
     }
 
     /// Sets `refresh_after_days`, returning an error if `days < 1`.
@@ -572,7 +661,7 @@ impl RefreshSettings {
     ///
     /// Panics if `days < 1`.
     #[must_use]
-    pub const fn with_refresh_after_days(mut self, days: i64) -> Self {
+    pub fn with_refresh_after_days(mut self, days: i64) -> Self {
         assert!(days >= 1, "refresh_after_days must be >= 1");
         self.refresh_after_days = days;
         self
@@ -584,7 +673,7 @@ impl RefreshSettings {
     ///
     /// Panics if `merge_version < 1`.
     #[must_use]
-    pub const fn with_merge_version(mut self, merge_version: i32) -> Self {
+    pub fn with_merge_version(mut self, merge_version: i32) -> Self {
         assert!(merge_version >= 1, "merge_version must be >= 1");
         self.merge_version = merge_version;
         self
@@ -592,22 +681,32 @@ impl RefreshSettings {
 
     /// Sets the seconds to wait after the first stored page before running the first merge.
     #[must_use]
-    pub const fn with_merge_first_wait_seconds(mut self, seconds: u64) -> Self {
+    pub fn with_merge_first_wait_seconds(mut self, seconds: u64) -> Self {
         self.merge_first_wait_seconds = seconds;
         self
     }
 
     /// Sets the seconds to coalesce late-arriving pages after the first merge has run.
     #[must_use]
-    pub const fn with_merge_coalesce_wait_seconds(mut self, seconds: u64) -> Self {
+    pub fn with_merge_coalesce_wait_seconds(mut self, seconds: u64) -> Self {
         self.merge_coalesce_wait_seconds = seconds;
+        self
+    }
+
+    /// Sets the providers whose pages a refresh never fetches.
+    #[must_use]
+    pub fn with_budgeted_providers(
+        mut self,
+        budgeted_providers: impl IntoIterator<Item = Provider>,
+    ) -> Self {
+        self.budgeted_providers = budgeted_providers.into_iter().collect();
         self
     }
 
     /// Overrides the `refresh_page` start-to-close timeout for fast timeout tests.
     #[cfg(feature = "test-util")]
     #[must_use]
-    pub const fn with_refresh_page_timeout(mut self, timeout_seconds: u64) -> Self {
+    pub fn with_refresh_page_timeout(mut self, timeout_seconds: u64) -> Self {
         self.refresh_page_timeout_seconds = Some(timeout_seconds);
         self
     }
@@ -782,14 +881,20 @@ pub struct RefreshState {
     /// Stored `merge_version` of the entity (`None` when never merged).
     #[serde(default)]
     pub merge_version: Option<i32>,
+    /// The entity's version when the state was loaded, which every merge request raises.
+    #[serde(default)]
+    pub version: i64,
+    /// Whether the database holds a merge request, which the refresh serves by merging.
+    #[serde(default)]
+    pub is_merge_requested: bool,
 }
 
 /// Output of the `load_refresh_state` activity: the entity's refresh state and worker settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct LoadRefreshStateOutput {
-    /// Where the refresh starts.
+    /// Where the refresh starts, or `None` when the entity does not exist or is deleted.
     #[serde(default)]
-    pub refresh_state: RefreshState,
+    pub refresh_state: Option<RefreshState>,
     /// Worker refresh policy settings recorded deterministically in workflow history.
     #[serde(default)]
     pub refresh_settings: RefreshSettings,
@@ -847,24 +952,49 @@ pub struct CharacterFetchTarget {
     pub fetch: FetchRequestedUpdate,
 }
 
+/// A work, episode or character whose refresh workflow a batch starts or signals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Deserialize, Serialize)]
+pub struct RefreshTarget {
+    /// Catalogue entity type, which picks the refresh workflow.
+    pub entity_type: EntityType,
+    /// Target entity UUID.
+    pub entity_id: Uuid,
+}
+
+impl RefreshTarget {
+    /// Creates a refresh target for `entity_id` of `entity_type`.
+    #[must_use]
+    pub const fn new(entity_type: EntityType, entity_id: Uuid) -> Self {
+        Self {
+            entity_type,
+            entity_id,
+        }
+    }
+}
+
 /// Input passed to `start_entity_workflows` to launch top-level downstream workflows.
+///
+/// One batch carries plain starts and requested merges for any mix of works, episodes and
+/// characters, so a work's fan-out, the sweep, the requested-merge pass and the seed load all
+/// start refreshes through one path.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct StartEntityWorkflowsInput {
-    /// Work UUID whose `WriteSynopsisWorkflow` should be started, if provider synopses changed.
+    /// Entities whose refresh is started with `USE_EXISTING`; a running refresh is joined.
     #[serde(default)]
-    pub synopsis_anime_id: Option<Uuid>,
-    /// Newly created episode UUIDs whose `RefreshEpisodeWorkflow` should be started.
+    pub refresh_starts: Vec<RefreshTarget>,
+    /// Entities whose refresh is sent `merge_requested` with signal-with-start.
+    ///
+    /// Used when an entity's inputs changed without a fetch, such as a page move, a work's
+    /// changed episode list entry or a correction, since a plain start would leave a running
+    /// refresh without the merge.
     #[serde(default)]
-    pub created_episode_ids: Vec<Uuid>,
-    /// Existing episode UUIDs whose list entries changed and need `merge_requested` signal-with-start.
-    #[serde(default)]
-    pub updated_episode_ids: Vec<Uuid>,
-    /// Newly created character UUIDs whose `RefreshCharacterWorkflow` should be started.
-    #[serde(default)]
-    pub character_ids: Vec<Uuid>,
+    pub merge_requests: Vec<RefreshTarget>,
     /// Known characters listed on a work that need a `fetch_requested` update-with-start.
     #[serde(default)]
     pub character_fetch_requests: Vec<CharacterFetchTarget>,
+    /// Work UUID whose `WriteSynopsisWorkflow` should be started, if provider synopses changed.
+    #[serde(default)]
+    pub synopsis_anime_id: Option<Uuid>,
     /// `RefreshTrigger` search attribute value passed to started workflows.
     #[serde(default)]
     pub trigger: RefreshTrigger,
@@ -879,11 +1009,12 @@ impl StartEntityWorkflowsInput {
     /// # Examples
     ///
     /// ```
-    /// use temporal_workflows::StartEntityWorkflowsInput;
+    /// use echora_domain::EntityType;
+    /// use temporal_workflows::{RefreshTarget, StartEntityWorkflowsInput};
     /// use uuid::Uuid;
     ///
     /// let input = StartEntityWorkflowsInput {
-    ///     created_episode_ids: vec![Uuid::nil()],
+    ///     refresh_starts: vec![RefreshTarget::new(EntityType::Episode, Uuid::nil())],
     ///     synopsis_anime_id: Some(Uuid::nil()),
     ///     ..StartEntityWorkflowsInput::default()
     /// };
@@ -891,9 +1022,8 @@ impl StartEntityWorkflowsInput {
     /// ```
     #[must_use]
     pub fn target_count(&self) -> usize {
-        self.created_episode_ids.len()
-            + self.updated_episode_ids.len()
-            + self.character_ids.len()
+        self.refresh_starts.len()
+            + self.merge_requests.len()
             + self.character_fetch_requests.len()
             + usize::from(self.synopsis_anime_id.is_some())
     }
@@ -919,6 +1049,20 @@ pub struct RecordRefreshInput {
     pub entity_id: Uuid,
     /// Final refresh outcome.
     pub outcome: RefreshOutcome,
+    /// How long until the entity is next due, which `RecordRefresh` adds to `now()`.
+    ///
+    /// The workflow computes it from the entity's pages (`compute_refresh_after`); a `Failed`
+    /// outcome ignores it, since `RecordRefresh` then applies its own backoff.
+    #[serde(rename = "refresh_after_seconds", with = "duration_seconds")]
+    pub refresh_after: Duration,
+    /// The version the refresh loaded, stored as the entity's `refreshed_version`, or `None`
+    /// when it failed before loading one; `RecordRefresh` then stores the current version.
+    #[serde(default)]
+    pub loaded_version: Option<i64>,
+    /// Every page the refresh fetches was stored but the entity could not merge, so a merge
+    /// request still at `loaded_version` is cleared. A `Failed` outcome ignores it.
+    #[serde(default)]
+    pub has_nothing_to_merge: bool,
 }
 
 /// Update payload requesting specific provider pages (`fetch_requested`).
@@ -951,8 +1095,9 @@ pub struct RefreshAnimeOutcome {
     pub episode_workflows_started: usize,
     /// Whether `WriteSynopsisWorkflow` was requested after all pages settled.
     pub synopsis_workflow_started: bool,
-    /// Final outcome recorded via `record_refresh`.
-    pub final_outcome: RefreshOutcome,
+    /// Final outcome recorded via `record_refresh`, or `None` when the work was gone when the
+    /// last cycle loaded it, so that cycle recorded nothing.
+    pub final_outcome: Option<RefreshOutcome>,
 }
 
 /// Input passed when starting `RefreshAnimeWorkflow`, `RefreshEpisodeWorkflow` or `RefreshCharacterWorkflow`.
@@ -983,6 +1128,7 @@ pub struct RefreshEntityOutcome {
     pub pages_failed: usize,
     /// Number of merge executions performed.
     pub merges_run: usize,
-    /// Final outcome recorded via `record_refresh`.
-    pub final_outcome: RefreshOutcome,
+    /// Final outcome recorded via `record_refresh`, or `None` when the entity was gone when
+    /// the last cycle loaded it, so that cycle recorded nothing.
+    pub final_outcome: Option<RefreshOutcome>,
 }

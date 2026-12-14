@@ -29,19 +29,19 @@ use echora_protos::postgres_service_proto::v1::postgres_service_server::{
     PostgresService, PostgresServiceServer,
 };
 use echora_protos::postgres_service_proto::v1::{
-    CreateAnimeRequest, CreateAnimeResponse, DeleteAnimeRequest, DeleteAnimeResponse, EntityPage,
-    FindEntitiesByPagesRequest, FindEntitiesByPagesResponse, GetAnimeRequest, GetAnimeResponse,
-    GetCharacterRequest, GetCharacterResponse, GetEpisodeRequest, GetEpisodeResponse,
-    ListDueEntitiesRequest, ListDueEntitiesResponse, ListDuePagesRequest, ListDuePagesResponse,
-    ListEntityVersionsRequest, ListEntityVersionsResponse, ListEpisodesRequest,
-    ListEpisodesResponse, ListRequestedMergesRequest, ListRequestedMergesResponse,
-    ListUpcomingEpisodesRequest, ListUpcomingEpisodesResponse, LoadAnimeRequest, LoadAnimeResponse,
-    LoadCharacterRequest, LoadCharacterResponse, LoadEpisodeRequest, LoadEpisodeResponse,
-    LoadRefreshStateRequest, LoadRefreshStateResponse, MarkEpisodeAiredRequest,
-    MarkEpisodeAiredResponse, RecordRefreshRequest, RecordRefreshResponse, RelinkPagesRequest,
-    RelinkPagesResponse, SaveAnimeRequest, SaveAnimeResponse, SaveCharacterRequest,
-    SaveCharacterResponse, SaveEpisodeRequest, SaveEpisodeResponse, StorePageRequest,
-    StorePageResponse,
+    CreateAnimeRequest, CreateAnimeResponse, DeleteAnimeRequest, DeleteAnimeResponse, DueEntity,
+    EntityPage, FindEntitiesByPagesRequest, FindEntitiesByPagesResponse, GetAnimeRequest,
+    GetAnimeResponse, GetCharacterRequest, GetCharacterResponse, GetEpisodeRequest,
+    GetEpisodeResponse, ListDueEntitiesRequest, ListDueEntitiesResponse, ListDuePagesRequest,
+    ListDuePagesResponse, ListEntityVersionsRequest, ListEntityVersionsResponse,
+    ListEpisodesRequest, ListEpisodesResponse, ListRequestedMergesRequest,
+    ListRequestedMergesResponse, ListUpcomingEpisodesRequest, ListUpcomingEpisodesResponse,
+    LoadAnimeRequest, LoadAnimeResponse, LoadCharacterRequest, LoadCharacterResponse,
+    LoadEpisodeRequest, LoadEpisodeResponse, LoadRefreshStateRequest, LoadRefreshStateResponse,
+    MarkEpisodeAiredRequest, MarkEpisodeAiredResponse, RecordRefreshRequest, RecordRefreshResponse,
+    RelinkPagesRequest, RelinkPagesResponse, SaveAnimeRequest, SaveAnimeResponse,
+    SaveCharacterRequest, SaveCharacterResponse, SaveEpisodeRequest, SaveEpisodeResponse,
+    StorePageRequest, StorePageResponse,
 };
 use echora_protos::shared_proto::v1::{
     EntityType as ProtoEntityType, PageKey, PageResponse, PageSource, RunState, StoredPage,
@@ -82,6 +82,14 @@ pub struct MockCatalogueState {
     pub saved_merge_versions: Vec<i32>,
     pub stored_pages: Vec<StoredPage>,
     pub recorded: Vec<(i32, String, i32)>,
+    pub recorded_refresh_after_seconds: Vec<i64>,
+    pub recorded_refresh_versions: Vec<(Option<i64>, bool)>,
+    pub is_merge_requested: bool,
+    pub fail_load_refresh_state_unavailable: bool,
+    pub due_entities: Vec<DueEntity>,
+    pub due_requests: Vec<ListDueEntitiesRequest>,
+    pub requested_merge_ids: Vec<String>,
+    pub requested_merge_requests: Vec<ListRequestedMergesRequest>,
     pub fetch_page_calls: usize,
     pub merge_calls: usize,
 }
@@ -112,6 +120,14 @@ impl Default for MockCatalogueState {
             saved_merge_versions: Vec::new(),
             stored_pages: Vec::new(),
             recorded: Vec::new(),
+            recorded_refresh_after_seconds: Vec::new(),
+            recorded_refresh_versions: Vec::new(),
+            is_merge_requested: false,
+            fail_load_refresh_state_unavailable: false,
+            due_entities: Vec::new(),
+            due_requests: Vec::new(),
+            requested_merge_ids: Vec::new(),
+            requested_merge_requests: Vec::new(),
             fetch_page_calls: 0,
             merge_calls: 0,
         }
@@ -129,6 +145,14 @@ impl PostgresService for ConfigurableCatalogueMock {
         &self,
         _request: Request<LoadRefreshStateRequest>,
     ) -> Result<Response<LoadRefreshStateResponse>, Status> {
+        if self
+            .state
+            .lock()
+            .expect("lock")
+            .fail_load_refresh_state_unavailable
+        {
+            return Err(Status::unavailable("postgres restarting"));
+        }
         let (
             fail_not_found,
             invalid_provider,
@@ -136,6 +160,7 @@ impl PostgresService for ConfigurableCatalogueMock {
             missing_key,
             mut pages,
             merge_version,
+            is_merge_requested,
         ) = {
             let guard = self.state.lock().expect("lock");
             (
@@ -145,6 +170,7 @@ impl PostgresService for ConfigurableCatalogueMock {
                 guard.missing_page_key,
                 guard.pages.clone(),
                 guard.merge_version,
+                guard.is_merge_requested,
             )
         };
         if fail_not_found {
@@ -168,6 +194,8 @@ impl PostgresService for ConfigurableCatalogueMock {
         Ok(Response::new(LoadRefreshStateResponse {
             pages,
             merge_version,
+            version: 1,
+            is_merge_requested,
         }))
     }
 
@@ -263,6 +291,13 @@ impl PostgresService for ConfigurableCatalogueMock {
             return Err(Status::not_found("missing entity"));
         }
         let req = request.into_inner();
+        guard.recorded_refresh_after_seconds.push(
+            req.refresh_after
+                .map_or(-1, |refresh_after| refresh_after.seconds),
+        );
+        guard
+            .recorded_refresh_versions
+            .push((req.loaded_version, req.has_nothing_to_merge));
         guard
             .recorded
             .push((req.entity_type, req.entity_id, req.outcome));
@@ -356,9 +391,16 @@ impl PostgresService for ConfigurableCatalogueMock {
 
     async fn list_due_entities(
         &self,
-        _request: Request<ListDueEntitiesRequest>,
+        request: Request<ListDueEntitiesRequest>,
     ) -> Result<Response<ListDueEntitiesResponse>, Status> {
-        Err(Status::unimplemented("unused"))
+        let mut guard = self.state.lock().expect("lock");
+        if guard.fail_postgres_not_found {
+            return Err(Status::invalid_argument("invalid due query"));
+        }
+        guard.due_requests.push(request.into_inner());
+        Ok(Response::new(ListDueEntitiesResponse {
+            entities: guard.due_entities.clone(),
+        }))
     }
 
     async fn list_upcoming_episodes(
@@ -370,9 +412,16 @@ impl PostgresService for ConfigurableCatalogueMock {
 
     async fn list_requested_merges(
         &self,
-        _request: Request<ListRequestedMergesRequest>,
+        request: Request<ListRequestedMergesRequest>,
     ) -> Result<Response<ListRequestedMergesResponse>, Status> {
-        Err(Status::unimplemented("unused"))
+        let mut guard = self.state.lock().expect("lock");
+        if guard.fail_postgres_not_found {
+            return Err(Status::invalid_argument("invalid limit"));
+        }
+        guard.requested_merge_requests.push(request.into_inner());
+        Ok(Response::new(ListRequestedMergesResponse {
+            entity_ids: guard.requested_merge_ids.clone(),
+        }))
     }
 
     async fn get_anime(
@@ -671,6 +720,6 @@ pub async fn complete_refresh_workflow(
     .await
     .context("workers never completed RefreshAnimeWorkflow")??;
     ensure!(outcome.anime_id == anime_id);
-    ensure!(outcome.final_outcome == RefreshOutcome::Succeeded);
+    ensure!(outcome.final_outcome == Some(RefreshOutcome::Succeeded));
     Ok(())
 }

@@ -8,11 +8,13 @@
 mod support;
 
 use chrono::{Duration, Utc};
-use echora_domain::{EntityType, PageKey, Provider};
+use echora_domain::{
+    EntityType, MAX_ON_DEMAND_REFRESH_AGE_YEARS, MAX_PAGE_SIZE, PageKey, Provider,
+};
 use postgres_db::{
-    DueCursor, DueEntitiesQuery, MAX_ON_DEMAND_REFRESH_AGE_YEARS, MAX_PAGE_SIZE, MAX_WINDOW_DAYS,
-    RefreshOutcome, list_due_entities, list_due_pages, list_entity_versions, list_requested_merges,
-    list_upcoming_episodes, load_refresh_state, record_refresh, save_anime,
+    DueCursor, DueEntitiesQuery, MAX_WINDOW_DAYS, RefreshOutcome, list_due_entities,
+    list_due_pages, list_entity_versions, list_requested_merges, list_upcoming_episodes,
+    load_refresh_state, record_refresh, save_anime,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -127,6 +129,7 @@ async fn load_refresh_state_and_record_refresh_cover_all_entities_and_outcomes(p
         .await
         .expect("list anime pages");
     assert_eq!(anime_pages.merge_version, None);
+    assert!(!anime_pages.is_merge_requested);
     assert_eq!(anime_pages.pages.len(), 4);
     assert_eq!(
         anime_pages
@@ -166,6 +169,7 @@ async fn load_refresh_state_and_record_refresh_cover_all_entities_and_outcomes(p
         .expect("list episode pages");
     assert_eq!(episode_pages.pages.len(), 1);
     assert_eq!(episode_pages.merge_version, Some(3));
+    assert!(!episode_pages.is_merge_requested);
 
     // Character pages
     let character_id = insert_unmerged_character(&pool, "Spike").await;
@@ -175,6 +179,7 @@ async fn load_refresh_state_and_record_refresh_cover_all_entities_and_outcomes(p
         .expect("list character pages");
     assert_eq!(character_pages.pages.len(), 1);
     assert_eq!(character_pages.merge_version, None);
+    assert!(!character_pages.is_merge_requested);
 
     // Missing entity -> NotFound
     assert!(
@@ -215,13 +220,15 @@ async fn load_refresh_state_and_record_refresh_cover_all_entities_and_outcomes(p
     .await
     .expect("unlink malformed page");
 
-    // RecordRefresh: PagesFailed picks earliest failed non-dead source page (2^2 = 4h after fetch_failed_at)
+    // RecordRefresh: PagesFailed sets the workflow's refresh_after, whatever failed pages store
     record_refresh(
         &pool,
         EntityType::Anime,
         anime_id,
         RefreshOutcome::PagesFailed,
         Duration::days(7),
+        None,
+        false,
     )
     .await
     .expect("record pages failed");
@@ -231,14 +238,15 @@ async fn load_refresh_state_and_record_refresh_cover_all_entities_and_outcomes(p
             .fetch_one(&pool)
             .await
             .expect("read next_refresh_at");
-    assert!(next_after_pages_failed < now + Duration::hours(5));
-    assert!(next_after_pages_failed > now + Duration::hours(3));
+    assert!(next_after_pages_failed > now + Duration::days(6));
     record_refresh(
         &pool,
         EntityType::Anime,
         anime_id,
         RefreshOutcome::PagesFailed,
         Duration::hours(1),
+        None,
+        false,
     )
     .await
     .expect("record pages failed with short refresh_after");
@@ -258,6 +266,8 @@ async fn load_refresh_state_and_record_refresh_cover_all_entities_and_outcomes(p
         anime_id,
         RefreshOutcome::Succeeded,
         Duration::days(7),
+        None,
+        false,
     )
     .await
     .expect("record succeeded");
@@ -276,6 +286,8 @@ async fn load_refresh_state_and_record_refresh_cover_all_entities_and_outcomes(p
         episode_id,
         RefreshOutcome::Failed,
         Duration::days(7),
+        None,
+        false,
     )
     .await
     .expect("record failed");
@@ -293,6 +305,8 @@ async fn load_refresh_state_and_record_refresh_cover_all_entities_and_outcomes(p
         episode_id,
         RefreshOutcome::PagesFailed,
         Duration::days(7),
+        None,
+        false,
     )
     .await
     .expect("record episode pages failed");
@@ -302,6 +316,8 @@ async fn load_refresh_state_and_record_refresh_cover_all_entities_and_outcomes(p
         character_id,
         RefreshOutcome::PagesFailed,
         Duration::days(7),
+        None,
+        false,
     )
     .await
     .expect("record character pages failed");
@@ -322,6 +338,8 @@ async fn load_refresh_state_and_record_refresh_cover_all_entities_and_outcomes(p
             anime_id,
             RefreshOutcome::Succeeded,
             Duration::seconds(-1),
+            None,
+            false,
         )
         .await
         .expect_err("negative duration")
@@ -334,6 +352,8 @@ async fn load_refresh_state_and_record_refresh_cover_all_entities_and_outcomes(p
             Uuid::now_v7(),
             RefreshOutcome::Succeeded,
             Duration::days(7),
+            None,
+            false,
         )
         .await
         .expect_err("missing entity")
@@ -551,7 +571,7 @@ async fn list_due_entities_covers_paging_age_status_and_merge_version(pool: PgPo
         .expect_err("negative on_demand_refresh_age_years")
         .is_invalid_argument()
     );
-    for on_demand_refresh_age_years in [MAX_ON_DEMAND_REFRESH_AGE_YEARS + 1, i32::MAX] {
+    for on_demand_refresh_age_years in [i32::from(MAX_ON_DEMAND_REFRESH_AGE_YEARS) + 1, i32::MAX] {
         assert!(
             list_due_entities(
                 &pool,
@@ -586,7 +606,7 @@ async fn list_due_entities_covers_paging_age_status_and_merge_version(pool: PgPo
                 &DueEntitiesQuery {
                     due_before: now,
                     on_demand_refresh_age_years: 30,
-                    page_size: MAX_PAGE_SIZE + 1,
+                    page_size: i32::from(MAX_PAGE_SIZE) + 1,
                     previous_page_cursor: None,
                     merge_version: 1,
                 },
@@ -602,7 +622,7 @@ async fn list_due_entities_covers_paging_age_status_and_merge_version(pool: PgPo
                 &DueEntitiesQuery {
                     due_before: now,
                     on_demand_refresh_age_years: 30,
-                    page_size: MAX_PAGE_SIZE,
+                    page_size: i32::from(MAX_PAGE_SIZE),
                     previous_page_cursor: None,
                     merge_version: 1,
                 },
@@ -611,20 +631,20 @@ async fn list_due_entities_covers_paging_age_status_and_merge_version(pool: PgPo
             .is_ok()
         );
         assert!(
-            list_entity_versions(&pool, entity_type, MAX_PAGE_SIZE + 1, None)
+            list_entity_versions(&pool, entity_type, i32::from(MAX_PAGE_SIZE) + 1, None)
                 .await
                 .expect_err("versions page_size above bound")
                 .is_invalid_argument()
         );
         assert!(
-            list_requested_merges(&pool, entity_type, MAX_PAGE_SIZE + 1)
+            list_requested_merges(&pool, entity_type, i32::from(MAX_PAGE_SIZE) + 1)
                 .await
                 .expect_err("limit above bound")
                 .is_invalid_argument()
         );
     }
     assert!(
-        list_due_pages(&pool, Provider::AniDb, MAX_PAGE_SIZE + 1)
+        list_due_pages(&pool, Provider::AniDb, i32::from(MAX_PAGE_SIZE) + 1)
             .await
             .expect_err("due pages page_size above bound")
             .is_invalid_argument()
@@ -950,6 +970,8 @@ async fn record_refresh_pages_failed_without_failed_page_uses_refresh_interval(p
         anime_id,
         RefreshOutcome::PagesFailed,
         Duration::days(7),
+        None,
+        false,
     )
     .await
     .expect("record pages failed");
@@ -959,19 +981,17 @@ async fn record_refresh_pages_failed_without_failed_page_uses_refresh_interval(p
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn record_refresh_pages_failed_takes_earliest_retry_capped_at_week(pool: PgPool) {
+async fn record_refresh_pages_failed_ignores_stored_page_failures(pool: PgPool) {
     let anime_id = insert_unmerged_anime(&pool).await;
     let now = read_transaction_now(&pool).await;
-    let long_failed_at = now - Duration::days(1);
-    let recent_failed_at = now - Duration::hours(1);
     insert_page(
         &pool,
-        "mal",
+        "anidb",
         "anime",
         "1",
         None,
         false,
-        Some(long_failed_at),
+        Some(now - Duration::days(1)),
         30,
     )
     .await;
@@ -982,13 +1002,13 @@ async fn record_refresh_pages_failed_takes_earliest_retry_capped_at_week(pool: P
         "2",
         None,
         false,
-        Some(recent_failed_at),
+        Some(now - Duration::hours(1)),
         2,
     )
     .await;
     sqlx::query(
         "INSERT INTO anime_source (anime_id, provider, entity_type, address)
-         VALUES ($1, 'mal', 'anime', '1'), ($1, 'kitsu', 'anime', '2')",
+         VALUES ($1, 'anidb', 'anime', '1'), ($1, 'kitsu', 'anime', '2')",
     )
     .bind(anime_id)
     .execute(&pool)
@@ -1001,27 +1021,28 @@ async fn record_refresh_pages_failed_takes_earliest_retry_capped_at_week(pool: P
         anime_id,
         RefreshOutcome::PagesFailed,
         Duration::days(7),
+        None,
+        false,
     )
     .await
     .expect("record pages failed");
-    let (next_refresh_at, _) = read_anime_refresh_state(&pool, anime_id).await;
-    assert_close(next_refresh_at, recent_failed_at + Duration::hours(4));
+    let (next_refresh_at, refresh_failures) = read_anime_refresh_state(&pool, anime_id).await;
+    assert_close(next_refresh_at, now + Duration::days(7));
+    assert_eq!(refresh_failures, 0);
 
-    sqlx::query("DELETE FROM anime_source WHERE address = '2'")
-        .execute(&pool)
-        .await
-        .expect("unlink recent page");
     record_refresh(
         &pool,
         EntityType::Anime,
         anime_id,
         RefreshOutcome::PagesFailed,
-        Duration::days(7),
+        Duration::hours(3),
+        None,
+        false,
     )
     .await
-    .expect("record pages failed");
-    let (capped_refresh_at, _) = read_anime_refresh_state(&pool, anime_id).await;
-    assert_close(capped_refresh_at, long_failed_at + Duration::hours(168));
+    .expect("record pages failed with the workflow's retry time");
+    let (retry_refresh_at, _) = read_anime_refresh_state(&pool, anime_id).await;
+    assert_close(retry_refresh_at, now + Duration::hours(3));
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -1036,6 +1057,8 @@ async fn record_refresh_failed_doubles_backoff_up_to_week_and_success_resets(poo
             anime_id,
             RefreshOutcome::Failed,
             Duration::days(7),
+            None,
+            false,
         )
         .await
         .expect("record failed");
@@ -1058,6 +1081,8 @@ async fn record_refresh_failed_doubles_backoff_up_to_week_and_success_resets(poo
         anime_id,
         RefreshOutcome::Failed,
         Duration::days(7),
+        None,
+        false,
     )
     .await
     .expect("record failed at huge count");
@@ -1071,6 +1096,8 @@ async fn record_refresh_failed_doubles_backoff_up_to_week_and_success_resets(poo
         anime_id,
         RefreshOutcome::Succeeded,
         Duration::days(3),
+        None,
+        false,
     )
     .await
     .expect("record succeeded");
@@ -1090,6 +1117,8 @@ async fn record_refresh_interval_postgresql_cannot_hold_returns_invalid_argument
             anime_id,
             RefreshOutcome::Succeeded,
             refresh_after,
+            None,
+            false,
         )
         .await
         .expect_err("unrepresentable interval");
@@ -1101,6 +1130,8 @@ async fn record_refresh_interval_postgresql_cannot_hold_returns_invalid_argument
         anime_id,
         RefreshOutcome::Succeeded,
         Duration::zero(),
+        None,
+        false,
     )
     .await
     .expect("zero interval is due now");
@@ -1234,9 +1265,17 @@ async fn record_refresh_every_outcome_updates_each_entity_type(pool: PgPool) {
             RefreshOutcome::Failed,
             RefreshOutcome::Succeeded,
         ] {
-            record_refresh(&pool, entity_type, entity_id, outcome, Duration::days(7))
-                .await
-                .expect("record refresh");
+            record_refresh(
+                &pool,
+                entity_type,
+                entity_id,
+                outcome,
+                Duration::days(7),
+                None,
+                false,
+            )
+            .await
+            .expect("record refresh");
             let refresh_state: (i32, bool, bool) = sqlx::query_as(&format!(
                 "SELECT refresh_failures, refreshed_at IS NOT NULL, refresh_failed_at IS NOT NULL
                  FROM {table} WHERE id = $1"
@@ -1268,10 +1307,404 @@ async fn record_refresh_every_outcome_updates_each_entity_type(pool: PgPool) {
                 Uuid::now_v7(),
                 outcome,
                 Duration::days(7),
+                None,
+                false,
             )
             .await
             .expect_err("missing entity");
             assert!(error.is_not_found(), "{table}: {error}");
         }
     }
+}
+
+async fn link_anime_page(
+    pool: &PgPool,
+    anime_id: Uuid,
+    address: &str,
+    is_fetched: bool,
+    is_dead: bool,
+) {
+    insert_page(
+        pool,
+        "mal",
+        "anime",
+        address,
+        is_fetched.then(Utc::now),
+        is_dead,
+        None,
+        0,
+    )
+    .await;
+    sqlx::query("INSERT INTO anime_source (anime_id, provider, address) VALUES ($1, 'mal', $2)")
+        .bind(anime_id)
+        .bind(address)
+        .execute(pool)
+        .await
+        .expect("link the work page");
+}
+
+/// `merge_version`, `refreshed_at`, `refresh_failed_at` and `refresh_failures` of one entity.
+type RefreshHistory = (
+    Option<i32>,
+    Option<chrono::DateTime<Utc>>,
+    Option<chrono::DateTime<Utc>>,
+    i32,
+);
+
+async fn set_refresh_history(
+    pool: &PgPool,
+    table: &str,
+    entity_id: Uuid,
+    refresh_history: RefreshHistory,
+    next_refresh_at: chrono::DateTime<Utc>,
+) {
+    let (merge_version, refreshed_at, refresh_failed_at, refresh_failures) = refresh_history;
+    sqlx::query(&format!(
+        "UPDATE {table}
+         SET merge_version = $2, refreshed_at = $3, refresh_failed_at = $4,
+             refresh_failures = $5, next_refresh_at = $6
+         WHERE id = $1"
+    ))
+    .bind(entity_id)
+    .bind(merge_version)
+    .bind(refreshed_at)
+    .bind(refresh_failed_at)
+    .bind(refresh_failures)
+    .bind(next_refresh_at)
+    .execute(pool)
+    .await
+    .expect("set refresh history");
+}
+
+async fn list_all_due_ids(
+    pool: &PgPool,
+    entity_type: EntityType,
+    due_before: chrono::DateTime<Utc>,
+) -> Vec<Uuid> {
+    list_due_entities(
+        pool,
+        entity_type,
+        &DueEntitiesQuery {
+            due_before,
+            on_demand_refresh_age_years: 30,
+            page_size: i32::from(MAX_PAGE_SIZE),
+            previous_page_cursor: None,
+            merge_version: 2,
+        },
+    )
+    .await
+    .expect("list due entities")
+    .into_iter()
+    .map(|due_entity| due_entity.entity_id)
+    .collect()
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn list_due_entities_old_merge_version_due_once_per_sweep_with_something_to_merge(
+    pool: PgPool,
+) {
+    let cutoff = Utc::now();
+    let next_week = cutoff + Duration::days(7);
+    let yesterday = Some(cutoff - Duration::days(1));
+    let after_cutoff = Some(cutoff + Duration::seconds(1));
+
+    let mut works = Vec::new();
+    for _ in 0..7 {
+        let anime_id = insert_unmerged_anime(&pool).await;
+        sqlx::query("UPDATE anime SET status = 'FINISHED', year = 1980 WHERE id = $1")
+            .bind(anime_id)
+            .execute(&pool)
+            .await
+            .expect("make the work old");
+        works.push(anime_id);
+    }
+    let [
+        never_refreshed,
+        refreshed_without_stored_page,
+        refreshed_with_page,
+        refreshed_with_dead_page,
+        refreshed_this_sweep,
+        in_failure_backoff,
+        past_failure_backoff,
+    ] = works[..]
+    else {
+        unreachable!("seven works inserted");
+    };
+    link_anime_page(&pool, refreshed_with_page, "1", true, false).await;
+    link_anime_page(&pool, refreshed_with_dead_page, "2", true, true).await;
+    link_anime_page(&pool, refreshed_this_sweep, "3", true, false).await;
+    link_anime_page(&pool, in_failure_backoff, "4", true, false).await;
+    link_anime_page(&pool, past_failure_backoff, "5", true, false).await;
+    link_anime_page(&pool, refreshed_without_stored_page, "6", false, false).await;
+    for (anime_id, refresh_history, next_refresh_at) in [
+        (never_refreshed, (None, None, None, 0), next_week),
+        (
+            refreshed_without_stored_page,
+            (None, yesterday, None, 0),
+            next_week,
+        ),
+        (
+            refreshed_with_page,
+            (Some(1), yesterday, None, 0),
+            next_week,
+        ),
+        (
+            refreshed_with_dead_page,
+            (Some(1), yesterday, None, 0),
+            next_week,
+        ),
+        (
+            refreshed_this_sweep,
+            (Some(1), yesterday, after_cutoff, 1),
+            next_week,
+        ),
+        (in_failure_backoff, (Some(1), None, yesterday, 2), next_week),
+        (
+            past_failure_backoff,
+            (Some(1), None, yesterday, 2),
+            cutoff - Duration::hours(1),
+        ),
+    ] {
+        set_refresh_history(&pool, "anime", anime_id, refresh_history, next_refresh_at).await;
+    }
+
+    let mut later_works = vec![never_refreshed, refreshed_with_page];
+    later_works.sort();
+    let mut expected_works = vec![past_failure_backoff];
+    expected_works.extend(later_works);
+    assert_eq!(
+        list_all_due_ids(&pool, EntityType::Anime, cutoff).await,
+        expected_works
+    );
+
+    let refreshed_episode = insert_test_episode(&pool, never_refreshed, 1, None, false).await;
+    let refreshed_this_sweep_episode =
+        insert_test_episode(&pool, never_refreshed, 2, None, false).await;
+    set_refresh_history(
+        &pool,
+        "episode",
+        refreshed_episode,
+        (Some(1), yesterday, None, 0),
+        next_week,
+    )
+    .await;
+    set_refresh_history(
+        &pool,
+        "episode",
+        refreshed_this_sweep_episode,
+        (Some(1), after_cutoff, None, 0),
+        next_week,
+    )
+    .await;
+    assert_eq!(
+        list_all_due_ids(&pool, EntityType::Episode, cutoff).await,
+        vec![refreshed_episode]
+    );
+
+    let character_without_page = insert_unmerged_character(&pool, "Spike").await;
+    let character_with_page = insert_unmerged_character(&pool, "Jet").await;
+    link_character_page(&pool, character_with_page, "mal", "1").await;
+    sqlx::query("UPDATE provider_page SET fetched_at = now(), responses_hash = 'hash' WHERE entity_type = 'character'")
+        .execute(&pool)
+        .await
+        .expect("store the character page");
+    for character_id in [character_without_page, character_with_page] {
+        set_refresh_history(
+            &pool,
+            "character",
+            character_id,
+            (Some(1), yesterday, None, 0),
+            next_week,
+        )
+        .await;
+    }
+    assert_eq!(
+        list_all_due_ids(&pool, EntityType::Character, cutoff).await,
+        vec![character_with_page]
+    );
+}
+
+async fn read_merge_request_state(pool: &PgPool, anime_id: Uuid) -> (bool, i64, Option<i64>) {
+    sqlx::query_as(
+        "SELECT merge_requested_at IS NOT NULL, version, refreshed_version FROM anime WHERE id = $1",
+    )
+    .bind(anime_id)
+    .fetch_one(pool)
+    .await
+    .expect("read merge request state")
+}
+
+async fn request_merge(pool: &PgPool, anime_id: Uuid) {
+    sqlx::query(
+        "UPDATE anime
+         SET version = version + 1, merge_requested_at = COALESCE(merge_requested_at, now())
+         WHERE id = $1",
+    )
+    .bind(anime_id)
+    .execute(pool)
+    .await
+    .expect("request a merge");
+}
+
+async fn read_loaded_version(pool: &PgPool, anime_id: Uuid) -> i64 {
+    let refresh_state = load_refresh_state(pool, EntityType::Anime, anime_id)
+        .await
+        .expect("load refresh state");
+    assert!(refresh_state.is_merge_requested);
+    refresh_state.version
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn record_refresh_stores_loaded_version_and_clears_request_only_with_nothing_to_merge(
+    pool: PgPool,
+) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    request_merge(&pool, anime_id).await;
+
+    let outdated_version = read_loaded_version(&pool, anime_id).await;
+    request_merge(&pool, anime_id).await;
+    record_refresh(
+        &pool,
+        EntityType::Anime,
+        anime_id,
+        RefreshOutcome::Succeeded,
+        Duration::days(7),
+        Some(outdated_version),
+        true,
+    )
+    .await
+    .expect("record with an outdated version");
+    assert_eq!(
+        read_merge_request_state(&pool, anime_id).await,
+        (true, outdated_version + 1, Some(outdated_version))
+    );
+
+    let current_version = read_loaded_version(&pool, anime_id).await;
+    for (outcome, loaded_version, has_nothing_to_merge) in [
+        (RefreshOutcome::Failed, Some(current_version), true),
+        (RefreshOutcome::Succeeded, Some(current_version), false),
+        (RefreshOutcome::Failed, None, false),
+    ] {
+        sqlx::query("UPDATE anime SET refreshed_version = NULL WHERE id = $1")
+            .bind(anime_id)
+            .execute(&pool)
+            .await
+            .expect("forget the last refresh");
+        record_refresh(
+            &pool,
+            EntityType::Anime,
+            anime_id,
+            outcome,
+            Duration::days(7),
+            loaded_version,
+            has_nothing_to_merge,
+        )
+        .await
+        .expect("record without clearing");
+        assert_eq!(
+            read_merge_request_state(&pool, anime_id).await,
+            (true, current_version, Some(current_version))
+        );
+    }
+
+    record_refresh(
+        &pool,
+        EntityType::Anime,
+        anime_id,
+        RefreshOutcome::PagesFailed,
+        Duration::days(7),
+        Some(current_version),
+        true,
+    )
+    .await
+    .expect("record at the loaded version");
+    assert_eq!(
+        read_merge_request_state(&pool, anime_id).await,
+        (false, current_version, Some(current_version))
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn list_requested_merges_waits_only_when_last_refresh_saw_every_open_request(pool: PgPool) {
+    let mut works = Vec::new();
+    for _ in 0..6 {
+        let anime_id = insert_unmerged_anime(&pool).await;
+        request_merge(&pool, anime_id).await;
+        works.push(anime_id);
+    }
+    let [
+        never_refreshed,
+        requested_during_refresh,
+        failed_waiting,
+        failed_before_load,
+        requested_after_failure,
+        retry_due,
+    ] = works[..]
+    else {
+        unreachable!("six works inserted");
+    };
+
+    let loaded_version = read_loaded_version(&pool, requested_during_refresh).await;
+    request_merge(&pool, requested_during_refresh).await;
+    record_refresh(
+        &pool,
+        EntityType::Anime,
+        requested_during_refresh,
+        RefreshOutcome::Succeeded,
+        Duration::days(7),
+        Some(loaded_version),
+        true,
+    )
+    .await
+    .expect("record a refresh that saw only the first request");
+
+    for (anime_id, loaded_version) in [
+        (
+            failed_waiting,
+            Some(read_loaded_version(&pool, failed_waiting).await),
+        ),
+        (failed_before_load, None),
+        (
+            requested_after_failure,
+            Some(read_loaded_version(&pool, requested_after_failure).await),
+        ),
+        (retry_due, Some(read_loaded_version(&pool, retry_due).await)),
+    ] {
+        record_refresh(
+            &pool,
+            EntityType::Anime,
+            anime_id,
+            RefreshOutcome::Failed,
+            Duration::zero(),
+            loaded_version,
+            false,
+        )
+        .await
+        .expect("record a failed refresh");
+    }
+    request_merge(&pool, requested_after_failure).await;
+    sqlx::query("UPDATE anime SET next_refresh_at = now() - interval '1 minute' WHERE id = $1")
+        .bind(retry_due)
+        .execute(&pool)
+        .await
+        .expect("end the backoff");
+
+    let mut expected_works = vec![
+        never_refreshed,
+        requested_during_refresh,
+        requested_after_failure,
+        retry_due,
+    ];
+    expected_works.sort();
+    let mut listed_works = list_requested_merges(&pool, EntityType::Anime, 10)
+        .await
+        .expect("list requested merges");
+    listed_works.sort();
+    assert_eq!(listed_works, expected_works);
+    assert_eq!(
+        list_requested_merges(&pool, EntityType::Anime, 1)
+            .await
+            .expect("list one requested merge"),
+        vec![never_refreshed]
+    );
 }

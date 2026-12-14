@@ -32,8 +32,9 @@ use crate::refresh_types::{
     EntityPageSummary, FetchRequestedUpdate, LoadRefreshStateInput, LoadRefreshStateOutput,
     MAX_PAGE_RETRY_BACKOFF_HOURS, MAX_PRIORITY_KEY, MIN_PRIORITY_KEY, MergeEntityOutput,
     RecordRefreshInput, RefreshAnimeOutcome, RefreshEntityInput, RefreshEntityOutcome,
-    RefreshOutcome, RefreshPageInput, RefreshPageOutput, RefreshSettings, RefreshTrigger,
-    SECONDS_PER_DAY, StartEntityWorkflowsInput, validate_priority_key,
+    RefreshOutcome, RefreshPageInput, RefreshPageOutput, RefreshSettings, RefreshState,
+    RefreshTarget, RefreshTrigger, SECONDS_PER_DAY, StartEntityWorkflowsInput,
+    validate_priority_key,
 };
 use crate::{UPDATE_SERVICE_TASK_QUEUE, WorkerQueueSpec, has_page_fetcher};
 
@@ -163,7 +164,7 @@ pub fn merge_priority(
 }
 
 /// Builds standard `ActivityOptions` for activities running on `update-service`.
-fn build_update_service_activity_options(
+pub(crate) fn build_update_service_activity_options(
     timeout: Duration,
     priority_key: Option<NonZeroU32>,
     trigger: RefreshTrigger,
@@ -178,7 +179,7 @@ fn build_update_service_activity_options(
 }
 
 /// Converts a workflow `SystemTime` into UTC epoch seconds.
-fn to_epoch_seconds(timestamp: Option<SystemTime>) -> i64 {
+pub(crate) fn to_epoch_seconds(timestamp: Option<SystemTime>) -> i64 {
     timestamp
         .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
         .and_then(|duration| i64::try_from(duration.as_secs()).ok())
@@ -339,16 +340,27 @@ pub fn find_providers_without_page_fetcher(pages: &[EntityPageSummary]) -> Vec<P
         .collect()
 }
 
+/// Returns whether a refresh fetches `page_key` at all.
+///
+/// A refresh never fetches a page of a provider without a fetcher for its entity type
+/// ([`has_page_fetcher`]), nor a budgeted provider's page ([`RefreshSettings::is_budgeted_page`]),
+/// which `FetchBudgetedPagesWorkflow` fetches at the provider's daily pace.
+fn is_refresh_fetchable(page_key: &PageKey, settings: &RefreshSettings) -> bool {
+    has_page_fetcher(page_key.provider(), page_key.entity_type())
+        && !settings.is_budgeted_page(page_key)
+}
+
 /// Selects the deduplicated list of [`RefreshPageInput`] tasks to run.
 ///
 /// Pages whose `(provider, entity_type)` lacks a fetcher in [`has_page_fetcher`] are never
-/// selected.
+/// selected, and neither are budgeted providers' pages ([`RefreshSettings::is_budgeted_page`]),
+/// whether due or named by a `fetch_requested` update.
 ///
 /// # Examples
 ///
 /// ```
 /// use echora_domain::{EntityType, PageKey, Provider};
-/// use temporal_workflows::{EntityPageSummary, select_pages_to_refresh};
+/// use temporal_workflows::{EntityPageSummary, RefreshSettings, select_pages_to_refresh};
 ///
 /// let build_page = |provider, address| EntityPageSummary {
 ///     page_key: PageKey::new(provider, EntityType::Anime, address).expect("valid page key"),
@@ -358,8 +370,13 @@ pub fn find_providers_without_page_fetcher(pages: &[EntityPageSummary]) -> Vec<P
 ///     fetch_failed_at_epoch_seconds: None,
 ///     fetch_failures: 0,
 /// };
-/// let pages = [build_page(Provider::Mal, "1"), build_page(Provider::Ann, "2")];
-/// let selected = select_pages_to_refresh(&pages, 1_700_000_000, 7, &[], true);
+/// let pages = [
+///     build_page(Provider::Mal, "1"),
+///     build_page(Provider::Ann, "2"),
+///     build_page(Provider::AniDb, "3"),
+/// ];
+/// let settings = RefreshSettings::default();
+/// let selected = select_pages_to_refresh(&pages, 1_700_000_000, &settings, &[], true);
 /// assert_eq!(selected.len(), 1);
 /// assert_eq!(selected[0].page_key.provider(), Provider::Mal);
 /// ```
@@ -367,18 +384,17 @@ pub fn find_providers_without_page_fetcher(pages: &[EntityPageSummary]) -> Vec<P
 pub fn select_pages_to_refresh(
     pages: &[EntityPageSummary],
     now_epoch_seconds: i64,
-    refresh_after_days: i64,
+    settings: &RefreshSettings,
     requests: &[FetchRequestedUpdate],
     include_due_pages: bool,
 ) -> Vec<RefreshPageInput> {
     let mut selected: BTreeMap<PageKey, Duration> = BTreeMap::new();
-    let default_max_age = Duration::from_secs(
-        u64::try_from(refresh_after_days.max(0).saturating_mul(SECONDS_PER_DAY)).unwrap_or(0),
-    );
+    let refresh_after_days = settings.refresh_after_days();
+    let default_max_age = settings.refresh_after();
 
     for page in pages
         .iter()
-        .filter(|page| has_page_fetcher(page.page_key.provider(), page.page_key.entity_type()))
+        .filter(|page| is_refresh_fetchable(&page.page_key, settings))
     {
         if include_due_pages && is_page_due(page, now_epoch_seconds, refresh_after_days) {
             selected.insert(page.page_key.clone(), default_max_age);
@@ -407,6 +423,136 @@ const fn can_merge_entity(entity_type: EntityType, has_stored_source_page: bool)
     match entity_type {
         EntityType::Episode => true,
         EntityType::Anime | EntityType::Character => has_stored_source_page,
+    }
+}
+
+/// Shortest time until an entity is next due that a finished refresh records.
+///
+/// `RecordRefresh` adds the duration to `now()`, so a positive floor keeps every finished
+/// refresh after the sweep's cutoff, which is earlier than `now()`, and never picked twice by
+/// one sweep.
+const MIN_REFRESH_AFTER_SECONDS: i64 = 1;
+
+/// What one fetch of a page ended with during a refresh cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PageFetchResult {
+    /// The fetch finished and stored its result, responses or the provider's "not found".
+    Stored,
+    /// Every attempt failed and the failure was recorded with a growing backoff.
+    Failed,
+}
+
+/// Computes how long until an entity is next due, the `refresh_after` a cycle records.
+///
+/// Only live source pages a refresh fetches count; partial-source, dead, fetcher-less and
+/// budgeted pages never move the entity's next refresh. Each counted page is next due when
+/// [`is_page_due`] would select it, after this cycle's fetch results are applied:
+///
+/// - a page stored in this cycle is due `REFRESH_AFTER_DAYS` from now;
+/// - a page that failed in this cycle, or still waits on an earlier failure's backoff, is due
+///   once that backoff ends and its last stored fetch is `REFRESH_AFTER_DAYS` old;
+/// - an untouched healthy page is due `REFRESH_AFTER_DAYS` after its last fetch, or now when
+///   it was never fetched, but only after a partial run (`is_full_run` false, such as a
+///   remerge), since a full run fetched every page then due.
+///
+/// The earliest of those, clamped to `[1 second, REFRESH_AFTER_DAYS]`, is returned, or
+/// `REFRESH_AFTER_DAYS` when no page counts. A partial run therefore never pushes the entity
+/// past an untouched page's cadence, a failed page keeps its retry time, and a full run
+/// without failures waits the whole interval.
+///
+/// # Examples
+///
+/// ```
+/// use std::collections::BTreeMap;
+/// use std::time::Duration;
+///
+/// use echora_domain::{EntityType, PageKey, Provider};
+/// use temporal_workflows::{EntityPageSummary, RefreshSettings, compute_refresh_after};
+///
+/// let now = 1_700_000_000;
+/// let kitsu_page = EntityPageSummary {
+///     page_key: PageKey::new(Provider::Kitsu, EntityType::Anime, "1").expect("valid page key"),
+///     is_partial_source: false,
+///     fetched_at_epoch_seconds: Some(now - 6 * 86_400),
+///     is_dead: false,
+///     fetch_failed_at_epoch_seconds: None,
+///     fetch_failures: 0,
+/// };
+/// let settings = RefreshSettings::default();
+/// let partial = compute_refresh_after(&[kitsu_page.clone()], &BTreeMap::new(), now, &settings, false);
+/// assert_eq!(partial, Duration::from_secs(86_400));
+/// let full = compute_refresh_after(&[kitsu_page], &BTreeMap::new(), now, &settings, true);
+/// assert_eq!(full, Duration::from_secs(7 * 86_400));
+/// ```
+#[must_use]
+pub fn compute_refresh_after(
+    pages: &[EntityPageSummary],
+    cycle_fetch_results: &BTreeMap<PageKey, PageFetchResult>,
+    now_epoch_seconds: i64,
+    settings: &RefreshSettings,
+    is_full_run: bool,
+) -> Duration {
+    let refresh_after_seconds = settings
+        .refresh_after_days()
+        .saturating_mul(SECONDS_PER_DAY);
+    let earliest_due = pages
+        .iter()
+        .filter(|page| {
+            !page.is_partial_source
+                && !page.is_dead
+                && is_refresh_fetchable(&page.page_key, settings)
+        })
+        .filter_map(|page| {
+            find_next_due_epoch_seconds(
+                page,
+                cycle_fetch_results.get(&page.page_key).copied(),
+                now_epoch_seconds,
+                refresh_after_seconds,
+                is_full_run,
+            )
+        })
+        .min();
+    let seconds = earliest_due.map_or(refresh_after_seconds, |next_due| {
+        next_due.saturating_sub(now_epoch_seconds).clamp(
+            MIN_REFRESH_AFTER_SECONDS,
+            refresh_after_seconds.max(MIN_REFRESH_AFTER_SECONDS),
+        )
+    });
+    Duration::from_secs(u64::try_from(seconds).unwrap_or(0))
+}
+
+/// Finds when `page` is next due after this cycle, or `None` when it does not bound the entity.
+fn find_next_due_epoch_seconds(
+    page: &EntityPageSummary,
+    fetch_result: Option<PageFetchResult>,
+    now_epoch_seconds: i64,
+    refresh_after_seconds: i64,
+    is_full_run: bool,
+) -> Option<i64> {
+    let cadence_due_at = |fetched_at: Option<i64>| {
+        fetched_at.map_or(now_epoch_seconds, |fetched| {
+            fetched.saturating_add(refresh_after_seconds)
+        })
+    };
+    match fetch_result {
+        Some(PageFetchResult::Stored) => {
+            Some(now_epoch_seconds.saturating_add(refresh_after_seconds))
+        }
+        Some(PageFetchResult::Failed) => {
+            let retry_at = now_epoch_seconds.saturating_add(compute_page_backoff_seconds(
+                page.fetch_failures.saturating_add(1),
+            ));
+            Some(retry_at.max(cadence_due_at(page.fetched_at_epoch_seconds)))
+        }
+        None => match page.fetch_failed_at_epoch_seconds {
+            Some(failed_at) if page.fetch_failures > 0 => {
+                let retry_at =
+                    failed_at.saturating_add(compute_page_backoff_seconds(page.fetch_failures));
+                Some(retry_at.max(cadence_due_at(page.fetched_at_epoch_seconds)))
+            }
+            Some(_) | None if is_full_run => None,
+            Some(_) | None => Some(cadence_due_at(page.fetched_at_epoch_seconds)),
+        },
     }
 }
 
@@ -457,6 +603,10 @@ struct RefreshProgress {
     pending_merge: bool,
     has_stored_source_page: bool,
     unresolved_failed_pages: BTreeSet<PageKey>,
+    /// Fetch results of the current cycle, which decide when the entity is next due.
+    cycle_fetch_results: BTreeMap<PageKey, PageFetchResult>,
+    /// Whether the run fetched every due page, so untouched healthy pages were not due.
+    is_full_run: bool,
 }
 
 impl RefreshProgress {
@@ -470,11 +620,16 @@ impl RefreshProgress {
             pending_merge: false,
             has_stored_source_page: false,
             unresolved_failed_pages: BTreeSet::new(),
+            cycle_fetch_results: BTreeMap::new(),
+            is_full_run: false,
         }
     }
 
     /// Refreshes stored-page availability and failed-page backoff tracking from `pages`.
-    fn sync_from_listed_pages(&mut self, pages: &[EntityPageSummary]) {
+    ///
+    /// Only pages a refresh fetches can leave a failure unresolved, so a budgeted or
+    /// fetcher-less page never makes the refresh report `PagesFailed`.
+    fn sync_from_listed_pages(&mut self, pages: &[EntityPageSummary], settings: &RefreshSettings) {
         self.has_stored_source_page = pages.iter().any(|page| {
             !page.is_partial_source && !page.is_dead && page.fetched_at_epoch_seconds.is_some()
         });
@@ -483,7 +638,7 @@ impl RefreshProgress {
             .filter(|page| {
                 !page.is_partial_source
                     && !page.is_dead
-                    && has_page_fetcher(page.page_key.provider(), page.page_key.entity_type())
+                    && is_refresh_fetchable(&page.page_key, settings)
             })
             .map(|page| &page.page_key)
             .collect();
@@ -515,6 +670,9 @@ pub(crate) struct RefreshCoreState {
     pub(crate) current_priority: Option<NonZeroU32>,
     pub(crate) merge_requested: bool,
     pub(crate) pending_fetch_requests: Vec<FetchRequestedUpdate>,
+    /// The version the latest cycle loaded, recorded by `record_refresh` even when the refresh
+    /// fails after loading it; `None` before the first load.
+    pub(crate) loaded_version: Option<i64>,
 }
 
 impl RefreshCoreState {
@@ -525,6 +683,7 @@ impl RefreshCoreState {
             current_priority: None,
             merge_requested: false,
             pending_fetch_requests: Vec::new(),
+            loaded_version: None,
         }
     }
 
@@ -733,10 +892,14 @@ where
         Ok(summary) => Ok(summary),
         Err(RefreshBodyError::RecordRefreshFailed(termination)) => Err(termination),
         Err(RefreshBodyError::NeedsFailureRecord(termination)) => {
+            // A Failed outcome makes `RecordRefresh` apply its own backoff, so no
+            // `refresh_after` is computed here.
             if let Err(record_err) = call_record_refresh(
                 ctx,
                 &input,
                 RefreshOutcome::Failed,
+                Duration::ZERO,
+                false,
                 Some(WorkflowCancellationToken::new()),
             )
             .await
@@ -786,8 +949,16 @@ async fn run_refresh_cycles<W: EntityRefreshWorkflowState>(
             )
             .await
             .map_err(|err| RefreshBodyError::NeedsFailureRecord(WorkflowTermination::from(err)))?;
+        let Some(refresh_state) = refresh_state else {
+            if !ctx.is_replaying() {
+                log_entity_gone(W::ENTITY_TYPE, input.entity_id);
+            }
+            return Ok(build_refresh_summary(input, &progress, None));
+        };
+        ctx.state_mut(|state| state.core_state_mut().loaded_version = Some(refresh_state.version));
 
-        progress.sync_from_listed_pages(&refresh_state.pages);
+        progress.sync_from_listed_pages(&refresh_state.pages, &settings);
+        progress.cycle_fetch_results.clear();
 
         let needs_remerge = is_first_cycle
             && refresh_state
@@ -797,6 +968,7 @@ async fn run_refresh_cycles<W: EntityRefreshWorkflowState>(
         let pending_requests = ctx
             .state_mut(|state| std::mem::take(&mut state.core_state_mut().pending_fetch_requests));
         let include_due_pages = is_first_cycle && input.trigger != RefreshTrigger::Remerge;
+        progress.is_full_run |= include_due_pages;
         let now_epoch_seconds = to_epoch_seconds(ctx.workflow_time());
         let skipped_providers = find_providers_without_page_fetcher(&refresh_state.pages);
         if !skipped_providers.is_empty() && !ctx.is_replaying() {
@@ -805,7 +977,7 @@ async fn run_refresh_cycles<W: EntityRefreshWorkflowState>(
         let pages_to_refresh = select_pages_to_refresh(
             &refresh_state.pages,
             now_epoch_seconds,
-            settings.refresh_after_days(),
+            &settings,
             &pending_requests,
             include_due_pages,
         );
@@ -813,12 +985,13 @@ async fn run_refresh_cycles<W: EntityRefreshWorkflowState>(
 
         progress.pending_merge |= pages_relinked
             || needs_remerge
+            || refresh_state.is_merge_requested
             || ctx.state(|state| state.core_state().merge_requested);
         pages_relinked = false;
         ctx.state_mut(|state| state.core_state_mut().merge_requested = false);
 
         if !pages_to_refresh.is_empty() {
-            run_refresh_page_batch(ctx, input, pages_to_refresh, settings, &mut progress)
+            run_refresh_page_batch(ctx, input, pages_to_refresh, &settings, &mut progress)
                 .await
                 .map_err(RefreshBodyError::NeedsFailureRecord)?;
         }
@@ -834,32 +1007,64 @@ async fn run_refresh_cycles<W: EntityRefreshWorkflowState>(
                 .map_err(RefreshBodyError::NeedsFailureRecord)?;
         }
 
-        let final_outcome = finish_cycle(ctx, input, &mut progress).await?;
+        let final_outcome =
+            finish_cycle(ctx, input, &refresh_state, &settings, &mut progress).await?;
 
         let has_more_work = ctx.state(|state| {
             let core = state.core_state();
             core.merge_requested || !core.pending_fetch_requests.is_empty()
         });
         if !has_more_work {
-            return Ok(SharedRefreshSummary {
-                outcome: RefreshEntityOutcome {
-                    entity_id: input.entity_id,
-                    pages_refreshed: progress.pages_refreshed,
-                    pages_failed: progress.pages_failed,
-                    merges_run: progress.merges_run,
-                    final_outcome,
-                },
-                episode_workflows_started: progress.episode_workflows_started,
-                synopsis_workflow_started: progress.synopsis_state.was_started(),
-            });
+            return Ok(build_refresh_summary(input, &progress, Some(final_outcome)));
         }
     }
 }
 
+/// Builds the summary a refresh returns, with `final_outcome` of its last cycle.
+fn build_refresh_summary(
+    input: &RefreshEntityInput,
+    progress: &RefreshProgress,
+    final_outcome: Option<RefreshOutcome>,
+) -> SharedRefreshSummary {
+    SharedRefreshSummary {
+        outcome: RefreshEntityOutcome {
+            entity_id: input.entity_id,
+            pages_refreshed: progress.pages_refreshed,
+            pages_failed: progress.pages_failed,
+            merges_run: progress.merges_run,
+            final_outcome,
+        },
+        episode_workflows_started: progress.episode_workflows_started,
+        synopsis_workflow_started: progress.synopsis_state.was_started(),
+    }
+}
+
+/// Logs that a refresh ended because its entity does not exist or was deleted.
+///
+/// The sweep and the requested-merge pass list entities before their refreshes load them, so
+/// an entity deleted in between is expected and is not a failure.
+fn log_entity_gone(entity_type: EntityType, entity_id: Uuid) {
+    event!(
+        name: "temporal_workflows.refresh.entity_gone",
+        Level::INFO,
+        entity.type = %entity_type,
+        entity.id = %entity_id,
+        "{{entity.type}} {{entity.id}} does not exist or was deleted; ending its refresh",
+    );
+}
+
 /// Starts `WriteSynopsisWorkflow` when provider synopses changed, then calls `record_refresh`.
+///
+/// `refresh_state` is what the cycle loaded. Its pages, with the cycle's fetch results, decide
+/// when the entity is next due ([`compute_refresh_after`]). When every page succeeded but the
+/// entity cannot merge, since no source page of it is stored, `record_refresh` is told there
+/// was nothing to merge, so a merge request no merge can serve is cleared. A refresh with
+/// failed pages keeps the request, so the requested-merge pass tries again.
 async fn finish_cycle<W: EntityRefreshWorkflowState>(
     ctx: &WorkflowContext<W>,
     input: &RefreshEntityInput,
+    refresh_state: &RefreshState,
+    settings: &RefreshSettings,
     progress: &mut RefreshProgress,
 ) -> Result<RefreshOutcome, RefreshBodyError> {
     if W::ENTITY_TYPE == EntityType::Anime && progress.synopsis_state.is_pending() {
@@ -874,9 +1079,25 @@ async fn finish_cycle<W: EntityRefreshWorkflowState>(
     } else {
         RefreshOutcome::PagesFailed
     };
-    call_record_refresh(ctx, input, final_outcome, None)
-        .await
-        .map_err(RefreshBodyError::RecordRefreshFailed)?;
+    let refresh_after = compute_refresh_after(
+        &refresh_state.pages,
+        &progress.cycle_fetch_results,
+        to_epoch_seconds(ctx.workflow_time()),
+        settings,
+        progress.is_full_run,
+    );
+    let has_nothing_to_merge = final_outcome == RefreshOutcome::Succeeded
+        && !can_merge_entity(W::ENTITY_TYPE, progress.has_stored_source_page);
+    call_record_refresh(
+        ctx,
+        input,
+        final_outcome,
+        refresh_after,
+        has_nothing_to_merge,
+        None,
+    )
+    .await
+    .map_err(RefreshBodyError::RecordRefreshFailed)?;
     Ok(final_outcome)
 }
 
@@ -891,7 +1112,7 @@ async fn run_refresh_page_batch<W: EntityRefreshWorkflowState>(
     ctx: &WorkflowContext<W>,
     input: &RefreshEntityInput,
     pages_to_refresh: Vec<RefreshPageInput>,
-    settings: RefreshSettings,
+    settings: &RefreshSettings,
     progress: &mut RefreshProgress,
 ) -> WorkflowResult<()> {
     let page_timeout = resolve_refresh_page_timeout(settings);
@@ -997,7 +1218,7 @@ async fn run_refresh_page_batch<W: EntityRefreshWorkflowState>(
 }
 
 /// Returns the `refresh_page` start-to-close timeout, honoring test overrides under `test-util`.
-fn resolve_refresh_page_timeout(settings: RefreshSettings) -> Duration {
+fn resolve_refresh_page_timeout(settings: &RefreshSettings) -> Duration {
     #[cfg(feature = "test-util")]
     if let Some(seconds) = settings.refresh_page_timeout_seconds {
         return Duration::from_secs(seconds);
@@ -1093,9 +1314,15 @@ async fn handle_page_completion<W: EntityRefreshWorkflowState>(
             progress.pages_refreshed += 1;
             if output.has_failed {
                 progress.pages_failed += 1;
+                progress
+                    .cycle_fetch_results
+                    .insert(page_key.clone(), PageFetchResult::Failed);
                 progress.unresolved_failed_pages.insert(page_key);
                 Ok(false)
             } else {
+                progress
+                    .cycle_fetch_results
+                    .insert(page_key.clone(), PageFetchResult::Stored);
                 progress.unresolved_failed_pages.remove(&page_key);
                 if output.has_stored_responses {
                     progress.has_stored_source_page = true;
@@ -1130,6 +1357,9 @@ async fn handle_page_completion<W: EntityRefreshWorkflowState>(
             .await?;
             progress.pages_refreshed += 1;
             progress.pages_failed += 1;
+            progress
+                .cycle_fetch_results
+                .insert(page_key.clone(), PageFetchResult::Failed);
             progress.unresolved_failed_pages.insert(page_key);
             Ok(false)
         }
@@ -1214,8 +1444,8 @@ async fn start_episode_fanout<W: EntityRefreshWorkflowState>(
     ctx.execute_activity(
         UpdateServiceActivities::start_entity_workflows,
         StartEntityWorkflowsInput {
-            created_episode_ids,
-            updated_episode_ids,
+            refresh_starts: build_refresh_targets(EntityType::Episode, created_episode_ids),
+            merge_requests: build_refresh_targets(EntityType::Episode, updated_episode_ids),
             trigger: child_trigger,
             priority: child_priority,
             ..StartEntityWorkflowsInput::default()
@@ -1229,6 +1459,17 @@ async fn start_episode_fanout<W: EntityRefreshWorkflowState>(
     )
     .await
     .map_err(WorkflowTermination::from)
+}
+
+/// Builds one [`RefreshTarget`] of `entity_type` per ID in `entity_ids`.
+pub(crate) fn build_refresh_targets(
+    entity_type: EntityType,
+    entity_ids: impl IntoIterator<Item = Uuid>,
+) -> Vec<RefreshTarget> {
+    entity_ids
+        .into_iter()
+        .map(|entity_id| RefreshTarget::new(entity_type, entity_id))
+        .collect()
 }
 
 /// Dispatches `WriteSynopsisWorkflow` for the work itself, preserving the work's trigger/priority.
@@ -1257,19 +1498,29 @@ async fn start_synopsis_workflow<W: EntityRefreshWorkflowState>(
 }
 
 /// Records the final refresh outcome via `UpdateServiceActivities::record_refresh`.
+///
+/// Passes the version the latest cycle loaded, or none when the refresh failed before loading.
 async fn call_record_refresh<W: EntityRefreshWorkflowState>(
     ctx: &WorkflowContext<W>,
     input: &RefreshEntityInput,
     outcome: RefreshOutcome,
+    refresh_after: Duration,
+    has_nothing_to_merge: bool,
     cancellation_token: Option<WorkflowCancellationToken>,
 ) -> WorkflowResult<()> {
-    let priority_key = ctx.state(|state| state.core_state().current_priority);
+    let (priority_key, loaded_version) = ctx.state(|state| {
+        let core = state.core_state();
+        (core.current_priority, core.loaded_version)
+    });
     ctx.execute_activity(
         UpdateServiceActivities::record_refresh,
         RecordRefreshInput {
             entity_type: W::ENTITY_TYPE,
             entity_id: input.entity_id,
             outcome,
+            refresh_after,
+            loaded_version,
+            has_nothing_to_merge,
         },
         build_update_service_activity_options(
             RECORD_REFRESH_TIMEOUT,

@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT requested.id AS \"id!\"\n        FROM (\n            SELECT id, merge_requested_at FROM anime\n            WHERE $1 = 'anime' AND merge_requested_at IS NOT NULL AND deleted_at IS NULL\n              AND (refreshed_version IS DISTINCT FROM version\n                   OR coalesce(next_refresh_at, '-infinity'::timestamptz) <= now())\n            UNION ALL\n            SELECT id, merge_requested_at FROM episode\n            WHERE $1 = 'episode' AND merge_requested_at IS NOT NULL AND deleted_at IS NULL\n              AND (refreshed_version IS DISTINCT FROM version\n                   OR coalesce(next_refresh_at, '-infinity'::timestamptz) <= now())\n            UNION ALL\n            SELECT id, merge_requested_at FROM character\n            WHERE $1 = 'character' AND merge_requested_at IS NOT NULL AND deleted_at IS NULL\n              AND (refreshed_version IS DISTINCT FROM version\n                   OR coalesce(next_refresh_at, '-infinity'::timestamptz) <= now())\n        ) requested\n        ORDER BY requested.merge_requested_at, requested.id\n        LIMIT $2\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id!",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Int8"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "adf3ae655ceb2608de803a2c13a7d642d3c4919ca4e4f2ac2ca4100a4dd7a940"
+}

@@ -640,6 +640,7 @@ Each entity is stored **once** under a UUIDv7 ID:
 
 - ~~A provider page is stored once under its page key: provider, entity type and address, such as `mal`, `anime`, `21`. (ECHO-97)~~
 - ~~When a seed release or discovery brings page keys, a key already linked as a source belongs to that entity. A key never seen before is a new entity, unless the matching rules or a review answer place it elsewhere. (ECHO-107)~~
+- A provider that changes a page's address, as Anime-Planet does when it changes a slug, gives the page a new key. When a release lists the new key for a stored work in place of the old one, every link naming the old key moves to the new key in one transaction, and the old `provider_page` row stays with no work. (ECHO-120)
 
 A work page is linked to a work in one of two tables, one per model field:
 - ~~**`anime_source`** (`Anime.sources`): the page lists this work. The page is merged into the work. A work has at most one source page per provider, and a page is the source of at most one work; both are plain unique constraints. (ECHO-97) (ECHO-133)~~
@@ -708,6 +709,10 @@ WHERE r.from_anime_id = 'uuid-a';
   - ~~Moving or removing the page does the same for those characters, in `RelinkPages` and `DeleteAnime`. (ECHO-107)~~
   - ~~A save that names a work page holds the page's advisory lock shared and a page link holds it exclusively, so saves naming one page run side by side and a link waits for them, and they for it. (ECHO-104)~~
 
+**A renamed page in stored responses.** A rename moves every link row from the old page key to the new one (ECHO-120), but the stored responses of other works' and characters' pages are kept as the provider sent them. A page fetched before the rename still names the old address, so the next merge of its work or character writes a row naming the old key again, which no work holds. The row resolves once that page is fetched again with the new address, and the relation or appearance still resolves through the entity's other providers' rows meanwhile. A provider that never updates its own link leaves that one row unresolved for good.
+
+**Later: an alias for renamed pages.** The old `provider_page` row could record the key it was renamed to, and the joins that find a target page's work would follow it, so a row naming the old key resolves. Built only if unresolved rows from renamed pages show up in practice.
+
 ---
 
 ### 4. Writes and Deletes
@@ -731,6 +736,16 @@ WHERE r.from_anime_id = 'uuid-a';
 - ~~The work's `merged_at` is NULL, so `title`, `type` and `status` may be empty, and a check constraint requires all three once `merged_at` is set. The save that first sets `merged_at` writes the `created` event; every later changing save writes `updated`. (ECHO-98)~~
 - ~~Every read for consumers and the backend (`Get*`, `ListEpisodes`, `ListUpcomingEpisodes`, the graph primitives) reads the `*_visible` views, which skip rows whose `merged_at` is NULL. The due queries do not: an unmerged work has never been refreshed, so it is due. (ECHO-108)~~
 
+**Episode pages follow their work page.** A work holds at most one source page per provider, and its episodes get that provider's episode pages and list entries only from that page. When `RelinkPages` takes the page from the work, by a move or a demotion to partial source, the same transaction deletes those `episode_source` and `episode_list_entry` rows and increases each touched episode's version. The work that gains the page can then link the episode pages to its own episodes, where its save would otherwise be refused because another episode still holds them. A touched episode that keeps pages, list entries or corrections gets `merge_requested_at`. One left with nothing does not: the work's next save deletes it, and a refresh started for it would only find it gone. A partial-source move touches no episode, since partial sources never feed episodes. (~~ECHO-117~~)
+
+**Later: move a whole episode with its page.** When every page of an episode moves to another work, and that work has no episode with the same number, the episode could move to the new work instead of being soft-deleted there and created again here. It would keep its ID and skip the `episode.deleted` and `episode.created` pair. Nothing is fetched again either way, since stored responses stay with their page, so the gain is the stable ID. Built only once user data such as watch history points at episodes, and it needs a rule for the old work's corrections on a moved episode.
+
+**Episodes no provider lists.** A changed work's save soft-deletes each of the work's episodes it does not list that has no page links, no list entries and no corrections, and sends `episode.deleted`. Such an episode is left behind when its work loses a source page. An episode with corrections stays, since the corrections are data of its own. (~~ECHO-117~~)
+
+- A soft-deleted episode keeps its row, so it can come back. `LoadAnime` returns the work's deleted episodes after the undeleted ones in `known_episodes`, and the merge keeps the first known episode per number. When a provider lists the number again, for example after the page moves back, the merge gives it the old ID and the save brings the episode back: `deleted_at`, `merged_at`, `merge_version` and the stored hash are cleared, so the refresh the save starts merges it even when its pages were fetched recently, the version increases, and the episode is due and marked for a merge. Its next merge then writes `episode.created` again. Its ID, corrections and AI values stay. (~~ECHO-117~~)
+- An episode removed for good has its row deleted, so nothing is left to bring back. A deleted work's episodes stay deleted, since a deleted work is never saved again. (~~ECHO-117~~)
+- `delete_episode`, `DeleteAnime` and the save share one soft delete, which clears the episode's page links and graph edges and writes `episode.deleted`. (~~ECHO-117~~)
+
 **Reading an entity.** ~~`GetAnime`, `GetEpisode`, `ListEpisodes` and `GetCharacter` return the stored entity in the shape of its merged model. (ECHO-108)~~
 
 - ~~Each read runs in one `REPEATABLE READ READ ONLY` transaction, so an entity's row and its detail rows come from the same committed save. `ListEpisodes` reads the detail rows of all the work's episodes with one query per table (`episode_id = ANY($1)`). (ECHO-108)~~
@@ -746,13 +761,12 @@ WHERE r.from_anime_id = 'uuid-a';
 
 **Recording a refresh.** `RecordRefresh`, the last activity of every refresh, sets `next_refresh_at`, the one column every due check reads:
 
-- **Every page fetched or not due:** ~~`refreshed_at = now()`, `refresh_failures = 0`, and `next_refresh_at = now() + REFRESH_AFTER_DAYS`, whether the merge changed something, changed nothing or did not run. (ECHO-108)~~
-- **Some pages failed:** ~~the same, except `next_refresh_at` is the earliest time a failed page may be tried again, `2^fetch_failures` hours after its failure, at most a week. A page that failed is not hidden until the next weekly sweep. It is never later than `now() + refresh_after`, so one page's long backoff does not hold back the entity's healthy pages. (ECHO-108)~~
+- **The refresh finished, with or without failed pages:** `refreshed_at = now()`, `refresh_failures = 0`, and `next_refresh_at = now() + refresh_after`, whether the merge changed something, changed nothing or did not run. `PagesFailed` is recorded as its own outcome but sets the same columns. (~~ECHO-117~~)
+- **Every outcome stores the version the refresh loaded.** The refresh passes the `version` that `LoadRefreshState` returned, and `RecordRefresh` stores it in `refreshed_version`. A refresh that failed before loading one stores the current version instead. Every write that requests a merge raises the version, so `version <> refreshed_version` means a request arrived after the refresh loaded the entity. (~~ECHO-117~~)
+- **The refresh had nothing to merge:** a work or character with no stored source page cannot merge, such as a work whose only page belongs to a budgeted provider. When every page it fetches succeeded, the refresh says so, and `RecordRefresh` clears `merge_requested_at` if the entity is still at the version it loaded. No merge can serve the request, and the 15-minute pass would otherwise signal the entity every time. A request that arrived during the refresh raised the version and stays. A refresh with failed pages keeps the request, so the pass tries it again. (~~ECHO-117~~)
 - **The refresh failed:** ~~`refresh_failed_at = now()`, one more `refresh_failures`, and `next_refresh_at = now() + 2^refresh_failures` hours, at most a week, so a work that keeps failing is not picked by every sweep and every open. (ECHO-108)~~
 
-~~The workflow passes `REFRESH_AFTER_DAYS` with the call, since the setting belongs to the Update Service. (ECHO-108)~~
-
-When a refresh only fetches a subset of providers (`fetch_requested`) or only merges (`merge_requested`), the workflow — not `RecordRefresh` SQL — computes the `refresh_after` duration passed to `RecordRefresh` from the earliest remaining due (`fetched_at + REFRESH_AFTER_DAYS`) or retry (`fetch_failed_at + backoff`) time across live, fetchable, non-budgeted source pages, clamped to `(0, REFRESH_AFTER_DAYS]` (and passes `PagesFailed` when any such page still has an unresolved failure). `RecordRefresh` SQL must **not** compute `min(page.fetched_at)` across all linked rows directly, because `postgres_db` does not own `has_page_fetcher(provider, entity_type)` or `BUDGETED_PROVIDERS` and unfetchable (`fetched_at IS NULL`) or budgeted (`anidb`) pages would otherwise pin `next_refresh_at` in the past. (ECHO-117)
+The workflow computes `refresh_after` and passes it with the call: `REFRESH_AFTER_DAYS` after a full success, the earliest retry time of a failed page, and after a partial run, such as a remerge, the earliest due or retry time of its untouched pages, clamped to `[1 second, REFRESH_AFTER_DAYS]`. It counts only live source pages that have a page fetcher and are not budgeted. `RecordRefresh` SQL never computes a time from the stored pages itself, because `postgres_db` does not know `has_page_fetcher(provider, entity_type)` or `BUDGETED_PROVIDERS`, and unfetchable (`fetched_at IS NULL`) or budgeted (`anidb`) pages would otherwise pull `next_refresh_at` earlier or pin it in the past. See [[update_service#How a Refresh Runs|Update Service]]. (~~ECHO-117~~)
 
 ~~A page that fails every fetch attempt records `fetch_failed_at` and `fetch_failures` through `StorePage`, and the refresh goes on without it. (ECHO-97)~~
 
@@ -763,13 +777,14 @@ When a refresh only fetches a subset of providers (`fetch_requested`) or only me
 
 **Purging deleted rows.** A deleted entity keeps its own row for good, with its ID, version, `deleted_at` and `merged_into_anime_id`, so old links and users' lists can be redirected. Its detail rows (titles, genres, images and the others) are purged 30 days after the delete by the cleanup job. Unique constraints that a deleted row could block, such as an episode's number, count only undeleted rows. (ECHO-116)
 
-**Missing and dead pages.** A seed release never removes a work or a page; it only adds them and moves pages between works. A page is found to be gone only by a refresh. When `FetchPage` reports the provider's own "not found" (not a block or an error), `StorePage` records `missing_since` and counts `missing_answers`, and keeps the page's last stored responses, which still take part in merges. After two such answers at least a day apart, with no successful fetch between them, the page becomes a `dead_page` approval item. A reviewer's approval sets `is_dead`, which takes the page out of merges and refreshes; a rejection clears the count. Once reviews of a provider's dead pages keep being confirmed, its `DEAD_PAGE_REVIEW` setting is turned off and two answers a day apart set `is_dead` directly. A successful fetch clears both `missing_since` and `missing_answers`, so two isolated answers months apart never add up to a review item. (ECHO-97) (ECHO-131)
+**Missing and dead pages.** A seed release never removes a work or a page; it only adds them and moves pages between works. A renamed page is the one case where a release replaces a page key, and its old `provider_page` row still stays (see [[#1. Entities Built From Provider Pages|Entities Built From Provider Pages]]). (ECHO-120) A page is found to be gone only by a refresh. When `FetchPage` reports the provider's own "not found" (not a block or an error), `StorePage` records `missing_since` and counts `missing_answers`, and keeps the page's last stored responses, which still take part in merges. After two such answers at least a day apart, with no successful fetch between them, the page becomes a `dead_page` approval item. A reviewer's approval sets `is_dead`, which takes the page out of merges and refreshes; a rejection clears the count. Once reviews of a provider's dead pages keep being confirmed, its `DEAD_PAGE_REVIEW` setting is turned off and two answers a day apart set `is_dead` directly. A successful fetch clears both `missing_since` and `missing_answers`, so two isolated answers months apart never add up to a review item. (ECHO-97) (ECHO-131)
 
 **Merges the database requests.** A change made in the database that the next merge must see sets `merge_requested_at` on the entity in the same transaction: `CreateAnime`, `RelinkPages`, and an approved correction of a provider field, dead page or character merge. An AI-written text, or a correction of an AI-only field, writes the visible field itself and sets nothing (ECHO-162). The caller also sends the entity's refresh `merge_requested` at once, so the merge usually runs within seconds. The column guarantees it runs even when that signal is lost or nothing is refreshing the entity, such as a finished work's episode the sweep skips.
 
 - ~~The save that follows clears the column, changed or not. (ECHO-98)~~
-- ~~`ListRequestedMerges` returns such entities whatever their age, status or `next_refresh_at`. (ECHO-108)~~
-- A pass every 15 minutes reads `ListRequestedMerges` and sends each entity's refresh `merge_requested`. (ECHO-117)
+- ~~`ListRequestedMerges` returns such entities whatever their age, status or `next_refresh_at`, oldest request first. An entity whose last refresh loaded its current version (`version = refreshed_version`) already saw every open request and kept it, because the refresh failed or a page fetch failed, so it waits until its `next_refresh_at`. Otherwise a page of such entities would come back on every pass and hide newer requests. A request that arrives during or after that refresh raises the version, so the entity is listed again.~~ (~~ECHO-108~~, ~~ECHO-117~~)
+- ~~`LoadRefreshState` says whether the entity holds a merge request, and the refresh merges when it does, so a refresh the sweep started serves a request whose signal was lost.~~ (~~ECHO-117~~)
+- ~~A pass every 15 minutes reads `ListRequestedMerges` and sends each entity's refresh `merge_requested`.~~ (~~ECHO-117~~)
 
 **Approvals apply themselves.** `DecideApproval` records a reviewer's decision and, when approved, applies it in the same transaction: inserts the correction, moves the pages, sets `is_dead`, or merges two characters, and sets `merge_requested_at` on every entity it touched. It refuses a correction whose `field_name` the model does not have. Renaming a field includes a migration that renames the stored paths, and the daily cleanup job reports any stored correction whose path no longer names a field. (P-ECHO-15)
 
@@ -782,7 +797,10 @@ When a refresh only fetches a subset of providers (`fetch_requested`) or only me
 **The merge version.** A mapping fix reaches every entity this way, including finished works and those over 30 years old, with no separate workflow.
 
 - ~~Each entity stores the `merge_version` of the code that last merged it. (ECHO-98)~~
-- ~~The due queries also return entities whose `merge_version` is older than the current one, whatever their age, status or `next_refresh_at`. Raising the version makes every entity due at once. (ECHO-108)~~
+- ~~The due queries also return entities whose `merge_version` is older than the current one, or that were never merged, whatever their age, status or `next_refresh_at`. Raising the version makes every entity due on the next sweep. Three limits keep such an entity from being refreshed again and again:~~ (~~ECHO-108~~, ~~ECHO-117~~)
+  - ~~Once per sweep. Its last refresh, finished or failed, must be before the sweep's cutoff, so a refresh the sweep started moves it out of the sweep's later pages.~~ (~~ECHO-117~~)
+  - ~~Failure backoff. After failed refreshes it waits for its `next_refresh_at`.~~ (~~ECHO-117~~)
+  - ~~Something to merge. Once refreshed, a work or character is due this way only while it has a fetched, live source page, since its refresh cannot merge without one. A work whose only source page belongs to a budgeted provider follows its `next_refresh_at` instead of being refreshed daily. An episode always merges.~~ (~~ECHO-117~~)
 - Their refresh merges them from stored pages without fetching, so they cannot use up any provider's rate. They run at priority 4 with the fairness key `remerge`, below the sweep's priority 3, so the weekly refreshes go first. (~~ECHO-111~~)
 
 ~~**The change hash.** `merged_record_hash` is computed over a canonical form of everything the save writes: the merged entity and its episode and character lists. Maps are encoded in key order (`prost` is configured to generate `BTreeMap` for map fields, since its default `HashMap` encodes in a different order on every run), and the merge returns every list sorted. `hash_format` records the form used, so changing it is a planned re-save of every entity, not an accident. (ECHO-98)~~
@@ -1032,6 +1050,7 @@ CREATE TABLE anime (  -- (ECHO-98)
   refresh_failed_at   timestamptz,                      -- last refresh that failed or left a page failed
   next_refresh_at     timestamptz,                      -- when the work is due again; NULL means due now
   refresh_failures    int NOT NULL DEFAULT 0 CHECK (refresh_failures >= 0),  -- failures since the last success
+  refreshed_version   bigint,                           -- the version the last refresh loaded (RecordRefresh)
   deleted_at          timestamptz,                      -- set when the work is removed, e.g. merged into another
   merged_into_anime_id uuid REFERENCES anime(id),       -- the work it was merged into, so its pages and links can redirect
   created_at          timestamptz NOT NULL DEFAULT now(),
@@ -1039,7 +1058,7 @@ CREATE TABLE anime (  -- (ECHO-98)
   CHECK (merged_at IS NULL OR (title IS NOT NULL AND type IS NOT NULL AND status IS NOT NULL))
 );
 
--- The weekly sweep pages through active works in this order. A work due now (NULL) sorts
+-- The daily sweep pages through active works in this order. A work due now (NULL) sorts
 -- first as '-infinity', so the sort key has no NULL and keyset paging works on every page.
 -- Works whose merge the database requested; few at a time, so a partial index finds them
 CREATE INDEX anime_merge_requested_idx ON anime(merge_requested_at) WHERE merge_requested_at IS NOT NULL;  -- (ECHO-98)
@@ -1471,6 +1490,7 @@ CREATE TABLE character (
   refresh_failed_at    timestamptz,
   next_refresh_at      timestamptz,                     -- when the character is due again; NULL means due now
   refresh_failures     int NOT NULL DEFAULT 0 CHECK (refresh_failures >= 0),
+  refreshed_version    bigint,                          -- the version the last refresh loaded
   deleted_at           timestamptz,
   merged_into_character_id uuid REFERENCES character(id),  -- the character it was merged into, so links and favourites redirect
   created_at           timestamptz NOT NULL DEFAULT now(),
@@ -1609,6 +1629,7 @@ CREATE TABLE episode (
   refresh_failed_at   timestamptz,
   next_refresh_at     timestamptz,                      -- when the episode is due again; NULL means due now
   refresh_failures    int NOT NULL DEFAULT 0 CHECK (refresh_failures >= 0),
+  refreshed_version   bigint,                           -- the version the last refresh loaded
   deleted_at          timestamptz,
   created_at          timestamptz NOT NULL DEFAULT now(),
   updated_at          timestamptz NOT NULL DEFAULT now()   -- set by the save that changes the row
@@ -2058,19 +2079,28 @@ Until then, those model fields are not stored.
 > **Linear:** ~~ECHO-108~~
 
 ```sql
--- ListDueEntities for works: those the weekly sweep refreshes, with keyset paging and a fixed cutoff.
+-- ListDueEntities for works: those the daily sweep refreshes, with keyset paging and a fixed cutoff.
 -- next_refresh_at already holds every rule: the refresh interval after a success, the earliest
 -- retry of a failed page, and the backoff after a failed refresh. NULL means due now, and sorts
 -- as '-infinity', so no part of the sort key is NULL. Unmerged works are due, and are included.
 -- Works first aired more than ON_DEMAND_REFRESH_AGE_YEARS ago refresh only when opened.
 -- The first page, with no previous_page_cursor, passes ('-infinity', the nil UUID); a cursor whose
 -- row was due now has no time, and passes '-infinity' with its ID.
--- A work merged by older code is due whatever its age, so a mapping fix reaches every work.
+-- A work merged by older code, or never merged, is due whatever its age, so a mapping fix reaches
+-- every work: once per sweep, after its failure backoff, and once refreshed only while it has a
+-- stored source page to merge. Episodes skip the page check, since an episode always merges.
 SELECT id, next_refresh_at FROM anime
 WHERE deleted_at IS NULL
   AND (   (coalesce(next_refresh_at, '-infinity') < $1             -- the sweep's cutoff
            AND (year IS NULL OR year > extract(year FROM now()) - $2))  -- ON_DEMAND_REFRESH_AGE_YEARS
-       OR coalesce(merge_version, 0) < $6)                         -- the current merge version
+       OR (coalesce(merge_version, 0) < $6                         -- the current merge version
+           AND coalesce(greatest(refreshed_at, refresh_failed_at), '-infinity') < $1  -- once per sweep
+           AND (refresh_failures = 0 OR coalesce(next_refresh_at, '-infinity') < $1)  -- failure backoff
+           AND (greatest(refreshed_at, refresh_failed_at) IS NULL                     -- never refreshed
+                OR EXISTS (SELECT 1 FROM anime_source link
+                           JOIN provider_page page USING (provider, entity_type, address)
+                           WHERE link.anime_id = anime.id
+                             AND NOT page.is_dead AND page.fetched_at IS NOT NULL))))
   AND (coalesce(next_refresh_at, '-infinity'), id) > ($3, $4)     -- previous_page_cursor (DueCursor)
 ORDER BY coalesce(next_refresh_at, '-infinity'), id
 LIMIT $5;                                                         -- page_size, 1 to 1000
@@ -2078,8 +2108,12 @@ LIMIT $5;                                                         -- page_size, 
 -- ListRequestedMerges: works whose merge a change in the database requested, read through
 -- anime_merge_requested_idx before the sweep pages ListDueEntities. Kept out of the due query, since
 -- such a work can sit anywhere in the refresh order, and an OR there would walk the whole order index.
+-- A work whose last refresh loaded its current version saw every open request and kept it, so it
+-- waits for its next_refresh_at; any later request raises the version and lists it again.
 SELECT id FROM anime
 WHERE merge_requested_at IS NOT NULL AND deleted_at IS NULL
+  AND (refreshed_version IS DISTINCT FROM version
+       OR coalesce(next_refresh_at, '-infinity') <= now())
 ORDER BY merge_requested_at
 LIMIT $1;
 

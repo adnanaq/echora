@@ -91,6 +91,8 @@ What the rules cannot settle becomes a review case, answered on the review page.
 
 The run ends by writing the cleaned seed to `cleaned_seed.jsonl` in its data folder, one line per work with its source page keys and its partial-source page keys (`work_matching.WorkPageKeys`). Entries keep the seed's order, an entry left without pages is dropped, and new entries come last. That file is what the load step reads, and discovery feeds the load works of the same shape. (~~ECHO-92~~)
 
+Right after the cleaned seed, the run writes its SHA-256 hash to `cleaned_seed.jsonl.sha256` beside it, in the format `sha256sum` writes and checks, so the load starts from the file a finished run wrote. (ECHO-120)
+
 An entry with an unsettled review case is held back from the file. An unsettled case is one that neither its own answer nor a previous answer seeing every page places. The entry may still be a season, a duplicate or part of another work, so loading it would create a work that a later answer has to merge away. An entry that may be one work with a held entry, by title or link, waits with it, so the two are never written apart. Seed entries that share their reference page contradict each other about which work the pages belong to, so they are held back until a release lists the pages once. Once the case is answered, the next run writes the entry as the answer places it. The run lists each held-back entry with the cases holding it in `review_run.json` and its log. The rule lives in `libs/work_matching` (`find_held_back_entries`), so discovery holds back its unsettled works the same way. Two runs with the same release and the same answers write byte-identical files. (~~ECHO-66~~)
 
 The details of each step are in the `libs/seed_cleaning` and `libs/work_matching` READMEs.
@@ -99,23 +101,27 @@ The details of each step are in the `libs/seed_cleaning` and `libs/work_matching
 
 ## 2. Load the Works
 
-A `LoadSeedReleaseWorkflow`, with the workflow ID `seed-release`, loads one cleaned seed file. Its conflict policy is `FAIL`, so a second load is refused while one runs. The workflow receives only the file's path and its hash, never its contents, since a seed of tens of thousands of works is far beyond Temporal's 2 MB payload limit. Every activity that reads the file checks the hash and refuses a file that changed during the load. The worker and seed cleaning share the folder it sits in. (ECHO-120)
+A `LoadSeedReleaseWorkflow`, with the workflow ID `seed-release`, loads one cleaned seed file. Its conflict policy is `FAIL`, so a second load is refused while one runs. The workflow receives only the file's key in the seed store and its hash, never its contents, since a seed of tens of thousands of works is far beyond Temporal's 2 MB payload limit. The operator starts the load with the hash from `cleaned_seed.jsonl.sha256`. Every activity that reads the file computes its hash again and refuses a file whose hash differs, so a seed-cleaning run that rewrites the file during the load stops it. (ECHO-120)
+
+The worker reads the cleaned seed and writes the plan through the `object_store` crate, set by `SEED_STORE_URL`, so the workflow names files by key and never by a path on one machine. Today the URL names the seed-cleaning folder, which `update-service` mounts at the same path as `enrichment-service` (`/app/data/seed_cleaning`), and both run as the same user, so either can read what the other writes. Moving to object storage changes the URL and the credentials, not the workflow. (ECHO-120)
 
 **A release only adds and moves.**
 
 - The load keeps a work or a page missing from a new release as it is, since the seed is one source among several. A page is found to be gone only when a refresh hears so from its provider (see [[update_service#How a Refresh Runs|Update Service]]). (ECHO-120)
 - ~~The seed-load methods of the PostgreSQL Service never remove a page because a release no longer lists it. A page leaves a work only by a move, or by being confirmed dead. (ECHO-107)~~
 - A release adds new works and pages, and moves a page when seed cleaning and its review answers place it in a different work. (ECHO-120)
+- A release replaces a page in one case. When a stored work's line lists another page of a provider than the one the work holds, and no line lists the held page, the held page was renamed, as Anime-Planet does when it changes a slug. Every link naming the old page key moves to the new one, and the old page stays stored with no work. (ECHO-120)
 
 The load runs in two passes, so the order of lines in the file cannot change the result:
 
-1. **Plan.** One activity reads the whole file, decides per line and writes the plan to a file beside the cleaned seed. A plan for tens of thousands of works is far past Temporal's 2 MB payload limit, so only the plan's path and hash pass through Temporal, and the apply pass checks the hash. (ECHO-120)
+1. **Plan.** One activity reads the whole file, decides per line and writes the plan beside the cleaned seed in the seed store. A plan for tens of thousands of works is far past Temporal's 2 MB payload limit, so only the plan's key and hash pass through Temporal, and the apply pass checks the hash. (ECHO-120)
    - ~~The stored work of every page key comes from `PostgresService.FindEntitiesByPages`, which returns each stored page's entity, its role and the entity's version. (ECHO-107)~~
 
    Each line is decided this way:
-   - **Every source page belongs to one stored work** → that work. Partial-source pages the line adds are linked to it. (ECHO-120)
+   - **Every stored source page belongs to one work** → that work. The line's pages no work holds yet, source and partial-source pages alike, are linked to it with `RelinkPages`. (ECHO-120)
+   - **The line lists another page of a provider than its stored work holds, and no line lists the held page** → a rename. `RelinkPages` moves every link naming the old page key to the new one: the work's source or partial-source link, the relations other works store by that page, and the appearances characters store by it. (ECHO-120)
    - **No source page is stored** → a new work, with a UUIDv7 and its page links. (ECHO-120)
-   - **Source pages belong to different stored works, or a stored page moved** → a move to the work seed cleaning placed it in. A work left with no source page by the moves was merged into another, and is deleted with `merged_into_anime_id` and its post-relink version (`plan_version + 1` per `RelinkPages` batch that moved a page off it, or re-read after `RelinkPages`, since `RelinkPages` bumps every work that loses a page). (ECHO-120)
+   - **Source pages belong to different stored works, or a stored page moved** → a move to the work seed cleaning placed it in. A work left with no source page by the moves was merged into another, and is deleted with `merged_into_anime_id`. The version `DeleteAnime` checks is read with `LoadAnime` right before the delete, since `CreateAnime` and `RelinkPages` raise a work's version both when it loses a page and when its relation comes to point at a different work, so the plan cannot count the raises. A delete that returns `ABORTED` loads and tries again, and `NOT_FOUND` from `LoadAnime` on a retried delete counts as done, since `LoadAnime` skips deleted works. (ECHO-120)
    - **A page the line no longer lists** stays with its work. (ECHO-120)
 2. **Apply, in a fixed order.** The workflow applies the plan in the order below, so no page is ever linked as a source of two works at once. (ECHO-120)
    - ~~`CreateAnime` creates the new works with `merged_at` empty, their pages linked before they are fetched, hidden from reads until their first merge. (ECHO-107)~~
@@ -125,11 +131,11 @@ The load runs in two passes, so the order of lines in the file cannot change the
 
 The load leaves unchanged works alone. (ECHO-120)
 
-The weekly sweep keeps them current. (ECHO-117)
+The daily sweep keeps them current. (~~ECHO-117~~)
 
 - **Bounded.** Before each batch of refresh starts, the workflow waits until fewer than `MAX_PENDING_BULK_REFRESHES` (500) of its refreshes are still running, counted by the search attribute `RefreshTrigger = 'seed'`. In the agent design it also waits until fewer than 500 of the agent runs its refreshes started are open, counted the same way, see [[agent_service#First fill|Agent Service]] (ECHO-120). It continues as new between batches, so its own history stays small. (ECHO-120)
 - **Shares the providers fairly.** Its refreshes run with priority 3 and the fairness key `seed`. (ECHO-120)
-  - The provider queues order work by priority and fairness, so works users open still go first, and the weekly sweep keeps its share of every provider. See [[update_service#Provider rate limits|Update Service]]. (~~ECHO-113~~)
+  - The provider queues order work by priority and fairness, so works users open still go first, and the daily sweep keeps its share of every provider. See [[update_service#Provider rate limits|Update Service]]. (~~ECHO-113~~)
 - **Safe to run again.** A retried or repeated load changes nothing the second time. (ECHO-120)
   - ~~`CreateAnime` skips a work an earlier attempt already created, and the other seed-load writes are safe to repeat. (ECHO-107)~~
 
@@ -178,7 +184,7 @@ Characters have their own list, as works have the cleaned seed. Every provider w
 
 Discovery adds characters the same way. A pass runs once a day over the works added or refreshed since the last one, so an airing work's character list is read about once a week, right after its weekly refresh. It creates the characters whose pages no character holds yet, and sends a known character a refetch when a work lists it that its appearances do not name yet. (ECHO-135)
 
-A full seed load starts tens of thousands of these workflows. They share the provider task queues and their rate limits with the weekly sweep and with entities users open. A large load therefore takes as long as the slowest provider's pacing allows, without ever exceeding it. (~~ECHO-113~~)
+A full seed load starts tens of thousands of these workflows. They share the provider task queues and their rate limits with the daily sweep and with entities users open. A large load therefore takes as long as the slowest provider's pacing allows, without ever exceeding it. (~~ECHO-113~~)
 
 ---
 
@@ -193,6 +199,7 @@ What exists today, and what the plan above still needs:
   - `FetchPage` and the merge methods are planned. (P-ECHO-11)
   - The PostgreSQL Service is planned. (P-ECHO-10)
   - The Temporal workflows are planned. (P-ECHO-12)
+- **Seed-cleaning files live in a host folder.** `data/seed_cleaning/` is mounted into the containers, so it outlives a container or a Docker volume but not the host's disk, and it reaches only the containers on that host. Once the catalogue platform is built, development and production move to self-hosted SeaweedFS, an S3-compatible store every replica of every service reaches by key. MinIO's free edition is archived, and its successor AIStor is free only on one node under a proprietary licence. The load then needs only a new `SEED_STORE_URL`, and seed cleaning writes `cleaned_seed.jsonl` and its checksum to the store; its working files can stay local.
 - **Episodes and characters** are processed by the stage 2 and stage 5 scripts (`process_stage2_episodes.py`, `process_stage5_characters.py`), which are removed afterwards. (ECHO-123)
   - ~~Episode processing moves into `MergeEpisode`. (ECHO-109)~~
   - ~~Character processing moves into `MergeCharacter`. (ECHO-110)~~

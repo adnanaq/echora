@@ -2,7 +2,7 @@
 //!
 //! The Update Service finds its work through these queries:
 //!
-//! - the weekly sweep pages [`list_due_entities`] for each entity type from a fixed cutoff, and
+//! - the daily sweep pages [`list_due_entities`] for each entity type from a fixed cutoff, and
 //!   reads [`list_requested_merges`] first;
 //! - a refresh starts with [`load_refresh_state`] and ends with [`record_refresh`];
 //! - episode tracking reads [`list_upcoming_episodes`], and the budgeted fetcher
@@ -16,7 +16,9 @@
 //! Every paged list takes a `page_size` from 1 to [`MAX_PAGE_SIZE`].
 
 use chrono::{DateTime, Duration, Utc};
-use echora_domain::{EntityType, PageKey, Provider};
+use echora_domain::{
+    EntityType, MAX_ON_DEMAND_REFRESH_AGE_YEARS, MAX_PAGE_SIZE, PageKey, Provider,
+};
 use sqlx::PgPool;
 use sqlx::postgres::types::PgInterval;
 use uuid::Uuid;
@@ -53,6 +55,13 @@ pub struct RefreshStateRecord {
     pub pages: Vec<EntityPageRecord>,
     /// Merge code version that last saved the entity, or `None` when never merged.
     pub merge_version: Option<i32>,
+    /// The entity's version when the state was loaded.
+    ///
+    /// Every write that requests a merge raises it, so [`record_refresh`] can tell whether a
+    /// merge request arrived after the refresh loaded the entity.
+    pub version: i64,
+    /// Whether the database holds a merge request, which the refresh then serves by merging.
+    pub is_merge_requested: bool,
 }
 
 /// A provider page linked to an entity, with its last fetch state.
@@ -72,27 +81,11 @@ pub struct EntityPageRecord {
     pub fetch_failures: i32,
 }
 
-/// Largest `on_demand_refresh_age_years` a due query accepts.
-///
-/// No anime first aired more than a thousand years ago, so a larger value means the same as
-/// this one. Bounding it keeps `extract(year FROM now())::int - on_demand_refresh_age_years`
-/// inside PostgreSQL's integer range, so a caller's mistake is refused rather than failing the
-/// query.
-pub const MAX_ON_DEMAND_REFRESH_AGE_YEARS: i32 = 1_000;
-
 /// Largest day window `ListUpcomingEpisodes` accepts.
 ///
 /// A window of a hundred years covers every schedule the services use. Bounding it keeps
 /// `make_interval(days => ...)` added to `now()` inside PostgreSQL's timestamp range.
 pub const MAX_WINDOW_DAYS: i32 = 36_500;
-
-/// Largest `page_size` a paged list accepts, and the largest `limit` of requested merges.
-///
-/// Each call stays small however large the catalogue grows, so one request never makes
-/// PostgreSQL and the service build the whole result at once. A thousand rows is above any
-/// page the sweep, the vector comparison job or the budgeted fetcher asks for; the sweep keeps
-/// at most `MAX_PENDING_BULK_REFRESHES` (500) refreshes pending between its pages.
-pub const MAX_PAGE_SIZE: i32 = 1_000;
 
 /// Parameters of one page of a due query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -197,15 +190,17 @@ pub async fn load_refresh_state(
     let mut tx = begin_read_snapshot(pool).await?;
     let entity_row = sqlx::query!(
         r#"
-        SELECT merge_version
+        SELECT merge_version,
+               version AS "version!",
+               merge_requested_at IS NOT NULL AS "is_merge_requested!"
         FROM anime
         WHERE $2 = 'anime' AND id = $1 AND deleted_at IS NULL
         UNION ALL
-        SELECT merge_version
+        SELECT merge_version, version, merge_requested_at IS NOT NULL
         FROM episode
         WHERE $2 = 'episode' AND id = $1 AND deleted_at IS NULL
         UNION ALL
-        SELECT merge_version
+        SELECT merge_version, version, merge_requested_at IS NOT NULL
         FROM character
         WHERE $2 = 'character' AND id = $1 AND deleted_at IS NULL
         "#,
@@ -280,6 +275,8 @@ pub async fn load_refresh_state(
     Ok(RefreshStateRecord {
         pages,
         merge_version: entity_row.merge_version,
+        version: entity_row.version,
+        is_merge_requested: entity_row.is_merge_requested,
     })
 }
 
@@ -287,17 +284,29 @@ pub async fn load_refresh_state(
 ///
 /// Each outcome writes one statement, timed by the transaction's `now()`:
 ///
-/// - `Succeeded`: `refreshed_at = now()`, `refresh_failures = 0`, and
+/// - `Succeeded` and `PagesFailed`: `refreshed_at = now()`, `refresh_failures = 0`, and
 ///   `next_refresh_at = now() + refresh_after`.
-/// - `PagesFailed`: the same, except `next_refresh_at` is the earliest time a failed source
-///   page may be fetched again, `2^fetch_failures` hours after its failure and at most a week.
-///   Dead and partial-source pages are left out. It is never later than
-///   `now() + refresh_after`, so a page's long backoff does not delay the entity's healthy
-///   pages past their normal refresh, and with no failed page left it is that time.
 /// - `Failed`: `refresh_failed_at = now()`, one more `refresh_failures`, and
-///   `next_refresh_at = now() + 2^refresh_failures` hours, at most a week.
+///   `next_refresh_at = now() + 2^refresh_failures` hours, at most a week; `refresh_after`
+///   and `has_nothing_to_merge` are ignored.
 ///
-/// `refresh_after` is the Update Service's `REFRESH_AFTER_DAYS`.
+/// Every outcome sets `refreshed_version` to `loaded_version`, the entity's version from
+/// [`load_refresh_state`], or to the current version when the refresh failed before loading
+/// one. Every write that requests a merge raises the version, so [`list_requested_merges`]
+/// tells by `version <> refreshed_version` whether a request arrived after the refresh loaded
+/// the entity.
+///
+/// `refresh_after` comes from the refresh workflow, which knows which providers it fetches:
+/// `REFRESH_AFTER_DAYS` after a full success, and otherwise the earliest retry or due time
+/// among the pages it fetches. Budgeted and fetcher-less pages, which this crate cannot tell
+/// apart, therefore never move `next_refresh_at`.
+///
+/// `has_nothing_to_merge` is set by a refresh that finished with every page it fetches stored
+/// but could not merge, such as a work whose only source page belongs to a budgeted provider
+/// and was never fetched. Its merge request is cleared when the entity is still at
+/// `loaded_version`, since no merge can serve it and the requested-merge pass would otherwise
+/// signal it every 15 minutes. A request that arrived during the refresh raised the version and
+/// stays.
 ///
 /// # Examples
 ///
@@ -311,6 +320,8 @@ pub async fn load_refresh_state(
 ///     anime_id,
 ///     postgres_db::RefreshOutcome::Succeeded,
 ///     Duration::days(7),
+///     Some(3),
+///     false,
 /// )
 /// .await?;
 /// # Ok(())
@@ -327,6 +338,8 @@ pub async fn record_refresh(
     entity_id: Uuid,
     outcome: RefreshOutcome,
     refresh_after: Duration,
+    loaded_version: Option<i64>,
+    has_nothing_to_merge: bool,
 ) -> Result<(), Error> {
     if refresh_after < Duration::zero() {
         return Err(Error::invalid_argument(
@@ -341,17 +354,19 @@ pub async fn record_refresh(
 
     let rows_affected = match outcome {
         RefreshOutcome::Succeeded | RefreshOutcome::PagesFailed => {
-            let has_failed_pages = outcome == RefreshOutcome::PagesFailed;
             record_finished_refresh(
                 pool,
                 entity_type,
                 entity_id,
-                has_failed_pages,
                 refresh_interval,
+                loaded_version,
+                has_nothing_to_merge,
             )
             .await?
         }
-        RefreshOutcome::Failed => record_failed_refresh(pool, entity_type, entity_id).await?,
+        RefreshOutcome::Failed => {
+            record_failed_refresh(pool, entity_type, entity_id, loaded_version).await?
+        }
     };
 
     if rows_affected == 0 {
@@ -360,13 +375,17 @@ pub async fn record_refresh(
     Ok(())
 }
 
-/// Writes a refresh that merged, with or without failed pages, and returns the rows updated.
+/// Writes a refresh that finished, with or without failed pages, and returns the rows updated.
+///
+/// Records `loaded_version`, and clears the merge request of a refresh with nothing to merge
+/// when the entity is still at it; see [`record_refresh`].
 async fn record_finished_refresh(
     pool: &PgPool,
     entity_type: EntityType,
     entity_id: Uuid,
-    has_failed_pages: bool,
     refresh_interval: PgInterval,
+    loaded_version: Option<i64>,
+    has_nothing_to_merge: bool,
 ) -> Result<u64, Error> {
     let update_outcome = match entity_type {
         EntityType::Anime => {
@@ -375,25 +394,18 @@ async fn record_finished_refresh(
                 UPDATE anime
                 SET refreshed_at = now(),
                     refresh_failures = 0,
-                    next_refresh_at = CASE
-                        WHEN $2 THEN least(coalesce(
-                            (SELECT min(page.fetch_failed_at + make_interval(
-                                        hours => least(power(2, least(page.fetch_failures, $4))::int, $5)))
-                             FROM anime_source link
-                             JOIN provider_page page USING (provider, entity_type, address)
-                             WHERE link.anime_id = anime.id
-                               AND NOT page.is_dead
-                               AND page.fetch_failed_at IS NOT NULL),
-                            now() + $3), now() + $3)
-                        ELSE now() + $3
+                    next_refresh_at = now() + $2,
+                    refreshed_version = coalesce($3, version),
+                    merge_requested_at = CASE
+                        WHEN $4 AND version = $3 THEN NULL
+                        ELSE merge_requested_at
                     END
                 WHERE id = $1 AND deleted_at IS NULL
                 "#,
                 entity_id,
-                has_failed_pages,
                 refresh_interval,
-                MAX_BACKOFF_EXPONENT,
-                MAX_BACKOFF_HOURS
+                loaded_version,
+                has_nothing_to_merge,
             )
             .execute(pool)
             .await?
@@ -404,25 +416,18 @@ async fn record_finished_refresh(
                 UPDATE episode
                 SET refreshed_at = now(),
                     refresh_failures = 0,
-                    next_refresh_at = CASE
-                        WHEN $2 THEN least(coalesce(
-                            (SELECT min(page.fetch_failed_at + make_interval(
-                                        hours => least(power(2, least(page.fetch_failures, $4))::int, $5)))
-                             FROM episode_source link
-                             JOIN provider_page page USING (provider, entity_type, address)
-                             WHERE link.episode_id = episode.id
-                               AND NOT page.is_dead
-                               AND page.fetch_failed_at IS NOT NULL),
-                            now() + $3), now() + $3)
-                        ELSE now() + $3
+                    next_refresh_at = now() + $2,
+                    refreshed_version = coalesce($3, version),
+                    merge_requested_at = CASE
+                        WHEN $4 AND version = $3 THEN NULL
+                        ELSE merge_requested_at
                     END
                 WHERE id = $1 AND deleted_at IS NULL
                 "#,
                 entity_id,
-                has_failed_pages,
                 refresh_interval,
-                MAX_BACKOFF_EXPONENT,
-                MAX_BACKOFF_HOURS
+                loaded_version,
+                has_nothing_to_merge,
             )
             .execute(pool)
             .await?
@@ -433,25 +438,18 @@ async fn record_finished_refresh(
                 UPDATE character
                 SET refreshed_at = now(),
                     refresh_failures = 0,
-                    next_refresh_at = CASE
-                        WHEN $2 THEN least(coalesce(
-                            (SELECT min(page.fetch_failed_at + make_interval(
-                                        hours => least(power(2, least(page.fetch_failures, $4))::int, $5)))
-                             FROM character_source link
-                             JOIN provider_page page USING (provider, entity_type, address)
-                             WHERE link.character_id = character.id
-                               AND NOT page.is_dead
-                               AND page.fetch_failed_at IS NOT NULL),
-                            now() + $3), now() + $3)
-                        ELSE now() + $3
+                    next_refresh_at = now() + $2,
+                    refreshed_version = coalesce($3, version),
+                    merge_requested_at = CASE
+                        WHEN $4 AND version = $3 THEN NULL
+                        ELSE merge_requested_at
                     END
                 WHERE id = $1 AND deleted_at IS NULL
                 "#,
                 entity_id,
-                has_failed_pages,
                 refresh_interval,
-                MAX_BACKOFF_EXPONENT,
-                MAX_BACKOFF_HOURS
+                loaded_version,
+                has_nothing_to_merge,
             )
             .execute(pool)
             .await?
@@ -461,10 +459,14 @@ async fn record_finished_refresh(
 }
 
 /// Writes a failed refresh with its exponential backoff and returns the rows updated.
+///
+/// Records `loaded_version`, or the current version when the refresh failed before loading
+/// one, so the requested-merge pass waits for the backoff; see [`record_refresh`].
 async fn record_failed_refresh(
     pool: &PgPool,
     entity_type: EntityType,
     entity_id: Uuid,
+    loaded_version: Option<i64>,
 ) -> Result<u64, Error> {
     let update_outcome = match entity_type {
         EntityType::Anime => {
@@ -474,12 +476,14 @@ async fn record_failed_refresh(
                 SET refresh_failed_at = now(),
                     refresh_failures = refresh_failures + 1,
                     next_refresh_at = now() + make_interval(
-                        hours => least(power(2, least(refresh_failures + 1, $2))::int, $3))
+                        hours => least(power(2, least(refresh_failures + 1, $2))::int, $3)),
+                    refreshed_version = coalesce($4, version)
                 WHERE id = $1 AND deleted_at IS NULL
                 "#,
                 entity_id,
                 MAX_BACKOFF_EXPONENT,
-                MAX_BACKOFF_HOURS
+                MAX_BACKOFF_HOURS,
+                loaded_version
             )
             .execute(pool)
             .await?
@@ -491,12 +495,14 @@ async fn record_failed_refresh(
                 SET refresh_failed_at = now(),
                     refresh_failures = refresh_failures + 1,
                     next_refresh_at = now() + make_interval(
-                        hours => least(power(2, least(refresh_failures + 1, $2))::int, $3))
+                        hours => least(power(2, least(refresh_failures + 1, $2))::int, $3)),
+                    refreshed_version = coalesce($4, version)
                 WHERE id = $1 AND deleted_at IS NULL
                 "#,
                 entity_id,
                 MAX_BACKOFF_EXPONENT,
-                MAX_BACKOFF_HOURS
+                MAX_BACKOFF_HOURS,
+                loaded_version
             )
             .execute(pool)
             .await?
@@ -508,12 +514,14 @@ async fn record_failed_refresh(
                 SET refresh_failed_at = now(),
                     refresh_failures = refresh_failures + 1,
                     next_refresh_at = now() + make_interval(
-                        hours => least(power(2, least(refresh_failures + 1, $2))::int, $3))
+                        hours => least(power(2, least(refresh_failures + 1, $2))::int, $3)),
+                    refreshed_version = coalesce($4, version)
                 WHERE id = $1 AND deleted_at IS NULL
                 "#,
                 entity_id,
                 MAX_BACKOFF_EXPONENT,
-                MAX_BACKOFF_HOURS
+                MAX_BACKOFF_HOURS,
+                loaded_version
             )
             .execute(pool)
             .await?
@@ -524,7 +532,7 @@ async fn record_failed_refresh(
 
 /// Refuses a `page_size` (or `limit`) named `field_name` outside 1 to [`MAX_PAGE_SIZE`].
 fn validate_page_size(field_name: &str, page_size: i32) -> Result<(), Error> {
-    if (1..=MAX_PAGE_SIZE).contains(&page_size) {
+    if (1..=i32::from(MAX_PAGE_SIZE)).contains(&page_size) {
         Ok(())
     } else {
         Err(Error::invalid_argument(format!(
@@ -536,7 +544,9 @@ fn validate_page_size(field_name: &str, page_size: i32) -> Result<(), Error> {
 /// Checks the parameters every due query shares.
 fn validate_due_query(query: &DueEntitiesQuery) -> Result<(), Error> {
     validate_page_size("page_size", query.page_size)?;
-    if !(0..=MAX_ON_DEMAND_REFRESH_AGE_YEARS).contains(&query.on_demand_refresh_age_years) {
+    if !(0..=i32::from(MAX_ON_DEMAND_REFRESH_AGE_YEARS))
+        .contains(&query.on_demand_refresh_age_years)
+    {
         return Err(Error::invalid_argument(format!(
             "on_demand_refresh_age_years must be between 0 and {MAX_ON_DEMAND_REFRESH_AGE_YEARS}"
         )));
@@ -548,8 +558,19 @@ fn validate_due_query(query: &DueEntitiesQuery) -> Result<(), Error> {
 ///
 /// Each type has its own rule for what is due, and every type pages from the fixed cutoff
 /// `due_before`. An entity with no `next_refresh_at` is due now, sorts first, and is passed on as
-/// a cursor with no time. Deleted entities are left out, and any entity merged by merge code
-/// older than `merge_version` is due whatever its age, status or `next_refresh_at`.
+/// a cursor with no time. Deleted entities are left out.
+///
+/// An entity merged by merge code older than `merge_version`, or never merged, is also due
+/// whatever its age, status or `next_refresh_at`, so a mapping fix reaches every entity. Three
+/// limits keep such an entity from being refreshed again and again:
+///
+/// - Once per sweep. Its last refresh, finished or failed, must be before `due_before`, so a
+///   refresh the sweep started moves it out of the sweep's later pages.
+/// - Failure backoff. After failed refreshes it waits for its `next_refresh_at`.
+/// - Something to merge. Once refreshed, a work or character is due this way only while it
+///   has a fetched source page, since its refresh cannot merge without one. A work whose only
+///   source page belongs to a budgeted provider is not refreshed daily; its due time applies.
+///   An episode always merges.
 ///
 /// - **Works** are due when their `next_refresh_at` is before `due_before` and they are not
 ///   older than `on_demand_refresh_age_years`.
@@ -623,7 +644,18 @@ async fn list_due_anime(
           AND (
                 (coalesce(next_refresh_at, '-infinity'::timestamptz) < $1
                  AND (year IS NULL OR year > extract(year FROM now())::int - $2))
-             OR coalesce(merge_version, 0) < $6
+             OR (coalesce(merge_version, 0) < $6
+                 AND coalesce(greatest(refreshed_at, refresh_failed_at), '-infinity'::timestamptz) < $1
+                 AND (refresh_failures = 0 OR coalesce(next_refresh_at, '-infinity'::timestamptz) < $1)
+                 AND (greatest(refreshed_at, refresh_failed_at) IS NULL
+                      OR EXISTS (
+                          SELECT 1
+                          FROM anime_source link
+                          JOIN provider_page page USING (provider, entity_type, address)
+                          WHERE link.anime_id = anime.id
+                            AND NOT page.is_dead
+                            AND page.fetched_at IS NOT NULL
+                      )))
           )
           AND (coalesce(next_refresh_at, '-infinity'::timestamptz), id)
               > (coalesce($3, '-infinity'::timestamptz), coalesce($4, '00000000-0000-0000-0000-000000000000'::uuid))
@@ -659,7 +691,10 @@ async fn list_due_episodes(
                 (coalesce(episode.next_refresh_at, '-infinity'::timestamptz) < $1
                  AND anime.status IN ('ONGOING', 'UPCOMING')
                  AND (anime.year IS NULL OR anime.year > extract(year FROM now())::int - $2))
-             OR coalesce(episode.merge_version, 0) < $6
+             OR (coalesce(episode.merge_version, 0) < $6
+                 AND coalesce(greatest(episode.refreshed_at, episode.refresh_failed_at), '-infinity'::timestamptz) < $1
+                 AND (episode.refresh_failures = 0
+                      OR coalesce(episode.next_refresh_at, '-infinity'::timestamptz) < $1))
           )
           AND (coalesce(episode.next_refresh_at, '-infinity'::timestamptz), episode.id)
               > (coalesce($3, '-infinity'::timestamptz), coalesce($4, '00000000-0000-0000-0000-000000000000'::uuid))
@@ -704,7 +739,19 @@ async fn list_due_characters(
                        AND anime.status IN ('ONGOING', 'UPCOMING')
                        AND (anime.year IS NULL OR anime.year > extract(year FROM now())::int - $2)
                  ))
-             OR coalesce(character.merge_version, 0) < $6
+             OR (coalesce(character.merge_version, 0) < $6
+                 AND coalesce(greatest(character.refreshed_at, character.refresh_failed_at), '-infinity'::timestamptz) < $1
+                 AND (character.refresh_failures = 0
+                      OR coalesce(character.next_refresh_at, '-infinity'::timestamptz) < $1)
+                 AND (greatest(character.refreshed_at, character.refresh_failed_at) IS NULL
+                      OR EXISTS (
+                          SELECT 1
+                          FROM character_source link
+                          JOIN provider_page page USING (provider, entity_type, address)
+                          WHERE link.character_id = character.id
+                            AND NOT page.is_dead
+                            AND page.fetched_at IS NOT NULL
+                      )))
           )
           AND (coalesce(character.next_refresh_at, '-infinity'::timestamptz), character.id)
               > (coalesce($3, '-infinity'::timestamptz), coalesce($4, '00000000-0000-0000-0000-000000000000'::uuid))
@@ -806,7 +853,12 @@ pub async fn list_upcoming_episodes(
 /// Lists entities whose merge the database requested, oldest request first.
 ///
 /// Returns undeleted entities with `merge_requested_at` set, whatever their age, status or
-/// `next_refresh_at`, through each table's partial index on `merge_requested_at`.
+/// `next_refresh_at`, through each table's partial index on `merge_requested_at`. An entity
+/// whose last refresh loaded its current version already saw every open request and kept it,
+/// because the refresh failed or a page fetch did, so it waits until its `next_refresh_at`.
+/// A page of such entities would otherwise be listed on every pass and hide newer requests.
+/// Every write that requests a merge raises the version, so a request that arrived during or
+/// after that refresh lists the entity again.
 ///
 /// # Examples
 ///
@@ -835,12 +887,18 @@ pub async fn list_requested_merges(
         FROM (
             SELECT id, merge_requested_at FROM anime
             WHERE $1 = 'anime' AND merge_requested_at IS NOT NULL AND deleted_at IS NULL
+              AND (refreshed_version IS DISTINCT FROM version
+                   OR coalesce(next_refresh_at, '-infinity'::timestamptz) <= now())
             UNION ALL
             SELECT id, merge_requested_at FROM episode
             WHERE $1 = 'episode' AND merge_requested_at IS NOT NULL AND deleted_at IS NULL
+              AND (refreshed_version IS DISTINCT FROM version
+                   OR coalesce(next_refresh_at, '-infinity'::timestamptz) <= now())
             UNION ALL
             SELECT id, merge_requested_at FROM character
             WHERE $1 = 'character' AND merge_requested_at IS NOT NULL AND deleted_at IS NULL
+              AND (refreshed_version IS DISTINCT FROM version
+                   OR coalesce(next_refresh_at, '-infinity'::timestamptz) <= now())
         ) requested
         ORDER BY requested.merge_requested_at, requested.id
         LIMIT $2

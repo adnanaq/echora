@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        WITH lost AS (\n            SELECT anime_id, provider\n            FROM UNNEST($1::uuid[], $2::text[]) AS lost(anime_id, provider)\n        ),\n        released_pages AS (\n            DELETE FROM episode_source link\n            USING episode e, lost\n            WHERE link.episode_id = e.id\n              AND e.anime_id = lost.anime_id\n              AND link.provider = lost.provider\n            RETURNING link.episode_id\n        ),\n        released_entries AS (\n            DELETE FROM episode_list_entry entry\n            USING episode e, lost\n            WHERE entry.episode_id = e.id\n              AND e.anime_id = lost.anime_id\n              AND entry.provider = lost.provider\n            RETURNING entry.episode_id\n        )\n        UPDATE episode e\n        SET version = e.version + 1,\n            merge_requested_at = CASE\n                WHEN EXISTS (\n                    SELECT 1 FROM episode_source kept\n                    WHERE kept.episode_id = e.id\n                      AND NOT EXISTS (\n                          SELECT 1 FROM lost\n                          WHERE lost.anime_id = e.anime_id AND lost.provider = kept.provider\n                      )\n                ) OR EXISTS (\n                    SELECT 1 FROM episode_list_entry kept\n                    WHERE kept.episode_id = e.id\n                      AND NOT EXISTS (\n                          SELECT 1 FROM lost\n                          WHERE lost.anime_id = e.anime_id AND lost.provider = kept.provider\n                      )\n                ) OR EXISTS (\n                    SELECT 1 FROM episode_field_correction correction\n                    WHERE correction.episode_id = e.id\n                )\n                THEN COALESCE(e.merge_requested_at, now())\n                ELSE e.merge_requested_at\n            END,\n            updated_at = now()\n        WHERE e.deleted_at IS NULL\n          AND e.id IN (\n              SELECT episode_id FROM released_pages\n              UNION\n              SELECT episode_id FROM released_entries\n          )\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7984629f76a510f26e46681a64815ac773448af68ca92f80aeff49e43d22c4e5"
+}

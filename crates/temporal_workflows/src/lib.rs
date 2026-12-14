@@ -25,6 +25,8 @@ mod ports;
 mod refresh_entity_workflows;
 mod refresh_types;
 mod refresh_workflow;
+mod sweep_types;
+mod sweep_workflows;
 
 use std::borrow::Cow;
 use std::fmt;
@@ -52,22 +54,36 @@ pub use ports::{
 pub use refresh_entity_workflows::{RefreshCharacterWorkflow, RefreshEpisodeWorkflow};
 #[doc(inline)]
 pub use refresh_types::{
-    CharacterFetchTarget, DEFAULT_MERGE_COALESCE_WAIT_SECONDS, DEFAULT_MERGE_FIRST_WAIT_MINUTES,
-    DEFAULT_MERGE_VERSION, DEFAULT_REFRESH_AFTER_DAYS, EntityPageSummary, FetchRequestedUpdate,
-    InvalidRefreshSettingsError, LoadRefreshStateInput, LoadRefreshStateOutput,
-    MAX_PAGE_RETRY_BACKOFF_HOURS, MAX_PRIORITY_KEY, MIN_PRIORITY_KEY, MergeEntityOutput,
-    ParseTriggerError, RecordRefreshInput, RefreshAnimeOutcome, RefreshEntityInput,
-    RefreshEntityOutcome, RefreshOutcome, RefreshPageInput, RefreshPageOutput, RefreshSettings,
-    RefreshState, RefreshTrigger, SECONDS_PER_DAY, SECONDS_PER_MINUTE, StartEntityWorkflowsInput,
-    SynopsisWorkflowInput, WriteSynopsisWorkflow, build_refresh_anime_workflow_id,
-    build_refresh_character_workflow_id, build_refresh_entity_workflow_id,
-    build_refresh_episode_workflow_id, build_write_synopsis_workflow_id, encode_workflow_input,
+    CharacterFetchTarget, DEFAULT_BUDGETED_PROVIDERS, DEFAULT_MERGE_COALESCE_WAIT_SECONDS,
+    DEFAULT_MERGE_FIRST_WAIT_MINUTES, DEFAULT_MERGE_VERSION, DEFAULT_REFRESH_AFTER_DAYS,
+    EntityPageSummary, FetchRequestedUpdate, InvalidRefreshSettingsError, LoadRefreshStateInput,
+    LoadRefreshStateOutput, MAX_PAGE_RETRY_BACKOFF_HOURS, MAX_PRIORITY_KEY, MIN_PRIORITY_KEY,
+    MergeEntityOutput, ParseTriggerError, RecordRefreshInput, RefreshAnimeOutcome,
+    RefreshEntityInput, RefreshEntityOutcome, RefreshOutcome, RefreshPageInput, RefreshPageOutput,
+    RefreshSettings, RefreshState, RefreshTarget, RefreshTrigger, SECONDS_PER_DAY,
+    SECONDS_PER_MINUTE, StartEntityWorkflowsInput, SynopsisWorkflowInput, WriteSynopsisWorkflow,
+    build_refresh_anime_workflow_id, build_refresh_character_workflow_id,
+    build_refresh_entity_workflow_id, build_refresh_episode_workflow_id,
+    build_write_synopsis_workflow_id, encode_workflow_input,
 };
 #[doc(inline)]
 pub use refresh_workflow::{
-    RefreshAnimeWorkflow, build_priority, compute_page_backoff_seconds,
-    find_providers_without_page_fetcher, is_page_due, matches_fetch_request, merge_priority,
-    select_pages_to_refresh,
+    PageFetchResult, RefreshAnimeWorkflow, build_priority, compute_page_backoff_seconds,
+    compute_refresh_after, find_providers_without_page_fetcher, is_page_due, matches_fetch_request,
+    merge_priority, select_pages_to_refresh,
+};
+#[doc(inline)]
+pub use sweep_types::{
+    BULK_CAPACITY_CHECK_INTERVAL, BulkRefreshSettings, DEFAULT_MAX_PENDING_BULK_REFRESHES,
+    DEFAULT_ON_DEMAND_REFRESH_AGE_YEARS, DEFAULT_SWEEP_PAGE_SIZE, DueCursor, DueEntitiesRequest,
+    DueEntity, REQUESTED_MERGES_INTERVAL, REQUESTED_MERGES_SCHEDULE_ID, RequestedMergesOutcome,
+    SWEEP_CATALOGUE_INTERVAL, SWEEP_CATALOGUE_SCHEDULE_ID, SWEEP_ENTITY_TYPE_ORDER,
+    StartDueRefreshesInput, StartDueRefreshesOutput, SweepCatalogueInput, SweepCatalogueOutcome,
+};
+#[doc(inline)]
+pub use sweep_workflows::{
+    RequestedMergesWorkflow, SweepCatalogueWorkflow, build_running_refreshes_query,
+    find_next_sweep_input,
 };
 
 /// Development namespace, used when `TEMPORAL_NAMESPACE` is unset.
@@ -364,6 +380,8 @@ pub struct UpdateServiceWorkerConfig {
     pub ports: UpdateServicePorts,
     /// Worker-level refresh policy settings supplied to `UpdateServiceActivities`.
     pub refresh_settings: RefreshSettings,
+    /// Page size, on-demand age and pending cap of the sweep and other bulk refresh starters.
+    pub bulk_refresh_settings: BulkRefreshSettings,
     /// Daily request budget used to compute `provider-anidb`'s fallback rate limit.
     pub anidb_daily_budget: NonZeroU32,
 }
@@ -413,7 +431,8 @@ pub fn build_worker_options(
 /// Builds `WorkerOptions` registering Update Service workflows and activities for `queue_spec`.
 ///
 /// `UpdateService` registers [`RefreshAnimeWorkflow`], [`RefreshEpisodeWorkflow`],
-/// [`RefreshCharacterWorkflow`], and [`UpdateServiceActivities`]. `Provider(provider)`
+/// [`RefreshCharacterWorkflow`], [`SweepCatalogueWorkflow`], [`RequestedMergesWorkflow`],
+/// and [`UpdateServiceActivities`]. `Provider(provider)`
 /// registers [`ProviderActivities`], sets `max_task_queue_activities_per_second` from
 /// [`resolve_provider_worker_policy`] as a fallback rate limit, and caps activity task slots
 /// on browser-crawled and strictly paced providers. `AgentService` leaves registration empty
@@ -431,7 +450,7 @@ pub fn build_worker_options(
 /// # fn example() -> Result<(), Box<dyn std::error::Error>> {
 /// use std::time::Duration;
 /// use temporal_workflows::{
-///     DEFAULT_ANIDB_DAILY_BUDGET, RefreshSettings, UpdateServicePorts,
+///     BulkRefreshSettings, DEFAULT_ANIDB_DAILY_BUDGET, RefreshSettings, UpdateServicePorts,
 ///     UpdateServiceWorkerConfig, WorkerQueueSpec, build_update_service_worker_options,
 /// };
 /// use temporalio_common::worker::WorkerDeploymentVersion;
@@ -445,6 +464,7 @@ pub fn build_worker_options(
 ///     graceful_shutdown_period: Some(Duration::from_secs(20)),
 ///     ports: UpdateServicePorts::noop(),
 ///     refresh_settings: RefreshSettings::default(),
+///     bulk_refresh_settings: BulkRefreshSettings::default(),
 ///     anidb_daily_budget: DEFAULT_ANIDB_DAILY_BUDGET,
 /// };
 /// let options = build_update_service_worker_options(WorkerQueueSpec::UpdateService, &config)?;
@@ -468,12 +488,15 @@ pub fn build_update_service_worker_options(
         WorkerQueueSpec::UpdateService => {
             let builder = builder.register_activities(UpdateServiceActivities::with_settings(
                 config.ports.clone(),
-                config.refresh_settings,
+                config.refresh_settings.clone(),
+                config.bulk_refresh_settings,
             ));
             let builder = builder.register_workflow::<RefreshAnimeWorkflow>()?;
             let builder = builder.register_workflow::<RefreshEpisodeWorkflow>()?;
+            let builder = builder.register_workflow::<RefreshCharacterWorkflow>()?;
+            let builder = builder.register_workflow::<SweepCatalogueWorkflow>()?;
             Ok(builder
-                .register_workflow::<RefreshCharacterWorkflow>()?
+                .register_workflow::<RequestedMergesWorkflow>()?
                 .build())
         }
         WorkerQueueSpec::Provider(provider) => {
@@ -666,6 +689,7 @@ const _: () = {
     assert_send_sync::<ParseTriggerError>();
     assert_send_sync::<InvalidRefreshSettingsError>();
     assert_send_sync::<RefreshSettings>();
+    assert_send_sync::<BulkRefreshSettings>();
     assert_send_sync::<ProviderWorkerPolicy>();
     assert_send_sync::<WorkerQueueSpec>();
     assert_send_sync::<UpdateServiceWorkerConfig>();
@@ -716,19 +740,42 @@ pub mod testing {
     pub async fn start_local_environment(
         port: Option<u16>,
     ) -> Result<WorkflowEnvironment<LocalServer>, WorkflowEnvironmentError> {
+        start_local_environment_with_dynamic_config(port, &[]).await
+    }
+
+    /// Starts a dev server like [`start_local_environment`], with extra dynamic config values.
+    ///
+    /// Each value is a `key=value` pair passed as `--dynamic-config-value`, such as
+    /// `limit.historyCount.suggestContinueAsNew=8`, for tests of behavior the defaults only
+    /// reach after hours of history.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WorkflowEnvironmentError`] if the Temporal CLI cannot be
+    /// downloaded or started, or if the client cannot connect to it.
+    pub async fn start_local_environment_with_dynamic_config(
+        port: Option<u16>,
+        dynamic_config_values: &[&str],
+    ) -> Result<WorkflowEnvironment<LocalServer>, WorkflowEnvironmentError> {
+        let mut extra_args = vec![
+            "--search-attribute".to_owned(),
+            format!("{REFRESH_TRIGGER_SEARCH_ATTRIBUTE}=Keyword"),
+        ];
+        for dynamic_config_value in [
+            "matching.enableFairness=true",
+            "matching.numTaskqueueReadPartitions=1",
+            "matching.numTaskqueueWritePartitions=1",
+        ]
+        .into_iter()
+        .chain(dynamic_config_values.iter().copied())
+        {
+            extra_args.push("--dynamic-config-value".to_owned());
+            extra_args.push(dynamic_config_value.to_owned());
+        }
         let options = LocalWorkflowEnvironmentOptions::builder()
             .client_options(ClientOptions::new(DEFAULT_TEMPORAL_NAMESPACE).build())
             .maybe_port(port)
-            .extra_args(vec![
-                "--search-attribute".to_owned(),
-                format!("{REFRESH_TRIGGER_SEARCH_ATTRIBUTE}=Keyword"),
-                "--dynamic-config-value".to_owned(),
-                "matching.enableFairness=true".to_owned(),
-                "--dynamic-config-value".to_owned(),
-                "matching.numTaskqueueReadPartitions=1".to_owned(),
-                "--dynamic-config-value".to_owned(),
-                "matching.numTaskqueueWritePartitions=1".to_owned(),
-            ])
+            .extra_args(extra_args)
             .build();
         WorkflowEnvironment::start_local(options).await
     }

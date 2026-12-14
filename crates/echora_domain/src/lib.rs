@@ -11,6 +11,8 @@
 //!   rules for that entity type.
 //! - [`KeyError`] and [`ApprovalKindError`]: why a provider name, entity type, page address
 //!   or approval kind was refused.
+//! - [`MAX_PAGE_SIZE`] and [`MAX_ON_DEMAND_REFRESH_AGE_YEARS`]: the bounds of the scheduling
+//!   lists, which the PostgreSQL Service enforces and the Update Service's settings respect.
 //!
 //! Values are written everywhere by their lookup names (`mal`, `anime_planet`, `episode`),
 //! the same names the PostgreSQL lookup tables and the protos use.
@@ -40,6 +42,7 @@
 mod approval_kind;
 mod entity_type;
 mod error;
+mod list_limits;
 mod page_key;
 #[cfg(feature = "proto")]
 mod proto;
@@ -53,6 +56,8 @@ pub use approval_kind::{ApprovalKind, ApprovalKindError};
 pub use entity_type::EntityType;
 #[doc(inline)]
 pub use error::KeyError;
+#[doc(inline)]
+pub use list_limits::{MAX_ON_DEMAND_REFRESH_AGE_YEARS, MAX_PAGE_SIZE};
 #[doc(inline)]
 pub use page_key::{Address, PageKey};
 #[cfg(feature = "proto")]

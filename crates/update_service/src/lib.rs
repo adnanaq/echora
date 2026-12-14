@@ -13,26 +13,30 @@
 //! - Downstream gRPC addresses and refresh defaults:
 //!   `POSTGRES_SERVICE_ADDRESS`, `ENRICHMENT_SERVICE_ADDRESS`, optional split
 //!   `ENRICHMENT_FETCH_SERVICE_ADDRESS` and `ENRICHMENT_MERGE_SERVICE_ADDRESS`,
-//!   `REFRESH_AFTER_DAYS`, `MERGE_VERSION`, `MERGE_FIRST_WAIT_MINUTES`, and
-//!   `ANIDB_DAILY_BUDGET`.
+//!   `REFRESH_AFTER_DAYS`, `MERGE_VERSION`, `MERGE_FIRST_WAIT_MINUTES`,
+//!   `BUDGETED_PROVIDERS`, and `ANIDB_DAILY_BUDGET`.
+//! - The sweep and other bulk refresh starters: `SWEEP_PAGE_SIZE`,
+//!   `ON_DEMAND_REFRESH_AGE_YEARS`, and `MAX_PENDING_BULK_REFRESHES`.
 //!
 //! Temporal SDK Core OTLP metrics reuse [`common::CommonSettings`] (`OTEL_ENABLED`,
 //! `OTEL_ENABLE_METRICS`, `OTEL_EXPORTER_OTLP_ENDPOINT`, and `ENVIRONMENT`) rather than
 //! reparsing OpenTelemetry settings.
 //!
 //! [`run_workers`] connects one Temporal client and lazy gRPC channels to `postgres_service`
-//! and `enrichment_service`, runs one worker per task queue the Update Service owns
+//! and `enrichment_service`, creates the daily sweep and 15-minute requested-merge schedules
+//! when they are missing, runs one worker per task queue the Update Service owns
 //! ([`list_worker_queue_specs`]), and drains every worker cleanly when the shutdown future
 //! resolves or any worker stops. [`configure_provider_queues`] applies the authoritative
 //! per-provider queue RPS limits to Temporal via `UpdateTaskQueueConfig` during deployment.
 
 mod grpc_clients;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::future::Future;
 use std::num::NonZeroU32;
 use std::pin::pin;
+use std::str::FromStr as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -48,14 +52,26 @@ pub use grpc_clients::{
     map_workflow_update_with_start_error,
 };
 use temporal_workflows::{
-    DEFAULT_ANIDB_DAILY_BUDGET, DEFAULT_MERGE_FIRST_WAIT_MINUTES, DEFAULT_MERGE_VERSION,
-    DEFAULT_REFRESH_AFTER_DAYS, DEFAULT_TEMPORAL_NAMESPACE, PAGE_FETCH_PROVIDERS,
-    REFRESH_TRIGGER_SEARCH_ATTRIBUTE, RefreshSettings, SECONDS_PER_MINUTE,
+    BulkRefreshSettings, DEFAULT_ANIDB_DAILY_BUDGET, DEFAULT_BUDGETED_PROVIDERS,
+    DEFAULT_MAX_PENDING_BULK_REFRESHES, DEFAULT_MERGE_FIRST_WAIT_MINUTES, DEFAULT_MERGE_VERSION,
+    DEFAULT_ON_DEMAND_REFRESH_AGE_YEARS, DEFAULT_REFRESH_AFTER_DAYS, DEFAULT_SWEEP_PAGE_SIZE,
+    DEFAULT_TEMPORAL_NAMESPACE, PAGE_FETCH_PROVIDERS, REFRESH_TRIGGER_SEARCH_ATTRIBUTE,
+    REQUESTED_MERGES_INTERVAL, REQUESTED_MERGES_SCHEDULE_ID, RefreshSettings,
+    RequestedMergesWorkflow, SECONDS_PER_MINUTE, SWEEP_CATALOGUE_INTERVAL,
+    SWEEP_CATALOGUE_SCHEDULE_ID, SweepCatalogueInput, SweepCatalogueWorkflow,
     UPDATE_SERVICE_TASK_QUEUE, UpdateServicePorts, UpdateServiceWorkerConfig, WorkerQueueSpec,
     build_update_service_worker_options, resolve_provider_worker_policy,
 };
+use temporalio_client::schedules::{
+    CreateScheduleOptions, ScheduleAction, ScheduleDescriptionAction, ScheduleError,
+    ScheduleOverlapPolicy, ScheduleSpec,
+};
 use temporalio_client::tonic::{Code, Request};
-use temporalio_client::{Client, ClientOptions, ConnectionOptions};
+use temporalio_client::{Client, ClientOptions, ConnectionOptions, NamespacedClient, RpcOptions};
+use temporalio_common::HasWorkflowDefinition;
+use temporalio_common::data_converters::{
+    SerializationContextData, TemporalSerializable, WorkflowSerializationContext,
+};
 use temporalio_common::envconfig::{LoadClientConfigProfileOptions, load_client_config_profile};
 use temporalio_common::protos::temporal::api::enums::v1::{IndexedValueType, TaskQueueType};
 use temporalio_common::protos::temporal::api::operatorservice::v1::{
@@ -234,6 +250,10 @@ pub struct UpdateServiceSettings {
     pub merge_first_wait_minutes: u64,
     /// Daily `AniDB` request budget used to pace `provider-anidb` (`ANIDB_DAILY_BUDGET`, default `150`).
     pub anidb_daily_budget: NonZeroU32,
+    /// Providers whose pages refreshes never fetch (`BUDGETED_PROVIDERS`, default `anidb`).
+    pub budgeted_providers: BTreeSet<Provider>,
+    /// Page size, on-demand age and pending cap of the sweep and other bulk refresh starters.
+    pub bulk_refresh_settings: BulkRefreshSettings,
     /// Grace period before in-flight activities receive cancellation on worker shutdown.
     pub graceful_shutdown_period: Duration,
 }
@@ -272,7 +292,10 @@ impl UpdateServiceSettings {
     ///   valid URL without a path;
     /// - `REFRESH_AFTER_DAYS`, `MERGE_VERSION`, `MERGE_FIRST_WAIT_MINUTES`,
     ///   `ANIDB_DAILY_BUDGET`, or `WORKER_GRACEFUL_SHUTDOWN_SECONDS` is not a valid
-    ///   positive/non-negative integer.
+    ///   positive/non-negative integer;
+    /// - `BUDGETED_PROVIDERS` names an unknown provider;
+    /// - `SWEEP_PAGE_SIZE` is outside `1..=1000`, `ON_DEMAND_REFRESH_AGE_YEARS` is above
+    ///   `1000`, or `MAX_PENDING_BULK_REFRESHES` is `0`.
     ///
     /// # Examples
     ///
@@ -351,6 +374,8 @@ impl UpdateServiceSettings {
             DEFAULT_GRACEFUL_SHUTDOWN_SECONDS,
             0,
         )?;
+        let budgeted_providers = parse_budgeted_providers(lookup("BUDGETED_PROVIDERS"))?;
+        let bulk_refresh_settings = load_bulk_refresh_settings(&lookup)?;
 
         Ok(Self {
             connection: queue_settings.connection,
@@ -365,6 +390,8 @@ impl UpdateServiceSettings {
             merge_version,
             merge_first_wait_minutes,
             anidb_daily_budget: queue_settings.anidb_daily_budget,
+            budgeted_providers,
+            bulk_refresh_settings,
             graceful_shutdown_period: Duration::from_secs(graceful_shutdown_seconds),
         })
     }
@@ -394,6 +421,7 @@ impl UpdateServiceSettings {
                 self.merge_first_wait_minutes
                     .saturating_mul(SECONDS_PER_MINUTE),
             )
+            .with_budgeted_providers(self.budgeted_providers.iter().copied())
     }
 }
 
@@ -429,6 +457,8 @@ impl fmt::Debug for UpdateServiceSettings {
             .field("merge_version", &self.merge_version)
             .field("merge_first_wait_minutes", &self.merge_first_wait_minutes)
             .field("anidb_daily_budget", &self.anidb_daily_budget)
+            .field("budgeted_providers", &self.budgeted_providers)
+            .field("bulk_refresh_settings", &self.bulk_refresh_settings)
             .field("graceful_shutdown_period", &self.graceful_shutdown_period)
             .finish_non_exhaustive()
     }
@@ -539,6 +569,7 @@ pub fn build_all_worker_options(
         graceful_shutdown_period: Some(settings.graceful_shutdown_period),
         ports: ports.clone(),
         refresh_settings: settings.refresh_settings(),
+        bulk_refresh_settings: settings.bulk_refresh_settings,
         anidb_daily_budget: settings.anidb_daily_budget,
     };
     list_worker_queue_specs()
@@ -563,7 +594,8 @@ pub fn build_all_worker_options(
 ///
 /// Returns an error if the Temporal runtime or connection fails, the namespace does not
 /// exist, the `RefreshTrigger` search attribute has the wrong type or cannot be created,
-/// a worker cannot be created, or any worker fails while running.
+/// a schedule cannot be created, a worker cannot be created, or any worker fails while
+/// running.
 ///
 /// # Examples
 ///
@@ -853,6 +885,7 @@ async fn start_workers(
 ) -> anyhow::Result<Vec<Worker>> {
     let client = connect_temporal_client(&settings.connection, &settings.namespace).await?;
     register_refresh_trigger_attribute(&client, &settings.namespace).await?;
+    create_or_update_schedules(&client).await?;
 
     let postgres_channel = Endpoint::from_shared(settings.postgres_service_address.to_string())
         .context("invalid POSTGRES_SERVICE_ADDRESS endpoint")?
@@ -943,6 +976,247 @@ async fn register_refresh_trigger_attribute(
     }
 }
 
+/// Creates the daily sweep and 15-minute requested-merge schedules, or brings existing ones up to date.
+///
+/// Temporal's databases can be lost, so the Update Service recreates its schedules instead of
+/// relying on server setup. A schedule that exists gets this build's action, interval and
+/// overlap policy when any differs, so a changed interval or workflow input reaches schedules
+/// created by an older build. Everything else stays: an update starts from the described schedule, so an
+/// operator's pause and its note survive restarts. An unchanged schedule is not rewritten.
+/// A second replica creating a schedule at the same moment gets `ALREADY_EXISTS` and goes on
+/// to the same check. Both schedules set the `Skip` overlap policy explicitly, so a run still
+/// going when the next is due is not started twice.
+///
+/// # Errors
+///
+/// Returns an error if Temporal refuses to create, describe or update a schedule.
+///
+/// # Examples
+///
+/// ```no_run
+/// use temporalio_client::Client;
+/// use update_service::create_or_update_schedules;
+///
+/// # async fn example(client: &Client) -> anyhow::Result<()> {
+/// create_or_update_schedules(client).await?;
+/// # Ok(())
+/// # }
+/// ```
+pub async fn create_or_update_schedules(client: &Client) -> anyhow::Result<()> {
+    create_or_update_schedule(
+        client,
+        SWEEP_CATALOGUE_SCHEDULE_ID,
+        || SweepCatalogueWorkflow::run,
+        SweepCatalogueInput::default(),
+        SWEEP_CATALOGUE_INTERVAL,
+    )
+    .await?;
+    create_or_update_schedule(
+        client,
+        REQUESTED_MERGES_SCHEDULE_ID,
+        || RequestedMergesWorkflow::run,
+        (),
+        REQUESTED_MERGES_INTERVAL,
+    )
+    .await
+}
+
+/// Creates the schedule `schedule_id` starting the workflow `build_workflow` returns with `input`
+/// every `interval`, or updates it.
+///
+/// An existing schedule is updated only when its action, spec or overlap policy differs; see
+/// [`create_or_update_schedules`].
+async fn create_or_update_schedule<W>(
+    client: &Client,
+    schedule_id: &str,
+    build_workflow: impl Fn() -> W,
+    input: W::Input,
+    interval: Duration,
+) -> anyhow::Result<()>
+where
+    W: HasWorkflowDefinition,
+    W::Input: TemporalSerializable + Clone + Send + Sync + 'static,
+{
+    let options = CreateScheduleOptions::builder()
+        .action(ScheduleAction::start_workflow(
+            build_workflow(),
+            input.clone(),
+            UPDATE_SERVICE_TASK_QUEUE,
+            schedule_id,
+        ))
+        .spec(ScheduleSpec::from_interval(interval))
+        .overlap_policy(ScheduleOverlapPolicy::Skip)
+        .build();
+    match client.create_schedule(schedule_id, options).await {
+        Ok(_) => {
+            event!(
+                name: "update_service.schedule.created",
+                Level::INFO,
+                schedule.id = schedule_id,
+                schedule.interval_seconds = interval.as_secs(),
+                "created schedule {{schedule.id}} every {{schedule.interval_seconds}} seconds",
+            );
+            Ok(())
+        }
+        Err(ScheduleError::Rpc(status)) if status.code() == Code::AlreadyExists => {
+            update_schedule_when_changed(client, schedule_id, build_workflow, input, interval).await
+        }
+        Err(other) => {
+            Err(anyhow::Error::from(other)
+                .context(format!("failed to create schedule {schedule_id}")))
+        }
+    }
+}
+
+/// Sets the existing schedule `schedule_id` to start the workflow `build_workflow` returns with
+/// `input` every `interval` with the `Skip` policy.
+///
+/// The update starts from the described schedule, so its pause and note stay, and it is sent
+/// only when the action, the spec or the overlap policy differs. The action is replaced when its
+/// workflow, task queue, workflow ID or stored input differs, since a workflow refuses an input
+/// written by an older build.
+async fn update_schedule_when_changed<W>(
+    client: &Client,
+    schedule_id: &str,
+    build_workflow: impl Fn() -> W,
+    input: W::Input,
+    interval: Duration,
+) -> anyhow::Result<()>
+where
+    W: HasWorkflowDefinition,
+    W::Input: TemporalSerializable + Send + Sync + 'static,
+{
+    let handle = client.get_schedule_handle(schedule_id);
+    let description = handle
+        .describe(RpcOptions::default())
+        .await
+        .with_context(|| format!("failed to describe schedule {schedule_id}"))?;
+    let is_action_current = is_schedule_action_current(
+        client,
+        &description.action(),
+        schedule_id,
+        &build_workflow(),
+        &input,
+    )
+    .await?;
+    let stored_schedule = description.raw().schedule.clone();
+    let mut update = description.into_update();
+    update
+        .set_spec(ScheduleSpec::from_interval(interval))
+        .set_overlap_policy(ScheduleOverlapPolicy::Skip);
+    if is_action_current && stored_schedule.as_ref() == Some(update.raw()) {
+        return Ok(());
+    }
+    if !is_action_current {
+        update.set_action(ScheduleAction::start_workflow(
+            build_workflow(),
+            input,
+            UPDATE_SERVICE_TASK_QUEUE,
+            schedule_id,
+        ));
+    }
+    handle
+        .send_update(update, RpcOptions::default())
+        .await
+        .with_context(|| format!("failed to update schedule {schedule_id}"))?;
+    event!(
+        name: "update_service.schedule.updated",
+        Level::INFO,
+        schedule.id = schedule_id,
+        schedule.interval_seconds = interval.as_secs(),
+        "updated schedule {{schedule.id}} to every {{schedule.interval_seconds}} seconds",
+    );
+    Ok(())
+}
+
+/// Returns whether a schedule's stored `action` starts `workflow` with `input` as `schedule_id`.
+///
+/// Compares the stored input payloads with `input` encoded by the client's data converter, as
+/// the schedule stored it. An input that encodes to no payloads, such as `()`, is stored as none.
+///
+/// # Errors
+///
+/// Returns an error if `input` cannot be encoded.
+async fn is_schedule_action_current<W>(
+    client: &Client,
+    action: &ScheduleDescriptionAction,
+    schedule_id: &str,
+    workflow: &W,
+    input: &W::Input,
+) -> anyhow::Result<bool>
+where
+    W: HasWorkflowDefinition,
+    W::Input: TemporalSerializable + 'static,
+{
+    let ScheduleDescriptionAction::StartWorkflow(start_action) = action else {
+        return Ok(false);
+    };
+    let expected_payloads = client
+        .data_converter()
+        .to_payloads(
+            &SerializationContextData::Workflow(WorkflowSerializationContext::new()),
+            input,
+        )
+        .await
+        .with_context(|| format!("failed to encode the input of schedule {schedule_id}"))?;
+    Ok(start_action.workflow_type() == workflow.name()
+        && start_action.task_queue() == UPDATE_SERVICE_TASK_QUEUE
+        && start_action.workflow_id() == schedule_id
+        && start_action.raw_args().unwrap_or_default() == expected_payloads.as_slice())
+}
+
+/// Parses `BUDGETED_PROVIDERS`, a comma-separated list of provider names.
+///
+/// Unset keeps [`DEFAULT_BUDGETED_PROVIDERS`]; a set but blank value budgets no provider, so
+/// refreshes fetch every provider's pages.
+fn parse_budgeted_providers(raw_value: Option<String>) -> anyhow::Result<BTreeSet<Provider>> {
+    let Some(provider_list) = raw_value else {
+        return Ok(DEFAULT_BUDGETED_PROVIDERS.into_iter().collect());
+    };
+    provider_list
+        .split(',')
+        .map(str::trim)
+        .filter(|provider_name| !provider_name.is_empty())
+        .map(|provider_name| {
+            Provider::from_str(provider_name).map_err(|parse_error| {
+                anyhow!(
+                    "invalid BUDGETED_PROVIDERS: {provider_name:?} is not a provider: {parse_error}"
+                )
+            })
+        })
+        .collect()
+}
+
+/// Loads `SWEEP_PAGE_SIZE`, `ON_DEMAND_REFRESH_AGE_YEARS` and `MAX_PENDING_BULK_REFRESHES`.
+fn load_bulk_refresh_settings(
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<BulkRefreshSettings> {
+    let page_size = parse_int(
+        "SWEEP_PAGE_SIZE",
+        find_non_blank(lookup, "SWEEP_PAGE_SIZE"),
+        DEFAULT_SWEEP_PAGE_SIZE,
+    )?;
+    let on_demand_refresh_age_years = parse_int(
+        "ON_DEMAND_REFRESH_AGE_YEARS",
+        find_non_blank(lookup, "ON_DEMAND_REFRESH_AGE_YEARS"),
+        DEFAULT_ON_DEMAND_REFRESH_AGE_YEARS,
+    )?;
+    let max_pending_bulk_refreshes = parse_int(
+        "MAX_PENDING_BULK_REFRESHES",
+        find_non_blank(lookup, "MAX_PENDING_BULK_REFRESHES"),
+        DEFAULT_MAX_PENDING_BULK_REFRESHES,
+    )?;
+    BulkRefreshSettings::new()
+        .try_with_page_size(page_size)
+        .and_then(|settings| {
+            settings.try_with_on_demand_refresh_age_years(on_demand_refresh_age_years)
+        })
+        .and_then(|settings| {
+            settings.try_with_max_pending_bulk_refreshes(max_pending_bulk_refreshes)
+        })
+        .map_err(|settings_error| anyhow!("invalid sweep settings: {settings_error}"))
+}
+
 fn find_non_blank(lookup: impl Fn(&str) -> Option<String>, key: &str) -> Option<String> {
     lookup(key)
         .map(|value| value.trim().to_owned())
@@ -991,6 +1265,22 @@ fn parse_grpc_endpoint_url(name: &str, raw_value: &str) -> anyhow::Result<Url> {
     Ok(parsed)
 }
 
+/// Parses the integer setting `name`, or returns `default_value` when it is unset.
+///
+/// Settings whose range a typed builder checks use this directly, so each bound is checked
+/// in one place.
+fn parse_int<T>(name: &str, raw_value: Option<String>, default_value: T) -> anyhow::Result<T>
+where
+    T: std::str::FromStr,
+    T::Err: std::error::Error + Send + Sync + 'static,
+{
+    raw_value.map_or(Ok(default_value), |value| {
+        value
+            .parse::<T>()
+            .with_context(|| format!("invalid {name}: {value:?} must be an integer"))
+    })
+}
+
 fn parse_min_int<T>(
     name: &str,
     raw_value: Option<String>,
@@ -1001,12 +1291,7 @@ where
     T: std::str::FromStr + PartialOrd + Copy + fmt::Display,
     T::Err: std::error::Error + Send + Sync + 'static,
 {
-    let Some(value) = raw_value else {
-        return Ok(default_value);
-    };
-    let parsed = value
-        .parse::<T>()
-        .with_context(|| format!("invalid {name}: {value:?} must be an integer"))?;
+    let parsed = parse_int(name, raw_value, default_value)?;
     ensure!(
         parsed >= min_value,
         "invalid {name}: must be at least {min_value}"

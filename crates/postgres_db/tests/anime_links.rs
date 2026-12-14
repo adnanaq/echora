@@ -17,12 +17,12 @@ use echora_domain::{EntityType, PageKey, Provider};
 use postgres_db::{
     AnimeCompanyInput, AnimeRelationClaimInput, AnimeRelationInput, AnimeRelationsAndGraphInput,
     AnimeSourceMaterialInput, CHARACTER_HASH_FORMAT, CharacterAppearanceInput, CompanyXrefInput,
-    DeleteAnimeInput, DeleteAnimeOutcome, EPISODE_HASH_FORMAT, EpisodeReference, FetchOutcome,
-    NewAnimeInput, PageMoveInput, PageObservation, PageOwnerRecord, PageResponse, PageSource,
-    SaveCharacterInput, SaveEpisodeInput, SourceMaterialXrefInput, create_anime, delete_anime,
-    delete_episode, find_entities_by_pages, link_anime_source_page, list_character_anime,
-    read_visible_anime, read_visible_episode, record_page_observation, relink_pages, save_anime,
-    save_character, save_episode,
+    DeleteAnimeInput, DeleteAnimeOutcome, EPISODE_HASH_FORMAT, EpisodeListEntry, EpisodeReference,
+    FetchOutcome, NewAnimeInput, PageMoveInput, PageObservation, PageOwnerRecord, PageResponse,
+    PageSource, SaveCharacterInput, SaveEpisodeInput, SourceMaterialXrefInput, create_anime,
+    delete_anime, delete_episode, find_entities_by_pages, link_anime_source_page,
+    list_character_anime, load_anime, read_visible_anime, read_visible_episode,
+    record_page_observation, relink_pages, save_anime, save_character, save_episode,
 };
 use sqlx::PgPool;
 use tokio::sync::Barrier;
@@ -30,8 +30,8 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::support::{
-    build_anime_save, build_mal_page_source, insert_unmerged_anime, insert_unmerged_character,
-    link_character_page,
+    build_anime_save, build_episode_save, build_mal_page_source, insert_unmerged_anime,
+    insert_unmerged_character, link_character_page,
 };
 
 fn build_page_key(provider: Provider, entity_type: EntityType, address: &str) -> PageKey {
@@ -106,6 +106,77 @@ async fn read_anime_version_and_merge_flag(pool: &PgPool, anime_id: Uuid) -> (i6
         .fetch_one(pool)
         .await
         .expect("read anime version and merge flag")
+}
+
+fn build_listed_episode(episode_number: i32, episode_pages: &[PageKey]) -> EpisodeReference {
+    EpisodeReference {
+        episode_id: Uuid::now_v7(),
+        episode_number,
+        title: format!("Episode {episode_number}"),
+        page_sources: episode_pages
+            .iter()
+            .map(|page_key| PageSource {
+                page_key: page_key.clone(),
+                source: None,
+                title: None,
+            })
+            .collect(),
+        list_entries: episode_pages
+            .iter()
+            .map(|page_key| EpisodeListEntry {
+                provider: page_key.provider(),
+                title: None,
+                aired_at: None,
+                duration_seconds: Some(1440),
+                is_filler: None,
+                is_recap: None,
+            })
+            .collect(),
+    }
+}
+
+async fn read_episode_links(pool: &PgPool, episode_id: Uuid) -> (Vec<String>, Vec<String>) {
+    let episode_pages = sqlx::query_scalar(
+        "SELECT provider || ':' || address FROM episode_source WHERE episode_id = $1 ORDER BY 1",
+    )
+    .bind(episode_id)
+    .fetch_all(pool)
+    .await
+    .expect("read episode pages");
+    let entry_providers = sqlx::query_scalar(
+        "SELECT provider FROM episode_list_entry WHERE episode_id = $1 ORDER BY provider",
+    )
+    .bind(episode_id)
+    .fetch_all(pool)
+    .await
+    .expect("read episode list entries");
+    (episode_pages, entry_providers)
+}
+
+async fn read_episode_state(pool: &PgPool, episode_id: Uuid) -> (i64, bool, bool) {
+    sqlx::query_as(
+        "SELECT version, merge_requested_at IS NOT NULL, deleted_at IS NOT NULL
+         FROM episode WHERE id = $1",
+    )
+    .bind(episode_id)
+    .fetch_one(pool)
+    .await
+    .expect("read episode state")
+}
+
+async fn save_work_episodes(
+    pool: &PgPool,
+    anime_id: Uuid,
+    merged_record_hash: &str,
+    episodes: Vec<EpisodeReference>,
+) -> postgres_db::SaveAnimeOutcome {
+    let (version, _) = read_anime_version_and_merge_flag(pool, anime_id).await;
+    save_anime(
+        pool,
+        &build_anime_save(anime_id, version, merged_record_hash, episodes),
+    )
+    .await
+    .expect("save the work's episodes")
 }
 
 async fn read_character_version(pool: &PgPool, character_id: Uuid) -> i64 {
@@ -1057,6 +1128,24 @@ async fn relink_pages_swaps_same_provider_pages_between_works(pool: PgPool) {
     )
     .await
     .expect("create both works");
+    let first_episode_page = build_page_key(Provider::Mal, EntityType::Episode, "1001:1");
+    let second_episode_page = build_page_key(Provider::Mal, EntityType::Episode, "1002:1");
+    let first_episode = build_listed_episode(1, std::slice::from_ref(&first_episode_page));
+    let second_episode = build_listed_episode(1, std::slice::from_ref(&second_episode_page));
+    save_work_episodes(
+        &pool,
+        first_work_id,
+        "first-v1",
+        vec![first_episode.clone()],
+    )
+    .await;
+    save_work_episodes(
+        &pool,
+        second_work_id,
+        "second-v1",
+        vec![second_episode.clone()],
+    )
+    .await;
 
     relink_pages(
         &pool,
@@ -1088,6 +1177,354 @@ async fn relink_pages_swaps_same_provider_pages_between_works(pool: PgPool) {
             .map(|owner| (owner.page_key.address().as_str(), owner.entity_id))
             .collect::<Vec<_>>(),
         vec![("1001", second_work_id), ("1002", first_work_id)]
+    );
+    for episode in [&first_episode, &second_episode] {
+        assert_eq!(
+            read_episode_links(&pool, episode.episode_id).await,
+            (Vec::new(), Vec::new())
+        );
+        assert_eq!(
+            read_episode_state(&pool, episode.episode_id).await,
+            (2, false, false)
+        );
+    }
+
+    save_work_episodes(
+        &pool,
+        first_work_id,
+        "first-v2",
+        vec![EpisodeReference {
+            episode_id: first_episode.episode_id,
+            ..second_episode.clone()
+        }],
+    )
+    .await;
+    save_work_episodes(
+        &pool,
+        second_work_id,
+        "second-v2",
+        vec![EpisodeReference {
+            episode_id: second_episode.episode_id,
+            ..first_episode.clone()
+        }],
+    )
+    .await;
+
+    assert_eq!(
+        read_episode_links(&pool, first_episode.episode_id).await,
+        (vec!["mal:1002:1".to_owned()], vec!["mal".to_owned()])
+    );
+    assert_eq!(
+        read_episode_links(&pool, second_episode.episode_id).await,
+        (vec!["mal:1001:1".to_owned()], vec!["mal".to_owned()])
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn relink_pages_moved_source_page_releases_episodes_and_moving_back_restores_them(
+    pool: PgPool,
+) {
+    let losing_work_id = Uuid::now_v7();
+    let gaining_work_id = Uuid::now_v7();
+    let kitsu_work_page = build_page_key(Provider::Kitsu, EntityType::Anime, "cowboy-bebop");
+    create_anime(
+        &pool,
+        &[
+            NewAnimeInput {
+                anime_id: losing_work_id,
+                source_pages: vec![
+                    build_page_key(Provider::Mal, EntityType::Anime, "1"),
+                    kitsu_work_page.clone(),
+                ],
+                partial_source_pages: Vec::new(),
+            },
+            NewAnimeInput {
+                anime_id: gaining_work_id,
+                source_pages: vec![build_page_key(Provider::AniList, EntityType::Anime, "6")],
+                partial_source_pages: Vec::new(),
+            },
+        ],
+        None,
+    )
+    .await
+    .expect("create both works");
+    let mal_episode_page = build_page_key(Provider::Mal, EntityType::Episode, "1:1");
+    let kitsu_first_page = build_page_key(Provider::Kitsu, EntityType::Episode, "229115");
+    let kitsu_second_page = build_page_key(Provider::Kitsu, EntityType::Episode, "229116");
+    let shared_episode =
+        build_listed_episode(1, &[mal_episode_page.clone(), kitsu_first_page.clone()]);
+    let kitsu_only_episode = build_listed_episode(2, std::slice::from_ref(&kitsu_second_page));
+    save_work_episodes(
+        &pool,
+        losing_work_id,
+        "losing-v1",
+        vec![shared_episode.clone(), kitsu_only_episode.clone()],
+    )
+    .await;
+    let mut kitsu_only_merge = build_episode_save(kitsu_only_episode.episode_id, 2, "Episode 2");
+    kitsu_only_merge.page_sources = kitsu_only_episode.page_sources.clone();
+    save_episode(&pool, &kitsu_only_merge)
+        .await
+        .expect("merge the Kitsu-only episode");
+    let move_to_gaining = PageMoveInput {
+        page_key: kitsu_work_page.clone(),
+        from_anime_id: Some(losing_work_id),
+        to_anime_id: gaining_work_id,
+        is_partial_source: false,
+    };
+
+    relink_pages(&pool, std::slice::from_ref(&move_to_gaining), None)
+        .await
+        .expect("move the Kitsu page");
+
+    assert_eq!(
+        read_episode_links(&pool, shared_episode.episode_id).await,
+        (vec!["mal:1:1".to_owned()], vec!["mal".to_owned()])
+    );
+    assert_eq!(
+        read_episode_state(&pool, shared_episode.episode_id).await,
+        (2, true, false)
+    );
+    assert_eq!(
+        read_episode_links(&pool, kitsu_only_episode.episode_id).await,
+        (Vec::new(), Vec::new())
+    );
+    assert_eq!(
+        read_episode_state(&pool, kitsu_only_episode.episode_id).await,
+        (3, false, false)
+    );
+
+    let retried_ids = relink_pages(&pool, &[move_to_gaining], None)
+        .await
+        .expect("retry the move");
+    assert_eq!(retried_ids, Vec::<Uuid>::new());
+    assert_eq!(
+        read_episode_state(&pool, shared_episode.episode_id).await,
+        (2, true, false)
+    );
+
+    let gaining_episode = build_listed_episode(1, std::slice::from_ref(&kitsu_first_page));
+    save_work_episodes(
+        &pool,
+        gaining_work_id,
+        "gaining-v1",
+        vec![gaining_episode.clone()],
+    )
+    .await;
+    assert_eq!(
+        read_episode_links(&pool, gaining_episode.episode_id).await,
+        (vec!["kitsu:229115".to_owned()], vec!["kitsu".to_owned()])
+    );
+
+    let mal_only_episode = build_listed_episode(1, std::slice::from_ref(&mal_episode_page));
+    save_work_episodes(
+        &pool,
+        losing_work_id,
+        "losing-v2",
+        vec![EpisodeReference {
+            episode_id: shared_episode.episode_id,
+            ..mal_only_episode
+        }],
+    )
+    .await;
+    assert_eq!(
+        read_episode_state(&pool, kitsu_only_episode.episode_id).await,
+        (4, false, true)
+    );
+    assert_eq!(
+        read_episode_state(&pool, shared_episode.episode_id).await,
+        (2, true, false)
+    );
+
+    relink_pages(
+        &pool,
+        &[PageMoveInput {
+            page_key: kitsu_work_page,
+            from_anime_id: Some(gaining_work_id),
+            to_anime_id: losing_work_id,
+            is_partial_source: false,
+        }],
+        None,
+    )
+    .await
+    .expect("move the Kitsu page back");
+    assert_eq!(
+        read_episode_links(&pool, gaining_episode.episode_id).await,
+        (Vec::new(), Vec::new())
+    );
+    let known_episodes = load_anime(&pool, losing_work_id)
+        .await
+        .expect("load the losing work")
+        .known_episodes;
+    assert_eq!(
+        known_episodes
+            .iter()
+            .map(|episode| (episode.episode_id, episode.episode_number))
+            .collect::<Vec<_>>(),
+        vec![
+            (shared_episode.episode_id, 1),
+            (kitsu_only_episode.episode_id, 2)
+        ]
+    );
+
+    let restored_outcome = save_work_episodes(
+        &pool,
+        losing_work_id,
+        "losing-v3",
+        vec![shared_episode.clone(), kitsu_only_episode.clone()],
+    )
+    .await;
+
+    assert_eq!(
+        restored_outcome.created_episode_ids,
+        vec![kitsu_only_episode.episode_id]
+    );
+    assert_eq!(
+        read_episode_links(&pool, shared_episode.episode_id).await,
+        (
+            vec!["kitsu:229115".to_owned(), "mal:1:1".to_owned()],
+            vec!["kitsu".to_owned(), "mal".to_owned()]
+        )
+    );
+    assert_eq!(
+        read_episode_links(&pool, kitsu_only_episode.episode_id).await,
+        (vec!["kitsu:229116".to_owned()], vec!["kitsu".to_owned()])
+    );
+    assert_eq!(
+        read_episode_state(&pool, kitsu_only_episode.episode_id).await,
+        (5, true, false)
+    );
+    let (is_merged, merge_version): (bool, Option<i32>) =
+        sqlx::query_as("SELECT merged_at IS NOT NULL, merge_version FROM episode WHERE id = $1")
+            .bind(kitsu_only_episode.episode_id)
+            .fetch_one(&pool)
+            .await
+            .expect("read the merge state");
+    assert!(!is_merged);
+    assert_eq!(merge_version, None);
+    save_episode(
+        &pool,
+        &SaveEpisodeInput {
+            expected_version: 5,
+            ..kitsu_only_merge
+        },
+    )
+    .await
+    .expect("merge the brought-back episode");
+    assert_eq!(
+        read_outbox_entries(&pool, kitsu_only_episode.episode_id)
+            .await
+            .into_iter()
+            .map(|(subject, version, _)| (subject, version))
+            .collect::<Vec<_>>(),
+        vec![
+            ("episode.created".to_owned(), 2),
+            ("episode.deleted".to_owned(), 4),
+            ("episode.created".to_owned(), 6),
+        ]
+    );
+
+    save_work_episodes(&pool, gaining_work_id, "gaining-v2", Vec::new()).await;
+    assert_eq!(
+        read_episode_state(&pool, gaining_episode.episode_id).await,
+        (3, false, true)
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn relink_pages_partial_move_keeps_episodes_and_demotion_releases_them(pool: PgPool) {
+    let work_id = Uuid::now_v7();
+    let other_work_id = Uuid::now_v7();
+    let kitsu_work_page = build_page_key(Provider::Kitsu, EntityType::Anime, "trigun");
+    let anilist_partial_page = build_page_key(Provider::AniList, EntityType::Anime, "6");
+    create_anime(
+        &pool,
+        &[
+            NewAnimeInput {
+                anime_id: work_id,
+                source_pages: vec![kitsu_work_page.clone()],
+                partial_source_pages: vec![anilist_partial_page.clone()],
+            },
+            NewAnimeInput {
+                anime_id: other_work_id,
+                source_pages: vec![build_page_key(Provider::Mal, EntityType::Anime, "6")],
+                partial_source_pages: Vec::new(),
+            },
+        ],
+        None,
+    )
+    .await
+    .expect("create both works");
+    let kitsu_episode = build_listed_episode(
+        1,
+        &[build_page_key(Provider::Kitsu, EntityType::Episode, "1001")],
+    );
+    let corrected_episode = build_listed_episode(
+        2,
+        &[build_page_key(Provider::Kitsu, EntityType::Episode, "1002")],
+    );
+    save_work_episodes(
+        &pool,
+        work_id,
+        "work-v1",
+        vec![kitsu_episode.clone(), corrected_episode.clone()],
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO episode_field_correction (episode_id, field_name, value_message, value, approved_by)
+         VALUES ($1, 'title', 'google.protobuf.StringValue', '\\x00'::bytea, 'operator')",
+    )
+    .bind(corrected_episode.episode_id)
+    .execute(&pool)
+    .await
+    .expect("insert a correction");
+
+    relink_pages(
+        &pool,
+        &[PageMoveInput {
+            page_key: anilist_partial_page,
+            from_anime_id: Some(work_id),
+            to_anime_id: other_work_id,
+            is_partial_source: true,
+        }],
+        None,
+    )
+    .await
+    .expect("move the partial-source page");
+
+    assert_eq!(
+        read_episode_state(&pool, kitsu_episode.episode_id).await,
+        (1, false, false)
+    );
+    assert_eq!(
+        read_episode_links(&pool, kitsu_episode.episode_id).await,
+        (vec!["kitsu:1001".to_owned()], vec!["kitsu".to_owned()])
+    );
+
+    let demotion = PageMoveInput {
+        page_key: kitsu_work_page,
+        from_anime_id: Some(work_id),
+        to_anime_id: work_id,
+        is_partial_source: true,
+    };
+    relink_pages(&pool, std::slice::from_ref(&demotion), None)
+        .await
+        .expect("demote the Kitsu page to a partial source");
+    relink_pages(&pool, &[demotion], None)
+        .await
+        .expect("retry the demotion");
+
+    assert_eq!(
+        read_episode_links(&pool, kitsu_episode.episode_id).await,
+        (Vec::new(), Vec::new())
+    );
+    assert_eq!(
+        read_episode_state(&pool, kitsu_episode.episode_id).await,
+        (2, false, false)
+    );
+    assert_eq!(
+        read_episode_state(&pool, corrected_episode.episode_id).await,
+        (2, true, false)
     );
 }
 
@@ -1296,7 +1733,16 @@ async fn delete_anime_cleans_links_relations_edges_notifies_dependents_and_suppo
     .await
     .expect("create works");
 
-    let mut removed_save = build_anime_save(removed_work_id, 1, "removed-v1", Vec::new());
+    let removed_episode = build_listed_episode(
+        1,
+        &[build_page_key(Provider::Mal, EntityType::Episode, "1201:1")],
+    );
+    let mut removed_save = build_anime_save(
+        removed_work_id,
+        1,
+        "removed-v1",
+        vec![removed_episode.clone()],
+    );
     removed_save.relations_and_graph = AnimeRelationsAndGraphInput {
         relations: vec![build_anime_relation("SEQUEL", Provider::Mal, "1202")],
         relation_claims: vec![AnimeRelationClaimInput {
@@ -1379,6 +1825,16 @@ async fn delete_anime_cleans_links_relations_edges_notifies_dependents_and_suppo
             has_changed: true,
             version: 3,
         }
+    );
+    assert_eq!(
+        read_episode_state(&pool, removed_episode.episode_id).await,
+        (2, false, true)
+    );
+    assert_eq!(
+        read_episode_links(&pool, removed_episode.episode_id)
+            .await
+            .0,
+        Vec::<String>::new()
     );
 
     // Verify soft-delete fields and hidden visibility.
