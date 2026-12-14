@@ -415,6 +415,27 @@ impl UpdateServiceSettings {
         })
     }
 
+    /// Opens the seed store `SEED_STORE_URL` names, rooted at its path.
+    ///
+    /// `object_store::parse_url` picks the store from the scheme and returns the path inside
+    /// it, and `PrefixStore` roots every key there, so the seed load names files by key only.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the URL when this build cannot open its store, such as an
+    /// `s3://` URL without the `object_store` `aws` feature.
+    pub fn open_seed_store(&self) -> anyhow::Result<Arc<dyn ObjectStore>> {
+        let (seed_store, store_path) =
+            object_store::parse_url(&self.seed_store_url).with_context(|| {
+                format!(
+                    "SEED_STORE_URL {} names a store this build cannot open; file:// needs \
+                     the object_store fs feature and s3:// its aws feature",
+                    self.seed_store_url
+                )
+            })?;
+        Ok(Arc::new(PrefixStore::new(seed_store, store_path)))
+    }
+
     /// Returns the Temporal queue-configuration subset of these settings.
     #[must_use]
     pub fn to_queue_config_settings(&self) -> QueueConfigSettings {
@@ -931,10 +952,7 @@ async fn start_workers(
         catalogue_adapter.clone(),
         TemporalWorkflowStarter::new(client.clone()),
     )
-    .with_seed_load(
-        catalogue_adapter,
-        open_seed_store(&settings.seed_store_url)?,
-    );
+    .with_seed_load(catalogue_adapter, settings.open_seed_store()?);
     let worker_options = build_all_worker_options(settings, &ports)?;
 
     worker_options
@@ -1302,20 +1320,6 @@ fn parse_seed_store_url(raw_value: &str) -> anyhow::Result<Url> {
         )
     })?;
     Ok(seed_store_url)
-}
-
-/// Opens the seed store `seed_store_url` names, rooted at its path.
-///
-/// `object_store::parse_url` picks the store from the scheme and returns the path inside it,
-/// and `PrefixStore` roots every key there, so the seed load names files by key only.
-fn open_seed_store(seed_store_url: &Url) -> anyhow::Result<Arc<dyn ObjectStore>> {
-    let (seed_store, store_path) = object_store::parse_url(seed_store_url).with_context(|| {
-        format!(
-            "SEED_STORE_URL {seed_store_url} names a store this build cannot open; file:// \
-             needs the object_store fs feature and s3:// its aws feature"
-        )
-    })?;
-    Ok(Arc::new(PrefixStore::new(seed_store, store_path)))
 }
 
 /// Parses the integer setting `name`, or returns `default_value` when it is unset.
