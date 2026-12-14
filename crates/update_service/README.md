@@ -51,7 +51,7 @@ The binary refuses to start when a value is not one it accepts, when `WORKER_VER
 
 ## Schedules
 
-At startup the binary creates two schedules when they are missing: `sweep-catalogue`, which starts `SweepCatalogueWorkflow` daily, and `requested-merges`, which starts `RequestedMergesWorkflow` every 15 minutes, both with the `Skip` overlap policy. An existing schedule is left as it is, so an operator's pause or change survives restarts, and a lost Temporal database needs no manual setup.
+At startup the binary creates two schedules when they are missing: `sweep-catalogue`, which starts `SweepCatalogueWorkflow` daily, and `requested-merges`, which starts `RequestedMergesWorkflow` every 15 minutes, both with the `Skip` overlap policy, so a lost Temporal database needs no manual setup. An existing schedule gets this build's action, interval and overlap policy when any differs, so a workflow input stored by an older build is replaced. The update starts from the stored schedule, so an operator's pause and its note survive restarts, and an unchanged schedule is not rewritten.
 
 ## Shutdown
 
@@ -80,7 +80,7 @@ Run `update_service configure-queues` once per deploy (for example as a pre-depl
 ## Layout
 
 - `src/main.rs` sets `MiMalloc` as the allocator, parses the optional `configure-queues` subcommand, starts telemetry, loads the settings, and runs either queue configuration or the worker fleet until `SIGINT` or `SIGTERM`.
-- `src/lib.rs` defines `QueueConfigSettings`, `UpdateServiceSettings`, `ConfiguredProviderQueue`, `configure_provider_queues`, `configure_provider_queues_with_client`, `create_missing_schedules`, `build_runtime_options`, `list_worker_queue_specs`, `build_all_worker_options`, and `run_workers`.
+- `src/lib.rs` defines `QueueConfigSettings`, `UpdateServiceSettings`, `ConfiguredProviderQueue`, `configure_provider_queues`, `configure_provider_queues_with_client`, `create_or_update_schedules`, `build_runtime_options`, `list_worker_queue_specs`, `build_all_worker_options`, and `run_workers`.
 - `src/grpc_clients.rs` defines `GrpcCatalogueAdapter`, `TemporalWorkflowStarter` (with batch target deduplication and `execute_update_with_start_workflow` for `fetch_requested` updates), gzip/64 MiB tonic client builders, and exhaustive gRPC and Temporal client error mapping (`map_workflow_start_error`, `map_workflow_update_with_start_error`) using shared protobuf stubs from `crates/echora_protos`.
 - `tests/support/mod.rs` holds the shared in-process gRPC mock server and workflow-completion helpers.
 - `tests/worker_config.rs` covers settings, worker options, OpenTelemetry runtime options, the startup schedules, and `run_workers` against a local dev server.

@@ -30,12 +30,13 @@ use prost::Message;
 use temporal_workflows::{
     CatalogueDataPort, CharacterFetchTarget, DueCursor, DueEntitiesRequest, DueEntity,
     EntityPageSummary, FetchRequestedUpdate, MergeAttemptOutcome, MergeEntityOutput, PortError,
-    REFRESH_TRIGGER_SEARCH_ATTRIBUTE, RefreshAnimeWorkflow, RefreshCharacterWorkflow,
-    RefreshEntityInput, RefreshEpisodeWorkflow, RefreshOutcome, RefreshPageOutput, RefreshState,
-    RefreshTarget, RefreshTrigger, SECONDS_PER_DAY, StartEntityWorkflowsInput,
-    SynopsisWorkflowInput, UPDATE_SERVICE_TASK_QUEUE, WorkflowStarterPort, WriteSynopsisWorkflow,
-    build_priority, build_refresh_entity_workflow_id, build_running_refreshes_query,
-    build_write_synopsis_workflow_id, encode_workflow_input, merge_priority,
+    REFRESH_TRIGGER_SEARCH_ATTRIBUTE, RecordRefreshInput, RefreshAnimeWorkflow,
+    RefreshCharacterWorkflow, RefreshEntityInput, RefreshEpisodeWorkflow, RefreshOutcome,
+    RefreshPageOutput, RefreshState, RefreshTarget, RefreshTrigger, SECONDS_PER_DAY,
+    StartEntityWorkflowsInput, SynopsisWorkflowInput, UPDATE_SERVICE_TASK_QUEUE,
+    WorkflowStarterPort, WriteSynopsisWorkflow, build_priority, build_refresh_entity_workflow_id,
+    build_running_refreshes_query, build_write_synopsis_workflow_id, encode_workflow_input,
+    merge_priority,
 };
 use temporalio_client::errors::{
     WorkflowStartError, WorkflowUpdateError, WorkflowUpdateWithStartError,
@@ -559,17 +560,20 @@ impl CatalogueDataPort for GrpcCatalogueAdapter {
         &self,
         entity_type: EntityType,
         entity_id: Uuid,
-    ) -> BoxFuture<'_, Result<RefreshState, PortError>> {
+    ) -> BoxFuture<'_, Result<Option<RefreshState>, PortError>> {
         let mut postgres = self.postgres.clone();
         Box::pin(async move {
-            let response = postgres
+            let response = match postgres
                 .load_refresh_state(LoadRefreshStateRequest {
                     entity_type: ProtoEntityType::from(entity_type).into(),
                     entity_id: entity_id.to_string(),
                 })
                 .await
-                .map_err(map_grpc_status)?
-                .into_inner();
+            {
+                Ok(response) => response.into_inner(),
+                Err(status) if status.code() == Code::NotFound => return Ok(None),
+                Err(status) => return Err(map_grpc_status(status)),
+            };
 
             let pages = response
                 .pages
@@ -589,10 +593,12 @@ impl CatalogueDataPort for GrpcCatalogueAdapter {
                 })
                 .collect::<Result<Vec<_>, PortError>>()?;
 
-            Ok(RefreshState {
+            Ok(Some(RefreshState {
                 pages,
                 merge_version: response.merge_version,
-            })
+                version: response.version,
+                is_merge_requested: response.is_merge_requested,
+            }))
         })
     }
 
@@ -686,26 +692,22 @@ impl CatalogueDataPort for GrpcCatalogueAdapter {
         })
     }
 
-    fn record_refresh(
-        &self,
-        entity_type: EntityType,
-        entity_id: Uuid,
-        outcome: RefreshOutcome,
-        refresh_after: Duration,
-    ) -> BoxFuture<'_, Result<(), PortError>> {
+    fn record_refresh(&self, input: RecordRefreshInput) -> BoxFuture<'_, Result<(), PortError>> {
         let mut postgres = self.postgres.clone();
         Box::pin(async move {
-            let proto_outcome = match outcome {
+            let proto_outcome = match input.outcome {
                 RefreshOutcome::Succeeded => ProtoRefreshOutcome::Succeeded,
                 RefreshOutcome::PagesFailed => ProtoRefreshOutcome::PagesFailed,
                 RefreshOutcome::Failed => ProtoRefreshOutcome::Failed,
             };
             postgres
                 .record_refresh(RecordRefreshRequest {
-                    entity_type: ProtoEntityType::from(entity_type).into(),
-                    entity_id: entity_id.to_string(),
+                    entity_type: ProtoEntityType::from(input.entity_type).into(),
+                    entity_id: input.entity_id.to_string(),
                     outcome: proto_outcome.into(),
-                    refresh_after: Some(to_proto_duration(refresh_after)),
+                    refresh_after: Some(to_proto_duration(input.refresh_after)),
+                    loaded_version: input.loaded_version,
+                    has_nothing_to_merge: input.has_nothing_to_merge,
                 })
                 .await
                 .map_err(map_grpc_status)?;
@@ -730,9 +732,12 @@ impl CatalogueDataPort for GrpcCatalogueAdapter {
                 .map(|due_entity| {
                     Ok(DueEntity {
                         entity_id: parse_uuid("ListDueEntities entity_id", &due_entity.entity_id)?,
-                        next_refresh_at_epoch_seconds: due_entity
+                        next_refresh_at: due_entity
                             .next_refresh_at
-                            .map(|timestamp| timestamp.seconds),
+                            .map(|timestamp| {
+                                parse_proto_timestamp("ListDueEntities next_refresh_at", timestamp)
+                            })
+                            .transpose()?,
                     })
                 })
                 .collect()
@@ -765,10 +770,7 @@ fn build_list_due_entities_request(
 ) -> Result<ListDueEntitiesRequest, PortError> {
     Ok(ListDueEntitiesRequest {
         entity_type: ProtoEntityType::from(request.entity_type).into(),
-        due_before: Some(prost_types::Timestamp {
-            seconds: request.due_before_epoch_seconds,
-            nanos: 0,
-        }),
+        due_before: Some(prost_types::Timestamp::from(request.due_before)),
         on_demand_refresh_age_years: to_proto_count(
             "on_demand_refresh_age_years",
             request.on_demand_refresh_age_years,
@@ -782,11 +784,20 @@ fn build_list_due_entities_request(
 /// Converts a [`DueCursor`] into its proto message.
 fn build_proto_due_cursor(cursor: DueCursor) -> ProtoDueCursor {
     ProtoDueCursor {
-        next_refresh_at: cursor
-            .next_refresh_at_epoch_seconds
-            .map(|seconds| prost_types::Timestamp { seconds, nanos: 0 }),
+        next_refresh_at: cursor.next_refresh_at.map(prost_types::Timestamp::from),
         entity_id: cursor.entity_id.to_string(),
     }
+}
+
+/// Converts a proto timestamp named `field_name` into a [`SystemTime`], refusing a malformed one.
+fn parse_proto_timestamp(
+    field_name: &str,
+    timestamp: prost_types::Timestamp,
+) -> Result<SystemTime, PortError> {
+    SystemTime::try_from(timestamp).map_err(|err| {
+        PortError::non_retryable(format!("{field_name} is not a valid timestamp: {err}"))
+            .with_source(err)
+    })
 }
 
 /// Converts a count setting into the proto's `int32`, refusing a value that does not fit.

@@ -63,10 +63,15 @@ use temporal_workflows::{
     build_update_service_worker_options, resolve_provider_worker_policy,
 };
 use temporalio_client::schedules::{
-    CreateScheduleOptions, ScheduleAction, ScheduleError, ScheduleOverlapPolicy, ScheduleSpec,
+    CreateScheduleOptions, ScheduleAction, ScheduleDescriptionAction, ScheduleError,
+    ScheduleOverlapPolicy, ScheduleSpec,
 };
 use temporalio_client::tonic::{Code, Request};
-use temporalio_client::{Client, ClientOptions, ConnectionOptions};
+use temporalio_client::{Client, ClientOptions, ConnectionOptions, NamespacedClient, RpcOptions};
+use temporalio_common::HasWorkflowDefinition;
+use temporalio_common::data_converters::{
+    SerializationContextData, TemporalSerializable, WorkflowSerializationContext,
+};
 use temporalio_common::envconfig::{LoadClientConfigProfileOptions, load_client_config_profile};
 use temporalio_common::protos::temporal::api::enums::v1::{IndexedValueType, TaskQueueType};
 use temporalio_common::protos::temporal::api::operatorservice::v1::{
@@ -880,7 +885,7 @@ async fn start_workers(
 ) -> anyhow::Result<Vec<Worker>> {
     let client = connect_temporal_client(&settings.connection, &settings.namespace).await?;
     register_refresh_trigger_attribute(&client, &settings.namespace).await?;
-    create_missing_schedules(&client).await?;
+    create_or_update_schedules(&client).await?;
 
     let postgres_channel = Endpoint::from_shared(settings.postgres_service_address.to_string())
         .context("invalid POSTGRES_SERVICE_ADDRESS endpoint")?
@@ -971,65 +976,74 @@ async fn register_refresh_trigger_attribute(
     }
 }
 
-/// Creates the daily sweep and 15-minute requested-merge schedules when they are missing.
+/// Creates the daily sweep and 15-minute requested-merge schedules, or brings existing ones up to date.
 ///
 /// Temporal's databases can be lost, so the Update Service recreates its schedules instead of
-/// relying on server setup. A schedule that exists is left as it is, so an operator's change,
-/// such as a pause, survives restarts, and a second replica creating it at the same moment
-/// gets `ALREADY_EXISTS`, which counts as done. Both schedules set the `Skip` overlap policy
-/// explicitly, so a run still going when the next is due is not started twice.
+/// relying on server setup. A schedule that exists gets this build's action, interval and
+/// overlap policy when any differs, so a changed interval or workflow input reaches schedules
+/// created by an older build. Everything else stays: an update starts from the described schedule, so an
+/// operator's pause and its note survive restarts. An unchanged schedule is not rewritten.
+/// A second replica creating a schedule at the same moment gets `ALREADY_EXISTS` and goes on
+/// to the same check. Both schedules set the `Skip` overlap policy explicitly, so a run still
+/// going when the next is due is not started twice.
 ///
 /// # Errors
 ///
-/// Returns an error if Temporal refuses to create a schedule for any other reason.
+/// Returns an error if Temporal refuses to create, describe or update a schedule.
 ///
 /// # Examples
 ///
 /// ```no_run
 /// use temporalio_client::Client;
-/// use update_service::create_missing_schedules;
+/// use update_service::create_or_update_schedules;
 ///
 /// # async fn example(client: &Client) -> anyhow::Result<()> {
-/// create_missing_schedules(client).await?;
+/// create_or_update_schedules(client).await?;
 /// # Ok(())
 /// # }
 /// ```
-pub async fn create_missing_schedules(client: &Client) -> anyhow::Result<()> {
-    create_schedule_when_missing(
+pub async fn create_or_update_schedules(client: &Client) -> anyhow::Result<()> {
+    create_or_update_schedule(
         client,
         SWEEP_CATALOGUE_SCHEDULE_ID,
-        ScheduleAction::start_workflow(
-            SweepCatalogueWorkflow::run,
-            SweepCatalogueInput::default(),
-            UPDATE_SERVICE_TASK_QUEUE,
-            SWEEP_CATALOGUE_SCHEDULE_ID,
-        ),
+        || SweepCatalogueWorkflow::run,
+        SweepCatalogueInput::default(),
         SWEEP_CATALOGUE_INTERVAL,
     )
     .await?;
-    create_schedule_when_missing(
+    create_or_update_schedule(
         client,
         REQUESTED_MERGES_SCHEDULE_ID,
-        ScheduleAction::start_workflow(
-            RequestedMergesWorkflow::run,
-            (),
-            UPDATE_SERVICE_TASK_QUEUE,
-            REQUESTED_MERGES_SCHEDULE_ID,
-        ),
+        || RequestedMergesWorkflow::run,
+        (),
         REQUESTED_MERGES_INTERVAL,
     )
     .await
 }
 
-/// Creates the schedule `schedule_id` running `action` every `interval`, unless it exists.
-async fn create_schedule_when_missing(
+/// Creates the schedule `schedule_id` starting the workflow `build_workflow` returns with `input`
+/// every `interval`, or updates it.
+///
+/// An existing schedule is updated only when its action, spec or overlap policy differs; see
+/// [`create_or_update_schedules`].
+async fn create_or_update_schedule<W>(
     client: &Client,
     schedule_id: &str,
-    action: ScheduleAction,
+    build_workflow: impl Fn() -> W,
+    input: W::Input,
     interval: Duration,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<()>
+where
+    W: HasWorkflowDefinition,
+    W::Input: TemporalSerializable + Clone + Send + Sync + 'static,
+{
     let options = CreateScheduleOptions::builder()
-        .action(action)
+        .action(ScheduleAction::start_workflow(
+            build_workflow(),
+            input.clone(),
+            UPDATE_SERVICE_TASK_QUEUE,
+            schedule_id,
+        ))
         .spec(ScheduleSpec::from_interval(interval))
         .overlap_policy(ScheduleOverlapPolicy::Skip)
         .build();
@@ -1044,12 +1058,111 @@ async fn create_schedule_when_missing(
             );
             Ok(())
         }
-        Err(ScheduleError::Rpc(status)) if status.code() == Code::AlreadyExists => Ok(()),
+        Err(ScheduleError::Rpc(status)) if status.code() == Code::AlreadyExists => {
+            update_schedule_when_changed(client, schedule_id, build_workflow, input, interval).await
+        }
         Err(other) => {
             Err(anyhow::Error::from(other)
                 .context(format!("failed to create schedule {schedule_id}")))
         }
     }
+}
+
+/// Sets the existing schedule `schedule_id` to start the workflow `build_workflow` returns with
+/// `input` every `interval` with the `Skip` policy.
+///
+/// The update starts from the described schedule, so its pause and note stay, and it is sent
+/// only when the action, the spec or the overlap policy differs. The action is replaced when its
+/// workflow, task queue, workflow ID or stored input differs, since a workflow refuses an input
+/// written by an older build.
+async fn update_schedule_when_changed<W>(
+    client: &Client,
+    schedule_id: &str,
+    build_workflow: impl Fn() -> W,
+    input: W::Input,
+    interval: Duration,
+) -> anyhow::Result<()>
+where
+    W: HasWorkflowDefinition,
+    W::Input: TemporalSerializable + Send + Sync + 'static,
+{
+    let handle = client.get_schedule_handle(schedule_id);
+    let description = handle
+        .describe(RpcOptions::default())
+        .await
+        .with_context(|| format!("failed to describe schedule {schedule_id}"))?;
+    let is_action_current = is_schedule_action_current(
+        client,
+        &description.action(),
+        schedule_id,
+        &build_workflow(),
+        &input,
+    )
+    .await?;
+    let stored_schedule = description.raw().schedule.clone();
+    let mut update = description.into_update();
+    update
+        .set_spec(ScheduleSpec::from_interval(interval))
+        .set_overlap_policy(ScheduleOverlapPolicy::Skip);
+    if is_action_current && stored_schedule.as_ref() == Some(update.raw()) {
+        return Ok(());
+    }
+    if !is_action_current {
+        update.set_action(ScheduleAction::start_workflow(
+            build_workflow(),
+            input,
+            UPDATE_SERVICE_TASK_QUEUE,
+            schedule_id,
+        ));
+    }
+    handle
+        .send_update(update, RpcOptions::default())
+        .await
+        .with_context(|| format!("failed to update schedule {schedule_id}"))?;
+    event!(
+        name: "update_service.schedule.updated",
+        Level::INFO,
+        schedule.id = schedule_id,
+        schedule.interval_seconds = interval.as_secs(),
+        "updated schedule {{schedule.id}} to every {{schedule.interval_seconds}} seconds",
+    );
+    Ok(())
+}
+
+/// Returns whether a schedule's stored `action` starts `workflow` with `input` as `schedule_id`.
+///
+/// Compares the stored input payloads with `input` encoded by the client's data converter, as
+/// the schedule stored it. An input that encodes to no payloads, such as `()`, is stored as none.
+///
+/// # Errors
+///
+/// Returns an error if `input` cannot be encoded.
+async fn is_schedule_action_current<W>(
+    client: &Client,
+    action: &ScheduleDescriptionAction,
+    schedule_id: &str,
+    workflow: &W,
+    input: &W::Input,
+) -> anyhow::Result<bool>
+where
+    W: HasWorkflowDefinition,
+    W::Input: TemporalSerializable + 'static,
+{
+    let ScheduleDescriptionAction::StartWorkflow(start_action) = action else {
+        return Ok(false);
+    };
+    let expected_payloads = client
+        .data_converter()
+        .to_payloads(
+            &SerializationContextData::Workflow(WorkflowSerializationContext::new()),
+            input,
+        )
+        .await
+        .with_context(|| format!("failed to encode the input of schedule {schedule_id}"))?;
+    Ok(start_action.workflow_type() == workflow.name()
+        && start_action.task_queue() == UPDATE_SERVICE_TASK_QUEUE
+        && start_action.workflow_id() == schedule_id
+        && start_action.raw_args().unwrap_or_default() == expected_payloads.as_slice())
 }
 
 /// Parses `BUDGETED_PROVIDERS`, a comma-separated list of provider names.
@@ -1078,23 +1191,20 @@ fn parse_budgeted_providers(raw_value: Option<String>) -> anyhow::Result<BTreeSe
 fn load_bulk_refresh_settings(
     lookup: &impl Fn(&str) -> Option<String>,
 ) -> anyhow::Result<BulkRefreshSettings> {
-    let page_size = parse_min_int(
+    let page_size = parse_int(
         "SWEEP_PAGE_SIZE",
         find_non_blank(lookup, "SWEEP_PAGE_SIZE"),
         DEFAULT_SWEEP_PAGE_SIZE,
-        1,
     )?;
-    let on_demand_refresh_age_years = parse_min_int(
+    let on_demand_refresh_age_years = parse_int(
         "ON_DEMAND_REFRESH_AGE_YEARS",
         find_non_blank(lookup, "ON_DEMAND_REFRESH_AGE_YEARS"),
         DEFAULT_ON_DEMAND_REFRESH_AGE_YEARS,
-        0,
     )?;
-    let max_pending_bulk_refreshes = parse_min_int(
+    let max_pending_bulk_refreshes = parse_int(
         "MAX_PENDING_BULK_REFRESHES",
         find_non_blank(lookup, "MAX_PENDING_BULK_REFRESHES"),
         DEFAULT_MAX_PENDING_BULK_REFRESHES,
-        1,
     )?;
     BulkRefreshSettings::new()
         .try_with_page_size(page_size)
@@ -1155,6 +1265,22 @@ fn parse_grpc_endpoint_url(name: &str, raw_value: &str) -> anyhow::Result<Url> {
     Ok(parsed)
 }
 
+/// Parses the integer setting `name`, or returns `default_value` when it is unset.
+///
+/// Settings whose range a typed builder checks use this directly, so each bound is checked
+/// in one place.
+fn parse_int<T>(name: &str, raw_value: Option<String>, default_value: T) -> anyhow::Result<T>
+where
+    T: std::str::FromStr,
+    T::Err: std::error::Error + Send + Sync + 'static,
+{
+    raw_value.map_or(Ok(default_value), |value| {
+        value
+            .parse::<T>()
+            .with_context(|| format!("invalid {name}: {value:?} must be an integer"))
+    })
+}
+
 fn parse_min_int<T>(
     name: &str,
     raw_value: Option<String>,
@@ -1165,12 +1291,7 @@ where
     T: std::str::FromStr + PartialOrd + Copy + fmt::Display,
     T::Err: std::error::Error + Send + Sync + 'static,
 {
-    let Some(value) = raw_value else {
-        return Ok(default_value);
-    };
-    let parsed = value
-        .parse::<T>()
-        .with_context(|| format!("invalid {name}: {value:?} must be an integer"))?;
+    let parsed = parse_int(name, raw_value, default_value)?;
     ensure!(
         parsed >= min_value,
         "invalid {name}: must be at least {min_value}"

@@ -22,11 +22,11 @@ use temporal_workflows::testing::start_local_environment;
 use temporal_workflows::{
     BulkRefreshSettings, CatalogueDataPort, CharacterFetchTarget, DEFAULT_ANIDB_DAILY_BUDGET,
     DueCursor, DueEntitiesRequest, DueEntity, FetchRequestedUpdate, MergeAttemptOutcome,
-    MergeEntityOutput, PortError, RefreshAnimeWorkflow, RefreshCharacterWorkflow,
-    RefreshEpisodeWorkflow, RefreshOutcome, RefreshPageOutput, RefreshSettings, RefreshState,
-    RefreshTarget, RefreshTrigger, StartEntityWorkflowsInput, UpdateServicePorts,
-    UpdateServiceWorkerConfig, WorkerQueueSpec, WorkflowStarterPort, WriteSynopsisWorkflow,
-    build_refresh_anime_workflow_id, build_refresh_character_workflow_id,
+    MergeEntityOutput, PortError, RecordRefreshInput, RefreshAnimeWorkflow,
+    RefreshCharacterWorkflow, RefreshEpisodeWorkflow, RefreshOutcome, RefreshPageOutput,
+    RefreshSettings, RefreshState, RefreshTarget, RefreshTrigger, StartEntityWorkflowsInput,
+    UpdateServicePorts, UpdateServiceWorkerConfig, WorkerQueueSpec, WorkflowStarterPort,
+    WriteSynopsisWorkflow, build_refresh_anime_workflow_id, build_refresh_character_workflow_id,
     build_refresh_episode_workflow_id, build_update_service_worker_options,
     build_write_synopsis_workflow_id,
 };
@@ -151,16 +151,23 @@ async fn grpc_catalogue_adapter_covers_happy_blocked_transient_aborted_and_page_
     let episode_id = Uuid::now_v7();
     let character_id = Uuid::now_v7();
 
+    state.lock().expect("lock").is_merge_requested = true;
     for (entity_type, entity_id) in [
         (EntityType::Anime, anime_id),
         (EntityType::Episode, episode_id),
         (EntityType::Character, character_id),
     ] {
-        let listed = adapter.load_refresh_state(entity_type, entity_id).await?;
+        let listed = adapter
+            .load_refresh_state(entity_type, entity_id)
+            .await?
+            .context("the mock entity exists")?;
         assert_eq!(listed.pages.len(), 3);
         assert_eq!(listed.merge_version, Some(3));
+        assert_eq!(listed.version, 1);
+        assert!(listed.is_merge_requested);
     }
     assert!(format!("{adapter:?}").contains("GrpcCatalogueAdapter"));
+    state.lock().expect("lock").is_merge_requested = false;
 
     state.lock().expect("lock").invalid_page_provider = true;
     let invalid_err = adapter
@@ -313,28 +320,38 @@ async fn grpc_catalogue_adapter_covers_happy_blocked_transient_aborted_and_page_
     }
     state.lock().expect("lock").fail_save_invalid = false;
 
-    for (entity_type, entity_id, outcome, refresh_after) in [
+    for (entity_type, entity_id, outcome, refresh_after, loaded_version) in [
         (
             EntityType::Anime,
             anime_id,
             RefreshOutcome::Succeeded,
             Duration::from_hours(168),
+            Some(5),
         ),
         (
             EntityType::Episode,
             episode_id,
             RefreshOutcome::PagesFailed,
             Duration::from_secs(7_200),
+            None,
         ),
         (
             EntityType::Character,
             character_id,
             RefreshOutcome::Failed,
             Duration::ZERO,
+            None,
         ),
     ] {
         adapter
-            .record_refresh(entity_type, entity_id, outcome, refresh_after)
+            .record_refresh(RecordRefreshInput {
+                entity_type,
+                entity_id,
+                outcome,
+                refresh_after,
+                loaded_version,
+                has_nothing_to_merge: loaded_version.is_some(),
+            })
             .await?;
     }
     {
@@ -344,11 +361,18 @@ async fn grpc_catalogue_adapter_covers_happy_blocked_transient_aborted_and_page_
             guard.recorded_refresh_after_seconds,
             vec![604_800, 7_200, 0]
         );
+        assert_eq!(
+            guard.recorded_refresh_versions,
+            vec![(Some(5), true), (None, false), (None, false)]
+        );
     }
 
     let cursor_entity_id = Uuid::now_v7();
     let due_now_id = Uuid::now_v7();
     let due_later_id = Uuid::now_v7();
+    let due_later_at = SystemTime::UNIX_EPOCH + Duration::new(1_700_000_100, 387_537_000);
+    let cursor_at = SystemTime::UNIX_EPOCH + Duration::new(1_700_000_000, 706_914_000);
+    let due_before = SystemTime::UNIX_EPOCH + Duration::new(1_700_000_500, 123_456_000);
     state.lock().expect("lock").due_entities = vec![
         ProtoDueEntity {
             entity_id: due_now_id.to_string(),
@@ -356,20 +380,17 @@ async fn grpc_catalogue_adapter_covers_happy_blocked_transient_aborted_and_page_
         },
         ProtoDueEntity {
             entity_id: due_later_id.to_string(),
-            next_refresh_at: Some(prost_types::Timestamp {
-                seconds: 1_700_000_100,
-                nanos: 0,
-            }),
+            next_refresh_at: Some(prost_types::Timestamp::from(due_later_at)),
         },
     ];
     let due_entities = adapter
         .list_due_entities(DueEntitiesRequest {
             entity_type: EntityType::Episode,
-            due_before_epoch_seconds: 1_700_000_500,
+            due_before,
             on_demand_refresh_age_years: 30,
             page_size: 2,
             previous_page_cursor: Some(DueCursor {
-                next_refresh_at_epoch_seconds: Some(1_700_000_000),
+                next_refresh_at: Some(cursor_at),
                 entity_id: cursor_entity_id,
             }),
             merge_version: 4,
@@ -380,11 +401,11 @@ async fn grpc_catalogue_adapter_covers_happy_blocked_transient_aborted_and_page_
         vec![
             DueEntity {
                 entity_id: due_now_id,
-                next_refresh_at_epoch_seconds: None,
+                next_refresh_at: None,
             },
             DueEntity {
                 entity_id: due_later_id,
-                next_refresh_at_epoch_seconds: Some(1_700_000_100),
+                next_refresh_at: Some(due_later_at),
             },
         ]
     );
@@ -393,8 +414,8 @@ async fn grpc_catalogue_adapter_covers_happy_blocked_transient_aborted_and_page_
         let due_request = guard.due_requests.last().expect("due request sent");
         assert_eq!(due_request.entity_type, i32::from(ProtoEntityType::Episode));
         assert_eq!(
-            due_request.due_before.map(|timestamp| timestamp.seconds),
-            Some(1_700_000_500)
+            due_request.due_before,
+            Some(prost_types::Timestamp::from(due_before))
         );
         assert_eq!(due_request.on_demand_refresh_age_years, 30);
         assert_eq!(due_request.page_size, 2);
@@ -405,16 +426,14 @@ async fn grpc_catalogue_adapter_covers_happy_blocked_transient_aborted_and_page_
             .expect("cursor sent");
         assert_eq!(sent_cursor.entity_id, cursor_entity_id.to_string());
         assert_eq!(
-            sent_cursor
-                .next_refresh_at
-                .map(|timestamp| timestamp.seconds),
-            Some(1_700_000_000)
+            sent_cursor.next_refresh_at,
+            Some(prost_types::Timestamp::from(cursor_at))
         );
     }
     let first_page = adapter
         .list_due_entities(DueEntitiesRequest {
             entity_type: EntityType::Anime,
-            due_before_epoch_seconds: 1_700_000_500,
+            due_before,
             on_demand_refresh_age_years: 0,
             page_size: 1_000,
             previous_page_cursor: None,
@@ -433,7 +452,7 @@ async fn grpc_catalogue_adapter_covers_happy_blocked_transient_aborted_and_page_
     let oversized_page_err = adapter
         .list_due_entities(DueEntitiesRequest {
             entity_type: EntityType::Anime,
-            due_before_epoch_seconds: 0,
+            due_before: SystemTime::UNIX_EPOCH,
             on_demand_refresh_age_years: 0,
             page_size: u32::MAX,
             previous_page_cursor: None,
@@ -449,7 +468,7 @@ async fn grpc_catalogue_adapter_covers_happy_blocked_transient_aborted_and_page_
     let malformed_due_err = adapter
         .list_due_entities(DueEntitiesRequest {
             entity_type: EntityType::Anime,
-            due_before_epoch_seconds: 0,
+            due_before: SystemTime::UNIX_EPOCH,
             on_demand_refresh_age_years: 0,
             page_size: 1,
             previous_page_cursor: None,
@@ -458,6 +477,25 @@ async fn grpc_catalogue_adapter_covers_happy_blocked_transient_aborted_and_page_
         .await
         .expect_err("a malformed entity ID must fail non-retryably");
     assert!(malformed_due_err.is_non_retryable());
+    state.lock().expect("lock").due_entities = vec![ProtoDueEntity {
+        entity_id: due_now_id.to_string(),
+        next_refresh_at: Some(prost_types::Timestamp {
+            seconds: i64::MIN,
+            nanos: 0,
+        }),
+    }];
+    let malformed_time_err = adapter
+        .list_due_entities(DueEntitiesRequest {
+            entity_type: EntityType::Anime,
+            due_before: SystemTime::UNIX_EPOCH,
+            on_demand_refresh_age_years: 0,
+            page_size: 1,
+            previous_page_cursor: None,
+            merge_version: 1,
+        })
+        .await
+        .expect_err("a time outside the system range must fail non-retryably");
+    assert!(malformed_time_err.is_non_retryable());
 
     let requested_merge_id = Uuid::now_v7();
     state.lock().expect("lock").requested_merge_ids = vec![requested_merge_id.to_string()];
@@ -511,12 +549,26 @@ async fn grpc_catalogue_adapter_covers_happy_blocked_transient_aborted_and_page_
     }
     state.lock().expect("lock").fail_enrichment_invalid = false;
 
+    state
+        .lock()
+        .expect("lock")
+        .fail_load_refresh_state_unavailable = true;
+    let unavailable_err = adapter
+        .load_refresh_state(EntityType::Anime, anime_id)
+        .await
+        .expect_err("an unavailable service must fail the load");
+    assert!(unavailable_err.is_retryable());
+    state
+        .lock()
+        .expect("lock")
+        .fail_load_refresh_state_unavailable = false;
+
     state.lock().expect("lock").fail_postgres_not_found = true;
-    assert!(
+    assert_eq!(
         adapter
             .load_refresh_state(EntityType::Anime, anime_id)
-            .await
-            .is_err()
+            .await?,
+        None
     );
     assert!(
         adapter
@@ -538,19 +590,21 @@ async fn grpc_catalogue_adapter_covers_happy_blocked_transient_aborted_and_page_
     }
     assert!(
         adapter
-            .record_refresh(
-                EntityType::Anime,
-                anime_id,
-                RefreshOutcome::Succeeded,
-                Duration::from_secs(60)
-            )
+            .record_refresh(RecordRefreshInput {
+                entity_type: EntityType::Anime,
+                entity_id: anime_id,
+                outcome: RefreshOutcome::Succeeded,
+                refresh_after: Duration::from_secs(60),
+                loaded_version: None,
+                has_nothing_to_merge: false,
+            })
             .await
             .is_err()
     );
     let refused_due_err = adapter
         .list_due_entities(DueEntitiesRequest {
             entity_type: EntityType::Anime,
-            due_before_epoch_seconds: 0,
+            due_before: SystemTime::UNIX_EPOCH,
             on_demand_refresh_age_years: 0,
             page_size: 1,
             previous_page_cursor: None,
@@ -655,14 +709,16 @@ impl CatalogueDataPort for HoldingCataloguePort {
         &self,
         _entity_type: EntityType,
         _entity_id: Uuid,
-    ) -> BoxFuture<'_, Result<RefreshState, PortError>> {
+    ) -> BoxFuture<'_, Result<Option<RefreshState>, PortError>> {
         let release = self.release.clone();
         Box::pin(async move {
             release.notified().await;
-            Ok(RefreshState {
+            Ok(Some(RefreshState {
                 pages: Vec::new(),
                 merge_version: Some(1),
-            })
+                version: 1,
+                is_merge_requested: false,
+            }))
         })
     }
 
@@ -698,13 +754,7 @@ impl CatalogueDataPort for HoldingCataloguePort {
         Box::pin(async { Ok(MergeAttemptOutcome::Saved(MergeEntityOutput::default())) })
     }
 
-    fn record_refresh(
-        &self,
-        _entity_type: EntityType,
-        _entity_id: Uuid,
-        _outcome: RefreshOutcome,
-        _refresh_after: Duration,
-    ) -> BoxFuture<'_, Result<(), PortError>> {
+    fn record_refresh(&self, _input: RecordRefreshInput) -> BoxFuture<'_, Result<(), PortError>> {
         Box::pin(async { Ok(()) })
     }
 

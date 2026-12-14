@@ -22,11 +22,14 @@ use temporal_workflows::{
     BulkRefreshSettings, DEFAULT_ANIDB_DAILY_BUDGET, DEFAULT_TEMPORAL_NAMESPACE,
     PAGE_FETCH_PROVIDERS, REFRESH_TRIGGER_SEARCH_ATTRIBUTE, REQUESTED_MERGES_INTERVAL,
     REQUESTED_MERGES_SCHEDULE_ID, SWEEP_CATALOGUE_INTERVAL, SWEEP_CATALOGUE_SCHEDULE_ID,
-    UPDATE_SERVICE_TASK_QUEUE, UpdateServicePorts, WorkerQueueSpec, has_page_fetcher,
-    resolve_provider_worker_policy,
+    SweepCatalogueInput, SweepCatalogueWorkflow, UPDATE_SERVICE_TASK_QUEUE, UpdateServicePorts,
+    WorkerQueueSpec, has_page_fetcher, resolve_provider_worker_policy,
 };
 use temporalio_client::RpcOptions;
-use temporalio_client::schedules::{PauseScheduleOptions, ScheduleDescriptionAction};
+use temporalio_client::schedules::{
+    PauseScheduleOptions, ScheduleAction, ScheduleDescriptionAction, ScheduleOverlapPolicy,
+    ScheduleSpec,
+};
 use temporalio_client::tonic::Request;
 use temporalio_client::{Client, ClientOptions};
 use temporalio_common::protos::temporal::api::enums::v1::{IndexedValueType, TaskQueueType};
@@ -39,7 +42,7 @@ use temporalio_common::worker::VersioningBehavior;
 use temporalio_sdk::testing::{LocalServer, LocalWorkflowEnvironmentOptions, WorkflowEnvironment};
 use update_service::{
     QueueConfigSettings, UpdateServiceSettings, build_all_worker_options, build_runtime_options,
-    configure_provider_queues, configure_provider_queues_with_client, create_missing_schedules,
+    configure_provider_queues, configure_provider_queues_with_client, create_or_update_schedules,
     list_worker_queue_specs, run_workers,
 };
 use uuid::Uuid;
@@ -279,7 +282,7 @@ fn settings_from_vars_invalid_budget_and_sweep_values_fail() {
         (
             "SWEEP_PAGE_SIZE",
             "0",
-            "invalid SWEEP_PAGE_SIZE: must be at least 1",
+            "invalid sweep settings: page_size must be between 1 and 1000, got 0",
         ),
         (
             "SWEEP_PAGE_SIZE",
@@ -300,7 +303,7 @@ fn settings_from_vars_invalid_budget_and_sweep_values_fail() {
         (
             "MAX_PENDING_BULK_REFRESHES",
             "0",
-            "invalid MAX_PENDING_BULK_REFRESHES: must be at least 1",
+            "invalid sweep settings: max_pending_bulk_refreshes must be >= 1, got 0",
         ),
     ] {
         let error_message = load_settings_error(&[(setting_name, raw_value)]);
@@ -672,10 +675,15 @@ async fn run_workers_running_workers_complete_workflow_then_stop_cleanly() -> an
 }
 
 #[tokio::test]
-async fn create_missing_schedules_creates_daily_sweep_and_merge_pass_once() -> anyhow::Result<()> {
+#[expect(
+    clippy::too_many_lines,
+    reason = "one Temporal server checks creation, update, no rewrite and a refused create"
+)]
+async fn create_or_update_schedules_creates_then_updates_interval_keeping_pause()
+-> anyhow::Result<()> {
     let environment = start_local_environment(None).await?;
     let client = environment.client().clone();
-    create_missing_schedules(&client).await?;
+    create_or_update_schedules(&client).await?;
 
     for (schedule_id, workflow_type, interval) in [
         (
@@ -727,13 +735,95 @@ async fn create_missing_schedules_creates_daily_sweep_and_merge_pass_once() -> a
     sweep_schedule
         .pause(Some("operator pause"), PauseScheduleOptions::default())
         .await?;
-    create_missing_schedules(&client).await?;
+    sweep_schedule
+        .update(
+            |update| {
+                update
+                    .set_spec(ScheduleSpec::from_interval(Duration::from_hours(168)))
+                    .set_overlap_policy(ScheduleOverlapPolicy::AllowAll)
+                    .set_action(ScheduleAction::start_workflow(
+                        SweepCatalogueWorkflow::run,
+                        SweepCatalogueInput {
+                            refreshes_started: 7,
+                            ..SweepCatalogueInput::default()
+                        },
+                        UPDATE_SERVICE_TASK_QUEUE,
+                        SWEEP_CATALOGUE_SCHEDULE_ID,
+                    ));
+            },
+            RpcOptions::default(),
+        )
+        .await?;
+    create_or_update_schedules(&client).await?;
+    let updated_sweep = sweep_schedule.describe(RpcOptions::default()).await?;
+    ensure!(
+        updated_sweep.paused(),
+        "an update must keep the operator's pause"
+    );
+    ensure!(updated_sweep.note() == Some("operator pause"));
+    let ScheduleDescriptionAction::StartWorkflow(updated_action) = updated_sweep.action() else {
+        anyhow::bail!("the sweep schedule must start a workflow");
+    };
+    ensure!(
+        updated_action.args::<SweepCatalogueInput>().await? == Some(SweepCatalogueInput::default()),
+        "an update must replace an outdated workflow input"
+    );
+    let updated_schedule = updated_sweep
+        .raw()
+        .schedule
+        .as_ref()
+        .context("described schedule has a definition")?;
+    ensure!(
+        updated_schedule
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.interval.first())
+            .and_then(|interval_spec| interval_spec.interval)
+            .map(|interval_duration| interval_duration.seconds)
+            == Some(86_400)
+    );
+    ensure!(
+        updated_schedule
+            .policies
+            .as_ref()
+            .is_some_and(|policies| policies.overlap_policy == 1)
+    );
+
+    let merge_pass_schedule = client.get_schedule_handle(REQUESTED_MERGES_SCHEDULE_ID);
+    let sweep_update_time = updated_sweep.update_time();
+    let merge_pass_update_time = merge_pass_schedule
+        .describe(RpcOptions::default())
+        .await?
+        .update_time();
+    create_or_update_schedules(&client).await?;
     ensure!(
         sweep_schedule
             .describe(RpcOptions::default())
             .await?
-            .paused(),
-        "an existing schedule must be left as the operator set it"
+            .update_time()
+            == sweep_update_time,
+        "an unchanged sweep schedule must not be rewritten"
+    );
+    ensure!(
+        merge_pass_schedule
+            .describe(RpcOptions::default())
+            .await?
+            .update_time()
+            == merge_pass_update_time,
+        "an unchanged merge pass schedule must not be rewritten"
+    );
+
+    let missing_namespace_client = Client::new(
+        client.connection().clone(),
+        ClientOptions::new("missing-namespace").build(),
+    )?;
+    let create_error = create_or_update_schedules(&missing_namespace_client)
+        .await
+        .expect_err("a missing namespace must refuse the schedule");
+    let create_message = format!("{create_error:#}");
+    ensure!(
+        create_message.contains("failed to create schedule sweep-catalogue"),
+        "{create_message}"
     );
 
     environment.shutdown().await?;

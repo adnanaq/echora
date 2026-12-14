@@ -83,6 +83,9 @@ pub struct MockCatalogueState {
     pub stored_pages: Vec<StoredPage>,
     pub recorded: Vec<(i32, String, i32)>,
     pub recorded_refresh_after_seconds: Vec<i64>,
+    pub recorded_refresh_versions: Vec<(Option<i64>, bool)>,
+    pub is_merge_requested: bool,
+    pub fail_load_refresh_state_unavailable: bool,
     pub due_entities: Vec<DueEntity>,
     pub due_requests: Vec<ListDueEntitiesRequest>,
     pub requested_merge_ids: Vec<String>,
@@ -118,6 +121,9 @@ impl Default for MockCatalogueState {
             stored_pages: Vec::new(),
             recorded: Vec::new(),
             recorded_refresh_after_seconds: Vec::new(),
+            recorded_refresh_versions: Vec::new(),
+            is_merge_requested: false,
+            fail_load_refresh_state_unavailable: false,
             due_entities: Vec::new(),
             due_requests: Vec::new(),
             requested_merge_ids: Vec::new(),
@@ -139,6 +145,14 @@ impl PostgresService for ConfigurableCatalogueMock {
         &self,
         _request: Request<LoadRefreshStateRequest>,
     ) -> Result<Response<LoadRefreshStateResponse>, Status> {
+        if self
+            .state
+            .lock()
+            .expect("lock")
+            .fail_load_refresh_state_unavailable
+        {
+            return Err(Status::unavailable("postgres restarting"));
+        }
         let (
             fail_not_found,
             invalid_provider,
@@ -146,6 +160,7 @@ impl PostgresService for ConfigurableCatalogueMock {
             missing_key,
             mut pages,
             merge_version,
+            is_merge_requested,
         ) = {
             let guard = self.state.lock().expect("lock");
             (
@@ -155,6 +170,7 @@ impl PostgresService for ConfigurableCatalogueMock {
                 guard.missing_page_key,
                 guard.pages.clone(),
                 guard.merge_version,
+                guard.is_merge_requested,
             )
         };
         if fail_not_found {
@@ -178,6 +194,8 @@ impl PostgresService for ConfigurableCatalogueMock {
         Ok(Response::new(LoadRefreshStateResponse {
             pages,
             merge_version,
+            version: 1,
+            is_merge_requested,
         }))
     }
 
@@ -277,6 +295,9 @@ impl PostgresService for ConfigurableCatalogueMock {
             req.refresh_after
                 .map_or(-1, |refresh_after| refresh_after.seconds),
         );
+        guard
+            .recorded_refresh_versions
+            .push((req.loaded_version, req.has_nothing_to_merge));
         guard
             .recorded
             .push((req.entity_type, req.entity_id, req.outcome));
@@ -699,6 +720,6 @@ pub async fn complete_refresh_workflow(
     .await
     .context("workers never completed RefreshAnimeWorkflow")??;
     ensure!(outcome.anime_id == anime_id);
-    ensure!(outcome.final_outcome == RefreshOutcome::Succeeded);
+    ensure!(outcome.final_outcome == Some(RefreshOutcome::Succeeded));
     Ok(())
 }
