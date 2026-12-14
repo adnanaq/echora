@@ -1268,6 +1268,50 @@ mod tests {
     }
 
     #[test]
+    fn build_seed_load_plan_ties_go_to_smallest_line_key_then_smaller_work_id() {
+        let tied_work = build_work_id(5);
+        let line_tie_plan = build_seed_load_plan(
+            &[
+                build_seed_line(&["kitsu:anime:8", "anilist:anime:20"], &[]),
+                build_seed_line(&["mal:anime:9", "anidb:anime:20"], &[]),
+            ],
+            &[
+                build_page_owner("kitsu:anime:8", tied_work, false),
+                build_page_owner("mal:anime:9", tied_work, false),
+            ],
+            build_numbered_ids(),
+        );
+        assert!(line_tie_plan.contains(&SeedLoadPlanItem::Create(NewAnime {
+            anime_id: build_work_id(1_001),
+            source_pages: vec![parse_page_key("anilist:anime:20")],
+            partial_source_pages: Vec::new(),
+        })));
+
+        let smaller_work = build_work_id(1);
+        let larger_work = build_work_id(2);
+        let work_tie_plan = build_seed_load_plan(
+            &[build_seed_line(&["mal:anime:30", "kitsu:anime:30"], &[])],
+            &[
+                build_page_owner("mal:anime:30", larger_work, false),
+                build_page_owner("kitsu:anime:30", smaller_work, false),
+            ],
+            build_numbered_ids(),
+        );
+        assert_eq!(
+            work_tie_plan[0],
+            SeedLoadPlanItem::Relink {
+                page_moves: vec![build_page_move(
+                    "mal:anime:30",
+                    Some(larger_work),
+                    smaller_work,
+                    false
+                )],
+                page_renames: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
     fn build_seed_load_plan_swapped_pages_share_one_relink_request() {
         let first_work = build_work_id(1);
         let second_work = build_work_id(2);

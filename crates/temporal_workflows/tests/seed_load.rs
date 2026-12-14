@@ -1090,3 +1090,54 @@ async fn load_seed_release_workflow_continues_as_new_when_suggested_during_capac
     assert_eq!(state.started_batches.len(), 1);
     Ok(())
 }
+
+#[tokio::test]
+async fn plan_seed_load_unreadable_seed_and_unwritable_plan_fail_retryably() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let seed_folder = std::env::temp_dir().join(format!("echora-seed-load-{}", Uuid::now_v7()));
+    std::fs::create_dir_all(&seed_folder).expect("create seed folder");
+    let seed_text = build_seed_line_text(&["mal:anime:1"], &[]);
+    let seed_path = seed_folder.join("cleaned_seed.jsonl");
+    std::fs::write(&seed_path, &seed_text).expect("write seed");
+    let seed_store: Arc<dyn ObjectStore> = Arc::new(
+        object_store::local::LocalFileSystem::new_with_prefix(&seed_folder).expect("folder store"),
+    );
+    let catalogue = FakeCatalogue::default();
+    let env = ActivityEnvironment::builder()
+        .register_activities(UpdateServiceActivities::new(
+            UpdateServicePorts::new(catalogue.clone(), catalogue.clone())
+                .with_seed_load(catalogue.clone(), seed_store),
+        ))
+        .build();
+    let plan_input = PlanSeedLoadInput {
+        seed_key: "cleaned_seed.jsonl".to_owned(),
+        seed_sha256: compute_sha256_hex(seed_text.as_bytes()),
+    };
+
+    std::fs::set_permissions(&seed_path, std::fs::Permissions::from_mode(0o000))
+        .expect("make seed unreadable");
+    let unreadable_error = env
+        .run(UpdateServiceActivities::plan_seed_load, plan_input.clone())
+        .await
+        .expect_err("unreadable seed fails");
+    let unreadable_text = read_failure_text(&unreadable_error);
+    assert!(unreadable_text.contains("kind: Retryable"));
+    assert!(unreadable_text.contains("the seed store cannot read cleaned_seed.jsonl"));
+    assert!(unreadable_text.contains("Permission denied"));
+
+    std::fs::set_permissions(&seed_path, std::fs::Permissions::from_mode(0o644))
+        .expect("make seed readable");
+    std::fs::set_permissions(&seed_folder, std::fs::Permissions::from_mode(0o555))
+        .expect("make folder read-only");
+    let unwritable_error = env
+        .run(UpdateServiceActivities::plan_seed_load, plan_input)
+        .await
+        .expect_err("unwritable plan fails");
+    let unwritable_text = read_failure_text(&unwritable_error);
+    assert!(unwritable_text.contains("kind: Retryable"));
+    assert!(unwritable_text.contains("the seed store cannot write seed_load_plan.jsonl"));
+    std::fs::set_permissions(&seed_folder, std::fs::Permissions::from_mode(0o755))
+        .expect("restore folder");
+    std::fs::remove_dir_all(&seed_folder).expect("remove seed folder");
+}
