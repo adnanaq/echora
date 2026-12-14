@@ -612,12 +612,12 @@ message ListDueEntitiesRequest {  // ~~(ECHO-108)~~ ~~(ECHO-176)~~
   int32 on_demand_refresh_age_years = 3;         // ON_DEMAND_REFRESH_AGE_YEARS: entities first aired longer ago refresh only when opened; 0 to 1000
   int32 page_size = 4;                           // 1 to 1000
   optional DueCursor previous_page_cursor = 5;   // the previous page's last row; unset on the first page
-  int32 merge_version = 6;                       // the current merge code; entities merged by older code are due whatever their age
+  int32 merge_version = 6;                       // the current merge code; entities merged by older code are due whatever their age, once per sweep
 }
 
 // The last row of a due page: where the next page starts in (next_refresh_at, id) order.
-message DueCursor {  // ~~(ECHO-176)~~
-  optional google.protobuf.Timestamp next_refresh_at = 1;  // unset when that row was due now
+message DueCursor {  // ~~(ECHO-176)~~ (~~ECHO-117~~)
+  optional google.protobuf.Timestamp next_refresh_at = 1;  // unset when that row was due now; sent back to the microsecond, as returned
   string entity_id = 2;                                    // required, so a time is never sent without its row
 }
 
@@ -650,9 +650,11 @@ message LoadRefreshStateRequest {  // (ECHO-108) ~~(ECHO-176)~~
   string entity_id = 2;
 }
 
-message LoadRefreshStateResponse {  // (~~ECHO-108~~, ~~ECHO-111~~, ~~ECHO-176~~)
+message LoadRefreshStateResponse {  // (~~ECHO-108~~, ~~ECHO-111~~, ~~ECHO-176~~, ~~ECHO-117~~)
   repeated EntityPage pages = 1;             // malformed stored page keys are skipped and logged rather than blocking the entity
   optional int32 merge_version = 2;          // entity's stored merge_version; unset before first merge
+  int64 version = 3;                         // raised by every write that requests a merge
+  bool is_merge_requested = 4;               // the database holds a merge request the refresh serves by merging
 }
 
 message EntityPage {  // (ECHO-108)
@@ -669,6 +671,8 @@ message RecordRefreshRequest {  // (ECHO-108)
   string entity_id = 2;
   RefreshOutcome outcome = 3;
   google.protobuf.Duration refresh_after = 4;  // REFRESH_AFTER_DAYS, from the Update Service's settings
+  optional int64 loaded_version = 5;         // the version LoadRefreshState returned, stored as refreshed_version; unset when the refresh failed before loading, and the current version is stored (~~ECHO-117~~)
+  bool has_nothing_to_merge = 6;             // every fetched page stored but nothing could merge; clears a merge request still at loaded_version (~~ECHO-117~~)
 }
 
 enum RefreshOutcome {  // (ECHO-108)
@@ -964,13 +968,15 @@ message DuePage {  // (ECHO-108)
   - The `Get*` and listing methods skip such works. (ECHO-108)
   - ~~The save that first sets `merged_at` writes `anime.created`. (ECHO-98)~~
 - **`LoadRefreshState` and `RecordRefresh`** load where a refresh starts (the entity's pages with their fetch state, and its merge version) and record where it ended, including a refresh that changed nothing, one that left pages failed, and one that failed. (ECHO-108)
+  - ~~`LoadRefreshState` also returns the entity's `version` and whether it holds a merge request, which the refresh serves by merging. The refresh passes the version back as `loaded_version`, which `RecordRefresh` stores as `refreshed_version`, and with `has_nothing_to_merge` it clears `merge_requested_at` if the entity is still at that version.~~ (~~ECHO-117~~)
+  - ~~`NOT_FOUND` from `LoadRefreshState` ends the refresh without recording anything, since the sweep and the requested-merge pass list entities before their refreshes load them.~~ (~~ECHO-117~~)
 - **Message size.** Every method that carries page bodies (`StorePage`, `LoadAnime`, `MergeAnime`, `MergeEpisode`, `MergeCharacter` and their loads) runs with a 64 MB limit, set on every server and every client: `max_decoding_message_size` and `max_encoding_message_size` in `tonic`, whose decoding limit defaults to 4 MB on both ends, and `grpc.max_receive_message_length` and `grpc.max_send_message_length` in `grpcio`. Messages are gzip-compressed.
   - ~~The PostgreSQL Service sets the limit and compression on its server. It returns `RESOURCE_EXHAUSTED` only for a message over the limit, never for a passing condition, so it is not retried. (ECHO-97)~~
   - The Enrichment Service sets them on its server, and returns a provider's throttling as `UNAVAILABLE`. (ECHO-99)
   - ~~The Update Service sets them on its clients. (ECHO-111)~~
 - ~~**`DeleteAnime`** soft-deletes the work and every undeleted child episode (clearing their `episode_source` and `graph_edge` rows and writing `episode.deleted` events), removes the work's page links, its own relations and every `graph_edge` row from or to it, all in one transaction. Relations other works assert towards it keep their target page and need no change, since the target is found by the page's current owner. (ECHO-133) A work merged into another keeps `merged_into_anime_id`, so its old links can redirect. An exact retry of an already-applied delete (same `merged_into_anime_id` and `stored_version == expected_version + 1`) returns `has_changed = false` without writing a second event. See [[Database Schema#4. Writes and Deletes|Database Schema]]. (ECHO-107)~~
 - **A page view writes nothing.** The backend decides from `next_refresh_at` in the `Get*` response whether an opened entity is due, so a view costs one read, and a cached one none. (ECHO-108)
-- **`ListRequestedMerges`** returns the entities whose `merge_requested_at` is set, through a partial index. The sweep starts their refreshes before paging the due queries. (ECHO-108)
+- **`ListRequestedMerges`** returns the entities whose `merge_requested_at` is set, through a partial index. The sweep starts their refreshes before paging the due queries. (ECHO-108) ~~An entity whose last refresh loaded its current version (`version = refreshed_version`) waits until its `next_refresh_at`.~~ (~~ECHO-117~~)
 - **`DecideApproval`** (planned with the approval queue) records a reviewer's decision and, when approved, applies it in the same transaction: a correction, a page move, a dead page or a character merge. It sets `merge_requested_at` on every entity it touched, except for an AI-only field, which it writes into the visible field itself with the entity's version and outbox row, see [[agent_service#Who writes an AI-only field|Agent Service]]. It refuses a correction whose field name the model does not have. An approved `ai_draft` saves its AI value, and an approved feel term joins its list and is given to the works that proposed it by the same rule as `AssignFeelTerms`: only a work with that field's AI value, no correction of that field, and fewer than 7 terms in `anime_atmosphere` or `anime_mood`, in chunks of about 100 works, each its own transaction. (P-ECHO-15; ECHO-167 for AI drafts and feel terms, ECHO-132 for corrections)
 - **`ListDueEntities`** pages one entity type's due entities by `(next_refresh_at, id)` from a fixed cutoff, through a `DueCursor` holding the previous page's last row. `RecordRefresh` sets `next_refresh_at` past the cutoff for every refresh that finishes, so a sweep never picks the same entity twice. (ECHO-108) ~~(ECHO-176)~~
 - ~~**Paged lists are bounded.** Every `page_size`, and the `limit` of `ListRequestedMerges`, is 1 to 1,000, so one call never returns everything at once. A larger value is `INVALID_ARGUMENT`. (ECHO-176)~~
