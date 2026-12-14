@@ -8,16 +8,14 @@
 use std::time::Duration;
 
 use temporalio_common::WorkflowDefinition as _;
-use temporalio_sdk::{ContinueAsNewOptions, WorkflowContext, WorkflowResult};
+use temporalio_sdk::{ApplicationFailure, ContinueAsNewOptions, WorkflowContext, WorkflowResult};
 use temporalio_workflow::{TimerResult, WorkflowTermination};
 
 use crate::REFRESH_TRIGGER_SEARCH_ATTRIBUTE;
 use crate::activities::UpdateServiceActivities;
 use crate::refresh_entity_workflows::{RefreshCharacterWorkflow, RefreshEpisodeWorkflow};
 use crate::refresh_types::RefreshTrigger;
-use crate::refresh_workflow::{
-    RefreshAnimeWorkflow, build_update_service_activity_options, to_epoch_seconds,
-};
+use crate::refresh_workflow::{RefreshAnimeWorkflow, build_update_service_activity_options};
 use crate::sweep_types::{
     BULK_CAPACITY_CHECK_INTERVAL, DueCursor, RequestedMergesOutcome, SWEEP_ENTITY_TYPE_ORDER,
     StartDueRefreshesInput, SweepCatalogueInput, SweepCatalogueOutcome,
@@ -32,7 +30,7 @@ const START_DUE_REFRESHES_TIMEOUT: Duration = Duration::from_secs(120);
 /// Start-to-close timeout for `signal_requested_merges`, sized like [`START_DUE_REFRESHES_TIMEOUT`].
 const SIGNAL_REQUESTED_MERGES_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Start-to-close timeout for `has_bulk_refresh_capacity`, one visibility count query.
+/// Start-to-close timeout for `count_free_bulk_refresh_slots`, one visibility count query.
 const BULK_CAPACITY_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Builds the visibility query counting the running refreshes a bulk `trigger` started.
@@ -75,7 +73,7 @@ pub fn build_running_refreshes_query(trigger: RefreshTrigger) -> String {
 /// use temporal_workflows::{SweepCatalogueInput, find_next_sweep_input};
 ///
 /// let input = SweepCatalogueInput {
-///     due_before_epoch_seconds: Some(1_700_000_000),
+///     due_before: Some(std::time::SystemTime::UNIX_EPOCH),
 ///     ..SweepCatalogueInput::default()
 /// };
 /// let next_input = find_next_sweep_input(input, None, 3).expect("episodes follow works");
@@ -114,15 +112,16 @@ pub fn find_next_sweep_input(
 /// How a wait for bulk refresh capacity ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CapacityWait {
-    /// Fewer than `MAX_PENDING_BULK_REFRESHES` of the trigger's refreshes are running.
-    Ready,
+    /// Fewer than `MAX_PENDING_BULK_REFRESHES` of the trigger's refreshes are running; holds
+    /// how many more may start.
+    Ready(u32),
     /// Temporal suggested continuing as new before capacity freed up.
     ContinueAsNew,
 }
 
 /// Waits until fewer than `MAX_PENDING_BULK_REFRESHES` of `trigger`'s refreshes are running.
 ///
-/// Checks with `has_bulk_refresh_capacity` and sleeps [`BULK_CAPACITY_CHECK_INTERVAL`] on a
+/// Checks with `count_free_bulk_refresh_slots` and sleeps [`BULK_CAPACITY_CHECK_INTERVAL`] on a
 /// workflow timer between checks, so a long wait costs a few events per check and never
 /// polls the visibility store in a tight loop. Returns [`CapacityWait::ContinueAsNew`] when
 /// Temporal suggests it, so a wait of hours never grows one run's history without bound.
@@ -131,9 +130,9 @@ pub(crate) async fn wait_for_bulk_refresh_capacity<W>(
     trigger: RefreshTrigger,
 ) -> WorkflowResult<CapacityWait> {
     loop {
-        let has_capacity = ctx
+        let free_slots = ctx
             .execute_activity(
-                UpdateServiceActivities::has_bulk_refresh_capacity,
+                UpdateServiceActivities::count_free_bulk_refresh_slots,
                 trigger,
                 build_update_service_activity_options(
                     BULK_CAPACITY_CHECK_TIMEOUT,
@@ -143,8 +142,8 @@ pub(crate) async fn wait_for_bulk_refresh_capacity<W>(
                 ),
             )
             .await?;
-        if has_capacity {
-            return Ok(CapacityWait::Ready);
+        if free_slots > 0 {
+            return Ok(CapacityWait::Ready(free_slots));
         }
         if ctx.continue_as_new_suggested() {
             return Ok(CapacityWait::ContinueAsNew);
@@ -231,29 +230,32 @@ async fn run_sweep_page(
     ctx: &mut WorkflowContext<SweepCatalogueWorkflow>,
 ) -> WorkflowResult<SweepCatalogueOutcome> {
     let stored_input = ctx.state(|state| state.input);
+    let due_before = match stored_input.due_before {
+        Some(due_before) => due_before,
+        None => ctx.workflow_time().ok_or_else(|| {
+            WorkflowTermination::from(ApplicationFailure::non_retryable(
+                "the sweep has no workflow time to fix its cutoff at",
+            ))
+        })?,
+    };
     let input = SweepCatalogueInput {
-        due_before_epoch_seconds: Some(
-            stored_input
-                .due_before_epoch_seconds
-                .unwrap_or_else(|| to_epoch_seconds(ctx.workflow_time())),
-        ),
+        due_before: Some(due_before),
         ..stored_input
     };
-    let due_before_epoch_seconds = input.due_before_epoch_seconds.unwrap_or_default();
 
-    if wait_for_bulk_refresh_capacity(ctx, RefreshTrigger::Sweep).await?
-        == CapacityWait::ContinueAsNew
-    {
-        return continue_sweep_as_new(ctx, input);
-    }
+    let free_slots = match wait_for_bulk_refresh_capacity(ctx, RefreshTrigger::Sweep).await? {
+        CapacityWait::Ready(free_slots) => free_slots,
+        CapacityWait::ContinueAsNew => return continue_sweep_as_new(ctx, input),
+    };
 
     let page = ctx
         .execute_activity(
             UpdateServiceActivities::start_due_refreshes,
             StartDueRefreshesInput {
                 entity_type: input.entity_type,
-                due_before_epoch_seconds,
+                due_before,
                 previous_page_cursor: input.previous_page_cursor,
+                free_slots,
             },
             build_update_service_activity_options(
                 START_DUE_REFRESHES_TIMEOUT,

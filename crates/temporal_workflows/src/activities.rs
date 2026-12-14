@@ -18,9 +18,10 @@ mod definitions {
     use crate::ports::{MergeAttemptOutcome, PortError, UpdateServicePorts};
     use crate::refresh_types::{
         LoadRefreshStateInput, LoadRefreshStateOutput, MergeEntityOutput, RecordRefreshInput,
-        RefreshPageInput, RefreshPageOutput, RefreshSettings, RefreshTarget, RefreshTrigger,
+        RefreshPageInput, RefreshPageOutput, RefreshSettings, RefreshTrigger,
         StartEntityWorkflowsInput,
     };
+    use crate::refresh_workflow::build_refresh_targets;
     use crate::sweep_types::{
         BulkRefreshSettings, DueEntitiesRequest, StartDueRefreshesInput, StartDueRefreshesOutput,
     };
@@ -235,12 +236,15 @@ mod definitions {
     impl UpdateServiceActivities {
         /// Loads where a refresh starts, with the worker's refresh settings.
         ///
-        /// The refresh state holds the entity's linked pages and stored `merge_version`.
+        /// The refresh state holds the entity's linked pages, stored `merge_version` and version.
+        /// It is `None` when the entity does not exist or is deleted, which happens when the
+        /// entity is deleted after the sweep or the requested-merge pass listed it; the
+        /// refresh then ends without recording anything.
         ///
         /// # Errors
         ///
-        /// Returns a non-retryable [`ActivityError`] on invalid arguments or missing entities,
-        /// or a retryable [`ActivityError`] on transient transport/server failures.
+        /// Returns a non-retryable [`ActivityError`] on invalid arguments or malformed stored
+        /// pages, or a retryable [`ActivityError`] on transient transport/server failures.
         #[activity]
         pub async fn load_refresh_state(
             self: Arc<Self>,
@@ -381,12 +385,7 @@ mod definitions {
             self.deps
                 .ports
                 .catalogue()
-                .record_refresh(
-                    input.entity_type,
-                    input.entity_id,
-                    input.outcome,
-                    input.refresh_after,
-                )
+                .record_refresh(input)
                 .await
                 .map_err(PortError::into_activity_error)
         }
@@ -409,10 +408,10 @@ mod definitions {
             input: StartDueRefreshesInput,
         ) -> Result<StartDueRefreshesOutput, ActivityError> {
             let entity_type = input.entity_type;
-            let page_size = self.deps.bulk_settings.page_size();
+            let page_size = self.deps.bulk_settings.page_size().min(input.free_slots);
             let request = DueEntitiesRequest {
                 entity_type,
-                due_before_epoch_seconds: input.due_before_epoch_seconds,
+                due_before: input.due_before,
                 on_demand_refresh_age_years: self.deps.bulk_settings.on_demand_refresh_age_years(),
                 page_size,
                 previous_page_cursor: input.previous_page_cursor,
@@ -435,10 +434,10 @@ mod definitions {
                         .last()
                         .filter(|_| is_full_page)
                         .map(|due_entity| due_entity.to_cursor());
-                    let refresh_starts: Vec<RefreshTarget> = due_entities
-                        .iter()
-                        .map(|due_entity| RefreshTarget::new(entity_type, due_entity.entity_id))
-                        .collect();
+                    let refresh_starts = build_refresh_targets(
+                        entity_type,
+                        due_entities.iter().map(|due_entity| due_entity.entity_id),
+                    );
                     let refreshes_started = start_refreshes(
                         &self.deps,
                         StartEntityWorkflowsInput {
@@ -486,10 +485,7 @@ mod definitions {
                         .catalogue()
                         .list_requested_merges(entity_type, limit)
                         .await?;
-                    let merge_requests = entity_ids
-                        .into_iter()
-                        .map(|entity_id| RefreshTarget::new(entity_type, entity_id))
-                        .collect();
+                    let merge_requests = build_refresh_targets(entity_type, entity_ids);
                     start_refreshes(
                         &self.deps,
                         StartEntityWorkflowsInput {
@@ -504,17 +500,20 @@ mod definitions {
             .await
         }
 
-        /// Returns whether fewer than `MAX_PENDING_BULK_REFRESHES` of `trigger`'s refreshes run.
+        /// Returns how many more of `trigger`'s refreshes may start below `MAX_PENDING_BULK_REFRESHES`.
+        ///
+        /// `0` when the cap is reached. The count comes from Temporal's visibility store, which
+        /// lags slightly behind new starts, so the cap is approximate.
         ///
         /// # Errors
         ///
         /// Returns a retryable [`ActivityError`] if Temporal's visibility store cannot be queried.
         #[activity]
-        pub async fn has_bulk_refresh_capacity(
+        pub async fn count_free_bulk_refresh_slots(
             self: Arc<Self>,
             _ctx: ActivityContext,
             trigger: RefreshTrigger,
-        ) -> Result<bool, ActivityError> {
+        ) -> Result<u32, ActivityError> {
             let running_refreshes = self
                 .deps
                 .ports
@@ -522,9 +521,12 @@ mod definitions {
                 .count_running_refreshes(trigger)
                 .await
                 .map_err(PortError::into_activity_error)?;
-            Ok(u32::try_from(running_refreshes).is_ok_and(|running_count| {
-                running_count < self.deps.bulk_settings.max_pending_bulk_refreshes()
-            }))
+            let running_count = u32::try_from(running_refreshes).unwrap_or(u32::MAX);
+            Ok(self
+                .deps
+                .bulk_settings
+                .max_pending_bulk_refreshes()
+                .saturating_sub(running_count))
         }
     }
 

@@ -13,7 +13,7 @@ use temporalio_sdk::activities::ActivityError;
 use uuid::Uuid;
 
 use crate::refresh_types::{
-    MergeEntityOutput, RefreshOutcome, RefreshPageOutput, RefreshState, RefreshTrigger,
+    MergeEntityOutput, RecordRefreshInput, RefreshPageOutput, RefreshState, RefreshTrigger,
     StartEntityWorkflowsInput,
 };
 use crate::sweep_types::{DueEntitiesRequest, DueEntity};
@@ -205,17 +205,18 @@ impl From<PortError> for ApplicationFailure {
 
 /// Port wrapping `PostgresService` and `EnrichmentService` gRPC calls used by activities.
 pub trait CatalogueDataPort: Send + Sync {
-    /// Loads where a refresh of an entity starts: its linked pages and stored `merge_version`.
+    /// Loads where a refresh of an entity starts: its linked pages, stored `merge_version` and
+    /// version, or `None` when the entity does not exist or is deleted.
     ///
     /// # Errors
     ///
-    /// Returns a non-retryable [`PortError`] if the entity does not exist or its stored
-    /// page metadata cannot be decoded, or a retryable [`PortError`] on transient RPC errors.
+    /// Returns a non-retryable [`PortError`] if the stored page metadata cannot be decoded or
+    /// the request is invalid, or a retryable [`PortError`] on transient RPC errors.
     fn load_refresh_state(
         &self,
         entity_type: EntityType,
         entity_id: Uuid,
-    ) -> BoxFuture<'_, Result<RefreshState, PortError>>;
+    ) -> BoxFuture<'_, Result<Option<RefreshState>, PortError>>;
 
     /// Fetches a page via `EnrichmentService.FetchPage` and stores it via `PostgresService.StorePage`.
     ///
@@ -257,19 +258,16 @@ pub trait CatalogueDataPort: Send + Sync {
 
     /// Records the final refresh outcome via `PostgresService.RecordRefresh`.
     ///
-    /// `refresh_after` is how long until the entity is next due; a `Failed` outcome ignores it.
+    /// `input.refresh_after` is how long until the entity is next due, `input.loaded_version`
+    /// the version [`Self::load_refresh_state`] returned, and `input.has_nothing_to_merge`
+    /// clears a merge request the entity still holds at that version. A `Failed` outcome
+    /// ignores `refresh_after` and `has_nothing_to_merge`.
     ///
     /// # Errors
     ///
     /// Returns a non-retryable [`PortError`] when the entity is missing or arguments are
     /// invalid, or a retryable [`PortError`] on transient `PostgresService` failures.
-    fn record_refresh(
-        &self,
-        entity_type: EntityType,
-        entity_id: Uuid,
-        outcome: RefreshOutcome,
-        refresh_after: Duration,
-    ) -> BoxFuture<'_, Result<(), PortError>>;
+    fn record_refresh(&self, input: RecordRefreshInput) -> BoxFuture<'_, Result<(), PortError>>;
 
     /// Lists one page of due entities via `PostgresService.ListDueEntities`.
     ///
@@ -388,7 +386,7 @@ impl CatalogueDataPort for NoopPort {
         &self,
         _entity_type: EntityType,
         _entity_id: Uuid,
-    ) -> BoxFuture<'_, Result<RefreshState, PortError>> {
+    ) -> BoxFuture<'_, Result<Option<RefreshState>, PortError>> {
         not_configured("CatalogueDataPort")
     }
 
@@ -417,13 +415,7 @@ impl CatalogueDataPort for NoopPort {
         not_configured("CatalogueDataPort")
     }
 
-    fn record_refresh(
-        &self,
-        _entity_type: EntityType,
-        _entity_id: Uuid,
-        _outcome: RefreshOutcome,
-        _refresh_after: Duration,
-    ) -> BoxFuture<'_, Result<(), PortError>> {
+    fn record_refresh(&self, _input: RecordRefreshInput) -> BoxFuture<'_, Result<(), PortError>> {
         not_configured("CatalogueDataPort")
     }
 

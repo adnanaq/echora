@@ -1,22 +1,17 @@
 //! Serializable inputs, outputs and settings of the catalogue sweep and the requested-merge pass.
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
-use echora_domain::EntityType;
+use echora_domain::{EntityType, MAX_ON_DEMAND_REFRESH_AGE_YEARS, MAX_PAGE_SIZE};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::refresh_types::InvalidRefreshSettingsError;
 
-/// Largest page the PostgreSQL Service returns from `ListDueEntities` and `ListRequestedMerges`.
-///
-/// Matches `MAX_PAGE_SIZE` in `postgres_db`, which refuses a larger `page_size` or `limit`.
-pub const MAX_LIST_PAGE_SIZE: u32 = 1_000;
-
 /// Default entities the sweep lists and starts per page (`SWEEP_PAGE_SIZE`).
 ///
-/// Equal to [`DEFAULT_MAX_PENDING_BULK_REFRESHES`], so one page fills the pending cap and the
-/// sweep then waits for it to drain instead of starting more refreshes than the cap allows.
+/// Equal to [`DEFAULT_MAX_PENDING_BULK_REFRESHES`], so an empty cap takes one full page. A page
+/// never starts more refreshes than the cap has free slots.
 pub const DEFAULT_SWEEP_PAGE_SIZE: u32 = 500;
 
 /// Default age in years after which an entity refreshes only when opened (`ON_DEMAND_REFRESH_AGE_YEARS`).
@@ -25,15 +20,12 @@ pub const DEFAULT_SWEEP_PAGE_SIZE: u32 = 500;
 /// and their episodes and characters, rarely change, so the sweep leaves them alone.
 pub const DEFAULT_ON_DEMAND_REFRESH_AGE_YEARS: u32 = 30;
 
-/// Largest `on_demand_refresh_age_years` the PostgreSQL Service accepts.
-///
-/// Matches `MAX_ON_DEMAND_REFRESH_AGE_YEARS` in `postgres_db`.
-pub const MAX_ON_DEMAND_REFRESH_AGE_YEARS: u32 = 1_000;
-
 /// Default number of a bulk trigger's refreshes allowed to run at once (`MAX_PENDING_BULK_REFRESHES`).
 ///
-/// Matches `docs/architecture/update_service.md`. The sweep and the seed load wait below it
-/// before starting the next page, so Temporal's queues never hold the whole catalogue at once.
+/// Matches `docs/architecture/update_service.md`. The sweep and the seed load start no more
+/// than its free slots, so Temporal's queues never hold the whole catalogue at once. The count
+/// comes from Temporal's visibility store, which lags slightly behind new starts, so the cap is
+/// approximate.
 pub const DEFAULT_MAX_PENDING_BULK_REFRESHES: u32 = 500;
 
 /// How long a bulk workflow waits between checks of its running refreshes.
@@ -59,7 +51,8 @@ pub const REQUESTED_MERGES_SCHEDULE_ID: &str = "requested-merges";
 /// How often the requested-merge pass runs.
 ///
 /// Fifteen minutes, so an approved change whose `merge_requested` signal was lost is merged
-/// the same hour, as `docs/architecture/update_service.md` sets out.
+/// the same hour, unless the entity's refresh is failing and waits for its backoff, as
+/// `docs/architecture/update_service.md` sets out.
 pub const REQUESTED_MERGES_INTERVAL: Duration = Duration::from_mins(15);
 
 /// Entity types in the order the sweep pages through them.
@@ -74,8 +67,9 @@ pub const SWEEP_ENTITY_TYPE_ORDER: [EntityType; 3] = [
 /// The last row of a due page, where the next page starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub struct DueCursor {
-    /// The row's `next_refresh_at` in UTC epoch seconds, or `None` when it was due now.
-    pub next_refresh_at_epoch_seconds: Option<i64>,
+    /// The row's `next_refresh_at` to the microsecond PostgreSQL stores, or `None` when it was
+    /// due now. A coarser time would sort before the row and list it again on the next page.
+    pub next_refresh_at: Option<SystemTime>,
     /// The row's entity ID.
     pub entity_id: Uuid,
 }
@@ -85,11 +79,11 @@ pub struct DueCursor {
 pub struct DueEntitiesRequest {
     /// Entity type whose due entities are listed.
     pub entity_type: EntityType,
-    /// The sweep's fixed cutoff in UTC epoch seconds, compared with `next_refresh_at`.
-    pub due_before_epoch_seconds: i64,
+    /// The sweep's fixed cutoff, compared with `next_refresh_at`.
+    pub due_before: SystemTime,
     /// Entities first aired more than this many years ago refresh only when opened.
     pub on_demand_refresh_age_years: u32,
-    /// Most rows to return, from `1` to [`MAX_LIST_PAGE_SIZE`].
+    /// Most rows to return, from `1` to [`MAX_PAGE_SIZE`].
     pub page_size: u32,
     /// The previous page's last row, or `None` for the first page.
     pub previous_page_cursor: Option<DueCursor>,
@@ -102,8 +96,8 @@ pub struct DueEntitiesRequest {
 pub struct DueEntity {
     /// The entity's ID.
     pub entity_id: Uuid,
-    /// When the entity is next due in UTC epoch seconds, or `None` when it is due now.
-    pub next_refresh_at_epoch_seconds: Option<i64>,
+    /// When the entity is next due, or `None` when it is due now.
+    pub next_refresh_at: Option<SystemTime>,
 }
 
 impl DueEntity {
@@ -111,7 +105,7 @@ impl DueEntity {
     #[must_use]
     pub const fn to_cursor(self) -> DueCursor {
         DueCursor {
-            next_refresh_at_epoch_seconds: self.next_refresh_at_epoch_seconds,
+            next_refresh_at: self.next_refresh_at,
             entity_id: self.entity_id,
         }
     }
@@ -120,14 +114,14 @@ impl DueEntity {
 /// Input of `SweepCatalogueWorkflow`, carried through each continue-as-new.
 ///
 /// The schedule starts the sweep with the default input. The first run fixes
-/// `due_before_epoch_seconds` at its start time, and each later run continues from the
+/// `due_before` at its start time, and each later run continues from the
 /// previous page's cursor, so no entity is picked twice in one sweep.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SweepCatalogueInput {
-    /// The sweep's fixed cutoff in UTC epoch seconds, or `None` before the first run sets it.
+    /// The sweep's fixed cutoff, or `None` before the first run sets it.
     #[serde(default)]
-    pub due_before_epoch_seconds: Option<i64>,
+    pub due_before: Option<SystemTime>,
     /// Entity type of the next page.
     #[serde(default = "default_sweep_entity_type")]
     pub entity_type: EntityType,
@@ -142,7 +136,7 @@ pub struct SweepCatalogueInput {
 impl Default for SweepCatalogueInput {
     fn default() -> Self {
         Self {
-            due_before_epoch_seconds: None,
+            due_before: None,
             entity_type: default_sweep_entity_type(),
             previous_page_cursor: None,
             refreshes_started: 0,
@@ -167,11 +161,14 @@ pub struct SweepCatalogueOutcome {
 pub struct StartDueRefreshesInput {
     /// Entity type whose due entities are listed and started.
     pub entity_type: EntityType,
-    /// The sweep's fixed cutoff in UTC epoch seconds.
-    pub due_before_epoch_seconds: i64,
+    /// The sweep's fixed cutoff.
+    pub due_before: SystemTime,
     /// Where the page starts, or `None` for the first page.
     #[serde(default)]
     pub previous_page_cursor: Option<DueCursor>,
+    /// Free slots below `MAX_PENDING_BULK_REFRESHES`; the page lists at most this many
+    /// entities, and at most `SWEEP_PAGE_SIZE`.
+    pub free_slots: u32,
 }
 
 /// Output of the `start_due_refreshes` activity.
@@ -238,17 +235,17 @@ impl BulkRefreshSettings {
     /// # Errors
     ///
     /// Returns [`InvalidRefreshSettingsError`] when `page_size` is `0` or above
-    /// [`MAX_LIST_PAGE_SIZE`].
+    /// [`MAX_PAGE_SIZE`].
     pub fn try_with_page_size(
         mut self,
         page_size: u32,
     ) -> Result<Self, InvalidRefreshSettingsError> {
-        if !(1..=MAX_LIST_PAGE_SIZE).contains(&page_size) {
+        if !(1..=u32::from(MAX_PAGE_SIZE)).contains(&page_size) {
             return Err(InvalidRefreshSettingsError::out_of_range(
                 "page_size",
                 i64::from(page_size),
                 1,
-                Some(i64::from(MAX_LIST_PAGE_SIZE)),
+                Some(i64::from(MAX_PAGE_SIZE)),
             ));
         }
         self.page_size = page_size;
@@ -265,7 +262,7 @@ impl BulkRefreshSettings {
         mut self,
         years: u32,
     ) -> Result<Self, InvalidRefreshSettingsError> {
-        if years > MAX_ON_DEMAND_REFRESH_AGE_YEARS {
+        if years > u32::from(MAX_ON_DEMAND_REFRESH_AGE_YEARS) {
             return Err(InvalidRefreshSettingsError::out_of_range(
                 "on_demand_refresh_age_years",
                 i64::from(years),

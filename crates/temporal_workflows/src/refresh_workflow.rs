@@ -32,8 +32,9 @@ use crate::refresh_types::{
     EntityPageSummary, FetchRequestedUpdate, LoadRefreshStateInput, LoadRefreshStateOutput,
     MAX_PAGE_RETRY_BACKOFF_HOURS, MAX_PRIORITY_KEY, MIN_PRIORITY_KEY, MergeEntityOutput,
     RecordRefreshInput, RefreshAnimeOutcome, RefreshEntityInput, RefreshEntityOutcome,
-    RefreshOutcome, RefreshPageInput, RefreshPageOutput, RefreshSettings, RefreshTarget,
-    RefreshTrigger, SECONDS_PER_DAY, StartEntityWorkflowsInput, validate_priority_key,
+    RefreshOutcome, RefreshPageInput, RefreshPageOutput, RefreshSettings, RefreshState,
+    RefreshTarget, RefreshTrigger, SECONDS_PER_DAY, StartEntityWorkflowsInput,
+    validate_priority_key,
 };
 use crate::{UPDATE_SERVICE_TASK_QUEUE, WorkerQueueSpec, has_page_fetcher};
 
@@ -669,6 +670,9 @@ pub(crate) struct RefreshCoreState {
     pub(crate) current_priority: Option<NonZeroU32>,
     pub(crate) merge_requested: bool,
     pub(crate) pending_fetch_requests: Vec<FetchRequestedUpdate>,
+    /// The version the latest cycle loaded, recorded by `record_refresh` even when the refresh
+    /// fails after loading it; `None` before the first load.
+    pub(crate) loaded_version: Option<i64>,
 }
 
 impl RefreshCoreState {
@@ -679,6 +683,7 @@ impl RefreshCoreState {
             current_priority: None,
             merge_requested: false,
             pending_fetch_requests: Vec::new(),
+            loaded_version: None,
         }
     }
 
@@ -894,6 +899,7 @@ where
                 &input,
                 RefreshOutcome::Failed,
                 Duration::ZERO,
+                false,
                 Some(WorkflowCancellationToken::new()),
             )
             .await
@@ -943,6 +949,13 @@ async fn run_refresh_cycles<W: EntityRefreshWorkflowState>(
             )
             .await
             .map_err(|err| RefreshBodyError::NeedsFailureRecord(WorkflowTermination::from(err)))?;
+        let Some(refresh_state) = refresh_state else {
+            if !ctx.is_replaying() {
+                log_entity_gone(W::ENTITY_TYPE, input.entity_id);
+            }
+            return Ok(build_refresh_summary(input, &progress, None));
+        };
+        ctx.state_mut(|state| state.core_state_mut().loaded_version = Some(refresh_state.version));
 
         progress.sync_from_listed_pages(&refresh_state.pages, &settings);
         progress.cycle_fetch_results.clear();
@@ -972,6 +985,7 @@ async fn run_refresh_cycles<W: EntityRefreshWorkflowState>(
 
         progress.pending_merge |= pages_relinked
             || needs_remerge
+            || refresh_state.is_merge_requested
             || ctx.state(|state| state.core_state().merge_requested);
         pages_relinked = false;
         ctx.state_mut(|state| state.core_state_mut().merge_requested = false);
@@ -994,36 +1008,62 @@ async fn run_refresh_cycles<W: EntityRefreshWorkflowState>(
         }
 
         let final_outcome =
-            finish_cycle(ctx, input, &refresh_state.pages, &settings, &mut progress).await?;
+            finish_cycle(ctx, input, &refresh_state, &settings, &mut progress).await?;
 
         let has_more_work = ctx.state(|state| {
             let core = state.core_state();
             core.merge_requested || !core.pending_fetch_requests.is_empty()
         });
         if !has_more_work {
-            return Ok(SharedRefreshSummary {
-                outcome: RefreshEntityOutcome {
-                    entity_id: input.entity_id,
-                    pages_refreshed: progress.pages_refreshed,
-                    pages_failed: progress.pages_failed,
-                    merges_run: progress.merges_run,
-                    final_outcome,
-                },
-                episode_workflows_started: progress.episode_workflows_started,
-                synopsis_workflow_started: progress.synopsis_state.was_started(),
-            });
+            return Ok(build_refresh_summary(input, &progress, Some(final_outcome)));
         }
     }
 }
 
+/// Builds the summary a refresh returns, with `final_outcome` of its last cycle.
+fn build_refresh_summary(
+    input: &RefreshEntityInput,
+    progress: &RefreshProgress,
+    final_outcome: Option<RefreshOutcome>,
+) -> SharedRefreshSummary {
+    SharedRefreshSummary {
+        outcome: RefreshEntityOutcome {
+            entity_id: input.entity_id,
+            pages_refreshed: progress.pages_refreshed,
+            pages_failed: progress.pages_failed,
+            merges_run: progress.merges_run,
+            final_outcome,
+        },
+        episode_workflows_started: progress.episode_workflows_started,
+        synopsis_workflow_started: progress.synopsis_state.was_started(),
+    }
+}
+
+/// Logs that a refresh ended because its entity does not exist or was deleted.
+///
+/// The sweep and the requested-merge pass list entities before their refreshes load them, so
+/// an entity deleted in between is expected and is not a failure.
+fn log_entity_gone(entity_type: EntityType, entity_id: Uuid) {
+    event!(
+        name: "temporal_workflows.refresh.entity_gone",
+        Level::INFO,
+        entity.type = %entity_type,
+        entity.id = %entity_id,
+        "{{entity.type}} {{entity.id}} does not exist or was deleted; ending its refresh",
+    );
+}
+
 /// Starts `WriteSynopsisWorkflow` when provider synopses changed, then calls `record_refresh`.
 ///
-/// `pages` are the pages the cycle loaded; with the cycle's fetch results they decide when the
-/// entity is next due ([`compute_refresh_after`]).
+/// `refresh_state` is what the cycle loaded. Its pages, with the cycle's fetch results, decide
+/// when the entity is next due ([`compute_refresh_after`]). When every page succeeded but the
+/// entity cannot merge, since no source page of it is stored, `record_refresh` is told there
+/// was nothing to merge, so a merge request no merge can serve is cleared. A refresh with
+/// failed pages keeps the request, so the requested-merge pass tries again.
 async fn finish_cycle<W: EntityRefreshWorkflowState>(
     ctx: &WorkflowContext<W>,
     input: &RefreshEntityInput,
-    pages: &[EntityPageSummary],
+    refresh_state: &RefreshState,
     settings: &RefreshSettings,
     progress: &mut RefreshProgress,
 ) -> Result<RefreshOutcome, RefreshBodyError> {
@@ -1040,15 +1080,24 @@ async fn finish_cycle<W: EntityRefreshWorkflowState>(
         RefreshOutcome::PagesFailed
     };
     let refresh_after = compute_refresh_after(
-        pages,
+        &refresh_state.pages,
         &progress.cycle_fetch_results,
         to_epoch_seconds(ctx.workflow_time()),
         settings,
         progress.is_full_run,
     );
-    call_record_refresh(ctx, input, final_outcome, refresh_after, None)
-        .await
-        .map_err(RefreshBodyError::RecordRefreshFailed)?;
+    let has_nothing_to_merge = final_outcome == RefreshOutcome::Succeeded
+        && !can_merge_entity(W::ENTITY_TYPE, progress.has_stored_source_page);
+    call_record_refresh(
+        ctx,
+        input,
+        final_outcome,
+        refresh_after,
+        has_nothing_to_merge,
+        None,
+    )
+    .await
+    .map_err(RefreshBodyError::RecordRefreshFailed)?;
     Ok(final_outcome)
 }
 
@@ -1449,14 +1498,20 @@ async fn start_synopsis_workflow<W: EntityRefreshWorkflowState>(
 }
 
 /// Records the final refresh outcome via `UpdateServiceActivities::record_refresh`.
+///
+/// Passes the version the latest cycle loaded, or none when the refresh failed before loading.
 async fn call_record_refresh<W: EntityRefreshWorkflowState>(
     ctx: &WorkflowContext<W>,
     input: &RefreshEntityInput,
     outcome: RefreshOutcome,
     refresh_after: Duration,
+    has_nothing_to_merge: bool,
     cancellation_token: Option<WorkflowCancellationToken>,
 ) -> WorkflowResult<()> {
-    let priority_key = ctx.state(|state| state.core_state().current_priority);
+    let (priority_key, loaded_version) = ctx.state(|state| {
+        let core = state.core_state();
+        (core.current_priority, core.loaded_version)
+    });
     ctx.execute_activity(
         UpdateServiceActivities::record_refresh,
         RecordRefreshInput {
@@ -1464,6 +1519,8 @@ async fn call_record_refresh<W: EntityRefreshWorkflowState>(
             entity_id: input.entity_id,
             outcome,
             refresh_after,
+            loaded_version,
+            has_nothing_to_merge,
         },
         build_update_service_activity_options(
             RECORD_REFRESH_TIMEOUT,

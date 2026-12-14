@@ -262,22 +262,25 @@ impl fmt::Debug for InvalidRefreshSettingsError {
 
 impl fmt::Display for InvalidRefreshSettingsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.maximum {
+        let message_written = match self.maximum {
             Some(maximum) => write!(
                 f,
                 "{} must be between {} and {maximum}, got {}",
                 self.setting, self.minimum, self.value
-            )?,
+            ),
             None => write!(
                 f,
                 "{} must be >= {}, got {}",
                 self.setting, self.minimum, self.value
-            )?,
-        }
-        if self.backtrace.status() == BacktraceStatus::Captured {
-            write!(f, "\n{}", self.backtrace)?;
-        }
-        Ok(())
+            ),
+        };
+        message_written.and_then(|()| {
+            if self.backtrace.status() == BacktraceStatus::Captured {
+                write!(f, "\n{}", self.backtrace)
+            } else {
+                Ok(())
+            }
+        })
     }
 }
 
@@ -295,7 +298,7 @@ pub enum RefreshTrigger {
     Review,
     /// Background episode or character fan-out started from a user refresh (priority 3, fairness `fanout`).
     Fanout,
-    /// Weekly catalogue sweep or daily score refresh (priority 3, fairness `sweep`).
+    /// Daily catalogue sweep (priority 3, fairness `sweep`).
     #[default]
     Sweep,
     /// Cleaned seed release load (priority 3, fairness `seed`).
@@ -878,14 +881,20 @@ pub struct RefreshState {
     /// Stored `merge_version` of the entity (`None` when never merged).
     #[serde(default)]
     pub merge_version: Option<i32>,
+    /// The entity's version when the state was loaded, which every merge request raises.
+    #[serde(default)]
+    pub version: i64,
+    /// Whether the database holds a merge request, which the refresh serves by merging.
+    #[serde(default)]
+    pub is_merge_requested: bool,
 }
 
 /// Output of the `load_refresh_state` activity: the entity's refresh state and worker settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub struct LoadRefreshStateOutput {
-    /// Where the refresh starts.
+    /// Where the refresh starts, or `None` when the entity does not exist or is deleted.
     #[serde(default)]
-    pub refresh_state: RefreshState,
+    pub refresh_state: Option<RefreshState>,
     /// Worker refresh policy settings recorded deterministically in workflow history.
     #[serde(default)]
     pub refresh_settings: RefreshSettings,
@@ -1046,6 +1055,14 @@ pub struct RecordRefreshInput {
     /// outcome ignores it, since `RecordRefresh` then applies its own backoff.
     #[serde(rename = "refresh_after_seconds", with = "duration_seconds")]
     pub refresh_after: Duration,
+    /// The version the refresh loaded, stored as the entity's `refreshed_version`, or `None`
+    /// when it failed before loading one; `RecordRefresh` then stores the current version.
+    #[serde(default)]
+    pub loaded_version: Option<i64>,
+    /// Every page the refresh fetches was stored but the entity could not merge, so a merge
+    /// request still at `loaded_version` is cleared. A `Failed` outcome ignores it.
+    #[serde(default)]
+    pub has_nothing_to_merge: bool,
 }
 
 /// Update payload requesting specific provider pages (`fetch_requested`).
@@ -1078,8 +1095,9 @@ pub struct RefreshAnimeOutcome {
     pub episode_workflows_started: usize,
     /// Whether `WriteSynopsisWorkflow` was requested after all pages settled.
     pub synopsis_workflow_started: bool,
-    /// Final outcome recorded via `record_refresh`.
-    pub final_outcome: RefreshOutcome,
+    /// Final outcome recorded via `record_refresh`, or `None` when the work was gone when the
+    /// last cycle loaded it, so that cycle recorded nothing.
+    pub final_outcome: Option<RefreshOutcome>,
 }
 
 /// Input passed when starting `RefreshAnimeWorkflow`, `RefreshEpisodeWorkflow` or `RefreshCharacterWorkflow`.
@@ -1110,6 +1128,7 @@ pub struct RefreshEntityOutcome {
     pub pages_failed: usize,
     /// Number of merge executions performed.
     pub merges_run: usize,
-    /// Final outcome recorded via `record_refresh`.
-    pub final_outcome: RefreshOutcome,
+    /// Final outcome recorded via `record_refresh`, or `None` when the entity was gone when
+    /// the last cycle loaded it, so that cycle recorded nothing.
+    pub final_outcome: Option<RefreshOutcome>,
 }
