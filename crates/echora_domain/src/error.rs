@@ -28,6 +28,7 @@ enum KeyErrorKind {
     #[cfg(feature = "proto")]
     UnspecifiedEntityType,
     InvalidAddress(String),
+    MalformedPageKey(String),
 }
 
 impl KeyError {
@@ -61,6 +62,11 @@ impl KeyError {
     /// Creates an error for a page address its provider's rules refuse.
     pub(crate) fn invalid_address(message: impl Into<String>) -> Self {
         Self::from_kind(KeyErrorKind::InvalidAddress(message.into()))
+    }
+
+    /// Creates an error for page key text that is not `provider:entity_type:address`.
+    pub(crate) fn malformed_page_key(text: &str) -> Self {
+        Self::from_kind(KeyErrorKind::MalformedPageKey(text.to_owned()))
     }
 
     /// Returns whether a provider name was not one of the known providers.
@@ -98,7 +104,9 @@ impl KeyError {
             KeyErrorKind::UnknownEntityTypeNumber(_) => true,
             #[cfg(feature = "proto")]
             KeyErrorKind::UnspecifiedEntityType => false,
-            KeyErrorKind::UnknownProvider(_) | KeyErrorKind::InvalidAddress(_) => false,
+            KeyErrorKind::UnknownProvider(_)
+            | KeyErrorKind::InvalidAddress(_)
+            | KeyErrorKind::MalformedPageKey(_) => false,
         }
     }
 
@@ -128,6 +136,21 @@ impl KeyError {
     #[must_use]
     pub fn is_invalid_address(&self) -> bool {
         matches!(self.kind, KeyErrorKind::InvalidAddress(_))
+    }
+
+    /// Returns whether page key text lacked its `provider:entity_type:address` parts.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use echora_domain::PageKey;
+    ///
+    /// let error = "mal:21".parse::<PageKey>().unwrap_err();
+    /// assert!(error.is_malformed_page_key());
+    /// ```
+    #[must_use]
+    pub fn is_malformed_page_key(&self) -> bool {
+        matches!(self.kind, KeyErrorKind::MalformedPageKey(_))
     }
 }
 
@@ -160,6 +183,10 @@ impl fmt::Display for KeyError {
                 crate::build_proto_entity_type_choices()
             ),
             KeyErrorKind::InvalidAddress(message) => formatter.write_str(message),
+            KeyErrorKind::MalformedPageKey(text) => write!(
+                formatter,
+                "page key {text:?} does not read provider:entity_type:address"
+            ),
         }
     }
 }
