@@ -168,6 +168,10 @@ async fn run_seed_load_batch(
 
 /// Waits until both the load's refreshes and their agent runs have remaining capacity.
 ///
+/// The two counts are read one after the other, so the second wait can let some of the
+/// first count's refreshes finish; the batch then starts slightly fewer than it could. Both
+/// counts come from Temporal's visibility store and are approximate anyway.
+///
 /// Returns how many refreshes the batch may start, at most `batch_limit`, or `None` when
 /// Temporal suggested continuing as new during the wait.
 async fn wait_for_refresh_capacity(

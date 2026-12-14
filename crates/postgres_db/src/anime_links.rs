@@ -1377,6 +1377,11 @@ async fn apply_page_renames(
     .execute(&mut **transaction)
     .await?;
 
+    // Clears the partial links the rename would duplicate, before the update below moves
+    // the rest. The first branch drops a work's link to the old page when the work already
+    // links the new page as a partial source, so the work keeps one link. The second drops a
+    // work's partial link to either page once the new page is that work's source, as the
+    // source update above has just made it, since a work never holds one page in both roles.
     sqlx::query!(
         "DELETE FROM anime_partial_source link
          USING UNNEST($1::text[], $2::text[], $3::text[])

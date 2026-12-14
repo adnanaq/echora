@@ -15,6 +15,10 @@ Each item gives the rule, then the reason for it.
   writer wrote, and stops if a later writer rewrites it.
 - The hash is read back from the written file, so it covers exactly the bytes
   on disk.
+- The two files are replaced one after the other, so for a moment the new
+  file sits beside the previous hash. A load started in that moment is
+  refused with both hashes named, never given the wrong file; starting it
+  again with the new hash works.
 """
 
 import hashlib
