@@ -11,7 +11,7 @@ use crate::refresh_types::InvalidRefreshSettingsError;
 /// Default entities the sweep lists and starts per page (`SWEEP_PAGE_SIZE`).
 ///
 /// Equal to [`DEFAULT_MAX_PENDING_BULK_REFRESHES`], so an empty cap takes one full page. A page
-/// never starts more refreshes than the cap has free slots.
+/// never starts more refreshes than the cap has remaining capacity.
 pub const DEFAULT_SWEEP_PAGE_SIZE: u32 = 500;
 
 /// Default age in years after which an entity refreshes only when opened (`ON_DEMAND_REFRESH_AGE_YEARS`).
@@ -23,7 +23,7 @@ pub const DEFAULT_ON_DEMAND_REFRESH_AGE_YEARS: u32 = 30;
 /// Default number of a bulk trigger's refreshes allowed to run at once (`MAX_PENDING_BULK_REFRESHES`).
 ///
 /// Matches `docs/architecture/update_service.md`. The sweep and the seed load start no more
-/// than its free slots, so Temporal's queues never hold the whole catalogue at once. The count
+/// than its remaining capacity, so Temporal's queues never hold the whole catalogue at once. The count
 /// comes from Temporal's visibility store, which lags slightly behind new starts, so the cap is
 /// approximate.
 pub const DEFAULT_MAX_PENDING_BULK_REFRESHES: u32 = 500;
@@ -166,9 +166,9 @@ pub struct StartDueRefreshesInput {
     /// Where the page starts, or `None` for the first page.
     #[serde(default)]
     pub previous_page_cursor: Option<DueCursor>,
-    /// Free slots below `MAX_PENDING_BULK_REFRESHES`; the page lists at most this many
+    /// Remaining capacity below `MAX_PENDING_BULK_REFRESHES`; the page lists at most this many
     /// entities, and at most `SWEEP_PAGE_SIZE`.
-    pub free_slots: u32,
+    pub remaining_capacity: u32,
 }
 
 /// Output of the `start_due_refreshes` activity.

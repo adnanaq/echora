@@ -459,11 +459,22 @@ services:
       - SWEEP_PAGE_SIZE=${SWEEP_PAGE_SIZE:-500}
       - MAX_PENDING_BULK_REFRESHES=${MAX_PENDING_BULK_REFRESHES:-500}
       - ON_DEMAND_REFRESH_AGE_YEARS=${ON_DEMAND_REFRESH_AGE_YEARS:-30}
+      - SEED_STORE_URL=${SEED_STORE_URL:-file:///app/data/seed_cleaning}
       - OTEL_ENABLED=${OTEL_ENABLED:-false}
       - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-http://otel-collector:4317}
       - OTEL_ENABLE_TRACING=true
       - OTEL_ENABLE_METRICS=true
       - OTEL_ENABLE_LOGGING=true
+    # The seed load reads the cleaned seed that seed cleaning writes, and writes its plan beside
+    # it, through SEED_STORE_URL. enrichment-service mounts the same folder at the same path,
+    # and both run as uid 1000. The folder must exist first, since the short syntax would create a
+    # missing one owned by root, where uid 1000 cannot write (create_host_path: false).
+    volumes:
+      - type: bind
+        source: ../data/seed_cleaning
+        target: /app/data/seed_cleaning
+        bind:
+          create_host_path: false
     networks:
       - echora-network
     depends_on:

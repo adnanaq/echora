@@ -51,6 +51,8 @@ pub use grpc_clients::{
     build_postgres_client, map_grpc_status, map_workflow_start_error,
     map_workflow_update_with_start_error,
 };
+use object_store::ObjectStore;
+use object_store::prefix::PrefixStore;
 use temporal_workflows::{
     BulkRefreshSettings, DEFAULT_ANIDB_DAILY_BUDGET, DEFAULT_BUDGETED_PROVIDERS,
     DEFAULT_MAX_PENDING_BULK_REFRESHES, DEFAULT_MERGE_FIRST_WAIT_MINUTES, DEFAULT_MERGE_VERSION,
@@ -95,6 +97,12 @@ use url::Url;
 
 /// Default PostgreSQL Service gRPC URL for local development.
 const DEFAULT_POSTGRES_SERVICE_ADDRESS: &str = "http://localhost:8004";
+
+/// Default seed store: the seed-cleaning folder the compose files mount into the container.
+///
+/// `enrichment-service` mounts the same folder at the same path, so the seed load reads the
+/// cleaned seed seed cleaning wrote. An S3-compatible store later needs only a new URL.
+const DEFAULT_SEED_STORE_URL: &str = "file:///app/data/seed_cleaning";
 
 /// Default Enrichment Service gRPC URL for local development.
 const DEFAULT_ENRICHMENT_SERVICE_ADDRESS: &str = "http://localhost:8002";
@@ -254,6 +262,9 @@ pub struct UpdateServiceSettings {
     pub budgeted_providers: BTreeSet<Provider>,
     /// Page size, on-demand age and pending cap of the sweep and other bulk refresh starters.
     pub bulk_refresh_settings: BulkRefreshSettings,
+    /// Where the seed load reads the cleaned seed and writes its plan (`SEED_STORE_URL`,
+    /// default `file:///app/data/seed_cleaning`).
+    pub seed_store_url: Url,
     /// Grace period before in-flight activities receive cancellation on worker shutdown.
     pub graceful_shutdown_period: Duration,
 }
@@ -295,7 +306,9 @@ impl UpdateServiceSettings {
     ///   positive/non-negative integer;
     /// - `BUDGETED_PROVIDERS` names an unknown provider;
     /// - `SWEEP_PAGE_SIZE` is outside `1..=1000`, `ON_DEMAND_REFRESH_AGE_YEARS` is above
-    ///   `1000`, or `MAX_PENDING_BULK_REFRESHES` is `0`.
+    ///   `1000`, or `MAX_PENDING_BULK_REFRESHES` is `0`;
+    /// - `SEED_STORE_URL` is not a URL of a store `object_store` knows, such as `file://` or
+    ///   `s3://`.
     ///
     /// # Examples
     ///
@@ -376,6 +389,11 @@ impl UpdateServiceSettings {
         )?;
         let budgeted_providers = parse_budgeted_providers(lookup("BUDGETED_PROVIDERS"))?;
         let bulk_refresh_settings = load_bulk_refresh_settings(&lookup)?;
+        let seed_store_url = parse_seed_store_url(
+            find_non_blank(&lookup, "SEED_STORE_URL")
+                .as_deref()
+                .unwrap_or(DEFAULT_SEED_STORE_URL),
+        )?;
 
         Ok(Self {
             connection: queue_settings.connection,
@@ -392,6 +410,7 @@ impl UpdateServiceSettings {
             anidb_daily_budget: queue_settings.anidb_daily_budget,
             budgeted_providers,
             bulk_refresh_settings,
+            seed_store_url,
             graceful_shutdown_period: Duration::from_secs(graceful_shutdown_seconds),
         })
     }
@@ -459,6 +478,7 @@ impl fmt::Debug for UpdateServiceSettings {
             .field("anidb_daily_budget", &self.anidb_daily_budget)
             .field("budgeted_providers", &self.budgeted_providers)
             .field("bulk_refresh_settings", &self.bulk_refresh_settings)
+            .field("seed_store_url", &self.seed_store_url.as_str())
             .field("graceful_shutdown_period", &self.graceful_shutdown_period)
             .finish_non_exhaustive()
     }
@@ -902,13 +922,18 @@ async fn start_workers(
                 .context("invalid ENRICHMENT_MERGE_SERVICE_ADDRESS endpoint")?
                 .connect_lazy()
         };
+    let catalogue_adapter = GrpcCatalogueAdapter::with_split_enrichment(
+        build_postgres_client(postgres_channel),
+        build_enrichment_client(fetch_channel),
+        build_enrichment_client(merge_channel),
+    );
     let ports = UpdateServicePorts::new(
-        GrpcCatalogueAdapter::with_split_enrichment(
-            build_postgres_client(postgres_channel),
-            build_enrichment_client(fetch_channel),
-            build_enrichment_client(merge_channel),
-        ),
+        catalogue_adapter.clone(),
         TemporalWorkflowStarter::new(client.clone()),
+    )
+    .with_seed_load(
+        catalogue_adapter,
+        open_seed_store(&settings.seed_store_url)?,
     );
     let worker_options = build_all_worker_options(settings, &ports)?;
 
@@ -1263,6 +1288,34 @@ fn parse_grpc_endpoint_url(name: &str, raw_value: &str) -> anyhow::Result<Url> {
         "invalid {name}: must be host:port or an http(s) URL without a path, got {raw_value:?}"
     );
     Ok(parsed)
+}
+
+/// Parses `SEED_STORE_URL`, refusing a URL that names no store `object_store` knows.
+fn parse_seed_store_url(raw_value: &str) -> anyhow::Result<Url> {
+    let seed_store_url = Url::parse(raw_value.trim()).with_context(|| {
+        format!("invalid SEED_STORE_URL: {raw_value:?} is not a URL, such as file:///app/data/seed_cleaning")
+    })?;
+    object_store::ObjectStoreScheme::parse(&seed_store_url).with_context(|| {
+        format!(
+            "invalid SEED_STORE_URL: {raw_value:?} names no store object_store knows; use a \
+             file:// folder or an s3:// bucket"
+        )
+    })?;
+    Ok(seed_store_url)
+}
+
+/// Opens the seed store `seed_store_url` names, rooted at its path.
+///
+/// `object_store::parse_url` picks the store from the scheme and returns the path inside it,
+/// and `PrefixStore` roots every key there, so the seed load names files by key only.
+fn open_seed_store(seed_store_url: &Url) -> anyhow::Result<Arc<dyn ObjectStore>> {
+    let (seed_store, store_path) = object_store::parse_url(seed_store_url).with_context(|| {
+        format!(
+            "SEED_STORE_URL {seed_store_url} names a store this build cannot open; file:// \
+             needs the object_store fs feature and s3:// its aws feature"
+        )
+    })?;
+    Ok(Arc::new(PrefixStore::new(seed_store, store_path)))
 }
 
 /// Parses the integer setting `name`, or returns `default_value` when it is unset.

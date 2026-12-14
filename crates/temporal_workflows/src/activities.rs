@@ -22,6 +22,8 @@ mod definitions {
         StartEntityWorkflowsInput,
     };
     use crate::refresh_workflow::build_refresh_targets;
+    use crate::seed_load_steps;
+    use crate::seed_load_types::{ApplySeedLoadItemsInput, PlanSeedLoadInput, SeedLoadPlan};
     use crate::sweep_types::{
         BulkRefreshSettings, DueEntitiesRequest, StartDueRefreshesInput, StartDueRefreshesOutput,
     };
@@ -408,7 +410,11 @@ mod definitions {
             input: StartDueRefreshesInput,
         ) -> Result<StartDueRefreshesOutput, ActivityError> {
             let entity_type = input.entity_type;
-            let page_size = self.deps.bulk_settings.page_size().min(input.free_slots);
+            let page_size = self
+                .deps
+                .bulk_settings
+                .page_size()
+                .min(input.remaining_capacity);
             let request = DueEntitiesRequest {
                 entity_type,
                 due_before: input.due_before,
@@ -509,7 +515,7 @@ mod definitions {
         ///
         /// Returns a retryable [`ActivityError`] if Temporal's visibility store cannot be queried.
         #[activity]
-        pub async fn count_free_bulk_refresh_slots(
+        pub async fn count_remaining_refresh_capacity(
             self: Arc<Self>,
             _ctx: ActivityContext,
             trigger: RefreshTrigger,
@@ -527,6 +533,106 @@ mod definitions {
                 .bulk_settings
                 .max_pending_bulk_refreshes()
                 .saturating_sub(running_count))
+        }
+
+        /// Returns how many more agent runs `trigger`'s refreshes may open below the cap.
+        ///
+        /// Counts the open `RunAgentBranchWorkflow` runs carrying `trigger` against
+        /// `MAX_PENDING_BULK_REFRESHES`, so a bulk load waits for the Agent Service as well as
+        /// for its refreshes. `0` when the cap is reached; approximate, like the refresh count.
+        ///
+        /// # Errors
+        ///
+        /// Returns a retryable [`ActivityError`] if Temporal's visibility store cannot be queried.
+        #[activity]
+        pub async fn count_remaining_agent_run_capacity(
+            self: Arc<Self>,
+            _ctx: ActivityContext,
+            trigger: RefreshTrigger,
+        ) -> Result<u32, ActivityError> {
+            let open_agent_runs = self
+                .deps
+                .ports
+                .starter()
+                .count_open_agent_runs(trigger)
+                .await
+                .map_err(PortError::into_activity_error)?;
+            let open_count = u32::try_from(open_agent_runs).unwrap_or(u32::MAX);
+            Ok(self
+                .deps
+                .bulk_settings
+                .max_pending_bulk_refreshes()
+                .saturating_sub(open_count))
+        }
+
+        /// Reads the cleaned seed, decides the seed load's plan and writes it to the seed store.
+        ///
+        /// Checks the seed's SHA-256 against the one the load was started with, looks up the
+        /// stored owner of every page it lists, and returns only the plan's key, hash and item
+        /// counts, since the plan itself is far past Temporal's payload limit.
+        ///
+        /// # Errors
+        ///
+        /// Returns a non-retryable [`ActivityError`] for a missing, changed or malformed seed,
+        /// or a retryable one when PostgreSQL or the seed store cannot be reached.
+        #[activity]
+        pub async fn plan_seed_load(
+            self: Arc<Self>,
+            ctx: ActivityContext,
+            input: PlanSeedLoadInput,
+        ) -> Result<SeedLoadPlan, ActivityError> {
+            let heartbeat_detail = format!("seed-plan:{}", input.seed_key);
+            run_with_heartbeats(
+                &ctx,
+                self.deps.heartbeat_interval,
+                || heartbeat_detail.clone(),
+                || seed_load_steps::plan_seed_load(&self.deps.ports, input),
+            )
+            .await
+        }
+
+        /// Applies a run of the plan's create, relink or delete items.
+        ///
+        /// # Errors
+        ///
+        /// Returns a non-retryable [`ActivityError`] for a changed plan or an ownership
+        /// conflict, or a retryable one when PostgreSQL or the seed store cannot be reached.
+        #[activity]
+        pub async fn apply_seed_load_items(
+            self: Arc<Self>,
+            ctx: ActivityContext,
+            input: ApplySeedLoadItemsInput,
+        ) -> Result<u32, ActivityError> {
+            let heartbeat_detail = format!("seed-apply:{}", input.first_item);
+            run_with_heartbeats(
+                &ctx,
+                self.deps.heartbeat_interval,
+                || heartbeat_detail.clone(),
+                || seed_load_steps::apply_seed_load_items(&self.deps.ports, input),
+            )
+            .await
+        }
+
+        /// Starts the refreshes of a run of the plan's refresh items under the `seed` trigger.
+        ///
+        /// # Errors
+        ///
+        /// Returns a non-retryable [`ActivityError`] for a changed plan, or a retryable one
+        /// when Temporal or the seed store cannot be reached.
+        #[activity]
+        pub async fn start_seed_load_refreshes(
+            self: Arc<Self>,
+            ctx: ActivityContext,
+            input: ApplySeedLoadItemsInput,
+        ) -> Result<usize, ActivityError> {
+            let heartbeat_detail = format!("seed-refresh:{}", input.first_item);
+            run_with_heartbeats(
+                &ctx,
+                self.deps.heartbeat_interval,
+                || heartbeat_detail.clone(),
+                || seed_load_steps::start_seed_load_refreshes(&self.deps.ports, input),
+            )
+            .await
         }
     }
 

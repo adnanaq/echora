@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use echora_domain::{EntityType, KeyError, PageKey};
 use futures::future::BoxFuture;
+use object_store::ObjectStore;
 use temporalio_sdk::ApplicationFailure;
 use temporalio_sdk::activities::ActivityError;
 use uuid::Uuid;
@@ -16,6 +17,7 @@ use crate::refresh_types::{
     MergeEntityOutput, RecordRefreshInput, RefreshPageOutput, RefreshState, RefreshTrigger,
     StartEntityWorkflowsInput,
 };
+use crate::seed_load_types::{AnimePageOwner, DeleteAnimeAttempt, NewAnime, PageMove, PageRename};
 use crate::sweep_types::{DueEntitiesRequest, DueEntity};
 
 /// Result of one `Load*` -> `Merge*` -> `Save*` attempt.
@@ -306,6 +308,20 @@ pub trait WorkflowStarterPort: Send + Sync {
         input: StartEntityWorkflowsInput,
     ) -> BoxFuture<'_, Result<usize, PortError>>;
 
+    /// Counts the open Agent Service runs whose refreshes a bulk `trigger` started.
+    ///
+    /// Counts `RunAgentBranchWorkflow` runs carrying `RefreshTrigger = trigger`, so a bulk
+    /// load never leaves more agent runs open than Temporal should hold at once. Zero until
+    /// the Agent Service registers the workflow.
+    ///
+    /// # Errors
+    ///
+    /// Returns a retryable [`PortError`] if Temporal's visibility store cannot be queried.
+    fn count_open_agent_runs(
+        &self,
+        trigger: RefreshTrigger,
+    ) -> BoxFuture<'_, Result<usize, PortError>>;
+
     /// Counts the running refresh workflows a bulk `trigger` started, with a visibility query.
     ///
     /// Only the refresh workflow types are counted, so other workflows carrying the same
@@ -320,11 +336,90 @@ pub trait WorkflowStarterPort: Send + Sync {
     ) -> BoxFuture<'_, Result<usize, PortError>>;
 }
 
+/// Port wrapping the `PostgresService` calls of the seed load.
+pub trait SeedLoadDataPort: Send + Sync {
+    /// Finds the undeleted works holding each work page, via `FindEntitiesByPages`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a non-retryable [`PortError`] on invalid arguments or a malformed response, or
+    /// a retryable [`PortError`] on transient `PostgresService` failures.
+    fn find_anime_page_owners(
+        &self,
+        page_keys: Vec<PageKey>,
+    ) -> BoxFuture<'_, Result<Vec<AnimePageOwner>, PortError>>;
+
+    /// Lists every source page of up to 1,000 undeleted works via `ListAnimeSourcePages`.
+    ///
+    /// Each returned owner has `is_partial_source` unset.
+    ///
+    /// # Errors
+    ///
+    /// Returns a non-retryable [`PortError`] on invalid arguments or a malformed response, or
+    /// a retryable [`PortError`] on transient `PostgresService` failures.
+    fn list_anime_source_pages(
+        &self,
+        anime_ids: Vec<Uuid>,
+    ) -> BoxFuture<'_, Result<Vec<AnimePageOwner>, PortError>>;
+
+    /// Creates unmerged works with their page links via `CreateAnime`, skipping stored ones.
+    ///
+    /// # Errors
+    ///
+    /// Returns a non-retryable [`PortError`] when a source page already belongs to another
+    /// work or an argument is invalid, or a retryable one on transient failures.
+    fn create_anime(&self, new_works: Vec<NewAnime>)
+    -> BoxFuture<'_, Result<Vec<Uuid>, PortError>>;
+
+    /// Links, moves and renames pages in one transaction via `RelinkPages`.
+    ///
+    /// Returns the works that gained, lost or renamed a page.
+    ///
+    /// # Errors
+    ///
+    /// Returns a non-retryable [`PortError`] when stored ownership conflicts with a move or an
+    /// argument is invalid, or a retryable one on transient failures.
+    fn relink_pages(
+        &self,
+        page_moves: Vec<PageMove>,
+        page_renames: Vec<PageRename>,
+    ) -> BoxFuture<'_, Result<Vec<Uuid>, PortError>>;
+
+    /// Reads a work's current version via `LoadAnime`; `None` when it is missing or deleted.
+    ///
+    /// # Errors
+    ///
+    /// Returns a non-retryable [`PortError`] on invalid arguments, or a retryable one on
+    /// transient failures.
+    fn load_anime_version(&self, anime_id: Uuid) -> BoxFuture<'_, Result<Option<i64>, PortError>>;
+
+    /// Soft-deletes a work merged into another via `DeleteAnime` at `expected_version`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a non-retryable [`PortError`] when the merge target is invalid or the work was
+    /// deleted into another work, or a retryable one on transient failures.
+    fn delete_anime(
+        &self,
+        anime_id: Uuid,
+        expected_version: i64,
+        merged_into_anime_id: Uuid,
+    ) -> BoxFuture<'_, Result<DeleteAnimeAttempt, PortError>>;
+}
+
+/// The seed load's PostgreSQL calls and the store its files live in.
+#[derive(Clone)]
+struct SeedLoadPorts {
+    data: Arc<dyn SeedLoadDataPort>,
+    store: Arc<dyn ObjectStore>,
+}
+
 /// Bundle of external service and Temporal starter ports injected into worker activities.
 #[derive(Clone)]
 pub struct UpdateServicePorts {
     catalogue: Arc<dyn CatalogueDataPort>,
     starter: Arc<dyn WorkflowStarterPort>,
+    seed_load: Option<SeedLoadPorts>,
 }
 
 impl UpdateServicePorts {
@@ -337,7 +432,41 @@ impl UpdateServicePorts {
         Self {
             catalogue: Arc::new(catalogue),
             starter: Arc::new(starter),
+            seed_load: None,
         }
+    }
+
+    /// Adds the seed load's PostgreSQL port and the seed store its files are read from.
+    ///
+    /// A worker without them refuses the seed load's activities with a non-retryable error.
+    #[must_use]
+    pub fn with_seed_load(
+        mut self,
+        data: impl SeedLoadDataPort + 'static,
+        store: Arc<dyn ObjectStore>,
+    ) -> Self {
+        self.seed_load = Some(SeedLoadPorts {
+            data: Arc::new(data),
+            store,
+        });
+        self
+    }
+
+    /// Returns the seed load's PostgreSQL port and seed store.
+    ///
+    /// # Errors
+    ///
+    /// Returns a non-retryable [`PortError`] when the worker was built without them.
+    pub fn seed_load(&self) -> Result<(&dyn SeedLoadDataPort, &dyn ObjectStore), PortError> {
+        self.seed_load
+            .as_ref()
+            .map(|seed_load| (seed_load.data.as_ref(), seed_load.store.as_ref()))
+            .ok_or_else(|| {
+                PortError::non_retryable(
+                    "this worker has no seed store or seed-load port; build its ports with \
+                     UpdateServicePorts::with_seed_load",
+                )
+            })
     }
 
     /// Returns the catalogue data port.
@@ -440,6 +569,13 @@ impl WorkflowStarterPort for NoopPort {
     fn start_entity_workflows(
         &self,
         _input: StartEntityWorkflowsInput,
+    ) -> BoxFuture<'_, Result<usize, PortError>> {
+        not_configured("WorkflowStarterPort")
+    }
+
+    fn count_open_agent_runs(
+        &self,
+        _trigger: RefreshTrigger,
     ) -> BoxFuture<'_, Result<usize, PortError>> {
         not_configured("WorkflowStarterPort")
     }

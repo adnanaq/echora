@@ -166,6 +166,10 @@ fn settings_from_vars_no_vars_uses_defaults() -> anyhow::Result<()> {
         BulkRefreshSettings::default()
     );
     assert_eq!(
+        settings.seed_store_url.as_str(),
+        "file:///app/data/seed_cleaning"
+    );
+    assert_eq!(
         settings.refresh_settings().budgeted_providers(),
         &settings.budgeted_providers
     );
@@ -196,7 +200,12 @@ fn settings_from_vars_overrides_replace_defaults() -> anyhow::Result<()> {
         ("SWEEP_PAGE_SIZE", "250"),
         ("ON_DEMAND_REFRESH_AGE_YEARS", "0"),
         ("MAX_PENDING_BULK_REFRESHES", "100"),
+        ("SEED_STORE_URL", "s3://echora-seed/cleaning"),
     ])?;
+    assert_eq!(
+        settings.seed_store_url.as_str(),
+        "s3://echora-seed/cleaning"
+    );
     assert_eq!(
         settings
             .budgeted_providers
@@ -255,6 +264,7 @@ fn settings_from_vars_overrides_replace_defaults() -> anyhow::Result<()> {
     assert!(debug_output.contains("anidb_daily_budget"));
     assert!(debug_output.contains("budgeted_providers"));
     assert!(debug_output.contains("bulk_refresh_settings"));
+    assert!(debug_output.contains("seed_store_url"));
     Ok(())
 }
 
@@ -304,6 +314,16 @@ fn settings_from_vars_invalid_budget_and_sweep_values_fail() {
             "MAX_PENDING_BULK_REFRESHES",
             "0",
             "invalid sweep settings: max_pending_bulk_refreshes must be >= 1, got 0",
+        ),
+        (
+            "SEED_STORE_URL",
+            "data/seed_cleaning",
+            "invalid SEED_STORE_URL: \"data/seed_cleaning\" is not a URL",
+        ),
+        (
+            "SEED_STORE_URL",
+            "ftp://seed-host/cleaning",
+            "invalid SEED_STORE_URL: \"ftp://seed-host/cleaning\" names no store object_store knows",
         ),
     ] {
         let error_message = load_settings_error(&[(setting_name, raw_value)]);

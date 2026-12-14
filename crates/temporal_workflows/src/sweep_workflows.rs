@@ -16,6 +16,7 @@ use crate::activities::UpdateServiceActivities;
 use crate::refresh_entity_workflows::{RefreshCharacterWorkflow, RefreshEpisodeWorkflow};
 use crate::refresh_types::RefreshTrigger;
 use crate::refresh_workflow::{RefreshAnimeWorkflow, build_update_service_activity_options};
+use crate::seed_load_types::AGENT_RUN_WORKFLOW_TYPE;
 use crate::sweep_types::{
     BULK_CAPACITY_CHECK_INTERVAL, DueCursor, RequestedMergesOutcome, SWEEP_ENTITY_TYPE_ORDER,
     StartDueRefreshesInput, SweepCatalogueInput, SweepCatalogueOutcome,
@@ -30,7 +31,7 @@ const START_DUE_REFRESHES_TIMEOUT: Duration = Duration::from_secs(120);
 /// Start-to-close timeout for `signal_requested_merges`, sized like [`START_DUE_REFRESHES_TIMEOUT`].
 const SIGNAL_REQUESTED_MERGES_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Start-to-close timeout for `count_free_bulk_refresh_slots`, one visibility count query.
+/// Start-to-close timeout for `count_remaining_refresh_capacity`, one visibility count query.
 const BULK_CAPACITY_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Builds the visibility query counting the running refreshes a bulk `trigger` started.
@@ -57,6 +58,30 @@ pub fn build_running_refreshes_query(trigger: RefreshTrigger) -> String {
         RefreshAnimeWorkflow::run.name(),
         RefreshEpisodeWorkflow::run.name(),
         RefreshCharacterWorkflow::run.name(),
+    )
+}
+
+/// Builds the visibility query counting the open agent runs a bulk `trigger`'s refreshes started.
+///
+/// Agent runs carry the `RefreshTrigger` of the refresh that started them (ECHO-165), so the
+/// seed load can wait for the Agent Service as well as for its own refreshes.
+///
+/// # Examples
+///
+/// ```
+/// use temporal_workflows::{RefreshTrigger, build_open_agent_runs_query};
+///
+/// assert_eq!(
+///     build_open_agent_runs_query(RefreshTrigger::Seed),
+///     "RefreshTrigger = 'seed' AND ExecutionStatus = 'Running' \
+///      AND WorkflowType = 'RunAgentBranchWorkflow'"
+/// );
+/// ```
+#[must_use]
+pub fn build_open_agent_runs_query(trigger: RefreshTrigger) -> String {
+    format!(
+        "{REFRESH_TRIGGER_SEARCH_ATTRIBUTE} = '{trigger}' AND ExecutionStatus = 'Running' \
+         AND WorkflowType = '{AGENT_RUN_WORKFLOW_TYPE}'"
     )
 }
 
@@ -119,31 +144,50 @@ pub(crate) enum CapacityWait {
     ContinueAsNew,
 }
 
-/// Waits until fewer than `MAX_PENDING_BULK_REFRESHES` of `trigger`'s refreshes are running.
+/// The open runs a bulk workflow keeps below `MAX_PENDING_BULK_REFRESHES`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CountedRuns {
+    /// The refresh workflows the trigger started.
+    Refreshes,
+    /// The Agent Service runs those refreshes started.
+    AgentRuns,
+}
+
+/// Waits until fewer than `MAX_PENDING_BULK_REFRESHES` of `trigger`'s `counted_runs` are open.
 ///
-/// Checks with `count_free_bulk_refresh_slots` and sleeps [`BULK_CAPACITY_CHECK_INTERVAL`] on a
-/// workflow timer between checks, so a long wait costs a few events per check and never
-/// polls the visibility store in a tight loop. Returns [`CapacityWait::ContinueAsNew`] when
-/// Temporal suggests it, so a wait of hours never grows one run's history without bound.
-pub(crate) async fn wait_for_bulk_refresh_capacity<W>(
+/// Checks with `count_remaining_refresh_capacity` or `count_remaining_agent_run_capacity` and sleeps
+/// [`BULK_CAPACITY_CHECK_INTERVAL`] on a workflow timer between checks, so a long wait costs a
+/// few events per check and never polls the visibility store in a tight loop. Returns
+/// [`CapacityWait::ContinueAsNew`] when Temporal suggests it, so a wait of hours never grows
+/// one run's history without bound.
+pub(crate) async fn wait_for_bulk_capacity<W>(
     ctx: &WorkflowContext<W>,
     trigger: RefreshTrigger,
+    counted_runs: CountedRuns,
 ) -> WorkflowResult<CapacityWait> {
     loop {
-        let free_slots = ctx
-            .execute_activity(
-                UpdateServiceActivities::count_free_bulk_refresh_slots,
-                trigger,
-                build_update_service_activity_options(
-                    BULK_CAPACITY_CHECK_TIMEOUT,
-                    None,
+        let options =
+            build_update_service_activity_options(BULK_CAPACITY_CHECK_TIMEOUT, None, trigger, None);
+        let remaining_capacity = match counted_runs {
+            CountedRuns::Refreshes => {
+                ctx.execute_activity(
+                    UpdateServiceActivities::count_remaining_refresh_capacity,
                     trigger,
-                    None,
-                ),
-            )
-            .await?;
-        if free_slots > 0 {
-            return Ok(CapacityWait::Ready(free_slots));
+                    options,
+                )
+                .await?
+            }
+            CountedRuns::AgentRuns => {
+                ctx.execute_activity(
+                    UpdateServiceActivities::count_remaining_agent_run_capacity,
+                    trigger,
+                    options,
+                )
+                .await?
+            }
+        };
+        if remaining_capacity > 0 {
+            return Ok(CapacityWait::Ready(remaining_capacity));
         }
         if ctx.continue_as_new_suggested() {
             return Ok(CapacityWait::ContinueAsNew);
@@ -243,10 +287,11 @@ async fn run_sweep_page(
         ..stored_input
     };
 
-    let free_slots = match wait_for_bulk_refresh_capacity(ctx, RefreshTrigger::Sweep).await? {
-        CapacityWait::Ready(free_slots) => free_slots,
-        CapacityWait::ContinueAsNew => return continue_sweep_as_new(ctx, input),
-    };
+    let remaining_capacity =
+        match wait_for_bulk_capacity(ctx, RefreshTrigger::Sweep, CountedRuns::Refreshes).await? {
+            CapacityWait::Ready(remaining_capacity) => remaining_capacity,
+            CapacityWait::ContinueAsNew => return continue_sweep_as_new(ctx, input),
+        };
 
     let page = ctx
         .execute_activity(
@@ -255,7 +300,7 @@ async fn run_sweep_page(
                 entity_type: input.entity_type,
                 due_before,
                 previous_page_cursor: input.previous_page_cursor,
-                free_slots,
+                remaining_capacity,
             },
             build_update_service_activity_options(
                 START_DUE_REFRESHES_TIMEOUT,

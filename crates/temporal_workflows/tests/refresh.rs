@@ -452,6 +452,13 @@ impl WorkflowStarterPort for FakePorts {
         let running_count = guard.running_refresh_counts.pop_front().unwrap_or(0);
         Box::pin(async move { Ok(running_count) })
     }
+
+    fn count_open_agent_runs(
+        &self,
+        _trigger: RefreshTrigger,
+    ) -> BoxFuture<'_, Result<usize, PortError>> {
+        Box::pin(async { Ok(0) })
+    }
 }
 
 fn build_page_summary(
@@ -4752,7 +4759,7 @@ async fn start_due_refreshes_pages_with_cursor_and_starts_sweep_refreshes() {
                 entity_type: EntityType::Anime,
                 due_before: sweep_time(0),
                 previous_page_cursor: None,
-                free_slots: 500,
+                remaining_capacity: 500,
             },
         )
         .await
@@ -4767,7 +4774,7 @@ async fn start_due_refreshes_pages_with_cursor_and_starts_sweep_refreshes() {
                 entity_type: EntityType::Anime,
                 due_before: sweep_time(0),
                 previous_page_cursor: first_page.next_page_cursor,
-                free_slots: 500,
+                remaining_capacity: 500,
             },
         )
         .await
@@ -4782,7 +4789,7 @@ async fn start_due_refreshes_pages_with_cursor_and_starts_sweep_refreshes() {
                 entity_type: EntityType::Anime,
                 due_before: sweep_time(0),
                 previous_page_cursor: Some(third_due.to_cursor()),
-                free_slots: 500,
+                remaining_capacity: 500,
             },
         )
         .await
@@ -4797,7 +4804,7 @@ async fn start_due_refreshes_pages_with_cursor_and_starts_sweep_refreshes() {
                 entity_type: EntityType::Anime,
                 due_before: sweep_time(0),
                 previous_page_cursor: None,
-                free_slots: 1,
+                remaining_capacity: 1,
             },
         )
         .await
@@ -4860,7 +4867,7 @@ async fn start_due_refreshes_refused_listing_returns_non_retryable_failure() {
                 entity_type: EntityType::Character,
                 due_before: sweep_time(0),
                 previous_page_cursor: None,
-                free_slots: 500,
+                remaining_capacity: 500,
             },
         )
         .await
@@ -4924,7 +4931,7 @@ async fn signal_requested_merges_signals_one_page_under_review_trigger() {
 }
 
 #[tokio::test]
-async fn count_free_bulk_refresh_slots_returns_slots_left_below_pending_cap() {
+async fn count_remaining_refresh_capacity_returns_starts_left_below_pending_cap() {
     let fake = FakePorts::default();
     fake.state.lock().expect("lock").running_refresh_counts = VecDeque::from([2, 3, 4, 0]);
     let env = build_bulk_activity_environment(
@@ -4939,18 +4946,18 @@ async fn count_free_bulk_refresh_slots_returns_slots_left_below_pending_cap() {
         RefreshTrigger::Sweep,
         RefreshTrigger::Seed,
     ];
-    let mut free_slots = Vec::new();
+    let mut remaining_capacity = Vec::new();
     for trigger in triggers {
-        free_slots.push(
+        remaining_capacity.push(
             env.run(
-                UpdateServiceActivities::count_free_bulk_refresh_slots,
+                UpdateServiceActivities::count_remaining_refresh_capacity,
                 trigger,
             )
             .await
-            .expect("free slots counted"),
+            .expect("remaining capacity counted"),
         );
     }
-    assert_eq!(free_slots, vec![1, 0, 0, 3]);
+    assert_eq!(remaining_capacity, vec![1, 0, 0, 3]);
     assert_eq!(
         fake.state.lock().expect("lock").counted_triggers,
         triggers.to_vec()
@@ -5471,7 +5478,7 @@ async fn bulk_listing_activities_heartbeat_while_listing_runs() {
                 entity_type: EntityType::Episode,
                 due_before: sweep_time(0),
                 previous_page_cursor: None,
-                free_slots: 500,
+                remaining_capacity: 500,
             },
         )
         .await
