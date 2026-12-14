@@ -36,10 +36,13 @@ service PostgresService {
   // Find which of the given provider pages belong to an undeleted entity, with its version.
   rpc FindEntitiesByPages(FindEntitiesByPagesRequest) returns (FindEntitiesByPagesResponse);
 
+  // List every source page of up to 1,000 undeleted works.
+  rpc ListAnimeSourcePages(ListAnimeSourcePagesRequest) returns (ListAnimeSourcePagesResponse);
+
   // Create unmerged works with caller-assigned IDs and page links, skipping existing works.
   rpc CreateAnime(CreateAnimeRequest) returns (CreateAnimeResponse);
 
-  // Link or move provider pages between works and return affected work IDs to merge again.
+  // Link, move or rename provider pages of works and return affected work IDs to merge again.
   rpc RelinkPages(RelinkPagesRequest) returns (RelinkPagesResponse);
 
   // Soft-delete a work with version checking, remove its links and graph edges, and emit anime.deleted.
@@ -212,6 +215,22 @@ message PageOwner {
   int64 version = 4;
 }
 
+// Request listing the source pages of up to 1,000 works.
+message ListAnimeSourcePagesRequest {
+  repeated string anime_ids = 1;
+}
+
+// Source pages of the requested works; a deleted or unknown work has none.
+message ListAnimeSourcePagesResponse {
+  repeated AnimeSourcePage source_pages = 1;
+}
+
+// One source page of a work.
+message AnimeSourcePage {
+  string anime_id = 1;
+  shared_proto.v1.PageKey page_key = 2;
+}
+
 // Request to create one or more unmerged works with their initial page links.
 message CreateAnimeRequest {
   repeated NewAnime new_works = 1;
@@ -229,9 +248,16 @@ message CreateAnimeResponse {
   repeated string created_anime_ids = 1;
 }
 
-// Request carrying page links or moves to apply atomically.
+// Request carrying page links, moves and renames to apply atomically.
 message RelinkPagesRequest {
   repeated PageMove page_moves = 1;
+  repeated PageRename page_renames = 2;
+}
+
+// One work page whose address its provider changed; every row naming old_page_key moves to new_page_key.
+message PageRename {
+  shared_proto.v1.PageKey old_page_key = 1;
+  shared_proto.v1.PageKey new_page_key = 2;
 }
 
 // One page link or move between works; empty from_anime_id links an unowned page to to_anime_id.

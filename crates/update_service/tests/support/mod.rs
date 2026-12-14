@@ -32,16 +32,17 @@ use echora_protos::postgres_service_proto::v1::{
     CreateAnimeRequest, CreateAnimeResponse, DeleteAnimeRequest, DeleteAnimeResponse, DueEntity,
     EntityPage, FindEntitiesByPagesRequest, FindEntitiesByPagesResponse, GetAnimeRequest,
     GetAnimeResponse, GetCharacterRequest, GetCharacterResponse, GetEpisodeRequest,
-    GetEpisodeResponse, ListDueEntitiesRequest, ListDueEntitiesResponse, ListDuePagesRequest,
-    ListDuePagesResponse, ListEntityVersionsRequest, ListEntityVersionsResponse,
-    ListEpisodesRequest, ListEpisodesResponse, ListRequestedMergesRequest,
-    ListRequestedMergesResponse, ListUpcomingEpisodesRequest, ListUpcomingEpisodesResponse,
-    LoadAnimeRequest, LoadAnimeResponse, LoadCharacterRequest, LoadCharacterResponse,
-    LoadEpisodeRequest, LoadEpisodeResponse, LoadRefreshStateRequest, LoadRefreshStateResponse,
-    MarkEpisodeAiredRequest, MarkEpisodeAiredResponse, RecordRefreshRequest, RecordRefreshResponse,
-    RelinkPagesRequest, RelinkPagesResponse, SaveAnimeRequest, SaveAnimeResponse,
-    SaveCharacterRequest, SaveCharacterResponse, SaveEpisodeRequest, SaveEpisodeResponse,
-    StorePageRequest, StorePageResponse,
+    GetEpisodeResponse, ListAnimeSourcePagesRequest, ListAnimeSourcePagesResponse,
+    ListDueEntitiesRequest, ListDueEntitiesResponse, ListDuePagesRequest, ListDuePagesResponse,
+    ListEntityVersionsRequest, ListEntityVersionsResponse, ListEpisodesRequest,
+    ListEpisodesResponse, ListRequestedMergesRequest, ListRequestedMergesResponse,
+    ListUpcomingEpisodesRequest, ListUpcomingEpisodesResponse, LoadAnimeRequest, LoadAnimeResponse,
+    LoadCharacterRequest, LoadCharacterResponse, LoadEpisodeRequest, LoadEpisodeResponse,
+    LoadRefreshStateRequest, LoadRefreshStateResponse, MarkEpisodeAiredRequest,
+    MarkEpisodeAiredResponse, RecordRefreshRequest, RecordRefreshResponse, RelinkPagesRequest,
+    RelinkPagesResponse, SaveAnimeRequest, SaveAnimeResponse, SaveCharacterRequest,
+    SaveCharacterResponse, SaveEpisodeRequest, SaveEpisodeResponse, StorePageRequest,
+    StorePageResponse,
 };
 use echora_protos::shared_proto::v1::{
     EntityType as ProtoEntityType, PageKey, PageResponse, PageSource, RunState, StoredPage,
@@ -470,6 +471,13 @@ impl PostgresService for ConfigurableCatalogueMock {
         &self,
         _request: Request<FindEntitiesByPagesRequest>,
     ) -> Result<Response<FindEntitiesByPagesResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn list_anime_source_pages(
+        &self,
+        _request: Request<ListAnimeSourcePagesRequest>,
+    ) -> Result<Response<ListAnimeSourcePagesResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
 

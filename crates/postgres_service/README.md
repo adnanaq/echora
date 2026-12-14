@@ -17,7 +17,8 @@ The service is defined in `protos/postgres_service/v1/postgres_service.proto`.
 | `LoadCharacter` | Returns a character's source pages, corrections and version |
 | `SaveCharacter` | Saves a merged character, with the works its `animeography` names, each by its work page |
 | `FindEntitiesByPages` | Batch-looks up undeleted anime, episode and character owners of provider pages with their roles and versions |
-| `CreateAnime`, `RelinkPages`, `DeleteAnime` | Creates unmerged works with UUIDv7 IDs and page links, links or moves pages between works, and soft-deletes works (cascading to child episodes) with optimistic version checking and idempotent retries |
+| `ListAnimeSourcePages` | Lists every source page of up to 1,000 undeleted works, so the seed load sees the pages a release no longer lists |
+| `CreateAnime`, `RelinkPages`, `DeleteAnime` | Creates unmerged works with UUIDv7 IDs and page links, links, moves or renames pages of works, and soft-deletes works (cascading to child episodes) with optimistic version checking and idempotent retries |
 | `LoadRefreshState`, `RecordRefresh` | Loads where a refresh starts (an entity's linked pages with their fetch state, its merge version, its version and whether a merge is requested), and records refresh outcomes with the version the refresh loaded, clearing a merge request a refresh with nothing to merge could not serve |
 | `ListDueEntities` | Pages through one entity type's due entities: works, episodes and characters of ongoing and upcoming works |
 | `ListUpcomingEpisodes`, `ListRequestedMerges`, `ListDuePages` | Lists upcoming episodes, pending merges, and one provider's due source pages for the budgeted fetcher |

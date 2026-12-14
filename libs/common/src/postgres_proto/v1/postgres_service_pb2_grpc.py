@@ -80,6 +80,11 @@ class PostgresServiceStub:
                 request_serializer=v1_dot_postgres__service__pb2.FindEntitiesByPagesRequest.SerializeToString,
                 response_deserializer=v1_dot_postgres__service__pb2.FindEntitiesByPagesResponse.FromString,
                 _registered_method=True)
+        self.ListAnimeSourcePages = channel.unary_unary(
+                '/postgres_service.v1.PostgresService/ListAnimeSourcePages',
+                request_serializer=v1_dot_postgres__service__pb2.ListAnimeSourcePagesRequest.SerializeToString,
+                response_deserializer=v1_dot_postgres__service__pb2.ListAnimeSourcePagesResponse.FromString,
+                _registered_method=True)
         self.CreateAnime = channel.unary_unary(
                 '/postgres_service.v1.PostgresService/CreateAnime',
                 request_serializer=v1_dot_postgres__service__pb2.CreateAnimeRequest.SerializeToString,
@@ -219,6 +224,13 @@ class PostgresServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def ListAnimeSourcePages(self, request, context):
+        """List every source page of up to 1,000 undeleted works.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
     def CreateAnime(self, request, context):
         """Create unmerged works with caller-assigned IDs and page links, skipping existing works.
         """
@@ -227,7 +239,7 @@ class PostgresServiceServicer:
         raise NotImplementedError('Method not implemented!')
 
     def RelinkPages(self, request, context):
-        """Link or move provider pages between works and return affected work IDs to merge again.
+        """Link, move or rename provider pages of works and return affected work IDs to merge again.
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -364,6 +376,11 @@ def add_PostgresServiceServicer_to_server(servicer, server):
                     servicer.FindEntitiesByPages,
                     request_deserializer=v1_dot_postgres__service__pb2.FindEntitiesByPagesRequest.FromString,
                     response_serializer=v1_dot_postgres__service__pb2.FindEntitiesByPagesResponse.SerializeToString,
+            ),
+            'ListAnimeSourcePages': grpc.unary_unary_rpc_method_handler(
+                    servicer.ListAnimeSourcePages,
+                    request_deserializer=v1_dot_postgres__service__pb2.ListAnimeSourcePagesRequest.FromString,
+                    response_serializer=v1_dot_postgres__service__pb2.ListAnimeSourcePagesResponse.SerializeToString,
             ),
             'CreateAnime': grpc.unary_unary_rpc_method_handler(
                     servicer.CreateAnime,
@@ -680,6 +697,33 @@ class PostgresService:
             '/postgres_service.v1.PostgresService/FindEntitiesByPages',
             v1_dot_postgres__service__pb2.FindEntitiesByPagesRequest.SerializeToString,
             v1_dot_postgres__service__pb2.FindEntitiesByPagesResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def ListAnimeSourcePages(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/postgres_service.v1.PostgresService/ListAnimeSourcePages',
+            v1_dot_postgres__service__pb2.ListAnimeSourcePagesRequest.SerializeToString,
+            v1_dot_postgres__service__pb2.ListAnimeSourcePagesResponse.FromString,
             options,
             channel_credentials,
             insecure,

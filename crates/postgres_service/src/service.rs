@@ -10,11 +10,12 @@ use opentelemetry::metrics::Gauge;
 use postgres_db::{
     DueCursor, DueEntitiesQuery, EpisodeListEntry, FetchOutcome, FieldCorrectionRecord,
     LoadedSourcePage, PageObservation, PageResponse, PageSource, RefreshOutcome, create_anime,
-    delete_anime, find_entities_by_pages, list_due_entities, list_due_pages, list_entity_versions,
-    list_requested_merges, list_upcoming_episodes, list_visible_episodes, load_anime,
-    load_character, load_episode, load_refresh_state, mark_episode_aired, read_visible_anime,
-    read_visible_character, read_visible_episode, record_page_observation, record_refresh,
-    relink_pages, save_anime, save_character, save_episode, to_proto_timestamp,
+    delete_anime, find_entities_by_pages, list_anime_source_pages, list_due_entities,
+    list_due_pages, list_entity_versions, list_requested_merges, list_upcoming_episodes,
+    list_visible_episodes, load_anime, load_character, load_episode, load_refresh_state,
+    mark_episode_aired, read_visible_anime, read_visible_character, read_visible_episode,
+    record_page_observation, record_refresh, relink_pages, save_anime, save_character,
+    save_episode, to_proto_timestamp,
 };
 use prost::Message as _;
 use sqlx::PgPool;
@@ -24,8 +25,9 @@ use uuid::Uuid;
 
 use crate::anime_links_mapping::{
     build_create_anime_response, build_delete_anime_response, build_find_entities_response,
-    build_relink_pages_response, parse_create_anime_request, parse_delete_anime_request,
-    parse_find_entities_request, parse_relink_pages_request,
+    build_list_anime_source_pages_response, build_relink_pages_response,
+    parse_create_anime_request, parse_delete_anime_request, parse_find_entities_request,
+    parse_list_anime_source_pages_request, parse_relink_pages_request,
 };
 use crate::anime_mapping::{build_save_anime_input, parse_proto_timestamp};
 use crate::anime_relations_mapping::map_entity_type;
@@ -41,8 +43,9 @@ use postgres_service_proto::v1::{
     DueCursor as ProtoDueCursor, DueEntity as ProtoDueEntity, DuePage as ProtoDuePage,
     EntityPage as ProtoEntityPage, EntityVersion as ProtoEntityVersion, FindEntitiesByPagesRequest,
     FindEntitiesByPagesResponse, GetAnimeRequest, GetAnimeResponse, GetCharacterRequest,
-    GetCharacterResponse, GetEpisodeRequest, GetEpisodeResponse, ListDueEntitiesRequest,
-    ListDueEntitiesResponse, ListDuePagesRequest, ListDuePagesResponse, ListEntityVersionsRequest,
+    GetCharacterResponse, GetEpisodeRequest, GetEpisodeResponse, ListAnimeSourcePagesRequest,
+    ListAnimeSourcePagesResponse, ListDueEntitiesRequest, ListDueEntitiesResponse,
+    ListDuePagesRequest, ListDuePagesResponse, ListEntityVersionsRequest,
     ListEntityVersionsResponse, ListEpisodesRequest, ListEpisodesResponse,
     ListRequestedMergesRequest, ListRequestedMergesResponse, ListUpcomingEpisodesRequest,
     ListUpcomingEpisodesResponse, LoadAnimeRequest, LoadAnimeResponse, LoadCharacterRequest,
@@ -376,6 +379,25 @@ impl PostgresService for PostgresGrpcService {
         Ok(Response::new(build_find_entities_response(page_owners)))
     }
 
+    /// Lists every source page of up to 1,000 undeleted works.
+    ///
+    /// # Errors
+    ///
+    /// Returns `INVALID_ARGUMENT` for a malformed work ID or more than 1,000 works, or the
+    /// mapped status of a database error.
+    async fn list_anime_source_pages(
+        &self,
+        request: Request<ListAnimeSourcePagesRequest>,
+    ) -> Result<Response<ListAnimeSourcePagesResponse>, Status> {
+        let anime_ids = parse_list_anime_source_pages_request(request.into_inner())?;
+        let source_pages = list_anime_source_pages(&self.pool, &anime_ids)
+            .await
+            .map_err(|database_error| map_db_error(&database_error))?;
+        Ok(Response::new(build_list_anime_source_pages_response(
+            source_pages,
+        )))
+    }
+
     /// Creates unmerged works with caller-assigned IDs and page links, skipping existing works.
     ///
     /// # Errors
@@ -408,10 +430,15 @@ impl PostgresService for PostgresGrpcService {
         request: Request<RelinkPagesRequest>,
     ) -> Result<Response<RelinkPagesResponse>, Status> {
         let traceparent = extract_traceparent(&request);
-        let page_moves = parse_relink_pages_request(request.into_inner())?;
-        let affected_anime_ids = relink_pages(&self.pool, &page_moves, traceparent.as_deref())
-            .await
-            .map_err(|database_error| map_db_error(&database_error))?;
+        let (page_moves, page_renames) = parse_relink_pages_request(request.into_inner())?;
+        let affected_anime_ids = relink_pages(
+            &self.pool,
+            &page_moves,
+            &page_renames,
+            traceparent.as_deref(),
+        )
+        .await
+        .map_err(|database_error| map_db_error(&database_error))?;
         Ok(Response::new(build_relink_pages_response(
             affected_anime_ids,
         )))
@@ -2594,6 +2621,7 @@ mod tests {
                         to_anime_id: entity_id.clone(),
                         is_partial_source: false,
                     }],
+                    page_renames: Vec::new(),
                 }))
                 .await
                 .map(|_| ()),
@@ -2878,6 +2906,7 @@ mod tests {
                     to_anime_id: valid_uuid.clone(),
                     is_partial_source: false,
                 }],
+                page_renames: Vec::new(),
             },
             RelinkPagesRequest {
                 page_moves: vec![postgres_service_proto::v1::PageMove {
@@ -2886,6 +2915,7 @@ mod tests {
                     to_anime_id: valid_uuid.clone(),
                     is_partial_source: false,
                 }],
+                page_renames: Vec::new(),
             },
             RelinkPagesRequest {
                 page_moves: vec![postgres_service_proto::v1::PageMove {
@@ -2894,6 +2924,7 @@ mod tests {
                     to_anime_id: valid_uuid.clone(),
                     is_partial_source: false,
                 }],
+                page_renames: Vec::new(),
             },
             RelinkPagesRequest {
                 page_moves: vec![postgres_service_proto::v1::PageMove {
@@ -2902,6 +2933,7 @@ mod tests {
                     to_anime_id: "bad-to".to_owned(),
                     is_partial_source: false,
                 }],
+                page_renames: Vec::new(),
             },
         ] {
             assert_eq!(
@@ -3097,6 +3129,7 @@ mod tests {
                     to_anime_id: second_work_id.to_string(),
                     is_partial_source: false,
                 }],
+                page_renames: Vec::new(),
             })
             .await
             .expect("RelinkPages succeeds")

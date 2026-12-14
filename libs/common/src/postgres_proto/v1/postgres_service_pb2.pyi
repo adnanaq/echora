@@ -204,6 +204,26 @@ class PageOwner(_message.Message):
     version: int
     def __init__(self, page_key: _Optional[_Union[_merge_pb2.PageKey, _Mapping]] = ..., entity_id: _Optional[str] = ..., is_partial_source: _Optional[bool] = ..., version: _Optional[int] = ...) -> None: ...
 
+class ListAnimeSourcePagesRequest(_message.Message):
+    __slots__ = ("anime_ids",)
+    ANIME_IDS_FIELD_NUMBER: _ClassVar[int]
+    anime_ids: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, anime_ids: _Optional[_Iterable[str]] = ...) -> None: ...
+
+class ListAnimeSourcePagesResponse(_message.Message):
+    __slots__ = ("source_pages",)
+    SOURCE_PAGES_FIELD_NUMBER: _ClassVar[int]
+    source_pages: _containers.RepeatedCompositeFieldContainer[AnimeSourcePage]
+    def __init__(self, source_pages: _Optional[_Iterable[_Union[AnimeSourcePage, _Mapping]]] = ...) -> None: ...
+
+class AnimeSourcePage(_message.Message):
+    __slots__ = ("anime_id", "page_key")
+    ANIME_ID_FIELD_NUMBER: _ClassVar[int]
+    PAGE_KEY_FIELD_NUMBER: _ClassVar[int]
+    anime_id: str
+    page_key: _merge_pb2.PageKey
+    def __init__(self, anime_id: _Optional[str] = ..., page_key: _Optional[_Union[_merge_pb2.PageKey, _Mapping]] = ...) -> None: ...
+
 class CreateAnimeRequest(_message.Message):
     __slots__ = ("new_works",)
     NEW_WORKS_FIELD_NUMBER: _ClassVar[int]
@@ -227,10 +247,20 @@ class CreateAnimeResponse(_message.Message):
     def __init__(self, created_anime_ids: _Optional[_Iterable[str]] = ...) -> None: ...
 
 class RelinkPagesRequest(_message.Message):
-    __slots__ = ("page_moves",)
+    __slots__ = ("page_moves", "page_renames")
     PAGE_MOVES_FIELD_NUMBER: _ClassVar[int]
+    PAGE_RENAMES_FIELD_NUMBER: _ClassVar[int]
     page_moves: _containers.RepeatedCompositeFieldContainer[PageMove]
-    def __init__(self, page_moves: _Optional[_Iterable[_Union[PageMove, _Mapping]]] = ...) -> None: ...
+    page_renames: _containers.RepeatedCompositeFieldContainer[PageRename]
+    def __init__(self, page_moves: _Optional[_Iterable[_Union[PageMove, _Mapping]]] = ..., page_renames: _Optional[_Iterable[_Union[PageRename, _Mapping]]] = ...) -> None: ...
+
+class PageRename(_message.Message):
+    __slots__ = ("old_page_key", "new_page_key")
+    OLD_PAGE_KEY_FIELD_NUMBER: _ClassVar[int]
+    NEW_PAGE_KEY_FIELD_NUMBER: _ClassVar[int]
+    old_page_key: _merge_pb2.PageKey
+    new_page_key: _merge_pb2.PageKey
+    def __init__(self, old_page_key: _Optional[_Union[_merge_pb2.PageKey, _Mapping]] = ..., new_page_key: _Optional[_Union[_merge_pb2.PageKey, _Mapping]] = ...) -> None: ...
 
 class PageMove(_message.Message):
     __slots__ = ("page_key", "from_anime_id", "to_anime_id", "is_partial_source")

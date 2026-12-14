@@ -16,11 +16,12 @@ use chrono::{Duration, Utc};
 use echora_domain::{EntityType, PageKey, Provider};
 use postgres_db::{
     AnimeCompanyInput, AnimeRelationClaimInput, AnimeRelationInput, AnimeRelationsAndGraphInput,
-    AnimeSourceMaterialInput, CHARACTER_HASH_FORMAT, CharacterAppearanceInput, CompanyXrefInput,
-    DeleteAnimeInput, DeleteAnimeOutcome, EPISODE_HASH_FORMAT, EpisodeListEntry, EpisodeReference,
-    FetchOutcome, NewAnimeInput, PageMoveInput, PageObservation, PageOwnerRecord, PageResponse,
-    PageSource, SaveCharacterInput, SaveEpisodeInput, SourceMaterialXrefInput, create_anime,
-    delete_anime, delete_episode, find_entities_by_pages, link_anime_source_page,
+    AnimeSourceMaterialInput, AnimeSourcePageRecord, CHARACTER_HASH_FORMAT,
+    CharacterAppearanceInput, CompanyXrefInput, DeleteAnimeInput, DeleteAnimeOutcome,
+    EPISODE_HASH_FORMAT, EpisodeListEntry, EpisodeReference, FetchOutcome, NewAnimeInput,
+    PageMoveInput, PageObservation, PageOwnerRecord, PageRenameInput, PageResponse, PageSource,
+    SaveCharacterInput, SaveEpisodeInput, SourceMaterialXrefInput, create_anime, delete_anime,
+    delete_episode, find_entities_by_pages, link_anime_source_page, list_anime_source_pages,
     list_character_anime, load_anime, read_visible_anime, read_visible_episode,
     record_page_observation, relink_pages, save_anime, save_character, save_episode,
 };
@@ -403,6 +404,77 @@ async fn find_entities_by_pages_returns_anime_episode_and_character_owners_with_
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn list_anime_source_pages_returns_undeleted_works_source_pages_only(pool: PgPool) {
+    let listed_work_id = Uuid::now_v7();
+    let deleted_work_id = Uuid::now_v7();
+    create_anime(
+        &pool,
+        &[
+            NewAnimeInput {
+                anime_id: listed_work_id,
+                source_pages: vec![
+                    build_page_key(Provider::Kitsu, EntityType::Anime, "41"),
+                    build_page_key(Provider::Mal, EntityType::Anime, "41"),
+                ],
+                partial_source_pages: vec![build_page_key(
+                    Provider::AniList,
+                    EntityType::Anime,
+                    "41",
+                )],
+            },
+            NewAnimeInput {
+                anime_id: deleted_work_id,
+                source_pages: vec![build_page_key(Provider::Mal, EntityType::Anime, "42")],
+                partial_source_pages: Vec::new(),
+            },
+        ],
+        None,
+    )
+    .await
+    .expect("create works");
+    delete_anime(
+        &pool,
+        &DeleteAnimeInput {
+            anime_id: deleted_work_id,
+            expected_version: 1,
+            merged_into_anime_id: None,
+        },
+        None,
+    )
+    .await
+    .expect("delete work");
+
+    assert_eq!(
+        list_anime_source_pages(&pool, &[deleted_work_id, listed_work_id, Uuid::now_v7()])
+            .await
+            .expect("list source pages"),
+        vec![
+            AnimeSourcePageRecord {
+                anime_id: listed_work_id,
+                page_key: build_page_key(Provider::Kitsu, EntityType::Anime, "41"),
+            },
+            AnimeSourcePageRecord {
+                anime_id: listed_work_id,
+                page_key: build_page_key(Provider::Mal, EntityType::Anime, "41"),
+            },
+        ]
+    );
+    assert_eq!(
+        list_anime_source_pages(&pool, &[])
+            .await
+            .expect("empty request"),
+        Vec::new()
+    );
+    let too_many_error = list_anime_source_pages(&pool, &vec![listed_work_id; 1_001])
+        .await
+        .expect_err("too many works");
+    assert!(too_many_error.is_invalid_argument());
+    assert!(too_many_error.to_string().contains(
+        "anime_ids names 1001 works, but one request lists the source pages of at most 1000"
+    ));
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn create_anime_empty_and_idempotent_retry_skips_existing_works(pool: PgPool) {
     assert_eq!(
         create_anime(&pool, &[], None).await.expect("empty batch"),
@@ -736,6 +808,7 @@ async fn relink_pages_moves_source_page_updates_relations_and_graph_edges(pool: 
             to_anime_id: new_owner_id,
             is_partial_source: false,
         }],
+        &[],
         Some(traceparent),
     )
     .await
@@ -863,6 +936,7 @@ async fn relink_pages_moves_source_page_updates_character_edges_version_and_even
                 is_partial_source: false,
             },
         ],
+        &[],
         Some(traceparent),
     )
     .await
@@ -909,7 +983,9 @@ async fn relink_pages_moves_source_page_updates_character_edges_version_and_even
 #[sqlx::test(migrations = "./migrations")]
 async fn relink_pages_promotes_partial_source_handles_moves_demotion_and_retries(pool: PgPool) {
     assert_eq!(
-        relink_pages(&pool, &[], None).await.expect("empty moves"),
+        relink_pages(&pool, &[], &[], None)
+            .await
+            .expect("empty moves"),
         Vec::<Uuid>::new()
     );
 
@@ -984,7 +1060,7 @@ async fn relink_pages_promotes_partial_source_handles_moves_demotion_and_retries
             is_partial_source: true,
         },
     ];
-    let affected = relink_pages(&pool, &moves, None)
+    let affected = relink_pages(&pool, &moves, &[], None)
         .await
         .expect("apply moves");
     let mut expected = vec![first_work_id, second_work_id, third_work_id];
@@ -993,7 +1069,7 @@ async fn relink_pages_promotes_partial_source_handles_moves_demotion_and_retries
 
     // Repeating the same moves is an idempotent no-op.
     assert_eq!(
-        relink_pages(&pool, &moves, None)
+        relink_pages(&pool, &moves, &[], None)
             .await
             .expect("retry moves"),
         Vec::<Uuid>::new()
@@ -1017,6 +1093,7 @@ async fn relink_pages_promotes_partial_source_handles_moves_demotion_and_retries
                 is_partial_source: true,
             },
         ],
+        &[],
         None,
     )
     .await
@@ -1042,6 +1119,7 @@ async fn relink_pages_promotes_partial_source_handles_moves_demotion_and_retries
             to_anime_id: second_work_id,
             is_partial_source: true,
         }],
+        &[],
         None,
     )
     .await
@@ -1061,6 +1139,7 @@ async fn relink_pages_promotes_partial_source_handles_moves_demotion_and_retries
             to_anime_id: second_work_id,
             is_partial_source: false,
         }],
+        &[],
         None,
     )
     .await
@@ -1073,6 +1152,7 @@ async fn relink_pages_promotes_partial_source_handles_moves_demotion_and_retries
             to_anime_id: first_work_id,
             is_partial_source: true,
         }],
+        &[],
         None,
     )
     .await
@@ -1097,6 +1177,7 @@ async fn relink_pages_promotes_partial_source_handles_moves_demotion_and_retries
             to_anime_id: third_work_id,
             is_partial_source: false,
         }],
+        &[],
         None,
     )
     .await
@@ -1163,6 +1244,7 @@ async fn relink_pages_swaps_same_provider_pages_between_works(pool: PgPool) {
                 is_partial_source: false,
             },
         ],
+        &[],
         None,
     )
     .await
@@ -1273,7 +1355,7 @@ async fn relink_pages_moved_source_page_releases_episodes_and_moving_back_restor
         is_partial_source: false,
     };
 
-    relink_pages(&pool, std::slice::from_ref(&move_to_gaining), None)
+    relink_pages(&pool, std::slice::from_ref(&move_to_gaining), &[], None)
         .await
         .expect("move the Kitsu page");
 
@@ -1294,7 +1376,7 @@ async fn relink_pages_moved_source_page_releases_episodes_and_moving_back_restor
         (3, false, false)
     );
 
-    let retried_ids = relink_pages(&pool, &[move_to_gaining], None)
+    let retried_ids = relink_pages(&pool, &[move_to_gaining], &[], None)
         .await
         .expect("retry the move");
     assert_eq!(retried_ids, Vec::<Uuid>::new());
@@ -1344,6 +1426,7 @@ async fn relink_pages_moved_source_page_releases_episodes_and_moving_back_restor
             to_anime_id: losing_work_id,
             is_partial_source: false,
         }],
+        &[],
         None,
     )
     .await
@@ -1487,6 +1570,7 @@ async fn relink_pages_partial_move_keeps_episodes_and_demotion_releases_them(poo
             to_anime_id: other_work_id,
             is_partial_source: true,
         }],
+        &[],
         None,
     )
     .await
@@ -1507,10 +1591,10 @@ async fn relink_pages_partial_move_keeps_episodes_and_demotion_releases_them(poo
         to_anime_id: work_id,
         is_partial_source: true,
     };
-    relink_pages(&pool, std::slice::from_ref(&demotion), None)
+    relink_pages(&pool, std::slice::from_ref(&demotion), &[], None)
         .await
         .expect("demote the Kitsu page to a partial source");
-    relink_pages(&pool, &[demotion], None)
+    relink_pages(&pool, &[demotion], &[], None)
         .await
         .expect("retry the demotion");
 
@@ -1586,6 +1670,7 @@ async fn relink_pages_errors_on_missing_deleted_and_ownership_conflicts(pool: Pg
             to_anime_id: Uuid::now_v7(),
             is_partial_source: false,
         }],
+        &[],
         None,
     )
     .await
@@ -1600,6 +1685,7 @@ async fn relink_pages_errors_on_missing_deleted_and_ownership_conflicts(pool: Pg
             to_anime_id: deleted_work_id,
             is_partial_source: false,
         }],
+        &[],
         None,
     )
     .await
@@ -1614,6 +1700,7 @@ async fn relink_pages_errors_on_missing_deleted_and_ownership_conflicts(pool: Pg
             to_anime_id: second_work_id,
             is_partial_source: false,
         }],
+        &[],
         None,
     )
     .await
@@ -1628,6 +1715,7 @@ async fn relink_pages_errors_on_missing_deleted_and_ownership_conflicts(pool: Pg
             to_anime_id: third_work_id,
             is_partial_source: false,
         }],
+        &[],
         None,
     )
     .await
@@ -1642,6 +1730,7 @@ async fn relink_pages_errors_on_missing_deleted_and_ownership_conflicts(pool: Pg
             to_anime_id: second_work_id,
             is_partial_source: false,
         }],
+        &[],
         None,
     )
     .await
@@ -1656,6 +1745,7 @@ async fn relink_pages_errors_on_missing_deleted_and_ownership_conflicts(pool: Pg
             to_anime_id: second_work_id,
             is_partial_source: true,
         }],
+        &[],
         None,
     )
     .await
@@ -1670,6 +1760,7 @@ async fn relink_pages_errors_on_missing_deleted_and_ownership_conflicts(pool: Pg
             to_anime_id: first_work_id,
             is_partial_source: true,
         }],
+        &[],
         None,
     )
     .await
@@ -1684,6 +1775,7 @@ async fn relink_pages_errors_on_missing_deleted_and_ownership_conflicts(pool: Pg
             to_anime_id: second_work_id,
             is_partial_source: false,
         }],
+        &[],
         None,
     )
     .await
@@ -1943,6 +2035,7 @@ async fn delete_anime_cleans_links_relations_edges_notifies_dependents_and_suppo
             to_anime_id: survivor_work_id,
             is_partial_source: false,
         }],
+        &[],
         None,
     )
     .await
@@ -2156,7 +2249,7 @@ async fn relink_pages_concurrent_with_saves_and_page_observation_never_deadlocks
             is_partial_source: false,
         }];
         let (relink_outcome, anime_save_outcome, char_save_outcome, observe_outcome) = tokio::join!(
-            relink_pages(&pool, &move_batch, None),
+            relink_pages(&pool, &move_batch, &[], None),
             save_anime(&pool, &second_relating_save),
             save_character(&pool, &second_character_save),
             record_page_observation(&pool, page_observation),
@@ -2485,6 +2578,7 @@ async fn concurrent_relink_pages_on_mutually_related_works_never_deadlocks(pool:
                     to_anime_id: third_work_id,
                     is_partial_source: false,
                 }],
+                &[],
                 None,
             )
             .await
@@ -2499,6 +2593,7 @@ async fn concurrent_relink_pages_on_mutually_related_works_never_deadlocks(pool:
                     to_anime_id: fourth_work_id,
                     is_partial_source: false,
                 }],
+                &[],
                 None,
             )
             .await
@@ -2770,6 +2865,7 @@ async fn delete_anime_soft_deletes_child_episodes_and_allows_survivor_to_reclaim
             to_anime_id: survivor_work_id,
             is_partial_source: false,
         }],
+        &[],
         None,
     )
     .await
@@ -2883,6 +2979,7 @@ async fn delete_anime_rechecks_source_pages_under_concurrent_relink(pool: PgPool
                     to_anime_id: target_work_id,
                     is_partial_source: false,
                 }],
+                &[],
                 None,
             )
             .await
@@ -2980,6 +3077,7 @@ async fn relink_pages_enforces_from_ownership_when_from_equals_to_and_rejects_pa
             to_anime_id: work_c,
             is_partial_source: true,
         }],
+        &[],
         None,
     )
     .await
@@ -2995,6 +3093,7 @@ async fn relink_pages_enforces_from_ownership_when_from_equals_to_and_rejects_pa
             to_anime_id: work_c,
             is_partial_source: false,
         }],
+        &[],
         None,
     )
     .await
@@ -3010,6 +3109,7 @@ async fn relink_pages_enforces_from_ownership_when_from_equals_to_and_rejects_pa
             to_anime_id: work_c,
             is_partial_source: true,
         }],
+        &[],
         None,
     )
     .await
@@ -3023,6 +3123,7 @@ async fn relink_pages_enforces_from_ownership_when_from_equals_to_and_rejects_pa
                 to_anime_id: work_c,
                 is_partial_source: false,
             }],
+            &[],
             None,
         )
         .await
@@ -3038,6 +3139,7 @@ async fn relink_pages_enforces_from_ownership_when_from_equals_to_and_rejects_pa
                 to_anime_id: work_c,
                 is_partial_source: false,
             }],
+            &[],
             None,
         )
         .await
@@ -3055,6 +3157,7 @@ async fn relink_pages_enforces_from_ownership_when_from_equals_to_and_rejects_pa
                 to_anime_id: work_c,
                 is_partial_source: true,
             }],
+            &[],
             None,
         )
         .await
@@ -3070,6 +3173,7 @@ async fn relink_pages_enforces_from_ownership_when_from_equals_to_and_rejects_pa
                 to_anime_id: work_c,
                 is_partial_source: true,
             }],
+            &[],
             None,
         )
         .await
@@ -3094,6 +3198,7 @@ async fn relink_pages_enforces_from_ownership_when_from_equals_to_and_rejects_pa
                 is_partial_source: true,
             },
         ],
+        &[],
         None,
     )
     .await
@@ -3124,6 +3229,7 @@ async fn relink_pages_enforces_from_ownership_when_from_equals_to_and_rejects_pa
                 is_partial_source: false,
             },
         ],
+        &[],
         None,
     )
     .await
@@ -3222,5 +3328,388 @@ async fn delete_anime_handles_i64_max_version_and_inbound_one_way_graph_edges(po
             .await
             .0,
         3
+    );
+}
+
+async fn count_rows_naming_anime_page(pool: &PgPool, address: &str) -> [i64; 5] {
+    sqlx::query_as(
+        "SELECT
+             (SELECT count(*) FROM anime_source WHERE provider = 'anime_planet' AND address = $1),
+             (SELECT count(*) FROM anime_partial_source WHERE provider = 'anime_planet' AND address = $1),
+             (SELECT count(*) FROM anime_related_anime WHERE to_page_provider = 'anime_planet' AND to_page_address = $1),
+             (SELECT count(*) FROM anime_related_anime_claim WHERE to_page_provider = 'anime_planet' AND to_page_address = $1),
+             (SELECT count(*) FROM character_animeography WHERE anime_page_provider = 'anime_planet' AND anime_page_address = $1)",
+    )
+    .bind(address)
+    .fetch_one(pool)
+    .await
+    .map(|counts: (i64, i64, i64, i64, i64)| [counts.0, counts.1, counts.2, counts.3, counts.4])
+    .expect("count rows naming page")
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn relink_pages_rename_moves_every_row_to_new_key_and_retry_is_noop(pool: PgPool) {
+    let renamed_work_id = Uuid::now_v7();
+    let partial_holder_id = Uuid::now_v7();
+    let relating_work_id = Uuid::now_v7();
+    let doubly_relating_work_id = Uuid::now_v7();
+    let old_page = build_page_key(Provider::AnimePlanet, EntityType::Anime, "old-slug");
+    let new_page = build_page_key(Provider::AnimePlanet, EntityType::Anime, "new-slug");
+
+    create_anime(
+        &pool,
+        &[
+            NewAnimeInput {
+                anime_id: renamed_work_id,
+                source_pages: vec![
+                    build_page_key(Provider::Mal, EntityType::Anime, "900"),
+                    old_page.clone(),
+                ],
+                partial_source_pages: Vec::new(),
+            },
+            NewAnimeInput {
+                anime_id: partial_holder_id,
+                source_pages: Vec::new(),
+                partial_source_pages: vec![old_page.clone()],
+            },
+            NewAnimeInput {
+                anime_id: relating_work_id,
+                source_pages: Vec::new(),
+                partial_source_pages: Vec::new(),
+            },
+            NewAnimeInput {
+                anime_id: doubly_relating_work_id,
+                source_pages: Vec::new(),
+                partial_source_pages: Vec::new(),
+            },
+        ],
+        None,
+    )
+    .await
+    .expect("create works");
+
+    let mut relating_save = build_anime_save(relating_work_id, 1, "relating-v1", Vec::new());
+    relating_save.relations_and_graph = AnimeRelationsAndGraphInput {
+        relations: vec![build_anime_relation(
+            "SEQUEL",
+            Provider::AnimePlanet,
+            "old-slug",
+        )],
+        relation_claims: vec![AnimeRelationClaimInput {
+            provider: Provider::AnimePlanet,
+            relation_type: "SEQUEL".to_owned(),
+            target_page: old_page.clone(),
+        }],
+        ..AnimeRelationsAndGraphInput::default()
+    };
+    save_anime(&pool, &relating_save)
+        .await
+        .expect("save relating work");
+    let mut doubly_relating_save =
+        build_anime_save(doubly_relating_work_id, 1, "doubly-v1", Vec::new());
+    doubly_relating_save.relations_and_graph = AnimeRelationsAndGraphInput {
+        relations: vec![
+            build_anime_relation("SEQUEL", Provider::AnimePlanet, "old-slug"),
+            build_anime_relation("SEQUEL", Provider::AnimePlanet, "new-slug"),
+        ],
+        relation_claims: vec![
+            AnimeRelationClaimInput {
+                provider: Provider::AnimePlanet,
+                relation_type: "SEQUEL".to_owned(),
+                target_page: old_page.clone(),
+            },
+            AnimeRelationClaimInput {
+                provider: Provider::AnimePlanet,
+                relation_type: "SEQUEL".to_owned(),
+                target_page: new_page.clone(),
+            },
+        ],
+        ..AnimeRelationsAndGraphInput::default()
+    };
+    save_anime(&pool, &doubly_relating_save)
+        .await
+        .expect("save doubly relating work");
+
+    let character_id = insert_unmerged_character(&pool, "Spike").await;
+    let doubly_appearing_character_id = insert_unmerged_character(&pool, "Faye").await;
+    save_character(
+        &pool,
+        &build_character_save(
+            character_id,
+            1,
+            "spike-v1",
+            vec![build_character_appearance(
+                Provider::AnimePlanet,
+                "old-slug",
+                "MAIN",
+            )],
+        ),
+    )
+    .await
+    .expect("save character");
+    save_character(
+        &pool,
+        &build_character_save(
+            doubly_appearing_character_id,
+            1,
+            "faye-v1",
+            vec![
+                build_character_appearance(Provider::AnimePlanet, "old-slug", "MAIN"),
+                build_character_appearance(Provider::AnimePlanet, "new-slug", "MAIN"),
+            ],
+        ),
+    )
+    .await
+    .expect("save doubly appearing character");
+
+    let relating_edges_before =
+        count_anime_pair_edges(&pool, relating_work_id, renamed_work_id).await;
+    assert!(relating_edges_before > 0);
+    let relating_version_before = read_anime_version_and_merge_flag(&pool, relating_work_id).await;
+    let character_version_before = read_character_version(&pool, character_id).await;
+    assert_eq!(
+        count_rows_naming_anime_page(&pool, "old-slug").await,
+        [1, 1, 2, 2, 2]
+    );
+
+    let page_rename = PageRenameInput {
+        old_page_key: old_page.clone(),
+        new_page_key: new_page.clone(),
+    };
+    let affected = relink_pages(&pool, &[], std::slice::from_ref(&page_rename), None)
+        .await
+        .expect("rename page");
+
+    let mut expected_affected = vec![renamed_work_id, partial_holder_id];
+    expected_affected.sort_unstable();
+    assert_eq!(affected, expected_affected);
+    assert_eq!(
+        count_rows_naming_anime_page(&pool, "old-slug").await,
+        [0; 5]
+    );
+    assert_eq!(
+        count_rows_naming_anime_page(&pool, "new-slug").await,
+        [1, 1, 2, 2, 2]
+    );
+    assert_eq!(
+        read_anime_version_and_merge_flag(&pool, renamed_work_id).await,
+        (2, true)
+    );
+    assert_eq!(
+        read_anime_version_and_merge_flag(&pool, partial_holder_id).await,
+        (2, true)
+    );
+    assert_eq!(
+        read_anime_version_and_merge_flag(&pool, relating_work_id).await,
+        relating_version_before
+    );
+    assert_eq!(
+        read_character_version(&pool, character_id).await,
+        character_version_before
+    );
+    assert_eq!(
+        count_anime_pair_edges(&pool, relating_work_id, renamed_work_id).await,
+        relating_edges_before
+    );
+    let old_page_row_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM provider_page
+         WHERE provider = 'anime_planet' AND entity_type = 'anime' AND address = 'old-slug'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count old page rows");
+    assert_eq!(old_page_row_count, 1);
+    assert_eq!(
+        find_entities_by_pages(&pool, std::slice::from_ref(&old_page))
+            .await
+            .expect("find old page owners"),
+        Vec::<PageOwnerRecord>::new()
+    );
+
+    let retried_affected = relink_pages(&pool, &[], &[page_rename], None)
+        .await
+        .expect("retry rename");
+    assert_eq!(retried_affected, Vec::<Uuid>::new());
+    assert_eq!(
+        read_anime_version_and_merge_flag(&pool, renamed_work_id).await,
+        (2, true)
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn relink_pages_rename_onto_partial_source_of_same_work_keeps_one_source_link(pool: PgPool) {
+    let renamed_work_id = Uuid::now_v7();
+    let old_page = build_page_key(Provider::AnimePlanet, EntityType::Anime, "old-slug");
+    let new_page = build_page_key(Provider::AnimePlanet, EntityType::Anime, "new-slug");
+    create_anime(
+        &pool,
+        &[NewAnimeInput {
+            anime_id: renamed_work_id,
+            source_pages: vec![old_page.clone()],
+            partial_source_pages: vec![new_page.clone()],
+        }],
+        None,
+    )
+    .await
+    .expect("create work");
+
+    relink_pages(
+        &pool,
+        &[],
+        &[PageRenameInput {
+            old_page_key: old_page,
+            new_page_key: new_page.clone(),
+        }],
+        None,
+    )
+    .await
+    .expect("rename page");
+
+    assert_eq!(
+        count_rows_naming_anime_page(&pool, "new-slug").await,
+        [1, 0, 0, 0, 0]
+    );
+    assert_eq!(
+        find_entities_by_pages(&pool, &[new_page])
+            .await
+            .expect("find new page owners"),
+        vec![PageOwnerRecord {
+            page_key: build_page_key(Provider::AnimePlanet, EntityType::Anime, "new-slug"),
+            entity_id: renamed_work_id,
+            is_partial_source: false,
+            version: 2,
+        }]
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn relink_pages_rename_refused_requests_return_meaningful_errors(pool: PgPool) {
+    let first_work_id = Uuid::now_v7();
+    let second_work_id = Uuid::now_v7();
+    let first_page = build_page_key(Provider::AnimePlanet, EntityType::Anime, "first-slug");
+    let second_page = build_page_key(Provider::AnimePlanet, EntityType::Anime, "second-slug");
+    create_anime(
+        &pool,
+        &[
+            NewAnimeInput {
+                anime_id: first_work_id,
+                source_pages: vec![first_page.clone()],
+                partial_source_pages: Vec::new(),
+            },
+            NewAnimeInput {
+                anime_id: second_work_id,
+                source_pages: vec![second_page.clone()],
+                partial_source_pages: Vec::new(),
+            },
+        ],
+        None,
+    )
+    .await
+    .expect("create works");
+    let rename = |old_page_key: &PageKey, new_page_key: &PageKey| PageRenameInput {
+        old_page_key: old_page_key.clone(),
+        new_page_key: new_page_key.clone(),
+    };
+    let third_page = build_page_key(Provider::AnimePlanet, EntityType::Anime, "third-slug");
+
+    let both_sources_error = relink_pages(&pool, &[], &[rename(&first_page, &second_page)], None)
+        .await
+        .expect_err("both pages are sources");
+    assert!(both_sources_error.is_precondition_failed());
+    assert_eq!(
+        both_sources_error.to_string(),
+        format!(
+            "precondition failed: page anime_planet:anime:first-slug of work {first_work_id} cannot be renamed to \
+             anime_planet:anime:second-slug, since anime_planet:anime:second-slug is already \
+             the source page of work {second_work_id}; move one of the pages first"
+        )
+    );
+
+    let provider_change_error = relink_pages(
+        &pool,
+        &[],
+        &[rename(
+            &first_page,
+            &build_page_key(Provider::Kitsu, EntityType::Anime, "1"),
+        )],
+        None,
+    )
+    .await
+    .expect_err("provider change");
+    assert!(provider_change_error.is_invalid_argument());
+    assert!(
+        provider_change_error
+            .to_string()
+            .contains("changes provider from anime_planet to kitsu")
+    );
+
+    let same_page_error = relink_pages(&pool, &[], &[rename(&first_page, &first_page)], None)
+        .await
+        .expect_err("same page");
+    assert!(same_page_error.is_invalid_argument());
+    assert!(
+        same_page_error
+            .to_string()
+            .contains("names the same page twice")
+    );
+
+    let character_page_error = relink_pages(
+        &pool,
+        &[],
+        &[rename(
+            &build_page_key(Provider::AnimePlanet, EntityType::Character, "spike"),
+            &build_page_key(
+                Provider::AnimePlanet,
+                EntityType::Character,
+                "spike-spiegel",
+            ),
+        )],
+        None,
+    )
+    .await
+    .expect_err("character page");
+    assert!(character_page_error.is_invalid_argument());
+    assert!(
+        character_page_error
+            .to_string()
+            .contains("renames take only work pages")
+    );
+
+    let chained_error = relink_pages(
+        &pool,
+        &[],
+        &[
+            rename(&first_page, &third_page),
+            rename(&third_page, &second_page),
+        ],
+        None,
+    )
+    .await
+    .expect_err("chained renames");
+    assert!(chained_error.is_invalid_argument());
+    assert!(
+        chained_error
+            .to_string()
+            .contains("page anime_planet:anime:third-slug is named by page rename")
+    );
+
+    let moved_and_renamed_error = relink_pages(
+        &pool,
+        &[PageMoveInput {
+            page_key: first_page.clone(),
+            from_anime_id: Some(first_work_id),
+            to_anime_id: second_work_id,
+            is_partial_source: true,
+        }],
+        &[rename(&first_page, &third_page)],
+        None,
+    )
+    .await
+    .expect_err("moved and renamed page");
+    assert!(moved_and_renamed_error.is_invalid_argument());
+
+    assert_eq!(
+        read_anime_version_and_merge_flag(&pool, first_work_id).await,
+        (1, true)
     );
 }

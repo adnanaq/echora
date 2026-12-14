@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT link.anime_id, link.provider AS \"provider!: Provider\", link.address\n        FROM anime_source link\n        JOIN anime work ON work.id = link.anime_id AND work.deleted_at IS NULL\n        WHERE link.anime_id = ANY($1)\n          AND link.entity_type = 'anime'\n        ORDER BY link.anime_id, link.provider, link.address\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "anime_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "provider!: Provider",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "address",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "99353be52ebe608f62f8d40b691bc9e718a2b30dcec3d8fbaab8b0d242ac9ec7"
+}
