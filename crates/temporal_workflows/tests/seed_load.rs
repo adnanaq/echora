@@ -5,7 +5,7 @@
     reason = "tests unwrap setup locks and fixture parsing"
 )]
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -14,25 +14,66 @@ use futures::future::{BoxFuture, join_all};
 use object_store::memory::InMemory;
 use object_store::path::Path as StorePath;
 use object_store::{ObjectStore, ObjectStoreExt as _};
-use temporal_workflows::testing::start_local_environment;
+use temporal_workflows::testing::start_local_environment_with_dynamic_config;
 use temporal_workflows::{
-    AnimePageOwner, BulkRefreshSettings, CatalogueDataPort, DEFAULT_ANIDB_DAILY_BUDGET,
+    AnimePageOwner, ApplySeedLoadItemsInput, BULK_CAPACITY_CHECK_INTERVAL, BulkRefreshSettings,
+    CatalogueDataPort, DEFAULT_ANIDB_DAILY_BUDGET, DEFAULT_MAX_PENDING_BULK_REFRESHES,
     DeleteAnimeAttempt, DueEntitiesRequest, DueEntity, LoadSeedReleaseInput,
     LoadSeedReleaseOutcome, LoadSeedReleaseWorkflow, MergeAttemptOutcome, NewAnime, PageMove,
-    PageRename, PortError, RecordRefreshInput, RefreshPageOutput, RefreshSettings, RefreshState,
-    RefreshTrigger, SEED_LOAD_PLAN_KEY, SEED_LOAD_WORKFLOW_ID, SeedLoadDataPort,
-    StartEntityWorkflowsInput, UPDATE_SERVICE_TASK_QUEUE, UpdateServicePorts,
-    UpdateServiceWorkerConfig, WorkerQueueSpec, WorkflowStarterPort,
-    build_update_service_worker_options, compute_sha256_hex,
+    PageRename, PlanSeedLoadInput, PortError, RecordRefreshInput, RefreshPageOutput,
+    RefreshSettings, RefreshState, RefreshTrigger, SEED_LOAD_PLAN_KEY, SEED_LOAD_WORKFLOW_ID,
+    SeedLoadDataPort, SeedLoadPlanItem, StartEntityWorkflowsInput, UPDATE_SERVICE_TASK_QUEUE,
+    UpdateServiceActivities, UpdateServicePorts, UpdateServiceWorkerConfig, WorkerQueueSpec,
+    WorkflowStarterPort, build_open_agent_runs_query, build_update_service_worker_options,
+    compute_sha256_hex, write_plan_lines,
 };
 use temporalio_client::{Client, WorkflowGetResultOptions, WorkflowStartOptions};
 use temporalio_common::worker::WorkerDeploymentVersion;
 use temporalio_sdk::Worker;
 use temporalio_sdk::runtime::{Runtime, RuntimeOptions};
+use temporalio_sdk::testing::{ActivityEnvironment, ActivityEnvironmentError};
 use tokio::sync::watch;
 use uuid::Uuid;
 
 const TEST_WAIT: Duration = Duration::from_secs(60);
+
+/// Names of the log events emitted while the tests run.
+static EMITTED_EVENT_NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Subscriber recording each event's name, so tests can check what the load logs.
+struct EventNameRecorder;
+
+impl tracing::Subscriber for EventNameRecorder {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        EMITTED_EVENT_NAMES
+            .lock()
+            .expect("lock")
+            .push(event.metadata().name().to_owned());
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+fn record_event_names() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(EventNameRecorder);
+    });
+}
 
 #[derive(Debug, Clone, Copy)]
 struct StoredWork {
@@ -46,6 +87,10 @@ struct CatalogueState {
     source_owners: BTreeMap<PageKey, Uuid>,
     partial_links: BTreeSet<(Uuid, PageKey)>,
     started_batches: Vec<StartEntityWorkflowsInput>,
+    delete_conflicts_left: usize,
+    open_agent_run_counts: VecDeque<usize>,
+    agent_run_count_calls: usize,
+    running_refresh_counts: VecDeque<usize>,
 }
 
 impl CatalogueState {
@@ -333,6 +378,10 @@ impl SeedLoadDataPort for FakeCatalogue {
         merged_into_anime_id: Uuid,
     ) -> BoxFuture<'_, Result<DeleteAnimeAttempt, PortError>> {
         let mut state = self.state.lock().expect("lock");
+        if state.delete_conflicts_left > 0 {
+            state.delete_conflicts_left -= 1;
+            return build_port_reply(Ok(DeleteAnimeAttempt::VersionConflict));
+        }
         let Some(stored_work) = state.works.get_mut(&anime_id) else {
             return build_port_reply(Err(PortError::non_retryable("missing work")));
         };
@@ -365,14 +414,17 @@ impl WorkflowStarterPort for FakeCatalogue {
         &self,
         _trigger: RefreshTrigger,
     ) -> BoxFuture<'_, Result<usize, PortError>> {
-        build_port_reply(Ok(0))
+        let mut state = self.state.lock().expect("lock");
+        state.agent_run_count_calls += 1;
+        build_port_reply(Ok(state.open_agent_run_counts.pop_front().unwrap_or(0)))
     }
 
     fn count_running_refreshes(
         &self,
         _trigger: RefreshTrigger,
     ) -> BoxFuture<'_, Result<usize, PortError>> {
-        build_port_reply(Ok(0))
+        let mut state = self.state.lock().expect("lock");
+        build_port_reply(Ok(state.running_refresh_counts.pop_front().unwrap_or(0)))
     }
 }
 
@@ -516,7 +568,22 @@ where
     F: FnOnce(Client) -> Fut,
     Fut: Future<Output = anyhow::Result<T>>,
 {
-    let environment = start_local_environment(None).await?;
+    run_with_configured_seed_load_worker(catalogue, seed_store, &[], body).await
+}
+
+async fn run_with_configured_seed_load_worker<T, F, Fut>(
+    catalogue: FakeCatalogue,
+    seed_store: Arc<InMemory>,
+    dynamic_config_values: &[&str],
+    body: F,
+) -> anyhow::Result<T>
+where
+    F: FnOnce(Client) -> Fut,
+    Fut: Future<Output = anyhow::Result<T>>,
+{
+    record_event_names();
+    let environment =
+        start_local_environment_with_dynamic_config(None, dynamic_config_values).await?;
     let client = environment.client().clone();
     let ports = UpdateServicePorts::new(catalogue.clone(), catalogue.clone())
         .with_seed_load(catalogue, seed_store as Arc<dyn ObjectStore>);
@@ -682,6 +749,13 @@ async fn load_seed_release_workflow_matches_catalogue_to_seed_and_repeat_load_ch
     );
 
     assert_eq!(repeat_outcome.plan.count_items(), 0);
+    assert!(
+        EMITTED_EVENT_NAMES
+            .lock()
+            .expect("lock")
+            .iter()
+            .any(|event_name| event_name == "update_service.seed_load.plan_written")
+    );
     assert_eq!(repeat_outcome.refreshes_started, 0);
     assert_eq!(state.started_batches.len(), 1);
     Ok(())
@@ -708,5 +782,311 @@ async fn load_seed_release_workflow_changed_seed_fails_naming_both_hashes() -> a
         "unexpected error: {error_chain}"
     );
     assert!(catalogue.state.lock().expect("lock").works.is_empty());
+    Ok(())
+}
+
+fn build_activity_environment(
+    catalogue: &FakeCatalogue,
+    seed_store: Option<Arc<InMemory>>,
+) -> ActivityEnvironment {
+    let ports = UpdateServicePorts::new(catalogue.clone(), catalogue.clone());
+    let ports = match seed_store {
+        Some(seed_store) => {
+            ports.with_seed_load(catalogue.clone(), seed_store as Arc<dyn ObjectStore>)
+        }
+        None => ports,
+    };
+    ActivityEnvironment::builder()
+        .register_activities(UpdateServiceActivities::new(ports))
+        .build()
+}
+
+fn read_failure_text(activity_error: &ActivityEnvironmentError) -> String {
+    format!("{activity_error:?}")
+}
+
+async fn write_plan(seed_store: &InMemory, plan_items: &[SeedLoadPlanItem]) -> String {
+    let plan_bytes = write_plan_lines(plan_items).expect("written plan");
+    let plan_sha256 = compute_sha256_hex(&plan_bytes);
+    seed_store
+        .put(&StorePath::from(SEED_LOAD_PLAN_KEY), plan_bytes.into())
+        .await
+        .expect("write plan");
+    plan_sha256
+}
+
+fn build_item_run(plan_sha256: String, item_count: u32) -> ApplySeedLoadItemsInput {
+    ApplySeedLoadItemsInput {
+        plan_key: SEED_LOAD_PLAN_KEY.to_owned(),
+        plan_sha256,
+        first_item: 0,
+        item_count,
+    }
+}
+
+#[tokio::test]
+async fn plan_seed_load_unreadable_seed_files_refused_naming_file() {
+    let catalogue = FakeCatalogue::default();
+    let seed_store = Arc::new(InMemory::new());
+    seed_store
+        .put(&StorePath::from("binary.jsonl"), vec![0xff, 0xfe].into())
+        .await
+        .expect("write binary seed");
+    let env = build_activity_environment(&catalogue, Some(Arc::clone(&seed_store)));
+
+    let missing_error = env
+        .run(
+            UpdateServiceActivities::plan_seed_load,
+            PlanSeedLoadInput {
+                seed_key: "missing.jsonl".to_owned(),
+                seed_sha256: compute_sha256_hex(b""),
+            },
+        )
+        .await
+        .expect_err("missing seed refused");
+    assert!(
+        read_failure_text(&missing_error).contains(
+            "the seed store has no missing.jsonl; check the key the load was started with"
+        )
+    );
+
+    let binary_error = env
+        .run(
+            UpdateServiceActivities::plan_seed_load,
+            PlanSeedLoadInput {
+                seed_key: "binary.jsonl".to_owned(),
+                seed_sha256: compute_sha256_hex(&[0xff, 0xfe]),
+            },
+        )
+        .await
+        .expect_err("binary seed refused");
+    assert!(read_failure_text(&binary_error).contains("binary.jsonl is not UTF-8 text"));
+
+    let malformed_sha256 = write_seed(&seed_store, "{\"source_pages\":[\"mal:21\"]}").await;
+    let malformed_error = env
+        .run(
+            UpdateServiceActivities::plan_seed_load,
+            PlanSeedLoadInput {
+                seed_key: "cleaned_seed.jsonl".to_owned(),
+                seed_sha256: malformed_sha256,
+            },
+        )
+        .await
+        .expect_err("malformed seed refused");
+    assert!(read_failure_text(&malformed_error).contains("cleaned_seed.jsonl line 1"));
+}
+
+#[tokio::test]
+async fn seed_load_activities_worker_without_seed_store_refused() {
+    let env = build_activity_environment(&FakeCatalogue::default(), None);
+    let missing_store_error = env
+        .run(
+            UpdateServiceActivities::plan_seed_load,
+            PlanSeedLoadInput {
+                seed_key: "cleaned_seed.jsonl".to_owned(),
+                seed_sha256: compute_sha256_hex(b""),
+            },
+        )
+        .await
+        .expect_err("worker without seed store refused");
+    assert!(
+        read_failure_text(&missing_store_error)
+            .contains("this worker has no seed store or seed-load port")
+    );
+    let noop_count_error = UpdateServicePorts::noop()
+        .starter()
+        .count_open_agent_runs(RefreshTrigger::Seed)
+        .await
+        .expect_err("noop starter refuses");
+    assert_eq!(
+        noop_count_error.to_string(),
+        "WorkflowStarterPort is not configured"
+    );
+}
+
+#[tokio::test]
+async fn seed_load_item_runs_changed_plan_and_wrong_step_refused() {
+    let catalogue = FakeCatalogue::default();
+    let seed_store = Arc::new(InMemory::new());
+    let plan_sha256 = write_plan(
+        &seed_store,
+        &[SeedLoadPlanItem::Refresh {
+            anime_id: Uuid::now_v7(),
+            is_new_work: true,
+        }],
+    )
+    .await;
+    let env = build_activity_environment(&catalogue, Some(Arc::clone(&seed_store)));
+
+    let changed_plan_error = env
+        .run(
+            UpdateServiceActivities::apply_seed_load_items,
+            build_item_run(compute_sha256_hex(b"another plan"), 1),
+        )
+        .await
+        .expect_err("changed plan refused");
+    assert!(read_failure_text(&changed_plan_error).contains("seed_load_plan.jsonl has SHA-256"));
+
+    let refresh_in_apply_error = env
+        .run(
+            UpdateServiceActivities::apply_seed_load_items,
+            build_item_run(plan_sha256.clone(), 1),
+        )
+        .await
+        .expect_err("refresh item in an apply run refused");
+    assert!(
+        read_failure_text(&refresh_in_apply_error).contains("refreshes start in their own runs")
+    );
+
+    let create_sha256 = write_plan(
+        &seed_store,
+        &[SeedLoadPlanItem::Create(NewAnime {
+            anime_id: Uuid::now_v7(),
+            source_pages: vec![parse_page_key("mal:anime:1")],
+            partial_source_pages: Vec::new(),
+        })],
+    )
+    .await;
+    let create_in_refresh_error = env
+        .run(
+            UpdateServiceActivities::start_seed_load_refreshes,
+            build_item_run(create_sha256, 1),
+        )
+        .await
+        .expect_err("create item in a refresh run refused");
+    assert!(
+        read_failure_text(&create_in_refresh_error)
+            .contains("is not a refresh, but this run starts refreshes only")
+    );
+    assert_eq!(
+        catalogue.state.lock().expect("lock").started_batches.len(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn apply_seed_load_items_delete_retries_conflicts_and_counts_gone_work_done() {
+    let catalogue = FakeCatalogue::default();
+    let deleted_work = Uuid::now_v7();
+    let receiving_work = Uuid::now_v7();
+    store_work(&catalogue, deleted_work, &[]);
+    store_work(&catalogue, receiving_work, &["mal:anime:1"]);
+    catalogue.state.lock().expect("lock").delete_conflicts_left = 2;
+    let seed_store = Arc::new(InMemory::new());
+    let delete_items = [
+        SeedLoadPlanItem::Delete {
+            anime_id: deleted_work,
+            merged_into_anime_id: receiving_work,
+        },
+        SeedLoadPlanItem::Delete {
+            anime_id: Uuid::now_v7(),
+            merged_into_anime_id: receiving_work,
+        },
+    ];
+    let plan_sha256 = write_plan(&seed_store, &delete_items).await;
+    let env = build_activity_environment(&catalogue, Some(Arc::clone(&seed_store)));
+
+    let applied_count = env
+        .run(
+            UpdateServiceActivities::apply_seed_load_items,
+            build_item_run(plan_sha256.clone(), 2),
+        )
+        .await
+        .expect("deletes applied");
+    assert_eq!(applied_count, 2);
+    assert_eq!(
+        catalogue.state.lock().expect("lock").works[&deleted_work].merged_into_anime_id,
+        Some(receiving_work)
+    );
+
+    let conflicted_work = Uuid::now_v7();
+    store_work(&catalogue, conflicted_work, &[]);
+    catalogue.state.lock().expect("lock").delete_conflicts_left = 100;
+    let conflicted_sha256 = write_plan(
+        &seed_store,
+        &[SeedLoadPlanItem::Delete {
+            anime_id: conflicted_work,
+            merged_into_anime_id: receiving_work,
+        }],
+    )
+    .await;
+    let conflicts_error = env
+        .run(
+            UpdateServiceActivities::apply_seed_load_items,
+            build_item_run(conflicted_sha256, 1),
+        )
+        .await
+        .expect_err("endless conflicts retried by Temporal");
+    let conflicts_text = read_failure_text(&conflicts_error);
+    assert!(conflicts_text.contains(&format!(
+        "work {conflicted_work} changed version 10 times while being deleted into {receiving_work}"
+    )));
+}
+
+#[test]
+fn build_open_agent_runs_query_counts_open_agent_runs_of_trigger() {
+    assert_eq!(
+        build_open_agent_runs_query(RefreshTrigger::Seed),
+        "RefreshTrigger = 'seed' AND ExecutionStatus = 'Running' \
+         AND WorkflowType = 'RunAgentBranchWorkflow'"
+    );
+}
+
+#[tokio::test]
+async fn load_seed_release_workflow_waits_while_agent_runs_fill_cap() -> anyhow::Result<()> {
+    let catalogue = FakeCatalogue::default();
+    catalogue.state.lock().expect("lock").open_agent_run_counts = VecDeque::from([
+        usize::try_from(DEFAULT_MAX_PENDING_BULK_REFRESHES).expect("cap fits usize"),
+    ]);
+    let seed_store = Arc::new(InMemory::new());
+    let seed_sha256 = write_seed(&seed_store, &build_seed_line_text(&["mal:anime:1"], &[])).await;
+
+    let started_at = std::time::Instant::now();
+    let outcome = run_with_seed_load_worker(catalogue.clone(), seed_store, |client| async move {
+        run_seed_load(&client, seed_sha256).await
+    })
+    .await?;
+
+    assert_eq!(outcome.refreshes_started, 1);
+    assert!(started_at.elapsed() >= BULK_CAPACITY_CHECK_INTERVAL);
+    let state = catalogue.state.lock().expect("lock");
+    assert_eq!(state.agent_run_count_calls, 2);
+    assert_eq!(state.started_batches.len(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn load_seed_release_workflow_continues_as_new_when_suggested_during_capacity_waits()
+-> anyhow::Result<()> {
+    let catalogue = FakeCatalogue::default();
+    let full_cap = usize::try_from(DEFAULT_MAX_PENDING_BULK_REFRESHES).expect("cap fits usize");
+    {
+        let mut state = catalogue.state.lock().expect("lock");
+        state.running_refresh_counts = VecDeque::from([full_cap]);
+        state.open_agent_run_counts = VecDeque::from([full_cap]);
+    }
+    let seed_store = Arc::new(InMemory::new());
+    let seed_sha256 = write_seed(&seed_store, &build_seed_line_text(&["mal:anime:1"], &[])).await;
+
+    let outcome = run_with_configured_seed_load_worker(
+        catalogue.clone(),
+        seed_store,
+        &["limit.historyCount.suggestContinueAsNew=4"],
+        |client| async move {
+            let started_at = std::time::Instant::now();
+            let outcome = run_seed_load(&client, seed_sha256).await?;
+            anyhow::ensure!(
+                started_at.elapsed() < BULK_CAPACITY_CHECK_INTERVAL,
+                "a suggested continue-as-new must replace both timer waits"
+            );
+            Ok(outcome)
+        },
+    )
+    .await?;
+
+    assert_eq!(outcome.refreshes_started, 1);
+    let state = catalogue.state.lock().expect("lock");
+    assert!(state.agent_run_count_calls >= 2);
+    assert_eq!(state.started_batches.len(), 1);
     Ok(())
 }

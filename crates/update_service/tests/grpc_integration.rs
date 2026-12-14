@@ -14,19 +14,22 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::Context as _;
 use echora_domain::{EntityType, PageKey, Provider};
-use echora_protos::postgres_service_proto::v1::{DueEntity as ProtoDueEntity, EntityPage};
+use echora_protos::postgres_service_proto::v1::{
+    AnimeSourcePage, DueEntity as ProtoDueEntity, EntityPage, PageOwner,
+};
 use echora_protos::shared_proto::v1::{EntityType as ProtoEntityType, PageKey as ProtoPageKey};
 use futures::future::BoxFuture;
 use support::{MockCatalogueState, start_configurable_mock_grpc_server};
 use temporal_workflows::testing::start_local_environment;
 use temporal_workflows::{
     BulkRefreshSettings, CatalogueDataPort, CharacterFetchTarget, DEFAULT_ANIDB_DAILY_BUDGET,
-    DueCursor, DueEntitiesRequest, DueEntity, FetchRequestedUpdate, MergeAttemptOutcome,
-    MergeEntityOutput, PortError, RecordRefreshInput, RefreshAnimeWorkflow,
-    RefreshCharacterWorkflow, RefreshEpisodeWorkflow, RefreshOutcome, RefreshPageOutput,
-    RefreshSettings, RefreshState, RefreshTarget, RefreshTrigger, StartEntityWorkflowsInput,
-    UpdateServicePorts, UpdateServiceWorkerConfig, WorkerQueueSpec, WorkflowStarterPort,
-    WriteSynopsisWorkflow, build_refresh_anime_workflow_id, build_refresh_character_workflow_id,
+    DeleteAnimeAttempt, DueCursor, DueEntitiesRequest, DueEntity, FetchRequestedUpdate,
+    MergeAttemptOutcome, MergeEntityOutput, NewAnime, PageMove, PageRename, PortError,
+    RecordRefreshInput, RefreshAnimeWorkflow, RefreshCharacterWorkflow, RefreshEpisodeWorkflow,
+    RefreshOutcome, RefreshPageOutput, RefreshSettings, RefreshState, RefreshTarget,
+    RefreshTrigger, SeedLoadDataPort, StartEntityWorkflowsInput, UpdateServicePorts,
+    UpdateServiceWorkerConfig, WorkerQueueSpec, WorkflowStarterPort, WriteSynopsisWorkflow,
+    build_refresh_anime_workflow_id, build_refresh_character_workflow_id,
     build_refresh_episode_workflow_id, build_update_service_worker_options,
     build_write_synopsis_workflow_id,
 };
@@ -965,6 +968,10 @@ async fn temporal_workflow_starter_starts_and_deduplicates_downstream_workflows(
                 .await?,
             0
         );
+        assert_eq!(
+            starter.count_open_agent_runs(RefreshTrigger::Seed).await?,
+            0
+        );
 
         // Invalid update priority (> 5) must be rejected non-retryably by #[update_validator].
         let rejected_err = starter
@@ -1010,6 +1017,11 @@ async fn temporal_workflow_starter_starts_and_deduplicates_downstream_workflows(
         .await
         .expect_err("counting after server shutdown must fail retryably");
     assert!(stopped_count_err.is_retryable());
+    let stopped_agent_count_err = starter
+        .count_open_agent_runs(RefreshTrigger::Seed)
+        .await
+        .expect_err("counting agent runs after server shutdown must fail retryably");
+    assert!(stopped_agent_count_err.is_retryable());
     Ok(())
 }
 
@@ -1030,4 +1042,207 @@ async fn wait_for_running_refreshes(
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
+}
+
+fn build_proto_work_page(address: &str) -> ProtoPageKey {
+    ProtoPageKey {
+        provider: "mal".to_owned(),
+        entity_type: ProtoEntityType::Anime as i32,
+        address: address.to_owned(),
+    }
+}
+
+fn build_work_page(address: &str) -> anyhow::Result<PageKey> {
+    Ok(PageKey::new(Provider::Mal, EntityType::Anime, address)?)
+}
+
+#[tokio::test]
+async fn grpc_catalogue_adapter_seed_load_calls_map_requests_answers_and_refusals()
+-> anyhow::Result<()> {
+    let stored_work_id = Uuid::now_v7();
+    let partial_holder_id = Uuid::now_v7();
+    let state = Arc::new(Mutex::new(MockCatalogueState::default()));
+    {
+        let mut guard = state.lock().expect("lock");
+        guard.seed_load.page_owners = vec![
+            PageOwner {
+                page_key: Some(build_proto_work_page("1")),
+                entity_id: stored_work_id.to_string(),
+                is_partial_source: false,
+                version: 3,
+            },
+            PageOwner {
+                page_key: Some(build_proto_work_page("1")),
+                entity_id: partial_holder_id.to_string(),
+                is_partial_source: true,
+                version: 1,
+            },
+        ];
+        guard.seed_load.source_pages = vec![AnimeSourcePage {
+            anime_id: stored_work_id.to_string(),
+            page_key: Some(build_proto_work_page("2")),
+        }];
+        guard.seed_load.created_anime_ids = vec![stored_work_id.to_string()];
+        guard.seed_load.affected_anime_ids = vec![stored_work_id.to_string()];
+    }
+    let endpoint = start_configurable_mock_grpc_server(state.clone()).await?;
+    let channel = Channel::from_shared(endpoint)?.connect().await?;
+    let adapter = GrpcCatalogueAdapter::new(
+        build_postgres_client(channel.clone()),
+        build_enrichment_client(channel),
+    );
+
+    let page_owners = adapter
+        .find_anime_page_owners(vec![build_work_page("1")?])
+        .await?;
+    assert_eq!(page_owners.len(), 2);
+    assert_eq!(page_owners[0].anime_id, stored_work_id);
+    assert!(!page_owners[0].is_partial_source);
+    assert!(page_owners[1].is_partial_source);
+    assert_eq!(page_owners[1].page_key, build_work_page("1")?);
+
+    let source_pages = adapter
+        .list_anime_source_pages(vec![stored_work_id])
+        .await?;
+    assert_eq!(source_pages.len(), 1);
+    assert_eq!(source_pages[0].page_key, build_work_page("2")?);
+    assert!(!source_pages[0].is_partial_source);
+
+    let created_ids = adapter
+        .create_anime(vec![NewAnime {
+            anime_id: stored_work_id,
+            source_pages: vec![build_work_page("3")?],
+            partial_source_pages: vec![build_work_page("4")?],
+        }])
+        .await?;
+    assert_eq!(created_ids, vec![stored_work_id]);
+
+    let affected_ids = adapter
+        .relink_pages(
+            vec![
+                PageMove {
+                    page_key: build_work_page("5")?,
+                    from_anime_id: None,
+                    to_anime_id: stored_work_id,
+                    is_partial_source: true,
+                },
+                PageMove {
+                    page_key: build_work_page("8")?,
+                    from_anime_id: Some(partial_holder_id),
+                    to_anime_id: stored_work_id,
+                    is_partial_source: false,
+                },
+            ],
+            vec![PageRename {
+                old_page_key: build_work_page("6")?,
+                new_page_key: build_work_page("7")?,
+            }],
+        )
+        .await?;
+    assert_eq!(affected_ids, vec![stored_work_id]);
+
+    assert_eq!(adapter.load_anime_version(stored_work_id).await?, Some(1));
+    assert_eq!(
+        adapter
+            .delete_anime(stored_work_id, 1, partial_holder_id)
+            .await?,
+        DeleteAnimeAttempt::Deleted
+    );
+    {
+        let guard = state.lock().expect("lock");
+        let seed_load = &guard.seed_load;
+        assert_eq!(
+            seed_load.find_requests[0].page_keys,
+            vec![build_proto_work_page("1")]
+        );
+        assert_eq!(
+            seed_load.list_requests[0].anime_ids,
+            vec![stored_work_id.to_string()]
+        );
+        let new_work = &seed_load.create_requests[0].new_works[0];
+        assert_eq!(new_work.anime_id, stored_work_id.to_string());
+        assert_eq!(new_work.source_pages, vec![build_proto_work_page("3")]);
+        assert_eq!(
+            new_work.partial_source_pages,
+            vec![build_proto_work_page("4")]
+        );
+        let relink_request = &seed_load.relink_requests[0];
+        assert_eq!(relink_request.page_moves[0].from_anime_id, "");
+        assert_eq!(
+            relink_request.page_moves[1].from_anime_id,
+            partial_holder_id.to_string()
+        );
+        assert!(relink_request.page_moves[0].is_partial_source);
+        assert_eq!(
+            relink_request.page_renames[0].new_page_key,
+            Some(build_proto_work_page("7"))
+        );
+        let delete_request = &seed_load.delete_requests[0];
+        assert_eq!(delete_request.expected_version, 1);
+        assert_eq!(
+            delete_request.merged_into_anime_id,
+            Some(partial_holder_id.to_string())
+        );
+    }
+
+    state.lock().expect("lock").seed_load.delete_failure = Some(Code::Aborted);
+    assert_eq!(
+        adapter
+            .delete_anime(stored_work_id, 1, partial_holder_id)
+            .await?,
+        DeleteAnimeAttempt::VersionConflict
+    );
+    state.lock().expect("lock").seed_load.delete_failure = Some(Code::InvalidArgument);
+    let refused_delete = adapter
+        .delete_anime(stored_work_id, 1, partial_holder_id)
+        .await
+        .expect_err("invalid delete refused");
+    assert!(refused_delete.is_non_retryable());
+
+    state.lock().expect("lock").fail_postgres_not_found = true;
+    assert_eq!(adapter.load_anime_version(stored_work_id).await?, None);
+    state.lock().expect("lock").fail_postgres_not_found = false;
+
+    {
+        let mut guard = state.lock().expect("lock");
+        guard.seed_load.page_owners[0].page_key = None;
+        guard.seed_load.source_pages[0].page_key = None;
+    }
+    let missing_owner_key = adapter
+        .find_anime_page_owners(vec![build_work_page("1")?])
+        .await
+        .expect_err("owner without page_key refused");
+    assert!(missing_owner_key.is_non_retryable());
+    assert!(missing_owner_key.to_string().contains(&format!(
+        "returned owner {stored_work_id} without its page_key"
+    )));
+    let missing_source_key = adapter
+        .list_anime_source_pages(vec![stored_work_id])
+        .await
+        .expect_err("source page without page_key refused");
+    assert!(missing_source_key.is_non_retryable());
+    assert!(missing_source_key.to_string().contains(&format!(
+        "returned a page of work {stored_work_id} without its page_key"
+    )));
+
+    {
+        let mut guard = state.lock().expect("lock");
+        guard.seed_load.created_anime_ids = vec!["not-a-uuid".to_owned()];
+        guard.seed_load.affected_anime_ids = vec!["not-a-uuid".to_owned()];
+    }
+    assert!(
+        adapter
+            .create_anime(Vec::new())
+            .await
+            .expect_err("malformed created ID refused")
+            .is_non_retryable()
+    );
+    assert!(
+        adapter
+            .relink_pages(Vec::new(), Vec::new())
+            .await
+            .expect_err("malformed affected ID refused")
+            .is_non_retryable()
+    );
+    Ok(())
 }

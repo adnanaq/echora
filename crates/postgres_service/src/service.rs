@@ -3080,6 +3080,38 @@ mod tests {
                 && owner.is_partial_source
                 && owner.version == 1
         }));
+        let listed_source_pages = client
+            .list_anime_source_pages(ListAnimeSourcePagesRequest {
+                anime_ids: vec![first_work_id.to_string()],
+            })
+            .await
+            .expect("ListAnimeSourcePages succeeds")
+            .into_inner()
+            .source_pages;
+        assert!(
+            listed_source_pages
+                .iter()
+                .all(|source_page| { source_page.anime_id == first_work_id.to_string() })
+        );
+        assert!(
+            listed_source_pages
+                .iter()
+                .any(|source_page| source_page.page_key.as_ref() == Some(&moved_page))
+        );
+        let malformed_list_status = client
+            .list_anime_source_pages(ListAnimeSourcePagesRequest {
+                anime_ids: vec!["not-a-uuid".to_owned()],
+            })
+            .await
+            .expect_err("malformed work ID refused");
+        assert_eq!(malformed_list_status.code(), tonic::Code::InvalidArgument);
+        let too_many_status = client
+            .list_anime_source_pages(ListAnimeSourcePagesRequest {
+                anime_ids: vec![first_work_id.to_string(); 1_001],
+            })
+            .await
+            .expect_err("more than 1,000 works refused");
+        assert_eq!(too_many_status.code(), tonic::Code::InvalidArgument);
 
         // 3. Save a relating work and a character referencing the moved page.
         let mut relating_save = build_anime_save_request(relating_work_id, 1);

@@ -3713,3 +3713,163 @@ async fn relink_pages_rename_refused_requests_return_meaningful_errors(pool: PgP
         (1, true)
     );
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn relink_pages_rename_of_partial_only_page_renames_holders_and_runs_with_moves(
+    pool: PgPool,
+) {
+    let first_holder_id = Uuid::now_v7();
+    let second_holder_id = Uuid::now_v7();
+    let moving_work_id = Uuid::now_v7();
+    let old_page = build_page_key(Provider::AnimePlanet, EntityType::Anime, "partial-old");
+    let new_page = build_page_key(Provider::AnimePlanet, EntityType::Anime, "partial-new");
+    let moved_page = build_page_key(Provider::Mal, EntityType::Anime, "4501");
+    create_anime(
+        &pool,
+        &[
+            NewAnimeInput {
+                anime_id: first_holder_id,
+                source_pages: vec![moved_page.clone()],
+                partial_source_pages: vec![old_page.clone()],
+            },
+            NewAnimeInput {
+                anime_id: second_holder_id,
+                source_pages: Vec::new(),
+                partial_source_pages: vec![old_page.clone()],
+            },
+            NewAnimeInput {
+                anime_id: moving_work_id,
+                source_pages: Vec::new(),
+                partial_source_pages: Vec::new(),
+            },
+        ],
+        None,
+    )
+    .await
+    .expect("create works");
+
+    let affected = relink_pages(
+        &pool,
+        &[PageMoveInput {
+            page_key: moved_page,
+            from_anime_id: Some(first_holder_id),
+            to_anime_id: moving_work_id,
+            is_partial_source: false,
+        }],
+        &[PageRenameInput {
+            old_page_key: old_page,
+            new_page_key: new_page.clone(),
+        }],
+        None,
+    )
+    .await
+    .expect("rename partial page and move a source page");
+
+    let mut expected_affected = vec![first_holder_id, second_holder_id, moving_work_id];
+    expected_affected.sort_unstable();
+    assert_eq!(affected, expected_affected);
+    assert_eq!(
+        count_rows_naming_anime_page(&pool, "partial-new").await,
+        [0, 2, 0, 0, 0]
+    );
+    assert_eq!(
+        count_rows_naming_anime_page(&pool, "partial-old").await,
+        [0; 5]
+    );
+    let new_page_owners = find_entities_by_pages(&pool, &[new_page])
+        .await
+        .expect("find new page owners");
+    assert!(
+        new_page_owners
+            .iter()
+            .all(|page_owner| page_owner.is_partial_source)
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn relink_pages_rename_concurrent_with_saves_naming_old_page_never_deadlocks(pool: PgPool) {
+    for attempt in 0..10 {
+        let old_address = format!("concurrent-old-{attempt}");
+        let new_address = format!("concurrent-new-{attempt}");
+        let renamed_work_id = Uuid::now_v7();
+        let relating_work_id = Uuid::now_v7();
+        let character_id = insert_unmerged_character(&pool, "Concurrent Rename").await;
+        let old_page = build_page_key(Provider::AnimePlanet, EntityType::Anime, &old_address);
+        let new_page = build_page_key(Provider::AnimePlanet, EntityType::Anime, &new_address);
+        create_anime(
+            &pool,
+            &[
+                NewAnimeInput {
+                    anime_id: renamed_work_id,
+                    source_pages: vec![old_page.clone()],
+                    partial_source_pages: Vec::new(),
+                },
+                NewAnimeInput {
+                    anime_id: relating_work_id,
+                    source_pages: Vec::new(),
+                    partial_source_pages: Vec::new(),
+                },
+            ],
+            None,
+        )
+        .await
+        .expect("create works");
+        let mut relating_save = build_anime_save(relating_work_id, 1, "rel-v1", Vec::new());
+        relating_save.relations_and_graph = AnimeRelationsAndGraphInput {
+            relations: vec![build_anime_relation(
+                "SEQUEL",
+                Provider::AnimePlanet,
+                &old_address,
+            )],
+            ..AnimeRelationsAndGraphInput::default()
+        };
+        save_anime(&pool, &relating_save)
+            .await
+            .expect("initial relating save");
+        let mut second_relating_save = build_anime_save(relating_work_id, 2, "rel-v2", Vec::new());
+        second_relating_save.relations_and_graph = relating_save.relations_and_graph.clone();
+        let character_save = build_character_save(
+            character_id,
+            1,
+            "char-v1",
+            vec![build_character_appearance(
+                Provider::AnimePlanet,
+                &old_address,
+                "MAIN",
+            )],
+        );
+
+        let page_renames = [PageRenameInput {
+            old_page_key: old_page,
+            new_page_key: new_page.clone(),
+        }];
+        let (rename_outcome, anime_save_outcome, char_save_outcome) = tokio::join!(
+            relink_pages(&pool, &[], &page_renames, None),
+            save_anime(&pool, &second_relating_save),
+            save_character(&pool, &character_save),
+        );
+
+        rename_outcome.unwrap_or_else(|error| panic!("attempt {attempt}: rename failed: {error}"));
+        if let Err(anime_error) = anime_save_outcome {
+            assert!(
+                anime_error.is_version_conflict(),
+                "attempt {attempt}: unexpected anime save error: {anime_error}"
+            );
+        }
+        if let Err(char_error) = char_save_outcome {
+            assert!(
+                char_error.is_version_conflict(),
+                "attempt {attempt}: unexpected character save error: {char_error}"
+            );
+        }
+        assert_eq!(
+            find_entities_by_pages(&pool, &[new_page])
+                .await
+                .expect("find renamed page owner")
+                .first()
+                .map(|page_owner| page_owner.entity_id),
+            Some(renamed_work_id),
+            "attempt {attempt}: the work holds the new page"
+        );
+    }
+}

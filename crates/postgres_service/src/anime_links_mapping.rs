@@ -365,6 +365,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one test covers every refused move and rename field and the response"
+    )]
     fn parse_relink_pages_validates_fields_and_builds_response() {
         let from_id = Uuid::now_v7();
         let to_id = Uuid::now_v7();
@@ -420,6 +424,18 @@ mod tests {
             }],
         })
         .expect_err("missing new_page_key rejected");
+        let missing_old_page_status = parse_relink_pages_request(RelinkPagesRequest {
+            page_moves: Vec::new(),
+            page_renames: vec![ProtoPageRename {
+                old_page_key: None,
+                new_page_key: Some(page.clone()),
+            }],
+        })
+        .expect_err("missing old_page_key rejected");
+        assert_eq!(
+            missing_old_page_status.message(),
+            "page_renames.old_page_key must be provided"
+        );
         assert_eq!(missing_new_page_status.code(), Code::InvalidArgument);
         assert_eq!(
             missing_new_page_status.message(),

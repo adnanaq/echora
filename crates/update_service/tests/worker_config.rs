@@ -13,6 +13,7 @@ use common::{CommonSettings, ObservabilitySettings};
 use echora_domain::{EntityType, Provider};
 use echora_protos::postgres_service_proto::v1::EntityPage;
 use echora_protos::shared_proto::v1::{EntityType as ProtoEntityType, PageKey as ProtoPageKey};
+use object_store::ObjectStoreExt as _;
 use support::{
     MockCatalogueState, complete_refresh_workflow, find_free_port,
     start_configurable_mock_grpc_server, start_mock_grpc_server,
@@ -1405,5 +1406,37 @@ matching.numTaskqueueReadPartitions:
     value: 1
 ";
     assert!(parse_temporal_dynamic_config(namespaced_yaml).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn settings_open_seed_store_roots_keys_at_url_path_and_refuses_unsupported_store()
+-> anyhow::Result<()> {
+    let seed_folder =
+        std::env::temp_dir().join(format!("echora-seed-store-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&seed_folder)?;
+    let seed_store_url = format!("file://{}", seed_folder.display());
+    let seed_store =
+        load_settings(&[("SEED_STORE_URL", seed_store_url.as_str())])?.open_seed_store()?;
+    seed_store
+        .put(
+            &object_store::path::Path::from("cleaned_seed.jsonl"),
+            b"{}\n".to_vec().into(),
+        )
+        .await?;
+    assert_eq!(
+        std::fs::read(seed_folder.join("cleaned_seed.jsonl"))?,
+        b"{}\n"
+    );
+    std::fs::remove_dir_all(&seed_folder)?;
+
+    let unsupported_error = load_settings(&[("SEED_STORE_URL", "s3://echora-seed/cleaning")])?
+        .open_seed_store()
+        .expect_err("an s3 store needs the aws feature");
+    assert!(
+        format!("{unsupported_error:#}").contains(
+            "SEED_STORE_URL s3://echora-seed/cleaning names a store this build cannot open"
+        )
+    );
     Ok(())
 }

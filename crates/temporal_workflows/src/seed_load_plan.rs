@@ -618,19 +618,16 @@ fn write_plan_items(
         source_pages_lost,
     } = planned_changes;
     let deletes = plan_deletes(&source_pages_lost, &relinks, stored_links);
-    let deleted_works: HashSet<Uuid> = deletes
-        .iter()
-        .filter_map(|delete_item| match delete_item {
-            SeedLoadPlanItem::Delete { anime_id, .. } => Some(*anime_id),
-            SeedLoadPlanItem::Create(_)
-            | SeedLoadPlanItem::Relink { .. }
-            | SeedLoadPlanItem::Refresh { .. } => None,
-        })
-        .collect();
+    let deleted_works: HashSet<Uuid> = deletes.iter().map(|&(anime_id, _)| anime_id).collect();
 
     let mut plan_items = creates;
     plan_items.extend(group_relinks(relinks));
-    plan_items.extend(deletes);
+    plan_items.extend(deletes.into_iter().map(|(anime_id, merged_into_anime_id)| {
+        SeedLoadPlanItem::Delete {
+            anime_id,
+            merged_into_anime_id,
+        }
+    }));
     plan_items.extend(
         changed_works
             .union(&new_works)
@@ -644,11 +641,13 @@ fn write_plan_items(
 }
 
 /// Plans a delete for each stored work the moves leave without source pages.
+///
+/// Returns each emptied work with the work it was merged into.
 fn plan_deletes(
     source_pages_lost: &BTreeMap<Uuid, BTreeMap<Uuid, usize>>,
     relinks: &[(RelinkOperation, Vec<Uuid>)],
     stored_links: &StoredLinks<'_>,
-) -> Vec<SeedLoadPlanItem> {
+) -> Vec<(Uuid, Uuid)> {
     let demoted_pages: HashSet<&PageKey> = relinks
         .iter()
         .filter_map(|(relink_operation, _)| match relink_operation {
@@ -682,10 +681,7 @@ fn plan_deletes(
                 .iter()
                 .max_by(|left, right| left.1.cmp(right.1).then(right.0.cmp(left.0)))
                 .map(|(&receiver_id, _)| receiver_id)?;
-            Some(SeedLoadPlanItem::Delete {
-                anime_id,
-                merged_into_anime_id,
-            })
+            Some((anime_id, merged_into_anime_id))
         })
         .collect()
 }
@@ -796,10 +792,9 @@ pub fn read_plan_items(
     first_item: u64,
     item_count: u32,
 ) -> Result<Vec<SeedLoadPlanItem>, SeedLoadError> {
-    let first_index = usize::try_from(first_item)
-        .map_err(|err| SeedLoadError::new(format!("plan item index {first_item}: {err}")))?;
-    let wanted_count = usize::try_from(item_count)
-        .map_err(|err| SeedLoadError::new(format!("plan item count {item_count}: {err}")))?;
+    // An index past usize skips every line, so the short-file check below reports it.
+    let first_index = usize::try_from(first_item).unwrap_or(usize::MAX);
+    let wanted_count = usize::try_from(item_count).unwrap_or(usize::MAX);
     let plan_items = plan_text
         .lines()
         .enumerate()
@@ -1156,6 +1151,123 @@ mod tests {
     }
 
     #[test]
+    fn build_seed_load_plan_work_emptied_into_two_works_merged_into_one_taking_most() {
+        let first_taker = build_work_id(1);
+        let second_taker = build_work_id(2);
+        let emptied_work = build_work_id(3);
+        let plan = build_seed_load_plan(
+            &[
+                build_seed_line(
+                    &[
+                        "mal:anime:1",
+                        "anime_planet:anime:p",
+                        "animeschedule:anime:p",
+                        "livechart:anime:1",
+                    ],
+                    &[],
+                ),
+                build_seed_line(
+                    &[
+                        "anilist:anime:1",
+                        "kitsu:anime:1",
+                        "ann:anime:1",
+                        "anisearch:anime:1",
+                        "simkl:anime:1",
+                    ],
+                    &[],
+                ),
+            ],
+            &[
+                build_page_owner("anime_planet:anime:p", first_taker, false),
+                build_page_owner("animeschedule:anime:p", first_taker, false),
+                build_page_owner("livechart:anime:1", first_taker, false),
+                build_page_owner("ann:anime:1", second_taker, false),
+                build_page_owner("anisearch:anime:1", second_taker, false),
+                build_page_owner("simkl:anime:1", second_taker, false),
+                build_page_owner("mal:anime:1", emptied_work, false),
+                build_page_owner("anilist:anime:1", emptied_work, false),
+                build_page_owner("kitsu:anime:1", emptied_work, false),
+            ],
+            build_numbered_ids(),
+        );
+        assert!(plan.contains(&SeedLoadPlanItem::Delete {
+            anime_id: emptied_work,
+            merged_into_anime_id: second_taker,
+        }));
+        assert!(
+            !plan
+                .iter()
+                .any(|plan_item| matches!(plan_item, SeedLoadPlanItem::Create(_)))
+        );
+    }
+
+    #[test]
+    fn build_seed_load_plan_three_way_swap_shares_one_relink_request() {
+        let first_work = build_work_id(1);
+        let second_work = build_work_id(2);
+        let third_work = build_work_id(3);
+        let plan = build_seed_load_plan(
+            &[
+                build_seed_line(&["mal:anime:1", "kitsu:anime:2"], &[]),
+                build_seed_line(&["mal:anime:2", "kitsu:anime:3"], &[]),
+                build_seed_line(&["mal:anime:3", "kitsu:anime:1"], &[]),
+            ],
+            &[
+                build_page_owner("mal:anime:1", first_work, false),
+                build_page_owner("kitsu:anime:1", first_work, false),
+                build_page_owner("mal:anime:2", second_work, false),
+                build_page_owner("kitsu:anime:2", second_work, false),
+                build_page_owner("mal:anime:3", third_work, false),
+                build_page_owner("kitsu:anime:3", third_work, false),
+            ],
+            build_numbered_ids(),
+        );
+        assert_eq!(
+            plan[0],
+            SeedLoadPlanItem::Relink {
+                page_moves: vec![
+                    build_page_move("kitsu:anime:1", Some(first_work), third_work, false),
+                    build_page_move("kitsu:anime:2", Some(second_work), first_work, false),
+                    build_page_move("kitsu:anime:3", Some(third_work), second_work, false),
+                ],
+                page_renames: Vec::new(),
+            }
+        );
+        assert_eq!(plan.len(), 4);
+    }
+
+    #[test]
+    fn build_seed_load_plan_own_source_taken_elsewhere_linked_back_as_partial() {
+        let stored_work = build_work_id(1);
+        let plan = build_seed_load_plan(
+            &[
+                build_seed_line(&["mal:anime:1"], &["kitsu:anime:1"]),
+                build_seed_line(&["kitsu:anime:1", "anilist:anime:7"], &[]),
+            ],
+            &[
+                build_page_owner("mal:anime:1", stored_work, false),
+                build_page_owner("kitsu:anime:1", stored_work, false),
+            ],
+            build_numbered_ids(),
+        );
+        assert_eq!(
+            plan[1],
+            SeedLoadPlanItem::Relink {
+                page_moves: vec![
+                    build_page_move("kitsu:anime:1", None, stored_work, true),
+                    build_page_move(
+                        "kitsu:anime:1",
+                        Some(stored_work),
+                        build_work_id(1_001),
+                        false
+                    ),
+                ],
+                page_renames: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
     fn build_seed_load_plan_swapped_pages_share_one_relink_request() {
         let first_work = build_work_id(1);
         let second_work = build_work_id(2);
@@ -1259,6 +1371,11 @@ mod tests {
     fn read_seed_lines_refused_lines_name_file_line_and_reason() {
         let refused_cases = [
             (
+                "[\"mal:anime:1\"]",
+                "cleaned_seed.jsonl line 1: not a JSON object with source_pages and \
+                 partial_source_pages",
+            ),
+            (
                 "{\"source_pages\":[]}",
                 "cleaned_seed.jsonl line 1: lists no source page; every work needs at least one",
             ),
@@ -1288,11 +1405,12 @@ mod tests {
             ),
         ];
         for (seed_text, expected_message) in refused_cases {
-            assert_eq!(
-                read_seed_lines("cleaned_seed.jsonl", seed_text)
-                    .expect_err("refused seed")
-                    .to_string(),
-                expected_message
+            let refused_message = read_seed_lines("cleaned_seed.jsonl", seed_text)
+                .expect_err("refused seed")
+                .to_string();
+            assert!(
+                refused_message.starts_with(expected_message),
+                "{refused_message:?} must start with {expected_message:?}"
             );
         }
     }
@@ -1333,6 +1451,12 @@ mod tests {
                 .expect_err("short plan")
                 .to_string(),
             "plan.jsonl ends before item 3; the load asked for items 2 to 3"
+        );
+        assert!(
+            read_plan_items("plan.jsonl", "{\"step\":\"unknown\"}\n", 0, 1)
+                .expect_err("unknown plan item")
+                .to_string()
+                .starts_with("plan.jsonl line 1 is not a plan item")
         );
     }
 }
