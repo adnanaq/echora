@@ -1,3 +1,4 @@
+import hashlib
 import json
 
 import pytest
@@ -208,6 +209,10 @@ def _write_and_read_cleaned_seed(
             index_unsettled_case_names([]),
         )
         == {}
+    )
+    assert (tmp_path / "cleaned_seed.jsonl.sha256").read_text(encoding="utf-8") == (
+        f"{hashlib.sha256(cleaned_seed_path.read_bytes()).hexdigest()}"
+        "  cleaned_seed.jsonl\n"
     )
     return _read_cleaned_seed(cleaned_seed_path)
 
