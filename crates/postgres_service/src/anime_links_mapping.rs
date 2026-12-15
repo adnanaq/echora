@@ -87,6 +87,7 @@ pub(crate) fn build_list_anime_source_pages_response(
             .map(|source_page| ProtoAnimeSourcePage {
                 anime_id: source_page.anime_id.to_string(),
                 page_key: Some(ProtoPageKey::from(source_page.page_key)),
+                is_missing_or_dead: source_page.is_missing_or_dead,
             })
             .collect(),
     }
@@ -138,67 +139,88 @@ pub(crate) fn build_create_anime_response(created_anime_ids: Vec<Uuid>) -> Creat
     }
 }
 
-/// Parses a `RelinkPagesRequest` into validated page moves and page renames.
+/// Parsed `RelinkPagesRequest` inputs passed to [`postgres_db::relink_pages`].
+#[derive(Debug)]
+pub(crate) struct ParsedRelinkPagesRequest {
+    pub page_moves: Vec<PageMoveInput>,
+    pub page_renames: Vec<PageRenameInput>,
+    pub create_anime_ids: Vec<Uuid>,
+}
+
+/// Parses a `RelinkPagesRequest` into validated page moves, page renames, and split work IDs.
 ///
 /// An empty `from_anime_id` string maps to `None` (linking an unowned page).
 ///
 /// # Errors
 ///
-/// Returns `INVALID_ARGUMENT` when a page key is missing or invalid, or when a work UUID is
-/// malformed.
+/// Returns `INVALID_ARGUMENT` when a page key is missing or invalid, when a work UUID is
+/// malformed, or when a `create_anime_ids` entry is not a `UUIDv7`.
 pub(crate) fn parse_relink_pages_request(
     request_payload: RelinkPagesRequest,
-) -> Result<(Vec<PageMoveInput>, Vec<PageRenameInput>), Status> {
+) -> Result<ParsedRelinkPagesRequest, Status> {
     let RelinkPagesRequest {
         page_moves,
         page_renames,
+        create_anime_ids,
     } = request_payload;
+    let create_anime_ids = create_anime_ids
+        .iter()
+        .map(|anime_id| parse_entity_id(anime_id, "create_anime_ids"))
+        .collect::<Result<Vec<_>, Status>>()?;
     let page_renames = page_renames
         .into_iter()
-        .map(|proto_rename| {
-            let ProtoPageRename {
-                old_page_key,
-                new_page_key,
-            } = proto_rename;
-            let old_page_key = old_page_key.ok_or_else(|| {
-                Status::invalid_argument("page_renames.old_page_key must be provided")
-            })?;
-            let new_page_key = new_page_key.ok_or_else(|| {
-                Status::invalid_argument("page_renames.new_page_key must be provided")
-            })?;
-            Ok(PageRenameInput {
-                old_page_key: parse_page_key(old_page_key)?,
-                new_page_key: parse_page_key(new_page_key)?,
-            })
-        })
+        .map(parse_proto_page_rename)
         .collect::<Result<Vec<_>, Status>>()?;
     let page_moves = page_moves
         .into_iter()
-        .map(|proto_move| {
-            let ProtoPageMove {
-                page_key,
-                from_anime_id,
-                to_anime_id,
-                is_partial_source,
-            } = proto_move;
-            let raw_page_key = page_key
-                .ok_or_else(|| Status::invalid_argument("page_moves.page_key must be provided"))?;
-            let parsed_page_key = parse_page_key(raw_page_key)?;
-            let parsed_from_id = if from_anime_id.is_empty() {
-                None
-            } else {
-                Some(parse_uuid_arg(&from_anime_id, "from_anime_id")?)
-            };
-            let parsed_to_id = parse_uuid_arg(&to_anime_id, "to_anime_id")?;
-            Ok(PageMoveInput {
-                page_key: parsed_page_key,
-                from_anime_id: parsed_from_id,
-                to_anime_id: parsed_to_id,
-                is_partial_source,
-            })
-        })
+        .map(parse_proto_page_move)
         .collect::<Result<Vec<_>, Status>>()?;
-    Ok((page_moves, page_renames))
+    Ok(ParsedRelinkPagesRequest {
+        page_moves,
+        page_renames,
+        create_anime_ids,
+    })
+}
+
+/// Parses one proto `PageRename` into a [`PageRenameInput`].
+fn parse_proto_page_rename(proto_rename: ProtoPageRename) -> Result<PageRenameInput, Status> {
+    let ProtoPageRename {
+        old_page_key,
+        new_page_key,
+    } = proto_rename;
+    let old_page_key = old_page_key
+        .ok_or_else(|| Status::invalid_argument("page_renames.old_page_key must be provided"))?;
+    let new_page_key = new_page_key
+        .ok_or_else(|| Status::invalid_argument("page_renames.new_page_key must be provided"))?;
+    Ok(PageRenameInput {
+        old_page_key: parse_page_key(old_page_key)?,
+        new_page_key: parse_page_key(new_page_key)?,
+    })
+}
+
+/// Parses one proto `PageMove` into a [`PageMoveInput`].
+fn parse_proto_page_move(proto_move: ProtoPageMove) -> Result<PageMoveInput, Status> {
+    let ProtoPageMove {
+        page_key,
+        from_anime_id,
+        to_anime_id,
+        is_partial_source,
+    } = proto_move;
+    let raw_page_key =
+        page_key.ok_or_else(|| Status::invalid_argument("page_moves.page_key must be provided"))?;
+    let parsed_page_key = parse_page_key(raw_page_key)?;
+    let parsed_from_id = if from_anime_id.is_empty() {
+        None
+    } else {
+        Some(parse_uuid_arg(&from_anime_id, "from_anime_id")?)
+    };
+    let parsed_to_id = parse_uuid_arg(&to_anime_id, "to_anime_id")?;
+    Ok(PageMoveInput {
+        page_key: parsed_page_key,
+        from_anime_id: parsed_from_id,
+        to_anime_id: parsed_to_id,
+        is_partial_source,
+    })
 }
 
 /// Maps affected work UUIDs into a [`RelinkPagesResponse`].
@@ -401,20 +423,29 @@ mod tests {
                     "new-slug",
                 )),
             }],
+            create_anime_ids: vec![to_id.to_string()],
         })
         .expect("valid relink request");
-        let (parsed, parsed_renames) = parsed;
-        assert_eq!(parsed[0].from_anime_id, None);
-        assert_eq!(parsed[1].from_anime_id, Some(from_id));
-        assert!(parsed[1].is_partial_source);
+        assert_eq!(parsed.page_moves[0].from_anime_id, None);
+        assert_eq!(parsed.page_moves[1].from_anime_id, Some(from_id));
+        assert!(parsed.page_moves[1].is_partial_source);
         assert_eq!(
-            parsed_renames[0].old_page_key.to_string(),
+            parsed.page_renames[0].old_page_key.to_string(),
             "anime_planet:anime:old-slug"
         );
         assert_eq!(
-            parsed_renames[0].new_page_key.to_string(),
+            parsed.page_renames[0].new_page_key.to_string(),
             "anime_planet:anime:new-slug"
         );
+        assert_eq!(parsed.create_anime_ids, vec![to_id]);
+
+        let non_v7_create_status = parse_relink_pages_request(RelinkPagesRequest {
+            page_moves: Vec::new(),
+            page_renames: Vec::new(),
+            create_anime_ids: vec!["550e8400-e29b-41d4-a716-446655440000".to_owned()],
+        })
+        .expect_err("non-UUIDv7 create_anime_ids rejected");
+        assert_eq!(non_v7_create_status.code(), Code::InvalidArgument);
 
         let missing_new_page_status = parse_relink_pages_request(RelinkPagesRequest {
             page_moves: Vec::new(),
@@ -422,6 +453,7 @@ mod tests {
                 old_page_key: Some(page.clone()),
                 new_page_key: None,
             }],
+            create_anime_ids: Vec::new(),
         })
         .expect_err("missing new_page_key rejected");
         let missing_old_page_status = parse_relink_pages_request(RelinkPagesRequest {
@@ -430,6 +462,7 @@ mod tests {
                 old_page_key: None,
                 new_page_key: Some(page.clone()),
             }],
+            create_anime_ids: Vec::new(),
         })
         .expect_err("missing old_page_key rejected");
         assert_eq!(
@@ -450,6 +483,7 @@ mod tests {
                 is_partial_source: false,
             }],
             page_renames: Vec::new(),
+            create_anime_ids: Vec::new(),
         })
         .expect_err("missing page_key rejected");
         assert_eq!(missing_page_status.code(), Code::InvalidArgument);
@@ -462,6 +496,7 @@ mod tests {
                 is_partial_source: false,
             }],
             page_renames: Vec::new(),
+            create_anime_ids: Vec::new(),
         })
         .expect_err("invalid from_anime_id rejected");
         assert_eq!(bad_from_status.code(), Code::InvalidArgument);
@@ -474,6 +509,7 @@ mod tests {
                 is_partial_source: false,
             }],
             page_renames: Vec::new(),
+            create_anime_ids: Vec::new(),
         })
         .expect_err("invalid to_anime_id rejected");
         assert_eq!(bad_to_status.code(), Code::InvalidArgument);
@@ -505,12 +541,14 @@ mod tests {
         let response = build_list_anime_source_pages_response(vec![AnimeSourcePageRecord {
             anime_id,
             page_key: page_key.clone(),
+            is_missing_or_dead: true,
         }]);
         assert_eq!(
             response.source_pages,
             vec![ProtoAnimeSourcePage {
                 anime_id: anime_id.to_string(),
                 page_key: Some(ProtoPageKey::from(page_key)),
+                is_missing_or_dead: true,
             }]
         );
     }

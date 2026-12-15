@@ -217,12 +217,14 @@ class ListAnimeSourcePagesResponse(_message.Message):
     def __init__(self, source_pages: _Optional[_Iterable[_Union[AnimeSourcePage, _Mapping]]] = ...) -> None: ...
 
 class AnimeSourcePage(_message.Message):
-    __slots__ = ("anime_id", "page_key")
+    __slots__ = ("anime_id", "page_key", "is_missing_or_dead")
     ANIME_ID_FIELD_NUMBER: _ClassVar[int]
     PAGE_KEY_FIELD_NUMBER: _ClassVar[int]
+    IS_MISSING_OR_DEAD_FIELD_NUMBER: _ClassVar[int]
     anime_id: str
     page_key: _merge_pb2.PageKey
-    def __init__(self, anime_id: _Optional[str] = ..., page_key: _Optional[_Union[_merge_pb2.PageKey, _Mapping]] = ...) -> None: ...
+    is_missing_or_dead: bool
+    def __init__(self, anime_id: _Optional[str] = ..., page_key: _Optional[_Union[_merge_pb2.PageKey, _Mapping]] = ..., is_missing_or_dead: _Optional[bool] = ...) -> None: ...
 
 class CreateAnimeRequest(_message.Message):
     __slots__ = ("new_works",)
@@ -247,12 +249,14 @@ class CreateAnimeResponse(_message.Message):
     def __init__(self, created_anime_ids: _Optional[_Iterable[str]] = ...) -> None: ...
 
 class RelinkPagesRequest(_message.Message):
-    __slots__ = ("page_moves", "page_renames")
+    __slots__ = ("page_moves", "page_renames", "create_anime_ids")
     PAGE_MOVES_FIELD_NUMBER: _ClassVar[int]
     PAGE_RENAMES_FIELD_NUMBER: _ClassVar[int]
+    CREATE_ANIME_IDS_FIELD_NUMBER: _ClassVar[int]
     page_moves: _containers.RepeatedCompositeFieldContainer[PageMove]
     page_renames: _containers.RepeatedCompositeFieldContainer[PageRename]
-    def __init__(self, page_moves: _Optional[_Iterable[_Union[PageMove, _Mapping]]] = ..., page_renames: _Optional[_Iterable[_Union[PageRename, _Mapping]]] = ...) -> None: ...
+    create_anime_ids: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, page_moves: _Optional[_Iterable[_Union[PageMove, _Mapping]]] = ..., page_renames: _Optional[_Iterable[_Union[PageRename, _Mapping]]] = ..., create_anime_ids: _Optional[_Iterable[str]] = ...) -> None: ...
 
 class PageRename(_message.Message):
     __slots__ = ("old_page_key", "new_page_key")

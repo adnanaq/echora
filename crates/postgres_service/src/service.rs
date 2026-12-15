@@ -430,11 +430,12 @@ impl PostgresService for PostgresGrpcService {
         request: Request<RelinkPagesRequest>,
     ) -> Result<Response<RelinkPagesResponse>, Status> {
         let traceparent = extract_traceparent(&request);
-        let (page_moves, page_renames) = parse_relink_pages_request(request.into_inner())?;
+        let parsed_request = parse_relink_pages_request(request.into_inner())?;
         let affected_anime_ids = relink_pages(
             &self.pool,
-            &page_moves,
-            &page_renames,
+            &parsed_request.page_moves,
+            &parsed_request.page_renames,
+            &parsed_request.create_anime_ids,
             traceparent.as_deref(),
         )
         .await
@@ -2622,6 +2623,7 @@ mod tests {
                         is_partial_source: false,
                     }],
                     page_renames: Vec::new(),
+                    create_anime_ids: Vec::new(),
                 }))
                 .await
                 .map(|_| ()),
@@ -2907,6 +2909,7 @@ mod tests {
                     is_partial_source: false,
                 }],
                 page_renames: Vec::new(),
+                create_anime_ids: Vec::new(),
             },
             RelinkPagesRequest {
                 page_moves: vec![postgres_service_proto::v1::PageMove {
@@ -2916,6 +2919,7 @@ mod tests {
                     is_partial_source: false,
                 }],
                 page_renames: Vec::new(),
+                create_anime_ids: Vec::new(),
             },
             RelinkPagesRequest {
                 page_moves: vec![postgres_service_proto::v1::PageMove {
@@ -2925,6 +2929,7 @@ mod tests {
                     is_partial_source: false,
                 }],
                 page_renames: Vec::new(),
+                create_anime_ids: Vec::new(),
             },
             RelinkPagesRequest {
                 page_moves: vec![postgres_service_proto::v1::PageMove {
@@ -2934,6 +2939,12 @@ mod tests {
                     is_partial_source: false,
                 }],
                 page_renames: Vec::new(),
+                create_anime_ids: Vec::new(),
+            },
+            RelinkPagesRequest {
+                page_moves: Vec::new(),
+                page_renames: Vec::new(),
+                create_anime_ids: vec!["bad-create".to_owned()],
             },
         ] {
             assert_eq!(
@@ -3162,6 +3173,7 @@ mod tests {
                     is_partial_source: false,
                 }],
                 page_renames: Vec::new(),
+                create_anime_ids: Vec::new(),
             })
             .await
             .expect("RelinkPages succeeds")

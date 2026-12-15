@@ -40,14 +40,65 @@ use crate::seed_load_types::{
 /// without reading code. Every case is permanent: retrying reads the same bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeedLoadError {
+    kind: SeedLoadErrorKind,
     message: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeedLoadErrorKind {
+    HashMismatch,
+    MalformedSeed,
+    MalformedPlan,
+    TruncatedPlan,
+    PlanSerialization,
+}
+
 impl SeedLoadError {
-    fn new(message: impl Into<String>) -> Self {
+    fn new(kind: SeedLoadErrorKind, message: impl Into<String>) -> Self {
         Self {
+            kind,
             message: message.into(),
         }
+    }
+
+    /// Creates a hash-mismatch error when a seed or plan changed since its hash or `ETag` was taken.
+    pub(crate) fn hash_mismatch(message: impl Into<String>) -> Self {
+        Self::new(SeedLoadErrorKind::HashMismatch, message)
+    }
+
+    /// Consumes this error and returns its formatted diagnostic message.
+    pub(crate) fn into_message(self) -> String {
+        self.message
+    }
+
+    /// Returns whether the seed or plan file did not match the expected hash or `ETag`.
+    #[must_use]
+    pub const fn is_hash_mismatch(&self) -> bool {
+        matches!(self.kind, SeedLoadErrorKind::HashMismatch)
+    }
+
+    /// Returns whether a cleaned seed line failed schema or domain validation.
+    #[must_use]
+    pub const fn is_malformed_seed(&self) -> bool {
+        matches!(self.kind, SeedLoadErrorKind::MalformedSeed)
+    }
+
+    /// Returns whether a plan file line could not be decoded as a [`SeedLoadPlanItem`].
+    #[must_use]
+    pub const fn is_malformed_plan(&self) -> bool {
+        matches!(self.kind, SeedLoadErrorKind::MalformedPlan)
+    }
+
+    /// Returns whether the plan file ended before the requested item range completed.
+    #[must_use]
+    pub const fn is_truncated_plan(&self) -> bool {
+        matches!(self.kind, SeedLoadErrorKind::TruncatedPlan)
+    }
+
+    /// Returns whether serializing a plan item failed.
+    #[must_use]
+    pub const fn is_plan_serialization(&self) -> bool {
+        matches!(self.kind, SeedLoadErrorKind::PlanSerialization)
     }
 }
 
@@ -100,7 +151,7 @@ pub fn check_file_sha256(
     if actual_sha256.eq_ignore_ascii_case(expected_sha256) {
         return Ok(());
     }
-    Err(SeedLoadError::new(format!(
+    Err(SeedLoadError::hash_mismatch(format!(
         "{key} has SHA-256 {actual_sha256}, but the load expects {expected_sha256}; the file \
          changed since its hash was taken, so start the load again with the current hash"
     )))
@@ -124,8 +175,12 @@ pub fn read_seed_lines(seed_key: &str, seed_text: &str) -> Result<Vec<SeedLine>,
         if line_text.trim().is_empty() {
             continue;
         }
-        let refuse_line =
-            |reason: String| SeedLoadError::new(format!("{seed_key} line {line_number}: {reason}"));
+        let refuse_line = |reason: String| {
+            SeedLoadError::new(
+                SeedLoadErrorKind::MalformedSeed,
+                format!("{seed_key} line {line_number}: {reason}"),
+            )
+        };
         let fields: SeedLineFields = serde_json::from_str(line_text).map_err(|err| {
             refuse_line(format!(
                 "not a JSON object with source_pages and partial_source_pages: {err}"
@@ -204,6 +259,7 @@ struct StoredLinks<'a> {
     source_owner_by_page: HashMap<&'a PageKey, Uuid>,
     partial_holders_by_page: HashMap<&'a PageKey, BTreeSet<Uuid>>,
     source_pages_by_work: BTreeMap<Uuid, BTreeSet<&'a PageKey>>,
+    missing_or_dead_pages: HashSet<&'a PageKey>,
 }
 
 impl<'a> StoredLinks<'a> {
@@ -212,8 +268,14 @@ impl<'a> StoredLinks<'a> {
             source_owner_by_page: HashMap::new(),
             partial_holders_by_page: HashMap::new(),
             source_pages_by_work: BTreeMap::new(),
+            missing_or_dead_pages: HashSet::new(),
         };
         for page_owner in page_owners {
+            if page_owner.is_missing_or_dead {
+                stored_links
+                    .missing_or_dead_pages
+                    .insert(&page_owner.page_key);
+            }
             if page_owner.is_partial_source {
                 stored_links
                     .partial_holders_by_page
@@ -304,6 +366,9 @@ impl RelinkOperation {
 struct PlannedChanges {
     creates: Vec<SeedLoadPlanItem>,
     relinks: Vec<(RelinkOperation, Vec<Uuid>)>,
+    /// Split works created atomically inside their `Relink` item because every source page moves
+    /// from an existing work.
+    relink_created_works: HashSet<Uuid>,
     changed_works: BTreeSet<Uuid>,
     new_works: BTreeSet<Uuid>,
     /// Source pages each stored work loses to another work, keyed by the work losing them.
@@ -415,6 +480,39 @@ fn assign_line_works(
         .collect()
 }
 
+/// Plans creation for a new line, either through `CreateAnime` or atomically inside `RelinkPages`.
+fn plan_new_line_creation(
+    seed_line: &SeedLine,
+    new_anime_id: Uuid,
+    stored_links: &StoredLinks<'_>,
+    planned_changes: &mut PlannedChanges,
+) {
+    planned_changes.new_works.insert(new_anime_id);
+    let unowned_source_pages: Vec<PageKey> = seed_line
+        .source_pages
+        .iter()
+        .filter(|page_key| !stored_links.source_owner_by_page.contains_key(page_key))
+        .cloned()
+        .collect();
+    if unowned_source_pages.is_empty() {
+        // Every source page of this split work currently belongs to a stored work. Create it
+        // inside the same RelinkPages transaction that moves its source pages so an
+        // interrupted load never leaves a 0-page work behind.
+        planned_changes.relink_created_works.insert(new_anime_id);
+        for partial_page in &seed_line.partial_source_pages {
+            push_move(planned_changes, partial_page, None, new_anime_id, true);
+        }
+    } else {
+        planned_changes
+            .creates
+            .push(SeedLoadPlanItem::Create(NewAnime {
+                anime_id: new_anime_id,
+                source_pages: unowned_source_pages,
+                partial_source_pages: seed_line.partial_source_pages.clone(),
+            }));
+    }
+}
+
 /// Plans one line's create, links, moves, demotions and renames.
 fn plan_line(
     seed_line: &SeedLine,
@@ -425,19 +523,7 @@ fn plan_line(
 ) {
     let anime_id = line_work.get_anime_id();
     if let LineWork::New(new_anime_id) = line_work {
-        planned_changes.new_works.insert(new_anime_id);
-        planned_changes
-            .creates
-            .push(SeedLoadPlanItem::Create(NewAnime {
-                anime_id: new_anime_id,
-                source_pages: seed_line
-                    .source_pages
-                    .iter()
-                    .filter(|page_key| !stored_links.source_owner_by_page.contains_key(page_key))
-                    .cloned()
-                    .collect(),
-                partial_source_pages: seed_line.partial_source_pages.clone(),
-            }));
+        plan_new_line_creation(seed_line, new_anime_id, stored_links, planned_changes);
     }
 
     for page_key in &seed_line.source_pages {
@@ -486,7 +572,7 @@ fn plan_line(
     }
 }
 
-/// Plans a source page no work holds as a source: a rename of the work's held page, or a link.
+/// Plans a source page no work holds as a source: a rename of a missing/dead held page, or a link.
 fn plan_new_source_page(
     page_key: &PageKey,
     anime_id: Uuid,
@@ -494,8 +580,11 @@ fn plan_new_source_page(
     listed_pages: &ListedPages<'_>,
     planned_changes: &mut PlannedChanges,
 ) {
-    let renamed_page = find_held_page_of_provider(stored_links, anime_id, page_key)
-        .filter(|held_page| !listed_pages.all_pages.contains(held_page));
+    let renamed_page =
+        find_held_page_of_provider(stored_links, anime_id, page_key).filter(|held_page| {
+            !listed_pages.all_pages.contains(held_page)
+                && stored_links.missing_or_dead_pages.contains(held_page)
+        });
     if let Some(old_page_key) = renamed_page {
         let mut renamed_works = vec![anime_id];
         renamed_works.extend(
@@ -540,6 +629,7 @@ fn plan_held_page_of_provider(
     let is_moved_away = listed_pages.source_pages.contains(held_page);
     let is_demoted_by_line = seed_line.partial_source_pages.contains(held_page);
     let is_renamed = !listed_pages.all_pages.contains(held_page)
+        && stored_links.missing_or_dead_pages.contains(held_page)
         && !stored_links.source_owner_by_page.contains_key(page_key);
     if is_moved_away || is_demoted_by_line || is_renamed {
         return;
@@ -613,6 +703,7 @@ fn write_plan_items(
     let PlannedChanges {
         creates,
         relinks,
+        relink_created_works,
         changed_works,
         new_works,
         source_pages_lost,
@@ -621,7 +712,7 @@ fn write_plan_items(
     let deleted_works: HashSet<Uuid> = deletes.iter().map(|&(anime_id, _)| anime_id).collect();
 
     let mut plan_items = creates;
-    plan_items.extend(group_relinks(relinks));
+    plan_items.extend(group_relinks(relinks, &relink_created_works));
     plan_items.extend(deletes.into_iter().map(|(anime_id, merged_into_anime_id)| {
         SeedLoadPlanItem::Delete {
             anime_id,
@@ -687,7 +778,10 @@ fn plan_deletes(
 }
 
 /// Groups relink operations that share a work into one item each, ordered by smallest page key.
-fn group_relinks(relinks: Vec<(RelinkOperation, Vec<Uuid>)>) -> Vec<SeedLoadPlanItem> {
+fn group_relinks(
+    relinks: Vec<(RelinkOperation, Vec<Uuid>)>,
+    relink_created_works: &HashSet<Uuid>,
+) -> Vec<SeedLoadPlanItem> {
     let mut group_by_work: HashMap<Uuid, usize> = HashMap::new();
     let mut group_parents: Vec<usize> = Vec::with_capacity(relinks.len());
     for (operation_index, (_, touched_works)) in relinks.iter().enumerate() {
@@ -721,21 +815,36 @@ fn group_relinks(relinks: Vec<(RelinkOperation, Vec<Uuid>)>) -> Vec<SeedLoadPlan
     });
     ordered_groups
         .into_iter()
-        .map(|group| {
-            let mut page_moves = Vec::new();
-            let mut page_renames = Vec::new();
-            for relink_operation in group {
-                match relink_operation {
-                    RelinkOperation::Move(page_move) => page_moves.push(page_move),
-                    RelinkOperation::Rename(page_rename) => page_renames.push(page_rename),
-                }
-            }
-            SeedLoadPlanItem::Relink {
-                page_moves,
-                page_renames,
-            }
-        })
+        .map(|group| build_relink_plan_item(group, relink_created_works))
         .collect()
+}
+
+/// Assembles one `Relink` plan item from a sorted connected group of relink operations.
+fn build_relink_plan_item(
+    group: Vec<RelinkOperation>,
+    relink_created_works: &HashSet<Uuid>,
+) -> SeedLoadPlanItem {
+    let mut page_moves = Vec::new();
+    let mut page_renames = Vec::new();
+    let mut create_anime_ids = BTreeSet::new();
+    for relink_operation in group {
+        match relink_operation {
+            RelinkOperation::Move(page_move) => {
+                if !page_move.is_partial_source
+                    && relink_created_works.contains(&page_move.to_anime_id)
+                {
+                    create_anime_ids.insert(page_move.to_anime_id);
+                }
+                page_moves.push(page_move);
+            }
+            RelinkOperation::Rename(page_rename) => page_renames.push(page_rename),
+        }
+    }
+    SeedLoadPlanItem::Relink {
+        page_moves,
+        page_renames,
+        create_anime_ids: create_anime_ids.into_iter().collect(),
+    }
 }
 
 /// Finds the root of `operation_index`'s group, shortening the path on the way.
@@ -773,8 +882,12 @@ fn join_groups(group_parents: &mut [usize], first_index: usize, second_index: us
 pub fn write_plan_lines(plan_items: &[SeedLoadPlanItem]) -> Result<Vec<u8>, SeedLoadError> {
     let mut plan_bytes = Vec::new();
     for plan_item in plan_items {
-        serde_json::to_writer(&mut plan_bytes, plan_item)
-            .map_err(|err| SeedLoadError::new(format!("plan item cannot be written: {err}")))?;
+        serde_json::to_writer(&mut plan_bytes, plan_item).map_err(|err| {
+            SeedLoadError::new(
+                SeedLoadErrorKind::PlanSerialization,
+                format!("plan item cannot be written: {err}"),
+            )
+        })?;
         plan_bytes.push(b'\n');
     }
     Ok(plan_bytes)
@@ -802,23 +915,95 @@ pub fn read_plan_items(
         .take(wanted_count)
         .map(|(line_index, line_text)| {
             serde_json::from_str(line_text).map_err(|err| {
-                SeedLoadError::new(format!(
-                    "{plan_key} line {} is not a plan item: {err}",
-                    line_index.saturating_add(1)
-                ))
+                SeedLoadError::new(
+                    SeedLoadErrorKind::MalformedPlan,
+                    format!(
+                        "{plan_key} line {} is not a plan item: {err}",
+                        line_index.saturating_add(1)
+                    ),
+                )
             })
         })
         .collect::<Result<Vec<SeedLoadPlanItem>, SeedLoadError>>()?;
     if plan_items.len() < wanted_count {
-        return Err(SeedLoadError::new(format!(
+        return Err(build_truncated_plan_error(
+            plan_key,
+            first_item,
+            item_count,
+            plan_items.len(),
+        ));
+    }
+    Ok(plan_items)
+}
+
+/// Parses `item_count` plan items from the start of `plan_slice` and returns the bytes consumed.
+///
+/// Used with byte-range reads starting at the workflow's `byte_offset`, so each batch parses only
+/// its own slice and advances `next_byte_offset` by the returned byte count.
+///
+/// # Errors
+///
+/// Returns [`SeedLoadError::is_malformed_plan`] when a line is invalid JSON, or
+/// [`SeedLoadError::is_truncated_plan`] when `plan_slice` holds fewer than `item_count` items.
+pub fn parse_plan_lines_prefix(
+    plan_key: &str,
+    plan_slice: &str,
+    first_item: u64,
+    item_count: u32,
+) -> Result<(Vec<SeedLoadPlanItem>, u64), SeedLoadError> {
+    let wanted_count = usize::try_from(item_count).unwrap_or(usize::MAX);
+    let mut plan_items = Vec::with_capacity(wanted_count);
+    let mut bytes_consumed: usize = 0;
+
+    for raw_line in plan_slice.split_inclusive('\n') {
+        if plan_items.len() == wanted_count {
+            break;
+        }
+        let line_text = raw_line.trim_end_matches(['\r', '\n']);
+        let line_number = first_item
+            .saturating_add(u64::try_from(plan_items.len()).unwrap_or(u64::MAX))
+            .saturating_add(1);
+        let plan_item = serde_json::from_str(line_text).map_err(|err| {
+            SeedLoadError::new(
+                SeedLoadErrorKind::MalformedPlan,
+                format!("{plan_key} line {line_number} is not a plan item: {err}"),
+            )
+        })?;
+        plan_items.push(plan_item);
+        bytes_consumed = bytes_consumed.saturating_add(raw_line.len());
+    }
+
+    if plan_items.len() < wanted_count {
+        return Err(build_truncated_plan_error(
+            plan_key,
+            first_item,
+            item_count,
+            plan_items.len(),
+        ));
+    }
+    Ok((
+        plan_items,
+        u64::try_from(bytes_consumed).unwrap_or(u64::MAX),
+    ))
+}
+
+/// Builds a truncated-plan error naming the missing item index and requested range.
+fn build_truncated_plan_error(
+    plan_key: &str,
+    first_item: u64,
+    item_count: u32,
+    read_count: usize,
+) -> SeedLoadError {
+    SeedLoadError::new(
+        SeedLoadErrorKind::TruncatedPlan,
+        format!(
             "{plan_key} ends before item {}; the load asked for items {first_item} to {}",
-            first_item.saturating_add(u64::try_from(plan_items.len()).unwrap_or(u64::MAX)),
+            first_item.saturating_add(u64::try_from(read_count).unwrap_or(u64::MAX)),
             first_item
                 .saturating_add(u64::from(item_count))
                 .saturating_sub(1),
-        )));
-    }
-    Ok(plan_items)
+        ),
+    )
 }
 
 #[cfg(test)]
@@ -851,6 +1036,16 @@ mod tests {
             page_key: parse_page_key(page_text),
             anime_id,
             is_partial_source,
+            is_missing_or_dead: false,
+        }
+    }
+
+    fn build_missing_page_owner(page_text: &str, anime_id: Uuid) -> AnimePageOwner {
+        AnimePageOwner {
+            page_key: parse_page_key(page_text),
+            anime_id,
+            is_partial_source: false,
+            is_missing_or_dead: true,
         }
     }
 
@@ -930,6 +1125,7 @@ mod tests {
                         build_page_move("kitsu:anime:1", None, stored_work, false),
                     ],
                     page_renames: Vec::new(),
+                    create_anime_ids: Vec::new(),
                 },
                 build_refresh_item(stored_work, false),
                 build_refresh_item(build_work_id(1_001), true),
@@ -964,6 +1160,7 @@ mod tests {
                         false,
                     )],
                     page_renames: Vec::new(),
+                    create_anime_ids: Vec::new(),
                 },
                 SeedLoadPlanItem::Delete {
                     anime_id: smaller_work,
@@ -1005,6 +1202,44 @@ mod tests {
                         false,
                     )],
                     page_renames: Vec::new(),
+                    create_anime_ids: Vec::new(),
+                },
+                build_refresh_item(split_work, false),
+                build_refresh_item(build_work_id(1_001), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn build_seed_load_plan_split_without_unowned_pages_creates_work_inside_relink() {
+        let split_work = build_work_id(1);
+        let plan = build_seed_load_plan(
+            &[
+                build_seed_line(&["mal:anime:3", "anilist:anime:3"], &[]),
+                build_seed_line(&["kitsu:anime:3"], &["mal:anime:3"]),
+            ],
+            &[
+                build_page_owner("mal:anime:3", split_work, false),
+                build_page_owner("anilist:anime:3", split_work, false),
+                build_page_owner("kitsu:anime:3", split_work, false),
+            ],
+            build_numbered_ids(),
+        );
+        assert_eq!(
+            plan,
+            vec![
+                SeedLoadPlanItem::Relink {
+                    page_moves: vec![
+                        build_page_move("mal:anime:3", None, build_work_id(1_001), true),
+                        build_page_move(
+                            "kitsu:anime:3",
+                            Some(split_work),
+                            build_work_id(1_001),
+                            false,
+                        ),
+                    ],
+                    page_renames: Vec::new(),
+                    create_anime_ids: vec![build_work_id(1_001)],
                 },
                 build_refresh_item(split_work, false),
                 build_refresh_item(build_work_id(1_001), true),
@@ -1023,7 +1258,7 @@ mod tests {
             )],
             &[
                 build_page_owner("mal:anime:1", renamed_work, false),
-                build_page_owner("anime_planet:anime:old-slug", renamed_work, false),
+                build_missing_page_owner("anime_planet:anime:old-slug", renamed_work),
                 build_page_owner("anime_planet:anime:old-slug", partial_holder, true),
             ],
             build_numbered_ids(),
@@ -1037,9 +1272,47 @@ mod tests {
                         old_page_key: parse_page_key("anime_planet:anime:old-slug"),
                         new_page_key: parse_page_key("anime_planet:anime:new-slug"),
                     }],
+                    create_anime_ids: Vec::new(),
                 },
                 build_refresh_item(renamed_work, false),
                 build_refresh_item(partial_holder, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn build_seed_load_plan_unlisted_live_held_page_demoted_instead_of_renamed() {
+        let stored_work = build_work_id(1);
+        let partial_holder = build_work_id(2);
+        let plan = build_seed_load_plan(
+            &[build_seed_line(
+                &["mal:anime:1", "anime_planet:anime:new-slug"],
+                &[],
+            )],
+            &[
+                build_page_owner("mal:anime:1", stored_work, false),
+                build_page_owner("anime_planet:anime:old-slug", stored_work, false),
+                build_page_owner("anime_planet:anime:old-slug", partial_holder, true),
+            ],
+            build_numbered_ids(),
+        );
+        assert_eq!(
+            plan,
+            vec![
+                SeedLoadPlanItem::Relink {
+                    page_moves: vec![
+                        build_page_move("anime_planet:anime:new-slug", None, stored_work, false),
+                        build_page_move(
+                            "anime_planet:anime:old-slug",
+                            Some(stored_work),
+                            stored_work,
+                            true,
+                        ),
+                    ],
+                    page_renames: Vec::new(),
+                    create_anime_ids: Vec::new(),
+                },
+                build_refresh_item(stored_work, false),
             ]
         );
     }
@@ -1071,6 +1344,7 @@ mod tests {
                     ),
                 ],
                 page_renames: Vec::new(),
+                create_anime_ids: Vec::new(),
             }
         );
     }
@@ -1107,6 +1381,7 @@ mod tests {
                         ),
                     ],
                     page_renames: Vec::new(),
+                    create_anime_ids: Vec::new(),
                 },
                 SeedLoadPlanItem::Delete {
                     anime_id: emptied_work,
@@ -1231,6 +1506,7 @@ mod tests {
                     build_page_move("kitsu:anime:3", Some(third_work), second_work, false),
                 ],
                 page_renames: Vec::new(),
+                create_anime_ids: Vec::new(),
             }
         );
         assert_eq!(plan.len(), 4);
@@ -1263,6 +1539,7 @@ mod tests {
                     ),
                 ],
                 page_renames: Vec::new(),
+                create_anime_ids: Vec::new(),
             }
         );
     }
@@ -1307,6 +1584,7 @@ mod tests {
                     false
                 )],
                 page_renames: Vec::new(),
+                create_anime_ids: Vec::new(),
             }
         );
     }
@@ -1339,6 +1617,7 @@ mod tests {
                         build_page_move("kitsu:anime:2", Some(second_work), first_work, false),
                     ],
                     page_renames: Vec::new(),
+                    create_anime_ids: Vec::new(),
                 },
                 build_refresh_item(first_work, false),
                 build_refresh_item(second_work, false),
@@ -1368,6 +1647,7 @@ mod tests {
                         true,
                     )],
                     page_renames: Vec::new(),
+                    create_anime_ids: Vec::new(),
                 },
                 build_refresh_item(stored_work, false),
             ]
@@ -1467,6 +1747,7 @@ mod tests {
         );
         let error = check_file_sha256("plan.jsonl", b"changed", &compute_sha256_hex(b""))
             .expect_err("changed file");
+        assert!(error.is_hash_mismatch());
         assert!(error.to_string().starts_with(&format!(
             "plan.jsonl has SHA-256 {}, but the load expects {}",
             compute_sha256_hex(b"changed"),
@@ -1490,17 +1771,88 @@ mod tests {
             read_plan_items("plan.jsonl", plan_text, 1, 2).expect("plan range"),
             plan_items[1..].to_vec()
         );
+        let truncated_error =
+            read_plan_items("plan.jsonl", plan_text, 2, 2).expect_err("short plan");
+        assert!(truncated_error.is_truncated_plan());
         assert_eq!(
-            read_plan_items("plan.jsonl", plan_text, 2, 2)
-                .expect_err("short plan")
-                .to_string(),
+            truncated_error.to_string(),
             "plan.jsonl ends before item 3; the load asked for items 2 to 3"
         );
+        let malformed_plan_error = read_plan_items("plan.jsonl", "{\"step\":\"unknown\"}\n", 0, 1)
+            .expect_err("unknown plan item");
+        assert!(malformed_plan_error.is_malformed_plan());
         assert!(
-            read_plan_items("plan.jsonl", "{\"step\":\"unknown\"}\n", 0, 1)
-                .expect_err("unknown plan item")
+            malformed_plan_error
                 .to_string()
                 .starts_with("plan.jsonl line 1 is not a plan item")
         );
+        let malformed_seed_error =
+            read_seed_lines("cleaned_seed.jsonl", "{\"source_pages\":[]}").expect_err("bad seed");
+        assert!(malformed_seed_error.is_malformed_seed());
+
+        let (first_batch, first_consumed) =
+            parse_plan_lines_prefix("plan.jsonl", plan_text, 0, 2).expect("first batch");
+        assert_eq!(first_batch, plan_items[..2].to_vec());
+        let (second_batch, second_consumed) = parse_plan_lines_prefix(
+            "plan.jsonl",
+            &plan_text[usize::try_from(first_consumed).expect("offset fits")..],
+            2,
+            1,
+        )
+        .expect("second batch");
+        assert_eq!(second_batch, plan_items[2..].to_vec());
+        assert_eq!(
+            first_consumed + second_consumed,
+            u64::try_from(plan_bytes.len()).expect("len fits")
+        );
+
+        // Multibyte UTF-8 slug and missing trailing newline advance byte offsets accurately.
+        let utf8_item = SeedLoadPlanItem::Create(NewAnime {
+            anime_id: build_work_id(4),
+            source_pages: vec![
+                "anime_planet:anime:kaguya-sama-♥-2"
+                    .parse()
+                    .expect("valid page key"),
+            ],
+            partial_source_pages: Vec::new(),
+        });
+        let utf8_bytes = write_plan_lines(std::slice::from_ref(&utf8_item)).expect("utf8 plan");
+        let utf8_no_trailing_nl = std::str::from_utf8(&utf8_bytes)
+            .expect("utf8 text")
+            .trim_end_matches('\n');
+        let (parsed_utf8, consumed_utf8) =
+            parse_plan_lines_prefix("plan.jsonl", utf8_no_trailing_nl, 0, 1)
+                .expect("parse utf8 item without trailing newline");
+        assert_eq!(parsed_utf8, vec![utf8_item]);
+        assert_eq!(
+            consumed_utf8,
+            u64::try_from(utf8_no_trailing_nl.len()).expect("len fits")
+        );
+
+        let truncated_prefix =
+            parse_plan_lines_prefix("plan.jsonl", utf8_no_trailing_nl, 0, 2).expect_err("short");
+        assert!(truncated_prefix.is_truncated_plan());
+    }
+
+    #[test]
+    fn seed_load_error_predicates_match_each_error_kind_exclusively() {
+        let hash_err = SeedLoadError::hash_mismatch("changed");
+        assert!(hash_err.is_hash_mismatch());
+        assert!(!hash_err.is_malformed_seed());
+        assert!(!hash_err.is_malformed_plan());
+        assert!(!hash_err.is_truncated_plan());
+        assert!(!hash_err.is_plan_serialization());
+
+        let seed_err = read_seed_lines("seed.jsonl", "{").expect_err("bad seed");
+        assert!(seed_err.is_malformed_seed());
+        assert!(!seed_err.is_hash_mismatch());
+
+        let plan_err = parse_plan_lines_prefix("plan.jsonl", "{}\n", 0, 1).expect_err("bad plan");
+        assert!(plan_err.is_malformed_plan());
+        assert!(!plan_err.is_truncated_plan());
+
+        let trunc_err = parse_plan_lines_prefix("plan.jsonl", "", 0, 1).expect_err("truncated");
+        assert!(trunc_err.is_truncated_plan());
+        assert!(!trunc_err.is_malformed_plan());
     }
 }

@@ -22,12 +22,12 @@ use futures::future::BoxFuture;
 use support::{MockCatalogueState, start_configurable_mock_grpc_server};
 use temporal_workflows::testing::start_local_environment;
 use temporal_workflows::{
-    BulkRefreshSettings, CatalogueDataPort, CharacterFetchTarget, DEFAULT_ANIDB_DAILY_BUDGET,
-    DeleteAnimeAttempt, DueCursor, DueEntitiesRequest, DueEntity, FetchRequestedUpdate,
-    MergeAttemptOutcome, MergeEntityOutput, NewAnime, PageMove, PageRename, PortError,
-    RecordRefreshInput, RefreshAnimeWorkflow, RefreshCharacterWorkflow, RefreshEpisodeWorkflow,
-    RefreshOutcome, RefreshPageOutput, RefreshSettings, RefreshState, RefreshTarget,
-    RefreshTrigger, SeedLoadDataPort, StartEntityWorkflowsInput, UpdateServicePorts,
+    BulkRefreshSettings, CatalogueDataPort, CharacterFetchTarget, CountedRuns,
+    DEFAULT_ANIDB_DAILY_BUDGET, DeleteAnimeAttempt, DueCursor, DueEntitiesRequest, DueEntity,
+    FetchRequestedUpdate, MergeAttemptOutcome, MergeEntityOutput, NewAnime, PageMove, PageRename,
+    PortError, RecordRefreshInput, RefreshAnimeWorkflow, RefreshCharacterWorkflow,
+    RefreshEpisodeWorkflow, RefreshOutcome, RefreshPageOutput, RefreshSettings, RefreshState,
+    RefreshTarget, RefreshTrigger, SeedLoadDataPort, StartEntityWorkflowsInput, UpdateServicePorts,
     UpdateServiceWorkerConfig, WorkerQueueSpec, WorkflowStarterPort, WriteSynopsisWorkflow,
     build_refresh_anime_workflow_id, build_refresh_character_workflow_id,
     build_refresh_episode_workflow_id, build_update_service_worker_options,
@@ -964,12 +964,14 @@ async fn temporal_workflow_starter_starts_and_deduplicates_downstream_workflows(
         assert_eq!(fanout_count, 8);
         assert_eq!(
             starter
-                .count_running_refreshes(RefreshTrigger::Sweep)
+                .count_open_bulk_runs(RefreshTrigger::Sweep, CountedRuns::Refreshes)
                 .await?,
             0
         );
         assert_eq!(
-            starter.count_open_agent_runs(RefreshTrigger::Seed).await?,
+            starter
+                .count_open_bulk_runs(RefreshTrigger::Seed, CountedRuns::AgentRuns)
+                .await?,
             0
         );
 
@@ -1013,19 +1015,19 @@ async fn temporal_workflow_starter_starts_and_deduplicates_downstream_workflows(
     assert!(stopped_err.is_retryable());
     assert!(stopped_err.source().is_some());
     let stopped_count_err = starter
-        .count_running_refreshes(RefreshTrigger::Sweep)
+        .count_open_bulk_runs(RefreshTrigger::Sweep, CountedRuns::Refreshes)
         .await
         .expect_err("counting after server shutdown must fail retryably");
     assert!(stopped_count_err.is_retryable());
     let stopped_agent_count_err = starter
-        .count_open_agent_runs(RefreshTrigger::Seed)
+        .count_open_bulk_runs(RefreshTrigger::Seed, CountedRuns::AgentRuns)
         .await
         .expect_err("counting agent runs after server shutdown must fail retryably");
     assert!(stopped_agent_count_err.is_retryable());
     Ok(())
 }
 
-/// Polls `count_running_refreshes` until it reaches `expected_count` or the wait runs out.
+/// Polls `count_open_bulk_runs` until it reaches `expected_count` or the wait runs out.
 ///
 /// Temporal's visibility store is eventually consistent, so a just-started workflow can take
 /// a moment to be counted.
@@ -1036,7 +1038,9 @@ async fn wait_for_running_refreshes(
 ) -> anyhow::Result<usize> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
-        let running_count = starter.count_running_refreshes(trigger).await?;
+        let running_count = starter
+            .count_open_bulk_runs(trigger, CountedRuns::Refreshes)
+            .await?;
         if running_count >= expected_count || tokio::time::Instant::now() >= deadline {
             return Ok(running_count);
         }
@@ -1081,6 +1085,7 @@ async fn grpc_catalogue_adapter_seed_load_calls_map_requests_answers_and_refusal
         guard.seed_load.source_pages = vec![AnimeSourcePage {
             anime_id: stored_work_id.to_string(),
             page_key: Some(build_proto_work_page("2")),
+            is_missing_or_dead: true,
         }];
         guard.seed_load.created_anime_ids = vec![stored_work_id.to_string()];
         guard.seed_load.affected_anime_ids = vec![stored_work_id.to_string()];
@@ -1107,6 +1112,7 @@ async fn grpc_catalogue_adapter_seed_load_calls_map_requests_answers_and_refusal
     assert_eq!(source_pages.len(), 1);
     assert_eq!(source_pages[0].page_key, build_work_page("2")?);
     assert!(!source_pages[0].is_partial_source);
+    assert!(source_pages[0].is_missing_or_dead);
 
     let created_ids = adapter
         .create_anime(vec![NewAnime {
@@ -1117,6 +1123,7 @@ async fn grpc_catalogue_adapter_seed_load_calls_map_requests_answers_and_refusal
         .await?;
     assert_eq!(created_ids, vec![stored_work_id]);
 
+    let split_work_id = Uuid::now_v7();
     let affected_ids = adapter
         .relink_pages(
             vec![
@@ -1137,6 +1144,7 @@ async fn grpc_catalogue_adapter_seed_load_calls_map_requests_answers_and_refusal
                 old_page_key: build_work_page("6")?,
                 new_page_key: build_work_page("7")?,
             }],
+            vec![split_work_id],
         )
         .await?;
     assert_eq!(affected_ids, vec![stored_work_id]);
@@ -1151,6 +1159,19 @@ async fn grpc_catalogue_adapter_seed_load_calls_map_requests_answers_and_refusal
     {
         let guard = state.lock().expect("lock");
         let seed_load = &guard.seed_load;
+        assert_eq!(
+            seed_load.load_anime_calls, 0,
+            "load_anime_version must use LoadRefreshState instead of loading full anime responses"
+        );
+        assert_eq!(seed_load.load_refresh_state_requests.len(), 1);
+        assert_eq!(
+            seed_load.load_refresh_state_requests[0].entity_type,
+            ProtoEntityType::Anime as i32
+        );
+        assert_eq!(
+            seed_load.load_refresh_state_requests[0].entity_id,
+            stored_work_id.to_string()
+        );
         assert_eq!(
             seed_load.find_requests[0].page_keys,
             vec![build_proto_work_page("1")]
@@ -1176,6 +1197,10 @@ async fn grpc_catalogue_adapter_seed_load_calls_map_requests_answers_and_refusal
         assert_eq!(
             relink_request.page_renames[0].new_page_key,
             Some(build_proto_work_page("7"))
+        );
+        assert_eq!(
+            relink_request.create_anime_ids,
+            vec![split_work_id.to_string()]
         );
         let delete_request = &seed_load.delete_requests[0];
         assert_eq!(delete_request.expected_version, 1);
@@ -1239,10 +1264,11 @@ async fn grpc_catalogue_adapter_seed_load_calls_map_requests_answers_and_refusal
     );
     assert!(
         adapter
-            .relink_pages(Vec::new(), Vec::new())
+            .relink_pages(Vec::new(), Vec::new(), Vec::new())
             .await
             .expect_err("malformed affected ID refused")
             .is_non_retryable()
     );
     Ok(())
 }
+

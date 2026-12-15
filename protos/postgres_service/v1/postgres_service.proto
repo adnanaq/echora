@@ -225,10 +225,11 @@ message ListAnimeSourcePagesResponse {
   repeated AnimeSourcePage source_pages = 1;
 }
 
-// One source page of a work.
+// One source page of a work, with whether its provider has reported it missing or dead.
 message AnimeSourcePage {
   string anime_id = 1;
   shared_proto.v1.PageKey page_key = 2;
+  bool is_missing_or_dead = 3;
 }
 
 // Request to create one or more unmerged works with their initial page links.
@@ -248,10 +249,11 @@ message CreateAnimeResponse {
   repeated string created_anime_ids = 1;
 }
 
-// Request carrying page links, moves and renames to apply atomically.
+// Request carrying page links, moves, renames and split work creations to apply atomically.
 message RelinkPagesRequest {
   repeated PageMove page_moves = 1;
   repeated PageRename page_renames = 2;
+  repeated string create_anime_ids = 3;
 }
 
 // One work page whose address its provider changed; every row naming old_page_key moves to new_page_key.

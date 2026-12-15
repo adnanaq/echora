@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 
 use echora_domain::{EntityType, PageKey};
 use object_store::path::Path as StorePath;
-use object_store::{ObjectStore, ObjectStoreExt as _};
+use object_store::{GetOptions, ObjectStore, ObjectStoreExt as _};
 use tracing::{Level, event};
 use uuid::Uuid;
 
@@ -18,18 +18,24 @@ use crate::activities::MAX_ABORTED_RETRIES_PER_ATTEMPT;
 use crate::ports::{PortError, SeedLoadDataPort, UpdateServicePorts};
 use crate::refresh_types::{RefreshTarget, RefreshTrigger, StartEntityWorkflowsInput};
 use crate::seed_load_plan::{
-    SeedLoadError, build_seed_load_plan, check_file_sha256, compute_sha256_hex, read_plan_items,
-    read_seed_lines, write_plan_lines,
+    SeedLoadError, build_seed_load_plan, check_file_sha256, compute_sha256_hex,
+    parse_plan_lines_prefix, read_plan_items, read_seed_lines, write_plan_lines,
 };
 use crate::seed_load_types::{
-    AnimePageOwner, ApplySeedLoadItemsInput, DeleteAnimeAttempt, NewAnime,
-    PAGE_OWNER_LOOKUP_BATCH_SIZE, PlanSeedLoadInput, SEED_LOAD_PLAN_KEY, SeedLoadPlan,
-    SeedLoadPlanItem,
+    AnimePageOwner, ApplySeedLoadItemsInput, ApplySeedLoadItemsOutput, DeleteAnimeAttempt,
+    NewAnime, PAGE_OWNER_LOOKUP_BATCH_SIZE, PlanSeedLoadInput, SEED_LOAD_PLAN_KEY, SeedLoadPlan,
+    SeedLoadPlanItem, StartSeedLoadRefreshesOutput,
 };
+
+/// Byte window read per conditional range request when scanning the plan sequentially.
+///
+/// One 500-item batch averages ~140 KiB, so 256 KiB completes nearly every batch in one read
+/// while growing automatically if a large connected relink spans a chunk boundary.
+const PLAN_RANGE_CHUNK_BYTES: u64 = 256 * 1024;
 
 /// Turns a refused seed or plan into a non-retryable error, since retrying reads the same bytes.
 fn refuse_file(error: SeedLoadError) -> PortError {
-    PortError::non_retryable(error.to_string()).with_source(error)
+    PortError::non_retryable(error.into_message())
 }
 
 /// Reads a whole file from the seed store and checks its SHA-256.
@@ -96,8 +102,8 @@ pub(crate) async fn plan_seed_load(
 
     let plan_items = build_seed_load_plan(&seed_lines, &page_owners, Uuid::now_v7);
     let plan_bytes = write_plan_lines(&plan_items).map_err(refuse_file)?;
-    let plan = summarize_plan(&plan_items, compute_sha256_hex(&plan_bytes));
-    seed_store
+    let plan_sha256 = compute_sha256_hex(&plan_bytes);
+    let put_result = seed_store
         .put(&StorePath::from(SEED_LOAD_PLAN_KEY), plan_bytes.into())
         .await
         .map_err(|err| {
@@ -106,6 +112,7 @@ pub(crate) async fn plan_seed_load(
             ))
             .with_source(err)
         })?;
+    let plan = summarize_plan(&plan_items, plan_sha256, put_result.e_tag);
     event!(
         name: "update_service.seed_load.plan_written",
         Level::INFO,
@@ -140,18 +147,26 @@ async fn read_page_owners(
         .collect::<BTreeSet<Uuid>>()
         .into_iter()
         .collect();
-    let mut unlisted_pages: BTreeSet<PageKey> = BTreeSet::new();
+    let mut missing_unlisted_pages: BTreeSet<PageKey> = BTreeSet::new();
     for work_batch in touched_works.chunks(PAGE_OWNER_LOOKUP_BATCH_SIZE) {
-        unlisted_pages.extend(
-            seed_load_data
-                .list_anime_source_pages(work_batch.to_vec())
-                .await?
-                .into_iter()
-                .map(|source_page| source_page.page_key)
-                .filter(|page_key| !listed_pages.contains(page_key)),
-        );
+        for source_page in seed_load_data
+            .list_anime_source_pages(work_batch.to_vec())
+            .await?
+        {
+            if !listed_pages.contains(&source_page.page_key) {
+                if source_page.is_missing_or_dead {
+                    missing_unlisted_pages.insert(source_page.page_key.clone());
+                }
+                page_owners.push(source_page);
+            }
+        }
     }
-    page_owners.extend(find_owners_in_batches(seed_load_data, &unlisted_pages).await?);
+    // Only missing/dead unlisted pages can be renamed, so only their partial holders need a lookup.
+    for partial_owner in find_owners_in_batches(seed_load_data, &missing_unlisted_pages).await? {
+        if partial_owner.is_partial_source {
+            page_owners.push(partial_owner);
+        }
+    }
     Ok(page_owners)
 }
 
@@ -173,10 +188,15 @@ async fn find_owners_in_batches(
 }
 
 /// Counts the items of each step of a plan.
-fn summarize_plan(plan_items: &[SeedLoadPlanItem], plan_sha256: String) -> SeedLoadPlan {
+fn summarize_plan(
+    plan_items: &[SeedLoadPlanItem],
+    plan_sha256: String,
+    plan_etag: Option<String>,
+) -> SeedLoadPlan {
     let mut plan = SeedLoadPlan {
         plan_key: SEED_LOAD_PLAN_KEY.to_owned(),
         plan_sha256,
+        plan_etag,
         create_count: 0,
         relink_count: 0,
         delete_count: 0,
@@ -194,26 +214,150 @@ fn summarize_plan(plan_items: &[SeedLoadPlanItem], plan_sha256: String) -> SeedL
     plan
 }
 
-/// Reads the run of plan items `input` names, after checking the plan's hash.
+/// Maps an `ETag` precondition failure to a non-retryable hash-mismatch error naming both hashes
+/// when the current plan bytes can be read.
+async fn report_changed_plan(
+    store: &dyn ObjectStore,
+    key: &str,
+    expected_sha256: &str,
+) -> PortError {
+    if let Ok(get_result) = store.get(&StorePath::from(key)).await
+        && let Ok(current_bytes) = get_result.bytes().await
+        && let Err(hash_error) = check_file_sha256(key, &current_bytes, expected_sha256)
+    {
+        return refuse_file(hash_error);
+    }
+    refuse_file(SeedLoadError::hash_mismatch(format!(
+        "{key} changed since the plan was written (expected SHA-256 {expected_sha256}); start \
+         the load again"
+    )))
+}
+
+/// Reads one conditional range chunk from `location`, appending it to `buffer`.
+///
+/// Returns `Ok(None)` when `cursor` is at or past EOF, otherwise `Ok(Some((bytes_read, newlines,
+/// file_size)))`.
+async fn read_plan_range_chunk(
+    store: &dyn ObjectStore,
+    location: &StorePath,
+    input: &ApplySeedLoadItemsInput,
+    expected_etag: &str,
+    cursor: u64,
+    buffer: &mut Vec<u8>,
+) -> Result<Option<(usize, usize, u64)>, PortError> {
+    let options = GetOptions::new()
+        .with_range(Some(cursor..cursor.saturating_add(PLAN_RANGE_CHUNK_BYTES)))
+        .with_if_match(Some(expected_etag.to_owned()));
+    let get_result = match store.get_opts(location, options).await {
+        Ok(result) => result,
+        Err(object_store::Error::Precondition { .. }) => {
+            return Err(report_changed_plan(store, &input.plan_key, &input.plan_sha256).await);
+        }
+        Err(object_store::Error::NotFound { .. }) => {
+            return Err(PortError::non_retryable(format!(
+                "the seed store has no {}; check the key the load was started with",
+                input.plan_key
+            )));
+        }
+        Err(err) => {
+            // Every object_store backend rejects start >= size as a range error; confirm via
+            // head on this rare error path so a truncated plan fails non-retryably.
+            if let Ok(meta) = store.head(location).await
+                && cursor >= meta.size
+            {
+                return Ok(None);
+            }
+            return Err(PortError::retryable(format!(
+                "the seed store cannot read {}: {err}",
+                input.plan_key
+            ))
+            .with_source(err));
+        }
+    };
+    let file_size = get_result.meta.size;
+    let chunk_bytes = get_result.bytes().await.map_err(|err| {
+        PortError::retryable(format!(
+            "the seed store cannot read {}: {err}",
+            input.plan_key
+        ))
+        .with_source(err)
+    })?;
+    let newlines = chunk_bytes
+        .split(|&byte| byte == b'\n')
+        .count()
+        .saturating_sub(1);
+    let bytes_read = chunk_bytes.len();
+    buffer.extend_from_slice(&chunk_bytes);
+    Ok(Some((bytes_read, newlines, file_size)))
+}
+
+/// Reads `item_count` plan items starting at `input.byte_offset` with conditional range GETs.
+async fn read_item_run_by_range(
+    store: &dyn ObjectStore,
+    input: &ApplySeedLoadItemsInput,
+    expected_etag: &str,
+) -> Result<(Vec<SeedLoadPlanItem>, u64), PortError> {
+    let location = StorePath::from(input.plan_key.as_str());
+    let wanted_lines = usize::try_from(input.item_count).unwrap_or(usize::MAX);
+    let mut buffer = Vec::new();
+    let mut cursor = input.byte_offset;
+    let mut newline_count = 0usize;
+
+    while newline_count < wanted_lines {
+        let Some((bytes_read, newlines, file_size)) =
+            read_plan_range_chunk(store, &location, input, expected_etag, cursor, &mut buffer)
+                .await?
+        else {
+            break;
+        };
+        newline_count = newline_count.saturating_add(newlines);
+        cursor = cursor.saturating_add(u64::try_from(bytes_read).unwrap_or(u64::MAX));
+        if cursor >= file_size || bytes_read == 0 {
+            break;
+        }
+    }
+
+    let slice_text = String::from_utf8(buffer).map_err(|err| {
+        PortError::non_retryable(format!("{} is not UTF-8 text: {err}", input.plan_key))
+            .with_source(err)
+    })?;
+    let (plan_items, bytes_consumed) = parse_plan_lines_prefix(
+        &input.plan_key,
+        &slice_text,
+        input.first_item,
+        input.item_count,
+    )
+    .map_err(refuse_file)?;
+    Ok((plan_items, input.byte_offset.saturating_add(bytes_consumed)))
+}
+
+/// Reads the run of plan items `input` names, returning the items and the next byte offset.
 async fn read_item_run(
     ports: &UpdateServicePorts,
     input: &ApplySeedLoadItemsInput,
-) -> Result<Vec<SeedLoadPlanItem>, PortError> {
+) -> Result<(Vec<SeedLoadPlanItem>, u64), PortError> {
+    if input.item_count == 0 {
+        return Ok((Vec::new(), input.byte_offset));
+    }
     let (_, seed_store) = ports.seed_load()?;
+    if let Some(expected_etag) = input.plan_etag.as_deref() {
+        return read_item_run_by_range(seed_store, input, expected_etag).await;
+    }
     let plan_text = read_checked_file(seed_store, &input.plan_key, &input.plan_sha256).await?;
-    read_plan_items(
+    let plan_items = read_plan_items(
         &input.plan_key,
         &plan_text,
         input.first_item,
         input.item_count,
     )
-    .map_err(refuse_file)
+    .map_err(refuse_file)?;
+    Ok((plan_items, 0))
 }
 
-/// Applies a run of create, relink or delete items; returns how many it applied.
+/// Applies a run of create, relink or delete items; returns how many it applied and next offset.
 ///
 /// Creates go in one `CreateAnime` request, each relink item is one `RelinkPages` request, and
-/// each delete reads the work's version with `LoadAnime` right before `DeleteAnime`.
+/// each delete reads the work's version right before `DeleteAnime`.
 ///
 /// # Errors
 ///
@@ -222,8 +366,8 @@ async fn read_item_run(
 pub(crate) async fn apply_seed_load_items(
     ports: &UpdateServicePorts,
     input: ApplySeedLoadItemsInput,
-) -> Result<u32, PortError> {
-    let plan_items = read_item_run(ports, &input).await?;
+) -> Result<ApplySeedLoadItemsOutput, PortError> {
+    let (plan_items, next_byte_offset) = read_item_run(ports, &input).await?;
     let (seed_load_data, _) = ports.seed_load()?;
     let mut new_works: Vec<NewAnime> = Vec::new();
     for plan_item in plan_items {
@@ -232,9 +376,10 @@ pub(crate) async fn apply_seed_load_items(
             SeedLoadPlanItem::Relink {
                 page_moves,
                 page_renames,
+                create_anime_ids,
             } => {
                 seed_load_data
-                    .relink_pages(page_moves, page_renames)
+                    .relink_pages(page_moves, page_renames, create_anime_ids)
                     .await?;
             }
             SeedLoadPlanItem::Delete {
@@ -253,7 +398,10 @@ pub(crate) async fn apply_seed_load_items(
     if !new_works.is_empty() {
         seed_load_data.create_anime(new_works).await?;
     }
-    Ok(input.item_count)
+    Ok(ApplySeedLoadItemsOutput {
+        items_applied: input.item_count,
+        next_byte_offset,
+    })
 }
 
 /// Deletes a work merged into another, reading its version right before the delete.
@@ -296,8 +444,8 @@ async fn delete_merged_work(
 pub(crate) async fn start_seed_load_refreshes(
     ports: &UpdateServicePorts,
     input: ApplySeedLoadItemsInput,
-) -> Result<usize, PortError> {
-    let plan_items = read_item_run(ports, &input).await?;
+) -> Result<StartSeedLoadRefreshesOutput, PortError> {
+    let (plan_items, next_byte_offset) = read_item_run(ports, &input).await?;
     let mut refresh_starts = Vec::new();
     let mut merge_requests = Vec::new();
     for plan_item in plan_items {
@@ -318,7 +466,7 @@ pub(crate) async fn start_seed_load_refreshes(
             merge_requests.push(refresh_target);
         }
     }
-    ports
+    let refreshes_started = ports
         .starter()
         .start_entity_workflows(StartEntityWorkflowsInput {
             refresh_starts,
@@ -326,5 +474,9 @@ pub(crate) async fn start_seed_load_refreshes(
             trigger: RefreshTrigger::Seed,
             ..StartEntityWorkflowsInput::default()
         })
-        .await
+        .await?;
+    Ok(StartSeedLoadRefreshesOutput {
+        refreshes_started,
+        next_byte_offset,
+    })
 }

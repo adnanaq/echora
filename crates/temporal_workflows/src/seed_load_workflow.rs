@@ -6,7 +6,8 @@
 //!
 //! ```text
 //! temporal workflow start --namespace echora-dev --task-queue update-service \
-//!   --type LoadSeedReleaseWorkflow --workflow-id seed-release --id-conflict-policy Fail \
+//!   --type LoadSeedReleaseWorkflow --workflow-id seed-release \
+//!   --id-conflict-policy Fail --fail-existing \
 //!   --input '{"seed_key":"cleaned_seed.jsonl","seed_sha256":"<hash>"}'
 //! ```
 //!
@@ -18,17 +19,19 @@
 
 use std::time::Duration;
 
+use temporalio_common::RetryPolicy;
 use temporalio_sdk::{ActivityOptions, ContinueAsNewOptions, WorkflowContext, WorkflowResult};
 
 use crate::UPDATE_SERVICE_TASK_QUEUE;
 use crate::activities::UpdateServiceActivities;
 use crate::refresh_types::RefreshTrigger;
-use crate::refresh_workflow::{build_priority, standard_retry_policy};
+use crate::refresh_workflow::build_priority;
 use crate::seed_load_types::{
     ApplySeedLoadItemsInput, LoadSeedReleaseInput, LoadSeedReleaseOutcome, PlanSeedLoadInput,
     SEED_LOAD_BATCH_SIZE, SeedLoadPlan, SeedLoadStep,
 };
-use crate::sweep_workflows::{CapacityWait, CountedRuns, wait_for_bulk_capacity};
+use crate::sweep_types::CountedRuns;
+use crate::sweep_workflows::{CapacityWait, wait_for_bulk_capacity};
 
 /// Start-to-close timeout of `plan_seed_load`.
 ///
@@ -96,14 +99,58 @@ mod workflow_impl {
 #[doc(inline)]
 pub use workflow_impl::LoadSeedReleaseWorkflow;
 
+/// Initial retry backoff for seed-load activities after a transient infrastructure error.
+const SEED_LOAD_RETRY_INITIAL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Maximum retry backoff interval for seed-load activities (~1 minute cap).
+const SEED_LOAD_RETRY_MAX_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Maximum attempts for seed-load activities (~10 minutes of backoff headroom before failing).
+///
+/// Permanent errors (hash mismatches, malformed lines, invalid arguments, ownership conflicts)
+/// are returned as non-retryable failures and fail on attempt 1.
+const SEED_LOAD_RETRY_MAX_ATTEMPTS: u32 = 15;
+
+/// Builds the retry policy of the seed load's activities so brief PostgreSQL or store outages
+/// do not abort a multi-hour load while permanent errors still fail immediately.
+fn seed_load_retry_policy() -> RetryPolicy {
+    RetryPolicy::builder()
+        .initial_interval(SEED_LOAD_RETRY_INITIAL_INTERVAL)
+        .maximum_interval(SEED_LOAD_RETRY_MAX_INTERVAL)
+        .maximum_attempts(SEED_LOAD_RETRY_MAX_ATTEMPTS)
+        .build()
+}
+
 /// Builds the options of the seed load's activities on the `update-service` queue.
 fn build_seed_load_activity_options(timeout: Duration) -> ActivityOptions {
     ActivityOptions::with_start_to_close_timeout(timeout)
         .task_queue(UPDATE_SERVICE_TASK_QUEUE)
         .heartbeat_timeout(SEED_LOAD_HEARTBEAT_TIMEOUT)
-        .retry_policy(standard_retry_policy())
+        .retry_policy(seed_load_retry_policy())
         .priority(build_priority(None, RefreshTrigger::Seed))
         .build()
+}
+
+/// Ensures `input.plan` is populated, planning the seed once on the first run.
+async fn ensure_seed_load_plan(
+    ctx: &WorkflowContext<LoadSeedReleaseWorkflow>,
+    input: &mut LoadSeedReleaseInput,
+) -> WorkflowResult<SeedLoadPlan> {
+    if let Some(plan) = input.plan.clone() {
+        return Ok(plan);
+    }
+    let plan = ctx
+        .execute_activity(
+            UpdateServiceActivities::plan_seed_load,
+            PlanSeedLoadInput {
+                seed_key: input.seed_key.clone(),
+                seed_sha256: input.seed_sha256.clone(),
+            },
+            build_seed_load_activity_options(PLAN_SEED_LOAD_TIMEOUT),
+        )
+        .await?;
+    input.plan = Some(plan.clone());
+    Ok(plan)
 }
 
 /// Runs one batch of the load: plans first if needed, then applies the next run of items.
@@ -111,22 +158,7 @@ async fn run_seed_load_batch(
     ctx: &mut WorkflowContext<LoadSeedReleaseWorkflow>,
 ) -> WorkflowResult<LoadSeedReleaseOutcome> {
     let mut input = ctx.state(|state| state.input.clone());
-    let plan = if let Some(plan) = input.plan.clone() {
-        plan
-    } else {
-        let plan = ctx
-            .execute_activity(
-                UpdateServiceActivities::plan_seed_load,
-                PlanSeedLoadInput {
-                    seed_key: input.seed_key.clone(),
-                    seed_sha256: input.seed_sha256.clone(),
-                },
-                build_seed_load_activity_options(PLAN_SEED_LOAD_TIMEOUT),
-            )
-            .await?;
-        input.plan = Some(plan.clone());
-        plan
-    };
+    let plan = ensure_seed_load_plan(ctx, &mut input).await?;
 
     let Some((step, step_end)) = plan.find_step(input.next_item) else {
         return Ok(LoadSeedReleaseOutcome {
@@ -134,35 +166,37 @@ async fn run_seed_load_batch(
             refreshes_started: input.refreshes_started,
         });
     };
-    let items_left_in_step = step_end.saturating_sub(input.next_item);
-    let batch_limit = u32::try_from(items_left_in_step)
+    let batch_limit = u32::try_from(step_end.saturating_sub(input.next_item))
         .unwrap_or(u32::MAX)
         .min(SEED_LOAD_BATCH_SIZE);
 
-    let item_count = if step == SeedLoadStep::Refresh {
+    let (item_count, next_byte_offset) = if step == SeedLoadStep::Refresh {
         let Some(item_count) = wait_for_refresh_capacity(ctx, batch_limit).await? else {
             return continue_seed_load_as_new(ctx, input);
         };
-        let refreshes_started = ctx
+        let refresh_output = ctx
             .execute_activity(
                 UpdateServiceActivities::start_seed_load_refreshes,
-                build_item_run(&plan, input.next_item, item_count),
+                build_item_run(&plan, input.next_item, input.next_byte_offset, item_count),
                 build_seed_load_activity_options(START_SEED_LOAD_REFRESHES_TIMEOUT),
             )
             .await?;
         input.refreshes_started = input
             .refreshes_started
-            .saturating_add(u64::try_from(refreshes_started).unwrap_or(u64::MAX));
-        item_count
+            .saturating_add(u64::try_from(refresh_output.refreshes_started).unwrap_or(u64::MAX));
+        (item_count, refresh_output.next_byte_offset)
     } else {
-        ctx.execute_activity(
-            UpdateServiceActivities::apply_seed_load_items,
-            build_item_run(&plan, input.next_item, batch_limit),
-            build_seed_load_activity_options(APPLY_SEED_LOAD_ITEMS_TIMEOUT),
-        )
-        .await?
+        let apply_output = ctx
+            .execute_activity(
+                UpdateServiceActivities::apply_seed_load_items,
+                build_item_run(&plan, input.next_item, input.next_byte_offset, batch_limit),
+                build_seed_load_activity_options(APPLY_SEED_LOAD_ITEMS_TIMEOUT),
+            )
+            .await?;
+        (apply_output.items_applied, apply_output.next_byte_offset)
     };
     input.next_item = input.next_item.saturating_add(u64::from(item_count));
+    input.next_byte_offset = next_byte_offset;
     continue_seed_load_as_new(ctx, input)
 }
 
@@ -193,16 +227,19 @@ async fn wait_for_refresh_capacity(
     ))
 }
 
-/// Names a run of `item_count` plan items starting at `first_item`.
+/// Names a run of `item_count` plan items starting at `first_item` and `byte_offset`.
 fn build_item_run(
     plan: &SeedLoadPlan,
     first_item: u64,
+    byte_offset: u64,
     item_count: u32,
 ) -> ApplySeedLoadItemsInput {
     ApplySeedLoadItemsInput {
         plan_key: plan.plan_key.clone(),
         plan_sha256: plan.plan_sha256.clone(),
+        plan_etag: plan.plan_etag.clone(),
         first_item,
+        byte_offset,
         item_count,
     }
 }

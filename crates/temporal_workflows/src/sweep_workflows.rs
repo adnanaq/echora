@@ -18,7 +18,8 @@ use crate::refresh_types::RefreshTrigger;
 use crate::refresh_workflow::{RefreshAnimeWorkflow, build_update_service_activity_options};
 use crate::seed_load_types::AGENT_RUN_WORKFLOW_TYPE;
 use crate::sweep_types::{
-    BULK_CAPACITY_CHECK_INTERVAL, DueCursor, RequestedMergesOutcome, SWEEP_ENTITY_TYPE_ORDER,
+    BULK_CAPACITY_CHECK_INTERVAL, CountBulkCapacityInput, CountedRuns, DueCursor,
+    RequestedMergesOutcome, SWEEP_ENTITY_TYPE_ORDER, SignalRequestedMergesInput,
     StartDueRefreshesInput, SweepCatalogueInput, SweepCatalogueOutcome,
 };
 
@@ -31,8 +32,29 @@ const START_DUE_REFRESHES_TIMEOUT: Duration = Duration::from_secs(120);
 /// Start-to-close timeout for `signal_requested_merges`, sized like [`START_DUE_REFRESHES_TIMEOUT`].
 const SIGNAL_REQUESTED_MERGES_TIMEOUT: Duration = Duration::from_secs(120);
 
-/// Start-to-close timeout for `count_remaining_refresh_capacity`, one visibility count query.
+/// Start-to-close timeout for `count_remaining_bulk_capacity`, one visibility count query.
 const BULK_CAPACITY_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Builds the visibility query counting open executions of `counted_runs` for `trigger`.
+///
+/// # Examples
+///
+/// ```
+/// use temporal_workflows::{CountedRuns, RefreshTrigger, build_open_bulk_runs_query};
+///
+/// assert_eq!(
+///     build_open_bulk_runs_query(RefreshTrigger::Seed, CountedRuns::AgentRuns),
+///     "RefreshTrigger = 'seed' AND ExecutionStatus = 'Running' \
+///      AND WorkflowType = 'RunAgentBranchWorkflow'"
+/// );
+/// ```
+#[must_use]
+pub fn build_open_bulk_runs_query(trigger: RefreshTrigger, counted_runs: CountedRuns) -> String {
+    match counted_runs {
+        CountedRuns::Refreshes => build_running_refreshes_query(trigger),
+        CountedRuns::AgentRuns => build_open_agent_runs_query(trigger),
+    }
+}
 
 /// Builds the visibility query counting the running refreshes a bulk `trigger` started.
 ///
@@ -144,48 +166,33 @@ pub(crate) enum CapacityWait {
     ContinueAsNew,
 }
 
-/// The open runs a bulk workflow keeps below `MAX_PENDING_BULK_REFRESHES`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CountedRuns {
-    /// The refresh workflows the trigger started.
-    Refreshes,
-    /// The Agent Service runs those refreshes started.
-    AgentRuns,
-}
-
 /// Waits until fewer than `MAX_PENDING_BULK_REFRESHES` of `trigger`'s `counted_runs` are open.
 ///
-/// Checks with `count_remaining_refresh_capacity` or `count_remaining_agent_run_capacity` and sleeps
-/// [`BULK_CAPACITY_CHECK_INTERVAL`] on a workflow timer between checks, so a long wait costs a
-/// few events per check and never polls the visibility store in a tight loop. Returns
-/// [`CapacityWait::ContinueAsNew`] when Temporal suggests it, so a wait of hours never grows
-/// one run's history without bound.
+/// Checks with `count_remaining_bulk_capacity` and sleeps [`BULK_CAPACITY_CHECK_INTERVAL`] on a
+/// workflow timer between checks, so a long wait costs a few events per check and never polls
+/// the visibility store in a tight loop. Returns [`CapacityWait::ContinueAsNew`] when Temporal
+/// suggests it, so a wait of hours never grows one run's history without bound.
 pub(crate) async fn wait_for_bulk_capacity<W>(
     ctx: &WorkflowContext<W>,
     trigger: RefreshTrigger,
     counted_runs: CountedRuns,
 ) -> WorkflowResult<CapacityWait> {
     loop {
-        let options =
-            build_update_service_activity_options(BULK_CAPACITY_CHECK_TIMEOUT, None, trigger, None);
-        let remaining_capacity = match counted_runs {
-            CountedRuns::Refreshes => {
-                ctx.execute_activity(
-                    UpdateServiceActivities::count_remaining_refresh_capacity,
+        let remaining_capacity = ctx
+            .execute_activity(
+                UpdateServiceActivities::count_remaining_bulk_capacity,
+                CountBulkCapacityInput {
                     trigger,
-                    options,
-                )
-                .await?
-            }
-            CountedRuns::AgentRuns => {
-                ctx.execute_activity(
-                    UpdateServiceActivities::count_remaining_agent_run_capacity,
+                    counted_runs,
+                },
+                build_update_service_activity_options(
+                    BULK_CAPACITY_CHECK_TIMEOUT,
+                    None,
                     trigger,
-                    options,
-                )
-                .await?
-            }
-        };
+                    None,
+                ),
+            )
+            .await?;
         if remaining_capacity > 0 {
             return Ok(CapacityWait::Ready(remaining_capacity));
         }
@@ -331,16 +338,42 @@ fn continue_sweep_as_new(
     }
 }
 
-/// Signals the requested merges of every entity type, works first.
+/// Signals the requested merges of every entity type, works first, bounded by `review` capacity.
+///
+/// Checks how many `RefreshTrigger::Review` refreshes may still open below
+/// `MAX_PENDING_BULK_REFRESHES` before each entity type. Stopping early when capacity is full
+/// prevents unbounded open workflows and avoids re-signalling workflows still queued behind
+/// provider rate limits on every 15-minute pass.
 async fn run_requested_merges(
     ctx: &mut WorkflowContext<RequestedMergesWorkflow>,
 ) -> WorkflowResult<RequestedMergesOutcome> {
     let mut merges_requested: u64 = 0;
     for entity_type in SWEEP_ENTITY_TYPE_ORDER {
+        let remaining_capacity = ctx
+            .execute_activity(
+                UpdateServiceActivities::count_remaining_bulk_capacity,
+                CountBulkCapacityInput {
+                    trigger: RefreshTrigger::Review,
+                    counted_runs: CountedRuns::Refreshes,
+                },
+                build_update_service_activity_options(
+                    BULK_CAPACITY_CHECK_TIMEOUT,
+                    None,
+                    RefreshTrigger::Review,
+                    None,
+                ),
+            )
+            .await?;
+        if remaining_capacity == 0 {
+            break;
+        }
         let signalled_count = ctx
             .execute_activity(
                 UpdateServiceActivities::signal_requested_merges,
-                entity_type,
+                SignalRequestedMergesInput {
+                    entity_type,
+                    remaining_capacity,
+                },
                 build_update_service_activity_options(
                     SIGNAL_REQUESTED_MERGES_TIMEOUT,
                     None,

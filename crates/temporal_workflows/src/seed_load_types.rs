@@ -6,7 +6,7 @@
 //! keys, hashes and positions pass through Temporal, since a plan for tens of thousands of
 //! works is far past Temporal's 2 MB payload limit.
 
-use echora_domain::PageKey;
+use echora_domain::{MAX_PAGE_SIZE, PageKey};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -29,11 +29,10 @@ pub const SEED_LOAD_PLAN_KEY: &str = "seed_load_plan.jsonl";
 /// page links each, which PostgreSQL commits in well under a second.
 pub const SEED_LOAD_BATCH_SIZE: u32 = 500;
 
-/// Page keys asked of `FindEntitiesByPages` in one call.
+/// Page keys asked of `FindEntitiesByPages` and works asked of `ListAnimeSourcePages` per call.
 ///
-/// The same bound as the scheduling lists' `MAX_PAGE_SIZE`, so one lookup never makes
-/// PostgreSQL and the service build a result for the whole seed at once.
-pub const PAGE_OWNER_LOOKUP_BATCH_SIZE: usize = 1_000;
+/// Reuses [`MAX_PAGE_SIZE`] directly so client batching can never drift past the server bound.
+pub const PAGE_OWNER_LOOKUP_BATCH_SIZE: usize = MAX_PAGE_SIZE as usize;
 
 /// Workflow type of the Agent Service runs a refresh starts, counted by the seed load.
 ///
@@ -51,7 +50,8 @@ pub struct SeedLine {
     pub partial_source_pages: Vec<PageKey>,
 }
 
-/// One stored link between a work page and a work, as `FindEntitiesByPages` reports it.
+/// One stored link between a work page and a work, as `FindEntitiesByPages` or
+/// `ListAnimeSourcePages` reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnimePageOwner {
     /// The linked work page.
@@ -60,6 +60,8 @@ pub struct AnimePageOwner {
     pub anime_id: Uuid,
     /// Whether the work holds it as a partial source rather than a source.
     pub is_partial_source: bool,
+    /// Whether the page's provider has reported it missing or dead (`is_dead` or `missing_since`).
+    pub is_missing_or_dead: bool,
 }
 
 /// One new work of a `CreateAnime` request.
@@ -114,15 +116,19 @@ pub struct PageRename {
 pub enum SeedLoadPlanItem {
     /// A new work with its pages no work holds as a source yet.
     Create(NewAnime),
-    /// Links, moves and renames that share works, sent as one `RelinkPages` request.
+    /// Links, moves, renames, and split work creations sharing works, sent as one `RelinkPages` request.
     ///
     /// A work holds one source page per provider, so a move into a work and a move out of it
-    /// of the same provider must reach PostgreSQL together.
+    /// of the same provider must reach PostgreSQL together. A split work whose source pages all
+    /// move from stored works is created in the same request so no empty work is ever committed.
     Relink {
         /// Links and moves.
         page_moves: Vec<PageMove>,
         /// Renamed pages.
         page_renames: Vec<PageRename>,
+        /// Split works created atomically in this `RelinkPages` request.
+        #[serde(default)]
+        create_anime_ids: Vec<Uuid>,
     },
     /// A work the moves left without source pages, merged into the work that took most of them.
     Delete {
@@ -141,14 +147,17 @@ pub enum SeedLoadPlanItem {
     },
 }
 
-/// The plan's key and hash in the seed store, and how many items each step has.
+/// The plan's key, hash, optional store `ETag`, and item counts per step.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct SeedLoadPlan {
     /// Key of the plan file in the seed store.
     pub plan_key: String,
-    /// Lowercase hex SHA-256 of the plan file, checked by every batch.
+    /// Lowercase hex SHA-256 of the plan file.
     pub plan_sha256: String,
+    /// Store `ETag` returned when the plan was written, used with conditional range reads.
+    #[serde(default)]
+    pub plan_etag: Option<String>,
     /// `Create` items, first in the file.
     pub create_count: u64,
     /// `Relink` items, after the creates.
@@ -224,6 +233,9 @@ pub struct LoadSeedReleaseInput {
     /// Index of the next plan item to apply.
     #[serde(default)]
     pub next_item: u64,
+    /// Byte offset of `next_item` in the plan file, for $O(N)$ sequential range reads.
+    #[serde(default)]
+    pub next_byte_offset: u64,
     /// Refreshes the load started so far.
     #[serde(default)]
     pub refreshes_started: u64,
@@ -254,8 +266,32 @@ pub struct ApplySeedLoadItemsInput {
     pub plan_key: String,
     /// Lowercase hex SHA-256 the plan file must have.
     pub plan_sha256: String,
+    /// Store `ETag` returned when the plan was written, for conditional range reads.
+    #[serde(default)]
+    pub plan_etag: Option<String>,
     /// Index of the first item to apply.
     pub first_item: u64,
+    /// Byte offset of `first_item` in the plan file.
+    #[serde(default)]
+    pub byte_offset: u64,
     /// Number of items to apply, all of one step.
     pub item_count: u32,
+}
+
+/// Output of `apply_seed_load_items`: items applied and the byte offset of the next item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ApplySeedLoadItemsOutput {
+    /// Number of plan items applied.
+    pub items_applied: u32,
+    /// Byte offset in the plan file where the next item starts.
+    pub next_byte_offset: u64,
+}
+
+/// Output of `start_seed_load_refreshes`: refreshes started and the byte offset of the next item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub struct StartSeedLoadRefreshesOutput {
+    /// Number of refreshes started or signalled.
+    pub refreshes_started: usize,
+    /// Byte offset in the plan file where the next item starts.
+    pub next_byte_offset: u64,
 }

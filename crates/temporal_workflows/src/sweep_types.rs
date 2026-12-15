@@ -6,7 +6,7 @@ use echora_domain::{EntityType, MAX_ON_DEMAND_REFRESH_AGE_YEARS, MAX_PAGE_SIZE};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::refresh_types::InvalidRefreshSettingsError;
+use crate::refresh_types::{InvalidRefreshSettingsError, RefreshTrigger};
 
 /// Default entities the sweep lists and starts per page (`SWEEP_PAGE_SIZE`).
 ///
@@ -188,6 +188,35 @@ pub struct StartDueRefreshesOutput {
 pub struct RequestedMergesOutcome {
     /// Entities sent `merge_requested` across every entity type.
     pub merges_requested: u64,
+}
+
+/// Which open workflow executions a bulk capacity check counts against `MAX_PENDING_BULK_REFRESHES`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CountedRuns {
+    /// Open refresh workflows (`RefreshAnimeWorkflow`, `RefreshEpisodeWorkflow`, `RefreshCharacterWorkflow`).
+    Refreshes,
+    /// Open Agent Service runs (`RunAgentBranchWorkflow`) started by those refreshes.
+    AgentRuns,
+}
+
+/// Input of the `count_remaining_bulk_capacity` activity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub struct CountBulkCapacityInput {
+    /// The `RefreshTrigger` search attribute value to count.
+    pub trigger: RefreshTrigger,
+    /// Which open workflow family to count under `trigger`.
+    pub counted_runs: CountedRuns,
+}
+
+/// Input of the `signal_requested_merges` activity: one entity type bounded by remaining capacity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SignalRequestedMergesInput {
+    /// Entity type whose requested merges are listed and signalled.
+    pub entity_type: EntityType,
+    /// Remaining capacity below `MAX_PENDING_BULK_REFRESHES`; lists at most this many entities,
+    /// and at most `SWEEP_PAGE_SIZE`.
+    pub remaining_capacity: u32,
 }
 
 /// Worker settings of the sweep, the requested-merge pass and other bulk refresh starters.

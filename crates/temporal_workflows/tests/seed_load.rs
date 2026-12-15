@@ -17,17 +17,19 @@ use object_store::{ObjectStore, ObjectStoreExt as _};
 use temporal_workflows::testing::start_local_environment_with_dynamic_config;
 use temporal_workflows::{
     AnimePageOwner, ApplySeedLoadItemsInput, BULK_CAPACITY_CHECK_INTERVAL, BulkRefreshSettings,
-    CatalogueDataPort, DEFAULT_ANIDB_DAILY_BUDGET, DEFAULT_MAX_PENDING_BULK_REFRESHES,
+    CatalogueDataPort, CountedRuns, DEFAULT_ANIDB_DAILY_BUDGET, DEFAULT_MAX_PENDING_BULK_REFRESHES,
     DeleteAnimeAttempt, DueEntitiesRequest, DueEntity, LoadSeedReleaseInput,
     LoadSeedReleaseOutcome, LoadSeedReleaseWorkflow, MergeAttemptOutcome, NewAnime, PageMove,
     PageRename, PlanSeedLoadInput, PortError, RecordRefreshInput, RefreshPageOutput,
     RefreshSettings, RefreshState, RefreshTrigger, SEED_LOAD_PLAN_KEY, SEED_LOAD_WORKFLOW_ID,
     SeedLoadDataPort, SeedLoadPlanItem, StartEntityWorkflowsInput, UPDATE_SERVICE_TASK_QUEUE,
     UpdateServiceActivities, UpdateServicePorts, UpdateServiceWorkerConfig, WorkerQueueSpec,
-    WorkflowStarterPort, build_open_agent_runs_query, build_update_service_worker_options,
-    compute_sha256_hex, write_plan_lines,
+    WorkflowStarterPort, build_open_agent_runs_query, build_open_bulk_runs_query,
+    build_update_service_worker_options, compute_sha256_hex, write_plan_lines,
 };
-use temporalio_client::{Client, WorkflowGetResultOptions, WorkflowStartOptions};
+use temporalio_client::{
+    Client, WorkflowGetResultOptions, WorkflowIdConflictPolicy, WorkflowStartOptions,
+};
 use temporalio_common::worker::WorkerDeploymentVersion;
 use temporalio_sdk::Worker;
 use temporalio_sdk::runtime::{Runtime, RuntimeOptions};
@@ -86,6 +88,8 @@ struct CatalogueState {
     works: BTreeMap<Uuid, StoredWork>,
     source_owners: BTreeMap<PageKey, Uuid>,
     partial_links: BTreeSet<(Uuid, PageKey)>,
+    missing_or_dead_pages: BTreeSet<PageKey>,
+    empty_source_creates_seen: usize,
     started_batches: Vec<StartEntityWorkflowsInput>,
     delete_conflicts_left: usize,
     open_agent_run_counts: VecDeque<usize>,
@@ -260,6 +264,7 @@ impl SeedLoadDataPort for FakeCatalogue {
         for page_key in page_keys {
             if let Some(&anime_id) = state.source_owners.get(&page_key) {
                 page_owners.push(AnimePageOwner {
+                    is_missing_or_dead: state.missing_or_dead_pages.contains(&page_key),
                     page_key: page_key.clone(),
                     anime_id,
                     is_partial_source: false,
@@ -274,6 +279,7 @@ impl SeedLoadDataPort for FakeCatalogue {
                         page_key: page_key.clone(),
                         anime_id: *anime_id,
                         is_partial_source: true,
+                        is_missing_or_dead: false,
                     }),
             );
         }
@@ -290,6 +296,7 @@ impl SeedLoadDataPort for FakeCatalogue {
             .iter()
             .filter(|(_, owner_id)| anime_ids.contains(owner_id))
             .map(|(page_key, owner_id)| AnimePageOwner {
+                is_missing_or_dead: state.missing_or_dead_pages.contains(page_key),
                 page_key: page_key.clone(),
                 anime_id: *owner_id,
                 is_partial_source: false,
@@ -304,6 +311,9 @@ impl SeedLoadDataPort for FakeCatalogue {
         let mut state = self.state.lock().expect("lock");
         let mut created_ids = Vec::new();
         for new_work in new_works {
+            if new_work.source_pages.is_empty() {
+                state.empty_source_creates_seen += 1;
+            }
             if state.works.contains_key(&new_work.anime_id) {
                 continue;
             }
@@ -338,9 +348,16 @@ impl SeedLoadDataPort for FakeCatalogue {
         &self,
         page_moves: Vec<PageMove>,
         page_renames: Vec<PageRename>,
+        create_anime_ids: Vec<Uuid>,
     ) -> BoxFuture<'_, Result<Vec<Uuid>, PortError>> {
         let mut state = self.state.lock().expect("lock");
         let outcome = (|| {
+            for anime_id in create_anime_ids {
+                state.works.entry(anime_id).or_insert(StoredWork {
+                    version: 1,
+                    merged_into_anime_id: None,
+                });
+            }
             let mut affected_ids = BTreeSet::new();
             for page_move in page_moves.iter().filter(|entry| !entry.is_partial_source) {
                 if state.apply_source_move(page_move)? {
@@ -410,21 +427,20 @@ impl WorkflowStarterPort for FakeCatalogue {
         build_port_reply(Ok(started_count))
     }
 
-    fn count_open_agent_runs(
+    fn count_open_bulk_runs(
         &self,
         _trigger: RefreshTrigger,
+        counted_runs: CountedRuns,
     ) -> BoxFuture<'_, Result<usize, PortError>> {
         let mut state = self.state.lock().expect("lock");
-        state.agent_run_count_calls += 1;
-        build_port_reply(Ok(state.open_agent_run_counts.pop_front().unwrap_or(0)))
-    }
-
-    fn count_running_refreshes(
-        &self,
-        _trigger: RefreshTrigger,
-    ) -> BoxFuture<'_, Result<usize, PortError>> {
-        let mut state = self.state.lock().expect("lock");
-        build_port_reply(Ok(state.running_refresh_counts.pop_front().unwrap_or(0)))
+        let open_count = match counted_runs {
+            CountedRuns::AgentRuns => {
+                state.agent_run_count_calls += 1;
+                state.open_agent_run_counts.pop_front().unwrap_or(0)
+            }
+            CountedRuns::Refreshes => state.running_refresh_counts.pop_front().unwrap_or(0),
+        };
+        build_port_reply(Ok(open_count))
     }
 }
 
@@ -546,9 +562,12 @@ async fn run_seed_load(
                 seed_sha256,
                 plan: None,
                 next_item: 0,
+                next_byte_offset: 0,
                 refreshes_started: 0,
             },
-            WorkflowStartOptions::new(UPDATE_SERVICE_TASK_QUEUE, SEED_LOAD_WORKFLOW_ID).build(),
+            WorkflowStartOptions::new(UPDATE_SERVICE_TASK_QUEUE, SEED_LOAD_WORKFLOW_ID)
+                .id_conflict_policy(WorkflowIdConflictPolicy::Fail)
+                .build(),
         )
         .await?;
     tokio::time::timeout(
@@ -646,6 +665,12 @@ async fn load_seed_release_workflow_matches_catalogue_to_seed_and_repeat_load_ch
             "anime_planet:anime:old-slug",
         ],
     );
+    catalogue
+        .state
+        .lock()
+        .expect("lock")
+        .missing_or_dead_pages
+        .insert(parse_page_key("anime_planet:anime:old-slug"));
     store_work(
         &catalogue,
         joining_work,
@@ -656,6 +681,18 @@ async fn load_seed_release_workflow_matches_catalogue_to_seed_and_repeat_load_ch
         &catalogue,
         split_work,
         &["mal:anime:3", "anilist:anime:3", "kitsu:anime:3"],
+    );
+    let pure_split_work = Uuid::now_v7();
+    store_work(
+        &catalogue,
+        pure_split_work,
+        &["mal:anime:4", "anilist:anime:4", "kitsu:anime:4"],
+    );
+    let live_unlisted_work = Uuid::now_v7();
+    store_work(
+        &catalogue,
+        live_unlisted_work,
+        &["mal:anime:6", "anime_planet:anime:live-old"],
     );
     store_work(&catalogue, unchanged_work, &["mal:anime:5"]);
 
@@ -671,6 +708,9 @@ async fn load_seed_release_workflow_matches_catalogue_to_seed_and_repeat_load_ch
         build_seed_line_text(&["mal:anime:2", "anilist:anime:2", "kitsu:anime:2"], &[]),
         build_seed_line_text(&["mal:anime:3", "anilist:anime:3"], &[]),
         build_seed_line_text(&["kitsu:anime:3", "anidb:anime:3"], &[]),
+        build_seed_line_text(&["mal:anime:4", "anilist:anime:4"], &[]),
+        build_seed_line_text(&["kitsu:anime:4"], &[]),
+        build_seed_line_text(&["mal:anime:6", "anime_planet:anime:live-new"], &[]),
         build_seed_line_text(&["mal:anime:999", "anilist:anime:999"], &["mal:anime:1"]),
         build_seed_line_text(&["mal:anime:5"], &[]),
     ]
@@ -713,9 +753,19 @@ async fn load_seed_release_workflow_matches_catalogue_to_seed_and_repeat_load_ch
             build_expected_work(&["mal:anime:2", "anilist:anime:2", "kitsu:anime:2"], &[]),
             build_expected_work(&["mal:anime:3", "anilist:anime:3"], &[]),
             build_expected_work(&["kitsu:anime:3", "anidb:anime:3"], &[]),
+            build_expected_work(&["mal:anime:4", "anilist:anime:4"], &[]),
+            build_expected_work(&["kitsu:anime:4"], &[]),
+            build_expected_work(
+                &["mal:anime:6", "anime_planet:anime:live-new"],
+                &["anime_planet:anime:live-old"],
+            ),
             build_expected_work(&["mal:anime:999", "anilist:anime:999"], &["mal:anime:1"]),
             build_expected_work(&["mal:anime:5"], &[]),
         ])
+    );
+    assert_eq!(
+        state.empty_source_creates_seen, 0,
+        "pure split work must be created atomically in relink_pages, never with empty source_pages"
     );
     assert_eq!(
         state.works[&joined_work].merged_into_anime_id,
@@ -725,7 +775,7 @@ async fn load_seed_release_workflow_matches_catalogue_to_seed_and_repeat_load_ch
 
     assert_eq!(first_outcome.plan.create_count, 2);
     assert_eq!(first_outcome.plan.delete_count, 1);
-    assert_eq!(first_outcome.refreshes_started, 5);
+    assert_eq!(first_outcome.refreshes_started, 8);
     let stored_merges: BTreeSet<Uuid> = state
         .started_batches
         .iter()
@@ -733,14 +783,20 @@ async fn load_seed_release_workflow_matches_catalogue_to_seed_and_repeat_load_ch
         .collect();
     assert_eq!(
         stored_merges,
-        BTreeSet::from([renamed_work, joining_work, split_work])
+        BTreeSet::from([
+            renamed_work,
+            joining_work,
+            split_work,
+            pure_split_work,
+            live_unlisted_work,
+        ])
     );
     let new_work_starts: usize = state
         .started_batches
         .iter()
         .map(|batch| batch.refresh_starts.len())
         .sum();
-    assert_eq!(new_work_starts, 2);
+    assert_eq!(new_work_starts, 3);
     assert!(
         state
             .started_batches
@@ -805,21 +861,32 @@ fn read_failure_text(activity_error: &ActivityEnvironmentError) -> String {
     format!("{activity_error:?}")
 }
 
-async fn write_plan(seed_store: &InMemory, plan_items: &[SeedLoadPlanItem]) -> String {
+async fn write_plan(
+    seed_store: &InMemory,
+    plan_items: &[SeedLoadPlanItem],
+) -> (String, Option<String>) {
     let plan_bytes = write_plan_lines(plan_items).expect("written plan");
     let plan_sha256 = compute_sha256_hex(&plan_bytes);
-    seed_store
+    let put_result = seed_store
         .put(&StorePath::from(SEED_LOAD_PLAN_KEY), plan_bytes.into())
         .await
         .expect("write plan");
-    plan_sha256
+    (plan_sha256, put_result.e_tag)
 }
 
-fn build_item_run(plan_sha256: String, item_count: u32) -> ApplySeedLoadItemsInput {
+fn build_item_run(
+    plan_sha256: String,
+    plan_etag: Option<String>,
+    first_item: u64,
+    byte_offset: u64,
+    item_count: u32,
+) -> ApplySeedLoadItemsInput {
     ApplySeedLoadItemsInput {
         plan_key: SEED_LOAD_PLAN_KEY.to_owned(),
         plan_sha256,
-        first_item: 0,
+        plan_etag,
+        first_item,
+        byte_offset,
         item_count,
     }
 }
@@ -895,7 +962,7 @@ async fn seed_load_activities_worker_without_seed_store_refused() {
     );
     let noop_count_error = UpdateServicePorts::noop()
         .starter()
-        .count_open_agent_runs(RefreshTrigger::Seed)
+        .count_open_bulk_runs(RefreshTrigger::Seed, CountedRuns::AgentRuns)
         .await
         .expect_err("noop starter refuses");
     assert_eq!(
@@ -908,7 +975,7 @@ async fn seed_load_activities_worker_without_seed_store_refused() {
 async fn seed_load_item_runs_changed_plan_and_wrong_step_refused() {
     let catalogue = FakeCatalogue::default();
     let seed_store = Arc::new(InMemory::new());
-    let plan_sha256 = write_plan(
+    let (plan_sha256, plan_etag) = write_plan(
         &seed_store,
         &[SeedLoadPlanItem::Refresh {
             anime_id: Uuid::now_v7(),
@@ -918,19 +985,44 @@ async fn seed_load_item_runs_changed_plan_and_wrong_step_refused() {
     .await;
     let env = build_activity_environment(&catalogue, Some(Arc::clone(&seed_store)));
 
+    // Both full-file hash fallback (plan_etag = None) and conditional range read (stale ETag)
+    // refuse a changed plan naming both SHA-256 hashes without duplicating the message in cause.
     let changed_plan_error = env
         .run(
             UpdateServiceActivities::apply_seed_load_items,
-            build_item_run(compute_sha256_hex(b"another plan"), 1),
+            build_item_run(compute_sha256_hex(b"another plan"), None, 0, 0, 1),
         )
         .await
         .expect_err("changed plan refused");
-    assert!(read_failure_text(&changed_plan_error).contains("seed_load_plan.jsonl has SHA-256"));
+    let changed_plan_text = read_failure_text(&changed_plan_error);
+    assert!(changed_plan_text.contains("seed_load_plan.jsonl has SHA-256"));
+    assert_eq!(
+        changed_plan_text
+            .matches("seed_load_plan.jsonl has SHA-256")
+            .count(),
+        1,
+        "non-retryable file refusal must not duplicate its message in a nested source: {changed_plan_text}"
+    );
+
+    let stale_etag_error = env
+        .run(
+            UpdateServiceActivities::apply_seed_load_items,
+            build_item_run(
+                compute_sha256_hex(b"another plan"),
+                Some("\"stale-etag\"".to_owned()),
+                0,
+                0,
+                1,
+            ),
+        )
+        .await
+        .expect_err("stale etag refused non-retryably");
+    assert!(read_failure_text(&stale_etag_error).contains("seed_load_plan.jsonl has SHA-256"));
 
     let refresh_in_apply_error = env
         .run(
             UpdateServiceActivities::apply_seed_load_items,
-            build_item_run(plan_sha256.clone(), 1),
+            build_item_run(plan_sha256.clone(), plan_etag.clone(), 0, 0, 1),
         )
         .await
         .expect_err("refresh item in an apply run refused");
@@ -938,7 +1030,7 @@ async fn seed_load_item_runs_changed_plan_and_wrong_step_refused() {
         read_failure_text(&refresh_in_apply_error).contains("refreshes start in their own runs")
     );
 
-    let create_sha256 = write_plan(
+    let (create_sha256, create_etag) = write_plan(
         &seed_store,
         &[SeedLoadPlanItem::Create(NewAnime {
             anime_id: Uuid::now_v7(),
@@ -950,7 +1042,7 @@ async fn seed_load_item_runs_changed_plan_and_wrong_step_refused() {
     let create_in_refresh_error = env
         .run(
             UpdateServiceActivities::start_seed_load_refreshes,
-            build_item_run(create_sha256, 1),
+            build_item_run(create_sha256, create_etag, 0, 0, 1),
         )
         .await
         .expect_err("create item in a refresh run refused");
@@ -983,17 +1075,34 @@ async fn apply_seed_load_items_delete_retries_conflicts_and_counts_gone_work_don
             merged_into_anime_id: receiving_work,
         },
     ];
-    let plan_sha256 = write_plan(&seed_store, &delete_items).await;
+    let (plan_sha256, plan_etag) = write_plan(&seed_store, &delete_items).await;
     let env = build_activity_environment(&catalogue, Some(Arc::clone(&seed_store)));
 
-    let applied_count = env
+    // Apply sequentially across two 1-item batches using next_byte_offset to verify O(N) range scan.
+    let first_output = env
         .run(
             UpdateServiceActivities::apply_seed_load_items,
-            build_item_run(plan_sha256.clone(), 2),
+            build_item_run(plan_sha256.clone(), plan_etag.clone(), 0, 0, 1),
         )
         .await
-        .expect("deletes applied");
-    assert_eq!(applied_count, 2);
+        .expect("first delete applied");
+    assert_eq!(first_output.items_applied, 1);
+    assert!(first_output.next_byte_offset > 0);
+    let second_output = env
+        .run(
+            UpdateServiceActivities::apply_seed_load_items,
+            build_item_run(
+                plan_sha256.clone(),
+                plan_etag,
+                1,
+                first_output.next_byte_offset,
+                1,
+            ),
+        )
+        .await
+        .expect("second delete applied");
+    assert_eq!(second_output.items_applied, 1);
+    assert!(second_output.next_byte_offset > first_output.next_byte_offset);
     assert_eq!(
         catalogue.state.lock().expect("lock").works[&deleted_work].merged_into_anime_id,
         Some(receiving_work)
@@ -1002,7 +1111,7 @@ async fn apply_seed_load_items_delete_retries_conflicts_and_counts_gone_work_don
     let conflicted_work = Uuid::now_v7();
     store_work(&catalogue, conflicted_work, &[]);
     catalogue.state.lock().expect("lock").delete_conflicts_left = 100;
-    let conflicted_sha256 = write_plan(
+    let (conflicted_sha256, conflicted_etag) = write_plan(
         &seed_store,
         &[SeedLoadPlanItem::Delete {
             anime_id: conflicted_work,
@@ -1013,7 +1122,7 @@ async fn apply_seed_load_items_delete_retries_conflicts_and_counts_gone_work_don
     let conflicts_error = env
         .run(
             UpdateServiceActivities::apply_seed_load_items,
-            build_item_run(conflicted_sha256, 1),
+            build_item_run(conflicted_sha256, conflicted_etag, 0, 0, 1),
         )
         .await
         .expect_err("endless conflicts retried by Temporal");
@@ -1030,6 +1139,158 @@ fn build_open_agent_runs_query_counts_open_agent_runs_of_trigger() {
         "RefreshTrigger = 'seed' AND ExecutionStatus = 'Running' \
          AND WorkflowType = 'RunAgentBranchWorkflow'"
     );
+    assert_eq!(
+        build_open_bulk_runs_query(RefreshTrigger::Seed, CountedRuns::AgentRuns),
+        build_open_agent_runs_query(RefreshTrigger::Seed)
+    );
+}
+
+#[tokio::test]
+async fn apply_seed_load_items_reads_multi_chunk_range_and_falls_back_to_sha256_without_etag() {
+    let catalogue = FakeCatalogue::default();
+    let seed_store = Arc::new(InMemory::new());
+    // Build a plan larger than the 256 KiB range chunk so conditional range reads cross
+    // multiple chunk boundaries and advance byte_offset cleanly across consecutive batches.
+    let mut create_items = Vec::with_capacity(2_600);
+    for idx in 1..=2_600u32 {
+        create_items.push(SeedLoadPlanItem::Create(NewAnime {
+            anime_id: Uuid::now_v7(),
+            source_pages: vec![
+                format!("mal:anime:{idx}").parse().expect("valid page key"),
+                format!(
+                    "anime_planet:anime:very-long-anime-planet-slug-for-chunk-boundary-test-{idx:05}"
+                )
+                .parse()
+                .expect("valid page key"),
+            ],
+            partial_source_pages: Vec::new(),
+        }));
+    }
+    let plan_bytes = write_plan_lines(&create_items).expect("serialize large plan");
+    assert!(
+        plan_bytes.len() > 262_144,
+        "test plan must exceed 256 KiB range chunk size, got {} bytes",
+        plan_bytes.len()
+    );
+    let (plan_sha256, plan_etag) = write_plan(&seed_store, &create_items).await;
+    assert!(plan_etag.is_some());
+
+    let env = build_activity_environment(&catalogue, Some(Arc::clone(&seed_store)));
+    let mut offset = 0u64;
+    let mut first_item = 0u64;
+    let total = u64::try_from(create_items.len()).expect("len fits u64");
+    while first_item < total {
+        let count = u32::try_from((total - first_item).min(500)).expect("batch fits u32");
+        let output = env
+            .run(
+                UpdateServiceActivities::apply_seed_load_items,
+                build_item_run(
+                    plan_sha256.clone(),
+                    plan_etag.clone(),
+                    first_item,
+                    offset,
+                    count,
+                ),
+            )
+            .await
+            .expect("multi-chunk range batch applied");
+        assert_eq!(output.items_applied, count);
+        assert!(output.next_byte_offset > offset);
+        first_item += u64::from(count);
+        offset = output.next_byte_offset;
+    }
+    assert_eq!(
+        offset,
+        u64::try_from(plan_bytes.len()).expect("plan len fits u64")
+    );
+    assert_eq!(catalogue.state.lock().expect("lock").works.len(), 2_600);
+
+    // Without an ETag, reading falls back to full-file SHA-256 verification and refuses changes.
+    let single_item = [SeedLoadPlanItem::Create(NewAnime {
+        anime_id: Uuid::now_v7(),
+        source_pages: vec!["mal:anime:999999".parse().expect("valid page key")],
+        partial_source_pages: Vec::new(),
+    })];
+    let (fallback_sha256, _) = write_plan(&seed_store, &single_item).await;
+    let fallback_output = env
+        .run(
+            UpdateServiceActivities::apply_seed_load_items,
+            build_item_run(fallback_sha256.clone(), None, 0, 0, 1),
+        )
+        .await
+        .expect("fallback SHA-256 read succeeds when ETag is absent");
+    assert_eq!(fallback_output.items_applied, 1);
+
+    // Overwriting the plan causes the no-ETag fallback to refuse with both hashes.
+    let _ = write_plan(&seed_store, &[]).await;
+    let mismatch_error = env
+        .run(
+            UpdateServiceActivities::apply_seed_load_items,
+            build_item_run(fallback_sha256.clone(), None, 0, 0, 1),
+        )
+        .await
+        .expect_err("modified plan refused without ETag");
+    assert!(read_failure_text(&mismatch_error).contains(&fallback_sha256));
+}
+
+#[tokio::test]
+async fn load_seed_release_workflow_second_start_refused_while_running() -> anyhow::Result<()> {
+    let catalogue = FakeCatalogue::default();
+    let full_cap = usize::try_from(DEFAULT_MAX_PENDING_BULK_REFRESHES).expect("cap fits usize");
+    // Hold the first load open on its capacity wait while a second start arrives.
+    catalogue.state.lock().expect("lock").open_agent_run_counts = VecDeque::from([full_cap]);
+    let seed_store = Arc::new(InMemory::new());
+    let seed_sha256 = write_seed(&seed_store, &build_seed_line_text(&["mal:anime:1"], &[])).await;
+
+    run_with_seed_load_worker(catalogue, seed_store, |client| async move {
+        let first_handle = client
+            .start_workflow(
+                LoadSeedReleaseWorkflow::run,
+                LoadSeedReleaseInput {
+                    seed_key: "cleaned_seed.jsonl".to_owned(),
+                    seed_sha256: seed_sha256.clone(),
+                    plan: None,
+                    next_item: 0,
+                    next_byte_offset: 0,
+                    refreshes_started: 0,
+                },
+                WorkflowStartOptions::new(UPDATE_SERVICE_TASK_QUEUE, SEED_LOAD_WORKFLOW_ID)
+                    .id_conflict_policy(WorkflowIdConflictPolicy::Fail)
+                    .build(),
+            )
+            .await?;
+        let duplicate_error = client
+            .start_workflow(
+                LoadSeedReleaseWorkflow::run,
+                LoadSeedReleaseInput {
+                    seed_key: "other.jsonl".to_owned(),
+                    seed_sha256: "11".to_owned(),
+                    plan: None,
+                    next_item: 0,
+                    next_byte_offset: 0,
+                    refreshes_started: 0,
+                },
+                WorkflowStartOptions::new(UPDATE_SERVICE_TASK_QUEUE, SEED_LOAD_WORKFLOW_ID)
+                    .id_conflict_policy(WorkflowIdConflictPolicy::Fail)
+                    .build(),
+            )
+            .await
+            .err()
+            .expect("second concurrent seed load must be refused");
+        assert!(
+            format!("{duplicate_error:?}").contains("AlreadyExists")
+                || format!("{duplicate_error:#}").contains("already"),
+            "unexpected duplicate-start error: {duplicate_error:?}"
+        );
+        let outcome = tokio::time::timeout(
+            BULK_CAPACITY_CHECK_INTERVAL + TEST_WAIT,
+            first_handle.get_result(WorkflowGetResultOptions::default()),
+        )
+        .await??;
+        assert_eq!(outcome.refreshes_started, 1);
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]

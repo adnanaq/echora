@@ -79,30 +79,32 @@ pub use refresh_workflow::{
 };
 #[doc(inline)]
 pub use seed_load_plan::{
-    SeedLoadError, build_seed_load_plan, check_file_sha256, compute_sha256_hex, read_plan_items,
-    read_seed_lines, write_plan_lines,
+    SeedLoadError, build_seed_load_plan, check_file_sha256, compute_sha256_hex,
+    parse_plan_lines_prefix, read_plan_items, read_seed_lines, write_plan_lines,
 };
 #[doc(inline)]
 pub use seed_load_types::{
-    AGENT_RUN_WORKFLOW_TYPE, AnimePageOwner, ApplySeedLoadItemsInput, DeleteAnimeAttempt,
-    LoadSeedReleaseInput, LoadSeedReleaseOutcome, NewAnime, PAGE_OWNER_LOOKUP_BATCH_SIZE, PageMove,
-    PageRename, PlanSeedLoadInput, SEED_LOAD_BATCH_SIZE, SEED_LOAD_PLAN_KEY, SEED_LOAD_WORKFLOW_ID,
-    SeedLine, SeedLoadPlan, SeedLoadPlanItem, SeedLoadStep,
+    AGENT_RUN_WORKFLOW_TYPE, AnimePageOwner, ApplySeedLoadItemsInput, ApplySeedLoadItemsOutput,
+    DeleteAnimeAttempt, LoadSeedReleaseInput, LoadSeedReleaseOutcome, NewAnime,
+    PAGE_OWNER_LOOKUP_BATCH_SIZE, PageMove, PageRename, PlanSeedLoadInput, SEED_LOAD_BATCH_SIZE,
+    SEED_LOAD_PLAN_KEY, SEED_LOAD_WORKFLOW_ID, SeedLine, SeedLoadPlan, SeedLoadPlanItem,
+    SeedLoadStep, StartSeedLoadRefreshesOutput,
 };
 #[doc(inline)]
 pub use seed_load_workflow::LoadSeedReleaseWorkflow;
 #[doc(inline)]
 pub use sweep_types::{
-    BULK_CAPACITY_CHECK_INTERVAL, BulkRefreshSettings, DEFAULT_MAX_PENDING_BULK_REFRESHES,
-    DEFAULT_ON_DEMAND_REFRESH_AGE_YEARS, DEFAULT_SWEEP_PAGE_SIZE, DueCursor, DueEntitiesRequest,
-    DueEntity, REQUESTED_MERGES_INTERVAL, REQUESTED_MERGES_SCHEDULE_ID, RequestedMergesOutcome,
-    SWEEP_CATALOGUE_INTERVAL, SWEEP_CATALOGUE_SCHEDULE_ID, SWEEP_ENTITY_TYPE_ORDER,
+    BULK_CAPACITY_CHECK_INTERVAL, BulkRefreshSettings, CountBulkCapacityInput, CountedRuns,
+    DEFAULT_MAX_PENDING_BULK_REFRESHES, DEFAULT_ON_DEMAND_REFRESH_AGE_YEARS,
+    DEFAULT_SWEEP_PAGE_SIZE, DueCursor, DueEntitiesRequest, DueEntity, REQUESTED_MERGES_INTERVAL,
+    REQUESTED_MERGES_SCHEDULE_ID, RequestedMergesOutcome, SWEEP_CATALOGUE_INTERVAL,
+    SWEEP_CATALOGUE_SCHEDULE_ID, SWEEP_ENTITY_TYPE_ORDER, SignalRequestedMergesInput,
     StartDueRefreshesInput, StartDueRefreshesOutput, SweepCatalogueInput, SweepCatalogueOutcome,
 };
 #[doc(inline)]
 pub use sweep_workflows::{
     RequestedMergesWorkflow, SweepCatalogueWorkflow, build_open_agent_runs_query,
-    build_running_refreshes_query, find_next_sweep_input,
+    build_open_bulk_runs_query, build_running_refreshes_query, find_next_sweep_input,
 };
 
 /// Development namespace, used when `TEMPORAL_NAMESPACE` is unset.

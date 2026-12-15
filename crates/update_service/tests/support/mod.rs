@@ -67,6 +67,8 @@ pub struct SeedLoadMockState {
     pub created_anime_ids: Vec<String>,
     pub affected_anime_ids: Vec<String>,
     pub delete_failure: Option<Code>,
+    pub load_anime_calls: usize,
+    pub load_refresh_state_requests: Vec<LoadRefreshStateRequest>,
     pub find_requests: Vec<FindEntitiesByPagesRequest>,
     pub list_requests: Vec<ListAnimeSourcePagesRequest>,
     pub create_requests: Vec<CreateAnimeRequest>,
@@ -161,15 +163,17 @@ struct ConfigurableCatalogueMock {
 impl PostgresService for ConfigurableCatalogueMock {
     async fn load_refresh_state(
         &self,
-        _request: Request<LoadRefreshStateRequest>,
+        request: Request<LoadRefreshStateRequest>,
     ) -> Result<Response<LoadRefreshStateResponse>, Status> {
-        if self
-            .state
-            .lock()
-            .expect("lock")
-            .fail_load_refresh_state_unavailable
         {
-            return Err(Status::unavailable("postgres restarting"));
+            let mut guard = self.state.lock().expect("lock");
+            guard
+                .seed_load
+                .load_refresh_state_requests
+                .push(request.into_inner());
+            if guard.fail_load_refresh_state_unavailable {
+                return Err(Status::unavailable("postgres restarting"));
+            }
         }
         let (
             fail_not_found,
@@ -221,9 +225,12 @@ impl PostgresService for ConfigurableCatalogueMock {
         &self,
         _request: Request<LoadAnimeRequest>,
     ) -> Result<Response<LoadAnimeResponse>, Status> {
-        if self.state.lock().expect("lock").fail_postgres_not_found {
+        let mut guard = self.state.lock().expect("lock");
+        guard.seed_load.load_anime_calls += 1;
+        if guard.fail_postgres_not_found {
             return Err(Status::not_found("missing anime"));
         }
+        drop(guard);
         Ok(Response::new(LoadAnimeResponse {
             version: 1,
             source_pages: vec![StoredPage {

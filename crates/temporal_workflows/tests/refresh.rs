@@ -23,25 +23,26 @@ use futures::future::{BoxFuture, join_all};
 use temporal_workflows::testing::start_local_environment_with_dynamic_config;
 use temporal_workflows::{
     BULK_CAPACITY_CHECK_INTERVAL, BulkRefreshSettings, CatalogueDataPort, CharacterFetchTarget,
-    DEFAULT_ANIDB_DAILY_BUDGET, DEFAULT_CAPPED_PROVIDER_ACTIVITY_SLOTS,
-    DEFAULT_MAX_PENDING_BULK_REFRESHES, DEFAULT_ON_DEMAND_REFRESH_AGE_YEARS,
-    DEFAULT_SWEEP_PAGE_SIZE, DueCursor, DueEntitiesRequest, DueEntity, EntityPageSummary,
-    FetchRequestedUpdate, MAX_ABORTED_RETRIES_PER_ATTEMPT, MAX_PAGE_RETRY_BACKOFF_HOURS,
-    MergeAttemptOutcome, MergeEntityOutput, PAGE_FETCH_PROVIDERS, PageFetchResult, PortError,
-    ProviderActivities, RecordRefreshInput, RefreshAnimeOutcome, RefreshAnimeWorkflow,
-    RefreshCharacterWorkflow, RefreshEntityInput, RefreshEntityOutcome, RefreshEpisodeWorkflow,
-    RefreshOutcome, RefreshPageInput, RefreshPageOutput, RefreshSettings, RefreshState,
-    RefreshTarget, RefreshTrigger, RequestedMergesOutcome, RequestedMergesWorkflow,
-    SWEEP_ENTITY_TYPE_ORDER, StartDueRefreshesInput, StartEntityWorkflowsInput,
-    SweepCatalogueInput, SweepCatalogueOutcome, SweepCatalogueWorkflow, UPDATE_SERVICE_TASK_QUEUE,
-    UpdateServiceActivities, UpdateServicePorts, UpdateServiceWorkerConfig, WorkerQueueSpec,
-    WorkflowStarterPort, WriteSynopsisWorkflow, build_priority, build_refresh_anime_workflow_id,
-    build_refresh_character_workflow_id, build_refresh_entity_workflow_id,
-    build_refresh_episode_workflow_id, build_running_refreshes_query,
-    build_update_service_worker_options, build_worker_options, build_write_synopsis_workflow_id,
-    compute_page_backoff_seconds, compute_refresh_after, encode_workflow_input,
-    find_next_sweep_input, find_providers_without_page_fetcher, has_page_fetcher, is_page_due,
-    matches_fetch_request, merge_priority, resolve_provider_worker_policy, select_pages_to_refresh,
+    CountBulkCapacityInput, CountedRuns, DEFAULT_ANIDB_DAILY_BUDGET,
+    DEFAULT_CAPPED_PROVIDER_ACTIVITY_SLOTS, DEFAULT_MAX_PENDING_BULK_REFRESHES,
+    DEFAULT_ON_DEMAND_REFRESH_AGE_YEARS, DEFAULT_SWEEP_PAGE_SIZE, DueCursor, DueEntitiesRequest,
+    DueEntity, EntityPageSummary, FetchRequestedUpdate, MAX_ABORTED_RETRIES_PER_ATTEMPT,
+    MAX_PAGE_RETRY_BACKOFF_HOURS, MergeAttemptOutcome, MergeEntityOutput, PAGE_FETCH_PROVIDERS,
+    PageFetchResult, PortError, ProviderActivities, RecordRefreshInput, RefreshAnimeOutcome,
+    RefreshAnimeWorkflow, RefreshCharacterWorkflow, RefreshEntityInput, RefreshEntityOutcome,
+    RefreshEpisodeWorkflow, RefreshOutcome, RefreshPageInput, RefreshPageOutput, RefreshSettings,
+    RefreshState, RefreshTarget, RefreshTrigger, RequestedMergesOutcome, RequestedMergesWorkflow,
+    SWEEP_ENTITY_TYPE_ORDER, SignalRequestedMergesInput, StartDueRefreshesInput,
+    StartEntityWorkflowsInput, SweepCatalogueInput, SweepCatalogueOutcome, SweepCatalogueWorkflow,
+    UPDATE_SERVICE_TASK_QUEUE, UpdateServiceActivities, UpdateServicePorts,
+    UpdateServiceWorkerConfig, WorkerQueueSpec, WorkflowStarterPort, WriteSynopsisWorkflow,
+    build_priority, build_refresh_anime_workflow_id, build_refresh_character_workflow_id,
+    build_refresh_entity_workflow_id, build_refresh_episode_workflow_id,
+    build_running_refreshes_query, build_update_service_worker_options, build_worker_options,
+    build_write_synopsis_workflow_id, compute_page_backoff_seconds, compute_refresh_after,
+    encode_workflow_input, find_next_sweep_input, find_providers_without_page_fetcher,
+    has_page_fetcher, is_page_due, matches_fetch_request, merge_priority,
+    resolve_provider_worker_policy, select_pages_to_refresh,
 };
 use temporalio_client::{
     Client, NamespacedClient as _, WorkflowCancelOptions, WorkflowDescribeOptions,
@@ -443,21 +444,20 @@ impl WorkflowStarterPort for FakePorts {
         })
     }
 
-    fn count_running_refreshes(
+    fn count_open_bulk_runs(
         &self,
         trigger: RefreshTrigger,
+        counted_runs: CountedRuns,
     ) -> BoxFuture<'_, Result<usize, PortError>> {
         let mut guard = self.state.lock().expect("lock");
-        guard.counted_triggers.push(trigger);
-        let running_count = guard.running_refresh_counts.pop_front().unwrap_or(0);
+        let running_count = match counted_runs {
+            CountedRuns::Refreshes => {
+                guard.counted_triggers.push(trigger);
+                guard.running_refresh_counts.pop_front().unwrap_or(0)
+            }
+            CountedRuns::AgentRuns => 0,
+        };
         Box::pin(async move { Ok(running_count) })
-    }
-
-    fn count_open_agent_runs(
-        &self,
-        _trigger: RefreshTrigger,
-    ) -> BoxFuture<'_, Result<usize, PortError>> {
-        Box::pin(async { Ok(0) })
     }
 }
 
@@ -1517,7 +1517,7 @@ async fn noop_ports_reject_all_operations() {
     assert!(
         ports
             .starter()
-            .count_running_refreshes(RefreshTrigger::Sweep)
+            .count_open_bulk_runs(RefreshTrigger::Sweep, CountedRuns::Refreshes)
             .await
             .is_err()
     );
@@ -4899,7 +4899,10 @@ async fn signal_requested_merges_signals_one_page_under_review_trigger() {
     let signalled_count = env
         .run(
             UpdateServiceActivities::signal_requested_merges,
-            EntityType::Character,
+            SignalRequestedMergesInput {
+                entity_type: EntityType::Character,
+                remaining_capacity: 500,
+            },
         )
         .await
         .expect("requested merges signalled");
@@ -4907,11 +4910,25 @@ async fn signal_requested_merges_signals_one_page_under_review_trigger() {
     let episode_count = env
         .run(
             UpdateServiceActivities::signal_requested_merges,
-            EntityType::Episode,
+            SignalRequestedMergesInput {
+                entity_type: EntityType::Episode,
+                remaining_capacity: 500,
+            },
         )
         .await
         .expect("no requested merges is not an error");
     assert_eq!(episode_count, 0);
+    let zero_capacity_count = env
+        .run(
+            UpdateServiceActivities::signal_requested_merges,
+            SignalRequestedMergesInput {
+                entity_type: EntityType::Character,
+                remaining_capacity: 0,
+            },
+        )
+        .await
+        .expect("zero capacity returns zero without listing");
+    assert_eq!(zero_capacity_count, 0);
 
     let state = fake.state.lock().expect("lock");
     assert_eq!(
@@ -4950,8 +4967,11 @@ async fn count_remaining_refresh_capacity_returns_starts_left_below_pending_cap(
     for trigger in triggers {
         remaining_capacity.push(
             env.run(
-                UpdateServiceActivities::count_remaining_refresh_capacity,
-                trigger,
+                UpdateServiceActivities::count_remaining_bulk_capacity,
+                CountBulkCapacityInput {
+                    trigger,
+                    counted_runs: CountedRuns::Refreshes,
+                },
             )
             .await
             .expect("remaining capacity counted"),
@@ -5206,6 +5226,64 @@ async fn requested_merges_workflow_signals_every_entity_type() -> anyhow::Result
             .started_batches
             .iter()
             .all(|batch| batch.trigger == RefreshTrigger::Review)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn requested_merges_workflow_caps_signals_to_remaining_review_capacity_and_stops_when_full()
+-> anyhow::Result<()> {
+    let fake = FakePorts::default();
+    let anime_ids = [Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7()];
+    let episode_id = Uuid::now_v7();
+    let full_cap = usize::try_from(DEFAULT_MAX_PENDING_BULK_REFRESHES).expect("cap fits usize");
+    {
+        let mut guard = fake.state.lock().expect("lock");
+        guard
+            .requested_merges
+            .insert(EntityType::Anime, anime_ids.to_vec());
+        guard
+            .requested_merges
+            .insert(EntityType::Episode, vec![episode_id]);
+        // First entity type (Anime) sees 2 slots remaining; second (Episode) sees the cap full.
+        guard.running_refresh_counts = VecDeque::from([full_cap - 2, full_cap]);
+    }
+
+    let outcome = run_with_workers(
+        "test-requested-merges-cap",
+        fake.clone(),
+        fast_refresh_settings(1),
+        &[],
+        None,
+        |client| async move {
+            let handle = client
+                .start_workflow(
+                    RequestedMergesWorkflow::run,
+                    (),
+                    WorkflowStartOptions::new(
+                        UPDATE_SERVICE_TASK_QUEUE,
+                        "requested-merges-cap-test",
+                    )
+                    .build(),
+                )
+                .await?;
+            let result: RequestedMergesOutcome = tokio::time::timeout(
+                TEST_WAIT,
+                handle.get_result(WorkflowGetResultOptions::default()),
+            )
+            .await??;
+            Ok(result)
+        },
+    )
+    .await?;
+
+    ensure!(outcome.merges_requested == 2);
+    let state = fake.state.lock().expect("lock");
+    ensure!(state.requested_merge_limits == vec![(EntityType::Anime, 2)]);
+    ensure!(
+        state.counted_triggers == vec![RefreshTrigger::Review, RefreshTrigger::Review],
+        "expected capacity checks for Review trigger, got {:?}",
+        state.counted_triggers
     );
     Ok(())
 }
@@ -5487,7 +5565,10 @@ async fn bulk_listing_activities_heartbeat_while_listing_runs() {
     let signalled_count = env
         .run(
             UpdateServiceActivities::signal_requested_merges,
-            EntityType::Character,
+            SignalRequestedMergesInput {
+                entity_type: EntityType::Character,
+                remaining_capacity: 500,
+            },
         )
         .await
         .expect("slow listing still signals its merges");

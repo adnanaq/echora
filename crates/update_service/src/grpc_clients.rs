@@ -31,15 +31,15 @@ use opentelemetry::global;
 use opentelemetry::metrics::Gauge;
 use prost::Message;
 use temporal_workflows::{
-    AnimePageOwner, CatalogueDataPort, CharacterFetchTarget, DeleteAnimeAttempt, DueCursor,
-    DueEntitiesRequest, DueEntity, EntityPageSummary, FetchRequestedUpdate, MergeAttemptOutcome,
-    MergeEntityOutput, NewAnime, PageMove, PageRename, PortError, REFRESH_TRIGGER_SEARCH_ATTRIBUTE,
-    RecordRefreshInput, RefreshAnimeWorkflow, RefreshCharacterWorkflow, RefreshEntityInput,
-    RefreshEpisodeWorkflow, RefreshOutcome, RefreshPageOutput, RefreshState, RefreshTarget,
-    RefreshTrigger, SECONDS_PER_DAY, SeedLoadDataPort, StartEntityWorkflowsInput,
-    SynopsisWorkflowInput, UPDATE_SERVICE_TASK_QUEUE, WorkflowStarterPort, WriteSynopsisWorkflow,
-    build_open_agent_runs_query, build_priority, build_refresh_entity_workflow_id,
-    build_running_refreshes_query, build_write_synopsis_workflow_id, encode_workflow_input,
+    AnimePageOwner, CatalogueDataPort, CharacterFetchTarget, CountedRuns, DeleteAnimeAttempt,
+    DueCursor, DueEntitiesRequest, DueEntity, EntityPageSummary, FetchRequestedUpdate,
+    MergeAttemptOutcome, MergeEntityOutput, NewAnime, PageMove, PageRename, PortError,
+    REFRESH_TRIGGER_SEARCH_ATTRIBUTE, RecordRefreshInput, RefreshAnimeWorkflow,
+    RefreshCharacterWorkflow, RefreshEntityInput, RefreshEpisodeWorkflow, RefreshOutcome,
+    RefreshPageOutput, RefreshState, RefreshTarget, RefreshTrigger, SECONDS_PER_DAY,
+    SeedLoadDataPort, StartEntityWorkflowsInput, SynopsisWorkflowInput, UPDATE_SERVICE_TASK_QUEUE,
+    WorkflowStarterPort, WriteSynopsisWorkflow, build_open_bulk_runs_query, build_priority,
+    build_refresh_entity_workflow_id, build_write_synopsis_workflow_id, encode_workflow_input,
     merge_priority,
 };
 use temporalio_client::errors::{
@@ -799,6 +799,7 @@ impl SeedLoadDataPort for GrpcCatalogueAdapter {
                             &page_owner.entity_id,
                         )?,
                         is_partial_source: page_owner.is_partial_source,
+                        is_missing_or_dead: false,
                     })
                 })
                 .collect()
@@ -835,6 +836,7 @@ impl SeedLoadDataPort for GrpcCatalogueAdapter {
                             &source_page.anime_id,
                         )?,
                         is_partial_source: false,
+                        is_missing_or_dead: source_page.is_missing_or_dead,
                     })
                 })
                 .collect()
@@ -877,6 +879,7 @@ impl SeedLoadDataPort for GrpcCatalogueAdapter {
         &self,
         page_moves: Vec<PageMove>,
         page_renames: Vec<PageRename>,
+        create_anime_ids: Vec<Uuid>,
     ) -> BoxFuture<'_, Result<Vec<Uuid>, PortError>> {
         let mut postgres = self.postgres.clone();
         Box::pin(async move {
@@ -901,6 +904,7 @@ impl SeedLoadDataPort for GrpcCatalogueAdapter {
                             new_page_key: Some(ProtoPageKey::from(page_rename.new_page_key)),
                         })
                         .collect(),
+                    create_anime_ids: create_anime_ids.iter().map(Uuid::to_string).collect(),
                 })
                 .await
                 .map_err(map_grpc_status)?
@@ -915,14 +919,16 @@ impl SeedLoadDataPort for GrpcCatalogueAdapter {
     fn load_anime_version(&self, anime_id: Uuid) -> BoxFuture<'_, Result<Option<i64>, PortError>> {
         let mut postgres = self.postgres.clone();
         Box::pin(async move {
+            // LoadRefreshState reads only metadata + version without stored page response bodies.
             match postgres
-                .load_anime(LoadAnimeRequest {
-                    anime_id: anime_id.to_string(),
+                .load_refresh_state(LoadRefreshStateRequest {
+                    entity_type: ProtoEntityType::Anime as i32,
+                    entity_id: anime_id.to_string(),
                 })
                 .await
             {
                 Ok(response) => Ok(Some(response.into_inner().version)),
-                // LoadAnime skips deleted works, so a work already deleted reads as missing.
+                // LoadRefreshState skips deleted works, so a work already deleted reads as missing.
                 Err(status) if status.code() == Code::NotFound => Ok(None),
                 Err(status) => Err(map_grpc_status(status)),
             }
@@ -1295,39 +1301,22 @@ impl WorkflowStarterPort for TemporalWorkflowStarter {
         })
     }
 
-    fn count_open_agent_runs(
+    fn count_open_bulk_runs(
         &self,
         trigger: RefreshTrigger,
+        counted_runs: CountedRuns,
     ) -> BoxFuture<'_, Result<usize, PortError>> {
         let client = self.client.clone();
         Box::pin(async move {
             let open_count = client
                 .count_workflows(
-                    build_open_agent_runs_query(trigger),
+                    build_open_bulk_runs_query(trigger, counted_runs),
                     WorkflowCountOptions::default(),
                 )
                 .await
                 .map_err(|err| PortError::retryable(err.to_string()).with_source(err))?
                 .count();
             Ok(open_count)
-        })
-    }
-
-    fn count_running_refreshes(
-        &self,
-        trigger: RefreshTrigger,
-    ) -> BoxFuture<'_, Result<usize, PortError>> {
-        let client = self.client.clone();
-        Box::pin(async move {
-            let running_count = client
-                .count_workflows(
-                    build_running_refreshes_query(trigger),
-                    WorkflowCountOptions::default(),
-                )
-                .await
-                .map_err(|err| PortError::retryable(err.to_string()).with_source(err))?
-                .count();
-            Ok(running_count)
         })
     }
 }

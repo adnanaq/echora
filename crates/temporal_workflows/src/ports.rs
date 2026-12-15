@@ -18,7 +18,7 @@ use crate::refresh_types::{
     StartEntityWorkflowsInput,
 };
 use crate::seed_load_types::{AnimePageOwner, DeleteAnimeAttempt, NewAnime, PageMove, PageRename};
-use crate::sweep_types::{DueEntitiesRequest, DueEntity};
+use crate::sweep_types::{CountedRuns, DueEntitiesRequest, DueEntity};
 
 /// Result of one `Load*` -> `Merge*` -> `Save*` attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -308,31 +308,19 @@ pub trait WorkflowStarterPort: Send + Sync {
         input: StartEntityWorkflowsInput,
     ) -> BoxFuture<'_, Result<usize, PortError>>;
 
-    /// Counts the open Agent Service runs whose refreshes a bulk `trigger` started.
+    /// Counts open workflow executions of `counted_runs` carrying `RefreshTrigger = trigger`.
     ///
-    /// Counts `RunAgentBranchWorkflow` runs carrying `RefreshTrigger = trigger`, so a bulk
-    /// load never leaves more agent runs open than Temporal should hold at once. Zero until
-    /// the Agent Service registers the workflow.
-    ///
-    /// # Errors
-    ///
-    /// Returns a retryable [`PortError`] if Temporal's visibility store cannot be queried.
-    fn count_open_agent_runs(
-        &self,
-        trigger: RefreshTrigger,
-    ) -> BoxFuture<'_, Result<usize, PortError>>;
-
-    /// Counts the running refresh workflows a bulk `trigger` started, with a visibility query.
-    ///
-    /// Only the refresh workflow types are counted, so other workflows carrying the same
-    /// `RefreshTrigger`, such as Agent Service runs, never hold a bulk starter back.
+    /// Queries Temporal's visibility store so bulk starters (`SweepCatalogueWorkflow`,
+    /// `LoadSeedReleaseWorkflow`, and `RequestedMergesWorkflow`) stay within
+    /// `MAX_PENDING_BULK_REFRESHES`.
     ///
     /// # Errors
     ///
     /// Returns a retryable [`PortError`] if Temporal's visibility store cannot be queried.
-    fn count_running_refreshes(
+    fn count_open_bulk_runs(
         &self,
         trigger: RefreshTrigger,
+        counted_runs: CountedRuns,
     ) -> BoxFuture<'_, Result<usize, PortError>>;
 }
 
@@ -371,9 +359,9 @@ pub trait SeedLoadDataPort: Send + Sync {
     fn create_anime(&self, new_works: Vec<NewAnime>)
     -> BoxFuture<'_, Result<Vec<Uuid>, PortError>>;
 
-    /// Links, moves and renames pages in one transaction via `RelinkPages`.
+    /// Links, moves, renames pages, and optionally creates split works in one `RelinkPages` call.
     ///
-    /// Returns the works that gained, lost or renamed a page.
+    /// Returns the works that gained, lost, or renamed a page, including newly created split works.
     ///
     /// # Errors
     ///
@@ -383,6 +371,7 @@ pub trait SeedLoadDataPort: Send + Sync {
         &self,
         page_moves: Vec<PageMove>,
         page_renames: Vec<PageRename>,
+        create_anime_ids: Vec<Uuid>,
     ) -> BoxFuture<'_, Result<Vec<Uuid>, PortError>>;
 
     /// Reads a work's current version via `LoadAnime`; `None` when it is missing or deleted.
@@ -573,16 +562,10 @@ impl WorkflowStarterPort for NoopPort {
         not_configured("WorkflowStarterPort")
     }
 
-    fn count_open_agent_runs(
+    fn count_open_bulk_runs(
         &self,
         _trigger: RefreshTrigger,
-    ) -> BoxFuture<'_, Result<usize, PortError>> {
-        not_configured("WorkflowStarterPort")
-    }
-
-    fn count_running_refreshes(
-        &self,
-        _trigger: RefreshTrigger,
+        _counted_runs: CountedRuns,
     ) -> BoxFuture<'_, Result<usize, PortError>> {
         not_configured("WorkflowStarterPort")
     }
