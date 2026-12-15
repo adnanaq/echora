@@ -1272,3 +1272,43 @@ async fn grpc_catalogue_adapter_seed_load_calls_map_requests_answers_and_refusal
     Ok(())
 }
 
+#[tokio::test]
+async fn start_seed_load_with_client_refuses_invalid_inputs_and_concurrent_second_start()
+-> anyhow::Result<()> {
+    let environment = start_local_environment(None).await?;
+    let client = environment.client();
+
+    let empty_key_err = update_service::start_seed_load_with_client(
+        client,
+        "   ",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    )
+    .await
+    .expect_err("blank seed_key rejected");
+    assert!(empty_key_err.to_string().contains("seed_key"));
+
+    let bad_hash_err =
+        update_service::start_seed_load_with_client(client, "cleaned_seed.jsonl", "not-hex")
+            .await
+            .expect_err("non-hex sha256 rejected");
+    assert!(bad_hash_err.to_string().contains("seed_sha256"));
+
+    let valid_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let first_run_id =
+        update_service::start_seed_load_with_client(client, "cleaned_seed.jsonl", valid_sha256)
+            .await?;
+    assert_ne!(first_run_id, "");
+
+    let duplicate_err =
+        update_service::start_seed_load_with_client(client, "other.jsonl", valid_sha256)
+            .await
+            .expect_err("second concurrent seed load must be refused");
+    assert!(
+        duplicate_err
+            .to_string()
+            .contains("seed load workflow \"seed-release\" is already running"),
+        "unexpected duplicate error: {duplicate_err}"
+    );
+    environment.shutdown().await?;
+    Ok(())
+}

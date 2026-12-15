@@ -57,19 +57,23 @@ use temporal_workflows::{
     BulkRefreshSettings, DEFAULT_ANIDB_DAILY_BUDGET, DEFAULT_BUDGETED_PROVIDERS,
     DEFAULT_MAX_PENDING_BULK_REFRESHES, DEFAULT_MERGE_FIRST_WAIT_MINUTES, DEFAULT_MERGE_VERSION,
     DEFAULT_ON_DEMAND_REFRESH_AGE_YEARS, DEFAULT_REFRESH_AFTER_DAYS, DEFAULT_SWEEP_PAGE_SIZE,
-    DEFAULT_TEMPORAL_NAMESPACE, PAGE_FETCH_PROVIDERS, REFRESH_TRIGGER_SEARCH_ATTRIBUTE,
-    REQUESTED_MERGES_INTERVAL, REQUESTED_MERGES_SCHEDULE_ID, RefreshSettings,
-    RequestedMergesWorkflow, SECONDS_PER_MINUTE, SWEEP_CATALOGUE_INTERVAL,
-    SWEEP_CATALOGUE_SCHEDULE_ID, SweepCatalogueInput, SweepCatalogueWorkflow,
-    UPDATE_SERVICE_TASK_QUEUE, UpdateServicePorts, UpdateServiceWorkerConfig, WorkerQueueSpec,
-    build_update_service_worker_options, resolve_provider_worker_policy,
+    DEFAULT_TEMPORAL_NAMESPACE, LoadSeedReleaseInput, LoadSeedReleaseWorkflow,
+    PAGE_FETCH_PROVIDERS, REFRESH_TRIGGER_SEARCH_ATTRIBUTE, REQUESTED_MERGES_INTERVAL,
+    REQUESTED_MERGES_SCHEDULE_ID, RefreshSettings, RequestedMergesWorkflow, SECONDS_PER_MINUTE,
+    SEED_LOAD_WORKFLOW_ID, SWEEP_CATALOGUE_INTERVAL, SWEEP_CATALOGUE_SCHEDULE_ID,
+    SweepCatalogueInput, SweepCatalogueWorkflow, UPDATE_SERVICE_TASK_QUEUE, UpdateServicePorts,
+    UpdateServiceWorkerConfig, WorkerQueueSpec, build_update_service_worker_options,
+    resolve_provider_worker_policy,
 };
 use temporalio_client::schedules::{
     CreateScheduleOptions, ScheduleAction, ScheduleDescriptionAction, ScheduleError,
     ScheduleOverlapPolicy, ScheduleSpec,
 };
 use temporalio_client::tonic::{Code, Request};
-use temporalio_client::{Client, ClientOptions, ConnectionOptions, NamespacedClient, RpcOptions};
+use temporalio_client::{
+    Client, ClientOptions, ConnectionOptions, NamespacedClient, RpcOptions,
+    WorkflowIdConflictPolicy, WorkflowStartOptions,
+};
 use temporalio_common::HasWorkflowDefinition;
 use temporalio_common::data_converters::{
     SerializationContextData, TemporalSerializable, WorkflowSerializationContext,
@@ -774,6 +778,78 @@ pub async fn configure_provider_queues(
     let client = connect_temporal_client(&settings.connection, &settings.namespace).await?;
     configure_provider_queues_with_client(&client, &settings.namespace, settings.anidb_daily_budget)
         .await
+}
+
+/// Starts `LoadSeedReleaseWorkflow` under `SEED_LOAD_WORKFLOW_ID` with `FAIL` conflict policy.
+///
+/// Connects using `settings` and delegates to [`start_seed_load_with_client`], refusing to start
+/// a second load while one is already running.
+///
+/// # Errors
+///
+/// Returns an error if `seed_key` or `seed_sha256` is malformed, if connecting to Temporal fails,
+/// or if `seed-release` is already running.
+pub async fn start_seed_load(
+    settings: &QueueConfigSettings,
+    seed_key: impl Into<String>,
+    seed_sha256: impl Into<String>,
+) -> anyhow::Result<String> {
+    let client = connect_temporal_client(&settings.connection, &settings.namespace).await?;
+    start_seed_load_with_client(&client, seed_key, seed_sha256).await
+}
+
+/// Starts `LoadSeedReleaseWorkflow` using an existing Temporal `client`.
+///
+/// Always uses [`SEED_LOAD_WORKFLOW_ID`] and [`WorkflowIdConflictPolicy::Fail`] so a concurrent
+/// second seed load is rejected instead of silently attaching to the running one.
+///
+/// # Errors
+///
+/// Returns an error if `seed_key` is blank, `seed_sha256` is not 64 hex characters, or Temporal
+/// rejects the start (including when `seed-release` is already running).
+pub async fn start_seed_load_with_client(
+    client: &Client,
+    seed_key: impl Into<String>,
+    seed_sha256: impl Into<String>,
+) -> anyhow::Result<String> {
+    let seed_key = seed_key.into();
+    let seed_key = seed_key.trim().to_owned();
+    if seed_key.is_empty() {
+        bail!("seed_key must not be empty");
+    }
+    let seed_sha256 = seed_sha256.into();
+    let seed_sha256 = seed_sha256.trim().to_ascii_lowercase();
+    if seed_sha256.len() != 64 || !seed_sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("seed_sha256 must be a 64-character hex SHA-256 digest, got {seed_sha256:?}");
+    }
+    let handle = client
+        .start_workflow(
+            LoadSeedReleaseWorkflow::run,
+            LoadSeedReleaseInput {
+                seed_key,
+                seed_sha256,
+                plan: None,
+                next_item: 0,
+                next_byte_offset: 0,
+                refreshes_started: 0,
+            },
+            WorkflowStartOptions::new(UPDATE_SERVICE_TASK_QUEUE, SEED_LOAD_WORKFLOW_ID)
+                .id_conflict_policy(WorkflowIdConflictPolicy::Fail)
+                .build(),
+        )
+        .await
+        .map_err(|err| {
+            let err_text = format!("{err:?}");
+            if err_text.contains("AlreadyExists") || err_text.contains("already") {
+                anyhow!(
+                    "seed load workflow {SEED_LOAD_WORKFLOW_ID:?} is already running; wait for \
+                     it to finish before starting another load: {err}"
+                )
+            } else {
+                anyhow!("failed to start {SEED_LOAD_WORKFLOW_ID:?}: {err}")
+            }
+        })?;
+    Ok(handle.run_id().map_or_else(String::new, ToOwned::to_owned))
 }
 
 /// Applies per-provider activity queue RPS limits using an existing Temporal `client`.
