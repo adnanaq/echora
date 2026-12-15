@@ -6,7 +6,7 @@ The Temporal worker binary for Echora's Update Service. It opens one Temporal cl
 
 | Queue | What runs on it |
 | --- | --- |
-| `update-service` | `RefreshAnimeWorkflow`, `RefreshEpisodeWorkflow`, `RefreshCharacterWorkflow`, `SweepCatalogueWorkflow`, `RequestedMergesWorkflow`, `LoadSeedReleaseWorkflow`, `load_refresh_state`, `record_page_failure`, `merge_anime`, `merge_episode`, `merge_character`, `start_entity_workflows`, `record_refresh`, `start_due_refreshes`, `signal_requested_merges`, `count_remaining_refresh_capacity`, `count_remaining_agent_run_capacity`, `plan_seed_load`, `apply_seed_load_items` and `start_seed_load_refreshes` |
+| `update-service` | `RefreshAnimeWorkflow`, `RefreshEpisodeWorkflow`, `RefreshCharacterWorkflow`, `SweepCatalogueWorkflow`, `RequestedMergesWorkflow`, `LoadSeedReleaseWorkflow`, `load_refresh_state`, `record_page_failure`, `merge_anime`, `merge_episode`, `merge_character`, `start_entity_workflows`, `record_refresh`, `start_due_refreshes`, `signal_requested_merges`, `count_remaining_bulk_capacity`, `plan_seed_load`, `apply_seed_load_items` and `start_seed_load_refreshes` |
 | `provider-<name>` | `refresh_page` fetches for that provider, one queue per provider the enrichment service fetches |
 
 ## Configuration
@@ -64,6 +64,7 @@ On `SIGINT` or `SIGTERM`, every worker stops polling, finishes the tasks it is r
 # Locally, against the dev Temporal container
 docker compose --env-file .env -f docker/docker-compose.dev.yml up -d temporal
 cargo run -p update_service -- configure-queues   # one-shot: applies server-side provider queue RPS limits
+cargo run -p update_service -- start-seed-load cleaned_seed.jsonl <sha256>   # starts seed-release (FAIL if running)
 cargo run -p update_service
 
 # In Docker, with the rest of the dev stack
