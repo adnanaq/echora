@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT\n            version,\n            status,\n            merged_at,\n            merged_record_hash,\n            hash_format\n        FROM anime\n        WHERE id = $1 AND deleted_at IS NULL\n        FOR NO KEY UPDATE\n        ",
+  "query": "\n        SELECT\n            version,\n            status,\n            merged_at,\n            merged_record_hash\n        FROM anime\n        WHERE id = $1 AND deleted_at IS NULL\n        FOR NO KEY UPDATE\n        ",
   "describe": {
     "columns": [
       {
@@ -22,11 +22,6 @@
         "ordinal": 3,
         "name": "merged_record_hash",
         "type_info": "Text"
-      },
-      {
-        "ordinal": 4,
-        "name": "hash_format",
-        "type_info": "Int2"
       }
     ],
     "parameters": {
@@ -38,9 +33,8 @@
       false,
       true,
       true,
-      true,
       true
     ]
   },
-  "hash": "2500447cc5fe4d1c76e12ed3875ffc938a566a1d1525d38f5903b3c1484d8748"
+  "hash": "3212a2661f646e723dae84601181bbf65afc9bec3ebee38bffb6b3e8fce01318"
 }

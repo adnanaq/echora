@@ -60,6 +60,9 @@ service PostgresService {
   // List episodes of ongoing and upcoming works airing within the tracking window.
   rpc ListUpcomingEpisodes(ListUpcomingEpisodesRequest) returns (ListUpcomingEpisodesResponse);
 
+  // Read one episode's airing state, its work's hiatus and verified refresh time.
+  rpc GetEpisodeAiring(GetEpisodeAiringRequest) returns (GetEpisodeAiringResponse);
+
   // List entities whose merge_requested_at timestamp is set.
   rpc ListRequestedMerges(ListRequestedMergesRequest) returns (ListRequestedMergesResponse);
 
@@ -366,7 +369,8 @@ message DueEntity {
 
 // Request for episodes airing within the tracking window.
 message ListUpcomingEpisodesRequest {
-  int32 window_days = 1;
+  int32 window_days = 1;  // 0 to 36500
+  int32 retry_days = 2;   // 0 to 36500
 }
 
 // Upcoming episodes of ongoing and upcoming works.
@@ -380,6 +384,24 @@ message UpcomingEpisode {
   optional string episode_id = 2;
   int32 episode_number = 3;
   google.protobuf.Timestamp expected_air_at = 4;
+}
+
+// Request to read one episode's airing state by work UUID and episode number.
+message GetEpisodeAiringRequest {
+  string anime_id = 1;
+  int32 episode_number = 2;
+}
+
+// One episode's airing state, its work's hiatus and verified refresh time.
+message GetEpisodeAiringResponse {
+  optional string episode_id = 1;
+  optional google.protobuf.Timestamp aired_at = 2;
+  optional google.protobuf.Timestamp expected_air_at = 3;
+  bool has_aired_notification = 4;
+  bool is_on_hiatus = 5;
+  optional google.protobuf.Timestamp work_refreshed_at = 6;
+  bool has_broadcast_advanced = 7;
+  google.protobuf.Timestamp checked_at = 8;
 }
 
 // Request for entities with merge_requested_at set.

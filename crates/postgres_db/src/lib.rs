@@ -9,7 +9,10 @@ mod anime_schedule_and_stats;
 mod character;
 mod character_reads;
 mod episode;
+mod episode_airing;
 mod episode_reads;
+mod episode_sync;
+mod episode_sync_writes;
 mod error;
 mod graph_projection;
 mod language_code;
@@ -20,8 +23,8 @@ mod scheduling;
 
 #[doc(inline)]
 pub use anime::{
-    ANIME_HASH_FORMAT, FieldCorrectionRecord, LoadAnimeOutcome, LoadedSourcePage, SaveAnimeInput,
-    SaveAnimeOutcome, load_anime, save_anime, to_proto_timestamp,
+    FieldCorrectionRecord, LoadAnimeOutcome, LoadedSourcePage, SaveAnimeInput, SaveAnimeOutcome,
+    load_anime, save_anime, to_proto_timestamp,
 };
 #[doc(inline)]
 pub use anime_details::{AnimeDetailsInput, AnimeImageInput, AnimeThemeInput, AnimeTitleInput};
@@ -48,19 +51,21 @@ pub use anime_schedule_and_stats::{
 };
 #[doc(inline)]
 pub use character::{
-    CHARACTER_HASH_FORMAT, CharacterAnime, CharacterAppearanceInput, CharacterMangaographyInput,
-    LoadCharacterOutcome, SaveCharacterInput, SaveCharacterOutcome, list_character_anime,
-    load_character, save_character,
+    CharacterAnime, CharacterAppearanceInput, CharacterMangaographyInput, LoadCharacterOutcome,
+    SaveCharacterInput, SaveCharacterOutcome, list_character_anime, load_character, save_character,
 };
 #[doc(inline)]
 pub use character_reads::{VisibleCharacterRecord, VisibleOgraphyEntry, read_visible_character};
 use chrono::{DateTime, Utc};
 #[doc(inline)]
 pub use episode::{
-    EPISODE_HASH_FORMAT, EpisodeCharacterInput, EpisodeListEntry, EpisodeReference,
-    EpisodeStreamingInput, EpisodeTitleInput, LoadEpisodeOutcome, MarkEpisodeAiredOutcome,
-    SaveEpisodeInput, SaveEpisodeOutcome, delete_episode, load_episode, mark_episode_aired,
-    save_episode,
+    EpisodeCharacterInput, EpisodeListEntry, EpisodeReference, EpisodeStreamingInput,
+    EpisodeTitleInput, LoadEpisodeOutcome, MarkEpisodeAiredOutcome, SaveEpisodeInput,
+    SaveEpisodeOutcome, delete_episode, load_episode, mark_episode_aired, save_episode,
+};
+#[doc(inline)]
+pub use episode_airing::{
+    EpisodeAiringRecord, UpcomingEpisodeRecord, list_upcoming_episodes, read_episode_airing,
 };
 #[doc(inline)]
 pub use episode_reads::{
@@ -86,9 +91,8 @@ pub use provider_page::{
 #[doc(inline)]
 pub use scheduling::{
     DueCursor, DueEntitiesQuery, DueEntityRecord, DuePageRecord, EntityPageRecord,
-    EntityVersionRecord, MAX_WINDOW_DAYS, RefreshOutcome, RefreshStateRecord,
-    UpcomingEpisodeRecord, list_due_entities, list_due_pages, list_entity_versions,
-    list_requested_merges, list_upcoming_episodes, load_refresh_state, record_refresh,
+    EntityVersionRecord, RefreshOutcome, RefreshStateRecord, list_due_entities, list_due_pages,
+    list_entity_versions, list_requested_merges, load_refresh_state, record_refresh,
 };
 use sqlx::migrate::Migrator;
 use sqlx::postgres::PgPoolOptions;

@@ -20,7 +20,9 @@ use crate::LookupText as _;
 use crate::anime_details::{replace_anime_details, validate_anime_details};
 use crate::anime_relations::{replace_relations_and_graph, validate_relations_and_graph};
 use crate::anime_schedule_and_stats::{replace_schedule_and_stats, validate_schedule_and_stats};
-use crate::episode::{load_known_episodes, sync_anime_episodes, validate_anime_episode_references};
+use crate::episode_sync::{
+    load_known_episodes, sync_anime_episodes, validate_anime_episode_references,
+};
 use crate::outbox::{insert_catalogue_outbox_event, insert_outbox_row};
 use crate::provider_page::{record_page_sources, record_referenced_page_sources};
 use crate::{
@@ -28,12 +30,6 @@ use crate::{
     Error, PageResponse, PageSource,
 };
 use crate::{begin_read_snapshot, read_transaction_time};
-
-/// Current canonical hash format version stored in `anime.hash_format`.
-///
-/// Bumping this constant causes unchanged records to re-save once so the new
-/// hash format is persisted.
-pub const ANIME_HASH_FORMAT: i16 = 5;
 
 /// Minimum valid release year stored in `anime.year`.
 pub(crate) const MIN_ANIME_YEAR: i16 = 1900;
@@ -141,10 +137,8 @@ pub struct SaveAnimeInput {
     pub score_mean: Option<f64>,
     /// Median score (`MIN_SCORE..=MAX_SCORE`), if known.
     pub score_median: Option<f64>,
-    /// Canonical hash of the merged record.
+    /// Version-prefixed canonical hash of the merged record.
     pub merged_record_hash: String,
-    /// Format identifier of `merged_record_hash`.
-    pub hash_format: i16,
     /// Version of the mapping and merge code that produced this save.
     pub merge_version: i32,
     /// Optional W3C `traceparent` header propagated into outbox rows.
@@ -507,8 +501,7 @@ async fn save_anime_in_tx(
             version,
             status,
             merged_at,
-            merged_record_hash,
-            hash_format
+            merged_record_hash
         FROM anime
         WHERE id = $1 AND deleted_at IS NULL
         FOR NO KEY UPDATE
@@ -526,9 +519,7 @@ async fn save_anime_in_tx(
         )));
     }
 
-    if existing_anime.merged_record_hash.as_deref() == Some(input.merged_record_hash.as_str())
-        && existing_anime.hash_format == Some(input.hash_format)
-    {
+    if existing_anime.merged_record_hash.as_deref() == Some(input.merged_record_hash.as_str()) {
         sqlx::query!(
             r#"
             UPDATE anime
@@ -666,11 +657,10 @@ async fn update_anime_row(
             score_median = $20::float8::numeric(4, 2),
             version = $21,
             merged_record_hash = $22,
-            hash_format = $23,
-            merge_version = $24,
+            merge_version = $23,
             merge_requested_at = NULL,
-            merged_at = COALESCE(merged_at, $25),
-            updated_at = $25
+            merged_at = COALESCE(merged_at, $24),
+            updated_at = $24
         WHERE id = $1
         "#,
         input.anime_id,
@@ -695,7 +685,6 @@ async fn update_anime_row(
         input.score_median,
         next_version,
         input.merged_record_hash,
-        input.hash_format,
         input.merge_version,
         now,
     )
@@ -910,8 +899,7 @@ mod tests {
             score_mean: Some(8.85),
             score_median: Some(9.0),
             episodes: Vec::new(),
-            merged_record_hash: "hash_v1".to_owned(),
-            hash_format: ANIME_HASH_FORMAT,
+            merged_record_hash: "5:hash_v1".to_owned(),
             merge_version: 1,
             traceparent: Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_owned()),
             page_sources: Vec::new(),

@@ -13,9 +13,9 @@ use postgres_db::{
     delete_anime, find_entities_by_pages, list_anime_source_pages, list_due_entities,
     list_due_pages, list_entity_versions, list_requested_merges, list_upcoming_episodes,
     list_visible_episodes, load_anime, load_character, load_episode, load_refresh_state,
-    mark_episode_aired, read_visible_anime, read_visible_character, read_visible_episode,
-    record_page_observation, record_refresh, relink_pages, save_anime, save_character,
-    save_episode, to_proto_timestamp,
+    mark_episode_aired, read_episode_airing, read_visible_anime, read_visible_character,
+    read_visible_episode, record_page_observation, record_refresh, relink_pages, save_anime,
+    save_character, save_episode, to_proto_timestamp,
 };
 use prost::Message as _;
 use sqlx::PgPool;
@@ -43,18 +43,19 @@ use postgres_service_proto::v1::{
     DueCursor as ProtoDueCursor, DueEntity as ProtoDueEntity, DuePage as ProtoDuePage,
     EntityPage as ProtoEntityPage, EntityVersion as ProtoEntityVersion, FindEntitiesByPagesRequest,
     FindEntitiesByPagesResponse, GetAnimeRequest, GetAnimeResponse, GetCharacterRequest,
-    GetCharacterResponse, GetEpisodeRequest, GetEpisodeResponse, ListAnimeSourcePagesRequest,
-    ListAnimeSourcePagesResponse, ListDueEntitiesRequest, ListDueEntitiesResponse,
-    ListDuePagesRequest, ListDuePagesResponse, ListEntityVersionsRequest,
-    ListEntityVersionsResponse, ListEpisodesRequest, ListEpisodesResponse,
-    ListRequestedMergesRequest, ListRequestedMergesResponse, ListUpcomingEpisodesRequest,
-    ListUpcomingEpisodesResponse, LoadAnimeRequest, LoadAnimeResponse, LoadCharacterRequest,
-    LoadCharacterResponse, LoadEpisodeRequest, LoadEpisodeResponse, LoadRefreshStateRequest,
-    LoadRefreshStateResponse, MarkEpisodeAiredRequest, MarkEpisodeAiredResponse,
-    RecordRefreshRequest, RecordRefreshResponse, RefreshOutcome as ProtoRefreshOutcome,
-    RelinkPagesRequest, RelinkPagesResponse, SaveAnimeRequest, SaveAnimeResponse,
-    SaveCharacterRequest, SaveCharacterResponse, SaveEpisodeRequest, SaveEpisodeResponse,
-    StorePageRequest, StorePageResponse, UpcomingEpisode as ProtoUpcomingEpisode,
+    GetCharacterResponse, GetEpisodeAiringRequest, GetEpisodeAiringResponse, GetEpisodeRequest,
+    GetEpisodeResponse, ListAnimeSourcePagesRequest, ListAnimeSourcePagesResponse,
+    ListDueEntitiesRequest, ListDueEntitiesResponse, ListDuePagesRequest, ListDuePagesResponse,
+    ListEntityVersionsRequest, ListEntityVersionsResponse, ListEpisodesRequest,
+    ListEpisodesResponse, ListRequestedMergesRequest, ListRequestedMergesResponse,
+    ListUpcomingEpisodesRequest, ListUpcomingEpisodesResponse, LoadAnimeRequest, LoadAnimeResponse,
+    LoadCharacterRequest, LoadCharacterResponse, LoadEpisodeRequest, LoadEpisodeResponse,
+    LoadRefreshStateRequest, LoadRefreshStateResponse, MarkEpisodeAiredRequest,
+    MarkEpisodeAiredResponse, RecordRefreshRequest, RecordRefreshResponse,
+    RefreshOutcome as ProtoRefreshOutcome, RelinkPagesRequest, RelinkPagesResponse,
+    SaveAnimeRequest, SaveAnimeResponse, SaveCharacterRequest, SaveCharacterResponse,
+    SaveEpisodeRequest, SaveEpisodeResponse, StorePageRequest, StorePageResponse,
+    UpcomingEpisode as ProtoUpcomingEpisode,
 };
 use shared_proto::v1::{
     EpisodeListEntry as ProtoEpisodeListEntry, FieldCorrection as ProtoFieldCorrection,
@@ -558,18 +559,19 @@ impl PostgresService for PostgresGrpcService {
         }))
     }
 
-    /// Lists episodes of ongoing and upcoming works airing within `window_days`.
+    /// Lists episodes of ongoing and upcoming works airing within `window_days` and up to
+    /// `retry_days` in the past.
     ///
     /// # Errors
     ///
-    /// Returns `INVALID_ARGUMENT` when `window_days < 0`, or the mapped status of a database
-    /// error.
+    /// Returns `INVALID_ARGUMENT` when `window_days` or `retry_days` is outside
+    /// `0..=MAX_WINDOW_DAYS`, or the mapped status of a database error.
     async fn list_upcoming_episodes(
         &self,
         request: Request<ListUpcomingEpisodesRequest>,
     ) -> Result<Response<ListUpcomingEpisodesResponse>, Status> {
         let req = request.into_inner();
-        let episodes = list_upcoming_episodes(&self.pool, req.window_days)
+        let episodes = list_upcoming_episodes(&self.pool, req.window_days, req.retry_days)
             .await
             .map_err(|err| map_db_error(&err))?;
 
@@ -583,6 +585,36 @@ impl PostgresService for PostgresGrpcService {
                     expected_air_at: Some(to_proto_timestamp(ep.expected_air_at)),
                 })
                 .collect(),
+        }))
+    }
+
+    /// Reads one episode's airing state, its work's hiatus, and its verified refresh time.
+    ///
+    /// # Errors
+    ///
+    /// Returns `INVALID_ARGUMENT` when `anime_id` is not a valid UUID or `episode_number < 0`,
+    /// `NOT_FOUND` when the work is deleted or unmerged, or the mapped status of a database error.
+    async fn get_episode_airing(
+        &self,
+        request: Request<GetEpisodeAiringRequest>,
+    ) -> Result<Response<GetEpisodeAiringResponse>, Status> {
+        let req = request.into_inner();
+        let anime_id = Uuid::parse_str(&req.anime_id).map_err(|err| {
+            Status::invalid_argument(format!("invalid anime_id UUID {:?}: {err}", req.anime_id))
+        })?;
+        let airing = read_episode_airing(&self.pool, anime_id, req.episode_number)
+            .await
+            .map_err(|err| map_db_error(&err))?;
+
+        Ok(Response::new(GetEpisodeAiringResponse {
+            episode_id: airing.episode_id.map(|id| id.to_string()),
+            aired_at: airing.aired_at.map(to_proto_timestamp),
+            expected_air_at: airing.expected_air_at.map(to_proto_timestamp),
+            has_aired_notification: airing.has_aired_notification,
+            is_on_hiatus: airing.is_on_hiatus,
+            work_refreshed_at: airing.work_refreshed_at.map(to_proto_timestamp),
+            has_broadcast_advanced: airing.has_broadcast_advanced,
+            checked_at: Some(to_proto_timestamp(airing.checked_at)),
         }))
     }
 
@@ -2194,11 +2226,29 @@ mod tests {
         .expect("request a merge");
 
         let upcoming = service
-            .list_upcoming_episodes(Request::new(ListUpcomingEpisodesRequest { window_days: 7 }))
+            .list_upcoming_episodes(Request::new(ListUpcomingEpisodesRequest {
+                window_days: 7,
+                retry_days: 3,
+            }))
             .await
             .expect("list_upcoming_episodes")
             .into_inner();
         assert_eq!(upcoming.episodes.len(), 1);
+
+        let airing = service
+            .get_episode_airing(Request::new(GetEpisodeAiringRequest {
+                anime_id: anime_id.to_string(),
+                episode_number: 2,
+            }))
+            .await
+            .expect("get_episode_airing")
+            .into_inner();
+        assert!(airing.episode_id.is_none());
+        assert!(airing.expected_air_at.is_some());
+        assert!(!airing.has_aired_notification);
+        assert!(!airing.is_on_hiatus);
+        assert!(!airing.has_broadcast_advanced);
+        assert!(airing.checked_at.is_some());
 
         let merges = service
             .list_requested_merges(Request::new(ListRequestedMergesRequest {
@@ -2546,6 +2596,14 @@ mod tests {
             service
                 .list_upcoming_episodes(Request::new(ListUpcomingEpisodesRequest {
                     window_days: 7,
+                    retry_days: 3,
+                }))
+                .await
+                .map(|_| ()),
+            service
+                .get_episode_airing(Request::new(GetEpisodeAiringRequest {
+                    anime_id: entity_id.clone(),
+                    episode_number: 1,
                 }))
                 .await
                 .map(|_| ()),
@@ -2640,7 +2698,7 @@ mod tests {
             .into_iter()
             .map(|rpc_result| rpc_result.map_or_else(|status| status.code(), |()| tonic::Code::Ok))
             .collect();
-        assert_eq!(status_codes, vec![tonic::Code::Internal; 25]);
+        assert_eq!(status_codes, vec![tonic::Code::Internal; 26]);
     }
 
     #[test]

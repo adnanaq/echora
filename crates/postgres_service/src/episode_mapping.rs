@@ -2,15 +2,15 @@
 
 use echora_domain::EntityType as DbEntityType;
 use postgres_db::{
-    EPISODE_HASH_FORMAT, EpisodeCharacterInput, EpisodeListEntry, EpisodeReference,
-    EpisodeStreamingInput, EpisodeTitleInput, PageSource, SaveEpisodeInput,
+    EpisodeCharacterInput, EpisodeListEntry, EpisodeReference, EpisodeStreamingInput,
+    EpisodeTitleInput, PageSource, SaveEpisodeInput,
 };
 use prost::Message as _;
 use sha2::{Digest as _, Sha256};
 use tonic::Status;
 use uuid::Uuid;
 
-use crate::anime_mapping::parse_proto_timestamp;
+use crate::anime_mapping::{format_versioned_hash, parse_proto_timestamp};
 use crate::anime_relations_mapping::{build_page_source_from_url, parse_character_target_from_url};
 use crate::service::postgres_service_proto::v1::SaveEpisodeRequest;
 use crate::service::shared_proto::v1::{
@@ -23,6 +23,9 @@ use crate::service::{
     validate_merge_version,
 };
 use postgres_db::LookupText as _;
+
+/// Current canonical hash format prefix embedded in `episode.merged_record_hash`.
+const EPISODE_HASH_FORMAT: u16 = 1;
 
 /// Maps repeated proto `EpisodeReference` messages into `postgres_db` [`EpisodeReference`]s.
 ///
@@ -228,7 +231,6 @@ pub fn build_save_episode_input(
         streaming: mapped_streaming,
         characters: mapped_characters,
         merged_record_hash,
-        hash_format: EPISODE_HASH_FORMAT,
         merge_version,
         traceparent,
         page_sources,
@@ -308,13 +310,7 @@ pub fn compute_save_episode_hash(episode: &Episode) -> String {
     hasher.update(encoded_bytes.len().to_be_bytes());
     hasher.update(&encoded_bytes);
     let digest = hasher.finalize();
-
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
+    format_versioned_hash(EPISODE_HASH_FORMAT, &digest)
 }
 
 #[cfg(test)]

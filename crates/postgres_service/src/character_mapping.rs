@@ -7,13 +7,15 @@
 
 use echora_domain::EntityType as DbEntityType;
 use postgres_db::{
-    CHARACTER_HASH_FORMAT, CharacterAppearanceInput, CharacterMangaographyInput,
-    SaveCharacterInput, SourceMaterialXrefInput,
+    CharacterAppearanceInput, CharacterMangaographyInput, SaveCharacterInput,
+    SourceMaterialXrefInput,
 };
 use prost::Message as _;
 use sha2::{Digest as _, Sha256};
 use tonic::Status;
 use uuid::Uuid;
+
+use crate::anime_mapping::format_versioned_hash;
 
 use crate::anime_relations_mapping::{
     build_page_source_from_url, build_source_material_xref_from_url, parse_anime_target_from_url,
@@ -22,6 +24,9 @@ use crate::episode_mapping::map_character_role;
 use crate::service::postgres_service_proto::v1::SaveCharacterRequest;
 use crate::service::shared_proto::v1::{Character, Ography};
 use crate::service::{parse_page_sources, validate_body_entity_id, validate_merge_version};
+
+/// Current canonical hash format prefix embedded in `character.merged_record_hash`.
+const CHARACTER_HASH_FORMAT: u16 = 1;
 
 /// Maps a `SaveCharacterRequest` payload into [`SaveCharacterInput`].
 ///
@@ -99,7 +104,6 @@ pub fn build_save_character_input(
         animeography: map_character_animeography(animeography)?,
         mangaography: map_character_mangaography(mangaography)?,
         merged_record_hash,
-        hash_format: CHARACTER_HASH_FORMAT,
         merge_version,
         traceparent,
         page_sources,
@@ -244,13 +248,7 @@ pub fn compute_save_character_hash(character: &Character) -> String {
     hasher.update(encoded_bytes.len().to_be_bytes());
     hasher.update(&encoded_bytes);
     let digest = hasher.finalize();
-
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
+    format_versioned_hash(CHARACTER_HASH_FORMAT, &digest)
 }
 
 #[cfg(test)]
@@ -343,7 +341,7 @@ mod tests {
         assert_eq!(input.character_id, character_id);
         assert_eq!((input.expected_version, input.merge_version), (3, 2));
         assert_eq!(input.favorites, Some(150_000));
-        assert_eq!(input.hash_format, CHARACTER_HASH_FORMAT);
+        assert!(input.merged_record_hash.starts_with("1:"));
         assert_eq!(input.traceparent.as_deref(), Some("00-trace"));
         assert_eq!(
             input.attributes,
@@ -499,7 +497,8 @@ mod tests {
 
         let character_hash = compute_save_character_hash(&character);
 
-        assert_eq!(character_hash.len(), 64);
+        assert!(character_hash.starts_with("1:"));
+        assert_eq!(character_hash.len(), 66);
         assert_eq!(
             character_hash,
             compute_save_character_hash(&reordered_character)

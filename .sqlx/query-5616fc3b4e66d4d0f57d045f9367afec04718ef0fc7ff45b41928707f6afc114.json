@@ -1,0 +1,32 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT episode.id AS entity_id, episode.next_refresh_at\n        FROM episode\n        JOIN anime ON anime.id = episode.anime_id\n        WHERE episode.deleted_at IS NULL\n          AND anime.deleted_at IS NULL\n          AND (\n                (coalesce(episode.next_refresh_at, '-infinity'::timestamptz) < $1\n                 AND anime.status IN ('ONGOING', 'UPCOMING')\n                 AND (episode.aired_at IS NULL OR episode.aired_at <= $1))\n             OR (coalesce(episode.merge_version, 0) < $5\n                 AND coalesce(episode.refreshed_at, '-infinity'::timestamptz) < $1\n                 AND (episode.refresh_failures = 0\n                      OR coalesce(episode.next_refresh_at, '-infinity'::timestamptz) < $1))\n          )\n          AND (coalesce(episode.next_refresh_at, '-infinity'::timestamptz), episode.id)\n              > (coalesce($2, '-infinity'::timestamptz), coalesce($3, '00000000-0000-0000-0000-000000000000'::uuid))\n        ORDER BY coalesce(episode.next_refresh_at, '-infinity'::timestamptz), episode.id\n        LIMIT $4\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "entity_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "next_refresh_at",
+        "type_info": "Timestamptz"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Timestamptz",
+        "Timestamptz",
+        "Uuid",
+        "Int8",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "5616fc3b4e66d4d0f57d045f9367afec04718ef0fc7ff45b41928707f6afc114"
+}

@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE episode\n        SET deleted_at = NULL,\n            version = version + 1,\n            merged_at = NULL,\n            merged_record_hash = NULL,\n            merge_version = NULL,\n            merge_requested_at = now(),\n            next_refresh_at = NULL,\n            updated_at = now()\n        WHERE id = ANY($1)\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fae17b91eca460bfce272e1f582b20bbd42b986b9e91aa7179e5641818fe44a1"
+}

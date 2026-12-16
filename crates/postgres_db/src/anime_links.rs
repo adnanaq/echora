@@ -24,7 +24,8 @@ use crate::anime_relations::{
     lock_anime_pages_exclusive, read_graph_neighbor_anime_ids, read_relating_anime_for_pages,
 };
 use crate::character::notify_characters_naming_anime_pages;
-use crate::episode::{release_lost_source_episodes, soft_delete_episodes};
+use crate::episode::soft_delete_episodes;
+use crate::episode_sync::release_lost_source_episodes;
 use crate::graph_projection::recompute_anime_pair_graph_edges;
 use crate::outbox::insert_catalogue_outbox_event;
 use crate::{Error, begin_read_snapshot, read_transaction_time};
