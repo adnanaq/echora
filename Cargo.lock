@@ -3508,6 +3508,7 @@ dependencies = [
  "temporalio-workflow",
  "tokio",
  "tracing",
+ "url",
  "uuid",
 ]
 
@@ -4335,15 +4336,19 @@ name = "update_service"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-nats",
+ "chrono",
  "common",
  "echora_domain",
  "echora_protos",
+ "event_bus",
  "futures",
  "mimalloc",
  "object_store",
  "opentelemetry 0.30.0",
  "prost 0.14.6",
  "prost-types",
+ "serde_json",
  "temporal_workflows",
  "temporalio-client",
  "temporalio-common",

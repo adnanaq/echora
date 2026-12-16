@@ -15,6 +15,9 @@ mod definitions {
     use tracing::{Level, event};
     use uuid::Uuid;
 
+    use crate::episode_tracking_types::{
+        EpisodeTrackingSettings, GetEpisodeAiringInput, GetEpisodeAiringOutput, TrackEpisodeInput,
+    };
     use crate::ports::{MergeAttemptOutcome, PortError, UpdateServicePorts};
     use crate::refresh_types::{
         LoadRefreshStateInput, LoadRefreshStateOutput, MergeEntityOutput, RecordRefreshInput,
@@ -50,6 +53,7 @@ mod definitions {
         ports: UpdateServicePorts,
         settings: RefreshSettings,
         bulk_settings: BulkRefreshSettings,
+        episode_tracking_settings: EpisodeTrackingSettings,
         heartbeat_interval: Duration,
     }
 
@@ -58,11 +62,13 @@ mod definitions {
             ports: UpdateServicePorts,
             settings: RefreshSettings,
             bulk_settings: BulkRefreshSettings,
+            episode_tracking_settings: EpisodeTrackingSettings,
         ) -> Self {
             Self {
                 ports,
                 settings,
                 bulk_settings,
+                episode_tracking_settings,
                 heartbeat_interval: REFRESH_PAGE_HEARTBEAT_INTERVAL,
             }
         }
@@ -82,6 +88,7 @@ mod definitions {
                 ports,
                 RefreshSettings::default(),
                 BulkRefreshSettings::default(),
+                EpisodeTrackingSettings::default(),
             )
         }
 
@@ -91,9 +98,15 @@ mod definitions {
             ports: UpdateServicePorts,
             settings: RefreshSettings,
             bulk_settings: BulkRefreshSettings,
+            episode_tracking_settings: EpisodeTrackingSettings,
         ) -> Self {
             Self {
-                deps: ActivityDependencies::new(ports, settings, bulk_settings),
+                deps: ActivityDependencies::new(
+                    ports,
+                    settings,
+                    bulk_settings,
+                    episode_tracking_settings,
+                ),
             }
         }
 
@@ -121,6 +134,7 @@ mod definitions {
                     ports,
                     RefreshSettings::default(),
                     BulkRefreshSettings::default(),
+                    EpisodeTrackingSettings::default(),
                 ),
             }
         }
@@ -616,6 +630,101 @@ mod definitions {
                 || seed_load_steps::start_seed_load_refreshes(&self.deps.ports, input),
             )
             .await
+        }
+
+        /// Lists upcoming episodes and starts one `TrackEpisodeWorkflow` per episode, returning
+        /// only the count so episode lists never enter `TrackEpisodesWorkflow`'s history.
+        ///
+        /// # Errors
+        ///
+        /// Returns [`ActivityError::Cancelled`] on cancellation, or an [`ActivityError`] when
+        /// listing upcoming episodes or starting trackers fails.
+        #[activity]
+        pub async fn start_upcoming_episode_trackers(
+            self: Arc<Self>,
+            ctx: ActivityContext,
+        ) -> Result<usize, ActivityError> {
+            let window_days = self.deps.episode_tracking_settings.get_window_days();
+            let retry_days = self.deps.episode_tracking_settings.get_retry_days();
+            run_with_heartbeats(
+                &ctx,
+                self.deps.heartbeat_interval,
+                || format!("track-episodes:{window_days}:{retry_days}"),
+                || async {
+                    let upcoming = self
+                        .deps
+                        .ports
+                        .catalogue()
+                        .list_upcoming_episodes(window_days, retry_days)
+                        .await?;
+                    let episode_tracking_starts: Vec<TrackEpisodeInput> = upcoming
+                        .into_iter()
+                        .map(|episode| TrackEpisodeInput {
+                            anime_id: episode.anime_id,
+                            episode_id: episode.episode_id,
+                            episode_number: episode.episode_number,
+                            expected_air_at: episode.expected_air_at,
+                        })
+                        .collect();
+                    start_refreshes(
+                        &self.deps,
+                        StartEntityWorkflowsInput {
+                            episode_tracking_starts,
+                            trigger: RefreshTrigger::Episode,
+                            ..StartEntityWorkflowsInput::default()
+                        },
+                    )
+                    .await
+                },
+            )
+            .await
+        }
+
+        /// Reads one episode's current airing state along with active worker tracking settings.
+        ///
+        /// Returns `Ok(None)` when the owning work is deleted or unmerged (`NOT_FOUND`).
+        ///
+        /// # Errors
+        ///
+        /// Returns a non-retryable [`ActivityError`] on invalid arguments or malformed responses,
+        /// or a retryable [`ActivityError`] on transient `PostgresService` failures.
+        #[activity]
+        pub async fn get_episode_airing(
+            self: Arc<Self>,
+            _ctx: ActivityContext,
+            input: GetEpisodeAiringInput,
+        ) -> Result<Option<GetEpisodeAiringOutput>, ActivityError> {
+            let airing = self
+                .deps
+                .ports
+                .catalogue()
+                .get_episode_airing(input.anime_id, input.episode_number)
+                .await
+                .map_err(PortError::into_activity_error)?;
+            Ok(airing.map(|airing| GetEpisodeAiringOutput {
+                airing,
+                settings: self.deps.episode_tracking_settings.clone(),
+            }))
+        }
+
+        /// Marks an episode as aired and emits `notification.episode.aired` once.
+        ///
+        /// # Errors
+        ///
+        /// Returns a non-retryable [`ActivityError`] when the episode is missing or invalid, or
+        /// a retryable [`ActivityError`] on transient `PostgresService` failures.
+        #[activity]
+        pub async fn mark_episode_aired(
+            self: Arc<Self>,
+            _ctx: ActivityContext,
+            episode_id: Uuid,
+        ) -> Result<bool, ActivityError> {
+            self.deps
+                .ports
+                .catalogue()
+                .mark_episode_aired(episode_id)
+                .await
+                .map_err(PortError::into_activity_error)
         }
     }
 

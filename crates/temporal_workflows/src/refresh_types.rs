@@ -16,6 +16,8 @@ use temporalio_common::data_converters::{
 use temporalio_common::{HasWorkflowDefinition, WorkflowDefinition};
 use uuid::Uuid;
 
+use crate::episode_tracking_types::TrackEpisodeInput;
+
 /// Seconds in one minute, used to convert wait-minute settings into seconds.
 pub const SECONDS_PER_MINUTE: u64 = 60;
 
@@ -943,11 +945,11 @@ pub struct MergeEntityOutput {
     pub has_changed_synopses: bool,
 }
 
-/// Known character notified via `fetch_requested` when discovered on a work.
+/// Entity notified via `fetch_requested` update-with-start (work, episode, or character).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
-pub struct CharacterFetchTarget {
-    /// Target known character UUID.
-    pub character_id: Uuid,
+pub struct EntityFetchTarget {
+    /// Target entity type and UUID.
+    pub target: RefreshTarget,
     /// Fetch request delivered atomically with `USE_EXISTING` update-with-start.
     pub fetch: FetchRequestedUpdate,
 }
@@ -989,9 +991,12 @@ pub struct StartEntityWorkflowsInput {
     /// refresh without the merge.
     #[serde(default)]
     pub merge_requests: Vec<RefreshTarget>,
-    /// Known characters listed on a work that need a `fetch_requested` update-with-start.
+    /// Entities that need a `fetch_requested` update-with-start (work, episode, or character).
     #[serde(default)]
-    pub character_fetch_requests: Vec<CharacterFetchTarget>,
+    pub fetch_requests: Vec<EntityFetchTarget>,
+    /// Per-episode airing tracker workflows started on `episode-tracking` with `USE_EXISTING`.
+    #[serde(default)]
+    pub episode_tracking_starts: Vec<TrackEpisodeInput>,
     /// Work UUID whose `WriteSynopsisWorkflow` should be started, if provider synopses changed.
     #[serde(default)]
     pub synopsis_anime_id: Option<Uuid>,
@@ -1024,7 +1029,8 @@ impl StartEntityWorkflowsInput {
     pub fn target_count(&self) -> usize {
         self.refresh_starts.len()
             + self.merge_requests.len()
-            + self.character_fetch_requests.len()
+            + self.fetch_requests.len()
+            + self.episode_tracking_starts.len()
             + usize::from(self.synopsis_anime_id.is_some())
     }
 }
