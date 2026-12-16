@@ -20,10 +20,11 @@ use echora_protos::enrichment_service_proto::v1::enrichment_service_server::{
     EnrichmentService, EnrichmentServiceServer,
 };
 use echora_protos::enrichment_service_proto::v1::{
-    FetchPageRequest, FetchPageResponse, GetSeedCleaningStatusRequest, HealthRequest,
-    HealthResponse, MergeAnimeRequest, MergeAnimeResponse, MergeCharacterRequest,
-    MergeCharacterResponse, MergeEpisodeRequest, MergeEpisodeResponse, RunPipelineRequest,
-    RunPipelineResponse, StartSeedCleaningRequest,
+    FetchPageRequest, FetchPageResponse, GetSeedCleaningStatusRequest,
+    GetSeedCleaningStatusResponse, HealthRequest, HealthResponse, MergeAnimeRequest,
+    MergeAnimeResponse, MergeCharacterRequest, MergeCharacterResponse, MergeEpisodeRequest,
+    MergeEpisodeResponse, RunPipelineRequest, RunPipelineResponse, StartSeedCleaningRequest,
+    StartSeedCleaningResponse,
 };
 use echora_protos::postgres_service_proto::v1::postgres_service_server::{
     PostgresService, PostgresServiceServer,
@@ -45,7 +46,7 @@ use echora_protos::postgres_service_proto::v1::{
     SaveEpisodeRequest, SaveEpisodeResponse, StorePageRequest, StorePageResponse,
 };
 use echora_protos::shared_proto::v1::{
-    EntityType as ProtoEntityType, PageKey, PageResponse, PageSource, RunState, StoredPage,
+    EntityType as ProtoEntityType, PageKey, PageResponse, PageSource, StoredPage,
 };
 use temporal_workflows::{
     RefreshAnimeOutcome, RefreshAnimeWorkflow, RefreshEntityInput, RefreshOutcome, RefreshTrigger,
@@ -693,14 +694,14 @@ impl EnrichmentService for ConfigurableCatalogueMock {
     async fn start_seed_cleaning(
         &self,
         _request: Request<StartSeedCleaningRequest>,
-    ) -> Result<Response<RunState>, Status> {
+    ) -> Result<Response<StartSeedCleaningResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
 
     async fn get_seed_cleaning_status(
         &self,
         _request: Request<GetSeedCleaningStatusRequest>,
-    ) -> Result<Response<RunState>, Status> {
+    ) -> Result<Response<GetSeedCleaningStatusResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
 }

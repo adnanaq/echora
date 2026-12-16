@@ -3,7 +3,6 @@
 import grpc
 import warnings
 
-from shared_proto.v1 import review_cases_pb2 as shared__proto_dot_v1_dot_review__cases__pb2
 from enrichment_proto.v1 import enrichment_service_pb2 as v1_dot_enrichment__service__pb2
 
 GRPC_GENERATED_VERSION = '1.84.0'
@@ -69,12 +68,12 @@ class EnrichmentServiceStub:
         self.StartSeedCleaning = channel.unary_unary(
                 '/enrichment_service.v1.EnrichmentService/StartSeedCleaning',
                 request_serializer=v1_dot_enrichment__service__pb2.StartSeedCleaningRequest.SerializeToString,
-                response_deserializer=shared__proto_dot_v1_dot_review__cases__pb2.RunState.FromString,
+                response_deserializer=v1_dot_enrichment__service__pb2.StartSeedCleaningResponse.FromString,
                 _registered_method=True)
         self.GetSeedCleaningStatus = channel.unary_unary(
                 '/enrichment_service.v1.EnrichmentService/GetSeedCleaningStatus',
                 request_serializer=v1_dot_enrichment__service__pb2.GetSeedCleaningStatusRequest.SerializeToString,
-                response_deserializer=shared__proto_dot_v1_dot_review__cases__pb2.RunState.FromString,
+                response_deserializer=v1_dot_enrichment__service__pb2.GetSeedCleaningStatusResponse.FromString,
                 _registered_method=True)
 
 
@@ -174,12 +173,12 @@ def add_EnrichmentServiceServicer_to_server(servicer, server):
             'StartSeedCleaning': grpc.unary_unary_rpc_method_handler(
                     servicer.StartSeedCleaning,
                     request_deserializer=v1_dot_enrichment__service__pb2.StartSeedCleaningRequest.FromString,
-                    response_serializer=shared__proto_dot_v1_dot_review__cases__pb2.RunState.SerializeToString,
+                    response_serializer=v1_dot_enrichment__service__pb2.StartSeedCleaningResponse.SerializeToString,
             ),
             'GetSeedCleaningStatus': grpc.unary_unary_rpc_method_handler(
                     servicer.GetSeedCleaningStatus,
                     request_deserializer=v1_dot_enrichment__service__pb2.GetSeedCleaningStatusRequest.FromString,
-                    response_serializer=shared__proto_dot_v1_dot_review__cases__pb2.RunState.SerializeToString,
+                    response_serializer=v1_dot_enrichment__service__pb2.GetSeedCleaningStatusResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -371,7 +370,7 @@ class EnrichmentService:
             target,
             '/enrichment_service.v1.EnrichmentService/StartSeedCleaning',
             v1_dot_enrichment__service__pb2.StartSeedCleaningRequest.SerializeToString,
-            shared__proto_dot_v1_dot_review__cases__pb2.RunState.FromString,
+            v1_dot_enrichment__service__pb2.StartSeedCleaningResponse.FromString,
             options,
             channel_credentials,
             insecure,
@@ -398,7 +397,7 @@ class EnrichmentService:
             target,
             '/enrichment_service.v1.EnrichmentService/GetSeedCleaningStatus',
             v1_dot_enrichment__service__pb2.GetSeedCleaningStatusRequest.SerializeToString,
-            shared__proto_dot_v1_dot_review__cases__pb2.RunState.FromString,
+            v1_dot_enrichment__service__pb2.GetSeedCleaningStatusResponse.FromString,
             options,
             channel_credentials,
             insecure,

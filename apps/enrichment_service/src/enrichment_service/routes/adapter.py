@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import grpc
 from enrichment_proto.v1 import enrichment_service_pb2, enrichment_service_pb2_grpc
-from shared_proto.v1 import review_cases_pb2
 
 from ..runtime import EnrichmentRuntime
 from . import (
@@ -113,7 +112,7 @@ class EnrichmentRoutes(enrichment_service_pb2_grpc.EnrichmentServiceServicer):
         self,
         request: enrichment_service_pb2.StartSeedCleaningRequest,
         context: grpc.aio.ServicerContext,
-    ) -> review_cases_pb2.RunState:
+    ) -> enrichment_service_pb2.StartSeedCleaningResponse:
         """Handle StartSeedCleaning RPC by delegating to seed_cleaning route logic.
 
         Args:
@@ -121,7 +120,7 @@ class EnrichmentRoutes(enrichment_service_pb2_grpc.EnrichmentServiceServicer):
             context: Active gRPC servicer context.
 
         Returns:
-            Current ``RunState`` marked as running.
+            ``StartSeedCleaningResponse`` wrapping the current ``RunState``.
         """
         return await seed_cleaning.start_seed_cleaning(self.runtime, request, context)
 
@@ -129,7 +128,7 @@ class EnrichmentRoutes(enrichment_service_pb2_grpc.EnrichmentServiceServicer):
         self,
         request: enrichment_service_pb2.GetSeedCleaningStatusRequest,
         context: grpc.aio.ServicerContext,
-    ) -> review_cases_pb2.RunState:
+    ) -> enrichment_service_pb2.GetSeedCleaningStatusResponse:
         """Handle GetSeedCleaningStatus RPC by delegating to seed_cleaning route logic.
 
         Args:
@@ -137,7 +136,7 @@ class EnrichmentRoutes(enrichment_service_pb2_grpc.EnrichmentServiceServicer):
             context: Active gRPC servicer context.
 
         Returns:
-            Current ``RunState`` protobuf message.
+            ``GetSeedCleaningStatusResponse`` wrapping the current ``RunState``.
         """
         return await seed_cleaning.get_seed_cleaning_status(
             self.runtime, request, context

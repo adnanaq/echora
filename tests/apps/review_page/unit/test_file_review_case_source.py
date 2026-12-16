@@ -487,6 +487,44 @@ def test_grpc_seed_cleaning_run_client_degrades_gracefully_when_unreachable(
     assert open_channel.call_count == 1
 
 
+def test_grpc_seed_cleaning_run_client_unwraps_run_state_responses(
+    tmp_path: Path,
+) -> None:
+    from enrichment_proto.v1 import enrichment_service_pb2, enrichment_service_pb2_grpc
+    from shared_proto.v1 import review_cases_pb2
+
+    channel = create_autospec(grpc.Channel, instance=True)
+    stub = enrichment_service_pb2_grpc.EnrichmentServiceStub(channel)
+    with (
+        patch.object(grpc, "insecure_channel", return_value=channel, autospec=True),
+        patch(
+            "review_page.enrichment_run_client.enrichment_service_pb2_grpc.EnrichmentServiceStub",
+            return_value=stub,
+            autospec=True,
+        ),
+        patch.object(
+            stub,
+            "StartSeedCleaning",
+            return_value=enrichment_service_pb2.StartSeedCleaningResponse(
+                run_state=review_cases_pb2.RunState(is_running=True)
+            ),
+        ),
+        patch.object(
+            stub,
+            "GetSeedCleaningStatus",
+            return_value=enrichment_service_pb2.GetSeedCleaningStatusResponse(
+                run_state=review_cases_pb2.RunState(is_running=False, last_exit_code=0)
+            ),
+        ),
+    ):
+        client = GrpcSeedCleaningRunClient("127.0.0.1:8002", timeout_seconds=1.5)
+        started = client.start_run(tmp_path / "seed.json", tmp_path)
+        status = client.get_run_state(tmp_path)
+
+    assert started.is_running is True
+    assert (status.is_running, status.last_exit_code) == (False, 0)
+
+
 def test_grpc_seed_cleaning_run_client_close_channel_closes_underlying_channel() -> (
     None
 ):

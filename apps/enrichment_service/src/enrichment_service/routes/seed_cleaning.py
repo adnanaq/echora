@@ -6,7 +6,6 @@ from pathlib import Path
 
 import grpc
 from enrichment_proto.v1 import enrichment_service_pb2
-from shared_proto.v1 import review_cases_pb2
 
 from ..runtime import EnrichmentRuntime
 
@@ -15,7 +14,7 @@ async def start_seed_cleaning(
     runtime: EnrichmentRuntime,
     request: enrichment_service_pb2.StartSeedCleaningRequest,
     context: grpc.aio.ServicerContext,
-) -> review_cases_pb2.RunState:
+) -> enrichment_service_pb2.StartSeedCleaningResponse:
     """Start a background seed-cleaning run when none is active.
 
     Args:
@@ -24,7 +23,7 @@ async def start_seed_cleaning(
         context: Active gRPC servicer context for status reporting.
 
     Returns:
-        Current ``RunState`` marked as running.
+        ``StartSeedCleaningResponse`` wrapping the current ``RunState``.
     """
     if not request.seed_file:
         await context.abort(
@@ -46,19 +45,20 @@ async def start_seed_cleaning(
             grpc.StatusCode.FAILED_PRECONDITION,
             "seed_cleaning_runner is not configured",
         )
-    return runtime.seed_cleaning_runner.start_run(
+    run_state = runtime.seed_cleaning_runner.start_run(
         seed_file=Path(request.seed_file),
         data_dir=Path(request.data_dir),
         no_fetch=request.no_fetch,
         refetch_stored=request.refetch_stored,
     )
+    return enrichment_service_pb2.StartSeedCleaningResponse(run_state=run_state)
 
 
 async def get_seed_cleaning_status(
     runtime: EnrichmentRuntime,
     request: enrichment_service_pb2.GetSeedCleaningStatusRequest,
     context: grpc.aio.ServicerContext,
-) -> review_cases_pb2.RunState:
+) -> enrichment_service_pb2.GetSeedCleaningStatusResponse:
     """Report whether a seed-cleaning run is active and its last exit code.
 
     Args:
@@ -67,7 +67,7 @@ async def get_seed_cleaning_status(
         context: Active gRPC servicer context for status reporting.
 
     Returns:
-        Current ``RunState`` protobuf message.
+        ``GetSeedCleaningStatusResponse`` wrapping the current ``RunState``.
     """
     if not request.data_dir:
         await context.abort(
@@ -79,4 +79,5 @@ async def get_seed_cleaning_status(
             grpc.StatusCode.FAILED_PRECONDITION,
             "seed_cleaning_runner is not configured",
         )
-    return runtime.seed_cleaning_runner.read_run_state(Path(request.data_dir))
+    run_state = runtime.seed_cleaning_runner.read_run_state(Path(request.data_dir))
+    return enrichment_service_pb2.GetSeedCleaningStatusResponse(run_state=run_state)
