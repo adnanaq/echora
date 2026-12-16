@@ -12,9 +12,8 @@ use std::collections::BTreeMap;
 
 use echora_domain::{EntityType, PageKey, Provider};
 use postgres_db::{
-    ANIME_HASH_FORMAT, AnimeDetailsInput, AnimeRelationsAndGraphInput, AnimeScheduleAndStatsInput,
-    EPISODE_HASH_FORMAT, EpisodeReference, PageSource, SaveAnimeInput, SaveCharacterInput,
-    SaveEpisodeInput,
+    AnimeDetailsInput, AnimeRelationsAndGraphInput, AnimeScheduleAndStatsInput, EpisodeReference,
+    PageSource, SaveAnimeInput, SaveCharacterInput, SaveEpisodeInput,
 };
 use sqlx::PgPool;
 use url::Url;
@@ -118,8 +117,7 @@ pub fn build_episode_save(episode_id: Uuid, episode_number: i32, title: &str) ->
         images: Vec::new(),
         streaming: Vec::new(),
         characters: Vec::new(),
-        merged_record_hash: format!("{title}-v1"),
-        hash_format: EPISODE_HASH_FORMAT,
+        merged_record_hash: format!("1:{title}-v1"),
         merge_version: 1,
         traceparent: None,
         page_sources: Vec::new(),
@@ -142,8 +140,7 @@ pub fn build_character_save(character_id: Uuid, name: &str) -> SaveCharacterInpu
         spoiler_attributes: BTreeMap::new(),
         animeography: Vec::new(),
         mangaography: Vec::new(),
-        merged_record_hash: format!("{name}-v1"),
-        hash_format: 1,
+        merged_record_hash: format!("1:{name}-v1"),
         merge_version: 1,
         traceparent: None,
         page_sources: Vec::new(),
@@ -180,7 +177,6 @@ pub fn build_anime_save(
         score_mean: None,
         score_median: None,
         merged_record_hash: merged_record_hash.to_owned(),
-        hash_format: ANIME_HASH_FORMAT,
         merge_version: 1,
         traceparent: None,
         page_sources: Vec::new(),

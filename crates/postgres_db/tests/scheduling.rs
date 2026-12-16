@@ -9,12 +9,12 @@ mod support;
 
 use chrono::{Duration, Utc};
 use echora_domain::{
-    EntityType, MAX_ON_DEMAND_REFRESH_AGE_YEARS, MAX_PAGE_SIZE, PageKey, Provider,
+    EntityType, MAX_ON_DEMAND_REFRESH_AGE_YEARS, MAX_PAGE_SIZE, MAX_WINDOW_DAYS, PageKey, Provider,
 };
 use postgres_db::{
-    DueCursor, DueEntitiesQuery, MAX_WINDOW_DAYS, RefreshOutcome, list_due_entities,
-    list_due_pages, list_entity_versions, list_requested_merges, list_upcoming_episodes,
-    load_refresh_state, record_refresh, save_anime,
+    DueCursor, DueEntitiesQuery, RefreshOutcome, list_due_entities, list_due_pages,
+    list_entity_versions, list_requested_merges, list_upcoming_episodes, load_refresh_state,
+    read_episode_airing, record_refresh, save_anime,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -509,8 +509,11 @@ async fn list_due_entities_covers_paging_age_status_and_merge_version(pool: PgPo
     )
     .await
     .expect("list_due_characters");
-    assert_eq!(due_chars.len(), 1);
-    assert_eq!(due_chars[0].entity_id, char_ongoing);
+    let mut due_char_ids: Vec<Uuid> = due_chars.iter().map(|c| c.entity_id).collect();
+    due_char_ids.sort();
+    let mut expected_ongoing_chars = vec![char_ongoing, char_old_ongoing_and_finished_recent];
+    expected_ongoing_chars.sort();
+    assert_eq!(due_char_ids, expected_ongoing_chars);
     sqlx::query("UPDATE character SET merge_version = 1 WHERE id = $1")
         .bind(char_finished_only)
         .execute(&pool)
@@ -534,7 +537,11 @@ async fn list_due_entities_covers_paging_age_status_and_merge_version(pool: PgPo
         .map(|due_character| due_character.entity_id)
         .collect();
     due_character_ids.sort();
-    let mut expected_character_ids = vec![char_ongoing, char_finished_only];
+    let mut expected_character_ids = vec![
+        char_ongoing,
+        char_finished_only,
+        char_old_ongoing_and_finished_recent,
+    ];
     expected_character_ids.sort();
     assert_eq!(due_character_ids, expected_character_ids);
 
@@ -589,15 +596,29 @@ async fn list_due_entities_covers_paging_age_status_and_merge_version(pool: PgPo
             .is_invalid_argument()
         );
     }
-    for window_days in [MAX_WINDOW_DAYS + 1, i32::MAX] {
+    for window_days in [i32::from(MAX_WINDOW_DAYS) + 1, i32::MAX] {
         assert!(
-            list_upcoming_episodes(&pool, window_days)
+            list_upcoming_episodes(&pool, window_days, 3)
                 .await
                 .expect_err("window_days above bound")
                 .is_invalid_argument()
         );
+        assert!(
+            list_upcoming_episodes(&pool, 7, window_days)
+                .await
+                .expect_err("retry_days above bound")
+                .is_invalid_argument()
+        );
     }
-    assert!(list_upcoming_episodes(&pool, MAX_WINDOW_DAYS).await.is_ok());
+    assert!(
+        list_upcoming_episodes(
+            &pool,
+            i32::from(MAX_WINDOW_DAYS),
+            i32::from(MAX_WINDOW_DAYS),
+        )
+        .await
+        .is_ok()
+    );
     for entity_type in EntityType::ALL {
         assert!(
             list_due_entities(
@@ -751,7 +772,7 @@ async fn list_upcoming_requested_versions_and_due_pages_cover_all_rules(pool: Pg
         .execute(&pool)
         .await
         .expect("insert broadcast");
-    let upcoming = list_upcoming_episodes(&pool, 7)
+    let upcoming = list_upcoming_episodes(&pool, 7, 1)
         .await
         .expect("list_upcoming_episodes");
     assert_eq!(upcoming.len(), 2);
@@ -831,9 +852,15 @@ async fn list_upcoming_requested_versions_and_due_pages_cover_all_rules(pool: Pg
 
     // Validation checks
     assert!(
-        list_upcoming_episodes(&pool, -1)
+        list_upcoming_episodes(&pool, -1, 3)
             .await
             .expect_err("neg window")
+            .is_invalid_argument()
+    );
+    assert!(
+        list_upcoming_episodes(&pool, 7, -1)
+            .await
+            .expect_err("neg retry_days")
             .is_invalid_argument()
     );
     assert!(
@@ -1183,7 +1210,7 @@ async fn list_upcoming_episodes_broadcast_branch_follows_merged_air_dates(pool: 
     insert_test_broadcast(&pool, finished_work, 2, in_two_days).await;
     insert_test_broadcast(&pool, late_work, 3, now + Duration::days(9)).await;
 
-    let upcoming: Vec<(Uuid, Option<Uuid>, i32)> = list_upcoming_episodes(&pool, 7)
+    let upcoming: Vec<(Uuid, Option<Uuid>, i32)> = list_upcoming_episodes(&pool, 7, 1)
         .await
         .expect("list upcoming episodes")
         .into_iter()
@@ -1276,8 +1303,8 @@ async fn record_refresh_every_outcome_updates_each_entity_type(pool: PgPool) {
             )
             .await
             .expect("record refresh");
-            let refresh_state: (i32, bool, bool) = sqlx::query_as(&format!(
-                "SELECT refresh_failures, refreshed_at IS NOT NULL, refresh_failed_at IS NOT NULL
+            let refresh_state: (i32, bool) = sqlx::query_as(&format!(
+                "SELECT refresh_failures, refreshed_at IS NOT NULL
                  FROM {table} WHERE id = $1"
             ))
             .bind(entity_id)
@@ -1288,12 +1315,7 @@ async fn record_refresh_every_outcome_updates_each_entity_type(pool: PgPool) {
         }
         assert_eq!(
             recorded_states,
-            vec![
-                (1, false, true),
-                (0, true, true),
-                (1, true, true),
-                (0, true, true)
-            ],
+            vec![(1, true), (0, true), (1, true), (0, true)],
             "{table}"
         );
         for outcome in [
@@ -1343,13 +1365,8 @@ async fn link_anime_page(
         .expect("link the work page");
 }
 
-/// `merge_version`, `refreshed_at`, `refresh_failed_at` and `refresh_failures` of one entity.
-type RefreshHistory = (
-    Option<i32>,
-    Option<chrono::DateTime<Utc>>,
-    Option<chrono::DateTime<Utc>>,
-    i32,
-);
+/// `merge_version`, `refreshed_at` and `refresh_failures` of one entity.
+type RefreshHistory = (Option<i32>, Option<chrono::DateTime<Utc>>, i32);
 
 async fn set_refresh_history(
     pool: &PgPool,
@@ -1358,17 +1375,16 @@ async fn set_refresh_history(
     refresh_history: RefreshHistory,
     next_refresh_at: chrono::DateTime<Utc>,
 ) {
-    let (merge_version, refreshed_at, refresh_failed_at, refresh_failures) = refresh_history;
+    let (merge_version, refreshed_at, refresh_failures) = refresh_history;
     sqlx::query(&format!(
         "UPDATE {table}
-         SET merge_version = $2, refreshed_at = $3, refresh_failed_at = $4,
-             refresh_failures = $5, next_refresh_at = $6
+         SET merge_version = $2, refreshed_at = $3,
+             refresh_failures = $4, next_refresh_at = $5
          WHERE id = $1"
     ))
     .bind(entity_id)
     .bind(merge_version)
     .bind(refreshed_at)
-    .bind(refresh_failed_at)
     .bind(refresh_failures)
     .bind(next_refresh_at)
     .execute(pool)
@@ -1437,31 +1453,19 @@ async fn list_due_entities_old_merge_version_due_once_per_sweep_with_something_t
     link_anime_page(&pool, past_failure_backoff, "5", true, false).await;
     link_anime_page(&pool, refreshed_without_stored_page, "6", false, false).await;
     for (anime_id, refresh_history, next_refresh_at) in [
-        (never_refreshed, (None, None, None, 0), next_week),
+        (never_refreshed, (None, None, 0), next_week),
         (
             refreshed_without_stored_page,
-            (None, yesterday, None, 0),
+            (None, yesterday, 0),
             next_week,
         ),
-        (
-            refreshed_with_page,
-            (Some(1), yesterday, None, 0),
-            next_week,
-        ),
-        (
-            refreshed_with_dead_page,
-            (Some(1), yesterday, None, 0),
-            next_week,
-        ),
-        (
-            refreshed_this_sweep,
-            (Some(1), yesterday, after_cutoff, 1),
-            next_week,
-        ),
-        (in_failure_backoff, (Some(1), None, yesterday, 2), next_week),
+        (refreshed_with_page, (Some(1), yesterday, 0), next_week),
+        (refreshed_with_dead_page, (Some(1), yesterday, 0), next_week),
+        (refreshed_this_sweep, (Some(1), after_cutoff, 1), next_week),
+        (in_failure_backoff, (Some(1), yesterday, 2), next_week),
         (
             past_failure_backoff,
-            (Some(1), None, yesterday, 2),
+            (Some(1), yesterday, 2),
             cutoff - Duration::hours(1),
         ),
     ] {
@@ -1484,7 +1488,7 @@ async fn list_due_entities_old_merge_version_due_once_per_sweep_with_something_t
         &pool,
         "episode",
         refreshed_episode,
-        (Some(1), yesterday, None, 0),
+        (Some(1), yesterday, 0),
         next_week,
     )
     .await;
@@ -1492,7 +1496,7 @@ async fn list_due_entities_old_merge_version_due_once_per_sweep_with_something_t
         &pool,
         "episode",
         refreshed_this_sweep_episode,
-        (Some(1), after_cutoff, None, 0),
+        (Some(1), after_cutoff, 0),
         next_week,
     )
     .await;
@@ -1513,7 +1517,7 @@ async fn list_due_entities_old_merge_version_due_once_per_sweep_with_something_t
             &pool,
             "character",
             character_id,
-            (Some(1), yesterday, None, 0),
+            (Some(1), yesterday, 0),
             next_week,
         )
         .await;
@@ -1706,5 +1710,342 @@ async fn list_requested_merges_waits_only_when_last_refresh_saw_every_open_reque
             .await
             .expect("list one requested merge"),
         vec![never_refreshed]
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn list_upcoming_episodes_honors_retry_days_and_skips_notified_broadcast(pool: PgPool) {
+    let now = read_transaction_now(&pool).await;
+    let ongoing_old_work = insert_unmerged_anime(&pool).await;
+    merge_test_anime(&pool, ongoing_old_work, "ONGOING").await;
+    sqlx::query("UPDATE anime SET year = 1990 WHERE id = $1")
+        .bind(ongoing_old_work)
+        .execute(&pool)
+        .await
+        .expect("set multi-decade premiere year");
+
+    let two_days_ago_ep = insert_test_episode(
+        &pool,
+        ongoing_old_work,
+        1,
+        Some(now - Duration::days(2)),
+        true,
+    )
+    .await;
+    insert_test_episode(
+        &pool,
+        ongoing_old_work,
+        2,
+        Some(now - Duration::days(4)),
+        true,
+    )
+    .await;
+    let future_ep = insert_test_episode(
+        &pool,
+        ongoing_old_work,
+        3,
+        Some(now + Duration::days(2)),
+        true,
+    )
+    .await;
+
+    // Merged episode with aired_at IS NULL but aired_notified_at IS NOT NULL must suppress the
+    // broadcast fallback for that episode number.
+    let notified_undated_work = insert_unmerged_anime(&pool).await;
+    merge_test_anime(&pool, notified_undated_work, "ONGOING").await;
+    let notified_ep = insert_test_episode(&pool, notified_undated_work, 5, None, true).await;
+    sqlx::query("UPDATE episode SET aired_notified_at = now() WHERE id = $1")
+        .bind(notified_ep)
+        .execute(&pool)
+        .await
+        .expect("mark notified");
+    insert_test_broadcast(&pool, notified_undated_work, 5, now + Duration::hours(12)).await;
+
+    let with_three_retry_days: Vec<(Uuid, Option<Uuid>, i32)> = list_upcoming_episodes(&pool, 7, 3)
+        .await
+        .expect("list upcoming with retry_days=3")
+        .into_iter()
+        .map(|ep| (ep.anime_id, ep.episode_id, ep.episode_number))
+        .collect();
+    assert_eq!(
+        with_three_retry_days,
+        vec![
+            (ongoing_old_work, Some(two_days_ago_ep), 1),
+            (ongoing_old_work, Some(future_ep), 3),
+        ]
+    );
+
+    let with_one_retry_day: Vec<(Uuid, Option<Uuid>, i32)> = list_upcoming_episodes(&pool, 7, 1)
+        .await
+        .expect("list upcoming with retry_days=1")
+        .into_iter()
+        .map(|ep| (ep.anime_id, ep.episode_id, ep.episode_number))
+        .collect();
+    assert_eq!(
+        with_one_retry_day,
+        vec![(ongoing_old_work, Some(future_ep), 3)]
+    );
+
+    let with_zero_retry_days: Vec<(Uuid, Option<Uuid>, i32)> = list_upcoming_episodes(&pool, 7, 0)
+        .await
+        .expect("list upcoming with retry_days=0")
+        .into_iter()
+        .map(|ep| (ep.anime_id, ep.episode_id, ep.episode_number))
+        .collect();
+    assert_eq!(
+        with_zero_retry_days,
+        vec![(ongoing_old_work, Some(future_ep), 3)]
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn read_episode_airing_reports_hiatus_rollover_and_verified_refresh(pool: PgPool) {
+    let now = read_transaction_now(&pool).await;
+
+    assert!(
+        read_episode_airing(&pool, Uuid::now_v7(), -1)
+            .await
+            .expect_err("negative episode number")
+            .is_invalid_argument()
+    );
+
+    let unmerged_work = insert_unmerged_anime(&pool).await;
+    assert!(
+        read_episode_airing(&pool, unmerged_work, 1)
+            .await
+            .expect_err("unmerged work")
+            .is_not_found()
+    );
+
+    let deleted_work = insert_unmerged_anime(&pool).await;
+    merge_test_anime(&pool, deleted_work, "ONGOING").await;
+    sqlx::query("UPDATE anime SET deleted_at = now() WHERE id = $1")
+        .bind(deleted_work)
+        .execute(&pool)
+        .await
+        .expect("delete work");
+    assert!(
+        read_episode_airing(&pool, deleted_work, 1)
+            .await
+            .expect_err("deleted work")
+            .is_not_found()
+    );
+
+    let work = insert_unmerged_anime(&pool).await;
+    merge_test_anime(&pool, work, "ONGOING").await;
+
+    // Broadcast announces episode 4 while no episode row exists yet; no live source fetched yet.
+    let broadcast_time = now + Duration::hours(6);
+    insert_test_broadcast(&pool, work, 4, broadcast_time).await;
+    sqlx::query("UPDATE anime SET refreshed_at = $2, refresh_failures = 0 WHERE id = $1")
+        .bind(work)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .expect("set work refreshed_at without live page");
+    let before_page_fetch = read_episode_airing(&pool, work, 4)
+        .await
+        .expect("read_episode_airing before live fetch");
+    assert_eq!(before_page_fetch.episode_id, None);
+    assert_eq!(before_page_fetch.aired_at, None);
+    assert_eq!(before_page_fetch.expected_air_at, Some(broadcast_time));
+    assert!(!before_page_fetch.has_aired_notification);
+    assert!(!before_page_fetch.is_on_hiatus);
+    assert_eq!(before_page_fetch.work_refreshed_at, None);
+    assert!(!before_page_fetch.has_broadcast_advanced);
+    assert!(before_page_fetch.checked_at >= now);
+
+    // Asking about episode 3 while broadcast is already on 4 sets has_broadcast_advanced = true.
+    let rolled_over = read_episode_airing(&pool, work, 3)
+        .await
+        .expect("read_episode_airing for rolled-over episode");
+    assert_eq!(rolled_over.expected_air_at, None);
+    assert!(rolled_over.has_broadcast_advanced);
+
+    // Link a live source page fetched 10 minutes before refreshed_at -> LEAST returns fetched_at.
+    let fetched_at = now - Duration::minutes(10);
+    insert_page(
+        &pool,
+        "mal",
+        "anime",
+        "42",
+        Some(fetched_at),
+        false,
+        None,
+        0,
+    )
+    .await;
+    sqlx::query("INSERT INTO anime_source (anime_id, provider, address) VALUES ($1, 'mal', '42')")
+        .bind(work)
+        .execute(&pool)
+        .await
+        .expect("link live source");
+    let with_live_page = read_episode_airing(&pool, work, 4)
+        .await
+        .expect("read_episode_airing with live fetch");
+    assert_eq!(with_live_page.work_refreshed_at, Some(fetched_at));
+
+    // A failed refresh (refresh_failures > 0) clears work_refreshed_at even with a live source.
+    sqlx::query("UPDATE anime SET refresh_failures = 1 WHERE id = $1")
+        .bind(work)
+        .execute(&pool)
+        .await
+        .expect("set refresh_failures");
+    let failed_refresh = read_episode_airing(&pool, work, 4)
+        .await
+        .expect("read_episode_airing after failed refresh");
+    assert_eq!(failed_refresh.work_refreshed_at, None);
+    sqlx::query("UPDATE anime SET refresh_failures = 0 WHERE id = $1")
+        .bind(work)
+        .execute(&pool)
+        .await
+        .expect("clear refresh_failures");
+
+    // Hiatus history: older ended hiatus superseded by open-ended active hiatus, then ended.
+    sqlx::query(
+        "INSERT INTO anime_hiatus (anime_id, reason, hiatus_from, hiatus_until, recorded_at)
+         VALUES ($1, 'old', (now() AT TIME ZONE 'UTC')::date - 20, (now() AT TIME ZONE 'UTC')::date - 10, now() - interval '2 days'),
+                ($1, 'active', (now() AT TIME ZONE 'UTC')::date - 1, NULL, now() - interval '1 day')",
+    )
+    .bind(work)
+    .execute(&pool)
+    .await
+    .expect("insert hiatuses");
+    assert!(
+        read_episode_airing(&pool, work, 4)
+            .await
+            .expect("on hiatus")
+            .is_on_hiatus
+    );
+
+    sqlx::query(
+        "INSERT INTO anime_hiatus (anime_id, reason, hiatus_from, hiatus_until, recorded_at)
+         VALUES ($1, 'future', (now() AT TIME ZONE 'UTC')::date + 5, NULL, now())",
+    )
+    .bind(work)
+    .execute(&pool)
+    .await
+    .expect("insert future hiatus");
+    assert!(
+        !read_episode_airing(&pool, work, 4)
+            .await
+            .expect("future hiatus not active yet")
+            .is_on_hiatus
+    );
+
+    // Merged episode with aired_at and aired_notified_at takes precedence over broadcast time.
+    let ep_aired = now - Duration::hours(1);
+    let ep4_id = insert_test_episode(&pool, work, 4, Some(ep_aired), true).await;
+    sqlx::query("UPDATE episode SET aired_notified_at = now() WHERE id = $1")
+        .bind(ep4_id)
+        .execute(&pool)
+        .await
+        .expect("mark ep4 notified");
+    let merged_airing = read_episode_airing(&pool, work, 4)
+        .await
+        .expect("merged episode airing");
+    assert_eq!(merged_airing.episode_id, Some(ep4_id));
+    assert_eq!(merged_airing.aired_at, Some(ep_aired));
+    assert_eq!(merged_airing.expected_air_at, Some(ep_aired));
+    assert!(merged_airing.has_aired_notification);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn list_due_entities_exempts_ongoing_works_from_age_and_skips_future_episodes(pool: PgPool) {
+    let cutoff = read_transaction_now(&pool).await;
+    let old_ongoing = insert_unmerged_anime(&pool).await;
+    let old_upcoming = insert_unmerged_anime(&pool).await;
+    let old_finished = insert_unmerged_anime(&pool).await;
+    for (anime_id, status) in [
+        (old_ongoing, "ONGOING"),
+        (old_upcoming, "UPCOMING"),
+        (old_finished, "FINISHED"),
+    ] {
+        merge_test_anime(&pool, anime_id, status).await;
+        sqlx::query(
+            "UPDATE anime SET year = 1990, merge_version = 2, next_refresh_at = $2 WHERE id = $1",
+        )
+        .bind(anime_id)
+        .bind(cutoff - Duration::hours(1))
+        .execute(&pool)
+        .await
+        .expect("configure old work");
+    }
+
+    let due_anime = list_all_due_ids(&pool, EntityType::Anime, cutoff).await;
+    let mut expected_anime = vec![old_ongoing, old_upcoming];
+    expected_anime.sort();
+    assert_eq!(due_anime, expected_anime);
+
+    let aired_ep = insert_test_episode(
+        &pool,
+        old_ongoing,
+        1,
+        Some(cutoff - Duration::hours(2)),
+        true,
+    )
+    .await;
+    let undated_ep = insert_test_episode(&pool, old_ongoing, 2, None, true).await;
+    let future_ep = insert_test_episode(
+        &pool,
+        old_ongoing,
+        3,
+        Some(cutoff + Duration::days(3)),
+        true,
+    )
+    .await;
+    let stale_future_ep = insert_test_episode(
+        &pool,
+        old_ongoing,
+        4,
+        Some(cutoff + Duration::days(4)),
+        true,
+    )
+    .await;
+    for (ep_id, merge_version) in [
+        (aired_ep, 2),
+        (undated_ep, 2),
+        (future_ep, 2),
+        (stale_future_ep, 1),
+    ] {
+        sqlx::query("UPDATE episode SET merge_version = $2, next_refresh_at = $3 WHERE id = $1")
+            .bind(ep_id)
+            .bind(merge_version)
+            .bind(cutoff - Duration::hours(1))
+            .execute(&pool)
+            .await
+            .expect("configure episode");
+    }
+
+    let due_episodes = list_all_due_ids(&pool, EntityType::Episode, cutoff).await;
+    let mut expected_episodes = vec![aired_ep, undated_ep, stale_future_ep];
+    expected_episodes.sort();
+    assert_eq!(due_episodes, expected_episodes);
+
+    // Character appearing in 1990 ONGOING work stays due; character in 1990 FINISHED work does not.
+    link_anime_page(&pool, old_ongoing, "1001", true, false).await;
+    link_anime_page(&pool, old_finished, "1002", true, false).await;
+    let ongoing_char = insert_unmerged_character(&pool, "Conan").await;
+    let finished_char = insert_unmerged_character(&pool, "Spike").await;
+    for (char_id, work_address) in [(ongoing_char, "1001"), (finished_char, "1002")] {
+        sqlx::query("UPDATE character SET merge_version = 2, next_refresh_at = $2 WHERE id = $1")
+            .bind(char_id)
+            .bind(cutoff - Duration::hours(1))
+            .execute(&pool)
+            .await
+            .expect("configure character");
+        sqlx::query(
+            "INSERT INTO character_animeography (character_id, anime_page_provider, anime_page_address, role)
+             VALUES ($1, 'mal', $2, 'MAIN')",
+        )
+        .bind(char_id)
+        .bind(work_address)
+        .execute(&pool)
+        .await
+        .expect("link animeography");
+    }
+    assert_eq!(
+        list_all_due_ids(&pool, EntityType::Character, cutoff).await,
+        vec![ongoing_char]
     );
 }

@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use chrono::{Duration, Utc};
 use echora_domain::{EntityType, PageKey, Provider};
 use postgres_db::{
-    AnimeRelationsAndGraphInput, AnimeSourceMaterialInput, CHARACTER_HASH_FORMAT, CharacterAnime,
+    AnimeRelationsAndGraphInput, AnimeSourceMaterialInput, CharacterAnime,
     CharacterAppearanceInput, CharacterMangaographyInput, FetchOutcome, PageObservation,
     PageResponse, PageSource, SaveCharacterInput, SaveCharacterOutcome, SourceMaterialXrefInput,
     link_anime_source_page, list_character_anime, load_character, record_page_observation,
@@ -46,7 +46,6 @@ fn build_character_save(
         animeography: Vec::new(),
         mangaography: Vec::new(),
         merged_record_hash: merged_record_hash.to_owned(),
-        hash_format: CHARACTER_HASH_FORMAT,
         merge_version: 1,
         traceparent: None,
         page_sources: Vec::new(),
@@ -262,10 +261,10 @@ async fn save_character_first_save_stores_every_field_and_sends_created(pool: Pg
         Option<String>,
         Option<String>,
         Option<i32>,
-        i16,
+        Option<String>,
         i32,
     ) = sqlx::query_as(
-        "SELECT name, name_native, description, favorites, hash_format, merge_version
+        "SELECT name, name_native, description, favorites, merged_record_hash, merge_version
              FROM character WHERE id = $1",
     )
     .bind(character_id)
@@ -279,7 +278,7 @@ async fn save_character_first_save_stores_every_field_and_sends_created(pool: Pg
             Some("モンキー・D・ルフィ".to_owned()),
             None,
             Some(150_000),
-            CHARACTER_HASH_FORMAT,
+            Some("first-hash".to_owned()),
             1,
         )
     );
