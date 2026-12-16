@@ -1,6 +1,6 @@
 # Episode Tracking Scenarios
 
-> **Linear:** ECHO-118
+> **Linear:** ~~ECHO-118~~
 
 Every scenario episode tracking must handle, with what should happen in each, so the implementation and its tests cover them all. The design itself is in [[architecture/update_service#Episode tracking|Update Service]]. Each scenario has an ID for test names and review notes.
 

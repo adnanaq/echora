@@ -66,7 +66,7 @@ The Agent Service is a second worker, written in Python with the [Temporal Pytho
   - `agent-model` for the Agent Service's writer attempts and judge runs, whose slots follow the vLLM servers. (ECHO-165)
   - `agent-search` for the Agent Service's web searches, run as standalone activities, whose rate limit follows what the search engines accept. (ECHO-165)
   - One `provider-<name>` queue per provider. (~~ECHO-113~~)
-  - `episode-tracking` for the episode trackers, whose worker uses the auto-upgrade versioning behaviour. (ECHO-118)
+  - `episode-tracking` for the episode trackers, whose worker uses the auto-upgrade versioning behaviour. (~~ECHO-118~~)
 - **Scaling:** add worker replicas. Temporal spreads tasks across every worker polling a queue, and the rate limits below stay the same however many workers there are. (ECHO-95)
 
 ---
@@ -153,7 +153,7 @@ A limit set this way takes precedence over `max_task_queue_activities_per_second
 [Worker Versioning](https://temporal.io/blog/replay-2026-product-announcements) is generally available and replaces the older build-ID versioning. A running workflow stays on the worker version that started it, so a deploy never breaks a workflow in flight, and workflow code needs no patching branches for every change. Each workflow type picks its behaviour by how long it runs:
 
 - **Pinned:** refreshes and `RunAgentBranchWorkflow`, which finish in minutes, so an old worker version drains quickly. The Python worker sets this through `WorkerDeploymentConfig`.
-- **Moves to new code:** `SweepCatalogueWorkflow`, `LoadSeedReleaseWorkflow`, `FetchBudgetedPagesWorkflow` and the Agent Service's `FillBlankFieldsWorkflow` continue as new between batches and take the new version there. Episode trackers, which live up to two weeks, use auto-upgrade, with patching where their steps change. The Rust SDK (`temporalio-sdk 1.3.0`) sets `versioning_behavior` per worker (`default_versioning_behavior`), not per workflow type, so the trackers run on their own `episode-tracking` queue, whose worker defaults to auto-upgrade whenever Worker Versioning is turned on (`WORKER_BUILD_ID` + `WORKER_VERSIONING_BEHAVIOR` both set, dropping `WORKER_VERSIONING_ENABLED` per ECHO-140) while the other queues stay at the configured behaviour. (ECHO-118, ECHO-140)
+- **Moves to new code:** `SweepCatalogueWorkflow`, `LoadSeedReleaseWorkflow`, `FetchBudgetedPagesWorkflow` and the Agent Service's `FillBlankFieldsWorkflow` continue as new between batches and take the new version there. Episode trackers, which live up to two weeks, use auto-upgrade, with patching where their steps change. The Rust SDK (`temporalio-sdk 1.3.0`) sets `versioning_behavior` per worker (`default_versioning_behavior`), not per workflow type, so the trackers run on their own `episode-tracking` queue, whose worker defaults to auto-upgrade whenever Worker Versioning is turned on (`WORKER_BUILD_ID` + `WORKER_VERSIONING_BEHAVIOR` both set, dropping `WORKER_VERSIONING_ENABLED` per ~~ECHO-140~~) while the other queues stay at the configured behaviour. (~~ECHO-118~~, ~~ECHO-140~~)
 
 ~~A one-day spike with the Rust SDK proves each feature the workflows use before the Update Service is built: the `USE_EXISTING` conflict policy, signal-with-start, schedules, search attributes and visibility counts, priority and fairness keys, and Worker Versioning. The Rust SDK's worker options take deployment-based versioning through `WorkerDeploymentOptions`. (ECHO-95)~~
 
@@ -179,7 +179,7 @@ temporal server start-dev \
 
 ~~When the services run in containers through `docker/docker-compose.dev.yml`, the same dev server runs there too, from the `temporalio/temporal` image with the same flags and a volume for its file database, so the containerized Update Service worker reaches it inside Compose. The CLI dev server stays for running the worker on the host. Both are for development only. (ECHO-95)~~
 
-~~The Rust SDK's `testing` feature starts and stops a dev server from tests, through `temporal_workflows`' `test-util` feature. (ECHO-95)~~ Time-skipping workflow tests (such as episode tracking's 7-day waits, 2-hour retries and post-air follow-ups) use `temporalio-sdk-core`'s built-in `ephemeral_server::TestServerConfig`. (ECHO-118)
+~~The Rust SDK's `testing` feature starts and stops a dev server from tests, through `temporal_workflows`' `test-util` feature. (ECHO-95)~~ Time-skipping workflow tests (such as episode tracking's 7-day waits, 2-hour retries and post-air follow-ups) use `temporalio-sdk-core`'s built-in `ephemeral_server::TestServerConfig`. (~~ECHO-118~~)
 
 ## Deployed Setup
 
