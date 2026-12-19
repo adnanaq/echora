@@ -1288,10 +1288,13 @@ async fn start_seed_load_with_client_refuses_invalid_inputs_and_concurrent_secon
     assert!(empty_key_err.to_string().contains("seed_key"));
 
     let bad_hash_err =
-        update_service::start_seed_load_with_client(client, "cleaned_seed.jsonl", "not-hex")
+        update_service::start_seed_load_with_client(client, "cleaned_seed.jsonl", " NOT-HEX ")
             .await
             .expect_err("non-hex sha256 rejected");
-    assert!(bad_hash_err.to_string().contains("seed_sha256"));
+    assert_eq!(
+        bad_hash_err.to_string(),
+        "seed_sha256 must be a 64-character hex SHA-256 digest, got \" NOT-HEX \""
+    );
 
     let valid_sha256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     let first_run_id =
@@ -1303,11 +1306,12 @@ async fn start_seed_load_with_client_refuses_invalid_inputs_and_concurrent_secon
         update_service::start_seed_load_with_client(client, "other.jsonl", valid_sha256)
             .await
             .expect_err("second concurrent seed load must be refused");
-    assert!(
-        duplicate_err
-            .to_string()
-            .contains("seed load workflow \"seed-release\" is already running"),
-        "unexpected duplicate error: {duplicate_err}"
+    assert_eq!(
+        duplicate_err.to_string(),
+        format!(
+            "seed load workflow \"seed-release\" is already running as run {first_run_id}; \
+             wait for it to finish before starting another load"
+        )
     );
     environment.shutdown().await?;
     Ok(())

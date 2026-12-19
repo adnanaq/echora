@@ -65,6 +65,7 @@ use temporal_workflows::{
     UpdateServiceWorkerConfig, WorkerQueueSpec, build_update_service_worker_options,
     resolve_provider_worker_policy,
 };
+use temporalio_client::errors::WorkflowStartError;
 use temporalio_client::schedules::{
     CreateScheduleOptions, ScheduleAction, ScheduleDescriptionAction, ScheduleError,
     ScheduleOverlapPolicy, ScheduleSpec,
@@ -812,15 +813,18 @@ pub async fn start_seed_load_with_client(
     seed_key: impl Into<String>,
     seed_sha256: impl Into<String>,
 ) -> anyhow::Result<String> {
-    let seed_key = seed_key.into();
-    let seed_key = seed_key.trim().to_owned();
+    let given_seed_key = seed_key.into();
+    let seed_key = given_seed_key.trim().to_owned();
     if seed_key.is_empty() {
-        bail!("seed_key must not be empty");
+        bail!(
+            "seed_key {given_seed_key:?} is blank; pass the cleaned seed's key in the seed store, \
+             such as cleaned_seed.jsonl"
+        );
     }
-    let seed_sha256 = seed_sha256.into();
-    let seed_sha256 = seed_sha256.trim().to_ascii_lowercase();
+    let given_seed_sha256 = seed_sha256.into();
+    let seed_sha256 = given_seed_sha256.trim().to_ascii_lowercase();
     if seed_sha256.len() != 64 || !seed_sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        bail!("seed_sha256 must be a 64-character hex SHA-256 digest, got {seed_sha256:?}");
+        bail!("seed_sha256 must be a 64-character hex SHA-256 digest, got {given_seed_sha256:?}");
     }
     let handle = client
         .start_workflow(
@@ -839,14 +843,18 @@ pub async fn start_seed_load_with_client(
         )
         .await
         .map_err(|err| {
-            let err_text = format!("{err:?}");
-            if err_text.contains("AlreadyExists") || err_text.contains("already") {
-                anyhow!(
-                    "seed load workflow {SEED_LOAD_WORKFLOW_ID:?} is already running; wait for \
-                     it to finish before starting another load: {err}"
-                )
-            } else {
-                anyhow!("failed to start {SEED_LOAD_WORKFLOW_ID:?}: {err}")
+            #[expect(
+                clippy::wildcard_enum_match_arm,
+                reason = "WorkflowStartError is #[non_exhaustive]"
+            )]
+            match err {
+                WorkflowStartError::AlreadyStarted { run_id, .. } => anyhow!(
+                    "seed load workflow {SEED_LOAD_WORKFLOW_ID:?} is already running as run {}; \
+                     wait for it to finish before starting another load",
+                    run_id.as_deref().unwrap_or("unknown")
+                ),
+                other => anyhow::Error::new(other)
+                    .context(format!("failed to start {SEED_LOAD_WORKFLOW_ID:?}")),
             }
         })?;
     Ok(handle.run_id().map_or_else(String::new, ToOwned::to_owned))

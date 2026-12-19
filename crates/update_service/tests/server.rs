@@ -239,7 +239,7 @@ async fn update_service_help_flag_prints_usage_and_exits_zero() -> anyhow::Resul
             "{flag} exit {exit_status}: {stderr_text}"
         );
         ensure!(
-            stdout_text.contains("usage: update_service [configure-queues | --help]"),
+            stdout_text.contains("usage: update_service [configure-queues | start-seed-load <seed-key> <seed-sha256> | --help]"),
             "{stdout_text}"
         );
     }
@@ -272,13 +272,14 @@ async fn update_service_unknown_cli_arg_exits_nonzero() -> anyhow::Result<()> {
     for command_args in [
         &["unknown-subcommand"][..],
         &["configure-queues", "extra"][..],
+        &["start-seed-load", "cleaned_seed.jsonl"][..],
     ] {
         let mut process = start_update_service_process(command_args, &[])?;
         let exit_status = wait_for_exit(&mut process.child).await?;
         let stderr_text = read_stderr(&mut process.child)?;
         ensure!(!exit_status.success());
         ensure!(
-            stderr_text.contains("usage: update_service [configure-queues | --help]"),
+            stderr_text.contains("usage: update_service [configure-queues | start-seed-load <seed-key> <seed-sha256> | --help]"),
             "{stderr_text}"
         );
     }
