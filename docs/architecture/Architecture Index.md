@@ -66,6 +66,11 @@ Why NATS JetStream, thin events, when each entity's `created`, `updated` and `de
 
 The protobuf messages: catalogue and notification events, the shared merge messages, and the planned `EnrichmentService`, `AgentService` and `PostgresService` methods.
 
+### Backend Service
+🌐 **[[backend_service|Backend Service]]**
+
+The Rust GraphQL BFF (`crates/backend_core` + `crates/backend`) behind a thin infrastructure edge, and the end-to-end read/discovery system design spine across Product Milestones 1–5: GraphQL schema & companion HTTP upload routes, service ownership matrix, downstream contract gap register, L1 `moka` + L2 Redis DB 3 caching with per-replica ephemeral NATS JetStream invalidation, 4-stage refresh-on-open gating, canonical error model, Milestone 5 multi-provider sync & hybrid recommendation pipeline, and Rust resilience/testing blueprint.
+
 ### Temporal Infrastructure
 ⚙️ **[[temporal_infrastructure|Temporal Infrastructure]]**
 
