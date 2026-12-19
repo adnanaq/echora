@@ -51,23 +51,30 @@ pub use grpc_clients::{
     build_postgres_client, map_grpc_status, map_workflow_start_error,
     map_workflow_update_with_start_error,
 };
+use object_store::ObjectStore;
+use object_store::prefix::PrefixStore;
 use temporal_workflows::{
     BulkRefreshSettings, DEFAULT_ANIDB_DAILY_BUDGET, DEFAULT_BUDGETED_PROVIDERS,
     DEFAULT_MAX_PENDING_BULK_REFRESHES, DEFAULT_MERGE_FIRST_WAIT_MINUTES, DEFAULT_MERGE_VERSION,
     DEFAULT_ON_DEMAND_REFRESH_AGE_YEARS, DEFAULT_REFRESH_AFTER_DAYS, DEFAULT_SWEEP_PAGE_SIZE,
-    DEFAULT_TEMPORAL_NAMESPACE, PAGE_FETCH_PROVIDERS, REFRESH_TRIGGER_SEARCH_ATTRIBUTE,
-    REQUESTED_MERGES_INTERVAL, REQUESTED_MERGES_SCHEDULE_ID, RefreshSettings,
-    RequestedMergesWorkflow, SECONDS_PER_MINUTE, SWEEP_CATALOGUE_INTERVAL,
-    SWEEP_CATALOGUE_SCHEDULE_ID, SweepCatalogueInput, SweepCatalogueWorkflow,
-    UPDATE_SERVICE_TASK_QUEUE, UpdateServicePorts, UpdateServiceWorkerConfig, WorkerQueueSpec,
-    build_update_service_worker_options, resolve_provider_worker_policy,
+    DEFAULT_TEMPORAL_NAMESPACE, LoadSeedReleaseInput, LoadSeedReleaseWorkflow,
+    PAGE_FETCH_PROVIDERS, REFRESH_TRIGGER_SEARCH_ATTRIBUTE, REQUESTED_MERGES_INTERVAL,
+    REQUESTED_MERGES_SCHEDULE_ID, RefreshSettings, RequestedMergesWorkflow, SECONDS_PER_MINUTE,
+    SEED_LOAD_WORKFLOW_ID, SWEEP_CATALOGUE_INTERVAL, SWEEP_CATALOGUE_SCHEDULE_ID,
+    SweepCatalogueInput, SweepCatalogueWorkflow, UPDATE_SERVICE_TASK_QUEUE, UpdateServicePorts,
+    UpdateServiceWorkerConfig, WorkerQueueSpec, build_update_service_worker_options,
+    resolve_provider_worker_policy,
 };
+use temporalio_client::errors::WorkflowStartError;
 use temporalio_client::schedules::{
     CreateScheduleOptions, ScheduleAction, ScheduleDescriptionAction, ScheduleError,
     ScheduleOverlapPolicy, ScheduleSpec,
 };
 use temporalio_client::tonic::{Code, Request};
-use temporalio_client::{Client, ClientOptions, ConnectionOptions, NamespacedClient, RpcOptions};
+use temporalio_client::{
+    Client, ClientOptions, ConnectionOptions, NamespacedClient, RpcOptions,
+    WorkflowIdConflictPolicy, WorkflowStartOptions,
+};
 use temporalio_common::HasWorkflowDefinition;
 use temporalio_common::data_converters::{
     SerializationContextData, TemporalSerializable, WorkflowSerializationContext,
@@ -95,6 +102,12 @@ use url::Url;
 
 /// Default PostgreSQL Service gRPC URL for local development.
 const DEFAULT_POSTGRES_SERVICE_ADDRESS: &str = "http://localhost:8004";
+
+/// Default seed store: the seed-cleaning folder the compose files mount into the container.
+///
+/// `enrichment-service` mounts the same folder at the same path, so the seed load reads the
+/// cleaned seed seed cleaning wrote. An S3-compatible store later needs only a new URL.
+const DEFAULT_SEED_STORE_URL: &str = "file:///app/data/seed_cleaning";
 
 /// Default Enrichment Service gRPC URL for local development.
 const DEFAULT_ENRICHMENT_SERVICE_ADDRESS: &str = "http://localhost:8002";
@@ -254,6 +267,9 @@ pub struct UpdateServiceSettings {
     pub budgeted_providers: BTreeSet<Provider>,
     /// Page size, on-demand age and pending cap of the sweep and other bulk refresh starters.
     pub bulk_refresh_settings: BulkRefreshSettings,
+    /// Where the seed load reads the cleaned seed and writes its plan (`SEED_STORE_URL`,
+    /// default `file:///app/data/seed_cleaning`).
+    pub seed_store_url: Url,
     /// Grace period before in-flight activities receive cancellation on worker shutdown.
     pub graceful_shutdown_period: Duration,
 }
@@ -295,7 +311,9 @@ impl UpdateServiceSettings {
     ///   positive/non-negative integer;
     /// - `BUDGETED_PROVIDERS` names an unknown provider;
     /// - `SWEEP_PAGE_SIZE` is outside `1..=1000`, `ON_DEMAND_REFRESH_AGE_YEARS` is above
-    ///   `1000`, or `MAX_PENDING_BULK_REFRESHES` is `0`.
+    ///   `1000`, or `MAX_PENDING_BULK_REFRESHES` is `0`;
+    /// - `SEED_STORE_URL` is not a URL of a store `object_store` knows, such as `file://` or
+    ///   `s3://`.
     ///
     /// # Examples
     ///
@@ -376,6 +394,11 @@ impl UpdateServiceSettings {
         )?;
         let budgeted_providers = parse_budgeted_providers(lookup("BUDGETED_PROVIDERS"))?;
         let bulk_refresh_settings = load_bulk_refresh_settings(&lookup)?;
+        let seed_store_url = parse_seed_store_url(
+            find_non_blank(&lookup, "SEED_STORE_URL")
+                .as_deref()
+                .unwrap_or(DEFAULT_SEED_STORE_URL),
+        )?;
 
         Ok(Self {
             connection: queue_settings.connection,
@@ -392,8 +415,30 @@ impl UpdateServiceSettings {
             anidb_daily_budget: queue_settings.anidb_daily_budget,
             budgeted_providers,
             bulk_refresh_settings,
+            seed_store_url,
             graceful_shutdown_period: Duration::from_secs(graceful_shutdown_seconds),
         })
+    }
+
+    /// Opens the seed store `SEED_STORE_URL` names, rooted at its path.
+    ///
+    /// `object_store::parse_url` picks the store from the scheme and returns the path inside
+    /// it, and `PrefixStore` roots every key there, so the seed load names files by key only.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error naming the URL when this build cannot open its store, such as an
+    /// `s3://` URL without the `object_store` `aws` feature.
+    pub fn open_seed_store(&self) -> anyhow::Result<Arc<dyn ObjectStore>> {
+        let (seed_store, store_path) =
+            object_store::parse_url(&self.seed_store_url).with_context(|| {
+                format!(
+                    "SEED_STORE_URL {} names a store this build cannot open; file:// needs \
+                     the object_store fs feature and s3:// its aws feature",
+                    self.seed_store_url
+                )
+            })?;
+        Ok(Arc::new(PrefixStore::new(seed_store, store_path)))
     }
 
     /// Returns the Temporal queue-configuration subset of these settings.
@@ -459,6 +504,7 @@ impl fmt::Debug for UpdateServiceSettings {
             .field("anidb_daily_budget", &self.anidb_daily_budget)
             .field("budgeted_providers", &self.budgeted_providers)
             .field("bulk_refresh_settings", &self.bulk_refresh_settings)
+            .field("seed_store_url", &self.seed_store_url.as_str())
             .field("graceful_shutdown_period", &self.graceful_shutdown_period)
             .finish_non_exhaustive()
     }
@@ -735,6 +781,85 @@ pub async fn configure_provider_queues(
         .await
 }
 
+/// Starts `LoadSeedReleaseWorkflow` under `SEED_LOAD_WORKFLOW_ID` with `FAIL` conflict policy.
+///
+/// Connects using `settings` and delegates to [`start_seed_load_with_client`], refusing to start
+/// a second load while one is already running.
+///
+/// # Errors
+///
+/// Returns an error if `seed_key` or `seed_sha256` is malformed, if connecting to Temporal fails,
+/// or if `seed-release` is already running.
+pub async fn start_seed_load(
+    settings: &QueueConfigSettings,
+    seed_key: impl Into<String>,
+    seed_sha256: impl Into<String>,
+) -> anyhow::Result<String> {
+    let client = connect_temporal_client(&settings.connection, &settings.namespace).await?;
+    start_seed_load_with_client(&client, seed_key, seed_sha256).await
+}
+
+/// Starts `LoadSeedReleaseWorkflow` using an existing Temporal `client`.
+///
+/// Always uses [`SEED_LOAD_WORKFLOW_ID`] and [`WorkflowIdConflictPolicy::Fail`] so a concurrent
+/// second seed load is rejected instead of silently attaching to the running one.
+///
+/// # Errors
+///
+/// Returns an error if `seed_key` is blank, `seed_sha256` is not 64 hex characters, or Temporal
+/// rejects the start (including when `seed-release` is already running).
+pub async fn start_seed_load_with_client(
+    client: &Client,
+    seed_key: impl Into<String>,
+    seed_sha256: impl Into<String>,
+) -> anyhow::Result<String> {
+    let given_seed_key = seed_key.into();
+    let seed_key = given_seed_key.trim().to_owned();
+    if seed_key.is_empty() {
+        bail!(
+            "seed_key {given_seed_key:?} is blank; pass the cleaned seed's key in the seed store, \
+             such as cleaned_seed.jsonl"
+        );
+    }
+    let given_seed_sha256 = seed_sha256.into();
+    let seed_sha256 = given_seed_sha256.trim().to_ascii_lowercase();
+    if seed_sha256.len() != 64 || !seed_sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        bail!("seed_sha256 must be a 64-character hex SHA-256 digest, got {given_seed_sha256:?}");
+    }
+    let handle = client
+        .start_workflow(
+            LoadSeedReleaseWorkflow::run,
+            LoadSeedReleaseInput {
+                seed_key,
+                seed_sha256,
+                plan: None,
+                next_item: 0,
+                next_byte_offset: 0,
+                refreshes_started: 0,
+            },
+            WorkflowStartOptions::new(UPDATE_SERVICE_TASK_QUEUE, SEED_LOAD_WORKFLOW_ID)
+                .id_conflict_policy(WorkflowIdConflictPolicy::Fail)
+                .build(),
+        )
+        .await
+        .map_err(|err| {
+            #[expect(
+                clippy::wildcard_enum_match_arm,
+                reason = "WorkflowStartError is #[non_exhaustive]"
+            )]
+            match err {
+                WorkflowStartError::AlreadyStarted { run_id, .. } => anyhow!(
+                    "seed load workflow {SEED_LOAD_WORKFLOW_ID:?} is already running as run {}; \
+                     wait for it to finish before starting another load",
+                    run_id.as_deref().unwrap_or("unknown")
+                ),
+                other => anyhow::Error::new(other)
+                    .context(format!("failed to start {SEED_LOAD_WORKFLOW_ID:?}")),
+            }
+        })?;
+    Ok(handle.run_id().map_or_else(String::new, ToOwned::to_owned))
+}
+
 /// Applies per-provider activity queue RPS limits using an existing Temporal `client`.
 ///
 /// Idempotent: re-running updates each `provider-<name>` queue in [`PAGE_FETCH_PROVIDERS`]
@@ -902,14 +1027,16 @@ async fn start_workers(
                 .context("invalid ENRICHMENT_MERGE_SERVICE_ADDRESS endpoint")?
                 .connect_lazy()
         };
-    let ports = UpdateServicePorts::new(
-        GrpcCatalogueAdapter::with_split_enrichment(
-            build_postgres_client(postgres_channel),
-            build_enrichment_client(fetch_channel),
-            build_enrichment_client(merge_channel),
-        ),
-        TemporalWorkflowStarter::new(client.clone()),
+    let catalogue_adapter = GrpcCatalogueAdapter::with_split_enrichment(
+        build_postgres_client(postgres_channel),
+        build_enrichment_client(fetch_channel),
+        build_enrichment_client(merge_channel),
     );
+    let ports = UpdateServicePorts::new(
+        catalogue_adapter.clone(),
+        TemporalWorkflowStarter::new(client.clone()),
+    )
+    .with_seed_load(catalogue_adapter, settings.open_seed_store()?);
     let worker_options = build_all_worker_options(settings, &ports)?;
 
     worker_options
@@ -1263,6 +1390,20 @@ fn parse_grpc_endpoint_url(name: &str, raw_value: &str) -> anyhow::Result<Url> {
         "invalid {name}: must be host:port or an http(s) URL without a path, got {raw_value:?}"
     );
     Ok(parsed)
+}
+
+/// Parses `SEED_STORE_URL`, refusing a URL that names no store `object_store` knows.
+fn parse_seed_store_url(raw_value: &str) -> anyhow::Result<Url> {
+    let seed_store_url = Url::parse(raw_value.trim()).with_context(|| {
+        format!("invalid SEED_STORE_URL: {raw_value:?} is not a URL, such as file:///app/data/seed_cleaning")
+    })?;
+    object_store::ObjectStoreScheme::parse(&seed_store_url).with_context(|| {
+        format!(
+            "invalid SEED_STORE_URL: {raw_value:?} names no store object_store knows; use a \
+             file:// folder or an s3:// bucket"
+        )
+    })?;
+    Ok(seed_store_url)
 }
 
 /// Parses the integer setting `name`, or returns `default_value` when it is unset.

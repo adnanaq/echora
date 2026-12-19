@@ -75,10 +75,14 @@ class GrpcSeedCleaningRunClient:
             no_fetch=True,
         )
         try:
-            return self._stub.StartSeedCleaning(request, timeout=self._timeout_seconds)
+            response = self._stub.StartSeedCleaning(
+                request, timeout=self._timeout_seconds
+            )
         except grpc.RpcError as error:
             logger.warning(f"EnrichmentService unavailable for start_run: {error}")
             raise EnrichmentServiceUnavailableError(self._target_address) from error
+        else:
+            return response.run_state
 
     def get_run_state(self, data_dir: Path) -> review_cases_pb2.RunState:
         """Query ``GetSeedCleaningStatus`` over gRPC, returning idle on failure.
@@ -93,12 +97,14 @@ class GrpcSeedCleaningRunClient:
             data_dir=str(data_dir)
         )
         try:
-            return self._stub.GetSeedCleaningStatus(
+            response = self._stub.GetSeedCleaningStatus(
                 request, timeout=self._timeout_seconds
             )
         except grpc.RpcError as error:
             logger.warning(f"EnrichmentService unavailable for run state: {error}")
             return review_cases_pb2.RunState(is_running=False)
+        else:
+            return response.run_state
 
     def close_channel(self) -> None:
         """Close the underlying gRPC channel."""

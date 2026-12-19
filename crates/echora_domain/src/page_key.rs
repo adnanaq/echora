@@ -1,6 +1,7 @@
 //! Identifiers of one provider page: its provider, entity type and checked address.
 
 use std::fmt;
+use std::str::FromStr;
 
 use crate::{EntityType, KeyError, Provider};
 
@@ -142,6 +143,44 @@ impl fmt::Display for PageKey {
     }
 }
 
+/// Reads the `provider:entity_type:address` text that [`PageKey`]'s `Display` writes.
+///
+/// The text splits at its first two colons only, since an address may hold colons of its
+/// own, as an episode's `21:1` does. The provider and entity type are read by their own
+/// `FromStr`, and the address is checked as [`PageKey::new`] checks it. Python writes the
+/// same text (`work_matching.WorkPageKeys`), so files such as the cleaned seed name pages
+/// this way.
+///
+/// # Examples
+///
+/// ```
+/// use echora_domain::{EntityType, PageKey, Provider};
+///
+/// let page_key: PageKey = "mal:episode:21:1".parse()?;
+/// assert_eq!(page_key.provider(), Provider::Mal);
+/// assert_eq!(page_key.entity_type(), EntityType::Episode);
+/// assert_eq!(page_key.address().as_str(), "21:1");
+/// # Ok::<(), echora_domain::KeyError>(())
+/// ```
+///
+/// # Errors
+///
+/// Returns a malformed-page-key error when the text has fewer than two colons, and the
+/// errors of [`Provider`], [`EntityType`] and [`PageKey::new`] for a part they refuse.
+impl FromStr for PageKey {
+    type Err = KeyError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let (provider, entity_type_and_address) = text
+            .split_once(':')
+            .ok_or_else(|| KeyError::malformed_page_key(text))?;
+        let (entity_type, address) = entity_type_and_address
+            .split_once(':')
+            .ok_or_else(|| KeyError::malformed_page_key(text))?;
+        Self::new(provider.parse()?, entity_type.parse()?, address)
+    }
+}
+
 /// Unchecked page key fields, the serde form of [`PageKey`].
 #[cfg(feature = "serde")]
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -190,6 +229,54 @@ mod tests {
     fn page_key_display_joins_provider_entity_type_and_address() {
         let page_key = PageKey::new(Provider::Mal, EntityType::Episode, "21:1").unwrap();
         assert_eq!(page_key.to_string(), "mal:episode:21:1");
+    }
+
+    #[test]
+    fn page_key_from_str_reads_display_text() {
+        for page_key in [
+            PageKey::new(Provider::Mal, EntityType::Episode, "21:1").unwrap(),
+            PageKey::new(Provider::AnimePlanet, EntityType::Anime, "cowboy-bebop").unwrap(),
+        ] {
+            assert_eq!(page_key.to_string().parse::<PageKey>().unwrap(), page_key);
+        }
+    }
+
+    #[test]
+    fn page_key_from_str_refused_text_returns_matching_error() {
+        assert!(
+            "mal:21"
+                .parse::<PageKey>()
+                .unwrap_err()
+                .is_malformed_page_key()
+        );
+        assert!(
+            "mal"
+                .parse::<PageKey>()
+                .unwrap_err()
+                .is_malformed_page_key()
+        );
+        assert!(
+            "myanimelist:anime:21"
+                .parse::<PageKey>()
+                .unwrap_err()
+                .is_unknown_provider()
+        );
+        assert!(
+            "mal:manga:21"
+                .parse::<PageKey>()
+                .unwrap_err()
+                .is_unknown_entity_type()
+        );
+        assert!(
+            "mal:anime:bad"
+                .parse::<PageKey>()
+                .unwrap_err()
+                .is_invalid_address()
+        );
+        assert_eq!(
+            "mal:21".parse::<PageKey>().unwrap_err().to_string(),
+            "page key \"mal:21\" does not read provider:entity_type:address"
+        );
     }
 
     #[cfg(feature = "serde")]

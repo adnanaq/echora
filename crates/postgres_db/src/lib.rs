@@ -27,8 +27,9 @@ pub use anime::{
 pub use anime_details::{AnimeDetailsInput, AnimeImageInput, AnimeThemeInput, AnimeTitleInput};
 #[doc(inline)]
 pub use anime_links::{
-    DeleteAnimeInput, DeleteAnimeOutcome, NewAnimeInput, PageMoveInput, PageOwnerRecord,
-    create_anime, delete_anime, find_entities_by_pages, relink_pages,
+    AnimeSourcePageRecord, DeleteAnimeInput, DeleteAnimeOutcome, NewAnimeInput, PageMoveInput,
+    PageOwnerRecord, PageRenameInput, create_anime, delete_anime, find_entities_by_pages,
+    list_anime_source_pages, relink_pages,
 };
 #[doc(inline)]
 pub use anime_reads::{

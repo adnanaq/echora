@@ -25,6 +25,10 @@ mod ports;
 mod refresh_entity_workflows;
 mod refresh_types;
 mod refresh_workflow;
+mod seed_load_plan;
+mod seed_load_steps;
+mod seed_load_types;
+mod seed_load_workflow;
 mod sweep_types;
 mod sweep_workflows;
 
@@ -48,7 +52,8 @@ pub use activities::{
 };
 #[doc(inline)]
 pub use ports::{
-    CatalogueDataPort, MergeAttemptOutcome, PortError, UpdateServicePorts, WorkflowStarterPort,
+    CatalogueDataPort, MergeAttemptOutcome, PortError, SeedLoadDataPort, UpdateServicePorts,
+    WorkflowStarterPort,
 };
 #[doc(inline)]
 pub use refresh_entity_workflows::{RefreshCharacterWorkflow, RefreshEpisodeWorkflow};
@@ -73,17 +78,33 @@ pub use refresh_workflow::{
     merge_priority, select_pages_to_refresh,
 };
 #[doc(inline)]
+pub use seed_load_plan::{
+    SeedLoadError, build_seed_load_plan, check_file_sha256, compute_sha256_hex,
+    parse_plan_lines_prefix, read_seed_lines, write_plan_lines,
+};
+#[doc(inline)]
+pub use seed_load_types::{
+    AGENT_RUN_WORKFLOW_TYPE, AnimePageOwner, ApplySeedLoadItemsInput, ApplySeedLoadItemsOutput,
+    DeleteAnimeAttempt, LoadSeedReleaseInput, LoadSeedReleaseOutcome, NewAnime,
+    PAGE_OWNER_LOOKUP_BATCH_SIZE, PageMove, PageRename, PlanSeedLoadInput, SEED_LOAD_BATCH_SIZE,
+    SEED_LOAD_PLAN_KEY, SEED_LOAD_WORKFLOW_ID, SeedLine, SeedLoadPlan, SeedLoadPlanItem,
+    SeedLoadStep, StartSeedLoadRefreshesOutput,
+};
+#[doc(inline)]
+pub use seed_load_workflow::LoadSeedReleaseWorkflow;
+#[doc(inline)]
 pub use sweep_types::{
-    BULK_CAPACITY_CHECK_INTERVAL, BulkRefreshSettings, DEFAULT_MAX_PENDING_BULK_REFRESHES,
-    DEFAULT_ON_DEMAND_REFRESH_AGE_YEARS, DEFAULT_SWEEP_PAGE_SIZE, DueCursor, DueEntitiesRequest,
-    DueEntity, REQUESTED_MERGES_INTERVAL, REQUESTED_MERGES_SCHEDULE_ID, RequestedMergesOutcome,
-    SWEEP_CATALOGUE_INTERVAL, SWEEP_CATALOGUE_SCHEDULE_ID, SWEEP_ENTITY_TYPE_ORDER,
+    BULK_CAPACITY_CHECK_INTERVAL, BulkRefreshSettings, CountBulkCapacityInput, CountedRuns,
+    DEFAULT_MAX_PENDING_BULK_REFRESHES, DEFAULT_ON_DEMAND_REFRESH_AGE_YEARS,
+    DEFAULT_SWEEP_PAGE_SIZE, DueCursor, DueEntitiesRequest, DueEntity, REQUESTED_MERGES_INTERVAL,
+    REQUESTED_MERGES_SCHEDULE_ID, RequestedMergesOutcome, SWEEP_CATALOGUE_INTERVAL,
+    SWEEP_CATALOGUE_SCHEDULE_ID, SWEEP_ENTITY_TYPE_ORDER, SignalRequestedMergesInput,
     StartDueRefreshesInput, StartDueRefreshesOutput, SweepCatalogueInput, SweepCatalogueOutcome,
 };
 #[doc(inline)]
 pub use sweep_workflows::{
-    RequestedMergesWorkflow, SweepCatalogueWorkflow, build_running_refreshes_query,
-    find_next_sweep_input,
+    RequestedMergesWorkflow, SweepCatalogueWorkflow, build_open_agent_runs_query,
+    build_open_bulk_runs_query, build_running_refreshes_query, find_next_sweep_input,
 };
 
 /// Development namespace, used when `TEMPORAL_NAMESPACE` is unset.
@@ -432,7 +453,7 @@ pub fn build_worker_options(
 ///
 /// `UpdateService` registers [`RefreshAnimeWorkflow`], [`RefreshEpisodeWorkflow`],
 /// [`RefreshCharacterWorkflow`], [`SweepCatalogueWorkflow`], [`RequestedMergesWorkflow`],
-/// and [`UpdateServiceActivities`]. `Provider(provider)`
+/// [`LoadSeedReleaseWorkflow`] and [`UpdateServiceActivities`]. `Provider(provider)`
 /// registers [`ProviderActivities`], sets `max_task_queue_activities_per_second` from
 /// [`resolve_provider_worker_policy`] as a fallback rate limit, and caps activity task slots
 /// on browser-crawled and strictly paced providers. `AgentService` leaves registration empty
@@ -495,8 +516,9 @@ pub fn build_update_service_worker_options(
             let builder = builder.register_workflow::<RefreshEpisodeWorkflow>()?;
             let builder = builder.register_workflow::<RefreshCharacterWorkflow>()?;
             let builder = builder.register_workflow::<SweepCatalogueWorkflow>()?;
+            let builder = builder.register_workflow::<RequestedMergesWorkflow>()?;
             Ok(builder
-                .register_workflow::<RequestedMergesWorkflow>()?
+                .register_workflow::<LoadSeedReleaseWorkflow>()?
                 .build())
         }
         WorkerQueueSpec::Provider(provider) => {

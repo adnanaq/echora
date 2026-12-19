@@ -13,7 +13,10 @@ workspace = true
 echora_domain = { workspace = true, features = ["serde"] }
 # The #[workflow] and #[activities] macros expand to code naming futures and temporalio_workflow.
 futures.workspace = true
+object_store.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
 temporalio-client = { workspace = true, optional = true, features = ["tls-ring"] }
 # vendored-protox compiles Temporal's protobuf files in Rust, so building needs no protoc.
 temporalio-common = { workspace = true, features = ["vendored-protox"] }
@@ -24,10 +27,12 @@ temporalio-sdk-core = { workspace = true, optional = true }
 temporalio-workflow.workspace = true
 tokio = { workspace = true, features = ["macros", "sync", "time"] }
 tracing.workspace = true
-uuid = { workspace = true, features = ["serde"] }
+uuid = { workspace = true, features = ["serde", "v7"] }
 
 [dev-dependencies]
 anyhow.workspace = true
+# fs gives the tests a real folder store whose reads and writes can fail.
+object_store = { workspace = true, features = ["fs"] }
 serde_json.workspace = true
 tokio.workspace = true
 uuid = { workspace = true, features = ["serde", "v7"] }
@@ -48,4 +53,8 @@ required-features = ["spike", "test-util"]
 
 [[test]]
 name = "refresh"
+required-features = ["test-util"]
+
+[[test]]
+name = "seed_load"
 required-features = ["test-util"]

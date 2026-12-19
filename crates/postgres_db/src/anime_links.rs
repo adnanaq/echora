@@ -13,7 +13,7 @@ use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
-use echora_domain::{EntityType, PageKey, Provider};
+use echora_domain::{EntityType, MAX_PAGE_SIZE, PageKey, Provider};
 use event_bus::{CatalogueChange, catalogue_subject};
 use sqlx::{PgPool, Postgres, Transaction};
 use tracing::Level;
@@ -45,6 +45,17 @@ pub struct PageOwnerRecord {
     pub version: i64,
 }
 
+/// One source page of an undeleted work, returned by [`list_anime_source_pages`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AnimeSourcePageRecord {
+    /// The work holding the page.
+    pub anime_id: Uuid,
+    /// The work's source page.
+    pub page_key: PageKey,
+    /// Whether the provider has reported the page missing or dead (`is_dead` or `missing_since`).
+    pub is_missing_or_dead: bool,
+}
+
 /// Caller-assigned work ID and initial page links passed to [`create_anime`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewAnimeInput {
@@ -67,6 +78,18 @@ pub struct PageMoveInput {
     pub to_anime_id: Uuid,
     /// Whether the destination link belongs in `anime_partial_source` instead of `anime_source`.
     pub is_partial_source: bool,
+}
+
+/// One provider page whose address changed, passed to [`relink_pages`].
+///
+/// A provider such as Anime-Planet can change a page's slug and drop the old address. Both
+/// keys name a work page of the same provider.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageRenameInput {
+    /// The address the provider no longer uses.
+    pub old_page_key: PageKey,
+    /// The address the provider uses now.
+    pub new_page_key: PageKey,
 }
 
 /// The work to soft-delete, passed to [`delete_anime`].
@@ -134,6 +157,14 @@ impl RelinkMutationPlan<'_> {
             source_owner_changes: BTreeMap::new(),
         }
     }
+}
+
+/// Page renames to apply, and the works whose links they change.
+struct PageRenamePlan<'a> {
+    /// Renames with a page left to rename; one already applied is left out.
+    pending_renames: Vec<&'a PageRenameInput>,
+    /// Works holding a renamed page as a source or partial source.
+    affected_anime_ids: BTreeSet<Uuid>,
 }
 
 /// Locked row fields read before soft-deleting a work.
@@ -216,6 +247,77 @@ pub async fn find_entities_by_pages(
     .await?;
     transaction.commit().await?;
     Ok(page_owners)
+}
+
+/// Lists every source page of the given undeleted works, ordered by work then page.
+///
+/// The seed load asks this of every stored work a seed touches, so it sees the pages a release
+/// no longer lists and whether their providers reported them missing or dead: a work holds one
+/// source page per provider, an unlisted page is renamed only once confirmed missing or dead,
+/// and a work left with no source page is deleted. One request takes at most [`MAX_PAGE_SIZE`]
+/// works, so no call reads the whole catalogue. A deleted or unknown work has no rows.
+///
+/// # Examples
+///
+/// ```no_run
+/// # use sqlx::PgPool;
+/// # use uuid::Uuid;
+/// # use postgres_db::list_anime_source_pages;
+/// # async fn example(pool: &PgPool, anime_id: Uuid) -> Result<(), postgres_db::Error> {
+/// for source_page in list_anime_source_pages(pool, &[anime_id]).await? {
+///     assert_eq!(source_page.anime_id, anime_id);
+/// }
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Errors
+///
+/// Returns an invalid-argument error when `anime_ids` names more than [`MAX_PAGE_SIZE`] works,
+/// or a database error when the query fails.
+pub async fn list_anime_source_pages(
+    pool: &PgPool,
+    anime_ids: &[Uuid],
+) -> Result<Vec<AnimeSourcePageRecord>, Error> {
+    if anime_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    if anime_ids.len() > usize::from(MAX_PAGE_SIZE) {
+        return Err(Error::invalid_argument(format!(
+            "anime_ids names {} works, but one request lists the source pages of at most \
+             {MAX_PAGE_SIZE}; split the works into batches",
+            anime_ids.len()
+        )));
+    }
+    let mut transaction = begin_read_snapshot(pool).await?;
+    let source_rows = sqlx::query!(
+        r#"
+        SELECT link.anime_id,
+               link.provider AS "provider!: Provider",
+               link.address,
+               (page.is_dead OR page.missing_since IS NOT NULL) AS "is_missing_or_dead!"
+        FROM anime_source link
+        JOIN anime work ON work.id = link.anime_id AND work.deleted_at IS NULL
+        JOIN provider_page page USING (provider, entity_type, address)
+        WHERE link.anime_id = ANY($1)
+          AND link.entity_type = 'anime'
+        ORDER BY link.anime_id, link.provider, link.address
+        "#,
+        anime_ids,
+    )
+    .fetch_all(&mut *transaction)
+    .await?;
+    transaction.commit().await?;
+    source_rows
+        .into_iter()
+        .map(|source_row| {
+            Ok(AnimeSourcePageRecord {
+                anime_id: source_row.anime_id,
+                page_key: PageKey::new(source_row.provider, EntityType::Anime, source_row.address)?,
+                is_missing_or_dead: source_row.is_missing_or_dead,
+            })
+        })
+        .collect()
 }
 
 /// Runs the batched `UNION ALL` ownership lookup across anime, episode, and character links.
@@ -312,7 +414,9 @@ async fn query_page_owner_records(
 ///
 /// Works whose `anime_id` already exists in `anime` are skipped and omitted from the returned
 /// list, making retried calls idempotent. Newly created works start at `version = 1` with
-/// `merged_at = NULL` and `merge_requested_at = now()`, and unfetched pages are inserted into
+/// `merged_at = NULL`, `next_refresh_at = NULL`, and `merge_requested_at = NULL` (so the seed
+/// load and daily sweep refresh them under their bounded priority-3 queues rather than the
+/// 15-minute priority-2 requested-merge pass), and unfetched pages are inserted into
 /// `provider_page`. In the same transaction, existing works whose relations target a newly linked
 /// source page and characters whose appearances name it have their versions, graph edges, and
 /// outbox events updated.
@@ -369,17 +473,8 @@ pub async fn create_anime(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let inserted_anime_ids: Vec<Uuid> = sqlx::query_scalar!(
-        "INSERT INTO anime (id, merge_requested_at, created_at, updated_at)
-         SELECT anime_id, $2, $2, $2
-         FROM UNNEST($1::uuid[]) AS entry(anime_id)
-         ON CONFLICT (id) DO NOTHING
-         RETURNING id",
-        &sorted_anime_ids,
-        transaction_time,
-    )
-    .fetch_all(&mut *transaction)
-    .await?;
+    let inserted_anime_ids =
+        insert_unmerged_anime_rows(&mut transaction, &sorted_anime_ids, transaction_time).await?;
 
     if inserted_anime_ids.is_empty() {
         transaction.commit().await?;
@@ -434,18 +529,34 @@ pub async fn create_anime(
     Ok(created_anime_ids)
 }
 
-/// Links or moves provider pages between works and returns the work IDs needing a fresh merge.
+/// Links, moves, or renames provider pages between works, optionally creating split destination
+/// works in the same transaction, and returns the work IDs needing a fresh merge.
 ///
 /// Each move runs inside one transaction:
 /// - Source pages write to `anime_source` (at most one work per page, one page per provider);
 ///   partial-source pages write to `anime_partial_source` (any number of works per page).
+/// - Every `UUIDv7` in `create_anime_ids` is created unmerged (`version = 1`,
+///   `merge_requested_at = NULL`) in the same transaction before moves run, skipping works that
+///   already exist on retry, and must receive at least one source page move so no empty work is
+///   ever committed.
 /// - Linking a page that the destination work already holds as a partial source promotes it to
 ///   `anime_source` in the same transaction.
-/// - Moving a source page updates both gaining and losing works' versions and `merge_requested_at`,
-///   recomputes `graph_edge` rows for every touched anime pair, updates every work whose relation
-///   target changed, and updates every character naming the page.
+/// - Moving a source page updates both gaining and losing existing works' versions and
+///   `merge_requested_at`, recomputes `graph_edge` rows for every touched anime pair, updates
+///   every work whose relation target changed, and updates every character naming the page.
 /// - Repeated calls whose destination work already holds the page in the requested role are
 ///   idempotent no-ops.
+///
+/// Each rename in `page_renames` moves every row naming the old page key to the new key in the
+/// same transaction: the source link (`anime_source`), the partial-source links
+/// (`anime_partial_source`), the relations other works store by the page
+/// (`anime_related_anime`, `anime_related_anime_claim`) and the appearances characters store by
+/// it (`character_animeography`). A row already naming the new key is kept once. The old
+/// `provider_page` row stays, holding no work. Each work holding the page gets a new version
+/// and a merge request and is returned, since its new page has never been fetched. Relations
+/// and appearances still reach the same work, so no other entity changes. A rename whose old
+/// page no work holds while the new one is already held by a work was already applied and is a
+/// no-op; a rename where neither page belongs to any work is refused.
 ///
 /// # Examples
 ///
@@ -461,7 +572,7 @@ pub async fn create_anime(
 ///     to_anime_id: to_id,
 ///     is_partial_source: false,
 /// };
-/// let affected_ids = relink_pages(pool, &[page_move], None).await?;
+/// let affected_ids = relink_pages(pool, &[page_move], &[], &[], None).await?;
 /// assert!(affected_ids.contains(&from_id));
 /// assert!(affected_ids.contains(&to_id));
 /// # Ok(())
@@ -470,25 +581,33 @@ pub async fn create_anime(
 ///
 /// # Errors
 ///
-/// Returns [`Error::is_invalid_argument`] for non-anime page keys or conflicting moves in the same
-/// batch; [`Error::is_not_found`] when a referenced work does not exist;
+/// Returns [`Error::is_invalid_argument`] for non-anime page keys, conflicting moves in the same
+/// batch, a rename that changes provider or names one page twice, a page named by more than one
+/// move or rename, or a `create_anime_ids` entry that is not a unique `UUIDv7` receiving a source
+/// move; [`Error::is_not_found`] when a referenced work does not exist;
 /// [`Error::is_precondition_failed`] or [`Error::is_unique_violation`] when stored ownership or
-/// per-provider uniqueness conflicts with a move; or a database error when any query fails.
+/// per-provider uniqueness conflicts with a move, when both pages of a rename are source pages of
+/// works, or when neither page of a rename belongs to any work; or a database error when any
+/// query fails.
 pub async fn relink_pages(
     pool: &PgPool,
     page_moves: &[PageMoveInput],
+    page_renames: &[PageRenameInput],
+    create_anime_ids: &[Uuid],
     traceparent: Option<&str>,
 ) -> Result<Vec<Uuid>, Error> {
-    if page_moves.is_empty() {
+    if page_moves.is_empty() && page_renames.is_empty() && create_anime_ids.is_empty() {
         return Ok(Vec::new());
     }
 
     validate_page_moves(page_moves)?;
+    validate_page_renames(page_renames, page_moves)?;
+    let sorted_create_ids = validate_relink_create_anime_ids(create_anime_ids, page_moves)?;
 
     let mut transaction = pool.begin().await?;
     let transaction_time = read_transaction_time(&mut transaction).await?;
 
-    let touched_pages: BTreeSet<(Provider, &str)> = page_moves
+    let moved_pages: BTreeSet<(Provider, &str)> = page_moves
         .iter()
         .map(|page_move| {
             (
@@ -497,37 +616,61 @@ pub async fn relink_pages(
             )
         })
         .collect();
+    let mut touched_pages = moved_pages.clone();
+    touched_pages.extend(collect_rename_pages(page_renames));
     lock_anime_pages_exclusive(&mut transaction, &touched_pages).await?;
-    let relating_rows = read_relating_anime_for_pages(&mut transaction, &touched_pages).await?;
+    // A rename keeps every relation reaching the same work, so only moved pages' relating
+    // works can change and need locking.
+    let relating_rows = read_relating_anime_for_pages(&mut transaction, &moved_pages).await?;
+    let rename_plan = plan_page_renames(&mut transaction, page_renames).await?;
 
-    let referenced_anime_ids = collect_move_anime_ids(page_moves);
+    let newly_created_ids: HashSet<Uuid> =
+        insert_unmerged_anime_rows(&mut transaction, &sorted_create_ids, transaction_time)
+            .await?
+            .into_iter()
+            .collect();
+
+    let mut referenced_anime_ids: BTreeSet<Uuid> =
+        collect_move_anime_ids(page_moves).into_iter().collect();
+    referenced_anime_ids.extend(&rename_plan.affected_anime_ids);
+    let referenced_anime_ids: Vec<Uuid> = referenced_anime_ids.into_iter().collect();
     let active_locked_anime_ids =
         lock_anime_rows_for_relink(&mut transaction, &referenced_anime_ids, &relating_rows).await?;
 
     ensure_anime_provider_pages(&mut transaction, &touched_pages).await?;
 
-    let current_source_owners =
-        read_current_source_owners(&mut transaction, &touched_pages).await?;
-    let current_partial_links =
-        read_current_partial_links(&mut transaction, &touched_pages).await?;
+    let current_source_owners = read_current_source_owners(&mut transaction, &moved_pages).await?;
+    let current_partial_links = read_current_partial_links(&mut transaction, &moved_pages).await?;
 
-    let mutation_plan =
+    let mut mutation_plan =
         build_relink_mutation_plan(page_moves, &current_source_owners, &current_partial_links)?;
+    mutation_plan
+        .affected_anime_ids
+        .extend(&rename_plan.affected_anime_ids);
 
-    if mutation_plan.affected_anime_ids.is_empty() {
+    if mutation_plan.affected_anime_ids.is_empty() && rename_plan.pending_renames.is_empty() {
         transaction.commit().await?;
         return Ok(Vec::new());
     }
 
     delete_relinked_rows(&mut transaction, &mutation_plan).await?;
     insert_relinked_rows(&mut transaction, &mutation_plan).await?;
+    apply_page_renames(&mut transaction, &rename_plan.pending_renames).await?;
+    // Newly created split works start at version 1 with merge_requested_at = NULL (like
+    // CreateAnime); only pre-existing works get bumped and marked merge_requested_at.
+    let bumped_affected_anime_ids: BTreeSet<Uuid> = mutation_plan
+        .affected_anime_ids
+        .iter()
+        .copied()
+        .filter(|anime_id| !newly_created_ids.contains(anime_id))
+        .collect();
     apply_source_owner_changes(
         &mut transaction,
         SourceChangeNotification {
             source_owner_changes: &mutation_plan.source_owner_changes,
             relating_rows: &relating_rows,
             active_locked_anime_ids: &active_locked_anime_ids,
-            page_affected_anime_ids: &mutation_plan.affected_anime_ids,
+            page_affected_anime_ids: &bumped_affected_anime_ids,
             extra_graph_pairs: BTreeSet::new(),
             transaction_time,
             traceparent,
@@ -1069,6 +1212,469 @@ fn validate_page_moves(page_moves: &[PageMoveInput]) -> Result<(), Error> {
         }
     }
 
+    Ok(())
+}
+
+/// Checks each rename names two work pages of one provider, and no page twice in the batch.
+///
+/// A page named by two renames, or by a rename and a move, has no single place to end up,
+/// and a chain such as `a -> b` with `b -> c` would depend on the order of the renames.
+fn validate_page_renames(
+    page_renames: &[PageRenameInput],
+    page_moves: &[PageMoveInput],
+) -> Result<(), Error> {
+    let mut named_pages: HashSet<&PageKey> = page_moves
+        .iter()
+        .map(|page_move| &page_move.page_key)
+        .collect();
+    for page_rename in page_renames {
+        let PageRenameInput {
+            old_page_key,
+            new_page_key,
+        } = page_rename;
+        for page_key in [old_page_key, new_page_key] {
+            if page_key.entity_type() != EntityType::Anime {
+                return Err(Error::invalid_argument(format!(
+                    "page rename {old_page_key} -> {new_page_key} names {page_key}, \
+                     but renames take only work pages (entity type anime)"
+                )));
+            }
+        }
+        if old_page_key.provider() != new_page_key.provider() {
+            return Err(Error::invalid_argument(format!(
+                "page rename {old_page_key} -> {new_page_key} changes provider from {} to {}; \
+                 a rename keeps its provider, a page of another provider is linked with a move",
+                old_page_key.provider(),
+                new_page_key.provider()
+            )));
+        }
+        if old_page_key == new_page_key {
+            return Err(Error::invalid_argument(format!(
+                "page rename {old_page_key} -> {new_page_key} names the same page twice"
+            )));
+        }
+        for page_key in [old_page_key, new_page_key] {
+            if !named_pages.insert(page_key) {
+                return Err(Error::invalid_argument(format!(
+                    "page {page_key} is named by page rename {old_page_key} -> {new_page_key} \
+                     and by another move or rename in the same request; each page may be \
+                     named once"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Collects the old and new page of every rename as `(provider, address)`.
+fn collect_rename_pages(page_renames: &[PageRenameInput]) -> BTreeSet<(Provider, &str)> {
+    page_renames
+        .iter()
+        .flat_map(|page_rename| [&page_rename.old_page_key, &page_rename.new_page_key])
+        .map(|page_key| (page_key.provider(), page_key.address().as_str()))
+        .collect()
+}
+
+/// Checks whether `page_rename` is valid against current owners and returns its affected works.
+///
+/// Returns `Ok(None)` when the rename was already applied (old page unlinked and new page
+/// already linked to at least one work as a source or partial source).
+///
+/// # Errors
+///
+/// Returns a precondition-failed error when the old and new page are both source pages of works
+/// or neither page belongs to any work.
+fn check_page_rename_ownership(
+    page_rename: &PageRenameInput,
+    source_owners: &SourceOwnerMap,
+    partial_holders: &HashMap<(Provider, &str), Vec<Uuid>>,
+) -> Result<Option<Vec<Uuid>>, Error> {
+    let PageRenameInput {
+        old_page_key,
+        new_page_key,
+    } = page_rename;
+    let old_owner_id = find_source_owner(
+        source_owners,
+        old_page_key.provider(),
+        old_page_key.address().as_str(),
+    );
+    let new_owner_id = find_source_owner(
+        source_owners,
+        new_page_key.provider(),
+        new_page_key.address().as_str(),
+    );
+    if let (Some(old_owner_id), Some(new_owner_id)) = (old_owner_id, new_owner_id) {
+        return Err(Error::new_precondition_failed(format!(
+            "page {old_page_key} of work {old_owner_id} cannot be renamed to \
+             {new_page_key}, since {new_page_key} is already the source page of work \
+             {new_owner_id}; move one of the pages first"
+        )));
+    }
+    let old_partials = partial_holders
+        .get(&(old_page_key.provider(), old_page_key.address().as_str()))
+        .map_or(&[][..], Vec::as_slice);
+    let new_partials = partial_holders
+        .get(&(new_page_key.provider(), new_page_key.address().as_str()))
+        .map_or(&[][..], Vec::as_slice);
+    if old_owner_id.is_none() && old_partials.is_empty() {
+        if new_owner_id.is_some() || !new_partials.is_empty() {
+            return Ok(None);
+        }
+        return Err(Error::new_precondition_failed(format!(
+            "page {old_page_key} cannot be renamed to {new_page_key}, since neither page \
+             belongs to any work"
+        )));
+    }
+    Ok(Some(
+        old_owner_id
+            .into_iter()
+            .chain(old_partials.iter().copied())
+            .collect(),
+    ))
+}
+
+/// Checks each rename against the current links and skips renames already applied.
+///
+/// # Errors
+///
+/// Returns a precondition-failed error when the old and new page of a rename are both source
+/// pages of works or neither page belongs to any work, or a database error when a query fails.
+async fn plan_page_renames<'a>(
+    transaction: &mut Transaction<'_, Postgres>,
+    page_renames: &'a [PageRenameInput],
+) -> Result<PageRenamePlan<'a>, Error> {
+    let mut rename_plan = PageRenamePlan {
+        pending_renames: Vec::with_capacity(page_renames.len()),
+        affected_anime_ids: BTreeSet::new(),
+    };
+    if page_renames.is_empty() {
+        return Ok(rename_plan);
+    }
+    let rename_pages = collect_rename_pages(page_renames);
+    let source_owners = read_current_source_owners(transaction, &rename_pages).await?;
+    let partial_holders = read_partial_holders_by_page(transaction, &rename_pages).await?;
+
+    for page_rename in page_renames {
+        if let Some(affected_ids) =
+            check_page_rename_ownership(page_rename, &source_owners, &partial_holders)?
+        {
+            rename_plan.affected_anime_ids.extend(affected_ids);
+            rename_plan.pending_renames.push(page_rename);
+        }
+    }
+    Ok(rename_plan)
+}
+
+/// Validates `create_anime_ids` for [`relink_pages`] and returns them in sorted order.
+///
+/// Every ID must be a unique `UUIDv7` that receives at least one non-partial source page move
+/// in `page_moves` and is not named as a `from_anime_id`, so a relink can never commit a work
+/// with no source pages.
+fn validate_relink_create_anime_ids(
+    create_anime_ids: &[Uuid],
+    page_moves: &[PageMoveInput],
+) -> Result<Vec<Uuid>, Error> {
+    if create_anime_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let source_receivers: HashSet<Uuid> = page_moves
+        .iter()
+        .filter(|page_move| !page_move.is_partial_source)
+        .map(|page_move| page_move.to_anime_id)
+        .collect();
+    let outgoing_works: HashSet<Uuid> = page_moves
+        .iter()
+        .filter_map(|page_move| page_move.from_anime_id)
+        .collect();
+    let mut sorted_ids = BTreeSet::new();
+    for &anime_id in create_anime_ids {
+        if anime_id.get_version() != Some(Version::SortRand) {
+            return Err(Error::invalid_argument(format!(
+                "create_anime_ids entry {anime_id} must be a UUIDv7"
+            )));
+        }
+        if !sorted_ids.insert(anime_id) {
+            return Err(Error::invalid_argument(format!(
+                "duplicate anime_id {anime_id} in relink_pages create_anime_ids"
+            )));
+        }
+        if !source_receivers.contains(&anime_id) {
+            return Err(Error::invalid_argument(format!(
+                "create_anime_ids entry {anime_id} must receive at least one source page move"
+            )));
+        }
+        if outgoing_works.contains(&anime_id) {
+            return Err(Error::invalid_argument(format!(
+                "create_anime_ids entry {anime_id} cannot also be a from_anime_id"
+            )));
+        }
+    }
+    Ok(sorted_ids.into_iter().collect())
+}
+
+/// Inserts unmerged work rows for `sorted_anime_ids`, skipping works that already exist.
+async fn insert_unmerged_anime_rows(
+    transaction: &mut Transaction<'_, Postgres>,
+    sorted_anime_ids: &[Uuid],
+    transaction_time: DateTime<Utc>,
+) -> Result<Vec<Uuid>, Error> {
+    if sorted_anime_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let inserted_anime_ids: Vec<Uuid> = sqlx::query_scalar!(
+        "INSERT INTO anime (id, created_at, updated_at)
+         SELECT anime_id, $2, $2
+         FROM UNNEST($1::uuid[]) AS entry(anime_id)
+         ON CONFLICT (id) DO NOTHING
+         RETURNING id",
+        sorted_anime_ids,
+        transaction_time,
+    )
+    .fetch_all(&mut **transaction)
+    .await?;
+    Ok(inserted_anime_ids)
+}
+
+/// Reads the works holding each page as a partial source, keyed by `(provider, address)`.
+async fn read_partial_holders_by_page<'a>(
+    transaction: &mut Transaction<'_, Postgres>,
+    anime_pages: &BTreeSet<(Provider, &'a str)>,
+) -> Result<HashMap<(Provider, &'a str), Vec<Uuid>>, Error> {
+    let partial_links = read_current_partial_links(transaction, anime_pages).await?;
+    let mut holders_by_page: HashMap<(Provider, &'a str), Vec<Uuid>> = HashMap::new();
+    for &(provider, address) in anime_pages {
+        for (&(anime_id, link_provider), addresses) in &partial_links {
+            if link_provider == provider && addresses.contains(address) {
+                holders_by_page
+                    .entry((provider, address))
+                    .or_default()
+                    .push(anime_id);
+            }
+        }
+    }
+    Ok(holders_by_page)
+}
+
+/// Moves every row naming each rename's old page key to its new key.
+///
+/// Runs one statement per table over all renames. Where an entity already holds a row naming
+/// the new key, the old row is deleted instead, so the entity keeps one row; a work's partial
+/// link to the new page is dropped once the new page is its source. Every rename keeps its
+/// provider, so only the address column changes.
+///
+/// # Errors
+///
+/// Returns a database error when a statement fails.
+async fn apply_page_renames(
+    transaction: &mut Transaction<'_, Postgres>,
+    pending_renames: &[&PageRenameInput],
+) -> Result<(), Error> {
+    if pending_renames.is_empty() {
+        return Ok(());
+    }
+    let mut provider_names = Vec::with_capacity(pending_renames.len());
+    let mut old_addresses = Vec::with_capacity(pending_renames.len());
+    let mut new_addresses = Vec::with_capacity(pending_renames.len());
+    for page_rename in pending_renames {
+        provider_names.push(page_rename.old_page_key.provider().as_str());
+        old_addresses.push(page_rename.old_page_key.address().as_str());
+        new_addresses.push(page_rename.new_page_key.address().as_str());
+    }
+    let provider_names = provider_names.as_slice();
+    let old_addresses = old_addresses.as_slice();
+    let new_addresses = new_addresses.as_slice();
+
+    sqlx::query!(
+        "UPDATE anime_source link
+         SET address = renamed.new_address
+         FROM UNNEST($1::text[], $2::text[], $3::text[])
+              AS renamed(provider, old_address, new_address)
+         WHERE link.provider = renamed.provider
+           AND link.entity_type = 'anime'
+           AND link.address = renamed.old_address",
+        provider_names as &[&str],
+        old_addresses as &[&str],
+        new_addresses as &[&str],
+    )
+    .execute(&mut **transaction)
+    .await?;
+
+    // Clears the partial links the rename would duplicate, before the update below moves
+    // the rest. The first branch drops a work's link to the old page when the work already
+    // links the new page as a partial source, so the work keeps one link. The second drops a
+    // work's partial link to either page once the new page is that work's source, as the
+    // source update above has just made it, since a work never holds one page in both roles.
+    sqlx::query!(
+        "DELETE FROM anime_partial_source link
+         USING UNNEST($1::text[], $2::text[], $3::text[])
+               AS renamed(provider, old_address, new_address)
+         WHERE link.provider = renamed.provider
+           AND link.entity_type = 'anime'
+           AND (
+               (link.address = renamed.old_address
+                AND EXISTS (
+                    SELECT 1 FROM anime_partial_source kept
+                    WHERE kept.anime_id = link.anime_id
+                      AND kept.provider = renamed.provider
+                      AND kept.entity_type = 'anime'
+                      AND kept.address = renamed.new_address
+                ))
+               OR (link.address IN (renamed.old_address, renamed.new_address)
+                   AND EXISTS (
+                       SELECT 1 FROM anime_source source
+                       WHERE source.anime_id = link.anime_id
+                         AND source.provider = renamed.provider
+                         AND source.entity_type = 'anime'
+                         AND source.address = renamed.new_address
+                   ))
+           )",
+        provider_names as &[&str],
+        old_addresses as &[&str],
+        new_addresses as &[&str],
+    )
+    .execute(&mut **transaction)
+    .await?;
+    sqlx::query!(
+        "UPDATE anime_partial_source link
+         SET address = renamed.new_address
+         FROM UNNEST($1::text[], $2::text[], $3::text[])
+              AS renamed(provider, old_address, new_address)
+         WHERE link.provider = renamed.provider
+           AND link.entity_type = 'anime'
+           AND link.address = renamed.old_address",
+        provider_names as &[&str],
+        old_addresses as &[&str],
+        new_addresses as &[&str],
+    )
+    .execute(&mut **transaction)
+    .await?;
+
+    rename_relation_targets(transaction, provider_names, old_addresses, new_addresses).await?;
+    rename_character_appearances(transaction, provider_names, old_addresses, new_addresses).await
+}
+
+/// Moves relations and relation claims naming each old page to its new page.
+///
+/// # Errors
+///
+/// Returns a database error when a statement fails.
+async fn rename_relation_targets(
+    transaction: &mut Transaction<'_, Postgres>,
+    provider_names: &[&str],
+    old_addresses: &[&str],
+    new_addresses: &[&str],
+) -> Result<(), Error> {
+    sqlx::query!(
+        "DELETE FROM anime_related_anime relation
+         USING UNNEST($1::text[], $2::text[], $3::text[])
+               AS renamed(provider, old_address, new_address)
+         WHERE relation.to_page_provider = renamed.provider
+           AND relation.to_page_address = renamed.old_address
+           AND EXISTS (
+               SELECT 1 FROM anime_related_anime kept
+               WHERE kept.from_anime_id = relation.from_anime_id
+                 AND kept.relation_type = relation.relation_type
+                 AND kept.to_page_provider = renamed.provider
+                 AND kept.to_page_address = renamed.new_address
+           )",
+        provider_names as &[&str],
+        old_addresses as &[&str],
+        new_addresses as &[&str],
+    )
+    .execute(&mut **transaction)
+    .await?;
+    sqlx::query!(
+        "UPDATE anime_related_anime relation
+         SET to_page_address = renamed.new_address
+         FROM UNNEST($1::text[], $2::text[], $3::text[])
+              AS renamed(provider, old_address, new_address)
+         WHERE relation.to_page_provider = renamed.provider
+           AND relation.to_page_address = renamed.old_address",
+        provider_names as &[&str],
+        old_addresses as &[&str],
+        new_addresses as &[&str],
+    )
+    .execute(&mut **transaction)
+    .await?;
+
+    sqlx::query!(
+        "DELETE FROM anime_related_anime_claim claim
+         USING UNNEST($1::text[], $2::text[], $3::text[])
+               AS renamed(provider, old_address, new_address)
+         WHERE claim.to_page_provider = renamed.provider
+           AND claim.to_page_address = renamed.old_address
+           AND EXISTS (
+               SELECT 1 FROM anime_related_anime_claim kept
+               WHERE kept.from_anime_id = claim.from_anime_id
+                 AND kept.provider = claim.provider
+                 AND kept.relation_type = claim.relation_type
+                 AND kept.to_page_provider = renamed.provider
+                 AND kept.to_page_address = renamed.new_address
+           )",
+        provider_names as &[&str],
+        old_addresses as &[&str],
+        new_addresses as &[&str],
+    )
+    .execute(&mut **transaction)
+    .await?;
+    sqlx::query!(
+        "UPDATE anime_related_anime_claim claim
+         SET to_page_address = renamed.new_address
+         FROM UNNEST($1::text[], $2::text[], $3::text[])
+              AS renamed(provider, old_address, new_address)
+         WHERE claim.to_page_provider = renamed.provider
+           AND claim.to_page_address = renamed.old_address",
+        provider_names as &[&str],
+        old_addresses as &[&str],
+        new_addresses as &[&str],
+    )
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
+}
+
+/// Moves character appearances naming each old page to its new page.
+///
+/// # Errors
+///
+/// Returns a database error when a statement fails.
+async fn rename_character_appearances(
+    transaction: &mut Transaction<'_, Postgres>,
+    provider_names: &[&str],
+    old_addresses: &[&str],
+    new_addresses: &[&str],
+) -> Result<(), Error> {
+    sqlx::query!(
+        "DELETE FROM character_animeography appearance
+         USING UNNEST($1::text[], $2::text[], $3::text[])
+               AS renamed(provider, old_address, new_address)
+         WHERE appearance.anime_page_provider = renamed.provider
+           AND appearance.anime_page_address = renamed.old_address
+           AND EXISTS (
+               SELECT 1 FROM character_animeography kept
+               WHERE kept.character_id = appearance.character_id
+                 AND kept.anime_page_provider = renamed.provider
+                 AND kept.anime_page_address = renamed.new_address
+           )",
+        provider_names as &[&str],
+        old_addresses as &[&str],
+        new_addresses as &[&str],
+    )
+    .execute(&mut **transaction)
+    .await?;
+    sqlx::query!(
+        "UPDATE character_animeography appearance
+         SET anime_page_address = renamed.new_address
+         FROM UNNEST($1::text[], $2::text[], $3::text[])
+              AS renamed(provider, old_address, new_address)
+         WHERE appearance.anime_page_provider = renamed.provider
+           AND appearance.anime_page_address = renamed.old_address",
+        provider_names as &[&str],
+        old_addresses as &[&str],
+        new_addresses as &[&str],
+    )
+    .execute(&mut **transaction)
+    .await?;
     Ok(())
 }
 

@@ -14,10 +14,13 @@ use echora_protos::enrichment_service_proto::v1::{
 };
 use echora_protos::postgres_service_proto::v1::postgres_service_client::PostgresServiceClient;
 use echora_protos::postgres_service_proto::v1::{
-    DueCursor as ProtoDueCursor, ListDueEntitiesRequest, ListRequestedMergesRequest,
-    LoadAnimeRequest, LoadCharacterRequest, LoadEpisodeRequest, LoadRefreshStateRequest,
-    RecordRefreshRequest, RefreshOutcome as ProtoRefreshOutcome, SaveAnimeRequest,
-    SaveCharacterRequest, SaveEpisodeRequest, StorePageRequest,
+    CreateAnimeRequest, DeleteAnimeRequest, DueCursor as ProtoDueCursor,
+    FindEntitiesByPagesRequest, ListAnimeSourcePagesRequest, ListDueEntitiesRequest,
+    ListRequestedMergesRequest, LoadAnimeRequest, LoadCharacterRequest, LoadEpisodeRequest,
+    LoadRefreshStateRequest, NewAnime as ProtoNewAnime, PageMove as ProtoPageMove,
+    PageRename as ProtoPageRename, RecordRefreshRequest, RefreshOutcome as ProtoRefreshOutcome,
+    RelinkPagesRequest, SaveAnimeRequest, SaveCharacterRequest, SaveEpisodeRequest,
+    StorePageRequest,
 };
 use echora_protos::shared_proto::v1::{
     EntityType as ProtoEntityType, PageKey as ProtoPageKey, StoredPage,
@@ -28,14 +31,15 @@ use opentelemetry::global;
 use opentelemetry::metrics::Gauge;
 use prost::Message;
 use temporal_workflows::{
-    CatalogueDataPort, CharacterFetchTarget, DueCursor, DueEntitiesRequest, DueEntity,
-    EntityPageSummary, FetchRequestedUpdate, MergeAttemptOutcome, MergeEntityOutput, PortError,
+    AnimePageOwner, CatalogueDataPort, CharacterFetchTarget, CountedRuns, DeleteAnimeAttempt,
+    DueCursor, DueEntitiesRequest, DueEntity, EntityPageSummary, FetchRequestedUpdate,
+    MergeAttemptOutcome, MergeEntityOutput, NewAnime, PageMove, PageRename, PortError,
     REFRESH_TRIGGER_SEARCH_ATTRIBUTE, RecordRefreshInput, RefreshAnimeWorkflow,
     RefreshCharacterWorkflow, RefreshEntityInput, RefreshEpisodeWorkflow, RefreshOutcome,
     RefreshPageOutput, RefreshState, RefreshTarget, RefreshTrigger, SECONDS_PER_DAY,
-    StartEntityWorkflowsInput, SynopsisWorkflowInput, UPDATE_SERVICE_TASK_QUEUE,
-    WorkflowStarterPort, WriteSynopsisWorkflow, build_priority, build_refresh_entity_workflow_id,
-    build_running_refreshes_query, build_write_synopsis_workflow_id, encode_workflow_input,
+    SeedLoadDataPort, StartEntityWorkflowsInput, SynopsisWorkflowInput, UPDATE_SERVICE_TASK_QUEUE,
+    WorkflowStarterPort, WriteSynopsisWorkflow, build_open_bulk_runs_query, build_priority,
+    build_refresh_entity_workflow_id, build_write_synopsis_workflow_id, encode_workflow_input,
     merge_priority,
 };
 use temporalio_client::errors::{
@@ -764,6 +768,199 @@ impl CatalogueDataPort for GrpcCatalogueAdapter {
     }
 }
 
+impl SeedLoadDataPort for GrpcCatalogueAdapter {
+    fn find_anime_page_owners(
+        &self,
+        page_keys: Vec<PageKey>,
+    ) -> BoxFuture<'_, Result<Vec<AnimePageOwner>, PortError>> {
+        let mut postgres = self.postgres.clone();
+        Box::pin(async move {
+            let response = postgres
+                .find_entities_by_pages(FindEntitiesByPagesRequest {
+                    page_keys: page_keys.into_iter().map(ProtoPageKey::from).collect(),
+                })
+                .await
+                .map_err(map_grpc_status)?
+                .into_inner();
+            response
+                .page_owners
+                .into_iter()
+                .map(|page_owner| {
+                    let raw_page_key = page_owner.page_key.ok_or_else(|| {
+                        PortError::non_retryable(format!(
+                            "FindEntitiesByPages returned owner {} without its page_key",
+                            page_owner.entity_id
+                        ))
+                    })?;
+                    Ok(AnimePageOwner {
+                        page_key: PageKey::try_from(raw_page_key)?,
+                        anime_id: parse_uuid(
+                            "FindEntitiesByPages entity_id",
+                            &page_owner.entity_id,
+                        )?,
+                        is_partial_source: page_owner.is_partial_source,
+                        is_missing_or_dead: false,
+                    })
+                })
+                .collect()
+        })
+    }
+
+    fn list_anime_source_pages(
+        &self,
+        anime_ids: Vec<Uuid>,
+    ) -> BoxFuture<'_, Result<Vec<AnimePageOwner>, PortError>> {
+        let mut postgres = self.postgres.clone();
+        Box::pin(async move {
+            let response = postgres
+                .list_anime_source_pages(ListAnimeSourcePagesRequest {
+                    anime_ids: anime_ids.iter().map(Uuid::to_string).collect(),
+                })
+                .await
+                .map_err(map_grpc_status)?
+                .into_inner();
+            response
+                .source_pages
+                .into_iter()
+                .map(|source_page| {
+                    let raw_page_key = source_page.page_key.ok_or_else(|| {
+                        PortError::non_retryable(format!(
+                            "ListAnimeSourcePages returned a page of work {} without its page_key",
+                            source_page.anime_id
+                        ))
+                    })?;
+                    Ok(AnimePageOwner {
+                        page_key: PageKey::try_from(raw_page_key)?,
+                        anime_id: parse_uuid(
+                            "ListAnimeSourcePages anime_id",
+                            &source_page.anime_id,
+                        )?,
+                        is_partial_source: false,
+                        is_missing_or_dead: source_page.is_missing_or_dead,
+                    })
+                })
+                .collect()
+        })
+    }
+
+    fn create_anime(
+        &self,
+        new_works: Vec<NewAnime>,
+    ) -> BoxFuture<'_, Result<Vec<Uuid>, PortError>> {
+        let mut postgres = self.postgres.clone();
+        Box::pin(async move {
+            let response = postgres
+                .create_anime(CreateAnimeRequest {
+                    new_works: new_works
+                        .into_iter()
+                        .map(|new_work| ProtoNewAnime {
+                            anime_id: new_work.anime_id.to_string(),
+                            source_pages: new_work
+                                .source_pages
+                                .into_iter()
+                                .map(ProtoPageKey::from)
+                                .collect(),
+                            partial_source_pages: new_work
+                                .partial_source_pages
+                                .into_iter()
+                                .map(ProtoPageKey::from)
+                                .collect(),
+                        })
+                        .collect(),
+                })
+                .await
+                .map_err(map_grpc_status)?
+                .into_inner();
+            parse_uuid_list("CreateAnime created_anime_ids", &response.created_anime_ids)
+        })
+    }
+
+    fn relink_pages(
+        &self,
+        page_moves: Vec<PageMove>,
+        page_renames: Vec<PageRename>,
+        create_anime_ids: Vec<Uuid>,
+    ) -> BoxFuture<'_, Result<Vec<Uuid>, PortError>> {
+        let mut postgres = self.postgres.clone();
+        Box::pin(async move {
+            let response = postgres
+                .relink_pages(RelinkPagesRequest {
+                    page_moves: page_moves
+                        .into_iter()
+                        .map(|page_move| ProtoPageMove {
+                            page_key: Some(ProtoPageKey::from(page_move.page_key)),
+                            from_anime_id: page_move
+                                .from_anime_id
+                                .map(|anime_id| anime_id.to_string())
+                                .unwrap_or_default(),
+                            to_anime_id: page_move.to_anime_id.to_string(),
+                            is_partial_source: page_move.is_partial_source,
+                        })
+                        .collect(),
+                    page_renames: page_renames
+                        .into_iter()
+                        .map(|page_rename| ProtoPageRename {
+                            old_page_key: Some(ProtoPageKey::from(page_rename.old_page_key)),
+                            new_page_key: Some(ProtoPageKey::from(page_rename.new_page_key)),
+                        })
+                        .collect(),
+                    create_anime_ids: create_anime_ids.iter().map(Uuid::to_string).collect(),
+                })
+                .await
+                .map_err(map_grpc_status)?
+                .into_inner();
+            parse_uuid_list(
+                "RelinkPages affected_anime_ids",
+                &response.affected_anime_ids,
+            )
+        })
+    }
+
+    fn load_anime_version(&self, anime_id: Uuid) -> BoxFuture<'_, Result<Option<i64>, PortError>> {
+        let mut postgres = self.postgres.clone();
+        Box::pin(async move {
+            // LoadRefreshState reads only metadata + version without stored page response bodies.
+            match postgres
+                .load_refresh_state(LoadRefreshStateRequest {
+                    entity_type: ProtoEntityType::Anime as i32,
+                    entity_id: anime_id.to_string(),
+                })
+                .await
+            {
+                Ok(response) => Ok(Some(response.into_inner().version)),
+                // LoadRefreshState skips deleted works, so a work already deleted reads as missing.
+                Err(status) if status.code() == Code::NotFound => Ok(None),
+                Err(status) => Err(map_grpc_status(status)),
+            }
+        })
+    }
+
+    fn delete_anime(
+        &self,
+        anime_id: Uuid,
+        expected_version: i64,
+        merged_into_anime_id: Uuid,
+    ) -> BoxFuture<'_, Result<DeleteAnimeAttempt, PortError>> {
+        let mut postgres = self.postgres.clone();
+        Box::pin(async move {
+            match postgres
+                .delete_anime(DeleteAnimeRequest {
+                    anime_id: anime_id.to_string(),
+                    expected_version,
+                    merged_into_anime_id: Some(merged_into_anime_id.to_string()),
+                })
+                .await
+            {
+                Ok(_) => Ok(DeleteAnimeAttempt::Deleted),
+                Err(status) if status.code() == Code::Aborted => {
+                    Ok(DeleteAnimeAttempt::VersionConflict)
+                }
+                Err(status) => Err(map_grpc_status(status)),
+            }
+        })
+    }
+}
+
 /// Builds the `ListDueEntities` request for one page of `request`.
 fn build_list_due_entities_request(
     request: DueEntitiesRequest,
@@ -1104,21 +1301,22 @@ impl WorkflowStarterPort for TemporalWorkflowStarter {
         })
     }
 
-    fn count_running_refreshes(
+    fn count_open_bulk_runs(
         &self,
         trigger: RefreshTrigger,
+        counted_runs: CountedRuns,
     ) -> BoxFuture<'_, Result<usize, PortError>> {
         let client = self.client.clone();
         Box::pin(async move {
-            let running_count = client
+            let open_count = client
                 .count_workflows(
-                    build_running_refreshes_query(trigger),
+                    build_open_bulk_runs_query(trigger, counted_runs),
                     WorkflowCountOptions::default(),
                 )
                 .await
                 .map_err(|err| PortError::retryable(err.to_string()).with_source(err))?
                 .count();
-            Ok(running_count)
+            Ok(open_count)
         })
     }
 }

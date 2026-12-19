@@ -136,6 +136,7 @@ from work_matching.split_work_check import (
     list_split_work_review_reasons,
 )
 from work_matching.work_entry import WorkEntry
+from work_matching.work_page_keys_file import write_work_page_keys_file
 
 __all__ = [
     "FIRST_WORK",
@@ -224,6 +225,7 @@ __all__ = [
     "read_placements",
     "read_work_number",
     "replace_file_lines",
+    "write_work_page_keys_file",
     "resolve_decided_provider",
     "resolve_named_entries",
     "attach_previous_answers",

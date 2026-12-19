@@ -20,31 +20,33 @@ use echora_protos::enrichment_service_proto::v1::enrichment_service_server::{
     EnrichmentService, EnrichmentServiceServer,
 };
 use echora_protos::enrichment_service_proto::v1::{
-    FetchPageRequest, FetchPageResponse, GetSeedCleaningStatusRequest, HealthRequest,
-    HealthResponse, MergeAnimeRequest, MergeAnimeResponse, MergeCharacterRequest,
-    MergeCharacterResponse, MergeEpisodeRequest, MergeEpisodeResponse, RunPipelineRequest,
-    RunPipelineResponse, StartSeedCleaningRequest,
+    FetchPageRequest, FetchPageResponse, GetSeedCleaningStatusRequest,
+    GetSeedCleaningStatusResponse, HealthRequest, HealthResponse, MergeAnimeRequest,
+    MergeAnimeResponse, MergeCharacterRequest, MergeCharacterResponse, MergeEpisodeRequest,
+    MergeEpisodeResponse, RunPipelineRequest, RunPipelineResponse, StartSeedCleaningRequest,
+    StartSeedCleaningResponse,
 };
 use echora_protos::postgres_service_proto::v1::postgres_service_server::{
     PostgresService, PostgresServiceServer,
 };
 use echora_protos::postgres_service_proto::v1::{
-    CreateAnimeRequest, CreateAnimeResponse, DeleteAnimeRequest, DeleteAnimeResponse, DueEntity,
-    EntityPage, FindEntitiesByPagesRequest, FindEntitiesByPagesResponse, GetAnimeRequest,
-    GetAnimeResponse, GetCharacterRequest, GetCharacterResponse, GetEpisodeRequest,
-    GetEpisodeResponse, ListDueEntitiesRequest, ListDueEntitiesResponse, ListDuePagesRequest,
-    ListDuePagesResponse, ListEntityVersionsRequest, ListEntityVersionsResponse,
-    ListEpisodesRequest, ListEpisodesResponse, ListRequestedMergesRequest,
-    ListRequestedMergesResponse, ListUpcomingEpisodesRequest, ListUpcomingEpisodesResponse,
-    LoadAnimeRequest, LoadAnimeResponse, LoadCharacterRequest, LoadCharacterResponse,
-    LoadEpisodeRequest, LoadEpisodeResponse, LoadRefreshStateRequest, LoadRefreshStateResponse,
-    MarkEpisodeAiredRequest, MarkEpisodeAiredResponse, RecordRefreshRequest, RecordRefreshResponse,
-    RelinkPagesRequest, RelinkPagesResponse, SaveAnimeRequest, SaveAnimeResponse,
-    SaveCharacterRequest, SaveCharacterResponse, SaveEpisodeRequest, SaveEpisodeResponse,
-    StorePageRequest, StorePageResponse,
+    AnimeSourcePage, CreateAnimeRequest, CreateAnimeResponse, DeleteAnimeRequest,
+    DeleteAnimeResponse, DueEntity, EntityPage, FindEntitiesByPagesRequest,
+    FindEntitiesByPagesResponse, GetAnimeRequest, GetAnimeResponse, GetCharacterRequest,
+    GetCharacterResponse, GetEpisodeRequest, GetEpisodeResponse, ListAnimeSourcePagesRequest,
+    ListAnimeSourcePagesResponse, ListDueEntitiesRequest, ListDueEntitiesResponse,
+    ListDuePagesRequest, ListDuePagesResponse, ListEntityVersionsRequest,
+    ListEntityVersionsResponse, ListEpisodesRequest, ListEpisodesResponse,
+    ListRequestedMergesRequest, ListRequestedMergesResponse, ListUpcomingEpisodesRequest,
+    ListUpcomingEpisodesResponse, LoadAnimeRequest, LoadAnimeResponse, LoadCharacterRequest,
+    LoadCharacterResponse, LoadEpisodeRequest, LoadEpisodeResponse, LoadRefreshStateRequest,
+    LoadRefreshStateResponse, MarkEpisodeAiredRequest, MarkEpisodeAiredResponse, PageOwner,
+    RecordRefreshRequest, RecordRefreshResponse, RelinkPagesRequest, RelinkPagesResponse,
+    SaveAnimeRequest, SaveAnimeResponse, SaveCharacterRequest, SaveCharacterResponse,
+    SaveEpisodeRequest, SaveEpisodeResponse, StorePageRequest, StorePageResponse,
 };
 use echora_protos::shared_proto::v1::{
-    EntityType as ProtoEntityType, PageKey, PageResponse, PageSource, RunState, StoredPage,
+    EntityType as ProtoEntityType, PageKey, PageResponse, PageSource, StoredPage,
 };
 use temporal_workflows::{
     RefreshAnimeOutcome, RefreshAnimeWorkflow, RefreshEntityInput, RefreshOutcome, RefreshTrigger,
@@ -54,11 +56,29 @@ use temporalio_client::{
     Client, NamespacedClient as _, WorkflowGetResultOptions, WorkflowStartOptions,
 };
 use tonic::metadata::MetadataValue;
-use tonic::{Request, Response, Status};
+use tonic::{Code, Request, Response, Status};
 use update_service::{FETCH_ERROR_METADATA_KEY, FETCH_ERROR_PROVIDER_BLOCKED};
 use uuid::Uuid;
 
+/// Answers and recorded requests of the seed-load methods.
+#[derive(Default)]
+pub struct SeedLoadMockState {
+    pub page_owners: Vec<PageOwner>,
+    pub source_pages: Vec<AnimeSourcePage>,
+    pub created_anime_ids: Vec<String>,
+    pub affected_anime_ids: Vec<String>,
+    pub delete_failure: Option<Code>,
+    pub load_anime_calls: usize,
+    pub load_refresh_state_requests: Vec<LoadRefreshStateRequest>,
+    pub find_requests: Vec<FindEntitiesByPagesRequest>,
+    pub list_requests: Vec<ListAnimeSourcePagesRequest>,
+    pub create_requests: Vec<CreateAnimeRequest>,
+    pub relink_requests: Vec<RelinkPagesRequest>,
+    pub delete_requests: Vec<DeleteAnimeRequest>,
+}
+
 pub struct MockCatalogueState {
+    pub seed_load: SeedLoadMockState,
     pub pages: Vec<EntityPage>,
     pub merge_version: Option<i32>,
     pub aborted_save: bool,
@@ -97,6 +117,7 @@ pub struct MockCatalogueState {
 impl Default for MockCatalogueState {
     fn default() -> Self {
         Self {
+            seed_load: SeedLoadMockState::default(),
             pages: Vec::new(),
             merge_version: Some(1),
             aborted_save: false,
@@ -143,15 +164,17 @@ struct ConfigurableCatalogueMock {
 impl PostgresService for ConfigurableCatalogueMock {
     async fn load_refresh_state(
         &self,
-        _request: Request<LoadRefreshStateRequest>,
+        request: Request<LoadRefreshStateRequest>,
     ) -> Result<Response<LoadRefreshStateResponse>, Status> {
-        if self
-            .state
-            .lock()
-            .expect("lock")
-            .fail_load_refresh_state_unavailable
         {
-            return Err(Status::unavailable("postgres restarting"));
+            let mut guard = self.state.lock().expect("lock");
+            guard
+                .seed_load
+                .load_refresh_state_requests
+                .push(request.into_inner());
+            if guard.fail_load_refresh_state_unavailable {
+                return Err(Status::unavailable("postgres restarting"));
+            }
         }
         let (
             fail_not_found,
@@ -203,9 +226,12 @@ impl PostgresService for ConfigurableCatalogueMock {
         &self,
         _request: Request<LoadAnimeRequest>,
     ) -> Result<Response<LoadAnimeResponse>, Status> {
-        if self.state.lock().expect("lock").fail_postgres_not_found {
+        let mut guard = self.state.lock().expect("lock");
+        guard.seed_load.load_anime_calls += 1;
+        if guard.fail_postgres_not_found {
             return Err(Status::not_found("missing anime"));
         }
+        drop(guard);
         Ok(Response::new(LoadAnimeResponse {
             version: 1,
             source_pages: vec![StoredPage {
@@ -468,30 +494,61 @@ impl PostgresService for ConfigurableCatalogueMock {
 
     async fn find_entities_by_pages(
         &self,
-        _request: Request<FindEntitiesByPagesRequest>,
+        request: Request<FindEntitiesByPagesRequest>,
     ) -> Result<Response<FindEntitiesByPagesResponse>, Status> {
-        Err(Status::unimplemented("unused"))
+        let mut guard = self.state.lock().expect("lock");
+        guard.seed_load.find_requests.push(request.into_inner());
+        Ok(Response::new(FindEntitiesByPagesResponse {
+            page_owners: guard.seed_load.page_owners.clone(),
+        }))
+    }
+
+    async fn list_anime_source_pages(
+        &self,
+        request: Request<ListAnimeSourcePagesRequest>,
+    ) -> Result<Response<ListAnimeSourcePagesResponse>, Status> {
+        let mut guard = self.state.lock().expect("lock");
+        guard.seed_load.list_requests.push(request.into_inner());
+        Ok(Response::new(ListAnimeSourcePagesResponse {
+            source_pages: guard.seed_load.source_pages.clone(),
+        }))
     }
 
     async fn create_anime(
         &self,
-        _request: Request<CreateAnimeRequest>,
+        request: Request<CreateAnimeRequest>,
     ) -> Result<Response<CreateAnimeResponse>, Status> {
-        Err(Status::unimplemented("unused"))
+        let mut guard = self.state.lock().expect("lock");
+        guard.seed_load.create_requests.push(request.into_inner());
+        Ok(Response::new(CreateAnimeResponse {
+            created_anime_ids: guard.seed_load.created_anime_ids.clone(),
+        }))
     }
 
     async fn relink_pages(
         &self,
-        _request: Request<RelinkPagesRequest>,
+        request: Request<RelinkPagesRequest>,
     ) -> Result<Response<RelinkPagesResponse>, Status> {
-        Err(Status::unimplemented("unused"))
+        let mut guard = self.state.lock().expect("lock");
+        guard.seed_load.relink_requests.push(request.into_inner());
+        Ok(Response::new(RelinkPagesResponse {
+            affected_anime_ids: guard.seed_load.affected_anime_ids.clone(),
+        }))
     }
 
     async fn delete_anime(
         &self,
-        _request: Request<DeleteAnimeRequest>,
+        request: Request<DeleteAnimeRequest>,
     ) -> Result<Response<DeleteAnimeResponse>, Status> {
-        Err(Status::unimplemented("unused"))
+        let mut guard = self.state.lock().expect("lock");
+        guard.seed_load.delete_requests.push(request.into_inner());
+        match guard.seed_load.delete_failure {
+            Some(code) => Err(Status::new(code, "delete refused by the mock")),
+            None => Ok(Response::new(DeleteAnimeResponse {
+                has_changed: true,
+                version: 2,
+            })),
+        }
     }
 }
 
@@ -637,14 +694,14 @@ impl EnrichmentService for ConfigurableCatalogueMock {
     async fn start_seed_cleaning(
         &self,
         _request: Request<StartSeedCleaningRequest>,
-    ) -> Result<Response<RunState>, Status> {
+    ) -> Result<Response<StartSeedCleaningResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
 
     async fn get_seed_cleaning_status(
         &self,
         _request: Request<GetSeedCleaningStatusRequest>,
-    ) -> Result<Response<RunState>, Status> {
+    ) -> Result<Response<GetSeedCleaningStatusResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
 }

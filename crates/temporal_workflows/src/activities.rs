@@ -22,8 +22,14 @@ mod definitions {
         StartEntityWorkflowsInput,
     };
     use crate::refresh_workflow::build_refresh_targets;
+    use crate::seed_load_steps;
+    use crate::seed_load_types::{
+        ApplySeedLoadItemsInput, ApplySeedLoadItemsOutput, PlanSeedLoadInput, SeedLoadPlan,
+        StartSeedLoadRefreshesOutput,
+    };
     use crate::sweep_types::{
-        BulkRefreshSettings, DueEntitiesRequest, StartDueRefreshesInput, StartDueRefreshesOutput,
+        BulkRefreshSettings, CountBulkCapacityInput, DueEntitiesRequest,
+        SignalRequestedMergesInput, StartDueRefreshesInput, StartDueRefreshesOutput,
     };
 
     /// Maximum `Load*` -> `Merge*` -> `Save*` retries inside one merge activity attempt.
@@ -408,7 +414,11 @@ mod definitions {
             input: StartDueRefreshesInput,
         ) -> Result<StartDueRefreshesOutput, ActivityError> {
             let entity_type = input.entity_type;
-            let page_size = self.deps.bulk_settings.page_size().min(input.free_slots);
+            let page_size = self
+                .deps
+                .bulk_settings
+                .page_size()
+                .min(input.remaining_capacity);
             let request = DueEntitiesRequest {
                 entity_type,
                 due_before: input.due_before,
@@ -458,10 +468,10 @@ mod definitions {
 
         /// Sends `merge_requested` to the refresh of each entity with a requested merge.
         ///
-        /// Lists up to one page of `entity_type` entities whose `merge_requested_at` is set
-        /// (`PostgresService.ListRequestedMerges`) and signals each refresh with
-        /// signal-with-start under the `review` trigger (priority 2, fairness key `review`).
-        /// Entities beyond the page keep their mark and are signalled by the next pass.
+        /// Lists up to `min(SWEEP_PAGE_SIZE, remaining_capacity)` entities of `entity_type` whose
+        /// `merge_requested_at` is set (`PostgresService.ListRequestedMerges`) and signals each
+        /// refresh with signal-with-start under the `review` trigger (priority 2, fairness key
+        /// `review`). Entities beyond the limit keep their mark and are signalled by the next pass.
         ///
         /// # Errors
         ///
@@ -471,9 +481,17 @@ mod definitions {
         pub async fn signal_requested_merges(
             self: Arc<Self>,
             ctx: ActivityContext,
-            entity_type: EntityType,
+            input: SignalRequestedMergesInput,
         ) -> Result<usize, ActivityError> {
-            let limit = self.deps.bulk_settings.page_size();
+            let limit = self
+                .deps
+                .bulk_settings
+                .page_size()
+                .min(input.remaining_capacity);
+            if limit == 0 {
+                return Ok(0);
+            }
+            let entity_type = input.entity_type;
             run_with_heartbeats(
                 &ctx,
                 self.deps.heartbeat_interval,
@@ -500,7 +518,8 @@ mod definitions {
             .await
         }
 
-        /// Returns how many more of `trigger`'s refreshes may start below `MAX_PENDING_BULK_REFRESHES`.
+        /// Returns how many more open runs of `counted_runs` under `trigger` may start below
+        /// `MAX_PENDING_BULK_REFRESHES`.
         ///
         /// `0` when the cap is reached. The count comes from Temporal's visibility store, which
         /// lags slightly behind new starts, so the cap is approximate.
@@ -509,24 +528,94 @@ mod definitions {
         ///
         /// Returns a retryable [`ActivityError`] if Temporal's visibility store cannot be queried.
         #[activity]
-        pub async fn count_free_bulk_refresh_slots(
+        pub async fn count_remaining_bulk_capacity(
             self: Arc<Self>,
             _ctx: ActivityContext,
-            trigger: RefreshTrigger,
+            input: CountBulkCapacityInput,
         ) -> Result<u32, ActivityError> {
-            let running_refreshes = self
+            let open_runs = self
                 .deps
                 .ports
                 .starter()
-                .count_running_refreshes(trigger)
+                .count_open_bulk_runs(input.trigger, input.counted_runs)
                 .await
                 .map_err(PortError::into_activity_error)?;
-            let running_count = u32::try_from(running_refreshes).unwrap_or(u32::MAX);
+            let open_count = u32::try_from(open_runs).unwrap_or(u32::MAX);
             Ok(self
                 .deps
                 .bulk_settings
                 .max_pending_bulk_refreshes()
-                .saturating_sub(running_count))
+                .saturating_sub(open_count))
+        }
+
+        /// Reads the cleaned seed, decides the seed load's plan and writes it to the seed store.
+        ///
+        /// Checks the seed's SHA-256 against the one the load was started with, looks up the
+        /// stored owner of every page it lists, and returns only the plan's key, hash and item
+        /// counts, since the plan itself is far past Temporal's payload limit.
+        ///
+        /// # Errors
+        ///
+        /// Returns a non-retryable [`ActivityError`] for a missing, changed or malformed seed,
+        /// or a retryable one when PostgreSQL or the seed store cannot be reached.
+        #[activity]
+        pub async fn plan_seed_load(
+            self: Arc<Self>,
+            ctx: ActivityContext,
+            input: PlanSeedLoadInput,
+        ) -> Result<SeedLoadPlan, ActivityError> {
+            let heartbeat_detail = format!("seed-plan:{}", input.seed_key);
+            run_with_heartbeats(
+                &ctx,
+                self.deps.heartbeat_interval,
+                || heartbeat_detail.clone(),
+                || seed_load_steps::plan_seed_load(&self.deps.ports, input),
+            )
+            .await
+        }
+
+        /// Applies a run of the plan's create, relink or delete items.
+        ///
+        /// # Errors
+        ///
+        /// Returns a non-retryable [`ActivityError`] for a changed plan or an ownership
+        /// conflict, or a retryable one when PostgreSQL or the seed store cannot be reached.
+        #[activity]
+        pub async fn apply_seed_load_items(
+            self: Arc<Self>,
+            ctx: ActivityContext,
+            input: ApplySeedLoadItemsInput,
+        ) -> Result<ApplySeedLoadItemsOutput, ActivityError> {
+            let heartbeat_detail = format!("seed-apply:{}", input.first_item);
+            run_with_heartbeats(
+                &ctx,
+                self.deps.heartbeat_interval,
+                || heartbeat_detail.clone(),
+                || seed_load_steps::apply_seed_load_items(&self.deps.ports, input),
+            )
+            .await
+        }
+
+        /// Starts the refreshes of a run of the plan's refresh items under the `seed` trigger.
+        ///
+        /// # Errors
+        ///
+        /// Returns a non-retryable [`ActivityError`] for a changed plan, or a retryable one
+        /// when Temporal or the seed store cannot be reached.
+        #[activity]
+        pub async fn start_seed_load_refreshes(
+            self: Arc<Self>,
+            ctx: ActivityContext,
+            input: ApplySeedLoadItemsInput,
+        ) -> Result<StartSeedLoadRefreshesOutput, ActivityError> {
+            let heartbeat_detail = format!("seed-refresh:{}", input.first_item);
+            run_with_heartbeats(
+                &ctx,
+                self.deps.heartbeat_interval,
+                || heartbeat_detail.clone(),
+                || seed_load_steps::start_seed_load_refreshes(&self.deps.ports, input),
+            )
+            .await
         }
     }
 

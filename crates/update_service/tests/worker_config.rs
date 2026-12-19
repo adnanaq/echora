@@ -13,6 +13,7 @@ use common::{CommonSettings, ObservabilitySettings};
 use echora_domain::{EntityType, Provider};
 use echora_protos::postgres_service_proto::v1::EntityPage;
 use echora_protos::shared_proto::v1::{EntityType as ProtoEntityType, PageKey as ProtoPageKey};
+use object_store::ObjectStoreExt as _;
 use support::{
     MockCatalogueState, complete_refresh_workflow, find_free_port,
     start_configurable_mock_grpc_server, start_mock_grpc_server,
@@ -166,6 +167,10 @@ fn settings_from_vars_no_vars_uses_defaults() -> anyhow::Result<()> {
         BulkRefreshSettings::default()
     );
     assert_eq!(
+        settings.seed_store_url.as_str(),
+        "file:///app/data/seed_cleaning"
+    );
+    assert_eq!(
         settings.refresh_settings().budgeted_providers(),
         &settings.budgeted_providers
     );
@@ -196,7 +201,12 @@ fn settings_from_vars_overrides_replace_defaults() -> anyhow::Result<()> {
         ("SWEEP_PAGE_SIZE", "250"),
         ("ON_DEMAND_REFRESH_AGE_YEARS", "0"),
         ("MAX_PENDING_BULK_REFRESHES", "100"),
+        ("SEED_STORE_URL", "s3://echora-seed/cleaning"),
     ])?;
+    assert_eq!(
+        settings.seed_store_url.as_str(),
+        "s3://echora-seed/cleaning"
+    );
     assert_eq!(
         settings
             .budgeted_providers
@@ -255,6 +265,7 @@ fn settings_from_vars_overrides_replace_defaults() -> anyhow::Result<()> {
     assert!(debug_output.contains("anidb_daily_budget"));
     assert!(debug_output.contains("budgeted_providers"));
     assert!(debug_output.contains("bulk_refresh_settings"));
+    assert!(debug_output.contains("seed_store_url"));
     Ok(())
 }
 
@@ -304,6 +315,16 @@ fn settings_from_vars_invalid_budget_and_sweep_values_fail() {
             "MAX_PENDING_BULK_REFRESHES",
             "0",
             "invalid sweep settings: max_pending_bulk_refreshes must be >= 1, got 0",
+        ),
+        (
+            "SEED_STORE_URL",
+            "data/seed_cleaning",
+            "invalid SEED_STORE_URL: \"data/seed_cleaning\" is not a URL",
+        ),
+        (
+            "SEED_STORE_URL",
+            "ftp://seed-host/cleaning",
+            "invalid SEED_STORE_URL: \"ftp://seed-host/cleaning\" names no store object_store knows",
         ),
     ] {
         let error_message = load_settings_error(&[(setting_name, raw_value)]);
@@ -1385,5 +1406,37 @@ matching.numTaskqueueReadPartitions:
     value: 1
 ";
     assert!(parse_temporal_dynamic_config(namespaced_yaml).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn settings_open_seed_store_roots_keys_at_url_path_and_refuses_unsupported_store()
+-> anyhow::Result<()> {
+    let seed_folder =
+        std::env::temp_dir().join(format!("echora-seed-store-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&seed_folder)?;
+    let seed_store_url = format!("file://{}", seed_folder.display());
+    let seed_store =
+        load_settings(&[("SEED_STORE_URL", seed_store_url.as_str())])?.open_seed_store()?;
+    seed_store
+        .put(
+            &object_store::path::Path::from("cleaned_seed.jsonl"),
+            b"{}\n".to_vec().into(),
+        )
+        .await?;
+    assert_eq!(
+        std::fs::read(seed_folder.join("cleaned_seed.jsonl"))?,
+        b"{}\n"
+    );
+    std::fs::remove_dir_all(&seed_folder)?;
+
+    let unsupported_error = load_settings(&[("SEED_STORE_URL", "s3://echora-seed/cleaning")])?
+        .open_seed_store()
+        .expect_err("an s3 store needs the aws feature");
+    assert!(
+        format!("{unsupported_error:#}").contains(
+            "SEED_STORE_URL s3://echora-seed/cleaning names a store this build cannot open"
+        )
+    );
     Ok(())
 }

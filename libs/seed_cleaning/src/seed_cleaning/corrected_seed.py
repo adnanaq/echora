@@ -3,7 +3,8 @@
 The cleaned seed, ``cleaned_seed.jsonl``, is every work entry as all of the
 run's corrections leave it, one work per line with its source and
 partial-source page keys (``write_cleaned_seed``), leaving out the entries
-an unsettled review case still holds. The seed load reads it.
+an unsettled review case still holds. The seed load reads it, checked against
+its hash in ``cleaned_seed.jsonl.sha256`` (``write_work_page_keys_file``).
 
 Split works are looked for in a second pass, over the entries the first pass
 leaves (doubled providers resolved, linked pages added), so a page moved or
@@ -41,7 +42,7 @@ from work_matching import (
     WorkEntry,
     WorkPageKeys,
     find_held_back_entries,
-    replace_file_lines,
+    write_work_page_keys_file,
 )
 
 
@@ -143,7 +144,7 @@ def write_cleaned_seed(
     known_work_entries: KnownWorkEntriesFromSeed,
     reasons_by_page_key: Mapping[str, Sequence[str]],
 ) -> dict[str, tuple[str, ...]]:
-    """Write the cleaned seed in place of its file, one work per line.
+    """Write the cleaned seed in place of its file, one work per line, with its hash.
 
     The downloaded release is only read: the cleaned seed is the release with
     every correction applied, written to a file of its own.
@@ -169,10 +170,10 @@ def write_cleaned_seed(
         for entry, _ in list_identified_entries(corrected_entries, known_work_entries)
     ]
     held_back_entries = find_held_back_entries(entries, reasons_by_page_key)
-    replace_file_lines(
+    write_work_page_keys_file(
         path,
         (
-            WorkPageKeys.from_work_entry(entry).model_dump_json() + "\n"
+            WorkPageKeys.from_work_entry(entry)
             for entry in entries
             if entry.reference_page_key not in held_back_entries
         ),

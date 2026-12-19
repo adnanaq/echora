@@ -72,7 +72,7 @@ const RECORD_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 const STANDARD_MAX_ATTEMPTS: u32 = 5;
 
 /// Returns the standard 5-attempt exponential retry policy for Update Service activities.
-fn standard_retry_policy() -> RetryPolicy {
+pub(crate) fn standard_retry_policy() -> RetryPolicy {
     RetryPolicy::builder()
         .maximum_attempts(STANDARD_MAX_ATTEMPTS)
         .build()

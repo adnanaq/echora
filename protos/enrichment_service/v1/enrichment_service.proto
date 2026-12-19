@@ -23,9 +23,9 @@ service EnrichmentService {
   // Maps stored character pages and applies corrections into one character.
   rpc MergeCharacter(MergeCharacterRequest) returns (MergeCharacterResponse);
   // Starts a background seed-cleaning run if none is active.
-  rpc StartSeedCleaning(StartSeedCleaningRequest) returns (shared_proto.v1.RunState);
+  rpc StartSeedCleaning(StartSeedCleaningRequest) returns (StartSeedCleaningResponse);
   // Reports whether a seed-cleaning run is active and the last exit code.
-  rpc GetSeedCleaningStatus(GetSeedCleaningStatusRequest) returns (shared_proto.v1.RunState);
+  rpc GetSeedCleaningStatus(GetSeedCleaningStatusRequest) returns (GetSeedCleaningStatusResponse);
 }
 
 // Empty request for health checks.
@@ -142,7 +142,17 @@ message StartSeedCleaningRequest {
   bool refetch_stored = 4;
 }
 
+// Response containing the current seed-cleaning run state.
+message StartSeedCleaningResponse {
+  shared_proto.v1.RunState run_state = 1;
+}
+
 // Request for the current seed-cleaning run state.
 message GetSeedCleaningStatusRequest {
   string data_dir = 1;
+}
+
+// Response containing the current seed-cleaning run state.
+message GetSeedCleaningStatusResponse {
+  shared_proto.v1.RunState run_state = 1;
 }

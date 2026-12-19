@@ -6,7 +6,7 @@ The Temporal worker binary for Echora's Update Service. It opens one Temporal cl
 
 | Queue | What runs on it |
 | --- | --- |
-| `update-service` | `RefreshAnimeWorkflow`, `RefreshEpisodeWorkflow`, `RefreshCharacterWorkflow`, `SweepCatalogueWorkflow`, `RequestedMergesWorkflow`, `load_refresh_state`, `record_page_failure`, `merge_anime`, `merge_episode`, `merge_character`, `start_entity_workflows`, `record_refresh`, `start_due_refreshes`, `signal_requested_merges`, and `has_bulk_refresh_capacity` |
+| `update-service` | `RefreshAnimeWorkflow`, `RefreshEpisodeWorkflow`, `RefreshCharacterWorkflow`, `SweepCatalogueWorkflow`, `RequestedMergesWorkflow`, `LoadSeedReleaseWorkflow`, `load_refresh_state`, `record_page_failure`, `merge_anime`, `merge_episode`, `merge_character`, `start_entity_workflows`, `record_refresh`, `start_due_refreshes`, `signal_requested_merges`, `count_remaining_bulk_capacity`, `plan_seed_load`, `apply_seed_load_items` and `start_seed_load_refreshes` |
 | `provider-<name>` | `refresh_page` fetches for that provider, one queue per provider the enrichment service fetches |
 
 ## Configuration
@@ -45,7 +45,8 @@ Worker Versioning, shutdown drain, downstream gRPC endpoints, and refresh defaul
 | `BUDGETED_PROVIDERS` | `anidb` | Comma-separated providers whose work and character pages refreshes never fetch; a set but blank value budgets none |
 | `SWEEP_PAGE_SIZE` | `500` | Entities the sweep lists and starts per page, and requested merges signalled per kind per pass; 1 to 1000 |
 | `ON_DEMAND_REFRESH_AGE_YEARS` | `30` | Works first aired longer ago, with their episodes and characters, refresh only when opened; 0 to 1000 |
-| `MAX_PENDING_BULK_REFRESHES` | `500` | Running refreshes a sweep or seed load allows before it waits |
+| `MAX_PENDING_BULK_REFRESHES` | `500` | Running refreshes a sweep or seed load allows before it waits; the seed load also waits while this many of its refreshes' agent runs are open |
+| `SEED_STORE_URL` | `file:///app/data/seed_cleaning` | Where the seed load reads the cleaned seed and writes `seed_load_plan.jsonl`, through the `object_store` crate; a `file://` folder today, an `s3://` bucket once the store exists. The compose files mount the seed-cleaning folder at this path |
 
 The binary refuses to start when a value is not one it accepts, when `WORKER_VERSIONING_BEHAVIOR` is set with versioning off, when the namespace does not exist on the server, or when `RefreshTrigger` exists with a non-`Keyword` type.
 
@@ -63,6 +64,7 @@ On `SIGINT` or `SIGTERM`, every worker stops polling, finishes the tasks it is r
 # Locally, against the dev Temporal container
 docker compose --env-file .env -f docker/docker-compose.dev.yml up -d temporal
 cargo run -p update_service -- configure-queues   # one-shot: applies server-side provider queue RPS limits
+cargo run -p update_service -- start-seed-load cleaned_seed.jsonl <sha256>   # starts seed-release (FAIL if running)
 cargo run -p update_service
 
 # In Docker, with the rest of the dev stack

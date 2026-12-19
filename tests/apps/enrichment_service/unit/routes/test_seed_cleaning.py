@@ -47,7 +47,7 @@ async def test_start_seed_cleaning_route_delegates_to_runner(tmp_path: Path) -> 
 
     response = await start_seed_cleaning(runtime, request, context)
 
-    assert response.is_running is True
+    assert response.run_state.is_running is True
     runner.start_run.assert_called_once_with(
         seed_file=seed_file,
         data_dir=data_dir,
@@ -95,7 +95,7 @@ async def test_start_seed_cleaning_route_defaults_enable_incremental_fetch(
 
     response = await start_seed_cleaning(runtime, request, context)
 
-    assert response.is_running is True
+    assert response.run_state.is_running is True
     runner.start_run.assert_called_once_with(
         seed_file=seed_file,
         data_dir=data_dir,
@@ -143,8 +143,8 @@ async def test_get_seed_cleaning_status_route_reads_runner_state(
     )
     response = await get_seed_cleaning_status(runtime, request, context)
 
-    assert response.is_running is False
-    assert response.last_exit_code == 0
+    assert response.run_state.is_running is False
+    assert response.run_state.last_exit_code == 0
     runner.read_run_state.assert_called_once_with(tmp_path)
 
 
@@ -247,5 +247,8 @@ async def test_enrichment_routes_seed_cleaning_rpcs_delegate_to_handlers(
         context,
     )
 
-    assert start_response.is_running is True
-    assert (status_response.is_running, status_response.last_exit_code) == (False, 0)
+    assert start_response.run_state.is_running is True
+    assert (
+        status_response.run_state.is_running,
+        status_response.run_state.last_exit_code,
+    ) == (False, 0)

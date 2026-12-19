@@ -1,0 +1,23 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO anime (id, created_at, updated_at)\n         SELECT anime_id, $2, $2\n         FROM UNNEST($1::uuid[]) AS entry(anime_id)\n         ON CONFLICT (id) DO NOTHING\n         RETURNING id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "Timestamptz"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "7f19bfbd633a9daef38a2d57d836b05c6ccdf592747d99ae878d033745c667f2"
+}

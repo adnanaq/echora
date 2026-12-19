@@ -66,6 +66,7 @@ The Agent Service is a second worker, written in Python with the [Temporal Pytho
   - `agent-model` for the Agent Service's writer attempts and judge runs, whose slots follow the vLLM servers. (ECHO-165)
   - `agent-search` for the Agent Service's web searches, run as standalone activities, whose rate limit follows what the search engines accept. (ECHO-165)
   - One `provider-<name>` queue per provider. (~~ECHO-113~~)
+  - `episode-tracking` for the episode trackers, whose worker uses the auto-upgrade versioning behaviour. (ECHO-118)
 - **Scaling:** add worker replicas. Temporal spreads tasks across every worker polling a queue, and the rate limits below stay the same however many workers there are. (ECHO-95)
 
 ---
@@ -152,7 +153,7 @@ A limit set this way takes precedence over `max_task_queue_activities_per_second
 [Worker Versioning](https://temporal.io/blog/replay-2026-product-announcements) is generally available and replaces the older build-ID versioning. A running workflow stays on the worker version that started it, so a deploy never breaks a workflow in flight, and workflow code needs no patching branches for every change. Each workflow type picks its behaviour by how long it runs:
 
 - **Pinned:** refreshes and `RunAgentBranchWorkflow`, which finish in minutes, so an old worker version drains quickly. The Python worker sets this through `WorkerDeploymentConfig`.
-- **Moves to new code:** `SweepCatalogueWorkflow`, `LoadSeedReleaseWorkflow`, `FetchBudgetedPagesWorkflow` and the Agent Service's `FillBlankFieldsWorkflow` continue as new between batches and take the new version there. Episode trackers, which live up to two weeks, use auto-upgrade, with patching where their steps change.
+- **Moves to new code:** `SweepCatalogueWorkflow`, `LoadSeedReleaseWorkflow`, `FetchBudgetedPagesWorkflow` and the Agent Service's `FillBlankFieldsWorkflow` continue as new between batches and take the new version there. Episode trackers, which live up to two weeks, use auto-upgrade, with patching where their steps change. The Rust SDK sets the behaviour per worker, not per workflow type, so the trackers run on their own `episode-tracking` queue, whose worker defaults to auto-upgrade while the other queues stay pinned. (ECHO-118)
 
 ~~A one-day spike with the Rust SDK proves each feature the workflows use before the Update Service is built: the `USE_EXISTING` conflict policy, signal-with-start, schedules, search attributes and visibility counts, priority and fairness keys, and Worker Versioning. The Rust SDK's worker options take deployment-based versioning through `WorkerDeploymentOptions`. (ECHO-95)~~
 
@@ -232,7 +233,7 @@ The password comes from the environment file, never from the compose file. The d
 - **Activity retries and timeouts**: set per activity. Starting values are in [[update_service#Activity timeouts|Update Service]]. (~~ECHO-111~~)
 - **Workflow timeouts**: long-running workflows continue as new instead of growing one history.
   - The daily sweep continues as new between pages, and when Temporal suggests it while waiting for its refreshes to drain. (~~ECHO-117~~)
-  - The seed load continues as new between batches. (ECHO-120)
+  - The seed load continues as new between batches. (~~ECHO-120~~)
 - **Payload size**: activities pass only IDs, keys and flags, never page bodies or merged records. See [[update_service#Only references pass through Temporal|Update Service]]. (~~ECHO-111~~)
 
 ---

@@ -157,8 +157,20 @@ class StartSeedCleaningRequest(_message.Message):
     refetch_stored: bool
     def __init__(self, seed_file: _Optional[str] = ..., data_dir: _Optional[str] = ..., no_fetch: _Optional[bool] = ..., refetch_stored: _Optional[bool] = ...) -> None: ...
 
+class StartSeedCleaningResponse(_message.Message):
+    __slots__ = ("run_state",)
+    RUN_STATE_FIELD_NUMBER: _ClassVar[int]
+    run_state: _review_cases_pb2.RunState
+    def __init__(self, run_state: _Optional[_Union[_review_cases_pb2.RunState, _Mapping]] = ...) -> None: ...
+
 class GetSeedCleaningStatusRequest(_message.Message):
     __slots__ = ("data_dir",)
     DATA_DIR_FIELD_NUMBER: _ClassVar[int]
     data_dir: str
     def __init__(self, data_dir: _Optional[str] = ...) -> None: ...
+
+class GetSeedCleaningStatusResponse(_message.Message):
+    __slots__ = ("run_state",)
+    RUN_STATE_FIELD_NUMBER: _ClassVar[int]
+    run_state: _review_cases_pb2.RunState
+    def __init__(self, run_state: _Optional[_Union[_review_cases_pb2.RunState, _Mapping]] = ...) -> None: ...

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE anime_source link\n         SET address = renamed.new_address\n         FROM UNNEST($1::text[], $2::text[], $3::text[])\n              AS renamed(provider, old_address, new_address)\n         WHERE link.provider = renamed.provider\n           AND link.entity_type = 'anime'\n           AND link.address = renamed.old_address",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "30c6b636317551a118e50466e840d7ce72fd2371f189e27ba025a319b5ccbd40"
+}

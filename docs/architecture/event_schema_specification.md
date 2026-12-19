@@ -392,6 +392,7 @@ service PostgresService {
 
   // Work creation, page links and soft-deletion
   rpc FindEntitiesByPages(FindEntitiesByPagesRequest) returns (FindEntitiesByPagesResponse);  // ~~(ECHO-107)~~
+  rpc ListAnimeSourcePages(ListAnimeSourcePagesRequest) returns (ListAnimeSourcePagesResponse);  // ~~(ECHO-120)~~
   rpc CreateAnime(CreateAnimeRequest) returns (CreateAnimeResponse);  // ~~(ECHO-107)~~
   rpc RelinkPages(RelinkPagesRequest) returns (RelinkPagesResponse);  // ~~(ECHO-107)~~
   rpc DeleteAnime(DeleteAnimeRequest) returns (DeleteAnimeResponse);  // ~~(ECHO-107)~~
@@ -401,6 +402,7 @@ service PostgresService {
   rpc RecordRefresh(RecordRefreshRequest) returns (RecordRefreshResponse);  // ~~(ECHO-108)~~
   rpc ListDueEntities(ListDueEntitiesRequest) returns (ListDueEntitiesResponse);  // ~~(ECHO-108)~~ ~~(ECHO-176)~~
   rpc ListUpcomingEpisodes(ListUpcomingEpisodesRequest) returns (ListUpcomingEpisodesResponse);  // ~~(ECHO-108)~~
+  rpc GetEpisodeAiring(GetEpisodeAiringRequest) returns (GetEpisodeAiringResponse);  // (ECHO-118)
   rpc ListRequestedMerges(ListRequestedMergesRequest) returns (ListRequestedMergesResponse);  // ~~(ECHO-108)~~
   rpc MarkEpisodeAired(MarkEpisodeAiredRequest) returns (MarkEpisodeAiredResponse);  // (ECHO-103)
 
@@ -565,6 +567,20 @@ message PageOwner {  // ~~(ECHO-107)~~
   int64 version = 4;                         // the entity's current version, which DeleteAnime needs as expected_version
 }
 
+message ListAnimeSourcePagesRequest {  // ~~(ECHO-120)~~
+  repeated string anime_ids = 1;             // 1 to 1,000 works
+}
+
+message ListAnimeSourcePagesResponse {  // ~~(ECHO-120)~~
+  repeated AnimeSourcePage source_pages = 1; // a deleted or unknown work has none
+}
+
+message AnimeSourcePage {  // ~~(ECHO-120)~~
+  string anime_id = 1;
+  shared_proto.v1.PageKey page_key = 2;
+  bool is_missing_or_dead = 3;               // provider_page.is_dead OR missing_since IS NOT NULL
+}
+
 message CreateAnimeRequest {  // ~~(ECHO-107)~~
   repeated NewAnime new_works = 1;
 }
@@ -581,10 +597,11 @@ message CreateAnimeResponse {  // ~~(ECHO-107)~~
 
 message RelinkPagesRequest {  // ~~(ECHO-107)~~
   repeated PageMove page_moves = 1;
-  repeated PageRename page_renames = 2;      // (ECHO-120)
+  repeated PageRename page_renames = 2;      // ~~(ECHO-120)~~
+  repeated string create_anime_ids = 3;      // ~~(ECHO-120)~~ UUIDv7s created atomically for pure splits
 }
 
-message PageRename {  // (ECHO-120)
+message PageRename {  // ~~(ECHO-120)~~
   shared_proto.v1.PageKey old_page_key = 1;  // the address the provider no longer uses
   shared_proto.v1.PageKey new_page_key = 2;  // same provider and entity type
 }
@@ -632,6 +649,7 @@ message DueEntity {  // (ECHO-108)
 
 message ListUpcomingEpisodesRequest {  // (ECHO-108)
   int32 window_days = 1;                     // 0 to 36500
+  int32 retry_days = 2;                      // 0 to 36500 (ECHO-118)
 }
 
 message ListUpcomingEpisodesResponse {  // (ECHO-108)
@@ -643,6 +661,20 @@ message UpcomingEpisode {  // (ECHO-108)
   optional string episode_id = 2;            // unset when the work has not listed it yet
   int32 episode_number = 3;
   google.protobuf.Timestamp expected_air_at = 4;
+}
+
+message GetEpisodeAiringRequest {  // (ECHO-118)
+  string anime_id = 1;
+  int32 episode_number = 2;
+}
+
+message GetEpisodeAiringResponse {  // (ECHO-118)
+  optional string episode_id = 1;                         // unset when no episode row has this number
+  optional google.protobuf.Timestamp aired_at = 2;        // the merged episode's air date
+  optional google.protobuf.Timestamp expected_air_at = 3; // aired_at, else the broadcast's time for this number
+  bool has_aired_notification = 4;                        // MarkEpisodeAired already wrote it
+  bool is_on_hiatus = 5;                                  // the work's latest hiatus covers today
+  optional google.protobuf.Timestamp work_refreshed_at = 6; // when the work's last refresh finished
 }
 
 message LoadRefreshStateRequest {  // (ECHO-108) ~~(ECHO-176)~~
@@ -949,7 +981,9 @@ message DuePage {  // (ECHO-108)
 - ~~**`CreateAnime` and `RelinkPages`** recompute, in the same transaction, the `graph_edge` rows of every pair a linked or moved page touches: the pairs of the work that gains the page and those of the work that loses it. A relation stores only its target page, so it follows the page with no update. They also increase the version of every work that gains or loses a page, and of every work whose relation now points at a different work, so a merge that loaded before the move starts again. (ECHO-107) (ECHO-133)~~
 - ~~**`CreateAnime` writes partial-source links** from the cleaned seed. `SaveAnime` never writes them. (ECHO-107)~~
 - **`RelinkPages` frees the episode pages of a lost source page.** When a work loses a source page, by a move or a demotion to partial source, the same transaction deletes the episode pages and list entries its episodes held from that page, and increases those episodes' versions, so the work gaining the page can link them. An episode that keeps pages, list entries or corrections is marked for a merge; the losing work's next save deletes one left with nothing. (~~ECHO-117~~)
-- **`RelinkPages` renames pages.** Each `PageRename` moves every row naming the old work page key to the new key, in the same transaction as the moves: the source link in `anime_source`, the partial-source links in `anime_partial_source`, the relations other works store by that page (`anime_related_anime`, `anime_related_anime_claim`) and the appearances characters store by it (`character_animeography`). A row already naming the new key is kept once. The work keeps the page, so no graph edge changes, but its version increases, `merge_requested_at` is set and it is returned in `affected_anime_ids`, since its new page has never been fetched. The old `provider_page` row stays with no work, and a rename already applied is a no-op on retry. (ECHO-120)
+- **`RelinkPages` creates split works atomically.** `create_anime_ids` accepts UUIDv7s for pure-split works that receive only moved pages and have no unowned pages for `CreateAnime`. Each ID is inserted with `ON CONFLICT (id) DO NOTHING` (with `merge_requested_at` empty and `version = 1`) in the same transaction before applying moves, must receive at least one non-partial source move, and cannot be a `from_anime_id`. (~~ECHO-120~~)
+- **`RelinkPages` renames pages.** Each `PageRename` moves every row naming the old work page key to the new key, in the same transaction as the moves: the source link in `anime_source`, the partial-source links in `anime_partial_source`, the relations other works store by that page (`anime_related_anime`, `anime_related_anime_claim`) and the appearances characters store by it (`character_animeography`). A row already naming the new key is kept once. The work keeps the page, so no graph edge changes and no relating work or character changes, but the work holding it as a source and every work holding it as a partial source get a new version, `merge_requested_at` and a place in `affected_anime_ids`, since the new page has never been fetched. The old `provider_page` row stays with no work, and a rename whose old page no work holds while the new one is already held (as a source or partial source) was already applied and is a no-op. A rename across providers, of a non-work page, or naming a page another move or rename in the request names is `INVALID_ARGUMENT`. A rename whose two pages are both works' source pages, or whose old and new pages belong to no work at all, is `FAILED_PRECONDITION`. (~~ECHO-120~~)
+- **`ListAnimeSourcePages`** returns every source page of up to 1,000 undeleted works from one read-only snapshot, ordered by work and page, along with `is_missing_or_dead` (`provider_page.is_dead OR missing_since IS NOT NULL`). The seed load reads it for each stored work a seed touches, so its plan sees the pages a release no longer lists and only renames an unlisted held page once the provider has confirmed it missing or dead. More than 1,000 works is `INVALID_ARGUMENT`. (~~ECHO-120~~)
 - **`Get*` answers `NOT_FOUND`** for an entity that is deleted or not merged yet, so consumers confirm deletes by reading back. Otherwise they return the entity with its version, which the vector service stores in the point. (ECHO-108)
 - **`ListEntityVersions`** pages through the visible entities of one kind with their versions, for the vector service's comparison job. (ECHO-108)
 - ~~**`StorePage` records a missing page instead of deleting it.** A fetch with `is_not_found` sets `missing_since` and counts the answer, and keeps the stored responses. Two answers a day apart create a `dead_page` review item, or, once the provider is trusted, set `is_dead`. Seed releases never remove pages. See [[Database Schema#4. Writes and Deletes|Database Schema]]. (ECHO-97)~~
@@ -981,7 +1015,8 @@ message DuePage {  // (ECHO-108)
 - **`ListDueEntities`** pages one entity type's due entities by `(next_refresh_at, id)` from a fixed cutoff, through a `DueCursor` holding the previous page's last row. `RecordRefresh` sets `next_refresh_at` past the cutoff for every refresh that finishes, so a sweep never picks the same entity twice. (ECHO-108) ~~(ECHO-176)~~
 - ~~**Paged lists are bounded.** Every `page_size`, and the `limit` of `ListRequestedMerges`, is 1 to 1,000, so one call never returns everything at once. A larger value is `INVALID_ARGUMENT`. (ECHO-176)~~
 - ~~**A save keeps its entity's ID.** `SaveAnime`, `SaveEpisode` and `SaveCharacter` refuse with `INVALID_ARGUMENT` an entity whose `id` is set and differs from the request's, since an ID is assigned once and never changes. (ECHO-176)~~
-- **`ListUpcomingEpisodes`** returns the listed episodes airing in the window, and also the next episode a work's broadcast announces before any provider lists it, with `episode_id` unset. (ECHO-108)
+- **`ListUpcomingEpisodes`** returns the listed episodes airing in the window, and also the next episode a work's broadcast announces before any provider lists it, with `episode_id` unset. (ECHO-108) The window runs from `retry_days` back to `window_days` ahead, and an episode whose aired notification is written is left out, so an episode that has not appeared is tracked again on each of its retry days. (ECHO-118)
+- **`GetEpisodeAiring`** answers what an episode tracker checks after each wait, for one work and episode number. It returns the episode's ID when a row has that number, the merged episode's `aired_at`, whether its aired notification is written, the time it is expected, by the same rule as `ListUpcomingEpisodes`, whether the work's latest hiatus covers today, and when the work's last refresh finished. The tracker counts the episode as aired once it is stored with an air time that has passed and the work's last refresh finished after that time, so the data it reads was fetched after the episode was due. The tracker reads the expected time to follow a moved air time, and `aired_at` to see that the episode is stored as aired. `MarkEpisodeAired` cannot answer this, since it reports no notification both for an episode that has not aired and for one already notified. It reads one episode row through `episode_number_uniq` and one `anime_broadcast` row by its key, so each check holds a PostgreSQL connection only briefly, where `ListEpisodes` would read every episode of the work. A deleted or unmerged work answers `NOT_FOUND`, which ends the tracker. (ECHO-118)
 - **`GetEntityFieldStates` to `AddFeelTerms`** serve the Agent Service's workflows (ECHO-162) and its feel pass (ECHO-163). What each reads and writes, and why, is in [[agent_service|Agent Service]]'s PostgreSQL Service methods. `SaveAiFieldOutcomes` writes a run's fields in one transaction and skips a field that already holds a value or an open draft, so a retried save writes nothing twice.
 - **`ListFranchiseLinks`** streams one row per pair of works joined by a franchise link, after the crossover rule, with whether a reviewer confirmed it. **`CreateLinkCheckApprovals`** writes a `link_check` approval request per candidate and skips a candidate that already has an open request. See [[Database Schema#Link check|Database Schema]]. (P-ECHO-22)
 - **`ExportCorrections`** streams every correction, crossover mark and confirmed link, for a file kept in the repository. **`ImportCorrections`** loads that file into a rebuilt database, skipping rows it already holds. (P-ECHO-15)
