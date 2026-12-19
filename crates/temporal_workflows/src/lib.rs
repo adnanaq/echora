@@ -80,7 +80,7 @@ pub use refresh_workflow::{
 #[doc(inline)]
 pub use seed_load_plan::{
     SeedLoadError, build_seed_load_plan, check_file_sha256, compute_sha256_hex,
-    parse_plan_lines_prefix, read_plan_items, read_seed_lines, write_plan_lines,
+    parse_plan_lines_prefix, read_seed_lines, write_plan_lines,
 };
 #[doc(inline)]
 pub use seed_load_types::{

@@ -893,49 +893,6 @@ pub fn write_plan_lines(plan_items: &[SeedLoadPlanItem]) -> Result<Vec<u8>, Seed
     Ok(plan_bytes)
 }
 
-/// Reads `item_count` plan items from index `first_item` of a plan file.
-///
-/// # Errors
-///
-/// Returns a [`SeedLoadError`] naming `plan_key` and the line when a line is not a plan item,
-/// or when the file ends before the last requested item.
-pub fn read_plan_items(
-    plan_key: &str,
-    plan_text: &str,
-    first_item: u64,
-    item_count: u32,
-) -> Result<Vec<SeedLoadPlanItem>, SeedLoadError> {
-    // An index past usize skips every line, so the short-file check below reports it.
-    let first_index = usize::try_from(first_item).unwrap_or(usize::MAX);
-    let wanted_count = usize::try_from(item_count).unwrap_or(usize::MAX);
-    let plan_items = plan_text
-        .lines()
-        .enumerate()
-        .skip(first_index)
-        .take(wanted_count)
-        .map(|(line_index, line_text)| {
-            serde_json::from_str(line_text).map_err(|err| {
-                SeedLoadError::new(
-                    SeedLoadErrorKind::MalformedPlan,
-                    format!(
-                        "{plan_key} line {} is not a plan item: {err}",
-                        line_index.saturating_add(1)
-                    ),
-                )
-            })
-        })
-        .collect::<Result<Vec<SeedLoadPlanItem>, SeedLoadError>>()?;
-    if plan_items.len() < wanted_count {
-        return Err(build_truncated_plan_error(
-            plan_key,
-            first_item,
-            item_count,
-            plan_items.len(),
-        ));
-    }
-    Ok(plan_items)
-}
-
 /// Parses `item_count` plan items from the start of `plan_slice` and returns the bytes consumed.
 ///
 /// Used with byte-range reads starting at the workflow's `byte_offset`, so each batch parses only
@@ -1756,7 +1713,7 @@ mod tests {
     }
 
     #[test]
-    fn read_plan_items_reads_written_range_and_refuses_short_file() {
+    fn parse_plan_lines_prefix_reads_batches_and_refuses_bad_lines() {
         let plan_items = vec![
             build_refresh_item(build_work_id(1), true),
             build_refresh_item(build_work_id(2), false),
@@ -1767,19 +1724,20 @@ mod tests {
         ];
         let plan_bytes = write_plan_lines(&plan_items).expect("written plan");
         let plan_text = std::str::from_utf8(&plan_bytes).expect("UTF-8 plan");
-        assert_eq!(
-            read_plan_items("plan.jsonl", plan_text, 1, 2).expect("plan range"),
-            plan_items[1..].to_vec()
-        );
+        let (_, two_items_consumed) =
+            parse_plan_lines_prefix("plan.jsonl", plan_text, 0, 2).expect("first two items");
+        let third_item_text =
+            &plan_text[usize::try_from(two_items_consumed).expect("offset fits")..];
         let truncated_error =
-            read_plan_items("plan.jsonl", plan_text, 2, 2).expect_err("short plan");
+            parse_plan_lines_prefix("plan.jsonl", third_item_text, 2, 2).expect_err("short plan");
         assert!(truncated_error.is_truncated_plan());
         assert_eq!(
             truncated_error.to_string(),
             "plan.jsonl ends before item 3; the load asked for items 2 to 3"
         );
-        let malformed_plan_error = read_plan_items("plan.jsonl", "{\"step\":\"unknown\"}\n", 0, 1)
-            .expect_err("unknown plan item");
+        let malformed_plan_error =
+            parse_plan_lines_prefix("plan.jsonl", "{\"step\":\"unknown\"}\n", 0, 1)
+                .expect_err("unknown plan item");
         assert!(malformed_plan_error.is_malformed_plan());
         assert!(
             malformed_plan_error

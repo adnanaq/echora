@@ -19,7 +19,7 @@ use crate::ports::{PortError, SeedLoadDataPort, UpdateServicePorts};
 use crate::refresh_types::{RefreshTarget, RefreshTrigger, StartEntityWorkflowsInput};
 use crate::seed_load_plan::{
     SeedLoadError, build_seed_load_plan, check_file_sha256, compute_sha256_hex,
-    parse_plan_lines_prefix, read_plan_items, read_seed_lines, write_plan_lines,
+    parse_plan_lines_prefix, read_seed_lines, write_plan_lines,
 };
 use crate::seed_load_types::{
     AnimePageOwner, ApplySeedLoadItemsInput, ApplySeedLoadItemsOutput, DeleteAnimeAttempt,
@@ -49,12 +49,23 @@ async fn read_checked_file(
     key: &str,
     expected_sha256: &str,
 ) -> Result<String, PortError> {
-    let location = StorePath::from(key);
-    let file_bytes = match store.get(&location).await {
-        Ok(get_result) => get_result.bytes().await,
+    let file_bytes = fetch_file_bytes(store, key).await?;
+    check_file_sha256(key, &file_bytes, expected_sha256).map_err(refuse_file)?;
+    decode_file_text(key, file_bytes)
+}
+
+/// Fetches a whole file from the seed store.
+///
+/// # Errors
+///
+/// Returns a non-retryable [`PortError`] when the key is missing, or a retryable one when the
+/// store cannot be reached.
+async fn fetch_file_bytes(store: &dyn ObjectStore, key: &str) -> Result<Vec<u8>, PortError> {
+    let fetched_bytes = match store.get(&StorePath::from(key)).await {
+        Ok(get_result) => get_result.bytes().await.map(Vec::from),
         Err(err) => Err(err),
-    }
-    .map_err(|err| {
+    };
+    fetched_bytes.map_err(|err| {
         if matches!(err, object_store::Error::NotFound { .. }) {
             PortError::non_retryable(format!(
                 "the seed store has no {key}; check the key the load was started with"
@@ -64,9 +75,12 @@ async fn read_checked_file(
             PortError::retryable(format!("the seed store cannot read {key}: {err}"))
                 .with_source(err)
         }
-    })?;
-    check_file_sha256(key, &file_bytes, expected_sha256).map_err(refuse_file)?;
-    String::from_utf8(file_bytes.to_vec()).map_err(|err| {
+    })
+}
+
+/// Decodes a fetched file as UTF-8 text, refusing it non-retryably when it is not.
+fn decode_file_text(key: &str, file_bytes: Vec<u8>) -> Result<String, PortError> {
+    String::from_utf8(file_bytes).map_err(|err| {
         PortError::non_retryable(format!("{key} is not UTF-8 text: {err}")).with_source(err)
     })
 }
@@ -214,23 +228,42 @@ fn summarize_plan(
     plan
 }
 
-/// Maps an `ETag` precondition failure to a non-retryable hash-mismatch error naming both hashes
-/// when the current plan bytes can be read.
+/// Builds the non-retryable error for a plan file that changed after the load wrote it.
+///
+/// The operator never passes the plan's hash, so the error asks for a new load, which plans
+/// again, rather than for a different hash. `current_sha256` is `None` when the changed file
+/// could not be read back.
+fn refuse_changed_plan(
+    key: &str,
+    current_sha256: Option<&str>,
+    expected_sha256: &str,
+) -> PortError {
+    let current_hash_text = current_sha256.map_or_else(String::new, |sha256| {
+        format!(" now has SHA-256 {sha256} and")
+    });
+    refuse_file(SeedLoadError::hash_mismatch(format!(
+        "{key}{current_hash_text} changed since the load wrote it with SHA-256 \
+         {expected_sha256}; start the load again, which writes a new plan"
+    )))
+}
+
+/// Maps an `ETag` precondition failure to the changed-plan error.
+///
+/// Names both hashes when the current plan bytes can be read back.
 async fn report_changed_plan(
     store: &dyn ObjectStore,
     key: &str,
     expected_sha256: &str,
 ) -> PortError {
-    if let Ok(get_result) = store.get(&StorePath::from(key)).await
-        && let Ok(current_bytes) = get_result.bytes().await
-        && let Err(hash_error) = check_file_sha256(key, &current_bytes, expected_sha256)
-    {
-        return refuse_file(hash_error);
-    }
-    refuse_file(SeedLoadError::hash_mismatch(format!(
-        "{key} changed since the plan was written (expected SHA-256 {expected_sha256}); start \
-         the load again"
-    )))
+    let current_sha256 = match store.get(&StorePath::from(key)).await {
+        Ok(get_result) => get_result
+            .bytes()
+            .await
+            .ok()
+            .map(|current_bytes| compute_sha256_hex(&current_bytes)),
+        Err(_) => None,
+    };
+    refuse_changed_plan(key, current_sha256.as_deref(), expected_sha256)
 }
 
 /// Reads one conditional range chunk from `location`, appending it to `buffer`.
@@ -343,15 +376,59 @@ async fn read_item_run(
     if let Some(expected_etag) = input.plan_etag.as_deref() {
         return read_item_run_by_range(seed_store, input, expected_etag).await;
     }
-    let plan_text = read_checked_file(seed_store, &input.plan_key, &input.plan_sha256).await?;
-    let plan_items = read_plan_items(
+    let plan_text = read_plan_file(seed_store, &input.plan_key, &input.plan_sha256).await?;
+    let plan_slice = plan_text.get(byte_offset_index(input)?..).ok_or_else(|| {
+        PortError::non_retryable(format!(
+            "{} has {} bytes, but the load continues from byte {}",
+            input.plan_key,
+            plan_text.len(),
+            input.byte_offset
+        ))
+    })?;
+    let (plan_items, bytes_consumed) = parse_plan_lines_prefix(
         &input.plan_key,
-        &plan_text,
+        plan_slice,
         input.first_item,
         input.item_count,
     )
     .map_err(refuse_file)?;
-    Ok((plan_items, 0))
+    Ok((plan_items, input.byte_offset.saturating_add(bytes_consumed)))
+}
+
+/// Converts the run's byte offset into an index into the plan text.
+fn byte_offset_index(input: &ApplySeedLoadItemsInput) -> Result<usize, PortError> {
+    usize::try_from(input.byte_offset).map_err(|err| {
+        PortError::non_retryable(format!(
+            "{} byte offset {} does not fit in memory on this worker",
+            input.plan_key, input.byte_offset
+        ))
+        .with_source(err)
+    })
+}
+
+/// Reads the whole plan file and checks its SHA-256 against the written one.
+///
+/// Used only when the store gives no `ETag` for conditional range reads.
+///
+/// # Errors
+///
+/// Returns a non-retryable [`PortError`] when the key is missing, the plan changed or is not
+/// UTF-8, or a retryable one when the store cannot be reached.
+async fn read_plan_file(
+    store: &dyn ObjectStore,
+    key: &str,
+    expected_sha256: &str,
+) -> Result<String, PortError> {
+    let plan_bytes = fetch_file_bytes(store, key).await?;
+    let current_sha256 = compute_sha256_hex(&plan_bytes);
+    if !current_sha256.eq_ignore_ascii_case(expected_sha256) {
+        return Err(refuse_changed_plan(
+            key,
+            Some(&current_sha256),
+            expected_sha256,
+        ));
+    }
+    decode_file_text(key, plan_bytes)
 }
 
 /// Applies a run of create, relink or delete items; returns how many it applied and next offset.

@@ -995,10 +995,15 @@ async fn seed_load_item_runs_changed_plan_and_wrong_step_refused() {
         .await
         .expect_err("changed plan refused");
     let changed_plan_text = read_failure_text(&changed_plan_error);
-    assert!(changed_plan_text.contains("seed_load_plan.jsonl has SHA-256"));
+    assert!(changed_plan_text.contains(&format!(
+        "seed_load_plan.jsonl now has SHA-256 {plan_sha256} and changed since the load wrote it \
+         with SHA-256 {}; start the load again, which writes a new plan",
+        compute_sha256_hex(b"another plan")
+    )));
+    assert!(!changed_plan_text.contains("current hash"));
     assert_eq!(
         changed_plan_text
-            .matches("seed_load_plan.jsonl has SHA-256")
+            .matches("seed_load_plan.jsonl now has SHA-256")
             .count(),
         1,
         "non-retryable file refusal must not duplicate its message in a nested source: {changed_plan_text}"
@@ -1017,7 +1022,11 @@ async fn seed_load_item_runs_changed_plan_and_wrong_step_refused() {
         )
         .await
         .expect_err("stale etag refused non-retryably");
-    assert!(read_failure_text(&stale_etag_error).contains("seed_load_plan.jsonl has SHA-256"));
+    let stale_etag_text = read_failure_text(&stale_etag_error);
+    assert!(stale_etag_text.contains(&format!(
+        "seed_load_plan.jsonl now has SHA-256 {plan_sha256} and changed since the load wrote it"
+    )));
+    assert!(stale_etag_text.contains("start the load again, which writes a new plan"));
 
     let refresh_in_apply_error = env
         .run(
@@ -1146,7 +1155,7 @@ fn build_open_agent_runs_query_counts_open_agent_runs_of_trigger() {
 }
 
 #[tokio::test]
-async fn apply_seed_load_items_reads_multi_chunk_range_and_falls_back_to_sha256_without_etag() {
+async fn apply_seed_load_items_reads_multi_chunk_range_across_batches() {
     let catalogue = FakeCatalogue::default();
     let seed_store = Arc::new(InMemory::new());
     // Build a plan larger than the 256 KiB range chunk so conditional range reads cross
@@ -1204,14 +1213,30 @@ async fn apply_seed_load_items_reads_multi_chunk_range_and_falls_back_to_sha256_
         u64::try_from(plan_bytes.len()).expect("plan len fits u64")
     );
     assert_eq!(catalogue.state.lock().expect("lock").works.len(), 2_600);
+}
 
-    // Without an ETag, reading falls back to full-file SHA-256 verification and refuses changes.
-    let single_item = [SeedLoadPlanItem::Create(NewAnime {
-        anime_id: Uuid::now_v7(),
-        source_pages: vec!["mal:anime:999999".parse().expect("valid page key")],
-        partial_source_pages: Vec::new(),
-    })];
-    let (fallback_sha256, _) = write_plan(&seed_store, &single_item).await;
+#[tokio::test]
+async fn apply_seed_load_items_without_etag_continues_from_returned_offset_and_refuses_changes() {
+    let catalogue = FakeCatalogue::default();
+    let seed_store = Arc::new(InMemory::new());
+    let env = build_activity_environment(&catalogue, Some(Arc::clone(&seed_store)));
+    let fallback_items: Vec<SeedLoadPlanItem> = ["mal:anime:999998", "mal:anime:999999"]
+        .into_iter()
+        .map(|page_text| {
+            SeedLoadPlanItem::Create(NewAnime {
+                anime_id: Uuid::now_v7(),
+                source_pages: vec![page_text.parse().expect("valid page key")],
+                partial_source_pages: Vec::new(),
+            })
+        })
+        .collect();
+    let fallback_bytes = write_plan_lines(&fallback_items).expect("fallback plan bytes");
+    let first_line_len = fallback_bytes
+        .iter()
+        .position(|&byte| byte == b'\n')
+        .expect("first plan line")
+        + 1;
+    let (fallback_sha256, _) = write_plan(&seed_store, &fallback_items).await;
     let fallback_output = env
         .run(
             UpdateServiceActivities::apply_seed_load_items,
@@ -1220,6 +1245,28 @@ async fn apply_seed_load_items_reads_multi_chunk_range_and_falls_back_to_sha256_
         .await
         .expect("fallback SHA-256 read succeeds when ETag is absent");
     assert_eq!(fallback_output.items_applied, 1);
+    assert_eq!(
+        fallback_output.next_byte_offset,
+        u64::try_from(first_line_len).expect("line len fits u64")
+    );
+    let second_fallback_output = env
+        .run(
+            UpdateServiceActivities::apply_seed_load_items,
+            build_item_run(
+                fallback_sha256.clone(),
+                None,
+                1,
+                fallback_output.next_byte_offset,
+                1,
+            ),
+        )
+        .await
+        .expect("fallback read continues from the returned byte offset");
+    assert_eq!(second_fallback_output.items_applied, 1);
+    assert_eq!(
+        second_fallback_output.next_byte_offset,
+        u64::try_from(fallback_bytes.len()).expect("plan len fits u64")
+    );
 
     // Overwriting the plan causes the no-ETag fallback to refuse with both hashes.
     let _ = write_plan(&seed_store, &[]).await;
