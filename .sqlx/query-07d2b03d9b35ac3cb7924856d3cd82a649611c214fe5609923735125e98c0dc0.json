@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        DELETE FROM episode_source link\n        USING UNNEST($1::uuid[], $2::text[]) AS target(episode_id, provider)\n        WHERE link.episode_id = target.episode_id AND link.provider = target.provider\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "07d2b03d9b35ac3cb7924856d3cd82a649611c214fe5609923735125e98c0dc0"
+}

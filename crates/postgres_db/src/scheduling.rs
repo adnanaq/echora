@@ -5,8 +5,8 @@
 //! - the daily sweep pages [`list_due_entities`] for each entity type from a fixed cutoff, and
 //!   reads [`list_requested_merges`] first;
 //! - a refresh starts with [`load_refresh_state`] and ends with [`record_refresh`];
-//! - episode tracking reads [`list_upcoming_episodes`], and the budgeted fetcher
-//!   [`list_due_pages`];
+//! - episode tracking reads [`crate::list_upcoming_episodes`] and [`crate::read_episode_airing`],
+//!   and the budgeted fetcher [`list_due_pages`];
 //! - the vector service's comparison job pages [`list_entity_versions`].
 //!
 //! The due queries, [`load_refresh_state`] and [`list_requested_merges`] read the tables, since
@@ -81,12 +81,6 @@ pub struct EntityPageRecord {
     pub fetch_failures: i32,
 }
 
-/// Largest day window `ListUpcomingEpisodes` accepts.
-///
-/// A window of a hundred years covers every schedule the services use. Bounding it keeps
-/// `make_interval(days => ...)` added to `now()` inside PostgreSQL's timestamp range.
-pub const MAX_WINDOW_DAYS: i32 = 36_500;
-
 /// Parameters of one page of a due query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DueEntitiesQuery {
@@ -118,19 +112,6 @@ pub struct DueEntityRecord {
     pub entity_id: Uuid,
     /// When the entity is next due, or `None` when it is due now.
     pub next_refresh_at: Option<DateTime<Utc>>,
-}
-
-/// An episode expected to air within the tracking window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UpcomingEpisodeRecord {
-    /// The work's ID.
-    pub anime_id: Uuid,
-    /// The episode's ID, or `None` when no episode row exists for the announced number yet.
-    pub episode_id: Option<Uuid>,
-    /// The episode number.
-    pub episode_number: i32,
-    /// When the episode is expected to air.
-    pub expected_air_at: DateTime<Utc>,
 }
 
 /// A visible entity's ID and version.
@@ -286,7 +267,7 @@ pub async fn load_refresh_state(
 ///
 /// - `Succeeded` and `PagesFailed`: `refreshed_at = now()`, `refresh_failures = 0`, and
 ///   `next_refresh_at = now() + refresh_after`.
-/// - `Failed`: `refresh_failed_at = now()`, one more `refresh_failures`, and
+/// - `Failed`: `refreshed_at = now()`, one more `refresh_failures`, and
 ///   `next_refresh_at = now() + 2^refresh_failures` hours, at most a week; `refresh_after`
 ///   and `has_nothing_to_merge` are ignored.
 ///
@@ -473,7 +454,7 @@ async fn record_failed_refresh(
             sqlx::query!(
                 r#"
                 UPDATE anime
-                SET refresh_failed_at = now(),
+                SET refreshed_at = now(),
                     refresh_failures = refresh_failures + 1,
                     next_refresh_at = now() + make_interval(
                         hours => least(power(2, least(refresh_failures + 1, $2))::int, $3)),
@@ -492,7 +473,7 @@ async fn record_failed_refresh(
             sqlx::query!(
                 r#"
                 UPDATE episode
-                SET refresh_failed_at = now(),
+                SET refreshed_at = now(),
                     refresh_failures = refresh_failures + 1,
                     next_refresh_at = now() + make_interval(
                         hours => least(power(2, least(refresh_failures + 1, $2))::int, $3)),
@@ -511,7 +492,7 @@ async fn record_failed_refresh(
             sqlx::query!(
                 r#"
                 UPDATE character
-                SET refresh_failed_at = now(),
+                SET refreshed_at = now(),
                     refresh_failures = refresh_failures + 1,
                     next_refresh_at = now() + make_interval(
                         hours => least(power(2, least(refresh_failures + 1, $2))::int, $3)),
@@ -572,14 +553,14 @@ fn validate_due_query(query: &DueEntitiesQuery) -> Result<(), Error> {
 ///   source page belongs to a budgeted provider is not refreshed daily; its due time applies.
 ///   An episode always merges.
 ///
-/// - **Works** are due when their `next_refresh_at` is before `due_before` and they are not
-///   older than `on_demand_refresh_age_years`.
-/// - **Episodes** are due the same way, and only those of ongoing and upcoming works. An episode
-///   is older when its work is. Those of finished works refresh when opened or when their work's
-///   save changes them.
-/// - **Characters** are due through a work the sweep refreshes itself, found through their
-///   `character_animeography` pages: an undeleted work that is ongoing or upcoming and not
-///   older. A character with no such work is left out.
+/// - **Works** are due when their `next_refresh_at` is before `due_before` and they are
+///   ongoing, upcoming, or not older than `on_demand_refresh_age_years`.
+/// - **Episodes** are due the same way, and only those of ongoing and upcoming works whose
+///   `aired_at` is unset or at or before `due_before`. Future-dated episodes are owned by
+///   episode tracking instead of the weekly sweep. Those of finished works refresh when opened
+///   or when their work's save changes them.
+/// - **Characters** are due through any undeleted ongoing or upcoming work listed in their
+///   `character_animeography` pages. A character with no such work is left out.
 ///
 /// # Examples
 ///
@@ -643,11 +624,13 @@ async fn list_due_anime(
         WHERE deleted_at IS NULL
           AND (
                 (coalesce(next_refresh_at, '-infinity'::timestamptz) < $1
-                 AND (year IS NULL OR year > extract(year FROM now())::int - $2))
+                 AND (status IN ('ONGOING', 'UPCOMING')
+                      OR year IS NULL
+                      OR year > extract(year FROM now())::int - $2))
              OR (coalesce(merge_version, 0) < $6
-                 AND coalesce(greatest(refreshed_at, refresh_failed_at), '-infinity'::timestamptz) < $1
+                 AND coalesce(refreshed_at, '-infinity'::timestamptz) < $1
                  AND (refresh_failures = 0 OR coalesce(next_refresh_at, '-infinity'::timestamptz) < $1)
-                 AND (greatest(refreshed_at, refresh_failed_at) IS NULL
+                 AND (refreshed_at IS NULL
                       OR EXISTS (
                           SELECT 1
                           FROM anime_source link
@@ -690,19 +673,18 @@ async fn list_due_episodes(
           AND (
                 (coalesce(episode.next_refresh_at, '-infinity'::timestamptz) < $1
                  AND anime.status IN ('ONGOING', 'UPCOMING')
-                 AND (anime.year IS NULL OR anime.year > extract(year FROM now())::int - $2))
-             OR (coalesce(episode.merge_version, 0) < $6
-                 AND coalesce(greatest(episode.refreshed_at, episode.refresh_failed_at), '-infinity'::timestamptz) < $1
+                 AND (episode.aired_at IS NULL OR episode.aired_at <= $1))
+             OR (coalesce(episode.merge_version, 0) < $5
+                 AND coalesce(episode.refreshed_at, '-infinity'::timestamptz) < $1
                  AND (episode.refresh_failures = 0
                       OR coalesce(episode.next_refresh_at, '-infinity'::timestamptz) < $1))
           )
           AND (coalesce(episode.next_refresh_at, '-infinity'::timestamptz), episode.id)
-              > (coalesce($3, '-infinity'::timestamptz), coalesce($4, '00000000-0000-0000-0000-000000000000'::uuid))
+              > (coalesce($2, '-infinity'::timestamptz), coalesce($3, '00000000-0000-0000-0000-000000000000'::uuid))
         ORDER BY coalesce(episode.next_refresh_at, '-infinity'::timestamptz), episode.id
-        LIMIT $5
+        LIMIT $4
         "#,
         query.due_before,
-        query.on_demand_refresh_age_years,
         query.previous_page_cursor.and_then(|cursor| cursor.next_refresh_at),
         query.previous_page_cursor.map(|cursor| cursor.entity_id),
         i64::from(query.page_size),
@@ -737,13 +719,12 @@ async fn list_due_characters(
                      WHERE appearance.character_id = character.id
                        AND anime.deleted_at IS NULL
                        AND anime.status IN ('ONGOING', 'UPCOMING')
-                       AND (anime.year IS NULL OR anime.year > extract(year FROM now())::int - $2)
                  ))
-             OR (coalesce(character.merge_version, 0) < $6
-                 AND coalesce(greatest(character.refreshed_at, character.refresh_failed_at), '-infinity'::timestamptz) < $1
+             OR (coalesce(character.merge_version, 0) < $5
+                 AND coalesce(character.refreshed_at, '-infinity'::timestamptz) < $1
                  AND (character.refresh_failures = 0
                       OR coalesce(character.next_refresh_at, '-infinity'::timestamptz) < $1)
-                 AND (greatest(character.refreshed_at, character.refresh_failed_at) IS NULL
+                 AND (character.refreshed_at IS NULL
                       OR EXISTS (
                           SELECT 1
                           FROM character_source link
@@ -754,12 +735,11 @@ async fn list_due_characters(
                       )))
           )
           AND (coalesce(character.next_refresh_at, '-infinity'::timestamptz), character.id)
-              > (coalesce($3, '-infinity'::timestamptz), coalesce($4, '00000000-0000-0000-0000-000000000000'::uuid))
+              > (coalesce($2, '-infinity'::timestamptz), coalesce($3, '00000000-0000-0000-0000-000000000000'::uuid))
         ORDER BY coalesce(character.next_refresh_at, '-infinity'::timestamptz), character.id
-        LIMIT $5
+        LIMIT $4
         "#,
         query.due_before,
-        query.on_demand_refresh_age_years,
         query.previous_page_cursor.and_then(|cursor| cursor.next_refresh_at),
         query.previous_page_cursor.map(|cursor| cursor.entity_id),
         i64::from(query.page_size),
@@ -768,86 +748,6 @@ async fn list_due_characters(
     .fetch_all(pool)
     .await?;
     Ok(due_records)
-}
-
-/// Lists episodes of ongoing and upcoming works expected to air within `window_days`.
-///
-/// Two kinds of episode are returned, both from merged, undeleted works:
-///
-/// - Merged episodes whose `aired_at` falls in the window and whose aired notification is not
-///   written yet. The window starts 24 hours back, so a delayed episode stays tracked.
-/// - The next episode a work's broadcast announces, at its announced time, unless a merged
-///   episode with that number already has an air date. It carries the episode's ID when a row
-///   for the number exists but has no air date yet, and no ID when no row exists.
-///
-/// Rows are ordered by expected air time.
-///
-/// # Examples
-///
-/// ```no_run
-/// # async fn example(pool: &sqlx::PgPool) -> Result<(), postgres_db::Error> {
-/// let upcoming_episodes = postgres_db::list_upcoming_episodes(pool, 7).await?;
-/// assert!(upcoming_episodes
-///     .windows(2)
-///     .all(|pair| pair[0].expected_air_at <= pair[1].expected_air_at));
-/// # Ok(())
-/// # }
-/// ```
-///
-/// # Errors
-///
-/// Returns an invalid-argument error when `window_days` is negative or above
-/// [`MAX_WINDOW_DAYS`], or a database error when the query fails.
-pub async fn list_upcoming_episodes(
-    pool: &PgPool,
-    window_days: i32,
-) -> Result<Vec<UpcomingEpisodeRecord>, Error> {
-    if !(0..=MAX_WINDOW_DAYS).contains(&window_days) {
-        return Err(Error::invalid_argument(format!(
-            "window_days must be between 0 and {MAX_WINDOW_DAYS}"
-        )));
-    }
-
-    let upcoming_episodes = sqlx::query_as!(
-        UpcomingEpisodeRecord,
-        r#"
-        SELECT episode.anime_id AS "anime_id!",
-               episode.id AS "episode_id?",
-               episode.episode_number AS "episode_number!",
-               episode.aired_at AS "expected_air_at!"
-        FROM episode_visible episode
-        JOIN anime_visible anime ON anime.id = episode.anime_id
-        WHERE anime.status IN ('ONGOING', 'UPCOMING')
-          AND episode.aired_at BETWEEN now() - interval '24 hours' AND now() + make_interval(days => $1)
-          AND episode.aired_notified_at IS NULL
-        UNION ALL
-        SELECT broadcast.anime_id AS "anime_id!",
-               (SELECT pending.id
-                FROM episode pending
-                WHERE pending.anime_id = broadcast.anime_id
-                  AND pending.episode_number = broadcast.next_episode_number
-                  AND pending.deleted_at IS NULL) AS "episode_id?",
-               broadcast.next_episode_number AS "episode_number!",
-               broadcast.next_episode_at AS "expected_air_at!"
-        FROM anime_broadcast broadcast
-        JOIN anime_visible anime ON anime.id = broadcast.anime_id
-        WHERE anime.status IN ('ONGOING', 'UPCOMING')
-          AND broadcast.next_episode_number IS NOT NULL
-          AND broadcast.next_episode_at BETWEEN now() - interval '24 hours' AND now() + make_interval(days => $1)
-          AND NOT EXISTS (
-              SELECT 1
-              FROM episode_visible dated
-              WHERE dated.anime_id = broadcast.anime_id
-                AND dated.episode_number = broadcast.next_episode_number
-                AND dated.aired_at IS NOT NULL
-          )
-        ORDER BY 4, 1, 3
-        "#,
-        window_days
-    )
-    .fetch_all(pool)
-    .await?;
-    Ok(upcoming_episodes)
 }
 
 /// Lists entities whose merge the database requested, oldest request first.

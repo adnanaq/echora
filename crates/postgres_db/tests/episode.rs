@@ -9,9 +9,9 @@ mod support;
 
 use echora_domain::{EntityType, PageKey, Provider};
 use postgres_db::{
-    AnimeTitleInput, EPISODE_HASH_FORMAT, EpisodeCharacterInput, EpisodeListEntry,
-    EpisodeReference, EpisodeStreamingInput, EpisodeTitleInput, PageSource, SaveEpisodeInput,
-    delete_episode, load_anime, load_episode, mark_episode_aired, save_anime, save_episode,
+    AnimeTitleInput, EpisodeCharacterInput, EpisodeListEntry, EpisodeReference,
+    EpisodeStreamingInput, EpisodeTitleInput, PageSource, SaveEpisodeInput, delete_episode,
+    load_anime, load_episode, mark_episode_aired, save_anime, save_episode,
 };
 use sqlx::PgPool;
 use tracing_test::traced_test;
@@ -53,7 +53,6 @@ fn build_episode_save(
         streaming: Vec::new(),
         characters: Vec::new(),
         merged_record_hash: merged_record_hash.to_owned(),
-        hash_format: EPISODE_HASH_FORMAT,
         merge_version: 1,
         traceparent: None,
         page_sources: Vec::new(),

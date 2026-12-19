@@ -402,7 +402,7 @@ service PostgresService {
   rpc RecordRefresh(RecordRefreshRequest) returns (RecordRefreshResponse);  // ~~(ECHO-108)~~
   rpc ListDueEntities(ListDueEntitiesRequest) returns (ListDueEntitiesResponse);  // ~~(ECHO-108)~~ ~~(ECHO-176)~~
   rpc ListUpcomingEpisodes(ListUpcomingEpisodesRequest) returns (ListUpcomingEpisodesResponse);  // ~~(ECHO-108)~~
-  rpc GetEpisodeAiring(GetEpisodeAiringRequest) returns (GetEpisodeAiringResponse);  // (ECHO-118)
+  rpc GetEpisodeAiring(GetEpisodeAiringRequest) returns (GetEpisodeAiringResponse);  // (~~ECHO-118~~)
   rpc ListRequestedMerges(ListRequestedMergesRequest) returns (ListRequestedMergesResponse);  // ~~(ECHO-108)~~
   rpc MarkEpisodeAired(MarkEpisodeAiredRequest) returns (MarkEpisodeAiredResponse);  // (ECHO-103)
 
@@ -649,7 +649,7 @@ message DueEntity {  // (ECHO-108)
 
 message ListUpcomingEpisodesRequest {  // (ECHO-108)
   int32 window_days = 1;                     // 0 to 36500
-  int32 retry_days = 2;                      // 0 to 36500 (ECHO-118)
+  int32 retry_days = 2;                      // 0 to 36500 (~~ECHO-118~~)
 }
 
 message ListUpcomingEpisodesResponse {  // (ECHO-108)
@@ -663,18 +663,20 @@ message UpcomingEpisode {  // (ECHO-108)
   google.protobuf.Timestamp expected_air_at = 4;
 }
 
-message GetEpisodeAiringRequest {  // (ECHO-118)
+message GetEpisodeAiringRequest {  // (~~ECHO-118~~)
   string anime_id = 1;
   int32 episode_number = 2;
 }
 
-message GetEpisodeAiringResponse {  // (ECHO-118)
+message GetEpisodeAiringResponse {  // (~~ECHO-118~~)
   optional string episode_id = 1;                         // unset when no episode row has this number
   optional google.protobuf.Timestamp aired_at = 2;        // the merged episode's air date
   optional google.protobuf.Timestamp expected_air_at = 3; // aired_at, else the broadcast's time for this number
   bool has_aired_notification = 4;                        // MarkEpisodeAired already wrote it
   bool is_on_hiatus = 5;                                  // the work's latest hiatus covers today
-  optional google.protobuf.Timestamp work_refreshed_at = 6; // when the work's last refresh finished
+  optional google.protobuf.Timestamp work_refreshed_at = 6; // latest verified work refresh (LEAST(refreshed_at, max live source fetched_at) when refresh_failures = 0; later the airing agent's check time)
+  bool has_broadcast_advanced = 7;                        // anime_broadcast.next_episode_number > episode_number (rollover past this episode before its row merged)
+  google.protobuf.Timestamp checked_at = 8;               // PostgreSQL transaction now(), used to compare aired_at without Temporal-vs-DB clock skew
 }
 
 message LoadRefreshStateRequest {  // (ECHO-108) ~~(ECHO-176)~~
@@ -1015,8 +1017,8 @@ message DuePage {  // (ECHO-108)
 - **`ListDueEntities`** pages one entity type's due entities by `(next_refresh_at, id)` from a fixed cutoff, through a `DueCursor` holding the previous page's last row. `RecordRefresh` sets `next_refresh_at` past the cutoff for every refresh that finishes, so a sweep never picks the same entity twice. (ECHO-108) ~~(ECHO-176)~~
 - ~~**Paged lists are bounded.** Every `page_size`, and the `limit` of `ListRequestedMerges`, is 1 to 1,000, so one call never returns everything at once. A larger value is `INVALID_ARGUMENT`. (ECHO-176)~~
 - ~~**A save keeps its entity's ID.** `SaveAnime`, `SaveEpisode` and `SaveCharacter` refuse with `INVALID_ARGUMENT` an entity whose `id` is set and differs from the request's, since an ID is assigned once and never changes. (ECHO-176)~~
-- **`ListUpcomingEpisodes`** returns the listed episodes airing in the window, and also the next episode a work's broadcast announces before any provider lists it, with `episode_id` unset. (ECHO-108) The window runs from `retry_days` back to `window_days` ahead, and an episode whose aired notification is written is left out, so an episode that has not appeared is tracked again on each of its retry days. (ECHO-118)
-- **`GetEpisodeAiring`** answers what an episode tracker checks after each wait, for one work and episode number. It returns the episode's ID when a row has that number, the merged episode's `aired_at`, whether its aired notification is written, the time it is expected, by the same rule as `ListUpcomingEpisodes`, whether the work's latest hiatus covers today, and when the work's last refresh finished. The tracker counts the episode as aired once it is stored with an air time that has passed and the work's last refresh finished after that time, so the data it reads was fetched after the episode was due. The tracker reads the expected time to follow a moved air time, and `aired_at` to see that the episode is stored as aired. `MarkEpisodeAired` cannot answer this, since it reports no notification both for an episode that has not aired and for one already notified. It reads one episode row through `episode_number_uniq` and one `anime_broadcast` row by its key, so each check holds a PostgreSQL connection only briefly, where `ListEpisodes` would read every episode of the work. A deleted or unmerged work answers `NOT_FOUND`, which ends the tracker. (ECHO-118)
+- **`ListUpcomingEpisodes`** returns the listed episodes airing in the window, and also the next episode a work's broadcast announces before any provider lists it, with `episode_id` unset. (ECHO-108) The window runs from `retry_days` back to `window_days` ahead, and an episode whose aired notification is written is left out, so an episode that has not appeared is tracked again on each of its retry days. (~~ECHO-118~~)
+- **`GetEpisodeAiring`** answers what an episode tracker checks on wake and after each wait, for one work and episode number. It returns the episode's ID when a row has that number, the merged episode's `aired_at`, whether its aired notification is written, the time it is expected, by the same rule as `ListUpcomingEpisodes`, whether the work's latest hiatus covers today, `work_refreshed_at`, whether `anime_broadcast.next_episode_number` has already moved past this episode (`has_broadcast_advanced`), and PostgreSQL's `checked_at` (`now()`). `work_refreshed_at` is `LEAST(anime.refreshed_at, MAX(provider_page.fetched_at))` over the work's live source pages when `refresh_failures = 0` (switching to the airing agent branch's check timestamp once the Agent Service owns airing fields), so a 0-of-N `PagesFailed` refresh, a merge-only run, or a crashed save never falsely confirms airing. The tracker counts the episode as aired once `aired_at <= checked_at` (using DB time so Temporal-vs-PostgreSQL clock skew cannot make `MarkEpisodeAired` silently skip the notification) and `work_refreshed_at > aired_at`. When `expected_air_at` is unset while `has_broadcast_advanced` is true (such as a long-running anime rolling `next_episode_number` to `N+1` before episode `N` merges), the tracker retries instead of ending quietly. `MarkEpisodeAired` cannot answer this, since it reports no notification both for an episode that has not aired and for one already notified. It reads one episode row through `episode_number_uniq`, one `anime_broadcast` row, the latest hiatus row, and the work's few source pages by their keys, so each check holds a PostgreSQL connection only briefly, where `ListEpisodes` would read every episode of the work. A deleted or unmerged work answers `NOT_FOUND`, which ends the tracker. (~~ECHO-118~~)
 - **`GetEntityFieldStates` to `AddFeelTerms`** serve the Agent Service's workflows (ECHO-162) and its feel pass (ECHO-163). What each reads and writes, and why, is in [[agent_service|Agent Service]]'s PostgreSQL Service methods. `SaveAiFieldOutcomes` writes a run's fields in one transaction and skips a field that already holds a value or an open draft, so a retried save writes nothing twice.
 - **`ListFranchiseLinks`** streams one row per pair of works joined by a franchise link, after the crossover rule, with whether a reviewer confirmed it. **`CreateLinkCheckApprovals`** writes a `link_check` approval request per candidate and skips a candidate that already has an open request. See [[Database Schema#Link check|Database Schema]]. (P-ECHO-22)
 - **`ExportCorrections`** streams every correction, crossover mark and confirmed link, for a file kept in the repository. **`ImportCorrections`** loads that file into a rebuilt database, skipping rows it already holds. (P-ECHO-15)

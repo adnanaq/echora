@@ -397,10 +397,12 @@ class DueEntity(_message.Message):
     def __init__(self, entity_id: _Optional[str] = ..., next_refresh_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class ListUpcomingEpisodesRequest(_message.Message):
-    __slots__ = ("window_days",)
+    __slots__ = ("window_days", "retry_days")
     WINDOW_DAYS_FIELD_NUMBER: _ClassVar[int]
+    RETRY_DAYS_FIELD_NUMBER: _ClassVar[int]
     window_days: int
-    def __init__(self, window_days: _Optional[int] = ...) -> None: ...
+    retry_days: int
+    def __init__(self, window_days: _Optional[int] = ..., retry_days: _Optional[int] = ...) -> None: ...
 
 class ListUpcomingEpisodesResponse(_message.Message):
     __slots__ = ("episodes",)
@@ -419,6 +421,34 @@ class UpcomingEpisode(_message.Message):
     episode_number: int
     expected_air_at: _timestamp_pb2.Timestamp
     def __init__(self, anime_id: _Optional[str] = ..., episode_id: _Optional[str] = ..., episode_number: _Optional[int] = ..., expected_air_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+
+class GetEpisodeAiringRequest(_message.Message):
+    __slots__ = ("anime_id", "episode_number")
+    ANIME_ID_FIELD_NUMBER: _ClassVar[int]
+    EPISODE_NUMBER_FIELD_NUMBER: _ClassVar[int]
+    anime_id: str
+    episode_number: int
+    def __init__(self, anime_id: _Optional[str] = ..., episode_number: _Optional[int] = ...) -> None: ...
+
+class GetEpisodeAiringResponse(_message.Message):
+    __slots__ = ("episode_id", "aired_at", "expected_air_at", "has_aired_notification", "is_on_hiatus", "work_refreshed_at", "has_broadcast_advanced", "checked_at")
+    EPISODE_ID_FIELD_NUMBER: _ClassVar[int]
+    AIRED_AT_FIELD_NUMBER: _ClassVar[int]
+    EXPECTED_AIR_AT_FIELD_NUMBER: _ClassVar[int]
+    HAS_AIRED_NOTIFICATION_FIELD_NUMBER: _ClassVar[int]
+    IS_ON_HIATUS_FIELD_NUMBER: _ClassVar[int]
+    WORK_REFRESHED_AT_FIELD_NUMBER: _ClassVar[int]
+    HAS_BROADCAST_ADVANCED_FIELD_NUMBER: _ClassVar[int]
+    CHECKED_AT_FIELD_NUMBER: _ClassVar[int]
+    episode_id: str
+    aired_at: _timestamp_pb2.Timestamp
+    expected_air_at: _timestamp_pb2.Timestamp
+    has_aired_notification: bool
+    is_on_hiatus: bool
+    work_refreshed_at: _timestamp_pb2.Timestamp
+    has_broadcast_advanced: bool
+    checked_at: _timestamp_pb2.Timestamp
+    def __init__(self, episode_id: _Optional[str] = ..., aired_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., expected_air_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., has_aired_notification: _Optional[bool] = ..., is_on_hiatus: _Optional[bool] = ..., work_refreshed_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., has_broadcast_advanced: _Optional[bool] = ..., checked_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class ListRequestedMergesRequest(_message.Message):
     __slots__ = ("entity_type", "limit")

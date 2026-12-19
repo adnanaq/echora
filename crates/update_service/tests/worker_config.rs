@@ -21,10 +21,12 @@ use support::{
 use temporal_workflows::testing::start_local_environment;
 use temporal_workflows::{
     BulkRefreshSettings, DEFAULT_ANIDB_DAILY_BUDGET, DEFAULT_TEMPORAL_NAMESPACE,
-    PAGE_FETCH_PROVIDERS, REFRESH_TRIGGER_SEARCH_ATTRIBUTE, REQUESTED_MERGES_INTERVAL,
-    REQUESTED_MERGES_SCHEDULE_ID, SWEEP_CATALOGUE_INTERVAL, SWEEP_CATALOGUE_SCHEDULE_ID,
-    SweepCatalogueInput, SweepCatalogueWorkflow, UPDATE_SERVICE_TASK_QUEUE, UpdateServicePorts,
-    WorkerQueueSpec, has_page_fetcher, resolve_provider_worker_policy,
+    EPISODE_TRACKING_TASK_QUEUE, PAGE_FETCH_PROVIDERS, REFRESH_TRIGGER_SEARCH_ATTRIBUTE,
+    REQUESTED_MERGES_INTERVAL, REQUESTED_MERGES_SCHEDULE_ID, SWEEP_CATALOGUE_INTERVAL,
+    SWEEP_CATALOGUE_SCHEDULE_ID, SweepCatalogueInput, SweepCatalogueWorkflow,
+    TRACK_EPISODES_INTERVAL, TRACK_EPISODES_SCHEDULE_ID, TrackEpisodesWorkflow,
+    UPDATE_SERVICE_TASK_QUEUE, UpdateServicePorts, WorkerQueueSpec, has_page_fetcher,
+    resolve_provider_worker_policy,
 };
 use temporalio_client::RpcOptions;
 use temporalio_client::schedules::{
@@ -196,7 +198,7 @@ fn settings_from_vars_overrides_replace_defaults() -> anyhow::Result<()> {
         ("WORKER_GRACEFUL_SHUTDOWN_SECONDS", "25"),
         ("WORKER_DEPLOYMENT_NAME", "custom-worker"),
         ("WORKER_BUILD_ID", "build-42"),
-        ("WORKER_VERSIONING_ENABLED", "true"),
+        ("WORKER_VERSIONING_BEHAVIOR", "pinned"),
         ("BUDGETED_PROVIDERS", " anidb , mal ,"),
         ("SWEEP_PAGE_SIZE", "250"),
         ("ON_DEMAND_REFRESH_AGE_YEARS", "0"),
@@ -428,7 +430,6 @@ fn settings_from_vars_blank_values_use_defaults() -> anyhow::Result<()> {
         ("TEMPORAL_NAMESPACE", "  "),
         ("WORKER_DEPLOYMENT_NAME", " "),
         ("WORKER_BUILD_ID", ""),
-        ("WORKER_VERSIONING_ENABLED", " "),
         ("WORKER_VERSIONING_BEHAVIOR", ""),
         ("ENRICHMENT_SERVICE_ADDRESS", "http://shared:8002"),
         ("ENRICHMENT_FETCH_SERVICE_ADDRESS", "  "),
@@ -458,44 +459,14 @@ fn settings_from_vars_blank_values_use_defaults() -> anyhow::Result<()> {
 }
 
 #[test]
-fn settings_from_vars_versioning_flag_spellings_parse() -> anyhow::Result<()> {
-    for enabled_value in ["true", "TRUE", " True ", "1", "yes", "YES"] {
-        let settings = load_settings(&[
-            ("WORKER_VERSIONING_ENABLED", enabled_value),
-            ("WORKER_BUILD_ID", "build-1"),
-        ])?;
-        assert_eq!(
-            settings.versioning_behavior,
-            Some(VersioningBehavior::Pinned),
-            "{enabled_value:?} must enable versioning"
-        );
-    }
-    for disabled_value in ["false", "FALSE", "0", "no", "No"] {
-        let settings = load_settings(&[("WORKER_VERSIONING_ENABLED", disabled_value)])?;
-        assert_eq!(
-            settings.versioning_behavior, None,
-            "{disabled_value:?} must disable versioning"
-        );
-    }
-    Ok(())
-}
+fn settings_from_vars_versioning_requires_both_build_id_and_behavior() -> anyhow::Result<()> {
+    let unversioned = load_settings(&[])?;
+    assert_eq!(unversioned.versioning_behavior, None);
+    assert_eq!(
+        unversioned.deployment_version.build_id,
+        env!("CARGO_PKG_VERSION")
+    );
 
-#[test]
-fn settings_from_vars_invalid_versioning_flag_fails() {
-    for flag_value in ["tru", "enabled", "on", "2"] {
-        let settings_error = load_settings_error(&[
-            ("WORKER_VERSIONING_ENABLED", flag_value),
-            ("WORKER_BUILD_ID", "build-1"),
-        ]);
-        assert!(
-            settings_error.contains("WORKER_VERSIONING_ENABLED"),
-            "{settings_error}"
-        );
-    }
-}
-
-#[test]
-fn settings_from_vars_behavior_spellings_parse() -> anyhow::Result<()> {
     for (behavior_value, expected_behavior) in [
         ("pinned", VersioningBehavior::Pinned),
         ("PINNED", VersioningBehavior::Pinned),
@@ -504,20 +475,15 @@ fn settings_from_vars_behavior_spellings_parse() -> anyhow::Result<()> {
         ("Auto_Upgrade", VersioningBehavior::AutoUpgrade),
     ] {
         let settings = load_settings(&[
-            ("WORKER_VERSIONING_ENABLED", "true"),
             ("WORKER_VERSIONING_BEHAVIOR", behavior_value),
             ("WORKER_BUILD_ID", "build-1"),
         ])?;
         assert_eq!(settings.versioning_behavior, Some(expected_behavior));
+        assert_eq!(settings.deployment_version.build_id, "build-1");
     }
-    Ok(())
-}
 
-#[test]
-fn settings_from_vars_invalid_behavior_fails() {
     for behavior_value in ["sometimes", "unspecified", "auto"] {
         let settings_error = load_settings_error(&[
-            ("WORKER_VERSIONING_ENABLED", "true"),
             ("WORKER_VERSIONING_BEHAVIOR", behavior_value),
             ("WORKER_BUILD_ID", "build-1"),
         ]);
@@ -526,36 +492,86 @@ fn settings_from_vars_invalid_behavior_fails() {
             "{settings_error}"
         );
     }
-}
 
-#[test]
-fn settings_from_vars_behavior_without_versioning_fails() {
-    for versioning_pairs in [
-        vec![("WORKER_VERSIONING_BEHAVIOR", "pinned")],
-        vec![
-            ("WORKER_VERSIONING_ENABLED", "false"),
-            ("WORKER_VERSIONING_BEHAVIOR", "auto_upgrade"),
-        ],
-    ] {
-        let settings_error = load_settings_error(&versioning_pairs);
-        assert!(
-            settings_error.contains("WORKER_VERSIONING_ENABLED is not true"),
-            "{settings_error}"
-        );
-    }
-}
-
-#[test]
-fn settings_from_vars_versioning_without_build_id_fails() {
     for build_id_value in [None, Some(""), Some("  ")] {
-        let mut versioning_pairs = vec![("WORKER_VERSIONING_ENABLED", "true")];
-        versioning_pairs.extend(build_id_value.map(|build_id| ("WORKER_BUILD_ID", build_id)));
-        let settings_error = load_settings_error(&versioning_pairs);
+        let mut pairs = vec![("WORKER_VERSIONING_BEHAVIOR", "pinned")];
+        pairs.extend(build_id_value.map(|build_id| ("WORKER_BUILD_ID", build_id)));
+        let settings_error = load_settings_error(&pairs);
         assert!(
             settings_error.contains("WORKER_BUILD_ID must be set"),
             "{settings_error}"
         );
     }
+
+    for behavior_value in [None, Some(""), Some("  ")] {
+        let mut pairs = vec![("WORKER_BUILD_ID", "build-1")];
+        pairs.extend(behavior_value.map(|behavior| ("WORKER_VERSIONING_BEHAVIOR", behavior)));
+        let settings_error = load_settings_error(&pairs);
+        assert!(
+            settings_error.contains("WORKER_VERSIONING_BEHAVIOR must be set"),
+            "{settings_error}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn settings_from_vars_episode_tracking_defaults_overrides_and_validation() -> anyhow::Result<()> {
+    let defaults = load_settings(&[])?;
+    assert_eq!(defaults.episode_tracking_settings.get_window_days(), 7);
+    assert_eq!(defaults.episode_tracking_settings.get_retry_days(), 3);
+    assert_eq!(
+        defaults.episode_tracking_settings.get_follow_up_days(),
+        &[1, 3, 7]
+    );
+    assert_eq!(defaults.episode_tracking_settings.get_daily_retries(), 3);
+    assert_eq!(defaults.episode_tracking_settings.get_retry_wait_hours(), 2);
+
+    let custom = load_settings(&[
+        ("EPISODE_TRACKING_WINDOW_DAYS", "14"),
+        ("EPISODE_RETRY_DAYS", "0"),
+        ("EPISODE_FOLLOW_UP_DAYS", "2, 5, 10"),
+        ("EPISODE_DAILY_RETRIES", "0"),
+        ("EPISODE_RETRY_WAIT_HOURS", "4"),
+    ])?;
+    assert_eq!(custom.episode_tracking_settings.get_window_days(), 14);
+    assert_eq!(custom.episode_tracking_settings.get_retry_days(), 0);
+    assert_eq!(
+        custom.episode_tracking_settings.get_follow_up_days(),
+        &[2, 5, 10]
+    );
+    assert_eq!(custom.episode_tracking_settings.get_daily_retries(), 0);
+    assert_eq!(custom.episode_tracking_settings.get_retry_wait_hours(), 4);
+
+    let empty_follow_ups = load_settings(&[("EPISODE_FOLLOW_UP_DAYS", "  ")])?;
+    assert_eq!(
+        empty_follow_ups
+            .episode_tracking_settings
+            .get_follow_up_days(),
+        &[] as &[u32]
+    );
+
+    for (var_name, invalid_value) in [
+        ("EPISODE_TRACKING_WINDOW_DAYS", "0"),
+        ("EPISODE_TRACKING_WINDOW_DAYS", "36501"),
+        ("EPISODE_TRACKING_WINDOW_DAYS", "abc"),
+        ("EPISODE_RETRY_DAYS", "-1"),
+        ("EPISODE_RETRY_DAYS", "36501"),
+        ("EPISODE_FOLLOW_UP_DAYS", "0,1"),
+        ("EPISODE_FOLLOW_UP_DAYS", "3,1"),
+        ("EPISODE_FOLLOW_UP_DAYS", "1,1"),
+        ("EPISODE_FOLLOW_UP_DAYS", "1,,3"),
+        ("EPISODE_FOLLOW_UP_DAYS", "1.5"),
+        ("EPISODE_DAILY_RETRIES", "-1"),
+        ("EPISODE_RETRY_WAIT_HOURS", "0"),
+    ] {
+        let error = load_settings_error(&[(var_name, invalid_value)]);
+        assert!(
+            error.contains(var_name),
+            "expected {var_name} in error for {invalid_value:?}: {error}"
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -574,13 +590,17 @@ fn settings_debug_api_key_redacted() -> anyhow::Result<()> {
 
 #[test]
 fn list_worker_queue_specs_update_service_then_every_page_fetch_provider() {
-    let expected_specs: Vec<WorkerQueueSpec> = std::iter::once(WorkerQueueSpec::UpdateService)
-        .chain(
-            PAGE_FETCH_PROVIDERS
-                .into_iter()
-                .map(WorkerQueueSpec::Provider),
-        )
-        .collect();
+    let expected_specs: Vec<WorkerQueueSpec> = [
+        WorkerQueueSpec::UpdateService,
+        WorkerQueueSpec::EpisodeTracking,
+    ]
+    .into_iter()
+    .chain(
+        PAGE_FETCH_PROVIDERS
+            .into_iter()
+            .map(WorkerQueueSpec::Provider),
+    )
+    .collect();
     assert_eq!(list_worker_queue_specs(), expected_specs);
     assert!(!list_worker_queue_specs().contains(&WorkerQueueSpec::AgentService));
     for provider in Provider::ALL {
@@ -597,9 +617,12 @@ fn build_all_worker_options_one_option_per_queue_with_shared_deployment() -> any
     for versioning_pairs in [
         vec![],
         vec![
-            ("WORKER_VERSIONING_ENABLED", "true"),
-            ("WORKER_VERSIONING_BEHAVIOR", "auto_upgrade"),
+            ("WORKER_VERSIONING_BEHAVIOR", "pinned"),
             ("WORKER_BUILD_ID", "build-7"),
+        ],
+        vec![
+            ("WORKER_VERSIONING_BEHAVIOR", "auto_upgrade"),
+            ("WORKER_BUILD_ID", "build-8"),
         ],
     ] {
         let settings = load_settings(&versioning_pairs)?;
@@ -614,6 +637,13 @@ fn build_all_worker_options_one_option_per_queue_with_shared_deployment() -> any
             .collect();
         assert_eq!(task_queues, expected_task_queues);
         for options in &all_options {
+            let expected_behavior = if options.task_queue == "episode-tracking" {
+                settings
+                    .versioning_behavior
+                    .map(|_| VersioningBehavior::AutoUpgrade)
+            } else {
+                settings.versioning_behavior
+            };
             assert_eq!(
                 options.deployment_options.version,
                 settings.deployment_version
@@ -624,7 +654,7 @@ fn build_all_worker_options_one_option_per_queue_with_shared_deployment() -> any
             );
             assert_eq!(
                 options.deployment_options.default_versioning_behavior,
-                settings.versioning_behavior
+                expected_behavior
             );
             assert_eq!(
                 options.graceful_shutdown_period,
@@ -706,16 +736,24 @@ async fn create_or_update_schedules_creates_then_updates_interval_keeping_pause(
     let client = environment.client().clone();
     create_or_update_schedules(&client).await?;
 
-    for (schedule_id, workflow_type, interval) in [
+    for (schedule_id, workflow_type, task_queue, interval) in [
         (
             SWEEP_CATALOGUE_SCHEDULE_ID,
             "SweepCatalogueWorkflow",
+            UPDATE_SERVICE_TASK_QUEUE,
             SWEEP_CATALOGUE_INTERVAL,
         ),
         (
             REQUESTED_MERGES_SCHEDULE_ID,
             "RequestedMergesWorkflow",
+            UPDATE_SERVICE_TASK_QUEUE,
             REQUESTED_MERGES_INTERVAL,
+        ),
+        (
+            TRACK_EPISODES_SCHEDULE_ID,
+            "TrackEpisodesWorkflow",
+            EPISODE_TRACKING_TASK_QUEUE,
+            TRACK_EPISODES_INTERVAL,
         ),
     ] {
         let description = client
@@ -726,7 +764,7 @@ async fn create_or_update_schedules_creates_then_updates_interval_keeping_pause(
             anyhow::bail!("{schedule_id} must start a workflow");
         };
         ensure!(start_action.workflow_type() == workflow_type);
-        ensure!(start_action.task_queue() == UPDATE_SERVICE_TASK_QUEUE);
+        ensure!(start_action.task_queue() == task_queue);
         ensure!(start_action.workflow_id() == schedule_id);
         let schedule = description
             .raw()
@@ -751,6 +789,34 @@ async fn create_or_update_schedules_creates_then_updates_interval_keeping_pause(
     }
     ensure!(SWEEP_CATALOGUE_INTERVAL == Duration::from_hours(24));
     ensure!(REQUESTED_MERGES_INTERVAL == Duration::from_mins(15));
+    ensure!(TRACK_EPISODES_INTERVAL == Duration::from_hours(24));
+
+    // Verify updating track-episodes fixes an outdated task queue while preserving pause & note.
+    let track_schedule = client.get_schedule_handle(TRACK_EPISODES_SCHEDULE_ID);
+    track_schedule
+        .pause(Some("maintenance"), PauseScheduleOptions::default())
+        .await?;
+    track_schedule
+        .update(
+            |update| {
+                update.set_action(ScheduleAction::start_workflow(
+                    TrackEpisodesWorkflow::run,
+                    (),
+                    UPDATE_SERVICE_TASK_QUEUE,
+                    TRACK_EPISODES_SCHEDULE_ID,
+                ));
+            },
+            RpcOptions::default(),
+        )
+        .await?;
+    create_or_update_schedules(&client).await?;
+    let updated_track = track_schedule.describe(RpcOptions::default()).await?;
+    ensure!(updated_track.paused());
+    ensure!(updated_track.note() == Some("maintenance"));
+    let ScheduleDescriptionAction::StartWorkflow(track_action) = updated_track.action() else {
+        anyhow::bail!("the track-episodes schedule must start a workflow");
+    };
+    ensure!(track_action.task_queue() == EPISODE_TRACKING_TASK_QUEUE);
 
     let sweep_schedule = client.get_schedule_handle(SWEEP_CATALOGUE_SCHEDULE_ID);
     sweep_schedule
@@ -1071,7 +1137,7 @@ fn queue_config_settings_ignores_worker_only_vars_and_redacts_api_key() -> anyho
         ("TEMPORAL_API_KEY", "super-secret-token"),
         ("ANIDB_DAILY_BUDGET", "180"),
         // Invalid/incomplete worker-only env vars must be ignored by configure-queues.
-        ("WORKER_VERSIONING_ENABLED", "true"),
+        ("WORKER_VERSIONING_BEHAVIOR", "pinned"),
         ("POSTGRES_SERVICE_ADDRESS", "not-a-valid-url://[::1"),
         ("ENRICHMENT_SERVICE_ADDRESS", "ftp://invalid/path"),
     ]))?;

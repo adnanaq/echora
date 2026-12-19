@@ -7,14 +7,14 @@ use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
 use echora_domain::{ApprovalKind, EntityType, PageKey, Provider};
 use echora_protos::shared_proto::v1::StringList;
 use postgres_db::{
-    ANIME_HASH_FORMAT, AnimeBroadcastInput, AnimeCompanyInput, AnimeContextualRankInput,
-    AnimeDetailsInput, AnimeExternalSourceInput, AnimeHiatusInput, AnimeImageInput,
-    AnimeRelationClaimInput, AnimeRelationInput, AnimeRelationsAndGraphInput,
-    AnimeScheduleAndStatsInput, AnimeSourceMaterialInput, AnimeStatisticsInput,
-    AnimeStreamingSourceInput, AnimeThemeInput, AnimeThemeSongInput, AnimeTitleInput,
-    AnimeTrailerInput, CompanyXrefInput, EpisodeRangeInput, Error, FetchOutcome, PageObservation,
-    PageResponse, PageSource, SaveAnimeInput, SourceMaterialXrefInput, connect_pool,
-    link_anime_source_page, load_anime, record_page_observation, run_migrations, save_anime,
+    AnimeBroadcastInput, AnimeCompanyInput, AnimeContextualRankInput, AnimeDetailsInput,
+    AnimeExternalSourceInput, AnimeHiatusInput, AnimeImageInput, AnimeRelationClaimInput,
+    AnimeRelationInput, AnimeRelationsAndGraphInput, AnimeScheduleAndStatsInput,
+    AnimeSourceMaterialInput, AnimeStatisticsInput, AnimeStreamingSourceInput, AnimeThemeInput,
+    AnimeThemeSongInput, AnimeTitleInput, AnimeTrailerInput, CompanyXrefInput, EpisodeRangeInput,
+    Error, FetchOutcome, PageObservation, PageResponse, PageSource, SaveAnimeInput,
+    SourceMaterialXrefInput, connect_pool, link_anime_source_page, load_anime,
+    record_page_observation, run_migrations, save_anime,
 };
 use prost::Message as _;
 use url::Url;
@@ -594,7 +594,6 @@ async fn load_and_save_anime_enforce_versions_hashes_visibility_and_outbox() -> 
         score_mean: Some(8.80),
         score_median: Some(9.00),
         merged_record_hash: "hash-v1".to_owned(),
-        hash_format: ANIME_HASH_FORMAT,
         merge_version: 1,
         traceparent: Some("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01".to_owned()),
         page_sources: Vec::new(),
@@ -808,7 +807,6 @@ async fn store_page_bumps_linked_anime_version_and_blocks_stale_save() -> Result
             score_mean: None,
             score_median: None,
             merged_record_hash: "hash-v1".to_owned(),
-            hash_format: 1,
             merge_version: 1,
             traceparent: None,
             page_sources: Vec::new(),
@@ -851,8 +849,8 @@ async fn save_anime_replaces_names_classification_themes_and_images() -> Result<
 
     let anime_id = Uuid::now_v7();
     sqlx::query!(
-        "INSERT INTO anime (id, title, type, status, merged_at, merged_record_hash, hash_format)
-         VALUES ($1, 'Monster', 'TV', 'FINISHED', now(), 'details-v1', 1)",
+        "INSERT INTO anime (id, title, type, status, merged_at, merged_record_hash)
+         VALUES ($1, 'Monster', 'TV', 'FINISHED', now(), '1:details-v1')",
         anime_id
     )
     .execute(&pool)
@@ -880,8 +878,7 @@ async fn save_anime_replaces_names_classification_themes_and_images() -> Result<
         score_weighted: None,
         score_mean: None,
         score_median: None,
-        merged_record_hash: "details-v1".to_owned(),
-        hash_format: ANIME_HASH_FORMAT,
+        merged_record_hash: "5:details-v1".to_owned(),
         merge_version: 1,
         traceparent: None,
         page_sources: Vec::new(),
@@ -1113,7 +1110,6 @@ async fn save_anime_stores_songs_links_streaming_stats_broadcast_and_hiatus() ->
         score_mean: None,
         score_median: None,
         merged_record_hash: "extended-v1".to_owned(),
-        hash_format: ANIME_HASH_FORMAT,
         merge_version: 1,
         traceparent: None,
         page_sources: Vec::new(),
@@ -1350,7 +1346,6 @@ async fn save_anime_and_link_page_persist_relations_xrefs_and_graph_edges() -> R
         score_mean: None,
         score_median: None,
         merged_record_hash: "rel-a-v1".to_owned(),
-        hash_format: ANIME_HASH_FORMAT,
         merge_version: 1,
         traceparent: None,
         page_sources: Vec::new(),
@@ -1619,7 +1614,6 @@ async fn save_anime_and_episode_lifecycle_load_save_mark_aired_and_delete()
         score_mean: None,
         score_median: None,
         merged_record_hash: "ep-work-v1".to_owned(),
-        hash_format: ANIME_HASH_FORMAT,
         merge_version: 1,
         traceparent: None,
         page_sources: Vec::new(),
@@ -1760,7 +1754,6 @@ async fn save_anime_and_episode_lifecycle_load_save_mark_aired_and_delete()
             role: "MAIN".to_owned(),
         }],
         merged_record_hash: "ep-hash-1".to_owned(),
-        hash_format: postgres_db::EPISODE_HASH_FORMAT,
         merge_version: 1,
         traceparent: None,
         page_sources: Vec::new(),
@@ -1937,7 +1930,6 @@ async fn sync_anime_episodes_validates_page_ownership_replacement_and_timestamp_
         score_mean: None,
         score_median: None,
         merged_record_hash: "prec-v1".to_owned(),
-        hash_format: ANIME_HASH_FORMAT,
         merge_version: 1,
         traceparent: None,
         page_sources: Vec::new(),

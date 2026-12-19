@@ -18,14 +18,15 @@ use temporal_workflows::testing::start_local_environment_with_dynamic_config;
 use temporal_workflows::{
     AnimePageOwner, ApplySeedLoadItemsInput, BULK_CAPACITY_CHECK_INTERVAL, BulkRefreshSettings,
     CatalogueDataPort, CountedRuns, DEFAULT_ANIDB_DAILY_BUDGET, DEFAULT_MAX_PENDING_BULK_REFRESHES,
-    DeleteAnimeAttempt, DueEntitiesRequest, DueEntity, LoadSeedReleaseInput,
-    LoadSeedReleaseOutcome, LoadSeedReleaseWorkflow, MergeAttemptOutcome, NewAnime, PageMove,
-    PageRename, PlanSeedLoadInput, PortError, RecordRefreshInput, RefreshPageOutput,
-    RefreshSettings, RefreshState, RefreshTrigger, SEED_LOAD_PLAN_KEY, SEED_LOAD_WORKFLOW_ID,
-    SeedLoadDataPort, SeedLoadPlanItem, StartEntityWorkflowsInput, UPDATE_SERVICE_TASK_QUEUE,
-    UpdateServiceActivities, UpdateServicePorts, UpdateServiceWorkerConfig, WorkerQueueSpec,
-    WorkflowStarterPort, build_open_agent_runs_query, build_open_bulk_runs_query,
-    build_update_service_worker_options, compute_sha256_hex, write_plan_lines,
+    DeleteAnimeAttempt, DueEntitiesRequest, DueEntity, EpisodeAiring, EpisodeTrackingSettings,
+    LoadSeedReleaseInput, LoadSeedReleaseOutcome, LoadSeedReleaseWorkflow, MergeAttemptOutcome,
+    NewAnime, PageMove, PageRename, PlanSeedLoadInput, PortError, RecordRefreshInput,
+    RefreshPageOutput, RefreshSettings, RefreshState, RefreshTrigger, SEED_LOAD_PLAN_KEY,
+    SEED_LOAD_WORKFLOW_ID, SeedLoadDataPort, SeedLoadPlanItem, StartEntityWorkflowsInput,
+    UPDATE_SERVICE_TASK_QUEUE, UpcomingEpisode, UpdateServiceActivities, UpdateServicePorts,
+    UpdateServiceWorkerConfig, WorkerQueueSpec, WorkflowStarterPort, build_open_agent_runs_query,
+    build_open_bulk_runs_query, build_update_service_worker_options, compute_sha256_hex,
+    write_plan_lines,
 };
 use temporalio_client::{
     Client, WorkflowGetResultOptions, WorkflowIdConflictPolicy, WorkflowStartOptions,
@@ -496,6 +497,26 @@ impl CatalogueDataPort for FakeCatalogue {
     ) -> BoxFuture<'_, Result<Vec<Uuid>, PortError>> {
         build_refused_reply()
     }
+
+    fn list_upcoming_episodes(
+        &self,
+        _window_days: u16,
+        _retry_days: u16,
+    ) -> BoxFuture<'_, Result<Vec<UpcomingEpisode>, PortError>> {
+        build_refused_reply()
+    }
+
+    fn get_episode_airing(
+        &self,
+        _anime_id: Uuid,
+        _episode_number: u32,
+    ) -> BoxFuture<'_, Result<Option<EpisodeAiring>, PortError>> {
+        build_refused_reply()
+    }
+
+    fn mark_episode_aired(&self, _episode_id: Uuid) -> BoxFuture<'_, Result<bool, PortError>> {
+        build_refused_reply()
+    }
 }
 
 fn parse_page_key(text: &str) -> PageKey {
@@ -616,6 +637,7 @@ where
         ports,
         refresh_settings: RefreshSettings::default(),
         bulk_refresh_settings: BulkRefreshSettings::default(),
+        episode_tracking_settings: EpisodeTrackingSettings::default(),
         anidb_daily_budget: DEFAULT_ANIDB_DAILY_BUDGET,
     };
     let runtime = Runtime::from_current_tokio(RuntimeOptions::default())?;

@@ -158,12 +158,12 @@ async fn update_service_unreachable_server_exits_nonzero() -> anyhow::Result<()>
 
 #[tokio::test]
 async fn update_service_invalid_versioning_setting_exits_nonzero() -> anyhow::Result<()> {
-    let mut worker = start_worker_process(&[("WORKER_VERSIONING_ENABLED", "maybe")])?;
+    let mut worker = start_worker_process(&[("WORKER_VERSIONING_BEHAVIOR", "maybe")])?;
     let exit_status = wait_for_exit(&mut worker.child).await?;
     let stderr_text = read_stderr(&mut worker.child)?;
     ensure!(!exit_status.success());
     ensure!(
-        stderr_text.contains("WORKER_VERSIONING_ENABLED"),
+        stderr_text.contains("WORKER_VERSIONING_BEHAVIOR"),
         "{stderr_text}"
     );
     Ok(())
@@ -179,7 +179,7 @@ async fn update_service_configure_queues_subcommand_applies_limits_and_exits_zer
             ("TEMPORAL_ADDRESS", address.as_str()),
             ("ANIDB_DAILY_BUDGET", "180"),
             // Worker-only settings must not break configure-queues.
-            ("WORKER_VERSIONING_ENABLED", "true"),
+            ("WORKER_VERSIONING_BEHAVIOR", "pinned"),
             ("POSTGRES_SERVICE_ADDRESS", "ftp://invalid/path"),
         ],
     )?;
@@ -239,7 +239,9 @@ async fn update_service_help_flag_prints_usage_and_exits_zero() -> anyhow::Resul
             "{flag} exit {exit_status}: {stderr_text}"
         );
         ensure!(
-            stdout_text.contains("usage: update_service [configure-queues | start-seed-load <seed-key> <seed-sha256> | --help]"),
+            stdout_text.contains(
+                "usage: update_service [configure-queues | start-seed-load <seed-key> <seed-sha256> | --help]"
+            ),
             "{stdout_text}"
         );
     }
@@ -279,7 +281,9 @@ async fn update_service_unknown_cli_arg_exits_nonzero() -> anyhow::Result<()> {
         let stderr_text = read_stderr(&mut process.child)?;
         ensure!(!exit_status.success());
         ensure!(
-            stderr_text.contains("usage: update_service [configure-queues | start-seed-load <seed-key> <seed-sha256> | --help]"),
+            stderr_text.contains(
+                "usage: update_service [configure-queues | start-seed-load <seed-key> <seed-sha256> | --help]"
+            ),
             "{stderr_text}"
         );
     }

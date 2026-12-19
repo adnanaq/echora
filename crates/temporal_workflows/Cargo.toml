@@ -27,6 +27,7 @@ temporalio-sdk-core = { workspace = true, optional = true }
 temporalio-workflow.workspace = true
 tokio = { workspace = true, features = ["macros", "sync", "time"] }
 tracing.workspace = true
+url = { workspace = true, optional = true }
 uuid = { workspace = true, features = ["serde", "v7"] }
 
 [dev-dependencies]
@@ -43,6 +44,7 @@ spike = []
 test-util = [
     "dep:temporalio-client",
     "dep:temporalio-sdk-core",
+    "dep:url",
     "temporalio-sdk/testing",
     "temporalio-sdk-core/tls-ring",
 ]
@@ -57,4 +59,8 @@ required-features = ["test-util"]
 
 [[test]]
 name = "seed_load"
+required-features = ["test-util"]
+
+[[test]]
+name = "episode_tracking"
 required-features = ["test-util"]

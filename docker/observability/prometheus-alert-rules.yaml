@@ -280,7 +280,7 @@ groups:
   - name: echora.update_service
     rules:
       - alert: UpdateServiceWorkflowTaskFailures
-        expr: sum(rate(temporal_workflow_task_execution_failed_total{task_queue=~"update-service|provider-.*"}[5m])) > 0
+        expr: sum(rate(temporal_workflow_task_execution_failed_total{task_queue=~"update-service|episode-tracking|provider-.*"}[5m])) > 0
         for: 5m
         labels:
           severity: warning
@@ -294,8 +294,8 @@ groups:
       - alert: UpdateServiceActivityHighFailureRate
         expr: |
           (
-            sum(rate(temporal_activity_execution_failed_total{task_queue=~"update-service|provider-.*"}[10m]))
-            / clamp_min(sum(rate(temporal_activity_task_received_total{task_queue=~"update-service|provider-.*"}[10m])), 0.001)
+            sum(rate(temporal_activity_execution_failed_total{task_queue=~"update-service|episode-tracking|provider-.*"}[10m]))
+            / clamp_min(sum(rate(temporal_activity_task_received_total{task_queue=~"update-service|episode-tracking|provider-.*"}[10m])), 0.001)
           ) > 0.25
         for: 10m
         labels:
@@ -306,3 +306,23 @@ groups:
           description: >
             {{ $value | humanizePercentage }} of Temporal activities are failing.
             Check postgres_service, enrichment_service, and provider availability.
+
+      # TrackEpisodeWorkflow ends as a failed workflow when an episode is still missing after
+      # EPISODE_DAILY_RETRIES. Temporal Core creates the counter series on the first failure
+      # rather than pre-initializing it to 0, so the `unless ... offset 5m` branch catches the
+      # first 0 -> 1 failure on a newly created series as well as subsequent increments.
+      - alert: EpisodeTrackingExhaustedRetries
+        expr: |
+          increase(temporal_workflow_failed_total{task_queue="episode-tracking", workflow_type="TrackEpisodeWorkflow"}[5m]) > 0
+          or (
+            temporal_workflow_failed_total{task_queue="episode-tracking", workflow_type="TrackEpisodeWorkflow"} > 0
+            unless temporal_workflow_failed_total{task_queue="episode-tracking", workflow_type="TrackEpisodeWorkflow"} offset 5m
+          )
+        labels:
+          severity: warning
+          service: update-service
+        annotations:
+          summary: "Episode airing tracker exhausted daily retries"
+          description: >
+            TrackEpisodeWorkflow failed after exhausting retries on episode-tracking ({{ $value | humanize }}).
+            Inspect the failed execution in Temporal UI for the affected anime and episode number.

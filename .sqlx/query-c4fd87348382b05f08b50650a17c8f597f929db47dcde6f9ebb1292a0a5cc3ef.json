@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE episode\n        SET version = episode.version + 1,\n            merge_requested_at = COALESCE(episode.merge_requested_at, now()),\n            next_refresh_at = CASE\n                WHEN changed.entries_changed THEN NULL\n                ELSE episode.next_refresh_at\n            END,\n            updated_at = now()\n        FROM UNNEST($1::uuid[], $2::bool[]) AS changed(episode_id, entries_changed)\n        WHERE episode.id = changed.episode_id\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "BoolArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c4fd87348382b05f08b50650a17c8f597f929db47dcde6f9ebb1292a0a5cc3ef"
+}

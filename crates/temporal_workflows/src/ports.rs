@@ -13,6 +13,7 @@ use temporalio_sdk::ApplicationFailure;
 use temporalio_sdk::activities::ActivityError;
 use uuid::Uuid;
 
+use crate::episode_tracking_types::{EpisodeAiring, UpcomingEpisode};
 use crate::refresh_types::{
     MergeEntityOutput, RecordRefreshInput, RefreshPageOutput, RefreshState, RefreshTrigger,
     StartEntityWorkflowsInput,
@@ -293,6 +294,41 @@ pub trait CatalogueDataPort: Send + Sync {
         entity_type: EntityType,
         limit: u32,
     ) -> BoxFuture<'_, Result<Vec<Uuid>, PortError>>;
+
+    /// Lists upcoming episodes of ongoing/upcoming works via `PostgresService.ListUpcomingEpisodes`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a non-retryable [`PortError`] on invalid arguments or a malformed response, or
+    /// a retryable [`PortError`] on transient `PostgresService` failures.
+    fn list_upcoming_episodes(
+        &self,
+        window_days: u16,
+        retry_days: u16,
+    ) -> BoxFuture<'_, Result<Vec<UpcomingEpisode>, PortError>>;
+
+    /// Reads one episode's airing state via `PostgresService.GetEpisodeAiring`.
+    ///
+    /// Returns `Ok(None)` when the owning work is deleted or unmerged (`NOT_FOUND`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a non-retryable [`PortError`] on invalid arguments or a malformed response, or
+    /// a retryable [`PortError`] on transient `PostgresService` failures.
+    fn get_episode_airing(
+        &self,
+        anime_id: Uuid,
+        episode_number: u32,
+    ) -> BoxFuture<'_, Result<Option<EpisodeAiring>, PortError>>;
+
+    /// Marks an episode as aired and emits `notification.episode.aired` once via
+    /// `PostgresService.MarkEpisodeAired`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a non-retryable [`PortError`] when the episode is missing or invalid, or a
+    /// retryable [`PortError`] on transient `PostgresService` failures.
+    fn mark_episode_aired(&self, episode_id: Uuid) -> BoxFuture<'_, Result<bool, PortError>>;
 }
 
 /// Port wrapping top-level Temporal workflow starts and the count of refreshes still running.
@@ -549,6 +585,26 @@ impl CatalogueDataPort for NoopPort {
         _entity_type: EntityType,
         _limit: u32,
     ) -> BoxFuture<'_, Result<Vec<Uuid>, PortError>> {
+        not_configured("CatalogueDataPort")
+    }
+
+    fn list_upcoming_episodes(
+        &self,
+        _window_days: u16,
+        _retry_days: u16,
+    ) -> BoxFuture<'_, Result<Vec<UpcomingEpisode>, PortError>> {
+        not_configured("CatalogueDataPort")
+    }
+
+    fn get_episode_airing(
+        &self,
+        _anime_id: Uuid,
+        _episode_number: u32,
+    ) -> BoxFuture<'_, Result<Option<EpisodeAiring>, PortError>> {
+        not_configured("CatalogueDataPort")
+    }
+
+    fn mark_episode_aired(&self, _episode_id: Uuid) -> BoxFuture<'_, Result<bool, PortError>> {
         not_configured("CatalogueDataPort")
     }
 }

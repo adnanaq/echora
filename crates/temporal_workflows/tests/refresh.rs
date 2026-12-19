@@ -22,19 +22,20 @@ use echora_domain::{
 use futures::future::{BoxFuture, join_all};
 use temporal_workflows::testing::start_local_environment_with_dynamic_config;
 use temporal_workflows::{
-    BULK_CAPACITY_CHECK_INTERVAL, BulkRefreshSettings, CatalogueDataPort, CharacterFetchTarget,
-    CountBulkCapacityInput, CountedRuns, DEFAULT_ANIDB_DAILY_BUDGET,
-    DEFAULT_CAPPED_PROVIDER_ACTIVITY_SLOTS, DEFAULT_MAX_PENDING_BULK_REFRESHES,
-    DEFAULT_ON_DEMAND_REFRESH_AGE_YEARS, DEFAULT_SWEEP_PAGE_SIZE, DueCursor, DueEntitiesRequest,
-    DueEntity, EntityPageSummary, FetchRequestedUpdate, MAX_ABORTED_RETRIES_PER_ATTEMPT,
-    MAX_PAGE_RETRY_BACKOFF_HOURS, MergeAttemptOutcome, MergeEntityOutput, PAGE_FETCH_PROVIDERS,
-    PageFetchResult, PortError, ProviderActivities, RecordRefreshInput, RefreshAnimeOutcome,
-    RefreshAnimeWorkflow, RefreshCharacterWorkflow, RefreshEntityInput, RefreshEntityOutcome,
-    RefreshEpisodeWorkflow, RefreshOutcome, RefreshPageInput, RefreshPageOutput, RefreshSettings,
-    RefreshState, RefreshTarget, RefreshTrigger, RequestedMergesOutcome, RequestedMergesWorkflow,
-    SWEEP_ENTITY_TYPE_ORDER, SignalRequestedMergesInput, StartDueRefreshesInput,
-    StartEntityWorkflowsInput, SweepCatalogueInput, SweepCatalogueOutcome, SweepCatalogueWorkflow,
-    UPDATE_SERVICE_TASK_QUEUE, UpdateServiceActivities, UpdateServicePorts,
+    BULK_CAPACITY_CHECK_INTERVAL, BulkRefreshSettings, CatalogueDataPort, CountBulkCapacityInput,
+    CountedRuns, DEFAULT_ANIDB_DAILY_BUDGET, DEFAULT_CAPPED_PROVIDER_ACTIVITY_SLOTS,
+    DEFAULT_MAX_PENDING_BULK_REFRESHES, DEFAULT_ON_DEMAND_REFRESH_AGE_YEARS,
+    DEFAULT_SWEEP_PAGE_SIZE, DueCursor, DueEntitiesRequest, DueEntity, EntityFetchTarget,
+    EntityPageSummary, EpisodeAiring, EpisodeTrackingSettings, FetchRequestedUpdate,
+    MAX_ABORTED_RETRIES_PER_ATTEMPT, MAX_PAGE_RETRY_BACKOFF_HOURS, MergeAttemptOutcome,
+    MergeEntityOutput, PAGE_FETCH_PROVIDERS, PageFetchResult, PortError, ProviderActivities,
+    RecordRefreshInput, RefreshAnimeOutcome, RefreshAnimeWorkflow, RefreshCharacterWorkflow,
+    RefreshEntityInput, RefreshEntityOutcome, RefreshEpisodeWorkflow, RefreshOutcome,
+    RefreshPageInput, RefreshPageOutput, RefreshSettings, RefreshState, RefreshTarget,
+    RefreshTrigger, RequestedMergesOutcome, RequestedMergesWorkflow, SWEEP_ENTITY_TYPE_ORDER,
+    SignalRequestedMergesInput, StartDueRefreshesInput, StartEntityWorkflowsInput,
+    SweepCatalogueInput, SweepCatalogueOutcome, SweepCatalogueWorkflow, TrackEpisodeInput,
+    UPDATE_SERVICE_TASK_QUEUE, UpcomingEpisode, UpdateServiceActivities, UpdateServicePorts,
     UpdateServiceWorkerConfig, WorkerQueueSpec, WorkflowStarterPort, WriteSynopsisWorkflow,
     build_priority, build_refresh_anime_workflow_id, build_refresh_character_workflow_id,
     build_refresh_entity_workflow_id, build_refresh_episode_workflow_id,
@@ -408,6 +409,26 @@ impl CatalogueDataPort for FakePorts {
             Ok(entity_ids)
         })
     }
+
+    fn list_upcoming_episodes(
+        &self,
+        _window_days: u16,
+        _retry_days: u16,
+    ) -> BoxFuture<'_, Result<Vec<UpcomingEpisode>, PortError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn get_episode_airing(
+        &self,
+        _anime_id: Uuid,
+        _episode_number: u32,
+    ) -> BoxFuture<'_, Result<Option<EpisodeAiring>, PortError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn mark_episode_aired(&self, _episode_id: Uuid) -> BoxFuture<'_, Result<bool, PortError>> {
+        Box::pin(async { Ok(false) })
+    }
 }
 
 impl WorkflowStarterPort for FakePorts {
@@ -569,6 +590,7 @@ where
         ports: ports.clone(),
         refresh_settings,
         bulk_refresh_settings: bulk_setup.bulk_refresh_settings,
+        episode_tracking_settings: EpisodeTrackingSettings::default(),
         anidb_daily_budget: DEFAULT_ANIDB_DAILY_BUDGET,
     };
 
@@ -799,6 +821,7 @@ fn provider_worker_policies_wire_fallback_rps_and_activity_slot_caps() {
         ports: UpdateServicePorts::noop(),
         refresh_settings: RefreshSettings::default(),
         bulk_refresh_settings: BulkRefreshSettings::default(),
+        episode_tracking_settings: EpisodeTrackingSettings::default(),
         anidb_daily_budget: DEFAULT_ANIDB_DAILY_BUDGET,
     };
     let update_worker_options =
@@ -1051,6 +1074,7 @@ fn scheduling_helpers_format_errors_worker_options_and_workflow_ids() {
         ports: noop_ports,
         refresh_settings: RefreshSettings::default(),
         bulk_refresh_settings: BulkRefreshSettings::default(),
+        episode_tracking_settings: EpisodeTrackingSettings::default(),
         anidb_daily_budget: DEFAULT_ANIDB_DAILY_BUDGET,
     };
     let agent_opts =
@@ -1337,6 +1361,7 @@ async fn merge_anime_exceeding_aborted_limit_returns_retryable_failure() {
             ports,
             fast_refresh_settings(2),
             BulkRefreshSettings::default(),
+            EpisodeTrackingSettings::default(),
         ))
         .build();
     let error = env
@@ -1482,8 +1507,8 @@ async fn noop_ports_reject_all_operations() {
         ports
             .starter()
             .start_entity_workflows(StartEntityWorkflowsInput {
-                character_fetch_requests: vec![CharacterFetchTarget {
-                    character_id: entity_id,
+                fetch_requests: vec![EntityFetchTarget {
+                    target: RefreshTarget::new(EntityType::Character, entity_id),
                     fetch: FetchRequestedUpdate::default(),
                 }],
                 trigger: RefreshTrigger::Sweep,
@@ -4699,14 +4724,20 @@ fn start_entity_workflows_input_target_count_sums_every_dispatch_kind() {
             RefreshTarget::new(EntityType::Character, Uuid::now_v7()),
         ],
         merge_requests: vec![RefreshTarget::new(EntityType::Episode, Uuid::now_v7())],
-        character_fetch_requests: vec![CharacterFetchTarget {
-            character_id: Uuid::now_v7(),
+        fetch_requests: vec![EntityFetchTarget {
+            target: RefreshTarget::new(EntityType::Character, Uuid::now_v7()),
             fetch: FetchRequestedUpdate::default(),
+        }],
+        episode_tracking_starts: vec![TrackEpisodeInput {
+            anime_id: Uuid::now_v7(),
+            episode_id: None,
+            episode_number: 1,
+            expected_air_at: SystemTime::UNIX_EPOCH,
         }],
         synopsis_anime_id: Some(Uuid::now_v7()),
         ..StartEntityWorkflowsInput::default()
     };
-    assert_eq!(input.target_count(), 5);
+    assert_eq!(input.target_count(), 6);
     assert_eq!(StartEntityWorkflowsInput::default().target_count(), 0);
 }
 
@@ -4727,6 +4758,7 @@ fn build_bulk_activity_environment(
             UpdateServicePorts::new(fake.clone(), fake.clone()),
             fast_refresh_settings(4),
             bulk_refresh_settings,
+            EpisodeTrackingSettings::default(),
         ))
         .build()
 }
@@ -5544,6 +5576,7 @@ async fn bulk_listing_activities_heartbeat_while_listing_runs() {
                 UpdateServicePorts::new(fake.clone(), fake.clone()),
                 fast_refresh_settings(1),
                 BulkRefreshSettings::default(),
+                EpisodeTrackingSettings::default(),
             )
             .with_heartbeat_interval(Duration::from_millis(20)),
         )

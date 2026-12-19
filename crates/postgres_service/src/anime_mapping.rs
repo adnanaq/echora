@@ -3,8 +3,7 @@
 use chrono::{DateTime, Utc};
 use echora_domain::EntityType as DbEntityType;
 use postgres_db::{
-    ANIME_HASH_FORMAT, AnimeDetailsInput, AnimeImageInput, AnimeThemeInput, AnimeTitleInput,
-    SaveAnimeInput,
+    AnimeDetailsInput, AnimeImageInput, AnimeThemeInput, AnimeTitleInput, SaveAnimeInput,
 };
 use prost::Message as _;
 use sha2::{Digest as _, Sha256};
@@ -23,6 +22,23 @@ use crate::service::shared_proto::v1::{
 };
 use crate::service::{parse_page_sources, validate_body_entity_id, validate_merge_version};
 use postgres_db::LookupText as _;
+
+/// Current canonical hash format prefix embedded in `anime.merged_record_hash`.
+///
+/// Bumping this constant causes unchanged records to re-save once under the new format.
+const ANIME_HASH_FORMAT: u16 = 5;
+
+/// Formats a SHA-256 digest with a leading `<version>:` format prefix.
+pub(crate) fn format_versioned_hash(format_version: u16, digest: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let mut versioned_hex = String::with_capacity(digest.len() * 2 + 6);
+    let _ = write!(versioned_hex, "{format_version}:");
+    for byte in digest {
+        let _ = write!(versioned_hex, "{byte:02x}");
+    }
+    versioned_hex
+}
 
 /// Maps a `shared_proto.v1.Anime` and save metadata into [`SaveAnimeInput`].
 ///
@@ -230,7 +246,6 @@ pub fn build_save_anime_input(
         score_mean,
         score_median,
         merged_record_hash,
-        hash_format: ANIME_HASH_FORMAT,
         merge_version,
         traceparent,
         page_sources,
@@ -384,12 +399,7 @@ pub fn compute_save_record_hash(
         hasher.update(&episode_bytes);
     }
     let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
+    format_versioned_hash(ANIME_HASH_FORMAT, &digest)
 }
 
 /// Converts a protobuf `Timestamp` field into a UTC timestamp.

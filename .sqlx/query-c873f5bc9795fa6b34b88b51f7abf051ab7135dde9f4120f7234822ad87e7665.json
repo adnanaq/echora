@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO episode (id, anime_id, episode_number, title)\n        SELECT episode_id, $1, episode_number, title\n        FROM UNNEST($2::uuid[], $3::int4[], $4::text[])\n            AS new_episode(episode_id, episode_number, title)\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray",
+        "Int4Array",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "c873f5bc9795fa6b34b88b51f7abf051ab7135dde9f4120f7234822ad87e7665"
+}
