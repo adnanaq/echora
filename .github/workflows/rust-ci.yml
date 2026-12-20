@@ -100,10 +100,12 @@ jobs:
 
       # The tests wrote their coverage data where show-env pointed them, so the report reads
       # it through the same environment. lcov leaves out what .lcovrc names before the check.
+      # Function data is skipped, since only lines are checked and lcov refuses llvm-cov's
+      # function records, where a closure can count as not run while its lines did.
       - name: Check coverage and write the report
         run: |
           source <(cargo llvm-cov show-env --sh)
-          cargo llvm-cov report --lcov --output-path llvm-cov.info
+          cargo llvm-cov report --lcov --skip-functions --output-path llvm-cov.info
           HOME="$PWD" lcov --filter region --add-tracefile llvm-cov.info --output-file lcov.info
           {
             echo '### Rust coverage'
