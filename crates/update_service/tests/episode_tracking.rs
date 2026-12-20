@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context as _, ensure};
-use chrono::{DateTime, TimeDelta, Utc};
+use chrono::{DateTime, SubsecRound as _, TimeDelta, Utc};
 use echora_domain::Provider;
 use echora_protos::enrichment_service_proto::v1::enrichment_service_server::{
     EnrichmentService, EnrichmentServiceServer,
@@ -39,10 +39,10 @@ use echora_protos::enrichment_service_proto::v1::{
 use echora_protos::events_proto::v1::EpisodeAiredNotification;
 use echora_protos::postgres_service_proto::v1::postgres_service_client::PostgresServiceClient;
 use echora_protos::postgres_service_proto::v1::{
-    CreateAnimeRequest, DeleteAnimeRequest, GetEpisodeAiringRequest, ListDueEntitiesRequest,
-    ListEpisodesRequest, ListUpcomingEpisodesRequest, LoadAnimeRequest, LoadEpisodeRequest,
-    MarkEpisodeAiredRequest, NewAnime, RecordRefreshRequest, RefreshOutcome as ProtoRefreshOutcome,
-    SaveAnimeRequest, SaveEpisodeRequest, StorePageRequest,
+    CreateAnimeRequest, DeleteAnimeRequest, GetAnimeRequest, GetEpisodeAiringRequest,
+    ListDueEntitiesRequest, ListEpisodesRequest, ListUpcomingEpisodesRequest, LoadAnimeRequest,
+    LoadEpisodeRequest, MarkEpisodeAiredRequest, NewAnime, RecordRefreshRequest,
+    RefreshOutcome as ProtoRefreshOutcome, SaveAnimeRequest, SaveEpisodeRequest, StorePageRequest,
 };
 use echora_protos::shared_proto::v1::{
     Anime, AnimeHiatus, AnimeStatus, AnimeType, Broadcast, EntityType as ProtoEntity, Episode,
@@ -786,6 +786,25 @@ struct CatchUpEpisodeSpec {
     aired_at: DateTime<Utc>,
 }
 
+/// Lists an episode the way a provider's episode list names it, with its page and air time.
+fn make_listed_episode(spec: &CatchUpEpisodeSpec) -> EpisodeReference {
+    let title = format!("Episode {}", spec.episode_number);
+    EpisodeReference {
+        episode_id: spec.episode_id.to_string(),
+        episode_number: spec.episode_number,
+        title: title.clone(),
+        page_sources: vec![make_episode_page_source(&spec.page_addr, &title)],
+        list_entries: vec![EpisodeListEntry {
+            provider: "mal".to_owned(),
+            title: Some(title),
+            aired_at: Some(dt_to_proto(spec.aired_at)),
+            duration_seconds: Some(1440),
+            is_filler: Some(false),
+            is_recap: Some(false),
+        }],
+    }
+}
+
 #[derive(Clone)]
 enum ScenarioBehavior {
     NormalAiring {
@@ -809,6 +828,11 @@ enum ScenarioBehavior {
         new_episodes: Vec<CatchUpEpisodeSpec>,
         next_broadcast_number: i32,
         next_broadcast_at: DateTime<Utc>,
+    },
+    /// The provider marks the work finished and names no next episode.
+    FinishedRun {
+        title: String,
+        episodes: Vec<CatchUpEpisodeSpec>,
     },
     SiblingSkipThenConfirm {
         title: String,
@@ -1010,25 +1034,7 @@ impl EnrichmentService for ControlledEnrichmentServer {
                 next_broadcast_at,
             } => {
                 let mut episodes = existing_episodes;
-                for spec in new_episodes {
-                    episodes.push(EpisodeReference {
-                        episode_id: spec.episode_id.to_string(),
-                        episode_number: spec.episode_number,
-                        title: format!("Episode {}", spec.episode_number),
-                        page_sources: vec![make_episode_page_source(
-                            &spec.page_addr,
-                            &format!("Episode {}", spec.episode_number),
-                        )],
-                        list_entries: vec![EpisodeListEntry {
-                            provider: "mal".to_owned(),
-                            title: Some(format!("Episode {}", spec.episode_number)),
-                            aired_at: Some(dt_to_proto(spec.aired_at)),
-                            duration_seconds: Some(1440),
-                            is_filler: Some(false),
-                            is_recap: Some(false),
-                        }],
-                    });
-                }
+                episodes.extend(new_episodes.iter().map(make_listed_episode));
                 Ok(Response::new(MergeAnimeResponse {
                     anime: Some(make_anime_proto(
                         anime_id,
@@ -1043,6 +1049,20 @@ impl EnrichmentService for ControlledEnrichmentServer {
                         None,
                     )),
                     episodes,
+                    ..MergeAnimeResponse::default()
+                }))
+            }
+            ScenarioBehavior::FinishedRun { title, episodes } => {
+                Ok(Response::new(MergeAnimeResponse {
+                    anime: Some(make_anime_proto(
+                        anime_id,
+                        &format!("{title} (finished #{call_num})"),
+                        AnimeStatus::Finished,
+                        Some(2026),
+                        None,
+                        None,
+                    )),
+                    episodes: episodes.iter().map(make_listed_episode).collect(),
                     ..MergeAnimeResponse::default()
                 }))
             }
@@ -1153,8 +1173,15 @@ impl EnrichmentService for ControlledEnrichmentServer {
                 aired_at,
                 ..
             } => (episode_number, Some(aired_at)),
-            ScenarioBehavior::CatchUpBehindEpisodes { new_episodes, .. } => {
-                let spec = new_episodes
+            ScenarioBehavior::CatchUpBehindEpisodes {
+                new_episodes: listed_episodes,
+                ..
+            }
+            | ScenarioBehavior::FinishedRun {
+                episodes: listed_episodes,
+                ..
+            } => {
+                let spec = listed_episodes
                     .into_iter()
                     .find(|ep| ep.episode_id == episode_id)
                     .ok_or_else(|| Status::not_found(format!("missing spec for {episode_id}")))?;
@@ -1196,6 +1223,73 @@ impl EnrichmentService for ControlledEnrichmentServer {
     ) -> Result<Response<MergeCharacterResponse>, Status> {
         Err(Status::unimplemented("unused in e2e"))
     }
+}
+
+/// Runs the daily tracking workflow, then waits until the episode's tracker confirms it aired.
+async fn track_listed_episode_until_aired(
+    client: &Client,
+    anime_id: Uuid,
+    episode_number: u32,
+) -> anyhow::Result<()> {
+    client
+        .start_workflow(
+            TrackEpisodesWorkflow::run,
+            (),
+            WorkflowStartOptions::new(
+                EPISODE_TRACKING_TASK_QUEUE,
+                format!("e2e-daily-run-{}", Uuid::now_v7()),
+            )
+            .build(),
+        )
+        .await?
+        .get_result(WorkflowGetResultOptions::default())
+        .await?;
+    let outcome: TrackEpisodeOutcome = client
+        .get_workflow_handle::<TrackEpisodeWorkflow>(build_track_episode_workflow_id(
+            anime_id,
+            episode_number,
+        ))
+        .get_result(WorkflowGetResultOptions::default())
+        .await?;
+    ensure!(
+        outcome == TrackEpisodeOutcome::Aired,
+        "episode {episode_number} tracker ended with {outcome:?}, expected Aired"
+    );
+    Ok(())
+}
+
+async fn read_anime(
+    pg: &mut PostgresServiceClient<Channel>,
+    anime_id: Uuid,
+) -> anyhow::Result<Anime> {
+    pg.get_anime(GetAnimeRequest {
+        anime_id: anime_id.to_string(),
+    })
+    .await?
+    .into_inner()
+    .visible_anime
+    .and_then(|visible| visible.anime)
+    .context("GetAnime returned no anime")
+}
+
+/// Lists the episode numbers of one work the next daily run would track.
+async fn list_tracked_numbers(
+    pg: &mut PostgresServiceClient<Channel>,
+    anime_id: Uuid,
+) -> anyhow::Result<Vec<i32>> {
+    let upcoming = pg
+        .list_upcoming_episodes(ListUpcomingEpisodesRequest {
+            window_days: 7,
+            retry_days: 3,
+        })
+        .await?
+        .into_inner();
+    Ok(upcoming
+        .episodes
+        .into_iter()
+        .filter(|episode| episode.anime_id == anime_id.to_string())
+        .map(|episode| episode.episode_number)
+        .collect())
 }
 
 async fn start_controlled_enrichment_server(
@@ -1454,6 +1548,95 @@ async fn e2e_full_lifecycle_all_scenarios_against_real_postgres_service_and_nats
             .get_result(WorkflowGetResultOptions::default())
             .await?;
         ensure!(dup_outcome == TrackEpisodeOutcome::AlreadyNotified);
+
+        // ------------------------------------------------------------------
+        // Two-episode run: the first airing announces the next episode, the last finishes the work
+        // ------------------------------------------------------------------
+        let run_address = format!("{}", run_tag + 9);
+        let first_episode = CatchUpEpisodeSpec {
+            episode_id: Uuid::now_v7(),
+            episode_number: 1,
+            page_addr: format!("{run_address}:1"),
+            aired_at: Utc::now() - TimeDelta::seconds(30),
+        };
+        // PostgreSQL runs on the real clock, so the last episode airs a few real seconds from now.
+        let last_episode = CatchUpEpisodeSpec {
+            episode_id: Uuid::now_v7(),
+            episode_number: 2,
+            page_addr: format!("{run_address}:2"),
+            aired_at: (Utc::now() + TimeDelta::seconds(10)).trunc_subsecs(0),
+        };
+        let run_title = "E2E Two-Episode Anime".to_owned();
+        let run_anime_id = seed_work_via_grpc(
+            &mut pg,
+            &run_address,
+            old_fetch,
+            &run_title,
+            AnimeStatus::Ongoing,
+            Some(2026),
+            Some(Broadcast {
+                next_episode_number: Some(1),
+                next_episode_at: Some(dt_to_proto(first_episode.aired_at)),
+                ..Broadcast::default()
+            }),
+            Vec::new(),
+        )
+        .await?;
+        created_anime.push(run_anime_id);
+        let run_episodes = vec![first_episode.clone(), last_episode.clone()];
+        let script_run = |behavior: ScenarioBehavior| {
+            let mut guard = enrich_state.lock().expect("lock");
+            guard
+                .by_anime_address
+                .insert(run_address.clone(), behavior.clone());
+            guard.by_anime_id.insert(run_anime_id, behavior.clone());
+            for episode in &run_episodes {
+                guard
+                    .by_episode_id
+                    .insert(episode.episode_id, behavior.clone());
+            }
+        };
+
+        script_run(ScenarioBehavior::CatchUpBehindEpisodes {
+            title: run_title.clone(),
+            existing_episodes: Vec::new(),
+            new_episodes: run_episodes.clone(),
+            next_broadcast_number: last_episode.episode_number,
+            next_broadcast_at: last_episode.aired_at,
+        });
+        track_listed_episode_until_aired(&client, run_anime_id, 1).await?;
+        wait_for_aired_notification(&mut nats_msgs, first_episode.episode_id).await?;
+        let airing_anime = read_anime(&mut pg, run_anime_id).await?;
+        ensure!(airing_anime.status() == AnimeStatus::Ongoing);
+        let next_broadcast = airing_anime
+            .broadcast
+            .context("an airing work keeps its broadcast")?;
+        ensure!(next_broadcast.next_episode_number == Some(last_episode.episode_number));
+        ensure!(next_broadcast.next_episode_at == Some(dt_to_proto(last_episode.aired_at)));
+        ensure!(list_tracked_numbers(&mut pg, run_anime_id).await? == vec![2]);
+
+        script_run(ScenarioBehavior::FinishedRun {
+            title: run_title,
+            episodes: run_episodes.clone(),
+        });
+        let until_last_aired = last_episode.aired_at + TimeDelta::seconds(1) - Utc::now();
+        tokio::time::sleep(until_last_aired.to_std().unwrap_or_default()).await;
+        track_listed_episode_until_aired(&client, run_anime_id, 2).await?;
+        wait_for_aired_notification(&mut nats_msgs, last_episode.episode_id).await?;
+        let finished_anime = read_anime(&mut pg, run_anime_id).await?;
+        ensure!(finished_anime.status() == AnimeStatus::Finished);
+        ensure!(
+            finished_anime
+                .broadcast
+                .is_none_or(|broadcast| broadcast.next_episode_number.is_none()
+                    && broadcast.next_episode_at.is_none()),
+            "a finished work still names a next episode"
+        );
+        ensure!(
+            list_tracked_numbers(&mut pg, run_anime_id)
+                .await?
+                .is_empty()
+        );
 
         // ------------------------------------------------------------------
         // S2: Broadcast-only new episode
