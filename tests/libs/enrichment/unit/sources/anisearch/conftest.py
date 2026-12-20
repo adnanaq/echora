@@ -14,8 +14,8 @@ Each item reads ``<file>: <address>, captured <date>``.
 - one_piece_main.html: https://www.anisearch.com/anime/2227,one-piece, captured
   on 2026-06-09.
 - one_piece_relations.html:
-  https://www.anisearch.com/anime/2227,one-piece/relations?show=overall,
-  captured on 2026-06-09.
+  https://www.anisearch.com/anime/2227,one-piece/relations?show=overall&view=2,
+  captured on 2026-12-20.
 - balala_the_fairies_2_main.html:
   https://www.anisearch.com/anime/11340,ba-la-la-xiao-mo-xian-zhi-qiji-wubu,
   captured by 2026-10-17.

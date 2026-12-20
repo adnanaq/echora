@@ -15,8 +15,8 @@ async def test_anisearch_fetcher_anime_page_returns_main_and_sub_pages() -> None
             url="https://www.anisearch.com/anime/475,tanjou-debut",
             html="<html><body><section id='information'></section></body></html>",
         ),
-        "https://www.anisearch.com/anime/475,tanjou-debut/relations?show=overall": PoliteFetchedPage(
-            url="https://www.anisearch.com/anime/475,tanjou-debut/relations?show=overall",
+        "https://www.anisearch.com/anime/475,tanjou-debut/relations?show=overall&view=2": PoliteFetchedPage(
+            url="https://www.anisearch.com/anime/475,tanjou-debut/relations?show=overall&view=2",
             html="<html><body><section id='relations_anime'></section></body></html>",
         ),
         "https://www.anisearch.com/anime/475,tanjou-debut/episodes": PoliteFetchedPage(

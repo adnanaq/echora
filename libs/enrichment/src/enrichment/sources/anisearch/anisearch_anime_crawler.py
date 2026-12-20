@@ -1,8 +1,8 @@
 """Crawls anime information from anisearch.com over plain HTTP + lxml XPath.
 
 Extracts metadata and relations using lxml XPath on raw page HTML.
-Results are cached in Redis. Two page fetches per anime (main +
-/relations?show=overall), spaced out like every AniSearch request; see
+Results are cached in Redis. Two page fetches per anime (main + the relations
+table, ``RELATIONS_TABLE_PATH``), spaced out like every AniSearch request; see
 ``anisearch_http``.
 """
 
@@ -14,7 +14,10 @@ from typing import Any, cast
 from enrichment.sources.anisearch.anisearch_anime_models import (
     AniSearchAnime,
 )
-from enrichment.sources.anisearch.anisearch_http import fetch_anisearch_page
+from enrichment.sources.anisearch.anisearch_http import (
+    RELATIONS_TABLE_PATH,
+    fetch_anisearch_page,
+)
 from enrichment.sources.anisearch.anisearch_mapper import anime_from_anisearch
 from enrichment.sources.base.exceptions import ServiceParseError
 from enrichment.sources.base.framework import (
@@ -213,7 +216,7 @@ def _extract_anime_from_html(html_text: str) -> dict[str, Any] | None:
 
 
 def _extract_relations_from_html(html_text: str) -> dict[str, Any] | None:
-    """Parse an AniSearch /relations?show=overall page into anime/manga relation lists.
+    """Parse an AniSearch relations table page into anime/manga relation lists.
 
     Returns a dict with keys 'anime_relations' and 'manga_relations', each a list
     of {relation_type, title, url, details, rating, image} dicts.
@@ -236,10 +239,14 @@ def _extract_relations_from_html(html_text: str) -> dict[str, Any] | None:
             title = str(a[0].text_content()).strip() if a else None
             url = a[0].get("href") or None if a else None
 
-            details_els = row.xpath(".//td[@data-title='Type / Episodes / Year']")
-            details = (
-                str(details_els[0].text_content()).strip() if details_els else None
+            # The cell also holds a hidden episode counter, whose "0" would
+            # otherwise join the episode count ("Movie, 10" for one film).
+            details_text = row.xpath(
+                ".//td[@data-title='Type / Episodes / Year']"
+                "//text()[not(ancestor::span[contains(@class,'addEpisode')])]",
+                smart_strings=False,
             )
+            details = "".join(details_text).strip() or None
 
             rating_els = row.xpath(
                 ".//td[contains(@class,'rating')]//div[contains(@class,'star0')]"
@@ -354,7 +361,7 @@ async def _fetch_anisearch_anime_data(canonical_path: str) -> dict[str, Any] | N
 
     final_url = main_page.url
     rels_page = await fetch_anisearch_page(
-        f"{final_url.rstrip('/')}/relations?show=overall"
+        f"{final_url.rstrip('/')}{RELATIONS_TABLE_PATH}"
     )
     rels_raw = _extract_relations_from_html(rels_page.html) if rels_page else None
 

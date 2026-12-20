@@ -130,6 +130,16 @@ def test_extract_relations_from_html_saved_page_matches_saved_values(
     )
 
 
+def test_extract_relations_from_html_hidden_episode_counter_left_out_of_details(
+    one_piece_relations_raw,
+) -> None:
+    details_by_title = {
+        relation["title"]: relation["details"]
+        for relation in one_piece_relations_raw["anime_relations"]
+    }
+    assert details_by_title["One Piece Film: Baad"] == "Movie, 1 (2029)"
+
+
 def test_extract_anime_from_html_chinese_work_with_japanese_title_reads_native_lines_in_page_order(
     read_page,
 ) -> None:
@@ -687,7 +697,7 @@ async def test_fetch_anisearch_anime_data_real_pages_returns_page_text(
 ) -> None:
     pages = {
         f"{BASE_ANIME_URL}2227": read_page("one_piece_main"),
-        f"{_URL}/relations?show=overall": read_page("one_piece_relations"),
+        f"{_URL}/relations?show=overall&view=2": read_page("one_piece_relations"),
     }
     with patch.object(
         crawler_module, "fetch_anisearch_page", autospec=True, side_effect=_site(pages)
@@ -698,7 +708,7 @@ async def test_fetch_anisearch_anime_data_real_pages_returns_page_text(
     assert result["title_blocks"][0]["title"] == "One Piece"
     assert result["type"].startswith("Type: TV-Series")
     assert result["rank_toplist"] == "#125"
-    assert len(result["anime_relations"]) == 79
+    assert len(result["anime_relations"]) == 81
     assert len(result["manga_relations"]) == 2
     assert result["_canonical_url"] == _URL
 
@@ -747,7 +757,7 @@ async def test_fetch_anisearch_anime_data_relations_fetch_failure_raises_network
     read_page,
 ) -> None:
     async def fetch(url: str) -> FetchedPage:
-        if url.endswith("/relations?show=overall"):
+        if url.endswith("/relations?show=overall&view=2"):
             raise ServiceNetworkError(service="anisearch", cause="HTTP 500")
         return FetchedPage(url=_URL, html=read_page("one_piece_main"))
 
@@ -790,7 +800,7 @@ async def test_fetch_anisearch_anime_bare_address_returns_canonical_anime_with_p
 ) -> None:
     pages = {
         f"{BASE_ANIME_URL}2227": read_page("one_piece_main"),
-        f"{_URL}/relations?show=overall": read_page("one_piece_relations"),
+        f"{_URL}/relations?show=overall&view=2": read_page("one_piece_relations"),
     }
     with patch.object(
         crawler_module, "fetch_anisearch_page", autospec=True, side_effect=_site(pages)
