@@ -1411,6 +1411,7 @@ async fn grpc_catalogue_adapter_episode_tracking_rpcs_and_starter_dispatch() -> 
     // NOT_FOUND maps cleanly to Ok(None).
     state.lock().expect("lock").fail_postgres_not_found = true;
     assert_eq!(adapter.get_episode_airing(anime_id, 4).await?, None);
+    assert!(!adapter.mark_episode_aired(episode_id).await?);
     state.lock().expect("lock").fail_postgres_not_found = false;
 
     // A malformed answer is refused at once, naming the field that is wrong.

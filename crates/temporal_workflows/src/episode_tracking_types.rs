@@ -452,11 +452,17 @@ pub(crate) enum MovedTimeBound {
 /// 3. Moved later (`expected_air_at > checked_at`) -> [`AiringDecision::MovedWithinWindow`] or
 ///    [`AiringDecision::MovedBeyondWindow`].
 /// 4. On hiatus (`is_on_hiatus`) -> [`AiringDecision::OnHiatus`].
-/// 5. No time (`expected_air_at` unset and `!has_broadcast_advanced`) -> [`AiringDecision::NoAirTime`].
+/// 5. No time (`expected_air_at` unset, and either `!has_broadcast_advanced` or the episode's row
+///    is gone after `was_episode_stored`) -> [`AiringDecision::NoAirTime`].
 /// 6. Otherwise -> [`AiringDecision::AiringUnconfirmed`].
+///
+/// Once the broadcast names the next number, a missing row means either that the episode is not
+/// stored yet, which is worth retrying, or that it was deleted. `was_episode_stored` says whether
+/// an earlier read found the row, which tells the two apart.
 #[must_use]
 pub fn resolve_airing_decision(
     airing: &EpisodeAiring,
+    was_episode_stored: bool,
     settings: &EpisodeTrackingSettings,
 ) -> AiringDecision {
     if airing.has_aired_notification {
@@ -483,7 +489,8 @@ pub fn resolve_airing_decision(
     if airing.is_on_hiatus {
         return AiringDecision::OnHiatus;
     }
-    if airing.expected_air_at.is_none() && !airing.has_broadcast_advanced {
+    let is_episode_deleted = was_episode_stored && airing.episode_id.is_none();
+    if airing.expected_air_at.is_none() && (!airing.has_broadcast_advanced || is_episode_deleted) {
         return AiringDecision::NoAirTime;
     }
     AiringDecision::AiringUnconfirmed

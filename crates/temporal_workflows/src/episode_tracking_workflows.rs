@@ -163,28 +163,39 @@ enum WakeAction {
     Resleep(AirTimeWait),
     ProceedToConfirm {
         episode_id: Option<Uuid>,
+        was_episode_stored: bool,
         settings: EpisodeTrackingSettings,
         skip_initial_work_fetch: bool,
     },
 }
 
-/// An expected air time and how long is left until it on PostgreSQL's clock.
+/// An expected air time, how long is left until it, and whether its episode is stored.
 #[derive(Debug, Clone, Copy)]
 struct AirTimeWait {
     expected_air_at: SystemTime,
     remaining: Duration,
+    was_episode_stored: bool,
 }
 
 impl AirTimeWait {
     /// Builds the wait until `expected_air_at`, zero when that time has passed at `checked_at`.
-    fn new(expected_air_at: SystemTime, checked_at: SystemTime) -> Self {
+    fn new(expected_air_at: SystemTime, checked_at: SystemTime, was_episode_stored: bool) -> Self {
         Self {
             expected_air_at,
             remaining: expected_air_at
                 .duration_since(checked_at)
                 .unwrap_or_default(),
+            was_episode_stored,
         }
     }
+}
+
+/// Returns whether the episode the tracker waits for has been stored, as of `airing`.
+///
+/// A missing row keeps the earlier answer only while the record names no air time for the
+/// number. A number with an air time and no row belongs to an episode that is not stored yet.
+const fn resolve_episode_stored(airing: &EpisodeAiring, was_episode_stored: bool) -> bool {
+    airing.episode_id.is_some() || (airing.expected_air_at.is_none() && was_episode_stored)
 }
 
 /// Runs the sleep -> wake-up check -> fetch/retry -> notify -> follow-up loop.
@@ -192,33 +203,35 @@ async fn run_episode_tracker(
     ctx: &WorkflowContext<TrackEpisodeWorkflow>,
 ) -> WorkflowResult<TrackEpisodeOutcome> {
     let input = ctx.state(|state| state.input);
-    let mut air_time_wait = AirTimeWait::new(input.expected_air_at, read_workflow_time(ctx)?);
+    let mut air_time_wait =
+        AirTimeWait::new(input.expected_air_at, read_workflow_time(ctx)?, false);
 
     loop {
         sleep_duration(ctx, air_time_wait.remaining.min(AIR_TIME_CHECK_INTERVAL)).await?;
-        air_time_wait =
-            match inspect_episode_on_wake(ctx, input, air_time_wait.expected_air_at).await? {
-                WakeAction::Completed(outcome) => return Ok(outcome),
-                WakeAction::Resleep(next_wait) => next_wait,
-                WakeAction::ProceedToConfirm {
+        air_time_wait = match inspect_episode_on_wake(ctx, input, air_time_wait).await? {
+            WakeAction::Completed(outcome) => return Ok(outcome),
+            WakeAction::Resleep(next_wait) => next_wait,
+            WakeAction::ProceedToConfirm {
+                episode_id,
+                was_episode_stored,
+                settings,
+                skip_initial_work_fetch,
+            } => {
+                match run_airing_confirmation_rounds(
+                    ctx,
+                    input,
                     episode_id,
+                    was_episode_stored,
                     settings,
                     skip_initial_work_fetch,
-                } => {
-                    match run_airing_confirmation_rounds(
-                        ctx,
-                        input,
-                        episode_id,
-                        settings,
-                        skip_initial_work_fetch,
-                    )
-                    .await?
-                    {
-                        RoundOutcome::Completed(outcome) => return Ok(outcome),
-                        RoundOutcome::CheckAgain(next_wait) => next_wait,
-                    }
+                )
+                .await?
+                {
+                    RoundOutcome::Completed(outcome) => return Ok(outcome),
+                    RoundOutcome::CheckAgain(next_wait) => next_wait,
                 }
-            };
+            }
+        };
         continue_tracker_as_new_if_suggested(ctx, input, air_time_wait.expected_air_at)?;
     }
 }
@@ -246,7 +259,7 @@ fn continue_tracker_as_new_if_suggested(
 async fn inspect_episode_on_wake(
     ctx: &WorkflowContext<TrackEpisodeWorkflow>,
     input: TrackEpisodeInput,
-    expected_air_at: SystemTime,
+    air_time_wait: AirTimeWait,
 ) -> WorkflowResult<WakeAction> {
     let Some(GetEpisodeAiringOutput { airing, settings }) =
         fetch_episode_airing(ctx, input).await?
@@ -256,11 +269,18 @@ async fn inspect_episode_on_wake(
     };
 
     if airing.has_aired_notification {
-        run_remaining_follow_ups(ctx, &airing, &settings).await?;
-        return Ok(WakeAction::Completed(TrackEpisodeOutcome::AlreadyNotified));
+        return Ok(
+            match run_remaining_follow_ups(ctx, input, &airing, &settings).await? {
+                Some(next_wait) => WakeAction::Resleep(next_wait),
+                None => WakeAction::Completed(TrackEpisodeOutcome::AlreadyNotified),
+            },
+        );
     }
+    let was_episode_stored = resolve_episode_stored(&airing, air_time_wait.was_episode_stored);
     // A time cleared before it arrives is followed as it was: the fetch at that time settles it.
-    let current_air_at = airing.expected_air_at.unwrap_or(expected_air_at);
+    let current_air_at = airing
+        .expected_air_at
+        .unwrap_or(air_time_wait.expected_air_at);
     if current_air_at > airing.checked_at {
         return match resolve_moved_air_time_bound(current_air_at, airing.checked_at, &settings) {
             MovedTimeBound::BeyondWindow => {
@@ -272,6 +292,7 @@ async fn inspect_episode_on_wake(
             MovedTimeBound::WithinWindow => Ok(WakeAction::Resleep(AirTimeWait::new(
                 current_air_at,
                 airing.checked_at,
+                was_episode_stored,
             ))),
         };
     }
@@ -282,6 +303,7 @@ async fn inspect_episode_on_wake(
             .is_some_and(|refreshed_at| refreshed_at > current_air_at);
     Ok(WakeAction::ProceedToConfirm {
         episode_id: airing.episode_id,
+        was_episode_stored,
         settings,
         skip_initial_work_fetch,
     })
@@ -298,6 +320,7 @@ async fn run_airing_confirmation_rounds(
     ctx: &WorkflowContext<TrackEpisodeWorkflow>,
     input: TrackEpisodeInput,
     mut episode_id: Option<Uuid>,
+    mut was_episode_stored: bool,
     mut settings: EpisodeTrackingSettings,
     skip_initial_work_fetch: bool,
 ) -> WorkflowResult<RoundOutcome> {
@@ -314,9 +337,16 @@ async fn run_airing_confirmation_rounds(
         };
         settings = check_output.settings;
         episode_id = check_output.airing.episode_id;
+        was_episode_stored = resolve_episode_stored(&check_output.airing, was_episode_stored);
 
-        if let Some(round_outcome) =
-            apply_airing_decision(ctx, input, &check_output.airing, &settings).await?
+        if let Some(round_outcome) = apply_airing_decision(
+            ctx,
+            input,
+            &check_output.airing,
+            was_episode_stored,
+            &settings,
+        )
+        .await?
         {
             return Ok(round_outcome);
         }
@@ -337,14 +367,16 @@ async fn apply_airing_decision(
     ctx: &WorkflowContext<TrackEpisodeWorkflow>,
     input: TrackEpisodeInput,
     airing: &EpisodeAiring,
+    was_episode_stored: bool,
     settings: &EpisodeTrackingSettings,
 ) -> WorkflowResult<Option<RoundOutcome>> {
-    let outcome = match resolve_airing_decision(airing, settings) {
+    let outcome = match resolve_airing_decision(airing, was_episode_stored, settings) {
         AiringDecision::AiringUnconfirmed => return Ok(None),
         AiringDecision::MovedWithinWindow(moved_time) => {
             return Ok(Some(RoundOutcome::CheckAgain(AirTimeWait::new(
                 moved_time,
                 airing.checked_at,
+                was_episode_stored,
             ))));
         }
         AiringDecision::Aired {
@@ -356,13 +388,18 @@ async fn apply_airing_decision(
                 return Ok(Some(RoundOutcome::CheckAgain(AirTimeWait::new(
                     aired_at,
                     airing.checked_at,
+                    was_episode_stored,
                 ))));
             }
-            run_remaining_follow_ups(ctx, airing, settings).await?;
+            if let Some(next_wait) = run_remaining_follow_ups(ctx, input, airing, settings).await? {
+                return Ok(Some(RoundOutcome::CheckAgain(next_wait)));
+            }
             TrackEpisodeOutcome::Aired
         }
         AiringDecision::AlreadyNotified => {
-            run_remaining_follow_ups(ctx, airing, settings).await?;
+            if let Some(next_wait) = run_remaining_follow_ups(ctx, input, airing, settings).await? {
+                return Ok(Some(RoundOutcome::CheckAgain(next_wait)));
+            }
             TrackEpisodeOutcome::AlreadyNotified
         }
         AiringDecision::MovedBeyondWindow(_) => {
@@ -396,29 +433,61 @@ async fn mark_episode_aired(
 }
 
 /// Runs each post-air episode refresh whose time is still ahead.
+///
+/// The record is read at least daily on the way. Once the tracked number belongs to an episode
+/// that is not notified, such as after a provider removed the notified one, the result holds the
+/// wait for that episode's air time. No other tracker can run for the number meanwhile.
 async fn run_remaining_follow_ups(
     ctx: &WorkflowContext<TrackEpisodeWorkflow>,
+    input: TrackEpisodeInput,
     airing: &EpisodeAiring,
     settings: &EpisodeTrackingSettings,
-) -> WorkflowResult<()> {
+) -> WorkflowResult<Option<AirTimeWait>> {
     let (Some(episode_id), Some(aired_at)) = (airing.episode_id, airing.aired_at) else {
-        return Ok(());
+        return Ok(None);
     };
     for &day_offset in settings.get_follow_up_days() {
         let follow_up_delay = Duration::from_secs(u64::from(day_offset) * SECONDS_PER_DAY as u64);
         let Some(follow_up_at) = aired_at.checked_add(follow_up_delay) else {
             continue;
         };
-        let Ok(remaining) = follow_up_at.duration_since(read_workflow_time(ctx)?) else {
-            continue;
-        };
-        if remaining.is_zero() {
-            continue;
+        let mut is_follow_up_ahead = false;
+        while let Ok(remaining) = follow_up_at.duration_since(read_workflow_time(ctx)?)
+            && !remaining.is_zero()
+        {
+            is_follow_up_ahead = true;
+            sleep_duration(ctx, remaining.min(AIR_TIME_CHECK_INTERVAL)).await?;
+            let Some(current) = fetch_episode_airing(ctx, input).await? else {
+                return Ok(None);
+            };
+            if let Some(next_wait) = find_unnotified_air_time(&current.airing, aired_at) {
+                return Ok(Some(next_wait));
+            }
         }
-        sleep_duration(ctx, remaining).await?;
-        request_fresh_fetches(ctx, None, Some(episode_id)).await?;
+        if is_follow_up_ahead {
+            request_fresh_fetches(ctx, None, Some(episode_id)).await?;
+        }
     }
-    Ok(())
+    Ok(None)
+}
+
+/// Finds the wait for a later episode that now holds the number and is not notified yet.
+///
+/// A time no later than `followed_air_time` is the followed episode's own, which the broadcast
+/// can still name after that episode was deleted.
+fn find_unnotified_air_time(
+    airing: &EpisodeAiring,
+    followed_air_time: SystemTime,
+) -> Option<AirTimeWait> {
+    let expected_air_at = airing.expected_air_at?;
+    let is_later_episode = expected_air_at > followed_air_time;
+    (is_later_episode && !airing.has_aired_notification).then(|| {
+        AirTimeWait::new(
+            expected_air_at,
+            airing.checked_at,
+            airing.episode_id.is_some(),
+        )
+    })
 }
 
 /// Asks the refreshes of the named work and episode to fetch every page again.

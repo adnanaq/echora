@@ -7,11 +7,12 @@
 
 mod support;
 
+use chrono::{DateTime, Duration, Utc};
 use echora_domain::{EntityType, PageKey, Provider};
 use postgres_db::{
     AnimeTitleInput, EpisodeCharacterInput, EpisodeListEntry, EpisodeReference,
     EpisodeStreamingInput, EpisodeTitleInput, PageSource, SaveEpisodeInput, delete_episode,
-    load_anime, load_episode, mark_episode_aired, save_anime, save_episode,
+    list_upcoming_episodes, load_anime, load_episode, mark_episode_aired, save_anime, save_episode,
 };
 use sqlx::PgPool;
 use tracing_test::traced_test;
@@ -1069,4 +1070,89 @@ async fn save_anime_page_of_another_work_stays_refused(pool: PgPool) {
         read_undeleted_episodes(&pool, owning_anime_id).await,
         vec![(owner, 1, vec!["kitsu 101".to_owned()])]
     );
+}
+
+/// Saves an episode that aired an hour ago and was notified, then saves it with `next_aired_at`.
+///
+/// Returns whether the episode still has its aired notification.
+async fn change_air_time_after_notification(
+    pool: &PgPool,
+    episode_id: Uuid,
+    next_aired_at: Option<DateTime<Utc>>,
+) -> bool {
+    let mut first_save = build_episode_save(episode_id, 1, "1:aired");
+    first_save.aired_at = Some(Utc::now() - Duration::hours(1));
+    save_episode(pool, &first_save)
+        .await
+        .expect("save the aired episode");
+    let mark_outcome = mark_episode_aired(pool, episode_id, None)
+        .await
+        .expect("notify the aired episode");
+    assert!(mark_outcome.has_notified);
+
+    let mut moved_save = build_episode_save(episode_id, 2, "1:moved");
+    moved_save.aired_at = next_aired_at;
+    save_episode(pool, &moved_save)
+        .await
+        .expect("save the moved episode");
+    sqlx::query_scalar("SELECT aired_notified_at IS NOT NULL FROM episode WHERE id = $1")
+        .bind(episode_id)
+        .fetch_one(pool)
+        .await
+        .expect("read the notified mark")
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_episode_air_time_moved_days_past_notification_clears_notified_mark(pool: PgPool) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    let episode_id = Uuid::now_v7();
+    let mut work_save = build_anime_save(
+        anime_id,
+        1,
+        "1:work-v1",
+        vec![build_episode_reference(episode_id, 1)],
+    );
+    work_save.status = "ONGOING".to_owned();
+    save_anime(&pool, &work_save)
+        .await
+        .expect("save an ongoing work");
+
+    let has_aired_notification =
+        change_air_time_after_notification(&pool, episode_id, Some(Utc::now() + Duration::days(6)))
+            .await;
+
+    assert!(!has_aired_notification);
+    let upcoming_episodes = list_upcoming_episodes(&pool, 7, 3)
+        .await
+        .expect("list upcoming episodes");
+    assert_eq!(upcoming_episodes.len(), 1);
+    assert_eq!(upcoming_episodes[0].episode_id, Some(episode_id));
+
+    let mut aired_save = build_episode_save(episode_id, 3, "1:aired-again");
+    aired_save.aired_at = Some(Utc::now() - Duration::minutes(1));
+    save_episode(&pool, &aired_save)
+        .await
+        .expect("save the episode once it aired");
+    let second_mark = mark_episode_aired(&pool, episode_id, None)
+        .await
+        .expect("notify at the new air time");
+    assert!(second_mark.has_notified);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_episode_air_time_corrected_within_day_or_earlier_keeps_notified_mark(pool: PgPool) {
+    for next_aired_at in [
+        Some(Utc::now() + Duration::hours(23)),
+        Some(Utc::now() - Duration::days(7)),
+        None,
+    ] {
+        let episode_id = create_listed_episode(&pool, build_episode_reference(Uuid::now_v7(), 1))
+            .await
+            .expect("work save creates the episode");
+
+        assert!(
+            change_air_time_after_notification(&pool, episode_id, next_aired_at).await,
+            "{next_aired_at:?} cleared the mark"
+        );
+    }
 }

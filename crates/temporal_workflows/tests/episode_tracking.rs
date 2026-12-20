@@ -80,7 +80,7 @@ fn resolve_airing_decision_enforces_exact_decision_order() {
         checked_at: now,
     };
     assert_eq!(
-        resolve_airing_decision(&notified, &settings),
+        resolve_airing_decision(&notified, false, &settings),
         AiringDecision::AlreadyNotified
     );
 
@@ -96,7 +96,7 @@ fn resolve_airing_decision_enforces_exact_decision_order() {
         checked_at: now,
     };
     assert_eq!(
-        resolve_airing_decision(&aired_during_old_hiatus, &settings),
+        resolve_airing_decision(&aired_during_old_hiatus, false, &settings),
         AiringDecision::Aired {
             episode_id: ep_id,
             aired_at: now - HOUR,
@@ -116,7 +116,7 @@ fn resolve_airing_decision_enforces_exact_decision_order() {
             checked_at: now,
         };
         assert_eq!(
-            resolve_airing_decision(&stale, &settings),
+            resolve_airing_decision(&stale, false, &settings),
             AiringDecision::AiringUnconfirmed
         );
     }
@@ -133,7 +133,7 @@ fn resolve_airing_decision_enforces_exact_decision_order() {
         checked_at: now,
     };
     assert_eq!(
-        resolve_airing_decision(&ahead_of_db_clock, &settings),
+        resolve_airing_decision(&ahead_of_db_clock, false, &settings),
         AiringDecision::MovedWithinWindow(now + Duration::from_secs(30))
     );
 
@@ -149,7 +149,7 @@ fn resolve_airing_decision_enforces_exact_decision_order() {
         checked_at: now,
     };
     assert_eq!(
-        resolve_airing_decision(&moved_in_window, &settings),
+        resolve_airing_decision(&moved_in_window, false, &settings),
         AiringDecision::MovedWithinWindow(now + DAY * 3)
     );
 
@@ -159,7 +159,7 @@ fn resolve_airing_decision_enforces_exact_decision_order() {
         ..moved_in_window
     };
     assert_eq!(
-        resolve_airing_decision(&moved_beyond, &settings),
+        resolve_airing_decision(&moved_beyond, false, &settings),
         AiringDecision::MovedBeyondWindow(now + DAY * 8)
     );
 
@@ -175,7 +175,7 @@ fn resolve_airing_decision_enforces_exact_decision_order() {
         checked_at: now,
     };
     assert_eq!(
-        resolve_airing_decision(&hiatus, &settings),
+        resolve_airing_decision(&hiatus, false, &settings),
         AiringDecision::OnHiatus
     );
 
@@ -191,7 +191,7 @@ fn resolve_airing_decision_enforces_exact_decision_order() {
         checked_at: now,
     };
     assert_eq!(
-        resolve_airing_decision(&no_time, &settings),
+        resolve_airing_decision(&no_time, false, &settings),
         AiringDecision::NoAirTime
     );
 
@@ -201,8 +201,14 @@ fn resolve_airing_decision_enforces_exact_decision_order() {
         ..no_time
     };
     assert_eq!(
-        resolve_airing_decision(&rolled_over, &settings),
+        resolve_airing_decision(&rolled_over, false, &settings),
         AiringDecision::AiringUnconfirmed
+    );
+
+    // The same record once the episode had been stored means it was deleted.
+    assert_eq!(
+        resolve_airing_decision(&rolled_over, true, &settings),
+        AiringDecision::NoAirTime
     );
 }
 
@@ -359,6 +365,8 @@ struct FakeTrackingState {
     upcoming_episodes: Vec<UpcomingEpisode>,
     list_upcoming_calls: Vec<(u16, u16)>,
     airing_responses: VecDeque<Option<EpisodeAiring>>,
+    /// Answers every read after the scripted ones, such as the daily ones between follow-ups.
+    follow_up_airing: Option<EpisodeAiring>,
     airing_queries: Vec<(Uuid, u32)>,
     failing_airing_reads: usize,
     marked_episode_ids: Vec<Uuid>,
@@ -463,6 +471,7 @@ impl CatalogueDataPort for FakeTrackingPorts {
         let response = guard
             .airing_responses
             .pop_front()
+            .or_else(|| guard.follow_up_airing.map(Some))
             .expect("test must enqueue an EpisodeAiring response for each GetEpisodeAiring call");
         Box::pin(async move { Ok(response) })
     }
@@ -797,6 +806,10 @@ async fn track_episode_workflow_sleeps_confirms_notifies_and_runs_follow_ups() -
             let expected_air_at = now + DAY * 3;
             {
                 let mut guard = fake.state.lock().expect("lock");
+                guard.follow_up_airing = Some(EpisodeAiring {
+                    has_aired_notification: true,
+                    ..build_airing(episode_id, expected_air_at, expected_air_at + DAY, now)
+                });
                 // The two daily reads before the air time change nothing.
                 for day in 1..3 {
                     guard.airing_responses.push_back(Some(build_airing(
@@ -900,6 +913,10 @@ async fn track_episode_workflow_past_air_time_skips_past_follow_ups() -> anyhow:
             let past_air = now - DAY * 2;
             {
                 let mut guard = fake.state.lock().expect("lock");
+                guard.follow_up_airing = Some(EpisodeAiring {
+                    has_aired_notification: true,
+                    ..build_airing(episode_id, past_air, now + DAY, now)
+                });
                 guard.airing_responses.push_back(Some(EpisodeAiring {
                     episode_id: Some(episode_id),
                     aired_at: Some(past_air),
@@ -1696,14 +1713,10 @@ async fn track_episode_workflow_already_notified_runs_remaining_follow_ups() -> 
         EpisodeTrackingSettings::default(),
         |client, now| async move {
             let air_time = now - DAY * 2;
-            fake.state
-                .lock()
-                .expect("lock")
-                .airing_responses
-                .push_back(Some(EpisodeAiring {
-                    has_aired_notification: true,
-                    ..build_airing(episode_id, air_time, now, now)
-                }));
+            fake.state.lock().expect("lock").follow_up_airing = Some(EpisodeAiring {
+                has_aired_notification: true,
+                ..build_airing(episode_id, air_time, now, now)
+            });
             let tracker_run = run_tracker(&client, air_time).await?;
             ensure!(tracker_run.outcome == TrackEpisodeOutcome::AlreadyNotified);
             ensure!(fake.snapshot_marked().is_empty());
@@ -1761,6 +1774,245 @@ async fn track_episode_workflow_refused_notification_checks_again() -> anyhow::R
         ensure!(tracker_run.outcome == TrackEpisodeOutcome::Aired);
         ensure!(tracker_run.started_timers == [HOUR * 2, HOUR, HOUR * 2]);
         ensure!(fake.snapshot_marked() == [episode_id]);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn track_episode_workflow_deleted_before_notification_ends_quietly() -> anyhow::Result<()> {
+    let episode_id = Uuid::now_v7();
+    let fake = FakeTrackingPorts::default();
+
+    with_tracking_workers(
+        fake.clone(),
+        EpisodeTrackingSettings::default(),
+        |client, now| async move {
+            let air_time = now - HOUR;
+            for has_broadcast_advanced in [false, true] {
+                let build_deleted = |checked_at| EpisodeAiring {
+                    episode_id: None,
+                    aired_at: None,
+                    expected_air_at: None,
+                    has_broadcast_advanced,
+                    ..build_airing(episode_id, air_time, checked_at, now + HOUR)
+                };
+                {
+                    let mut guard = fake.state.lock().expect("lock");
+                    guard.refused_marks = 1;
+                    guard.airing_responses.extend([
+                        Some(build_airing(episode_id, air_time, now, air_time - HOUR)),
+                        Some(build_airing(
+                            episode_id,
+                            air_time,
+                            now + HOUR * 2,
+                            now + HOUR,
+                        )),
+                        Some(build_deleted(now + HOUR * 2)),
+                        Some(build_deleted(now + HOUR * 4)),
+                    ]);
+                }
+                let tracker_run = run_tracker(&client, air_time).await?;
+                ensure!(tracker_run.outcome == TrackEpisodeOutcome::NoAirTime);
+            }
+            ensure!(fake.snapshot_marked().is_empty());
+            Ok(())
+        },
+    )
+    .await
+}
+
+/// Scripts an episode that airs now and is notified, up to its first follow-up a day later.
+fn script_notified_episode(fake: &FakeTrackingPorts, episode_id: Uuid, air_time: SystemTime) {
+    let mut guard = fake.state.lock().expect("lock");
+    guard.airing_responses.extend([
+        Some(build_airing(
+            episode_id,
+            air_time,
+            air_time,
+            air_time - HOUR,
+        )),
+        Some(build_airing(
+            episode_id,
+            air_time,
+            air_time + HOUR * 2,
+            air_time + HOUR,
+        )),
+        Some(EpisodeAiring {
+            has_aired_notification: true,
+            ..build_airing(episode_id, air_time, air_time + DAY, air_time + HOUR)
+        }),
+    ]);
+}
+
+fn list_follow_up_targets(fake: &FakeTrackingPorts) -> Vec<Uuid> {
+    fake.snapshot_dispatches()
+        .into_iter()
+        .filter(|dispatch| dispatch.fetch_requests.len() == 1)
+        .map(|dispatch| dispatch.fetch_requests[0].target.entity_id)
+        .collect()
+}
+
+#[tokio::test]
+async fn track_episode_workflow_number_taken_during_follow_ups_notifies_next_episode_on_time()
+-> anyhow::Result<()> {
+    let notified_id = Uuid::now_v7();
+    // A page address that holds the number keeps the stored episode; a page ID brings another.
+    for next_id in [notified_id, Uuid::now_v7()] {
+        // The next episode airs three days later, or a week later.
+        for days_until_next in [3, 7] {
+            let fake = FakeTrackingPorts::default();
+            with_tracking_workers(
+                fake.clone(),
+                EpisodeTrackingSettings::default(),
+                |client, now| async move {
+                    let next_air = now + DAY * days_until_next;
+                    script_notified_episode(&fake, notified_id, now);
+                    {
+                        let mut guard = fake.state.lock().expect("lock");
+                        for day in 2..=days_until_next {
+                            guard.airing_responses.push_back(Some(build_airing(
+                                next_id,
+                                next_air,
+                                now + DAY * day,
+                                now,
+                            )));
+                        }
+                        guard.airing_responses.push_back(Some(build_airing(
+                            next_id,
+                            next_air,
+                            next_air + HOUR * 2,
+                            next_air + HOUR,
+                        )));
+                        guard.follow_up_airing = Some(EpisodeAiring {
+                            has_aired_notification: true,
+                            ..build_airing(next_id, next_air, next_air + DAY, next_air + HOUR)
+                        });
+                    }
+                    let tracker_run = run_tracker(&client, now).await?;
+                    ensure!(tracker_run.outcome == TrackEpisodeOutcome::Aired);
+                    ensure!(fake.snapshot_marked() == [notified_id, next_id]);
+                    ensure!(
+                        list_follow_up_targets(&fake) == [notified_id, next_id, next_id, next_id]
+                    );
+                    let time_until_second_check: Duration = tracker_run.started_timers
+                        [..=usize::try_from(days_until_next)? + 1]
+                        .iter()
+                        .sum();
+                    ensure!(time_until_second_check <= DAY * days_until_next + HOUR * 2);
+                    Ok(())
+                },
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn track_episode_workflow_follow_ups_continue_without_unnotified_later_episode()
+-> anyhow::Result<()> {
+    let notified_id = Uuid::now_v7();
+    let build_deleted = |air_time, expected_air_at| EpisodeAiring {
+        episode_id: None,
+        aired_at: None,
+        expected_air_at,
+        ..build_airing(notified_id, air_time, air_time + DAY * 2, air_time)
+    };
+    let build_other_notified = |air_time| EpisodeAiring {
+        has_aired_notification: true,
+        ..build_airing(Uuid::now_v7(), air_time + DAY, air_time + DAY * 2, air_time)
+    };
+    for case in [
+        "other notified episode",
+        "deleted",
+        "deleted, old broadcast",
+    ] {
+        let fake = FakeTrackingPorts::default();
+        with_tracking_workers(
+            fake.clone(),
+            EpisodeTrackingSettings::default(),
+            |client, now| async move {
+                script_notified_episode(&fake, notified_id, now);
+                fake.state.lock().expect("lock").follow_up_airing = Some(match case {
+                    "deleted" => build_deleted(now, None),
+                    "deleted, old broadcast" => build_deleted(now, Some(now)),
+                    _ => build_other_notified(now),
+                });
+                let tracker_run = run_tracker(&client, now).await?;
+                ensure!(tracker_run.outcome == TrackEpisodeOutcome::Aired);
+                ensure!(list_follow_up_targets(&fake) == [notified_id; 3], "{case}");
+                Ok(())
+            },
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn track_episode_workflow_work_deleted_during_follow_ups_ends() -> anyhow::Result<()> {
+    let episode_id = Uuid::now_v7();
+    let fake = FakeTrackingPorts::default();
+
+    with_tracking_workers(
+        fake.clone(),
+        EpisodeTrackingSettings::default(),
+        |client, now| async move {
+            script_notified_episode(&fake, episode_id, now);
+            fake.state
+                .lock()
+                .expect("lock")
+                .airing_responses
+                .push_back(None);
+            let tracker_run = run_tracker(&client, now).await?;
+            ensure!(tracker_run.outcome == TrackEpisodeOutcome::Aired);
+            ensure!(list_follow_up_targets(&fake) == [episode_id]);
+            Ok(())
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn track_episode_workflow_next_episode_not_stored_at_air_time_is_retried()
+-> anyhow::Result<()> {
+    let notified_id = Uuid::now_v7();
+    let next_id = Uuid::now_v7();
+    let fake = FakeTrackingPorts::default();
+    let settings = EpisodeTrackingSettings::new().try_with_follow_up_days(vec![1, 3])?;
+
+    with_tracking_workers(fake.clone(), settings, |client, now| async move {
+        let next_air = now + DAY * 3;
+        let build_not_stored = |expected_air_at, checked_at| EpisodeAiring {
+            episode_id: None,
+            aired_at: None,
+            expected_air_at,
+            has_broadcast_advanced: expected_air_at.is_none(),
+            ..build_airing(next_id, next_air, checked_at, now)
+        };
+        script_notified_episode(&fake, notified_id, now);
+        {
+            let mut guard = fake.state.lock().expect("lock");
+            guard.airing_responses.extend([
+                Some(build_not_stored(Some(next_air), now + DAY * 2)),
+                Some(build_not_stored(None, next_air)),
+                Some(build_not_stored(None, next_air + HOUR * 2)),
+                Some(build_airing(
+                    next_id,
+                    next_air,
+                    next_air + HOUR * 4,
+                    next_air + HOUR * 3,
+                )),
+            ]);
+            guard.follow_up_airing = Some(EpisodeAiring {
+                has_aired_notification: true,
+                ..build_airing(next_id, next_air, next_air + DAY, next_air + HOUR * 3)
+            });
+        }
+        let tracker_run = run_tracker(&client, now).await?;
+        ensure!(tracker_run.outcome == TrackEpisodeOutcome::Aired);
+        ensure!(fake.snapshot_marked() == [notified_id, next_id]);
         Ok(())
     })
     .await

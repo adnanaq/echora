@@ -884,14 +884,17 @@ impl CatalogueDataPort for GrpcCatalogueAdapter {
     fn mark_episode_aired(&self, episode_id: Uuid) -> BoxFuture<'_, Result<bool, PortError>> {
         let mut postgres = self.postgres.clone();
         Box::pin(async move {
-            let response = postgres
+            let mark_result = postgres
                 .mark_episode_aired(MarkEpisodeAiredRequest {
                     episode_id: episode_id.to_string(),
                 })
-                .await
-                .map_err(map_grpc_status)?
-                .into_inner();
-            Ok(response.has_notified)
+                .await;
+            match mark_result {
+                Ok(response) => Ok(response.into_inner().has_notified),
+                // The episode was deleted after the tracker read it, so nothing was notified.
+                Err(status) if status.code() == Code::NotFound => Ok(false),
+                Err(status) => Err(map_grpc_status(status)),
+            }
         })
     }
 }

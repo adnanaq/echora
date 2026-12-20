@@ -690,6 +690,12 @@ fn validate_save_episode_input(input: &SaveEpisodeInput) -> Result<(), Error> {
 ///
 /// The first merge also sets `merged_at`.
 ///
+/// An air time that moves to more than a day after the aired notification clears
+/// `aired_notified_at`, so the episode is tracked and notified at its new time. The
+/// notification was then for another episode, whose number and page this one took over, or it
+/// was sent too early. A smaller move keeps it, since a provider that first gave only the day
+/// may add the hour later, and the same episode would be notified twice.
+///
 /// # Errors
 ///
 /// Returns a database error when a query fails.
@@ -708,6 +714,10 @@ async fn update_episode_row(
             title_japanese = $4,
             title_romaji = $5,
             aired_at = $6,
+            aired_notified_at = CASE
+                WHEN $6 > aired_notified_at + interval '1 day' THEN NULL
+                ELSE aired_notified_at
+            END,
             duration_seconds = $7,
             is_filler = $8,
             is_recap = $9,
