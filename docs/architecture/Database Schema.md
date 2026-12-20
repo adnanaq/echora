@@ -1611,7 +1611,7 @@ CREATE TABLE episode (
   synopsis            text,                             -- from a correction or an AI value only (ECHO-161)
   spoilers            text,                             -- from a correction or an AI value only, once the episode has aired (ECHO-159)
   aired_at            timestamptz,
-  aired_notified_at   timestamptz,                      -- when notification.episode.aired was written; written once
+  aired_notified_at   timestamptz,                      -- when notification.episode.aired was written; cleared when aired_at moves over a day past it (~~ECHO-118~~)
   duration_seconds    int CHECK (duration_seconds >= 0),
   is_filler           boolean NOT NULL DEFAULT false,
   is_recap            boolean NOT NULL DEFAULT false,

@@ -273,7 +273,7 @@ fn map_db_error(error: &postgres_db::Error) -> Status {
 
 ~~It sorts its keys and writes the shared tables (`genre`, `tag`, `company`, `character`, `graph_edge` and the others) in a fixed order, so two refreshes saving at once take their locks in the same order and cannot deadlock. (ECHO-98)~~
 
-~~The episode-aired notification is not written by a save. `MarkEpisodeAired` writes it, once, when episode tracking confirms the episode aired. (ECHO-103)~~
+~~The episode-aired notification is not written by a save. `MarkEpisodeAired` writes it, once, when episode tracking confirms the episode aired. (ECHO-103)~~ It is written again only when the episode's air time later moves to more than a day after the notification. (~~ECHO-118~~)
 
 ### 2. The outbox relay publishes
 

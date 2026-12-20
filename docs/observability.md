@@ -111,7 +111,10 @@ sequenceDiagram
 
 The following metrics are tracked across the platform. Every metric also carries a
 `deployment_environment` label, which the collector copies from the service's
-`deployment.environment`, so one stack can tell development and production apart.
+`deployment.environment`, so one stack can tell development and production apart. The Rust services also report an
+`exported_instance`, the `service.instance.id` that OpenTelemetry's
+`ServiceInstanceIdResourceDetector` makes new at every start, so a restart or a second replica
+starts a counter series of its own. Add the series up with `sum` in a query.
 
 | Metric Name | Type | Description |
 |-------------|------|-------------|

@@ -351,8 +351,8 @@ Fixed enums (`anime_type`, `anime_status`, `anime_rating`, `anime_season`, `sour
 **Status:** `[Decided]`
 
 *Verification notes (Phase 2 research):*
-- **Internal baselines:** Cross-checked `docs/observability.md` (99.9% availability SLO, P99 < 500 ms search / < 2 s other RPCs, < 1% error ratio, W3C `traceparent`, trace-ID exemplars, `OTEL_RECORD_QUERY_TEXT`), `docs/postgres_service_benchmark_plan.md` (open-model k6 load testing, 2-second graph statement timeout in `Database Schema.md`), `Cargo.toml` (`opentelemetry = 0.30`, `tracing-opentelemetry = 0.31`), and `crates/common/src/telemetry.rs` *(gap spotted: `common::init_telemetry` does not yet register `TraceContextPropagator::new()` globally—needed for HTTP ↔ gRPC W3C propagation)*.
-- **External standards & Rust ecosystem:** Verified `async-graphql` v7 built-in schema guards (`limit_depth`, `limit_complexity`, `disable_introspection`, and using the `tracing` feature to bridge into our workspace `tracing-opentelemetry = 0.31` without `opentelemetry` crate version skew or scalar span explosion), `tower_governor` (in-memory GCRA) vs. distributed Redis rate limiting, OWASP GraphQL Security Cheat Sheet + IETF OAuth 2.0 for Browser-Based Applications (BFF-for-Web `HttpOnly` cookie + CSRF defense-in-depth), and `opentelemetry-http` `HeaderExtractor` / Tonic `MetadataMap` propagation.
+- **Internal baselines:** Cross-checked `docs/observability.md` (99.9% availability SLO, P99 < 500 ms search / < 2 s other RPCs, < 1% error ratio, W3C `traceparent`, trace-ID exemplars, `OTEL_RECORD_QUERY_TEXT`), `docs/postgres_service_benchmark_plan.md` (open-model k6 load testing, 2-second graph statement timeout in `Database Schema.md`), `Cargo.toml` (`opentelemetry = 0.32`, `tracing-opentelemetry = 0.33`), and `crates/common/src/telemetry.rs` *(gap spotted: `common::init_telemetry` does not yet register `TraceContextPropagator::new()` globally—needed for HTTP ↔ gRPC W3C propagation)*.
+- **External standards & Rust ecosystem:** Verified `async-graphql` v7 built-in schema guards (`limit_depth`, `limit_complexity`, `disable_introspection`, and using the `tracing` feature to bridge into our workspace `tracing-opentelemetry = 0.33` without `opentelemetry` crate version skew or scalar span explosion), `tower_governor` (in-memory GCRA) vs. distributed Redis rate limiting, OWASP GraphQL Security Cheat Sheet + IETF OAuth 2.0 for Browser-Based Applications (BFF-for-Web `HttpOnly` cookie + CSRF defense-in-depth), and `opentelemetry-http` `HeaderExtractor` / Tonic `MetadataMap` propagation.
 
 ### 2.1 Performance, Throughput & Payload Budgets
 
@@ -422,7 +422,7 @@ Our goal is **hardware-agnostic efficiency** so optimizations carry over to any 
 - **Workspace Gap Identified (`GAP-10`):** `crates/common/src/telemetry.rs` must register `global::set_text_map_propagator(TraceContextPropagator::new())` during `init_telemetry` so W3C `traceparent`/`tracestate` works across all Rust services.
 - **End-to-End Trace Propagation:**
   1. Incoming HTTP (`axum` middleware): extract `traceparent` via `opentelemetry-http::HeaderExtractor` and attach to root HTTP span.
-  2. GraphQL execution: attach `async-graphql`'s **`tracing` extension** (bridges into workspace `tracing-opentelemetry = 0.31` without `opentelemetry` crate version skew; scalar field tracing disabled to prevent span explosion).
+  2. GraphQL execution: attach `async-graphql`'s **`tracing` extension** (bridges into workspace `tracing-opentelemetry = 0.33` without `opentelemetry` crate version skew; scalar field tracing disabled to prevent span explosion).
   3. Outgoing gRPC (`tonic` client interceptor): inject current span context into `tonic::metadata::MetadataMap` so `PostgresService`, `VectorService`, and `AgentService` nest cleanly under the BFF span.
   4. Outgoing Temporal refresh start: propagate trace context header (per `docs/observability.md` Phase D).
 - **Metrics (extending `docs/observability.md` registry):**
@@ -1748,7 +1748,7 @@ flowchart LR
 **Status:** `[Decided]`
 
 *Verification notes (Phase 6 research & repo workspace audit):*
-- **Workspace audit:** Inspected root `Cargo.toml` (Rust Edition `2024`, MSRV `1.92`, resolver `3`, `unsafe_code = "forbid"`, `missing_docs = "warn"`, `clippy::all + pedantic` under `-D warnings`, `wildcard_enum_match_arm = "deny"`, `unwrap_used`/`expect_used` warnings; existing pinned versions `tokio 1.45`, `tonic 0.14`, `prost 0.14`, `async-nats 0.53`, `temporalio-client 1.3`, `opentelemetry 0.30`, `tracing-opentelemetry 0.31`, `mimalloc 0.1`, `uuid 1.16`), `crates/AGENTS.md` (thin binary over library crate pattern: `postgres_db` + `postgres_service`, `temporal_workflows` + `update_service`; `target-cpu=x86-64-v3`; 500 LOC/file & 50 LOC/function caps), and `crates/common/src/config.rs` (`CommonSettings` env → `.env` → validated defaults).
+- **Workspace audit:** Inspected root `Cargo.toml` (Rust Edition `2024`, MSRV `1.92`, resolver `3`, `unsafe_code = "forbid"`, `missing_docs = "warn"`, `clippy::all + pedantic` under `-D warnings`, `wildcard_enum_match_arm = "deny"`, `unwrap_used`/`expect_used` warnings; existing pinned versions `tokio 1.45`, `tonic 0.14`, `prost 0.14`, `async-nats 0.53`, `temporalio-client 1.3`, `opentelemetry 0.32`, `tracing-opentelemetry 0.33`, `mimalloc 0.1`, `uuid 1.16`), `crates/AGENTS.md` (thin binary over library crate pattern: `postgres_db` + `postgres_service`, `temporal_workflows` + `update_service`; `target-cpu=x86-64-v3`; 500 LOC/file & 50 LOC/function caps), and `crates/common/src/config.rs` (`CommonSettings` env → `.env` → validated defaults).
 - **External Rust ecosystem verification (2025–2026):** Verified `axum 0.8` (`axum::serve(...).with_graceful_shutdown(...)`, `/{id}` path syntax, `http 1.0`), `async-graphql 7` + `async-graphql-axum 7` (`dataloader`, `tracing`, `apollo_persisted_queries`), `tower 0.5` + `tower-http 0.6`, `tower_governor 0.8` (Axum 0.8 / Tower 0.5 compatible GCRA), `moka 0.12` (`future` single-flight), `fred` vs. `redis-rs` (`ConnectionManager`) for Tokio + Cluster + built-in tracing/metrics, `imagesize` (zero-allocation header-only width/height parsing to prevent decompression bombs), `tokio_util::sync::CancellationToken` + `TaskTracker`, and Tonic 0.14 resilience watchouts (including wrapping `.ready().await` inside explicit timeouts and retrying idempotent reads cleanly inside typed gRPC adapters since `http::Request` is not `Clone`).
 
 ### 6.1 Cargo Workspace & Module Architecture
@@ -1813,7 +1813,7 @@ Every workspace dependency is pinned in root `[workspace.dependencies]` (`defaul
 | **L2 Shared Redis Cache & Quotas** | **`redis 1.0+` (`redis-rs` + `ConnectionManager`)** *(recommended)* vs. `fred` *(inactive since Feb 2025)* | New *(decided in `Decision 6.2`)* | Used for L2 DB 3 cache (`backend:` prefixes), 60s refresh dedupe locks, and Tier 3 global quotas; wrapped behind `EntityCachePort` with our own `tracing` spans & metrics |
 | **Image Header Validation** | `imagesize 0.13` *(or `infer` + `imagesize`)* | New | Reads magic bytes + width×height from header bytes only (`<= 4096×4096`) in microseconds with **zero** bitmap decompression |
 | **Companion OpenAPI Spec** | `utoipa 5` | New | Compile-time OpenAPI 3.1 JSON export for `POST /api/v1/search/visual` (and future M5 `/api/v1/library/import`) |
-| **gRPC, NATS, Temporal, OTel** | `tonic 0.14`, `echora_protos`, `async-nats 0.53`, `event_bus`, `temporalio-client 1.3`, `temporal_workflows`, `common`, `echora_domain`, `opentelemetry 0.30`, `opentelemetry-http 0.30`, `tracing-opentelemetry 0.31` | All Yes (except `opentelemetry-http 0.30`) | Reuses every existing workspace library and exact pinned OTel/Tonic versions |
+| **gRPC, NATS, Temporal, OTel** | `tonic 0.14`, `echora_protos`, `async-nats 0.53`, `event_bus`, `temporalio-client 1.3`, `temporal_workflows`, `common`, `echora_domain`, `opentelemetry 0.32`, `opentelemetry-http 0.32`, `tracing-opentelemetry 0.33` | All Yes (except `opentelemetry-http 0.32`) | Reuses every existing workspace library and exact pinned OTel/Tonic versions |
 
 ### 6.3 Resilience, Concurrency & Graceful Shutdown Architecture
 
@@ -1891,7 +1891,7 @@ Follows `crates/common/src/config.rs` (`CommonSettings` env → `.env` → valid
 
 #### `Decision 6.2` — Crate Stack & Redis Client (`redis 1.0+` vs. `fred`) — `[Decided]` → Option A
 
-> **Decision (`[Decided]`):** Approved Section 6.2 crate stack (`axum 0.8`, `async-graphql 7` + `async-graphql-axum 7`, `tower 0.5`, `tower-http 0.6`, `tower_governor 0.8`, `moka 0.12`, `imagesize`, `utoipa 5`, `tokio-util 0.7`, official first-party lockstep `opentelemetry-http 0.30`, plus all existing pinned workspace deps) with **Option A: `redis 1.0+` (`redis-rs` with `tokio-comp`, `connection-manager`)** wrapped behind `EntityCachePort` with our own `#[tracing::instrument]` spans and cache metrics. Rejected Option B (`fred 10.1.0` — last updated Feb 2025, ~1.5+ years of single-maintainer inactivity).
+> **Decision (`[Decided]`):** Approved Section 6.2 crate stack (`axum 0.8`, `async-graphql 7` + `async-graphql-axum 7`, `tower 0.5`, `tower-http 0.6`, `tower_governor 0.8`, `moka 0.12`, `imagesize`, `utoipa 5`, `tokio-util 0.7`, official first-party lockstep `opentelemetry-http 0.32`, plus all existing pinned workspace deps) with **Option A: `redis 1.0+` (`redis-rs` with `tokio-comp`, `connection-manager`)** wrapped behind `EntityCachePort` with our own `#[tracing::instrument]` spans and cache metrics. Rejected Option B (`fred 10.1.0` — last updated Feb 2025, ~1.5+ years of single-maintainer inactivity).
 
 #### `Decision 6.3` — Resilience Stack (Deadlines, 1-Retry Policy, Circuit Breakers & Graceful Shutdown) — `[Decided]`
 
@@ -2403,7 +2403,7 @@ Because distributed sharding breaks cross-shard joins, global sorts, and simple 
   1. K8s marks pod `Terminating` and removes it from Envoy/Istio endpoints.
   2. **Native Kubernetes `lifecycle.preStop.sleep: { seconds: 10 }`** (GA since K8s 1.30 — requires **no `sh`/`sleep` binary** inside our hardened `distroless` Rust image!) waits `10 s` while in-flight routes finish propagating out of Envoy/Istio.
   3. `SIGTERM` hits `crates/backend` → our Phase 6 `CancellationToken` + `TaskTracker` finishes active HTTP/gRPC requests and exits cleanly well inside `terminationGracePeriodSeconds: 30`.
-- **Temporal Worker Versioning:** `update_service` uses Temporal Build IDs / Worker Versioning so in-flight workflows finish cleanly on their original workflow code without non-determinism errors during deploys.
+- **Temporal Worker Versioning:** `update_service` uses Temporal Build IDs / Worker Versioning so in-flight refreshes finish cleanly on their original workflow code without non-determinism errors during deploys. Episode trackers wake on the new build, and sweeps and seed loads move to it when they continue as new (see `temporal_infrastructure.md`).
 
 #### 2. Backward-Compatible Migrations (Expand-Contract & Qdrant Aliases)
 - **PostgreSQL (Expand → Backfill → Cutover → Contract):**
