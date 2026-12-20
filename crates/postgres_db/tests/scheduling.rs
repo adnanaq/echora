@@ -17,6 +17,7 @@ use postgres_db::{
     read_episode_airing, record_refresh, save_anime,
 };
 use sqlx::PgPool;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use uuid::Uuid;
 
 use crate::support::{
@@ -1198,6 +1199,8 @@ async fn list_upcoming_episodes_broadcast_branch_follows_merged_air_dates(pool: 
         .execute(&pool)
         .await
         .expect("delete episode");
+    // The finished and the unmerged work are left out. The announced episode
+    // without a row has no ID. The dated episode is listed once, at its own time.
     insert_test_episode(&pool, unmerged_work, 1, Some(now + Duration::days(1)), true).await;
     insert_test_episode(&pool, finished_work, 1, Some(now + Duration::days(1)), true).await;
     insert_test_episode(&pool, late_work, 1, Some(now + Duration::days(30)), true).await;
@@ -1749,8 +1752,8 @@ async fn list_upcoming_episodes_honors_retry_days_and_skips_notified_broadcast(p
     )
     .await;
 
-    // Merged episode with aired_at IS NULL but aired_notified_at IS NOT NULL must suppress the
-    // broadcast fallback for that episode number.
+    // A merged episode with aired_at IS NULL but aired_notified_at IS NOT NULL must suppress
+    // the broadcast fallback for that episode number.
     let notified_undated_work = insert_unmerged_anime(&pool).await;
     merge_test_anime(&pool, notified_undated_work, "ONGOING").await;
     let notified_ep = insert_test_episode(&pool, notified_undated_work, 5, None, true).await;
@@ -1799,6 +1802,173 @@ async fn list_upcoming_episodes_honors_retry_days_and_skips_notified_broadcast(p
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn list_upcoming_episodes_finished_work_returns_only_unconfirmed_past_episodes(pool: PgPool) {
+    let now = read_transaction_now(&pool).await;
+    let finished_work = insert_unmerged_anime(&pool).await;
+    merge_test_anime(&pool, finished_work, "FINISHED").await;
+    let last_episode = insert_test_episode(
+        &pool,
+        finished_work,
+        12,
+        Some(now - Duration::hours(3)),
+        true,
+    )
+    .await;
+    for (episode_number, aired_at) in [(11, now - Duration::days(4)), (13, now + Duration::days(1))]
+    {
+        insert_test_episode(&pool, finished_work, episode_number, Some(aired_at), true).await;
+    }
+    let announced_work = insert_unmerged_anime(&pool).await;
+    merge_test_anime(&pool, announced_work, "FINISHED").await;
+    insert_test_broadcast(&pool, announced_work, 24, now - Duration::hours(2)).await;
+
+    let listed_episodes: Vec<(Uuid, Option<Uuid>, i32)> = list_upcoming_episodes(&pool, 7, 3)
+        .await
+        .expect("list upcoming episodes")
+        .into_iter()
+        .map(|episode| (episode.anime_id, episode.episode_id, episode.episode_number))
+        .collect();
+
+    assert_eq!(
+        listed_episodes,
+        vec![
+            (finished_work, Some(last_episode), 12),
+            (announced_work, None, 24),
+        ]
+    );
+
+    sqlx::query("UPDATE episode SET aired_notified_at = now() WHERE id = $1")
+        .bind(last_episode)
+        .execute(&pool)
+        .await
+        .expect("notify the last episode");
+    let remaining_episodes = list_upcoming_episodes(&pool, 7, 3)
+        .await
+        .expect("list upcoming episodes again");
+    assert_eq!(remaining_episodes.len(), 1);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn list_upcoming_episodes_episode_number_zero_is_listed_and_read(pool: PgPool) {
+    let now = read_transaction_now(&pool).await;
+    let anime_id = insert_unmerged_anime(&pool).await;
+    merge_test_anime(&pool, anime_id, "ONGOING").await;
+    let prologue =
+        insert_test_episode(&pool, anime_id, 0, Some(now + Duration::days(1)), true).await;
+
+    let listed_episodes = list_upcoming_episodes(&pool, 7, 3)
+        .await
+        .expect("list upcoming episodes");
+    let airing = read_episode_airing(&pool, anime_id, 0)
+        .await
+        .expect("read episode 0");
+
+    assert_eq!(listed_episodes.len(), 1);
+    assert_eq!(listed_episodes[0].episode_number, 0);
+    assert_eq!(airing.episode_id, Some(prologue));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn list_upcoming_episodes_undated_episode_is_listed_once_dated(pool: PgPool) {
+    let now = read_transaction_now(&pool).await;
+    let anime_id = insert_unmerged_anime(&pool).await;
+    merge_test_anime(&pool, anime_id, "ONGOING").await;
+    let episode_id = insert_test_episode(&pool, anime_id, 1, None, true).await;
+    let undated_listing = list_upcoming_episodes(&pool, 7, 3)
+        .await
+        .expect("list with an undated episode");
+    assert_eq!(undated_listing, Vec::new());
+
+    // A time known only to the day is stored at midnight and read as midnight.
+    let midnight = (now + Duration::days(2))
+        .date_naive()
+        .and_time(chrono::NaiveTime::MIN)
+        .and_utc();
+    sqlx::query("UPDATE episode SET aired_at = $2 WHERE id = $1")
+        .bind(episode_id)
+        .bind(midnight)
+        .execute(&pool)
+        .await
+        .expect("date the episode");
+    let dated_listing = list_upcoming_episodes(&pool, 7, 3)
+        .await
+        .expect("list with the dated episode");
+    assert_eq!(dated_listing.len(), 1);
+    assert_eq!(dated_listing[0].expected_air_at, midnight);
+    let airing = read_episode_airing(&pool, anime_id, 1)
+        .await
+        .expect("read the dated episode");
+    assert_eq!(airing.expected_air_at, Some(midnight));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn list_upcoming_episodes_work_on_hiatus_is_listed_once_time_is_near(pool: PgPool) {
+    let now = read_transaction_now(&pool).await;
+    let anime_id = insert_unmerged_anime(&pool).await;
+    merge_test_anime(&pool, anime_id, "ONGOING").await;
+    sqlx::query(
+        "INSERT INTO anime_hiatus (anime_id, reason, hiatus_from)
+         VALUES ($1, 'delay', (now() AT TIME ZONE 'UTC')::date - 20)",
+    )
+    .bind(anime_id)
+    .execute(&pool)
+    .await
+    .expect("start an open-ended hiatus");
+    insert_test_broadcast(&pool, anime_id, 9, now + Duration::days(60)).await;
+    assert_eq!(
+        list_upcoming_episodes(&pool, 7, 3)
+            .await
+            .expect("list during the hiatus"),
+        Vec::new()
+    );
+
+    let new_slot = now + Duration::days(3) + Duration::hours(5);
+    sqlx::query("UPDATE anime_broadcast SET next_episode_at = $2 WHERE anime_id = $1")
+        .bind(anime_id)
+        .bind(new_slot)
+        .execute(&pool)
+        .await
+        .expect("announce the return in another slot");
+    let return_listing = list_upcoming_episodes(&pool, 7, 3)
+        .await
+        .expect("list after the announcement");
+    assert_eq!(return_listing.len(), 1);
+    assert_eq!(return_listing[0].expected_air_at, new_slot);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn list_upcoming_episodes_rerun_of_aired_episode_is_not_listed(pool: PgPool) {
+    let now = read_transaction_now(&pool).await;
+    let anime_id = insert_unmerged_anime(&pool).await;
+    merge_test_anime(&pool, anime_id, "ONGOING").await;
+    let first_episode =
+        insert_test_episode(&pool, anime_id, 1, Some(now - Duration::days(90)), true).await;
+    sqlx::query("UPDATE episode SET aired_notified_at = aired_at WHERE id = $1")
+        .bind(first_episode)
+        .execute(&pool)
+        .await
+        .expect("notify episode 1 at its first airing");
+    insert_test_broadcast(&pool, anime_id, 1, now + Duration::days(2)).await;
+    assert_eq!(
+        list_upcoming_episodes(&pool, 7, 3)
+            .await
+            .expect("list during the rerun"),
+        Vec::new()
+    );
+
+    sqlx::query("UPDATE anime_broadcast SET next_episode_number = 13 WHERE anime_id = $1")
+        .bind(anime_id)
+        .execute(&pool)
+        .await
+        .expect("announce the next new episode");
+    let resumed_listing = list_upcoming_episodes(&pool, 7, 3)
+        .await
+        .expect("list after the rerun");
+    assert_eq!(resumed_listing.len(), 1);
+    assert_eq!(resumed_listing[0].episode_number, 13);
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn read_episode_airing_reports_hiatus_rollover_and_verified_refresh(pool: PgPool) {
     let now = read_transaction_now(&pool).await;
 
@@ -1809,6 +1979,7 @@ async fn read_episode_airing_reports_hiatus_rollover_and_verified_refresh(pool: 
             .is_invalid_argument()
     );
 
+    // An unmerged or deleted work is not found.
     let unmerged_work = insert_unmerged_anime(&pool).await;
     assert!(
         read_episode_airing(&pool, unmerged_work, 1)
@@ -1834,7 +2005,7 @@ async fn read_episode_airing_reports_hiatus_rollover_and_verified_refresh(pool: 
     let work = insert_unmerged_anime(&pool).await;
     merge_test_anime(&pool, work, "ONGOING").await;
 
-    // Broadcast announces episode 4 while no episode row exists yet; no live source fetched yet.
+    // Broadcast announces episode 4 while no episode row exists yet; no live source fetched.
     let broadcast_time = now + Duration::hours(6);
     insert_test_broadcast(&pool, work, 4, broadcast_time).await;
     sqlx::query("UPDATE anime SET refreshed_at = $2, refresh_failures = 0 WHERE id = $1")
@@ -1855,7 +2026,8 @@ async fn read_episode_airing_reports_hiatus_rollover_and_verified_refresh(pool: 
     assert!(!before_page_fetch.has_broadcast_advanced);
     assert!(before_page_fetch.checked_at >= now);
 
-    // Asking about episode 3 while broadcast is already on 4 sets has_broadcast_advanced = true.
+    // Episode 3 has no row and the broadcast is already on 4, so it has no time and
+    // has_broadcast_advanced is true.
     let rolled_over = read_episode_airing(&pool, work, 3)
         .await
         .expect("read_episode_airing for rolled-over episode");
@@ -1901,7 +2073,8 @@ async fn read_episode_airing_reports_hiatus_rollover_and_verified_refresh(pool: 
         .await
         .expect("clear refresh_failures");
 
-    // Hiatus history: older ended hiatus superseded by open-ended active hiatus, then ended.
+    // An older ended hiatus is superseded by an open-ended active one. A latest hiatus
+    // that starts later or has ended does not count.
     sqlx::query(
         "INSERT INTO anime_hiatus (anime_id, reason, hiatus_from, hiatus_until, recorded_at)
          VALUES ($1, 'old', (now() AT TIME ZONE 'UTC')::date - 20, (now() AT TIME ZONE 'UTC')::date - 10, now() - interval '2 days'),
@@ -1933,7 +2106,24 @@ async fn read_episode_airing_reports_hiatus_rollover_and_verified_refresh(pool: 
             .is_on_hiatus
     );
 
-    // Merged episode with aired_at and aired_notified_at takes precedence over broadcast time.
+    sqlx::query(
+        "INSERT INTO anime_hiatus (anime_id, reason, hiatus_from, hiatus_until, recorded_at)
+         VALUES ($1, 'ended', (now() AT TIME ZONE 'UTC')::date - 9,
+                 (now() AT TIME ZONE 'UTC')::date - 1, now() + interval '1 second')",
+    )
+    .bind(work)
+    .execute(&pool)
+    .await
+    .expect("insert ended hiatus");
+    assert!(
+        !read_episode_airing(&pool, work, 4)
+            .await
+            .expect("ended hiatus")
+            .is_on_hiatus
+    );
+
+    // A merged episode's own time wins over the broadcast time, and its written
+    // notification is reported.
     let ep_aired = now - Duration::hours(1);
     let ep4_id = insert_test_episode(&pool, work, 4, Some(ep_aired), true).await;
     sqlx::query("UPDATE episode SET aired_notified_at = now() WHERE id = $1")
@@ -1948,6 +2138,84 @@ async fn read_episode_airing_reports_hiatus_rollover_and_verified_refresh(pool: 
     assert_eq!(merged_airing.aired_at, Some(ep_aired));
     assert_eq!(merged_airing.expected_air_at, Some(ep_aired));
     assert!(merged_airing.has_aired_notification);
+}
+
+/// Reads how many rows full scans and index scans have read from `table` so far.
+async fn read_scan_counts(pool: &PgPool, table: &str) -> (i64, i64) {
+    sqlx::query("SELECT pg_stat_force_next_flush()")
+        .execute(pool)
+        .await
+        .expect("flush this session's statistics");
+    sqlx::query_as(
+        "SELECT seq_tup_read, COALESCE(idx_tup_fetch, 0)
+         FROM pg_stat_user_tables WHERE relname = $1",
+    )
+    .bind(table)
+    .fetch_one(pool)
+    .await
+    .expect("read scan counts")
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn read_episode_airing_reads_only_rows_of_its_episode_and_work(
+    pool_options: PgPoolOptions,
+    connect_options: PgConnectOptions,
+) {
+    // One connection, since PostgreSQL reports a session's own scans only once it flushes them.
+    let pool = pool_options
+        .max_connections(1)
+        .connect_with(connect_options)
+        .await
+        .expect("connect one session");
+    let anime_id = insert_unmerged_anime(&pool).await;
+    merge_test_anime(&pool, anime_id, "ONGOING").await;
+    for fill_statement in [
+        "INSERT INTO anime (id, title, type, status, merged_at)
+         SELECT uuidv7(), 'Filler', 'TV', 'ONGOING', now() FROM generate_series(1, 2000)",
+        "INSERT INTO episode (id, anime_id, episode_number, aired_at, merged_at)
+         SELECT uuidv7(), work.id, number, now(), now()
+         FROM anime work, generate_series(1, 10) AS number",
+        "INSERT INTO anime_broadcast (anime_id, next_episode_number, next_episode_at)
+         SELECT id, 11, now() FROM anime",
+        "INSERT INTO anime_hiatus (anime_id, hiatus_from) SELECT id, current_date FROM anime",
+        "INSERT INTO provider_page (provider, entity_type, address)
+         SELECT 'mal', 'anime', number::text FROM generate_series(1, 2001) AS number",
+        "INSERT INTO anime_source (anime_id, provider, address)
+         SELECT id, 'mal', (row_number() OVER ())::text FROM anime",
+        "ANALYZE",
+    ] {
+        sqlx::query(fill_statement)
+            .execute(&pool)
+            .await
+            .expect("fill the catalogue");
+    }
+    let tables = [
+        "anime",
+        "episode",
+        "anime_broadcast",
+        "anime_hiatus",
+        "anime_source",
+        "provider_page",
+    ];
+    let mut counts_before = Vec::new();
+    for table in tables {
+        counts_before.push(read_scan_counts(&pool, table).await);
+    }
+
+    read_episode_airing(&pool, anime_id, 5)
+        .await
+        .expect("read one episode's airing state");
+
+    for (table, (full_scan_before, index_before)) in tables.into_iter().zip(counts_before) {
+        let (full_scan_after, index_after) = read_scan_counts(&pool, table).await;
+        assert_eq!(full_scan_after, full_scan_before, "{table} was scanned");
+        // The query reads one or two rows per table, and the planner may probe a few more.
+        assert!(
+            index_after - index_before <= 10,
+            "{table} read {} rows",
+            index_after - index_before
+        );
+    }
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -1972,6 +2240,7 @@ async fn list_due_entities_exempts_ongoing_works_from_age_and_skips_future_episo
         .expect("configure old work");
     }
 
+    // Works still airing stay on the weekly sweep whatever their age.
     let due_anime = list_all_due_ids(&pool, EntityType::Anime, cutoff).await;
     let mut expected_anime = vec![old_ongoing, old_upcoming];
     expected_anime.sort();

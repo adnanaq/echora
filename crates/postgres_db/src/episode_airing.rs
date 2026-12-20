@@ -61,7 +61,7 @@ fn validate_window_days(field_name: &str, days: i32) -> Result<(), Error> {
     }
 }
 
-/// Lists episodes of ongoing and upcoming works expected to air within `window_days`.
+/// Lists episodes expected to air within `window_days` or due within `retry_days`.
 ///
 /// Two kinds of episode are returned, both from merged, undeleted works regardless of premiere
 /// year:
@@ -72,6 +72,9 @@ fn validate_window_days(field_name: &str, days: i32) -> Result<(), Error> {
 ///   window, unless a merged episode with that number already has an air date or an aired
 ///   notification. It carries the undeleted episode row's ID when one exists without an air
 ///   date, and `None` when no row exists yet.
+///
+/// A finished work returns only episodes whose time has passed, since a provider often marks a
+/// work finished as its last episode airs, before that episode is confirmed.
 ///
 /// Rows are ordered by `(expected_air_at, anime_id, episode_number)`.
 ///
@@ -108,7 +111,8 @@ pub async fn list_upcoming_episodes(
                episode.aired_at AS "expected_air_at!"
         FROM episode_visible episode
         JOIN anime_visible anime ON anime.id = episode.anime_id
-        WHERE anime.status IN ('ONGOING', 'UPCOMING')
+        WHERE (anime.status IN ('ONGOING', 'UPCOMING')
+               OR (anime.status = 'FINISHED' AND episode.aired_at <= now()))
           AND episode.aired_at BETWEEN now() - make_interval(days => $2)
                                    AND now() + make_interval(days => $1)
           AND episode.aired_notified_at IS NULL
@@ -123,7 +127,8 @@ pub async fn list_upcoming_episodes(
                broadcast.next_episode_at AS "expected_air_at!"
         FROM anime_broadcast broadcast
         JOIN anime_visible anime ON anime.id = broadcast.anime_id
-        WHERE anime.status IN ('ONGOING', 'UPCOMING')
+        WHERE (anime.status IN ('ONGOING', 'UPCOMING')
+               OR (anime.status = 'FINISHED' AND broadcast.next_episode_at <= now()))
           AND broadcast.next_episode_number IS NOT NULL
           AND broadcast.next_episode_at BETWEEN now() - make_interval(days => $2)
                                             AND now() + make_interval(days => $1)

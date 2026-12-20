@@ -7,8 +7,6 @@
 //! 2. Entity row locks in ascending UUID order (`anime`, then `episode`, then `character`).
 //! 3. Pairwise `graph_edge` advisory locks in ascending 64-bit hash order.
 
-// Rust guideline compliant 2026-10-09
-
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 

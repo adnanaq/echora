@@ -1916,10 +1916,15 @@ mod tests {
             list_entries: Vec::new(),
         };
         let mut tx = pool.begin().await.unwrap();
-        let page_owner_error =
-            sync_anime_episodes(&mut tx, anime_id, &[conflicting_page_ref], Utc::now(), None)
-                .await
-                .unwrap_err();
+        let page_owner_error = sync_anime_episodes(
+            &mut tx,
+            anime_id,
+            &[moved_page_reference.clone(), conflicting_page_ref],
+            Utc::now(),
+            None,
+        )
+        .await
+        .unwrap_err();
         assert!(page_owner_error.is_invalid_argument());
         tx.rollback().await.unwrap();
 

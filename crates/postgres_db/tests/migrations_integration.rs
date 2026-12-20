@@ -1996,17 +1996,24 @@ async fn sync_anime_episodes_validates_page_ownership_replacement_and_timestamp_
     let conflict_save = SaveAnimeInput {
         expected_version: 3,
         merged_record_hash: "prec-v3".to_owned(),
-        episodes: vec![EpisodeReference {
-            episode_id: second_episode_id,
-            episode_number: 2,
-            title: "Ep 2".to_owned(),
-            page_sources: vec![PageSource {
-                page_key: PageKey::new(Provider::Mal, EntityType::Episode, second_address.clone())?,
-                source: None,
-                title: None,
-            }],
-            list_entries: Vec::new(),
-        }],
+        episodes: vec![
+            replace_page_save.episodes[0].clone(),
+            EpisodeReference {
+                episode_id: second_episode_id,
+                episode_number: 2,
+                title: "Ep 2".to_owned(),
+                page_sources: vec![PageSource {
+                    page_key: PageKey::new(
+                        Provider::Mal,
+                        EntityType::Episode,
+                        second_address.clone(),
+                    )?,
+                    source: None,
+                    title: None,
+                }],
+                list_entries: Vec::new(),
+            },
+        ],
         ..base_save
     };
     let conflict_result = save_anime(&pool, &conflict_save).await;

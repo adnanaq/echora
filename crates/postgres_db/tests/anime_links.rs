@@ -1,7 +1,5 @@
 //! Integration tests for page ownership lookups, work creation, relinking, and soft deletion.
 
-// Rust guideline compliant 2026-10-09
-
 #![expect(
     clippy::expect_used,
     reason = "a failed setup step stops the test, as a test's own expect does"

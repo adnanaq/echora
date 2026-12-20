@@ -8,39 +8,46 @@ use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::Error;
-use crate::episode::EpisodeReference;
+use crate::episode::{EpisodeReference, soft_delete_episodes};
 use crate::episode_sync::{
     ChangedEpisode, SyncPlan, normalize_list_entries, select_desired_page_keys,
 };
 
-/// Locks only restored and changed episodes and applies batched episode, page, and entry writes.
+/// Locks the episodes the plan writes and applies its episode, page and list entry writes.
+///
+/// The result holds the created and restored episode IDs, then the IDs of existing episodes to
+/// refresh.
+///
+/// # Errors
+///
+/// Returns an invalid-argument error when a page belongs to another work's episode, a unique
+/// violation when a new or returning episode takes a number an undeleted episode holds, a
+/// version conflict when an episode was deleted or restored after the plan read it, or a
+/// database error when a query fails.
 pub(crate) async fn apply_episode_sync_plan(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
     plan: &SyncPlan<'_>,
+    now: DateTime<Utc>,
+    traceparent: Option<&str>,
 ) -> Result<(Vec<Uuid>, Vec<Uuid>), Error> {
-    let mut ids_to_lock: Vec<Uuid> = plan
-        .restored_episodes
-        .iter()
-        .map(|episode| episode.episode_id)
-        .chain(
-            plan.changed_episodes
-                .iter()
-                .map(|changed| changed.episode.episode_id),
-        )
-        .collect();
-    if !ids_to_lock.is_empty() {
-        ids_to_lock.sort_unstable();
-        ids_to_lock.dedup();
-        lock_episodes_for_update(tx, &ids_to_lock).await?;
-    }
-
+    lock_planned_episodes(tx, plan).await?;
+    // Numbers are freed before any episode takes one.
+    soft_delete_episodes(
+        tx,
+        anime_id,
+        &plan.conflicting_unlisted_ids,
+        now,
+        traceparent,
+    )
+    .await?;
+    renumber_episodes_batch(tx, &plan.changed_episodes).await?;
     insert_new_episodes_batch(tx, anime_id, &plan.created_episodes).await?;
     restore_deleted_episodes_batch(tx, &plan.restored_episodes).await?;
-    bump_changed_episodes_batch(tx, &plan.changed_episodes).await?;
+    bump_changed_episodes_batch(tx, plan).await?;
 
     let page_links = collect_batch_page_links(plan);
-    link_episode_pages_batch(tx, &page_links).await?;
+    link_episode_pages_batch(tx, anime_id, &page_links).await?;
     replace_episode_list_entries_batch(tx, plan).await?;
 
     let mut created_episode_ids: Vec<Uuid> = plan
@@ -53,13 +60,21 @@ pub(crate) async fn apply_episode_sync_plan(
     let updated_episode_ids: Vec<Uuid> = plan
         .changed_episodes
         .iter()
-        .filter(|changed| changed.entries_changed)
+        .filter(|changed| changed.is_refresh_due())
         .map(|changed| changed.episode.episode_id)
         .collect();
     Ok((created_episode_ids, updated_episode_ids))
 }
 
 /// Locks the undeleted episodes of `anime_id` that nothing ties to a provider any more.
+///
+/// An episode qualifies when the work's save does not list it and it has no page links, no
+/// list entries and no corrections. The IDs come in ID order, the order every episode lock
+/// is taken in.
+///
+/// # Errors
+///
+/// Returns a database error when the query fails.
 pub(crate) async fn lock_unlisted_episodes(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
@@ -89,22 +104,104 @@ pub(crate) async fn lock_unlisted_episodes(
     Ok(unlisted_episode_ids)
 }
 
-/// Locks the given episode IDs in sorted ID order to serialize with concurrent episode saves.
-async fn lock_episodes_for_update(
+/// Locks every stored episode the plan writes, in ID order, the order all saves lock them in.
+///
+/// The plan was read without locks, so an episode may have been deleted or restored since.
+/// Writing it then would leave page links on a deleted episode.
+///
+/// # Errors
+///
+/// Returns a version conflict when an episode's deleted state is not the one the plan read, or
+/// a database error when the query fails.
+async fn lock_planned_episodes(
     tx: &mut Transaction<'_, Postgres>,
-    episode_ids: &[Uuid],
+    plan: &SyncPlan<'_>,
 ) -> Result<(), Error> {
-    sqlx::query!(
+    let restored_ids = plan.restored_episodes.iter().map(|ep| ep.episode_id);
+    let is_deleted_by_id: HashMap<Uuid, bool> = plan
+        .changed_episodes
+        .iter()
+        .map(|changed| changed.episode.episode_id)
+        .chain(plan.conflicting_unlisted_ids.iter().copied())
+        .chain(plan.lost_page_episode_ids.iter().copied())
+        .map(|episode_id| (episode_id, false))
+        .chain(restored_ids.map(|episode_id| (episode_id, true)))
+        .collect();
+    if is_deleted_by_id.is_empty() {
+        return Ok(());
+    }
+    let episode_ids: Vec<Uuid> = is_deleted_by_id.keys().copied().collect();
+
+    let locked_rows = sqlx::query!(
         r#"
-        SELECT id
+        SELECT id, deleted_at IS NOT NULL AS "is_deleted!"
         FROM episode
         WHERE id = ANY($1)
         ORDER BY id
         FOR UPDATE
         "#,
-        episode_ids,
+        &episode_ids,
     )
     .fetch_all(&mut **tx)
+    .await?;
+    for row in locked_rows {
+        if is_deleted_by_id.get(&row.id) != Some(&row.is_deleted) {
+            let change = if row.is_deleted {
+                "deleted"
+            } else {
+                "restored"
+            };
+            return Err(Error::version_conflict(format!(
+                "episode {} was {change} while its work was being saved",
+                row.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Gives renumbered episodes the numbers their work lists them under.
+///
+/// The unique index on numbers is checked row by row, so episodes that swap or shift numbers
+/// would collide halfway. The index leaves out deleted episodes, so the first statement takes
+/// the episodes out of it and the second puts them back with their new numbers. No other
+/// transaction sees the state between the two.
+///
+/// # Errors
+///
+/// Returns a unique violation when an undeleted episode keeps one of the numbers, or a
+/// database error when a query fails.
+async fn renumber_episodes_batch(
+    tx: &mut Transaction<'_, Postgres>,
+    changed_episodes: &[ChangedEpisode<'_>],
+) -> Result<(), Error> {
+    let (episode_ids, episode_numbers): (Vec<Uuid>, Vec<i32>) = changed_episodes
+        .iter()
+        .filter(|changed| changed.is_renumbered)
+        .map(|changed| (changed.episode.episode_id, changed.episode.episode_number))
+        .unzip();
+    if episode_ids.is_empty() {
+        return Ok(());
+    }
+
+    sqlx::query!(
+        "UPDATE episode SET deleted_at = now() WHERE id = ANY($1)",
+        &episode_ids,
+    )
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query!(
+        r#"
+        UPDATE episode
+        SET deleted_at = NULL,
+            episode_number = renumbered.episode_number
+        FROM UNNEST($1::uuid[], $2::int4[]) AS renumbered(episode_id, episode_number)
+        WHERE episode.id = renumbered.episode_id
+        "#,
+        &episode_ids,
+        &episode_numbers,
+    )
+    .execute(&mut **tx)
     .await?;
     Ok(())
 }
@@ -172,22 +269,24 @@ async fn restore_deleted_episodes_batch(
     Ok(())
 }
 
-/// Raises versions and schedules merges for changed undeleted episodes in one batched update.
+/// Raises versions and schedules merges for changed episodes and those that lost a page.
 async fn bump_changed_episodes_batch(
     tx: &mut Transaction<'_, Postgres>,
-    changed_episodes: &[ChangedEpisode<'_>],
+    plan: &SyncPlan<'_>,
 ) -> Result<(), Error> {
-    if changed_episodes.is_empty() {
+    let (episode_ids, refresh_due_flags): (Vec<Uuid>, Vec<bool>) = plan
+        .changed_episodes
+        .iter()
+        .map(|changed| (changed.episode.episode_id, changed.is_refresh_due()))
+        .chain(
+            plan.lost_page_episode_ids
+                .iter()
+                .map(|&episode_id| (episode_id, false)),
+        )
+        .unzip();
+    if episode_ids.is_empty() {
         return Ok(());
     }
-    let episode_ids: Vec<Uuid> = changed_episodes
-        .iter()
-        .map(|changed| changed.episode.episode_id)
-        .collect();
-    let entries_changed_flags: Vec<bool> = changed_episodes
-        .iter()
-        .map(|changed| changed.entries_changed)
-        .collect();
 
     sqlx::query!(
         r#"
@@ -195,15 +294,15 @@ async fn bump_changed_episodes_batch(
         SET version = episode.version + 1,
             merge_requested_at = COALESCE(episode.merge_requested_at, now()),
             next_refresh_at = CASE
-                WHEN changed.entries_changed THEN NULL
+                WHEN changed.is_refresh_due THEN NULL
                 ELSE episode.next_refresh_at
             END,
             updated_at = now()
-        FROM UNNEST($1::uuid[], $2::bool[]) AS changed(episode_id, entries_changed)
+        FROM UNNEST($1::uuid[], $2::bool[]) AS changed(episode_id, is_refresh_due)
         WHERE episode.id = changed.episode_id
         "#,
         &episode_ids,
-        &entries_changed_flags,
+        &refresh_due_flags,
     )
     .execute(&mut **tx)
     .await?;
@@ -243,15 +342,20 @@ fn collect_batch_page_links(plan: &SyncPlan<'_>) -> Vec<(Uuid, PageKey)> {
     links
 }
 
-/// Validates ownership, acquires sorted advisory locks, and links new episode pages in batches.
+/// Links new episode pages, taking them from the work's other episodes when they hold them.
+///
+/// # Errors
+///
+/// Returns an invalid-argument error when a page belongs to another work's episode, or a
+/// database error when a query fails.
 async fn link_episode_pages_batch(
     tx: &mut Transaction<'_, Postgres>,
+    anime_id: Uuid,
     links: &[(Uuid, PageKey)],
 ) -> Result<(), Error> {
     if links.is_empty() {
         return Ok(());
     }
-    check_intra_batch_page_conflicts(links)?;
     let providers: Vec<&str> = links
         .iter()
         .map(|(_, key)| key.provider().as_str())
@@ -263,6 +367,7 @@ async fn link_episode_pages_batch(
     let episode_ids: Vec<Uuid> = links.iter().map(|(episode_id, _)| *episode_id).collect();
 
     acquire_page_advisory_locks(tx, &providers, &addresses).await?;
+    release_reassigned_pages(tx, anime_id, &providers, &addresses).await?;
     verify_batch_page_ownership(tx, links, &providers, &addresses).await?;
     upsert_episode_page_links(tx, &episode_ids, &providers, &addresses).await
 }
@@ -337,19 +442,36 @@ async fn upsert_episode_page_links(
     Ok(())
 }
 
-/// Rejects any page key claimed by two distinct episodes within the same batch.
-fn check_intra_batch_page_conflicts(sorted_links: &[(Uuid, PageKey)]) -> Result<(), Error> {
-    for pair in sorted_links.windows(2) {
-        if pair[0].1 == pair[1].1 && pair[0].0 != pair[1].0 {
-            return Err(Error::invalid_argument(format!(
-                "episode page {}:episode:{} cannot be linked to both episode {} and episode {} in the same save",
-                pair[0].1.provider(),
-                pair[0].1.address(),
-                pair[0].0,
-                pair[1].0
-            )));
-        }
-    }
+/// Unlinks the given pages from the episodes of `anime_id` that hold them.
+///
+/// Every page in the batch is about to be linked to the episode that lists it now. Releasing
+/// them all first lets pages shift along a work's episodes. Pages of other works stay.
+///
+/// # Errors
+///
+/// Returns a database error when the query fails.
+async fn release_reassigned_pages(
+    tx: &mut Transaction<'_, Postgres>,
+    anime_id: Uuid,
+    providers: &[&str],
+    addresses: &[&str],
+) -> Result<(), Error> {
+    sqlx::query!(
+        r#"
+        DELETE FROM episode_source link
+        USING UNNEST($2::text[], $3::text[]) AS target(provider, address), episode owner
+        WHERE link.provider = target.provider
+          AND link.entity_type = 'episode'
+          AND link.address = target.address
+          AND owner.id = link.episode_id
+          AND owner.anime_id = $1
+        "#,
+        anime_id,
+        providers as &[&str],
+        addresses as &[&str],
+    )
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 

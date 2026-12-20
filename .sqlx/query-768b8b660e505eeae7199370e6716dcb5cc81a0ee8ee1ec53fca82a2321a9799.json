@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id, anime_id, deleted_at IS NOT NULL AS \"is_deleted!\"\n        FROM episode\n        WHERE anime_id = $1 OR id = ANY($2)\n        ",
+  "query": "\n        SELECT id, anime_id, episode_number, deleted_at IS NOT NULL AS \"is_deleted!\"\n        FROM episode\n        WHERE anime_id = $1 OR id = ANY($2)\n        ",
   "describe": {
     "columns": [
       {
@@ -15,6 +15,11 @@
       },
       {
         "ordinal": 2,
+        "name": "episode_number",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 3,
         "name": "is_deleted!",
         "type_info": "Bool"
       }
@@ -28,8 +33,9 @@
     "nullable": [
       false,
       false,
+      false,
       null
     ]
   },
-  "hash": "15336d37a3855296399e60c46e11e52a4149765372f875f3ef966f267684ccfd"
+  "hash": "768b8b660e505eeae7199370e6716dcb5cc81a0ee8ee1ec53fca82a2321a9799"
 }
