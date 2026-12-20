@@ -34,7 +34,7 @@ use service::{MAX_PAGE_MESSAGE_BYTES, PostgresGrpcService, read_providers_withou
 static GLOBAL: MiMalloc = MiMalloc;
 
 /// Name the service reports in its telemetry and names its OpenTelemetry meter after.
-pub(crate) const SERVICE_NAME: &str = "postgres-service";
+pub(crate) const SERVICE_NAME: &str = "echora-postgres-service";
 
 /// Header that carries a caller's W3C trace context, in gRPC metadata and in NATS messages alike.
 pub(crate) const TRACEPARENT_HEADER: &str = "traceparent";

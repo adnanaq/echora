@@ -10,7 +10,7 @@ use sha2::{Digest as _, Sha256};
 use tonic::Status;
 use uuid::Uuid;
 
-use crate::anime_mapping::{format_versioned_hash, parse_proto_timestamp};
+use crate::anime_mapping::parse_proto_timestamp;
 use crate::anime_relations_mapping::{build_page_source_from_url, parse_character_target_from_url};
 use crate::service::postgres_service_proto::v1::SaveEpisodeRequest;
 use crate::service::shared_proto::v1::{
@@ -309,8 +309,7 @@ pub fn compute_save_episode_hash(episode: &Episode) -> String {
     let encoded_bytes = canonical_episode.encode_to_vec();
     hasher.update(encoded_bytes.len().to_be_bytes());
     hasher.update(&encoded_bytes);
-    let digest = hasher.finalize();
-    format_versioned_hash(EPISODE_HASH_FORMAT, &digest)
+    format!("{EPISODE_HASH_FORMAT}:{:x}", hasher.finalize())
 }
 
 #[cfg(test)]

@@ -2235,6 +2235,15 @@ mod tests {
             .into_inner();
         assert_eq!(upcoming.episodes.len(), 1);
 
+        let malformed_id_status = service
+            .get_episode_airing(Request::new(GetEpisodeAiringRequest {
+                anime_id: "not-a-uuid".to_owned(),
+                episode_number: 1,
+            }))
+            .await
+            .expect_err("a malformed work ID is refused");
+        assert_eq!(malformed_id_status.code(), tonic::Code::InvalidArgument);
+
         let airing = service
             .get_episode_airing(Request::new(GetEpisodeAiringRequest {
                 anime_id: anime_id.to_string(),

@@ -28,18 +28,6 @@ use postgres_db::LookupText as _;
 /// Bumping this constant causes unchanged records to re-save once under the new format.
 const ANIME_HASH_FORMAT: u16 = 5;
 
-/// Formats a SHA-256 digest with a leading `<version>:` format prefix.
-pub(crate) fn format_versioned_hash(format_version: u16, digest: &[u8]) -> String {
-    use std::fmt::Write as _;
-
-    let mut versioned_hex = String::with_capacity(digest.len() * 2 + 6);
-    let _ = write!(versioned_hex, "{format_version}:");
-    for byte in digest {
-        let _ = write!(versioned_hex, "{byte:02x}");
-    }
-    versioned_hex
-}
-
 /// Maps a `shared_proto.v1.Anime` and save metadata into [`SaveAnimeInput`].
 ///
 /// Computes `merged_record_hash` over the full canonical `Anime` message, while
@@ -398,8 +386,7 @@ pub fn compute_save_record_hash(
         hasher.update(episode_bytes.len().to_be_bytes());
         hasher.update(&episode_bytes);
     }
-    let digest = hasher.finalize();
-    format_versioned_hash(ANIME_HASH_FORMAT, &digest)
+    format!("{ANIME_HASH_FORMAT}:{:x}", hasher.finalize())
 }
 
 /// Converts a protobuf `Timestamp` field into a UTC timestamp.

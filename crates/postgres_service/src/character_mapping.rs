@@ -15,8 +15,6 @@ use sha2::{Digest as _, Sha256};
 use tonic::Status;
 use uuid::Uuid;
 
-use crate::anime_mapping::format_versioned_hash;
-
 use crate::anime_relations_mapping::{
     build_page_source_from_url, build_source_material_xref_from_url, parse_anime_target_from_url,
 };
@@ -247,8 +245,7 @@ pub fn compute_save_character_hash(character: &Character) -> String {
     let mut hasher = Sha256::new();
     hasher.update(encoded_bytes.len().to_be_bytes());
     hasher.update(&encoded_bytes);
-    let digest = hasher.finalize();
-    format_versioned_hash(CHARACTER_HASH_FORMAT, &digest)
+    format!("{CHARACTER_HASH_FORMAT}:{:x}", hasher.finalize())
 }
 
 #[cfg(test)]
@@ -320,6 +317,15 @@ mod tests {
             spoiler_attributes: BTreeMap::from([("bounty".to_owned(), "3,000,000,000".to_owned())]),
             spoilers: None,
         }
+    }
+
+    #[test]
+    fn compute_save_character_hash_empty_character_is_version_and_padded_lowercase_hex() {
+        // SHA-256 of the eight zero bytes that give an empty record's length.
+        assert_eq!(
+            compute_save_character_hash(&Character::default()),
+            "1:af5570f5a1810b7af78caf4bc70a660f0df51e42baf91d4de5b2328de0e83dfc"
+        );
     }
 
     #[test]
