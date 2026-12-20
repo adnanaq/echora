@@ -733,6 +733,7 @@ WHERE r.from_anime_id = 'uuid-a';
 
 - ~~The seed load creates the work with its ID and page links, and nothing has been fetched. A linked page that was never fetched has a NULL `fetched_at` and `responses_hash`, which also makes it due. (ECHO-107)~~
 - ~~An episode's number is the one its work's episode list assigned. `LoadEpisode` returns it and the episode merge keeps it; `SaveEpisode` refuses a different number, so only the work's save renumbers. (ECHO-108)~~
+- The merge keeps an episode's ID with its pages, so when a provider adds or drops an episode at the front, the work's save gives the episodes behind it their new numbers and moves pages between the work's episodes. An episode the merge no longer lists is soft-deleted when a renumbered one takes its number, and otherwise stays. (~~ECHO-118~~)
 - ~~The work's `merged_at` is NULL, so `title`, `type` and `status` may be empty, and a check constraint requires all three once `merged_at` is set. The save that first sets `merged_at` writes the `created` event; every later changing save writes `updated`. (ECHO-98)~~
 - ~~Every read for consumers and the backend (`Get*`, `ListEpisodes`, `ListUpcomingEpisodes`, the graph primitives) reads the `*_visible` views, which skip rows whose `merged_at` is NULL. The due queries do not: an unmerged work has never been refreshed, so it is due. (ECHO-108)~~
 
@@ -2124,7 +2125,8 @@ LIMIT $1;
 SELECT e.anime_id, e.id AS episode_id, e.episode_number, e.aired_at AS expected_air_at
 FROM episode_visible e
 JOIN anime_visible a ON a.id = e.anime_id
-WHERE a.status IN ('ONGOING', 'UPCOMING')
+WHERE (a.status IN ('ONGOING', 'UPCOMING')
+       OR (a.status = 'FINISHED' AND e.aired_at <= now()))      -- the last episode, not confirmed yet
   AND e.aired_at BETWEEN now() - make_interval(days => $2) AND now() + make_interval(days => $1)
   AND e.aired_notified_at IS NULL                                -- a delayed episode stays tracked
 UNION ALL
@@ -2135,7 +2137,8 @@ SELECT b.anime_id,
        b.next_episode_number, b.next_episode_at
 FROM anime_broadcast b
 JOIN anime_visible a ON a.id = b.anime_id
-WHERE a.status IN ('ONGOING', 'UPCOMING')
+WHERE (a.status IN ('ONGOING', 'UPCOMING')
+       OR (a.status = 'FINISHED' AND b.next_episode_at <= now()))
   AND b.next_episode_number IS NOT NULL
   AND b.next_episode_at BETWEEN now() - make_interval(days => $2) AND now() + make_interval(days => $1)
   AND NOT EXISTS (
