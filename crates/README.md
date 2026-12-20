@@ -78,7 +78,7 @@ cargo sqlx prepare --workspace --check -- --all-targets
 
 ## Coverage
 
-Coverage uses `cargo-llvm-cov`, which needs the `llvm-tools-preview` component of rustup. It also counts the `postgres_service` binary that the server tests start. The arguments of a `tracing::event!` call show as uncovered even when the event runs, so those lines are expected in the report. Doc tests are not counted, since their coverage needs a nightly compiler. CI runs the tests after `source <(cargo llvm-cov show-env --sh)`, so one `cargo test --workspace` runs the unit, integration and doc tests on a single build, and `Swatinem/rust-cache` keeps the dependencies' builds between runs, failed ones included.
+Coverage uses `cargo-llvm-cov`, which needs the `llvm-tools-preview` component of rustup. It also counts the `postgres_service` binary that the server tests start. The arguments of a `tracing::event!` call show as uncovered even when the event runs, so `lcov` leaves them out of the count by the rules in `.lcovrc`. It needs `lcov` 2 or later. Doc tests are not counted, since their coverage needs a nightly compiler. CI runs the tests after `source <(cargo llvm-cov show-env --sh)`, so one `cargo test --workspace` runs the unit, integration and doc tests on a single build, and `Swatinem/rust-cache` keeps the dependencies' builds between runs, failed ones included.
 
 ```bash
 # Run the tests and list every uncovered line
@@ -88,7 +88,9 @@ cargo llvm-cov --workspace --text --show-missing-lines
 cargo llvm-cov report
 
 # The check CI runs: fail when line coverage falls under 99%
-cargo llvm-cov report --fail-under-lines 99
+cargo llvm-cov report --lcov --output-path target/llvm-cov.info
+HOME="$PWD" lcov --filter region --add-tracefile target/llvm-cov.info --output-file target/lcov.info
+HOME="$PWD" lcov --summary target/lcov.info --fail-under-lines 99
 
 # A browsable report in target/llvm-cov/html
 cargo llvm-cov --workspace --open
@@ -105,5 +107,5 @@ buf lint
 
 ## CI
 
-- `.github/workflows/rust-ci.yml` checks formatting and runs clippy offline. It then runs the tests against PostgreSQL 18 and a NATS server with JetStream under `cargo-llvm-cov`, and fails when line coverage falls under 99%. The coverage table goes in the run's summary, and `lcov.info` is kept as the `rust-coverage` artifact. A second job runs `cargo audit` and `cargo-udeps`. Changes to `crates/`, `protos/`, `.sqlx/`, `clippy.toml` or the Cargo files start it.
+- `.github/workflows/rust-ci.yml` checks formatting and runs clippy offline. It then runs the tests against PostgreSQL 18 and a NATS server with JetStream under `cargo-llvm-cov`, and fails when line coverage falls under 99%. The coverage table goes in the run's summary, and `lcov.info` is kept as the `rust-coverage` artifact. A second job runs `cargo audit` and `cargo-udeps`. Changes to `crates/`, `protos/`, `.sqlx/`, `clippy.toml`, `.lcovrc` or the Cargo files start it.
 - `.github/workflows/proto-stubs-check.yml` runs `buf lint`, and `buf breaking` on the protos PostgreSQL stores.

@@ -1,0 +1,12 @@
+# Coverage rules for lcov, which CI applies to the report cargo llvm-cov writes.
+#
+# The arguments of a tracing event!(...) are left out of the count. llvm-cov reports them as
+# uncovered even when the event runs.
+#
+# Run lcov with HOME set to this folder. With --config-file, lcov 2.0 ignores c_file_extensions.
+
+c_file_extensions = rs
+lcov_excl_start = \bevent!\(
+lcov_excl_stop = ^\s*\)[;,]?\s*$
+# The stop pattern also matches the end of other calls, where no exclusion is open.
+ignore_errors = mismatch,mismatch

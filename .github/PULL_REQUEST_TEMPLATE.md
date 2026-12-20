@@ -62,7 +62,7 @@ Rust:
 
 - [ ] Code formatted (`cargo fmt --all -- --check`)
 - [ ] Clippy passes (`SQLX_OFFLINE=true cargo clippy --workspace --all-targets -- -D warnings`)
-- [ ] Tests pass with coverage of at least 99% (`cargo llvm-cov --workspace`, then `cargo llvm-cov report --fail-under-lines 99`, with `DATABASE_URL` and `NATS_TEST_URL` set)
+- [ ] Tests pass with coverage of at least 99% (the commands in `crates/README.md`, Coverage, with `DATABASE_URL` and `NATS_TEST_URL` set)
 - [ ] Doc tests pass (`SQLX_OFFLINE=true cargo test --workspace --doc`)
 - [ ] Query data updated after any SQL change (`cargo sqlx prepare --workspace -- --all-targets`)
 
