@@ -222,12 +222,14 @@ message EpisodeListEntry {  // (ECHO-105)
   optional bool is_recap = 6;
 }
 
-// One provider's own claim that the work relates to a target page, with the type that
-// provider gave, kept as provenance beside the single type the merge picks.
-message RelationClaim {  // (ECHO-102)
+// One provider's own statement that the work relates to a target page, with the type that
+// provider gave. The read groups statements by the work holding each page and picks one type.
+message RelationClaim {  // (ECHO-102) (~~ECHO-187~~)
   string provider = 1;                       // 'mal', 'anilist', ...
   AnimeRelationType relation_type = 2;
   PageKey target_page = 3;
+  string source = 4;                         // the target page's URL as the provider gave it
+  string title = 5;                          // the target's title as the provider gave it; empty when unknown
 }
 ```
 
@@ -278,7 +280,7 @@ message MergeAnimeRequest {  // (ECHO-105)
 message MergeAnimeResponse {  // (ECHO-105)
   shared_proto.v1.Anime anime = 1;
   repeated shared_proto.v1.EpisodeReference episodes = 2;     // every episode the pages list
-  repeated shared_proto.v1.RelationClaim relation_claims = 3;  // each provider's relations, before the merge picks one type (ECHO-105)
+  repeated shared_proto.v1.RelationClaim relation_claims = 3;  // each provider's related links; anime.related_anime stays empty (ECHO-105) (~~ECHO-187~~)
   string provider_synopses_hash = 4;                           // SHA-256 of sorted non-empty provider synopses (ECHO-105)
   repeated shared_proto.v1.PageSource page_sources = 5;        // URL of each source page; a partial source's URL comes from its owner's merge (ECHO-108)
 }
@@ -475,7 +477,7 @@ message SaveAnimeRequest {  // (ECHO-98)
   int64 expected_version = 2;
   shared_proto.v1.Anime anime = 3;           // an anime.id that is set must equal anime_id, else INVALID_ARGUMENT ~~(ECHO-176)~~
   int32 merge_version = 4;                   // the mapping and merge code that produced the save; must be positive (> 0), else INVALID_ARGUMENT (~~ECHO-111~~)
-  repeated shared_proto.v1.RelationClaim relation_claims = 5;  // stored in anime_related_anime_claim (ECHO-102) (ECHO-133)
+  repeated shared_proto.v1.RelationClaim relation_claims = 5;  // stored in anime_related_anime; anime.related_anime must be empty (ECHO-102) (ECHO-133) (~~ECHO-187~~)
   repeated shared_proto.v1.EpisodeReference episodes = 6;      // (ECHO-103)
   repeated shared_proto.v1.PageSource page_sources = 7;        // from MergeAnimeResponse (ECHO-108)
 }
@@ -1005,7 +1007,7 @@ message DecideApprovalResponse {  // ~~(ECHO-131)~~
 - ~~**`CreateAnime` writes partial-source links** from the cleaned seed. `SaveAnime` never writes them. (ECHO-107)~~
 - **`RelinkPages` frees the episode pages of a lost source page.** When a work loses a source page, by a move or a demotion to partial source, the same transaction deletes the episode pages and list entries its episodes held from that page, and increases those episodes' versions, so the work gaining the page can link them. An episode that keeps pages, list entries or corrections is marked for a merge; the losing work's next save deletes one left with nothing. (~~ECHO-117~~)
 - **`RelinkPages` creates split works atomically.** `create_anime_ids` accepts UUIDv7s for pure-split works that receive only moved pages and have no unowned pages for `CreateAnime`. Each ID is inserted with `ON CONFLICT (id) DO NOTHING` (with `merge_requested_at` empty and `version = 1`) in the same transaction before applying moves, must receive at least one non-partial source move, and cannot be a `from_anime_id`. (~~ECHO-120~~)
-- **`RelinkPages` renames pages.** Each `PageRename` moves every row naming the old work page key to the new key, in the same transaction as the moves: the source link in `anime_source`, the partial-source links in `anime_partial_source`, the relations other works store by that page (`anime_related_anime`, `anime_related_anime_claim`) and the appearances characters store by it (`character_animeography`). A row already naming the new key is kept once. The work keeps the page, so no graph edge changes and no relating work or character changes, but the work holding it as a source and every work holding it as a partial source get a new version, `merge_requested_at` and a place in `affected_anime_ids`, since the new page has never been fetched. The old `provider_page` row stays with no work, and a rename whose old page no work holds while the new one is already held (as a source or partial source) was already applied and is a no-op. A rename across providers, of a non-work page, or naming a page another move or rename in the request names is `INVALID_ARGUMENT`. A rename whose two pages are both works' source pages, or whose old and new pages belong to no work at all, is `FAILED_PRECONDITION`. (~~ECHO-120~~)
+- **`RelinkPages` renames pages.** Each `PageRename` moves every row naming the old work page key to the new key, in the same transaction as the moves: the source link in `anime_source`, the partial-source links in `anime_partial_source`, the relations other works store by that page (`anime_related_anime`) and the appearances characters store by it (`character_animeography`). A row already naming the new key is kept once. The work keeps the page, so no graph edge changes and no relating work or character changes, but the work holding it as a source and every work holding it as a partial source get a new version, `merge_requested_at` and a place in `affected_anime_ids`, since the new page has never been fetched. The old `provider_page` row stays with no work, and a rename whose old page no work holds while the new one is already held (as a source or partial source) was already applied and is a no-op. A rename across providers, of a non-work page, or naming a page another move or rename in the request names is `INVALID_ARGUMENT`. A rename whose two pages are both works' source pages, or whose old and new pages belong to no work at all, is `FAILED_PRECONDITION`. (~~ECHO-120~~)
 - **`ListAnimeSourcePages`** returns every source page of up to 1,000 undeleted works from one read-only snapshot, ordered by work and page, along with `is_missing_or_dead` (`provider_page.is_dead OR missing_since IS NOT NULL`). The seed load reads it for each stored work a seed touches, so its plan sees the pages a release no longer lists and only renames an unlisted held page once the provider has confirmed it missing or dead. More than 1,000 works is `INVALID_ARGUMENT`. (~~ECHO-120~~)
 - **`Get*` answers `NOT_FOUND`** for an entity that is deleted or not merged yet, so consumers confirm deletes by reading back. Otherwise they return the entity with its version, which the vector service stores in the point. (ECHO-108)
 - **`ListEntityVersions`** pages through the visible entities of one kind with their versions, for the vector service's comparison job. (ECHO-108)

@@ -13,7 +13,7 @@ The migrations in `migrations/` are the only source of the schema, and are writt
 | `..._create_anime_and_outbox_tables.sql` | `anime`, `anime_visible`, `anime_source`, `anime_partial_source`, `anime_field_correction`, the work AI value tables (`anime_field_ai_value`, `anime_field_ai_value_source`, `anime_field_ai_draft`, `anime_field_ai_value_attempt`) and `outbox` |
 | `..._create_anime_names_classification_images_tables.sql` | Titles, synonyms, genres, feel terms and proposals (`anime_atmosphere`, `anime_mood`, `anime_feel_proposal`, `feel_proposed_term_review`), tags, demographics, content warnings, themes and images of a work, and the shared `theme` table |
 | `..._create_anime_songs_streaming_stats_broadcast_hiatus_tables.sql` | Opening and ending themes, trailers, external sources, streaming sources, statistics, broadcast and hiatus history, and the shared `trailer` and `external_source` tables |
-| `..._create_anime_relations_source_material_companies_graph_tables.sql` | Related anime and their claims, related source material, companies and `graph_edge` |
+| `..._create_anime_relations_source_material_companies_graph_tables.sql` | Related anime as each provider states them, related source material, companies and `graph_edge` |
 | `..._create_episode_tables.sql` | `episode`, `episode_visible`, its pages, list entries, titles, images, streaming, characters, corrections and AI value tables (`episode_field_ai_value`, `episode_field_ai_value_source`, `episode_field_ai_draft`, `episode_field_ai_value_attempt`) |
 | `..._create_character_tables.sql` | `character`, `character_visible`, its pages, the works it appears in (`character_animeography`), names, nicknames, traits, images, attributes, spoiler attributes (`character_spoiler_attribute`), mangaography, corrections and AI value tables (`character_field_ai_value`, `character_field_ai_value_source`, `character_field_ai_draft`, `character_field_ai_value_attempt`) |
 
@@ -44,7 +44,7 @@ A migration that builds an index with `CREATE INDEX CONCURRENTLY` starts with `-
 | `list_upcoming_episodes`, `read_episode_airing`, `list_requested_merges`, `list_due_pages` | Tracking window episodes, per-episode airing state, pending merge requests (an entity whose last refresh loaded its current version waits for its `next_refresh_at`), and one provider's due source pages for the budgeted fetcher |
 
 Every paged list takes a `page_size` from 1 to `echora_domain::MAX_PAGE_SIZE`, and `list_requested_merges` a `limit` in the same range.
-| `read_visible_anime`, `read_visible_episode`, `list_visible_episodes`, `read_visible_character`, `list_entity_versions` | Read merged, undeleted entities through `*_visible` views, each in one read-only snapshot, with page URLs from `provider_page.source` and the rows that name one target grouped into one entry; and page visible entity versions |
+| `read_visible_anime`, `read_visible_episode`, `list_visible_episodes`, `read_visible_character`, `list_entity_versions` | Read merged, undeleted entities through `*_visible` views, each in one read-only snapshot, with page URLs from `provider_page.source` and the rows that name one target grouped into one entry, whose relation type is picked from every provider's statement about it; and page visible entity versions |
 
 ## Rules Every Save Follows
 

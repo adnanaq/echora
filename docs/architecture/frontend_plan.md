@@ -111,7 +111,7 @@ Every idea from [echora_frontend_discovery_research.md](../echora_frontend_disco
 | Image-based discovery (screenshot / artwork visual search) | **1** | **Doable.** Existing `VectorSearchService.Search(image)` (OpenCLIP `image_vector`). GraphQL takes base64 or a companion upload endpoint on `axum`. |
 | Overall "Similar anime" & "Similar characters" | **2** | **Needs addition.** Add `similar_to_id` to `VectorSearchService.Search` (Qdrant point-ID lookup) so Backend doesn't re-embed. |
 | Knowledge graph explorer (sequels, prequels, spin-offs, shared studios, characters, source material) | **2** | **Doable.** Existing `FindNeighbors` / `FindReachable` + `ListAnimeByIds` / `ListCompaniesByIds` / `ListCharactersByIds`. |
-| Explainable connection paths (`Anime A -> Studio X -> Anime B` with type, direction, provenance) | **2** | **Doable.** Existing `FindPath` + `anime_related_anime_claim` provider counts. |
+| Explainable connection paths (`Anime A -> Studio X -> Anime B` with type, direction, provenance) | **2** | **Doable.** Existing `FindPath` + `anime_related_anime` provider counts. |
 | Structural anime comparison (2–3 anime: scalar diffs, shared studios, characters, genres, tags, paths) | **2** | **Doable.** Existing `CompareEntities` (extend to accept 2–3 IDs or compose pairs in Backend). |
 | Discovery dashboard ("Connected anime", "Explore a studio", "Explore a character", "Recently added") | **2** | **Doable** for PostgreSQL/Graph/overall-vector sections; **Phase 3/4** for AI-curated theme collections. |
 | Natural-language discovery (`aiSearch`) with intent awareness & "Understanding your search" | **3** | **Needs `AgentService`.** Intent classification (`EXACT_LOOKUP`, `SEMANTIC_DISCOVERY`, etc.), constraint extraction, and structured query interpretation output. |
@@ -208,7 +208,7 @@ type Query {
 ### Required Service Additions
 
 - **`VectorSearchService.Search` (`vector_search.proto`):** Add `optional string similar_to_entity_id` (uses Qdrant `query_points` by point ID, excluding the source ID).
-- **`PostgresService`:** Ensure `FindNeighbors`, `FindReachable`, `FindPath`, `CompareEntities` filter through `*_visible` views and expose `anime_related_anime_claim` provider counts for edge confidence.
+- **`PostgresService`:** Ensure `FindNeighbors`, `FindReachable`, `FindPath`, `CompareEntities` filter through `*_visible` views and expose `anime_related_anime` provider counts for edge confidence.
 
 ### GraphQL Additions (Phase 2)
 

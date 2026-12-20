@@ -570,8 +570,8 @@ erDiagram
     text address PK
   }
   anime_related_anime {
-    bigint id PK
     uuid from_anime_id FK
+    text provider FK
     text relation_type FK
     text to_page_provider
     text to_page_address
@@ -697,7 +697,7 @@ WHERE r.from_anime_id = 'uuid-a';
 **Who asserts an edge:**
 - ~~`anime_relation` holds only what each work's own provider pages say, in one direction, from that work. When work A lists B as a sequel and B lists A as a prequel, there are two rows, one asserted by each work. (ECHO-102)~~ ~~The table is `anime_related_anime`. (ECHO-133)~~
 - ~~`SaveAnime` replaces the work's own `anime_relation` rows with what the merge produced. It never touches rows another work asserted. (ECHO-102)~~
-- ~~`SaveAnime` replaces the work's own `anime_relation_claim` rows with the providers' claims the merge passed on, so the provenance always matches the stored relations. (ECHO-102)~~ ~~The table is `anime_related_anime_claim`. (ECHO-133)~~
+- ~~**One row per provider's statement, one type per related work.** The merge passes each provider's related links on as it states them, with the page's URL and title, and does not group them by title. `SaveAnime` stores them in `anime_related_anime`, which holds the provider, so there is no separate claims table. The read groups the rows by the work holding each target page, or by the page when no work holds it, and both the read and the graph edges pick one type per related work: a specific type beats `SAME_FRANCHISE`, which beats `OTHER`, then the provider earlier in `RELATION_PROVIDER_PRIORITY` wins. A provider not in that list ranks last. Titles never decide which links are the same work, since seed cleaning already decided which pages belong to one work. (ECHO-187)~~
 - ~~Both directions exist only in `graph_edge`. The `graph_edge` rows between two works are recomputed from both works' `anime_relation` rows and the inverse map whenever either work's relations change, so removing one work's assertion never removes an edge the other work still asserts. (ECHO-102)~~
 - ~~Before recomputing a pair, the save takes a transaction-level advisory lock on that pair. `pg_advisory_xact_lock` takes a `bigint`, so the key is a 64-bit hash of the pair's two IDs in sorted order. A save that touches several pairs takes their locks in ascending order of those hashed keys, never of the raw IDs, since the hash does not keep the IDs' order. Two related works saving at once therefore recompute their pair one after the other, each reading the other's committed rows, and cannot deadlock. A hash collision only makes two unrelated pairs wait for each other. (ECHO-102)~~
 - ~~`graph_edge` is the one stored projection of relations. A pair's rows are recomputed from both works' relations joined to `anime_source`. (ECHO-133)~~
@@ -1345,36 +1345,24 @@ CREATE INDEX anime_hiatus_latest_idx ON anime_hiatus(anime_id, recorded_at DESC)
 ### Relations, Source Material and Companies
 
 ```sql
--- Anime.related_anime, stored by the target's page. The target work is found by joining
--- that page to anime_source, so nothing here changes when the page moves. (ECHO-102) (ECHO-133)
+-- Anime.related_anime as each provider's page states it: one row per provider, relation type
+-- and target page. The target work is found by joining that page to anime_source, so nothing
+-- here changes when the page moves, and one type per target work is picked when it is read.
+-- Read too for how many providers stand behind a relation and whether they agree on its type.
+-- (ECHO-102) (ECHO-133) (~~ECHO-187~~)
 CREATE TABLE anime_related_anime (
-  id                bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-  from_anime_id     uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
-  relation_type     text NOT NULL REFERENCES anime_relation_type(value),
-  to_page_provider  text NOT NULL,
-  to_page_address   text NOT NULL,
-  CONSTRAINT anime_related_anime_target_key
-    UNIQUE (from_anime_id, relation_type, to_page_provider, to_page_address)
-);
-
--- The unique constraint serves lookups by from_anime_id; this one finds the relations
--- pointing at a page, for the join and for recomputing a moved page's pairs (ECHO-133)
-CREATE INDEX anime_related_anime_target_page_idx
-  ON anime_related_anime(to_page_provider, to_page_address);
-
--- Each provider's own claim about a relation, before the merge picks one type per target.
--- Read to count how many providers stand behind a relation and whether they agree on its type.
-CREATE TABLE anime_related_anime_claim (  -- (ECHO-102) (ECHO-133)
   from_anime_id     uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
   provider          text NOT NULL REFERENCES provider(value),   -- whose page states the relation
-  relation_type     text NOT NULL REFERENCES anime_relation_type(value),  -- the type that provider gave
+  relation_type     text NOT NULL REFERENCES anime_relation_type(value),  -- the type that provider gives
   to_page_provider  text NOT NULL,
   to_page_address   text NOT NULL,
   PRIMARY KEY (from_anime_id, provider, relation_type, to_page_provider, to_page_address)
 );
 
-CREATE INDEX anime_related_anime_claim_target_idx  -- (ECHO-102) (ECHO-133)
-  ON anime_related_anime_claim(to_page_provider, to_page_address);
+-- The primary key serves lookups by from_anime_id; this one finds the relations
+-- pointing at a page, for the join and for recomputing a moved page's pairs (ECHO-133)
+CREATE INDEX anime_related_anime_target_page_idx
+  ON anime_related_anime(to_page_provider, to_page_address);
 
 CREATE TABLE source_material (  -- (ECHO-102)
   id              uuid PRIMARY KEY DEFAULT uuidv7(),
@@ -2352,9 +2340,9 @@ Providers that state both directions confirm the `SPIN_OFF` inverse: AniList and
 
 - a character's role in `character_animeography`;
 - a company's role, which is the edge type itself;
-- each provider's own claim about a relation in `anime_related_anime_claim`.
+- each provider's own statement about a relation in `anime_related_anime`.
 
-`anime_related_anime_claim` keeps, per work, which provider's page stated a relation and with which type, before the merge picks one type (see [[#Relations, Source Material and Companies]]). The number of providers behind an edge, and whether they agree on its type, are read from it. A relation one provider states can then be told apart from one six providers agree on, which matters for walks and for franchises.
+`anime_related_anime` keeps, per work, which provider's page stated a relation and with which type, before one type is picked (see [[#Relations, Source Material and Companies]]). The number of providers behind an edge, and whether they agree on its type, are read from it. A relation one provider states can then be told apart from one six providers agree on, which matters for walks and for franchises.
 
 ### Franchises
 
@@ -2443,12 +2431,12 @@ WHERE first_work.type NOT IN ('CM', 'PV') AND second_work.type NOT IN ('CM', 'PV
   AND pair.second_anime_id NOT IN (SELECT anime_id FROM crossover_work)
   AND NOT EXISTS (
     SELECT 1
-    FROM anime_related_anime_claim claim
+    FROM anime_related_anime relation
     JOIN anime_source target
-      ON target.provider = claim.to_page_provider AND target.address = claim.to_page_address
-    WHERE claim.relation_type = 'CROSSOVER'
-      AND ((claim.from_anime_id = pair.first_anime_id AND target.anime_id = pair.second_anime_id)
-        OR (claim.from_anime_id = pair.second_anime_id AND target.anime_id = pair.first_anime_id))
+      ON target.provider = relation.to_page_provider AND target.address = relation.to_page_address
+    WHERE relation.relation_type = 'CROSSOVER'
+      AND ((relation.from_anime_id = pair.first_anime_id AND target.anime_id = pair.second_anime_id)
+        OR (relation.from_anime_id = pair.second_anime_id AND target.anime_id = pair.first_anime_id))
   );
 ```
 
