@@ -152,7 +152,7 @@ impl TryFrom<RawEpisodeTrackingSettings> for EpisodeTrackingSettings {
             .try_with_window_days(raw.window_days)?
             .try_with_retry_days(raw.retry_days)?
             .try_with_follow_up_days(raw.follow_up_days)?
-            .try_with_daily_retries(raw.daily_retries)?
+            .with_daily_retries(raw.daily_retries)
             .try_with_retry_wait_hours(raw.retry_wait_hours)
     }
 }
@@ -285,16 +285,10 @@ impl EpisodeTrackingSettings {
     }
 
     /// Sets `daily_retries` (`0` disables retries after the initial check).
-    ///
-    /// # Errors
-    ///
-    /// Currently infallible; returns `Result` for symmetry with the other validated setters.
-    pub const fn try_with_daily_retries(
-        mut self,
-        retries: u32,
-    ) -> Result<Self, InvalidEpisodeTrackingSettingsError> {
+    #[must_use]
+    pub const fn with_daily_retries(mut self, retries: u32) -> Self {
         self.daily_retries = retries;
-        Ok(self)
+        self
     }
 
     /// Sets `retry_wait_hours`, rejecting `0`.
@@ -377,7 +371,6 @@ pub struct GetEpisodeAiringOutput {
     /// Current airing snapshot from `PostgresService.GetEpisodeAiring`.
     pub airing: EpisodeAiring,
     /// Active episode-tracking worker settings recorded deterministically in workflow history.
-    #[serde(default)]
     pub settings: EpisodeTrackingSettings,
 }
 
@@ -387,8 +380,6 @@ pub struct GetEpisodeAiringOutput {
 pub struct TrackEpisodeInput {
     /// Owning work UUID.
     pub anime_id: Uuid,
-    /// Episode UUID when known at scheduling time, or `None` when not created yet.
-    pub episode_id: Option<Uuid>,
     /// Episode number being tracked.
     pub episode_number: u32,
     /// Expected air timestamp that wakes the tracker.

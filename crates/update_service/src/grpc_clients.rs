@@ -321,7 +321,7 @@ impl GrpcCatalogueAdapter {
         fetch_enrichment: EnrichmentServiceClient<Channel>,
         merge_enrichment: EnrichmentServiceClient<Channel>,
     ) -> Self {
-        let meter = global::meter("update-service");
+        let meter = global::meter(crate::SERVICE_NAME);
         let max_message_gauge = meter
             .u64_gauge("update_service.grpc.max_message_bytes")
             .with_description("Largest encoded gRPC message carrying page bodies, in bytes")
@@ -1444,7 +1444,7 @@ fn merge_fetch_requests(existing: &mut FetchRequestedUpdate, incoming: FetchRequ
 /// - Repeated fetch requests for one target: one request with the union of providers, the
 ///   smallest `max_age` and the highest priority.
 /// - Repeated episode tracking starts for the same `(anime_id, episode_number)`: one start
-///   keeping the earliest `expected_air_at` and any known `episode_id`.
+///   keeping the earliest `expected_air_at`.
 fn build_deduplicated_actions(input: StartEntityWorkflowsInput) -> Vec<WorkflowStartAction> {
     let mut merge_needed_by_target: BTreeMap<RefreshTarget, bool> = BTreeMap::new();
     for target in input.refresh_starts {
@@ -1467,7 +1467,6 @@ fn build_deduplicated_actions(input: StartEntityWorkflowsInput) -> Vec<WorkflowS
         tracking_starts
             .entry((track_input.anime_id, track_input.episode_number))
             .and_modify(|existing| {
-                existing.episode_id = existing.episode_id.or(track_input.episode_id);
                 existing.expected_air_at =
                     existing.expected_air_at.min(track_input.expected_air_at);
             })

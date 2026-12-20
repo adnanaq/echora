@@ -105,6 +105,9 @@ use tonic::transport::Endpoint;
 use tracing::{Level, event};
 use url::Url;
 
+/// Name this service reports in its traces, metrics and logs.
+pub const SERVICE_NAME: &str = "echora-update-service";
+
 /// Default PostgreSQL Service gRPC URL for local development.
 const DEFAULT_POSTGRES_SERVICE_ADDRESS: &str = "http://localhost:8004";
 
@@ -570,7 +573,7 @@ pub fn build_runtime_options(common_settings: &CommonSettings) -> anyhow::Result
         &common_settings.observability.otel_exporter_otlp_endpoint,
     )?;
     let global_tags = HashMap::from([
-        ("service.name".to_owned(), "update-service".to_owned()),
+        ("service.name".to_owned(), SERVICE_NAME.to_owned()),
         (
             "deployment.environment.name".to_owned(),
             common_settings.environment.clone(),
@@ -1412,7 +1415,7 @@ fn load_episode_tracking_settings(
         .try_with_window_days(window_days)
         .and_then(|settings| settings.try_with_retry_days(retry_days))
         .and_then(|settings| settings.try_with_follow_up_days(follow_up_days))
-        .and_then(|settings| settings.try_with_daily_retries(daily_retries))
+        .map(|settings| settings.with_daily_retries(daily_retries))
         .and_then(|settings| settings.try_with_retry_wait_hours(retry_wait_hours))
         .map_err(|settings_error| anyhow!("invalid episode tracking settings: {settings_error}"))
 }

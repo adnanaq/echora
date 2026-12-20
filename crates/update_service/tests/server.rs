@@ -249,6 +249,31 @@ async fn update_service_help_flag_prints_usage_and_exits_zero() -> anyhow::Resul
 }
 
 #[tokio::test]
+async fn update_service_start_seed_load_subcommand_starts_one_load() -> anyhow::Result<()> {
+    let (environment, address) = start_local_environment_on_free_port().await?;
+    let seed_sha256 = "0".repeat(64);
+    let load_args = ["start-seed-load", "cleaned_seed.jsonl", &seed_sha256];
+    let load_vars = [("TEMPORAL_ADDRESS", address.as_str())];
+
+    let mut first_load = start_update_service_process(&load_args, &load_vars)?;
+    let first_status = wait_for_exit(&mut first_load.child).await?;
+    ensure!(
+        first_status.success(),
+        "first load exit {first_status}: {}",
+        read_stderr(&mut first_load.child)?
+    );
+
+    let mut second_load = start_update_service_process(&load_args, &load_vars)?;
+    let second_status = wait_for_exit(&mut second_load.child).await?;
+    let second_stderr = read_stderr(&mut second_load.child)?;
+    ensure!(!second_status.success());
+    ensure!(second_stderr.contains("already running"), "{second_stderr}");
+
+    environment.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn update_service_configure_queues_missing_namespace_exits_nonzero() -> anyhow::Result<()> {
     let (environment, address) = start_local_environment_on_free_port().await?;
     let mut process = start_update_service_process(

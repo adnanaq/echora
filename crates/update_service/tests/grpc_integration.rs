@@ -1413,22 +1413,85 @@ async fn grpc_catalogue_adapter_episode_tracking_rpcs_and_starter_dispatch() -> 
     assert_eq!(adapter.get_episode_airing(anime_id, 4).await?, None);
     state.lock().expect("lock").fail_postgres_not_found = false;
 
-    // Missing checked_at must be rejected non-retryably.
-    state
+    // A malformed answer is refused at once, naming the field that is wrong.
+    let valid_airing = state
         .lock()
         .expect("lock")
         .episode_airing_response
-        .as_mut()
-        .expect("response")
-        .checked_at = None;
-    let missing_checked_err = adapter
-        .get_episode_airing(anime_id, 4)
+        .clone()
+        .expect("airing response is set");
+    for (field_name, malformed_airing) in [
+        (
+            "checked_at",
+            GetEpisodeAiringResponse {
+                checked_at: None,
+                ..valid_airing.clone()
+            },
+        ),
+        (
+            "episode_id",
+            GetEpisodeAiringResponse {
+                episode_id: Some("not-a-uuid".to_owned()),
+                ..valid_airing
+            },
+        ),
+    ] {
+        state.lock().expect("lock").episode_airing_response = Some(malformed_airing);
+        let airing_error = adapter
+            .get_episode_airing(anime_id, 4)
+            .await
+            .expect_err("a malformed airing answer must fail");
+        assert!(airing_error.is_non_retryable());
+        assert!(airing_error.to_string().contains(field_name));
+    }
+    let number_error = adapter
+        .get_episode_airing(anime_id, u32::MAX)
         .await
-        .expect_err("omitted checked_at must fail");
-    assert!(missing_checked_err.is_non_retryable());
+        .expect_err("an episode number past int32 must fail");
+    assert!(number_error.is_non_retryable());
 
-    // TemporalWorkflowStarter dispatches Anime & Episode fetch_requested updates and
-    // deduplicates episode_tracking_starts onto episode-tracking with USE_EXISTING.
+    let valid_upcoming = state.lock().expect("lock").upcoming_episodes[0].clone();
+    for (field_name, malformed_upcoming) in [
+        (
+            "anime_id",
+            ProtoUpcomingEpisode {
+                anime_id: "not-a-uuid".to_owned(),
+                ..valid_upcoming.clone()
+            },
+        ),
+        (
+            "episode_id",
+            ProtoUpcomingEpisode {
+                episode_id: Some("not-a-uuid".to_owned()),
+                ..valid_upcoming.clone()
+            },
+        ),
+        (
+            "episode_number",
+            ProtoUpcomingEpisode {
+                episode_number: -1,
+                ..valid_upcoming.clone()
+            },
+        ),
+        (
+            "expected_air_at",
+            ProtoUpcomingEpisode {
+                expected_air_at: None,
+                ..valid_upcoming
+            },
+        ),
+    ] {
+        state.lock().expect("lock").upcoming_episodes = vec![malformed_upcoming];
+        let upcoming_error = adapter
+            .list_upcoming_episodes(7, 3)
+            .await
+            .expect_err("a malformed upcoming episode must fail");
+        assert!(upcoming_error.is_non_retryable());
+        assert!(upcoming_error.to_string().contains(field_name));
+    }
+
+    // The fetch requests start the work's and the episode's refresh when none runs.
+    // A tracker that is still running is kept, so its run ID stays the same.
     let environment = start_local_environment(None).await?;
     let client = environment.client().clone();
     let release = Arc::new(Notify::new());
@@ -1485,13 +1548,11 @@ async fn grpc_catalogue_adapter_episode_tracking_rpcs_and_starter_dispatch() -> 
             episode_tracking_starts: vec![
                 TrackEpisodeInput {
                     anime_id,
-                    episode_id: None,
                     episode_number: 4,
                     expected_air_at: later,
                 },
                 TrackEpisodeInput {
                     anime_id,
-                    episode_id: Some(episode_id),
                     episode_number: 4,
                     expected_air_at: earlier,
                 },

@@ -517,6 +517,7 @@ fn settings_from_vars_versioning_requires_both_build_id_and_behavior() -> anyhow
 
 #[test]
 fn settings_from_vars_episode_tracking_defaults_overrides_and_validation() -> anyhow::Result<()> {
+    // The documented defaults come first, then each bad value names its setting.
     let defaults = load_settings(&[])?;
     assert_eq!(defaults.episode_tracking_settings.get_window_days(), 7);
     assert_eq!(defaults.episode_tracking_settings.get_retry_days(), 3);
@@ -570,6 +571,30 @@ fn settings_from_vars_episode_tracking_defaults_overrides_and_validation() -> an
             error.contains(var_name),
             "expected {var_name} in error for {invalid_value:?}: {error}"
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn compose_files_pass_every_episode_tracking_setting_to_update_service() -> anyhow::Result<()> {
+    for compose_name in ["docker-compose.dev.yml", "docker-compose.prd.yml"] {
+        let compose_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docker")
+            .join(compose_name);
+        let compose_yaml = std::fs::read_to_string(&compose_path)
+            .with_context(|| format!("read {}", compose_path.display()))?;
+        for setting in [
+            "EPISODE_TRACKING_WINDOW_DAYS",
+            "EPISODE_RETRY_DAYS",
+            "EPISODE_FOLLOW_UP_DAYS",
+            "EPISODE_DAILY_RETRIES",
+            "EPISODE_RETRY_WAIT_HOURS",
+        ] {
+            assert!(
+                compose_yaml.contains(&format!("- {setting}=${{{setting}")),
+                "{compose_name} does not pass {setting} on"
+            );
+        }
     }
     Ok(())
 }
@@ -636,6 +661,8 @@ fn build_all_worker_options_one_option_per_queue_with_shared_deployment() -> any
             .map(WorkerQueueSpec::task_queue)
             .collect();
         assert_eq!(task_queues, expected_task_queues);
+        // With versioning on, only episode-tracking always upgrades. With it off,
+        // every worker is unversioned.
         for options in &all_options {
             let expected_behavior = if options.task_queue == "episode-tracking" {
                 settings
@@ -791,7 +818,7 @@ async fn create_or_update_schedules_creates_then_updates_interval_keeping_pause(
     ensure!(REQUESTED_MERGES_INTERVAL == Duration::from_mins(15));
     ensure!(TRACK_EPISODES_INTERVAL == Duration::from_hours(24));
 
-    // Verify updating track-episodes fixes an outdated task queue while preserving pause & note.
+    // An outdated action is replaced while the operator's pause and note stay.
     let track_schedule = client.get_schedule_handle(TRACK_EPISODES_SCHEDULE_ID);
     track_schedule
         .pause(Some("maintenance"), PauseScheduleOptions::default())
@@ -882,7 +909,17 @@ async fn create_or_update_schedules_creates_then_updates_interval_keeping_pause(
         .describe(RpcOptions::default())
         .await?
         .update_time();
+    let track_update_time = updated_track.update_time();
     create_or_update_schedules(&client).await?;
+    // An unchanged schedule is not rewritten.
+    ensure!(
+        track_schedule
+            .describe(RpcOptions::default())
+            .await?
+            .update_time()
+            == track_update_time,
+        "an unchanged track-episodes schedule must not be rewritten"
+    );
     ensure!(
         sweep_schedule
             .describe(RpcOptions::default())

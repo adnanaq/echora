@@ -1303,6 +1303,49 @@ async fn apply_seed_load_items_without_etag_continues_from_returned_offset_and_r
 }
 
 #[tokio::test]
+async fn apply_seed_load_items_missing_unreadable_and_short_plans_name_the_plan() {
+    let catalogue = FakeCatalogue::default();
+    let seed_store = Arc::new(InMemory::new());
+    let env = build_activity_environment(&catalogue, Some(Arc::clone(&seed_store)));
+    let apply_items = |item_run| env.run(UpdateServiceActivities::apply_seed_load_items, item_run);
+
+    let empty_run = apply_items(build_item_run(String::new(), None, 0, 7, 0))
+        .await
+        .expect("a run of no items reads nothing");
+    assert_eq!(empty_run.items_applied, 0);
+    assert_eq!(empty_run.next_byte_offset, 7);
+
+    let missing_error = apply_items(build_item_run(
+        String::new(),
+        Some("no-such-etag".to_owned()),
+        0,
+        0,
+        1,
+    ))
+    .await
+    .expect_err("a missing plan is refused");
+    assert!(read_failure_text(&missing_error).contains("the seed store has no"));
+
+    let (empty_sha256, _) = write_plan(&seed_store, &[]).await;
+    let short_error = apply_items(build_item_run(empty_sha256, None, 0, 10_000, 1))
+        .await
+        .expect_err("an offset past the plan is refused");
+    assert!(read_failure_text(&short_error).contains("continues from byte 10000"));
+
+    let binary_plan = vec![0xff, 0xfe, b'\n'];
+    let binary_sha256 = compute_sha256_hex(&binary_plan);
+    let binary_etag = seed_store
+        .put(&StorePath::from(SEED_LOAD_PLAN_KEY), binary_plan.into())
+        .await
+        .expect("write a binary plan")
+        .e_tag;
+    let encoding_error = apply_items(build_item_run(binary_sha256, binary_etag, 0, 0, 1))
+        .await
+        .expect_err("a plan that is not text is refused");
+    assert!(read_failure_text(&encoding_error).contains("is not UTF-8 text"));
+}
+
+#[tokio::test]
 async fn load_seed_release_workflow_second_start_refused_while_running() -> anyhow::Result<()> {
     let catalogue = FakeCatalogue::default();
     let full_cap = usize::try_from(DEFAULT_MAX_PENDING_BULK_REFRESHES).expect("cap fits usize");

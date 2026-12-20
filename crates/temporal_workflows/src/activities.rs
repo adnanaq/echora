@@ -661,7 +661,6 @@ mod definitions {
                         .into_iter()
                         .map(|episode| TrackEpisodeInput {
                             anime_id: episode.anime_id,
-                            episode_id: episode.episode_id,
                             episode_number: episode.episode_number,
                             expected_air_at: episode.expected_air_at,
                         })

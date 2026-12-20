@@ -455,7 +455,7 @@ async fn e2e_dev_stack_live_schedule_seed_slice_and_quiet_trackers() -> anyhow::
     let old_fetch = now - TimeDelta::minutes(10);
     let mut created_anime = Vec::new();
 
-    // 3. SW-01 & SW-02: ONGOING 1969 due, FINISHED 1969 skipped by 30-year cutoff.
+    // 3. ONGOING 1969 due, FINISHED 1969 skipped by 30-year cutoff.
     let ongoing_old_id = seed_work_via_grpc(
         &mut pg,
         &format!("{}", run_tag + 1),
@@ -500,11 +500,11 @@ async fn e2e_dev_stack_live_schedule_seed_slice_and_quiet_trackers() -> anyhow::
         .collect();
     ensure!(
         due_ids.contains(&ongoing_old_id.to_string()),
-        "SW-01 failed: ONGOING 1969 work must remain due"
+        "ONGOING 1969 work must remain due"
     );
     ensure!(
         !due_ids.contains(&finished_old_id.to_string()),
-        "SW-01 failed: FINISHED 1969 work must be excluded by 30-year cutoff"
+        "FINISHED 1969 work must be excluded by 30-year cutoff"
     );
 
     // 4. Bulk-diff SaveAnime: 5 episodes saved, re-save changing only episode 3 -> episodes 1,2,4,5
@@ -602,7 +602,7 @@ async fn e2e_dev_stack_live_schedule_seed_slice_and_quiet_trackers() -> anyhow::
     }
 
     // 5. MarkEpisodeAired -> real NATS JetStream NOTIFICATION_EVENTS + future episode excluded
-    //    from ListDueEntities (SW-03).
+    //    from ListDueEntities.
     let ep_notified = bulk_ep_ids[0];
     save_episode_via_grpc(
         &mut pg,
@@ -641,7 +641,7 @@ async fn e2e_dev_stack_live_schedule_seed_slice_and_quiet_trackers() -> anyhow::
     let due_ep_ids: HashSet<String> = due_eps.entities.into_iter().map(|e| e.entity_id).collect();
     ensure!(
         !due_ep_ids.contains(&ep_future.to_string()),
-        "SW-03 failed: future episode must be excluded from normal-cadence sweep"
+        "future episode must be excluded from normal-cadence sweep"
     );
 
     let mark_resp = pg
@@ -896,9 +896,7 @@ impl EnrichmentService for ControlledEnrichmentServer {
                 guard.by_anime_address.get(&page_key.address),
                 Some(ScenarioBehavior::FailingFetch)
             ) {
-                return Err(Status::unavailable(
-                    "simulated upstream provider outage for C-08/C-13/X-01",
-                ));
+                return Err(Status::unavailable("simulated upstream provider outage"));
             }
             let fetched_at = Utc::now();
             return Ok(Response::new(FetchPageResponse {
@@ -1259,7 +1257,7 @@ async fn e2e_full_lifecycle_all_scenarios_against_real_postgres_service_and_nats
         .try_with_window_days(7)?
         .try_with_retry_days(3)?
         .try_with_follow_up_days(vec![1, 3, 7])?
-        .try_with_daily_retries(2)?
+        .with_daily_retries(2)
         .try_with_retry_wait_hours(2)?;
     let refresh_settings = RefreshSettings::new()
         .with_merge_first_wait_seconds(1)
@@ -1329,7 +1327,7 @@ async fn e2e_full_lifecycle_all_scenarios_against_real_postgres_service_and_nats
         let mut forbidden_ep_ids = HashSet::new();
 
         // ------------------------------------------------------------------
-        // S1: Happy path (L-01, W-01, A-01, C-01, N-01, F-01)
+        // S1: Happy path
         // ------------------------------------------------------------------
         let ep1_id = Uuid::now_v7();
         let ep1_air = now - TimeDelta::seconds(30);
@@ -1403,18 +1401,27 @@ async fn e2e_full_lifecycle_all_scenarios_against_real_postgres_service_and_nats
         ensure!(s1_outcome == TrackEpisodeOutcome::Aired);
         let nats1 = wait_for_aired_notification(&mut nats_msgs, ep1_id).await?;
         ensure!(nats1.anime_id == anime1_id.to_string() && nats1.episode_number == 5);
-        let ep1_merges = *enrich_state
-            .lock()
-            .expect("lock")
-            .episode_merge_counts
-            .get(&ep1_id)
-            .unwrap_or(&0);
+        // The tracker ends once it has asked for the last follow-up, so that merge may still run.
+        let merge_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let ep1_merges = loop {
+            let merge_count = enrich_state
+                .lock()
+                .expect("lock")
+                .episode_merge_counts
+                .get(&ep1_id)
+                .copied()
+                .unwrap_or_default();
+            if merge_count >= 4 || tokio::time::Instant::now() >= merge_deadline {
+                break merge_count;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
         ensure!(
             ep1_merges == 4,
             "S1 expected 1 initial + 3 follow-up episode merges, got {ep1_merges}"
         );
 
-        // S10 (L-04, C-02): Already notified excluded from ListUpcomingEpisodes & exits AlreadyNotified.
+        // S10: Already notified excluded from ListUpcomingEpisodes & exits AlreadyNotified.
         let upcoming_after_s1 = pg
             .list_upcoming_episodes(ListUpcomingEpisodesRequest {
                 window_days: 7,
@@ -1427,14 +1434,13 @@ async fn e2e_full_lifecycle_all_scenarios_against_real_postgres_service_and_nats
                 .episodes
                 .iter()
                 .any(|e| e.anime_id == anime1_id.to_string() && e.episode_number == 5),
-            "L-04 failed: already-notified episode still listed"
+            "already-notified episode still listed"
         );
         let dup_outcome: TrackEpisodeOutcome = client
             .start_workflow(
                 TrackEpisodeWorkflow::run,
                 TrackEpisodeInput {
                     anime_id: anime1_id,
-                    episode_id: Some(ep1_id),
                     episode_number: 5,
                     expected_air_at: dt_to_system(ep1_air),
                 },
@@ -1450,7 +1456,7 @@ async fn e2e_full_lifecycle_all_scenarios_against_real_postgres_service_and_nats
         ensure!(dup_outcome == TrackEpisodeOutcome::AlreadyNotified);
 
         // ------------------------------------------------------------------
-        // S2: Broadcast-only new episode (L-02, A-07, C-12)
+        // S2: Broadcast-only new episode
         // ------------------------------------------------------------------
         let ep2_id = Uuid::now_v7();
         let ep2_air = Utc::now() - TimeDelta::seconds(30);
@@ -1492,7 +1498,6 @@ async fn e2e_full_lifecycle_all_scenarios_against_real_postgres_service_and_nats
                 TrackEpisodeWorkflow::run,
                 TrackEpisodeInput {
                     anime_id: anime2_id,
-                    episode_id: None,
                     episode_number: 1120,
                     expected_air_at: dt_to_system(ep2_air),
                 },
@@ -1755,7 +1760,6 @@ async fn e2e_full_lifecycle_all_scenarios_against_real_postgres_service_and_nats
                 TrackEpisodeWorkflow::run,
                 TrackEpisodeInput {
                     anime_id: anime8_id,
-                    episode_id: Some(catchup_ep5),
                     episode_number: 5,
                     expected_air_at: dt_to_system(ep5_air),
                 },
@@ -1773,7 +1777,7 @@ async fn e2e_full_lifecycle_all_scenarios_against_real_postgres_service_and_nats
         ensure!(nats8.anime_id == anime8_id.to_string() && nats8.episode_number == 5);
 
         // ------------------------------------------------------------------
-        // S3: Late discovery skipping past +1d follow-up (L-03, W-02, F-03)
+        // S3: Late discovery skipping past +1d follow-up
         // ------------------------------------------------------------------
         let ep3_id = Uuid::now_v7();
         let ep3_air = Utc::now() - TimeDelta::days(2);
@@ -1827,7 +1831,6 @@ async fn e2e_full_lifecycle_all_scenarios_against_real_postgres_service_and_nats
                 TrackEpisodeWorkflow::run,
                 TrackEpisodeInput {
                     anime_id: anime3_id,
-                    episode_id: Some(ep3_id),
                     episode_number: 8,
                     expected_air_at: dt_to_system(ep3_air),
                 },
@@ -1850,11 +1853,11 @@ async fn e2e_full_lifecycle_all_scenarios_against_real_postgres_service_and_nats
             .unwrap_or(&0);
         ensure!(
             (1..4).contains(&ep3_merges),
-            "F-03 expected past follow-up(s) to be skipped, got {ep3_merges} episode merges"
+            "expected past follow-up(s) to be skipped, got {ep3_merges} episode merges"
         );
 
         // ------------------------------------------------------------------
-        // S4: Sibling batch-drop initial skip (A-09)
+        // S4: Sibling batch-drop initial skip
         // ------------------------------------------------------------------
         let ep4_id = Uuid::now_v7();
         let ep4_air = Utc::now() - TimeDelta::seconds(60);
@@ -1883,7 +1886,7 @@ async fn e2e_full_lifecycle_all_scenarios_against_real_postgres_service_and_nats
         .await?;
         created_anime.push(anime4_id);
         // Record a completed work refresh (just as a sibling episode tracker's RefreshAnimeWorkflow
-        // would) so anime.refreshed_at > ep4_air and work_refreshed_at triggers A-09 round-0 skip!
+        // would) so anime.refreshed_at > ep4_air and work_refreshed_at triggers the round-0 skip!
         pg.record_refresh(RecordRefreshRequest {
             entity_type: ProtoEntity::Anime as i32,
             entity_id: anime4_id.to_string(),
@@ -1927,7 +1930,6 @@ async fn e2e_full_lifecycle_all_scenarios_against_real_postgres_service_and_nats
                 TrackEpisodeWorkflow::run,
                 TrackEpisodeInput {
                     anime_id: anime4_id,
-                    episode_id: Some(ep4_id),
                     episode_number: 4,
                     expected_air_at: dt_to_system(ep4_air),
                 },
@@ -1950,11 +1952,11 @@ async fn e2e_full_lifecycle_all_scenarios_against_real_postgres_service_and_nats
             .unwrap_or(&0);
         ensure!(
             s4_work_fetches == 1,
-            "A-09 expected exactly 1 work fetch (round 0 skipped, round 1 fetched), got {s4_work_fetches}"
+            "expected exactly 1 work fetch (round 0 skipped, round 1 fetched), got {s4_work_fetches}"
         );
 
         // ------------------------------------------------------------------
-        // S5: Hiatus covering today UTC (H-01, C-04)
+        // S5: Hiatus covering today UTC
         // ------------------------------------------------------------------
         let addr5 = format!("{}", run_tag + 5);
         let ep5_hiatus_air = Utc::now() - TimeDelta::seconds(30);
@@ -1992,7 +1994,6 @@ async fn e2e_full_lifecycle_all_scenarios_against_real_postgres_service_and_nats
                 TrackEpisodeWorkflow::run,
                 TrackEpisodeInput {
                     anime_id: anime5_id,
-                    episode_id: None,
                     episode_number: 6,
                     expected_air_at: dt_to_system(ep5_hiatus_air),
                 },
@@ -2008,7 +2009,7 @@ async fn e2e_full_lifecycle_all_scenarios_against_real_postgres_service_and_nats
         ensure!(s5_outcome == TrackEpisodeOutcome::OnHiatus);
 
         // ------------------------------------------------------------------
-        // S6: Cleared air time without broadcast advance (C-11)
+        // S6: Cleared air time without broadcast advance
         // ------------------------------------------------------------------
         let addr6 = format!("{}", run_tag + 6);
         let ep6_cleared_air = Utc::now() - TimeDelta::seconds(30);
@@ -2044,7 +2045,6 @@ async fn e2e_full_lifecycle_all_scenarios_against_real_postgres_service_and_nats
                 TrackEpisodeWorkflow::run,
                 TrackEpisodeInput {
                     anime_id: anime6_id,
-                    episode_id: None,
                     episode_number: 7,
                     expected_air_at: dt_to_system(ep6_cleared_air),
                 },
@@ -2060,7 +2060,7 @@ async fn e2e_full_lifecycle_all_scenarios_against_real_postgres_service_and_nats
         ensure!(s6_outcome == TrackEpisodeOutcome::NoAirTime);
 
         // ------------------------------------------------------------------
-        // S7: Exhausted retries after provider fetch failure (C-08, C-13, X-01)
+        // S7: Exhausted retries after provider fetch failure
         // ------------------------------------------------------------------
         let ep7_id = Uuid::now_v7();
         forbidden_ep_ids.insert(ep7_id.to_string());
@@ -2109,7 +2109,6 @@ async fn e2e_full_lifecycle_all_scenarios_against_real_postgres_service_and_nats
                 TrackEpisodeWorkflow::run,
                 TrackEpisodeInput {
                     anime_id: anime7_id,
-                    episode_id: Some(ep7_id),
                     episode_number: 9,
                     expected_air_at: dt_to_system(ep7_air),
                 },

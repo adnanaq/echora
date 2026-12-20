@@ -770,9 +770,7 @@ pub mod testing {
 
     use temporalio_client::tonic::Request;
     use temporalio_client::{Client, ClientOptions, ConnectionOptions};
-    use temporalio_common::protos::temporal::api::testservice::v1::{
-        LockTimeSkippingRequest, UnlockTimeSkippingRequest,
-    };
+    use temporalio_common::protos::temporal::api::testservice::v1::UnlockTimeSkippingRequest;
     use temporalio_sdk::testing::{
         LocalServer, LocalWorkflowEnvironmentOptions, WorkflowEnvironment, WorkflowEnvironmentError,
     };
@@ -817,20 +815,6 @@ pub mod testing {
             let nanos = u32::try_from(ts.nanos)
                 .map_err(|_| format!("invalid test server timestamp nanos: {}", ts.nanos))?;
             Ok(UNIX_EPOCH + Duration::new(secs, nanos))
-        }
-
-        /// Locks automatic time skipping so timers do not advance until unlocked.
-        ///
-        /// # Errors
-        ///
-        /// Returns an error if `TestService.LockTimeSkipping` fails.
-        pub async fn lock_time_skipping(&self) -> Result<(), String> {
-            let mut test_service = self.client.connection().test_service();
-            test_service
-                .lock_time_skipping(Request::new(LockTimeSkippingRequest {}))
-                .await
-                .map_err(|err| format!("TestService.LockTimeSkipping failed: {err}"))?;
-            Ok(())
         }
 
         /// Unlocks automatic time skipping so sleeping workflows fast-forward through timers.

@@ -25,26 +25,27 @@ use temporal_workflows::{
     BULK_CAPACITY_CHECK_INTERVAL, BulkRefreshSettings, CatalogueDataPort, CountBulkCapacityInput,
     CountedRuns, DEFAULT_ANIDB_DAILY_BUDGET, DEFAULT_CAPPED_PROVIDER_ACTIVITY_SLOTS,
     DEFAULT_MAX_PENDING_BULK_REFRESHES, DEFAULT_ON_DEMAND_REFRESH_AGE_YEARS,
-    DEFAULT_SWEEP_PAGE_SIZE, DueCursor, DueEntitiesRequest, DueEntity, EntityFetchTarget,
-    EntityPageSummary, EpisodeAiring, EpisodeTrackingSettings, FetchRequestedUpdate,
-    MAX_ABORTED_RETRIES_PER_ATTEMPT, MAX_PAGE_RETRY_BACKOFF_HOURS, MergeAttemptOutcome,
-    MergeEntityOutput, PAGE_FETCH_PROVIDERS, PageFetchResult, PortError, ProviderActivities,
-    RecordRefreshInput, RefreshAnimeOutcome, RefreshAnimeWorkflow, RefreshCharacterWorkflow,
-    RefreshEntityInput, RefreshEntityOutcome, RefreshEpisodeWorkflow, RefreshOutcome,
-    RefreshPageInput, RefreshPageOutput, RefreshSettings, RefreshState, RefreshTarget,
-    RefreshTrigger, RequestedMergesOutcome, RequestedMergesWorkflow, SWEEP_ENTITY_TYPE_ORDER,
-    SignalRequestedMergesInput, StartDueRefreshesInput, StartEntityWorkflowsInput,
-    SweepCatalogueInput, SweepCatalogueOutcome, SweepCatalogueWorkflow, TrackEpisodeInput,
-    UPDATE_SERVICE_TASK_QUEUE, UpcomingEpisode, UpdateServiceActivities, UpdateServicePorts,
-    UpdateServiceWorkerConfig, WorkerQueueSpec, WorkflowStarterPort, WriteSynopsisWorkflow,
-    build_priority, build_refresh_anime_workflow_id, build_refresh_character_workflow_id,
-    build_refresh_entity_workflow_id, build_refresh_episode_workflow_id,
-    build_running_refreshes_query, build_update_service_worker_options, build_worker_options,
-    build_write_synopsis_workflow_id, compute_page_backoff_seconds, compute_refresh_after,
-    encode_workflow_input, find_next_sweep_input, find_providers_without_page_fetcher,
-    has_page_fetcher, is_page_due, matches_fetch_request, merge_priority,
-    resolve_provider_worker_policy, select_pages_to_refresh,
+    DEFAULT_SWEEP_PAGE_SIZE, DueCursor, DueEntitiesRequest, DueEntity, EPISODE_TRACKING_TASK_QUEUE,
+    EntityFetchTarget, EntityPageSummary, EpisodeAiring, EpisodeTrackingSettings,
+    FetchRequestedUpdate, MAX_ABORTED_RETRIES_PER_ATTEMPT, MAX_PAGE_RETRY_BACKOFF_HOURS,
+    MergeAttemptOutcome, MergeEntityOutput, PAGE_FETCH_PROVIDERS, PageFetchResult, PortError,
+    ProviderActivities, RecordRefreshInput, RefreshAnimeOutcome, RefreshAnimeWorkflow,
+    RefreshCharacterWorkflow, RefreshEntityInput, RefreshEntityOutcome, RefreshEpisodeWorkflow,
+    RefreshOutcome, RefreshPageInput, RefreshPageOutput, RefreshSettings, RefreshState,
+    RefreshTarget, RefreshTrigger, RequestedMergesOutcome, RequestedMergesWorkflow,
+    SWEEP_ENTITY_TYPE_ORDER, SignalRequestedMergesInput, StartDueRefreshesInput,
+    StartEntityWorkflowsInput, SweepCatalogueInput, SweepCatalogueOutcome, SweepCatalogueWorkflow,
+    TrackEpisodeInput, TrackEpisodeWorkflow, UPDATE_SERVICE_TASK_QUEUE, UpcomingEpisode,
+    UpdateServiceActivities, UpdateServicePorts, UpdateServiceWorkerConfig, WorkerQueueSpec,
+    WorkflowStarterPort, WriteSynopsisWorkflow, build_priority, build_refresh_anime_workflow_id,
+    build_refresh_character_workflow_id, build_refresh_entity_workflow_id,
+    build_refresh_episode_workflow_id, build_running_refreshes_query,
+    build_update_service_worker_options, build_worker_options, build_write_synopsis_workflow_id,
+    compute_page_backoff_seconds, compute_refresh_after, encode_workflow_input,
+    find_next_sweep_input, find_providers_without_page_fetcher, has_page_fetcher, is_page_due,
+    matches_fetch_request, merge_priority, resolve_provider_worker_policy, select_pages_to_refresh,
 };
+use temporalio_client::tonic::Request;
 use temporalio_client::{
     Client, NamespacedClient as _, WorkflowCancelOptions, WorkflowDescribeOptions,
     WorkflowExecuteUpdateOptions, WorkflowFetchHistoryOptions, WorkflowGetResultOptions,
@@ -59,7 +60,8 @@ use temporalio_common::data_converters::{
 use temporalio_common::protos::temporal::api::common::v1::Payload;
 use temporalio_common::protos::temporal::api::enums::v1::WorkflowExecutionStatus;
 use temporalio_common::protos::temporal::api::history::v1::history_event;
-use temporalio_common::worker::WorkerDeploymentVersion;
+use temporalio_common::protos::temporal::api::workflowservice::v1::SetWorkerDeploymentCurrentVersionRequest;
+use temporalio_common::worker::{VersioningBehavior, WorkerDeploymentVersion};
 use temporalio_sdk::Worker;
 use temporalio_sdk::activities::ActivityError;
 use temporalio_sdk::runtime::worker_tuner::{SlotSupplier, WorkerTuner};
@@ -1209,6 +1211,47 @@ fn scheduling_helpers_select_due_and_requested_pages() {
     ));
 }
 
+#[test]
+fn select_pages_to_refresh_request_naming_no_provider_takes_every_fetchable_page() {
+    let now = 1_700_000_000_i64;
+    let pages: Vec<EntityPageSummary> = Provider::ALL
+        .into_iter()
+        .map(|provider| {
+            let address = if provider == Provider::AnimePlanet {
+                "one-piece"
+            } else {
+                "21"
+            };
+            EntityPageSummary {
+                fetched_at_epoch_seconds: Some(now - 60),
+                ..build_page_summary(provider, address, false, None)
+            }
+        })
+        .collect();
+
+    let mut selected_providers: Vec<Provider> = select_pages_to_refresh(
+        &pages,
+        now,
+        &RefreshSettings::default(),
+        &[FetchRequestedUpdate::default()],
+        false,
+    )
+    .into_iter()
+    .map(|page_input| page_input.page_key.provider())
+    .collect();
+    selected_providers.sort_unstable();
+
+    // AniDB has a page fetcher too, but its daily budget leaves it to its own fetcher.
+    let mut expected_providers: Vec<Provider> = Provider::ALL
+        .into_iter()
+        .filter(|&provider| {
+            has_page_fetcher(provider, EntityType::Anime) && provider != Provider::AniDb
+        })
+        .collect();
+    expected_providers.sort_unstable();
+    assert_eq!(selected_providers, expected_providers);
+}
+
 #[tokio::test]
 async fn refresh_page_transient_error_returns_retryable_failure() {
     let fake = FakePorts::default();
@@ -1543,6 +1586,33 @@ async fn noop_ports_reject_all_operations() {
         ports
             .starter()
             .count_open_bulk_runs(RefreshTrigger::Sweep, CountedRuns::Refreshes)
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn noop_ports_reject_episode_tracking_operations() {
+    let ports = UpdateServicePorts::noop();
+    let entity_id = Uuid::now_v7();
+    assert!(
+        ports
+            .catalogue()
+            .list_upcoming_episodes(7, 3)
+            .await
+            .is_err()
+    );
+    assert!(
+        ports
+            .catalogue()
+            .get_episode_airing(entity_id, 1)
+            .await
+            .is_err()
+    );
+    assert!(
+        ports
+            .catalogue()
+            .mark_episode_aired(entity_id)
             .await
             .is_err()
     );
@@ -2867,8 +2937,9 @@ async fn refresh_episode_workflow_handles_fetch_requested_signal() -> anyhow::Re
                         },
                     ),
                     RefreshEpisodeWorkflow::fetch_requested,
+                    // A request that names no provider fetches the episode's own pages.
                     FetchRequestedUpdate {
-                        providers: vec![Provider::Mal],
+                        providers: Vec::new(),
                         max_age: Duration::ZERO,
                         priority: NonZeroU32::new(1),
                     },
@@ -4730,7 +4801,6 @@ fn start_entity_workflows_input_target_count_sums_every_dispatch_kind() {
         }],
         episode_tracking_starts: vec![TrackEpisodeInput {
             anime_id: Uuid::now_v7(),
-            episode_id: None,
             episode_number: 1,
             expected_air_at: SystemTime::UNIX_EPOCH,
         }],
@@ -5130,6 +5200,178 @@ async fn sweep_catalogue_workflow_pages_every_entity_type_and_continues_as_new()
     );
     ensure!(state.counted_triggers == vec![RefreshTrigger::Sweep; 4]);
     Ok(())
+}
+
+async fn set_current_build(client: &Client, build_id: &str) -> anyhow::Result<()> {
+    let deadline = tokio::time::Instant::now() + TEST_WAIT;
+    loop {
+        let request = SetWorkerDeploymentCurrentVersionRequest {
+            namespace: client.namespace(),
+            deployment_name: build_deployment(build_id).deployment_name,
+            build_id: build_id.to_owned(),
+            ..SetWorkerDeploymentCurrentVersionRequest::default()
+        };
+        let set_outcome = client
+            .connection()
+            .workflow_service()
+            .set_worker_deployment_current_version(Request::new(request))
+            .await;
+        match set_outcome {
+            Ok(_) => return Ok(()),
+            Err(status) if tokio::time::Instant::now() >= deadline => return Err(status.into()),
+            Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+        }
+    }
+}
+
+/// Runs `checks` while two builds of every workflow queue poll, with the first one current.
+async fn run_with_two_builds<F, Fut>(fake: &FakePorts, checks: F) -> anyhow::Result<()>
+where
+    F: FnOnce(Client) -> Fut,
+    Fut: Future<Output = anyhow::Result<()>>,
+{
+    let environment = start_local_environment_with_dynamic_config(None, &[]).await?;
+    let client = environment.client().clone();
+    let runtime = Runtime::from_current_tokio(RuntimeOptions::default())?;
+    let mut workers = Vec::new();
+    for build_id in [FIRST_BUILD, SECOND_BUILD] {
+        let config = UpdateServiceWorkerConfig {
+            deployment_version: build_deployment(build_id),
+            versioning_behavior: Some(VersioningBehavior::Pinned),
+            graceful_shutdown_period: Some(Duration::from_secs(2)),
+            ports: UpdateServicePorts::new(fake.clone(), fake.clone()),
+            refresh_settings: fast_refresh_settings(1),
+            bulk_refresh_settings: BulkRefreshSettings::default(),
+            episode_tracking_settings: EpisodeTrackingSettings::default(),
+            anidb_daily_budget: DEFAULT_ANIDB_DAILY_BUDGET,
+        };
+        for queue_spec in [
+            WorkerQueueSpec::UpdateService,
+            WorkerQueueSpec::EpisodeTracking,
+        ] {
+            workers.push(Worker::new(
+                &runtime,
+                client.clone(),
+                build_update_service_worker_options(queue_spec, &config)?,
+            )?);
+        }
+    }
+
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let worker_runs = workers.into_iter().map(|worker| {
+        let mut stop = stop_rx.clone();
+        async move {
+            worker
+                .run_until(async move {
+                    let _ = stop.wait_for(|stopping| *stopping).await;
+                })
+                .await
+        }
+    });
+    let stopped_checks = async {
+        let check_outcome = tokio::time::timeout(TEST_WAIT * 2, async {
+            set_current_build(&client, FIRST_BUILD).await?;
+            checks(client.clone()).await
+        })
+        .await;
+        stop_tx.send_replace(true);
+        check_outcome?
+    };
+    let (check_outcome, worker_results) = tokio::join!(stopped_checks, join_all(worker_runs));
+    for worker_result in worker_results {
+        worker_result?;
+    }
+    check_outcome?;
+    environment.shutdown().await?;
+    Ok(())
+}
+
+const FIRST_BUILD: &str = "build-v1";
+const SECOND_BUILD: &str = "build-v2";
+
+/// Reads the build that ran the last workflow task of `workflow_id`'s latest run.
+async fn read_last_build<W: temporalio_common::HasWorkflowDefinition>(
+    client: &Client,
+    workflow_id: &str,
+) -> anyhow::Result<Option<String>> {
+    let description = client
+        .get_workflow_handle::<W>(workflow_id)
+        .describe(WorkflowDescribeOptions::default())
+        .await?;
+    Ok(description
+        .raw_description
+        .workflow_execution_info
+        .and_then(|execution| execution.versioning_info)
+        .and_then(|versioning| versioning.deployment_version)
+        .map(|version| version.build_id))
+}
+
+#[tokio::test]
+async fn sweep_catalogue_workflow_deploy_during_sweep_continues_on_new_build() -> anyhow::Result<()>
+{
+    let fake = FakePorts::default();
+    // Long enough for the deploy to land while the sweep's first run lists its page.
+    fake.state.lock().expect("lock").list_delay = Duration::from_secs(3);
+
+    let shared_fake = fake.clone();
+    run_with_two_builds(&fake, |client| async move {
+        let fake = shared_fake;
+        let workflow_id = "sweep-deploy-test";
+        let handle = client
+            .start_workflow(
+                SweepCatalogueWorkflow::run,
+                SweepCatalogueInput::default(),
+                WorkflowStartOptions::new(UPDATE_SERVICE_TASK_QUEUE, workflow_id).build(),
+            )
+            .await?;
+        while fake.state.lock().expect("lock").due_requests.is_empty() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        set_current_build(&client, SECOND_BUILD).await?;
+        handle
+            .get_result(WorkflowGetResultOptions::default())
+            .await?;
+        let last_build = read_last_build::<SweepCatalogueWorkflow>(&client, workflow_id).await?;
+        ensure!(last_build.as_deref() == Some(SECOND_BUILD));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn track_episode_workflow_deploy_while_tracker_sleeps_wakes_on_new_build()
+-> anyhow::Result<()> {
+    let fake = FakePorts::default();
+
+    run_with_two_builds(&fake, |client| async move {
+        let workflow_id = "track-episode-deploy-test";
+        let handle = client
+            .start_workflow(
+                TrackEpisodeWorkflow::run,
+                TrackEpisodeInput {
+                    anime_id: Uuid::now_v7(),
+                    episode_number: 1,
+                    expected_air_at: SystemTime::now() + Duration::from_secs(6),
+                },
+                WorkflowStartOptions::new(EPISODE_TRACKING_TASK_QUEUE, workflow_id).build(),
+            )
+            .await?;
+        while read_last_build::<TrackEpisodeWorkflow>(&client, workflow_id)
+            .await?
+            .as_deref()
+            != Some(FIRST_BUILD)
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        set_current_build(&client, SECOND_BUILD).await?;
+        handle
+            .get_result(WorkflowGetResultOptions::default())
+            .await?;
+        let last_build = read_last_build::<TrackEpisodeWorkflow>(&client, workflow_id).await?;
+        ensure!(last_build.as_deref() == Some(SECOND_BUILD));
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test]

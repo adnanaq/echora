@@ -308,10 +308,11 @@ groups:
             Check postgres_service, enrichment_service, and provider availability.
 
       # TrackEpisodeWorkflow ends as a failed workflow when an episode is still missing after
-      # EPISODE_DAILY_RETRIES. Temporal Core creates the counter series on the first failure
-      # rather than pre-initializing it to 0, so the `unless ... offset 5m` branch catches the
-      # first 0 -> 1 failure on a newly created series as well as subsequent increments.
-      - alert: EpisodeTrackingExhaustedRetries
+      # EPISODE_DAILY_RETRIES, or when a service it calls stays down for 12 hours. Temporal Core
+      # creates the counter series on the first failure rather than pre-initializing it to 0, so the
+      # `unless ... offset 5m` branch catches the first 0 -> 1 failure on a newly created series as
+      # well as subsequent increments.
+      - alert: EpisodeTrackingFailed
         expr: |
           increase(temporal_workflow_failed_total{task_queue="episode-tracking", workflow_type="TrackEpisodeWorkflow"}[5m]) > 0
           or (
@@ -322,7 +323,8 @@ groups:
           severity: warning
           service: update-service
         annotations:
-          summary: "Episode airing tracker exhausted daily retries"
+          summary: "Episode airing tracker failed"
           description: >
-            TrackEpisodeWorkflow failed after exhausting retries on episode-tracking ({{ $value | humanize }}).
+            TrackEpisodeWorkflow failed on episode-tracking ({{ $value | humanize }}). The episode was
+            not confirmed after every daily retry, or a service the tracker calls stayed down.
             Inspect the failed execution in Temporal UI for the affected anime and episode number.

@@ -20,12 +20,12 @@
 use std::time::Duration;
 
 use temporalio_common::RetryPolicy;
-use temporalio_sdk::{ActivityOptions, ContinueAsNewOptions, WorkflowContext, WorkflowResult};
+use temporalio_sdk::{ActivityOptions, WorkflowContext, WorkflowResult};
 
 use crate::UPDATE_SERVICE_TASK_QUEUE;
 use crate::activities::UpdateServiceActivities;
 use crate::refresh_types::RefreshTrigger;
-use crate::refresh_workflow::build_priority;
+use crate::refresh_workflow::{build_continue_on_current_build_options, build_priority};
 use crate::seed_load_types::{
     ApplySeedLoadItemsInput, LoadSeedReleaseInput, LoadSeedReleaseOutcome, PlanSeedLoadInput,
     SEED_LOAD_BATCH_SIZE, SeedLoadPlan, SeedLoadStep,
@@ -249,7 +249,7 @@ fn continue_seed_load_as_new(
     ctx: &WorkflowContext<LoadSeedReleaseWorkflow>,
     next_input: LoadSeedReleaseInput,
 ) -> WorkflowResult<LoadSeedReleaseOutcome> {
-    match ctx.continue_as_new(next_input, ContinueAsNewOptions::default()) {
+    match ctx.continue_as_new(next_input, build_continue_on_current_build_options()) {
         Ok(never) => match never {},
         Err(termination) => Err(termination),
     }

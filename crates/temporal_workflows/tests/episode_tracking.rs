@@ -15,13 +15,16 @@
 )]
 
 use std::collections::{HashMap, VecDeque};
+use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::ensure;
 use echora_domain::{EntityType, MAX_WINDOW_DAYS, PageKey};
 use futures::future::{BoxFuture, LocalBoxFuture};
-use temporal_workflows::testing::{TimeSkippingEnvironment, start_time_skipping_environment};
+use temporal_workflows::testing::{
+    TimeSkippingEnvironment, start_local_environment, start_time_skipping_environment,
+};
 use temporal_workflows::{
     AiringDecision, BulkRefreshSettings, CatalogueDataPort, CountedRuns,
     DEFAULT_ANIDB_DAILY_BUDGET, DueEntitiesRequest, DueEntity, EPISODE_TRACKING_TASK_QUEUE,
@@ -33,8 +36,12 @@ use temporal_workflows::{
     build_track_episode_workflow_id, build_update_service_worker_options, resolve_airing_decision,
 };
 use temporalio_client::{
-    Client, WorkflowGetResultOptions, WorkflowIdConflictPolicy, WorkflowStartOptions,
+    Client, UntypedWorkflow, WorkflowCancelOptions, WorkflowFetchHistoryOptions,
+    WorkflowGetResultOptions, WorkflowHistory, WorkflowIdConflictPolicy, WorkflowStartOptions,
+    WorkflowTerminateOptions,
 };
+use temporalio_common::data_converters::RawValue;
+use temporalio_common::protos::temporal::api::history::v1::history_event::Attributes;
 use temporalio_common::telemetry::TelemetryOptions;
 use temporalio_common::telemetry::metrics::{
     CoreMeter, Counter, CounterBase, Gauge, GaugeF64, Histogram, HistogramDuration, HistogramF64,
@@ -44,6 +51,7 @@ use temporalio_common::telemetry::metrics::{
 use temporalio_common::worker::{VersioningBehavior, WorkerDeploymentVersion};
 use temporalio_sdk::Worker;
 use temporalio_sdk::runtime::{Runtime, RuntimeOptions};
+use temporalio_sdk::workflow_replayer::{WorkflowReplayer, WorkflowReplayerOptions};
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -60,7 +68,7 @@ fn resolve_airing_decision_enforces_exact_decision_order() {
     let now = base_time();
     let ep_id = Uuid::now_v7();
 
-    // C-02: already notified wins over everything.
+    // Already notified wins over everything.
     let notified = EpisodeAiring {
         episode_id: Some(ep_id),
         aired_at: Some(now - HOUR),
@@ -76,7 +84,7 @@ fn resolve_airing_decision_enforces_exact_decision_order() {
         AiringDecision::AlreadyNotified
     );
 
-    // C-01 & C-05: aired (aired_at <= checked_at && work_refreshed_at > aired_at) beats hiatus.
+    // Aired (aired_at <= checked_at && work_refreshed_at > aired_at) beats hiatus.
     let aired_during_old_hiatus = EpisodeAiring {
         episode_id: Some(ep_id),
         aired_at: Some(now - HOUR),
@@ -95,7 +103,7 @@ fn resolve_airing_decision_enforces_exact_decision_order() {
         }
     );
 
-    // C-13: work_refreshed_at <= aired_at or None is NOT aired -> falls through to Missing.
+    // work_refreshed_at <= aired_at or None is NOT aired -> falls through to Missing.
     for stale_refreshed_at in [None, Some(now - HOUR), Some(now - HOUR * 2)] {
         let stale = EpisodeAiring {
             episode_id: Some(ep_id),
@@ -113,7 +121,7 @@ fn resolve_airing_decision_enforces_exact_decision_order() {
         );
     }
 
-    // C-14: clock skew (aired_at > checked_at) is NOT aired yet -> MovedWithinWindow.
+    // Clock skew (aired_at > checked_at) is NOT aired yet -> MovedWithinWindow.
     let ahead_of_db_clock = EpisodeAiring {
         episode_id: Some(ep_id),
         aired_at: Some(now + Duration::from_secs(30)),
@@ -129,7 +137,7 @@ fn resolve_airing_decision_enforces_exact_decision_order() {
         AiringDecision::MovedWithinWindow(now + Duration::from_secs(30))
     );
 
-    // C-03 & C-06: moved within window beats hiatus.
+    // Moved within window beats hiatus.
     let moved_in_window = EpisodeAiring {
         episode_id: Some(ep_id),
         aired_at: None,
@@ -145,7 +153,7 @@ fn resolve_airing_decision_enforces_exact_decision_order() {
         AiringDecision::MovedWithinWindow(now + DAY * 3)
     );
 
-    // W-05: moved beyond window (8 days > 7d window) beats hiatus.
+    // Moved beyond window (8 days > 7d window) beats hiatus.
     let moved_beyond = EpisodeAiring {
         expected_air_at: Some(now + DAY * 8),
         ..moved_in_window
@@ -155,7 +163,7 @@ fn resolve_airing_decision_enforces_exact_decision_order() {
         AiringDecision::MovedBeyondWindow(now + DAY * 8)
     );
 
-    // C-04: on hiatus with no later time.
+    // On hiatus with no later time.
     let hiatus = EpisodeAiring {
         episode_id: Some(ep_id),
         aired_at: None,
@@ -171,7 +179,7 @@ fn resolve_airing_decision_enforces_exact_decision_order() {
         AiringDecision::OnHiatus
     );
 
-    // C-11: expected_air_at unset and broadcast has not advanced -> NoAirTime.
+    // expected_air_at unset and broadcast has not advanced -> NoAirTime.
     let no_time = EpisodeAiring {
         episode_id: None,
         aired_at: None,
@@ -187,7 +195,7 @@ fn resolve_airing_decision_enforces_exact_decision_order() {
         AiringDecision::NoAirTime
     );
 
-    // C-12: expected_air_at unset but broadcast advanced -> Missing (retry, do not exit!).
+    // expected_air_at unset but broadcast advanced -> Missing (retry, do not exit!).
     let rolled_over = EpisodeAiring {
         has_broadcast_advanced: true,
         ..no_time
@@ -248,6 +256,21 @@ fn episode_tracking_settings_validates_bounds_and_serde() {
             .is_err()
     );
 
+    let window_error = EpisodeTrackingSettings::new()
+        .try_with_window_days(0)
+        .expect_err("a window of 0 days is refused");
+    assert_eq!(
+        window_error.get_setting_name(),
+        "EPISODE_TRACKING_WINDOW_DAYS"
+    );
+    assert!(format!("{window_error:?}").contains("got 0"));
+    assert_ne!(
+        window_error,
+        EpisodeTrackingSettings::new()
+            .try_with_retry_wait_hours(0)
+            .expect_err("a wait of 0 hours is refused")
+    );
+
     let unknown_field_json = r#"{"window_days":7,"retry_days":3,"follow_up_days":[1],"daily_retries":3,"retry_wait_hours":2,"extra":true}"#;
     assert!(serde_json::from_str::<EpisodeTrackingSettings>(unknown_field_json).is_err());
 }
@@ -278,6 +301,13 @@ fn episode_tracking_worker_options_apply_auto_upgrade_when_versioned() {
         update_opts.deployment_options.default_versioning_behavior,
         Some(VersioningBehavior::Pinned)
     );
+    // The tracking workflows are registered only on their own queue.
+    let tracking_workflows = format!("{:?}", tracking_opts.workflows());
+    let update_workflows = format!("{:?}", update_opts.workflows());
+    for workflow_type in ["TrackEpisodesWorkflow", "TrackEpisodeWorkflow"] {
+        assert!(tracking_workflows.contains(workflow_type));
+        assert!(!update_workflows.contains(workflow_type));
+    }
     assert_eq!(tracking_opts.task_queue, EPISODE_TRACKING_TASK_QUEUE);
     assert!(tracking_opts.deployment_options.use_worker_versioning);
     assert_eq!(
@@ -305,13 +335,34 @@ fn episode_tracking_worker_options_apply_auto_upgrade_when_versioned() {
     );
 }
 
+/// Builds an unconfirmed, not notified episode whose own air time is `aired_at`.
+fn build_airing(
+    episode_id: Uuid,
+    aired_at: SystemTime,
+    checked_at: SystemTime,
+    work_refreshed_at: SystemTime,
+) -> EpisodeAiring {
+    EpisodeAiring {
+        episode_id: Some(episode_id),
+        aired_at: Some(aired_at),
+        expected_air_at: Some(aired_at),
+        has_aired_notification: false,
+        is_on_hiatus: false,
+        work_refreshed_at: Some(work_refreshed_at),
+        has_broadcast_advanced: false,
+        checked_at,
+    }
+}
+
 #[derive(Default)]
 struct FakeTrackingState {
     upcoming_episodes: Vec<UpcomingEpisode>,
     list_upcoming_calls: Vec<(u16, u16)>,
     airing_responses: VecDeque<Option<EpisodeAiring>>,
     airing_queries: Vec<(Uuid, u32)>,
+    failing_airing_reads: usize,
     marked_episode_ids: Vec<Uuid>,
+    refused_marks: usize,
     dispatched_batches: Vec<StartEntityWorkflowsInput>,
 }
 
@@ -405,6 +456,10 @@ impl CatalogueDataPort for FakeTrackingPorts {
     ) -> BoxFuture<'_, Result<Option<EpisodeAiring>, PortError>> {
         let mut guard = self.state.lock().expect("lock");
         guard.airing_queries.push((anime_id, episode_number));
+        if guard.failing_airing_reads > 0 {
+            guard.failing_airing_reads -= 1;
+            return Box::pin(async { Err(PortError::retryable("PostgreSQL Service is down")) });
+        }
         let response = guard
             .airing_responses
             .pop_front()
@@ -414,6 +469,10 @@ impl CatalogueDataPort for FakeTrackingPorts {
 
     fn mark_episode_aired(&self, episode_id: Uuid) -> BoxFuture<'_, Result<bool, PortError>> {
         let mut guard = self.state.lock().expect("lock");
+        if guard.refused_marks > 0 {
+            guard.refused_marks -= 1;
+            return Box::pin(async { Ok(false) });
+        }
         guard.marked_episode_ids.push(episode_id);
         Box::pin(async { Ok(true) })
     }
@@ -694,20 +753,17 @@ async fn track_episodes_workflow_lists_and_starts_trackers_returning_only_count(
         let outcome: TrackEpisodesOutcome = handle
             .get_result(WorkflowGetResultOptions::default())
             .await?;
+        // The run returns only a count, so no episode enters its history.
         ensure!(outcome.trackers_started == 2);
         ensure!(fake.snapshot_list_calls() == vec![(10, 4)]);
         let dispatches = fake.snapshot_dispatches();
         ensure!(dispatches.len() == 1);
         ensure!(dispatches[0].trigger == RefreshTrigger::Episode);
         ensure!(dispatches[0].episode_tracking_starts.len() == 2);
-        ensure!(dispatches[0].episode_tracking_starts[0].episode_id == Some(ep_a));
-        ensure!(
-            dispatches[0].episode_tracking_starts[1]
-                .episode_id
-                .is_none()
-        );
+        ensure!(dispatches[0].episode_tracking_starts[0].anime_id == anime_a);
+        ensure!(dispatches[0].episode_tracking_starts[1].episode_number == 12);
 
-        // L-13: empty list dispatches nothing and returns 0.
+        // Empty list dispatches nothing and returns 0.
         fake.state.lock().expect("lock").upcoming_episodes.clear();
         let empty_handle = client
             .start_workflow(
@@ -741,6 +797,15 @@ async fn track_episode_workflow_sleeps_confirms_notifies_and_runs_follow_ups() -
             let expected_air_at = now + DAY * 3;
             {
                 let mut guard = fake.state.lock().expect("lock");
+                // The two daily reads before the air time change nothing.
+                for day in 1..3 {
+                    guard.airing_responses.push_back(Some(build_airing(
+                        episode_id,
+                        expected_air_at,
+                        now + DAY * day,
+                        now,
+                    )));
+                }
                 // Wake-up check: episode not yet refreshed post-air.
                 guard.airing_responses.push_back(Some(EpisodeAiring {
                     episode_id: Some(episode_id),
@@ -752,7 +817,7 @@ async fn track_episode_workflow_sleeps_confirms_notifies_and_runs_follow_ups() -
                     has_broadcast_advanced: false,
                     checked_at: expected_air_at,
                 }));
-                // Post-wait check (T + 2h): confirmed aired even with an old hiatus (C-05).
+                // Post-wait check (T + 2h): confirmed aired even with an old hiatus.
                 guard.airing_responses.push_back(Some(EpisodeAiring {
                     episode_id: Some(episode_id),
                     aired_at: Some(expected_air_at),
@@ -770,7 +835,6 @@ async fn track_episode_workflow_sleeps_confirms_notifies_and_runs_follow_ups() -
                     TrackEpisodeWorkflow::run,
                     TrackEpisodeInput {
                         anime_id,
-                        episode_id: Some(episode_id),
                         episode_number: 5,
                         expected_air_at,
                     },
@@ -785,7 +849,8 @@ async fn track_episode_workflow_sleeps_confirms_notifies_and_runs_follow_ups() -
             ensure!(outcome == TrackEpisodeOutcome::Aired);
             ensure!(fake.snapshot_marked() == vec![episode_id]);
 
-            // 1 initial work+episode fetch + 3 episode-only follow-ups (+1d, +3d, +7d).
+            // The follow-ups run although the record shows a hiatus. Only this work and
+            // this episode are asked. 1 initial fetch + 3 follow-ups (+1d, +3d, +7d).
             let dispatches = fake.snapshot_dispatches();
             ensure!(dispatches.len() == 4);
             ensure!(dispatches[0].fetch_requests.len() == 2);
@@ -795,6 +860,13 @@ async fn track_episode_workflow_sleeps_confirms_notifies_and_runs_follow_ups() -
             );
             ensure!(dispatches[0].fetch_requests[0].fetch.max_age == Duration::ZERO);
             ensure!(dispatches[0].fetch_requests[0].fetch.providers.is_empty());
+            // Every request names priority 2, so it also raises a refresh already running.
+            ensure!(
+                dispatches
+                    .iter()
+                    .flat_map(|dispatch| &dispatch.fetch_requests)
+                    .all(|request| request.fetch.priority == NonZeroU32::new(2))
+            );
             ensure!(
                 dispatches[0].fetch_requests[1].target
                     == RefreshTarget::new(EntityType::Episode, episode_id)
@@ -824,7 +896,7 @@ async fn track_episode_workflow_past_air_time_skips_past_follow_ups() -> anyhow:
         fake.clone(),
         EpisodeTrackingSettings::default(),
         |client, now| async move {
-            // Expected 2 days ago (L-03, W-02, F-03): +1d follow-up is in the past and skipped.
+            // Expected 2 days ago: +1d follow-up is in the past and skipped.
             let past_air = now - DAY * 2;
             {
                 let mut guard = fake.state.lock().expect("lock");
@@ -854,7 +926,6 @@ async fn track_episode_workflow_past_air_time_skips_past_follow_ups() -> anyhow:
                     TrackEpisodeWorkflow::run,
                     TrackEpisodeInput {
                         anime_id,
-                        episode_id: Some(episode_id),
                         episode_number: 8,
                         expected_air_at: past_air,
                     },
@@ -890,7 +961,7 @@ async fn track_episode_workflow_handles_wake_move_within_and_beyond_window() -> 
         let moved_air = initial_air + DAY * 2;
         {
             let mut guard = fake.state.lock().expect("lock");
-            // W-03: wake-up check sees moved time within window -> sleeps again with no fetch.
+            // Wake-up check sees moved time within window -> sleeps again with no fetch.
             guard.airing_responses.push_back(Some(EpisodeAiring {
                 episode_id: Some(ep_within),
                 aired_at: Some(moved_air),
@@ -901,6 +972,13 @@ async fn track_episode_workflow_handles_wake_move_within_and_beyond_window() -> 
                 has_broadcast_advanced: false,
                 checked_at: initial_air,
             }));
+            // One daily read on the way to the moved time.
+            guard.airing_responses.push_back(Some(build_airing(
+                ep_within,
+                moved_air,
+                initial_air + DAY,
+                now,
+            )));
             // Second wake at moved_air: ready to fetch.
             guard.airing_responses.push_back(Some(EpisodeAiring {
                 episode_id: Some(ep_within),
@@ -929,7 +1007,6 @@ async fn track_episode_workflow_handles_wake_move_within_and_beyond_window() -> 
                 TrackEpisodeWorkflow::run,
                 TrackEpisodeInput {
                     anime_id: anime_within,
-                    episode_id: Some(ep_within),
                     episode_number: 2,
                     expected_air_at: initial_air,
                 },
@@ -947,7 +1024,7 @@ async fn track_episode_workflow_handles_wake_move_within_and_beyond_window() -> 
         // Only 1 fetch dispatch (no wasted fetch at initial_air!).
         ensure!(fake.snapshot_dispatches().len() == 1);
 
-        // W-05: moved 30 days out on wake -> ends quietly with zero fetches.
+        // Moved 30 days out on wake -> ends quietly with zero fetches.
         let dispatches_before = fake.snapshot_dispatches().len();
         fake.state
             .lock()
@@ -968,7 +1045,6 @@ async fn track_episode_workflow_handles_wake_move_within_and_beyond_window() -> 
                 TrackEpisodeWorkflow::run,
                 TrackEpisodeInput {
                     anime_id: anime_beyond,
-                    episode_id: None,
                     episode_number: 3,
                     expected_air_at: initial_air,
                 },
@@ -1000,7 +1076,7 @@ async fn track_episode_workflow_sibling_optimization_and_dynamic_episode_id_disc
     let settings = EpisodeTrackingSettings::new().try_with_follow_up_days(vec![])?;
 
     with_tracking_workers(fake.clone(), settings, |client, now| async move {
-        // A-09: sibling already refreshed work after expected_air_at -> round 0 skips work fetch,
+        // Sibling already refreshed work after expected_air_at -> round 0 skips work fetch,
         // retry round 1 fetches BOTH work and episode.
         let air_time = now - Duration::from_secs(60);
         {
@@ -1043,7 +1119,6 @@ async fn track_episode_workflow_sibling_optimization_and_dynamic_episode_id_disc
                 TrackEpisodeWorkflow::run,
                 TrackEpisodeInput {
                     anime_id: anime_sibling,
-                    episode_id: Some(ep_sibling),
                     episode_number: 4,
                     expected_air_at: air_time,
                 },
@@ -1068,10 +1143,10 @@ async fn track_episode_workflow_sibling_optimization_and_dynamic_episode_id_disc
             sibling_dispatches[0].fetch_requests[0].target
                 == RefreshTarget::new(EntityType::Episode, ep_sibling)
         );
-        // Round 1 retry: both work and episode.
+        // The retry asks both the work and the episode again.
         ensure!(sibling_dispatches[1].fetch_requests.len() == 2);
 
-        // A-07 & C-12: starts with episode_id: None -> round 0 asks work only; after round 0,
+        // Starts with episode_id: None -> round 0 asks work only; after round 0,
         // broadcast rolled forward (has_broadcast_advanced=true, expected_air_at=None) AND
         // episode row now exists -> round 1 asks both work and newly created episode_id!
         let offset = fake.snapshot_dispatches().len();
@@ -1113,7 +1188,6 @@ async fn track_episode_workflow_sibling_optimization_and_dynamic_episode_id_disc
                 TrackEpisodeWorkflow::run,
                 TrackEpisodeInput {
                     anime_id: anime_new_ep,
-                    episode_id: None,
                     episode_number: 1120,
                     expected_air_at: air_time,
                 },
@@ -1152,7 +1226,7 @@ async fn track_episode_workflow_sibling_optimization_and_dynamic_episode_id_disc
 async fn track_episode_workflow_quiet_exits_and_exhausted_retries_failure() -> anyhow::Result<()> {
     let fake = FakeTrackingPorts::default();
     let settings = EpisodeTrackingSettings::new()
-        .try_with_daily_retries(2)?
+        .with_daily_retries(2)
         .try_with_follow_up_days(vec![])?;
     let meter = Arc::new(RecordingCoreMeter::default());
 
@@ -1163,7 +1237,7 @@ async fn track_episode_workflow_quiet_exits_and_exhausted_retries_failure() -> a
         |client, now| async move {
             let past = now - Duration::from_secs(30);
 
-            // C-10: anime missing on wake -> AnimeNotFound cleanly.
+            // Anime missing on wake -> AnimeNotFound cleanly.
             let anime_gone = Uuid::now_v7();
             fake.state
                 .lock()
@@ -1175,7 +1249,6 @@ async fn track_episode_workflow_quiet_exits_and_exhausted_retries_failure() -> a
                     TrackEpisodeWorkflow::run,
                     TrackEpisodeInput {
                         anime_id: anime_gone,
-                        episode_id: None,
                         episode_number: 1,
                         expected_air_at: past,
                     },
@@ -1190,7 +1263,7 @@ async fn track_episode_workflow_quiet_exits_and_exhausted_retries_failure() -> a
                 .await?;
             ensure!(gone_res == TrackEpisodeOutcome::AnimeNotFound);
 
-            // C-04 / H-01: work enters hiatus after air-time refresh -> OnHiatus cleanly.
+            // Work enters hiatus after air-time refresh -> OnHiatus cleanly.
             let anime_hiatus = Uuid::now_v7();
             {
                 let mut guard = fake.state.lock().expect("lock");
@@ -1220,7 +1293,6 @@ async fn track_episode_workflow_quiet_exits_and_exhausted_retries_failure() -> a
                     TrackEpisodeWorkflow::run,
                     TrackEpisodeInput {
                         anime_id: anime_hiatus,
-                        episode_id: None,
                         episode_number: 6,
                         expected_air_at: past,
                     },
@@ -1235,7 +1307,7 @@ async fn track_episode_workflow_quiet_exits_and_exhausted_retries_failure() -> a
                 .await?;
             ensure!(hiatus_res == TrackEpisodeOutcome::OnHiatus);
 
-            // C-11: cleared expected_air_at without broadcast advance -> NoAirTime cleanly.
+            // Cleared expected_air_at without broadcast advance -> NoAirTime cleanly.
             let anime_no_time = Uuid::now_v7();
             {
                 let mut guard = fake.state.lock().expect("lock");
@@ -1265,7 +1337,6 @@ async fn track_episode_workflow_quiet_exits_and_exhausted_retries_failure() -> a
                     TrackEpisodeWorkflow::run,
                     TrackEpisodeInput {
                         anime_id: anime_no_time,
-                        episode_id: None,
                         episode_number: 7,
                         expected_air_at: past,
                     },
@@ -1280,13 +1351,13 @@ async fn track_episode_workflow_quiet_exits_and_exhausted_retries_failure() -> a
                 .await?;
             ensure!(no_time_res == TrackEpisodeOutcome::NoAirTime);
 
-            // C-08, C-13, X-01: stays AiringUnconfirmed across initial + 2 daily retries (3 fetch rounds) -> fails!
+            // Stays AiringUnconfirmed across initial + 2 daily retries (3 fetch rounds) -> fails!
             let anime_missing = Uuid::now_v7();
             let ep_missing = Uuid::now_v7();
             let dispatches_before = fake.snapshot_dispatches().len();
             {
                 let mut guard = fake.state.lock().expect("lock");
-                // 1 wake-up check + 3 post-wait checks (initial + 2 retries), all with stale refresh (C-13).
+                // 1 wake-up check + 3 post-wait checks (initial + 2 retries), all with stale refresh.
                 for step in 0..4 {
                     guard.airing_responses.push_back(Some(EpisodeAiring {
                         episode_id: Some(ep_missing),
@@ -1305,7 +1376,6 @@ async fn track_episode_workflow_quiet_exits_and_exhausted_retries_failure() -> a
                     TrackEpisodeWorkflow::run,
                     TrackEpisodeInput {
                         anime_id: anime_missing,
-                        episode_id: Some(ep_missing),
                         episode_number: 9,
                         expected_air_at: past,
                     },
@@ -1318,7 +1388,7 @@ async fn track_episode_workflow_quiet_exits_and_exhausted_retries_failure() -> a
                 .await?
                 .get_result(WorkflowGetResultOptions::default())
                 .await
-                .expect_err("exhausted retries must fail TrackEpisodeWorkflow for X-01 alert");
+                .expect_err("exhausted retries must fail TrackEpisodeWorkflow for the alert");
             let err_text = format!("{missing_err:?}");
             ensure!(
                 err_text.contains(&anime_missing.to_string())
@@ -1334,7 +1404,7 @@ async fn track_episode_workflow_quiet_exits_and_exhausted_retries_failure() -> a
 
     // Check CoreMeter counters after worker shutdown so the last workflow completion/failure
     // response has finished recording its metric on the worker side.
-    // X-01 & X-03: 3 quiet exits complete cleanly and only exhausted retries increment
+    // The 3 quiet exits complete cleanly and only exhausted retries increment
     // temporal_workflow_failed on episode-tracking for TrackEpisodeWorkflow.
     let completed_count = meter.sum_counter(
         "temporal_workflow_completed",
@@ -1356,5 +1426,538 @@ async fn track_episode_workflow_quiet_exits_and_exhausted_retries_failure() -> a
         "exhausted retries must emit temporal_workflow_failed on episode-tracking for TrackEpisodeWorkflow (got {failed_count}, recorded: {:?})",
         meter.records.lock().expect("lock")
     );
+    Ok(())
+}
+
+/// How one scripted tracker run ended, read from its result and its history.
+struct TrackerRun {
+    outcome: TrackEpisodeOutcome,
+    started_timers: Vec<Duration>,
+    has_continued_as_new: bool,
+}
+
+/// Runs one tracker to its end against the responses `fake` already holds.
+async fn run_tracker(client: &Client, expected_air_at: SystemTime) -> anyhow::Result<TrackerRun> {
+    let anime_id = Uuid::now_v7();
+    let handle = client
+        .start_workflow(
+            TrackEpisodeWorkflow::run,
+            TrackEpisodeInput {
+                anime_id,
+                episode_number: 1,
+                expected_air_at,
+            },
+            WorkflowStartOptions::new(
+                EPISODE_TRACKING_TASK_QUEUE,
+                build_track_episode_workflow_id(anime_id, 1),
+            )
+            .build(),
+        )
+        .await?;
+    let outcome = handle
+        .get_result(WorkflowGetResultOptions::default())
+        .await?;
+    let events = handle
+        .fetch_history(WorkflowFetchHistoryOptions::default())
+        .into_events()
+        .await?;
+    let mut started_timers = Vec::new();
+    let mut has_continued_as_new = false;
+    for attributes in events.into_iter().filter_map(|event| event.attributes) {
+        if let Attributes::TimerStartedEventAttributes(timer) = &attributes {
+            let delay = timer.start_to_fire_timeout.unwrap_or_default();
+            started_timers.push(Duration::try_from(delay)?);
+        }
+        has_continued_as_new |= matches!(
+            attributes,
+            Attributes::WorkflowExecutionContinuedAsNewEventAttributes(_)
+        );
+    }
+    Ok(TrackerRun {
+        outcome,
+        started_timers,
+        has_continued_as_new,
+    })
+}
+
+#[tokio::test]
+async fn track_episode_workflow_listed_again_after_failure_starts_new_run() -> anyhow::Result<()> {
+    let anime_id = Uuid::now_v7();
+    let episode_id = Uuid::now_v7();
+    let fake = FakeTrackingPorts::default();
+    let settings = EpisodeTrackingSettings::new()
+        .with_daily_retries(0)
+        .try_with_follow_up_days(vec![])?;
+
+    with_tracking_workers(fake.clone(), settings, |client, now| async move {
+        let air_time = now - HOUR;
+        let start_tracker = || {
+            client.start_workflow(
+                TrackEpisodeWorkflow::run,
+                TrackEpisodeInput {
+                    anime_id,
+                    episode_number: 1,
+                    expected_air_at: air_time,
+                },
+                WorkflowStartOptions::new(
+                    EPISODE_TRACKING_TASK_QUEUE,
+                    build_track_episode_workflow_id(anime_id, 1),
+                )
+                .id_conflict_policy(WorkflowIdConflictPolicy::UseExisting)
+                .build(),
+            )
+        };
+        for checked_at in [now, now + HOUR * 2] {
+            fake.state
+                .lock()
+                .expect("lock")
+                .airing_responses
+                .push_back(Some(build_airing(
+                    episode_id,
+                    air_time,
+                    checked_at,
+                    air_time - HOUR,
+                )));
+        }
+        start_tracker()
+            .await?
+            .get_result(WorkflowGetResultOptions::default())
+            .await
+            .expect_err("the first day's tracker never confirms the episode");
+
+        for (checked_at, work_refreshed_at) in [
+            (now + DAY, air_time - HOUR),
+            (now + DAY + HOUR * 2, now + DAY),
+        ] {
+            fake.state
+                .lock()
+                .expect("lock")
+                .airing_responses
+                .push_back(Some(build_airing(
+                    episode_id,
+                    air_time,
+                    checked_at,
+                    work_refreshed_at,
+                )));
+        }
+        let next_day_outcome = start_tracker()
+            .await?
+            .get_result(WorkflowGetResultOptions::default())
+            .await?;
+        ensure!(next_day_outcome == TrackEpisodeOutcome::Aired);
+        ensure!(fake.snapshot_marked() == [episode_id]);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn track_episode_workflow_moved_earlier_confirms_at_new_time() -> anyhow::Result<()> {
+    let episode_id = Uuid::now_v7();
+    let fake = FakeTrackingPorts::default();
+    let settings = EpisodeTrackingSettings::new().try_with_follow_up_days(vec![])?;
+
+    with_tracking_workers(fake.clone(), settings, |client, now| async move {
+        let moved_air = now + DAY + HOUR;
+        {
+            let mut guard = fake.state.lock().expect("lock");
+            guard.airing_responses.extend([
+                Some(build_airing(episode_id, moved_air, now + DAY, now)),
+                Some(build_airing(episode_id, moved_air, moved_air, now)),
+                Some(build_airing(
+                    episode_id,
+                    moved_air,
+                    moved_air + HOUR * 2,
+                    moved_air + HOUR,
+                )),
+            ]);
+        }
+        let tracker_run = run_tracker(&client, now + DAY * 5).await?;
+        ensure!(tracker_run.outcome == TrackEpisodeOutcome::Aired);
+        ensure!(
+            tracker_run.started_timers == [DAY, HOUR, HOUR * 2],
+            "timers: {:?}",
+            tracker_run.started_timers
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn track_episode_workflow_database_clock_behind_waits_out_difference() -> anyhow::Result<()> {
+    let episode_id = Uuid::now_v7();
+    let fake = FakeTrackingPorts::default();
+    let settings = EpisodeTrackingSettings::new().try_with_follow_up_days(vec![])?;
+    let clock_difference = Duration::from_secs(2);
+
+    with_tracking_workers(fake.clone(), settings, |client, now| async move {
+        let air_time = now - HOUR;
+        {
+            let mut guard = fake.state.lock().expect("lock");
+            guard.airing_responses.extend([
+                Some(build_airing(
+                    episode_id,
+                    air_time,
+                    air_time - clock_difference,
+                    air_time - HOUR,
+                )),
+                Some(build_airing(
+                    episode_id,
+                    air_time,
+                    air_time,
+                    air_time - HOUR,
+                )),
+                Some(build_airing(
+                    episode_id,
+                    air_time,
+                    air_time + HOUR * 2,
+                    air_time + HOUR,
+                )),
+            ]);
+        }
+        let tracker_run = run_tracker(&client, air_time).await?;
+        ensure!(tracker_run.outcome == TrackEpisodeOutcome::Aired);
+        ensure!(tracker_run.started_timers == [clock_difference, HOUR * 2]);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn track_episode_workflow_time_cleared_before_air_time_keeps_waiting() -> anyhow::Result<()> {
+    let episode_id = Uuid::now_v7();
+    let fake = FakeTrackingPorts::default();
+
+    with_tracking_workers(
+        fake.clone(),
+        EpisodeTrackingSettings::default(),
+        |client, now| async move {
+            let air_time = now + DAY * 2;
+            let build_cleared = |checked_at| EpisodeAiring {
+                aired_at: None,
+                expected_air_at: None,
+                ..build_airing(episode_id, air_time, checked_at, now)
+            };
+            {
+                let mut guard = fake.state.lock().expect("lock");
+                guard.airing_responses.extend([
+                    Some(build_cleared(now + DAY)),
+                    Some(build_cleared(air_time)),
+                    Some(build_cleared(air_time + HOUR * 2)),
+                ]);
+            }
+            let tracker_run = run_tracker(&client, air_time).await?;
+            ensure!(tracker_run.outcome == TrackEpisodeOutcome::NoAirTime);
+            ensure!(tracker_run.started_timers.len() == 3);
+            ensure!(fake.snapshot_dispatches().len() == 1);
+            Ok(())
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn track_episode_workflow_many_moves_continue_as_new() -> anyhow::Result<()> {
+    let episode_id = Uuid::now_v7();
+    let fake = FakeTrackingPorts::default();
+    let settings = EpisodeTrackingSettings::new().try_with_follow_up_days(vec![])?;
+
+    with_tracking_workers(fake.clone(), settings, |client, now| async move {
+        let second = Duration::from_secs(1);
+        {
+            let mut guard = fake.state.lock().expect("lock");
+            for _ in 0..1_000 {
+                guard.airing_responses.push_back(Some(build_airing(
+                    episode_id,
+                    now + second,
+                    now,
+                    now,
+                )));
+            }
+            guard.airing_responses.push_back(None);
+        }
+        let tracker_run = run_tracker(&client, now).await?;
+        ensure!(tracker_run.outcome == TrackEpisodeOutcome::AnimeNotFound);
+        ensure!(tracker_run.has_continued_as_new);
+        ensure!(fake.state.lock().expect("lock").airing_responses.is_empty());
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn track_episode_workflow_already_notified_runs_remaining_follow_ups() -> anyhow::Result<()> {
+    let episode_id = Uuid::now_v7();
+    let fake = FakeTrackingPorts::default();
+
+    with_tracking_workers(
+        fake.clone(),
+        EpisodeTrackingSettings::default(),
+        |client, now| async move {
+            let air_time = now - DAY * 2;
+            fake.state
+                .lock()
+                .expect("lock")
+                .airing_responses
+                .push_back(Some(EpisodeAiring {
+                    has_aired_notification: true,
+                    ..build_airing(episode_id, air_time, now, now)
+                }));
+            let tracker_run = run_tracker(&client, air_time).await?;
+            ensure!(tracker_run.outcome == TrackEpisodeOutcome::AlreadyNotified);
+            ensure!(fake.snapshot_marked().is_empty());
+            let dispatches = fake.snapshot_dispatches();
+            ensure!(dispatches.len() == 2);
+            for dispatch in &dispatches {
+                ensure!(dispatch.fetch_requests.len() == 1);
+                ensure!(
+                    dispatch.fetch_requests[0].target
+                        == RefreshTarget::new(EntityType::Episode, episode_id)
+                );
+            }
+            Ok(())
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn track_episode_workflow_refused_notification_checks_again() -> anyhow::Result<()> {
+    let episode_id = Uuid::now_v7();
+    let fake = FakeTrackingPorts::default();
+    let settings = EpisodeTrackingSettings::new().try_with_follow_up_days(vec![])?;
+
+    with_tracking_workers(fake.clone(), settings, |client, now| async move {
+        let air_time = now - HOUR;
+        let moved_air = now + HOUR * 3;
+        {
+            let mut guard = fake.state.lock().expect("lock");
+            guard.refused_marks = 1;
+            guard.airing_responses.extend([
+                Some(build_airing(episode_id, air_time, now, air_time - HOUR)),
+                Some(build_airing(
+                    episode_id,
+                    air_time,
+                    now + HOUR * 2,
+                    now + HOUR,
+                )),
+                Some(build_airing(
+                    episode_id,
+                    moved_air,
+                    now + HOUR * 2,
+                    now + HOUR,
+                )),
+                Some(build_airing(episode_id, moved_air, moved_air, now + HOUR)),
+                Some(build_airing(
+                    episode_id,
+                    moved_air,
+                    moved_air + HOUR * 2,
+                    moved_air + HOUR,
+                )),
+            ]);
+        }
+        let tracker_run = run_tracker(&client, air_time).await?;
+        ensure!(tracker_run.outcome == TrackEpisodeOutcome::Aired);
+        ensure!(tracker_run.started_timers == [HOUR * 2, HOUR, HOUR * 2]);
+        ensure!(fake.snapshot_marked() == [episode_id]);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn track_episode_workflow_record_changed_during_retry_wait_is_followed() -> anyhow::Result<()>
+{
+    let episode_id = Uuid::now_v7();
+    let fake = FakeTrackingPorts::default();
+    let settings = EpisodeTrackingSettings::new().try_with_follow_up_days(vec![])?;
+
+    with_tracking_workers(fake.clone(), settings, |client, now| async move {
+        let air_time = now - HOUR;
+        let after_wait = now + HOUR * 2;
+        let moved_air = after_wait + HOUR;
+        let on_wake = build_airing(episode_id, air_time, now, air_time - HOUR);
+        let notified = EpisodeAiring {
+            has_aired_notification: true,
+            ..build_airing(episode_id, air_time, after_wait, now)
+        };
+        for (checks_after_wait, expected_outcome) in [
+            (vec![Some(notified)], TrackEpisodeOutcome::AlreadyNotified),
+            (vec![None], TrackEpisodeOutcome::AnimeNotFound),
+            (
+                vec![Some(build_airing(
+                    episode_id,
+                    after_wait + DAY * 30,
+                    after_wait,
+                    now,
+                ))],
+                TrackEpisodeOutcome::MovedBeyondWindow,
+            ),
+            (
+                vec![
+                    Some(build_airing(episode_id, moved_air, after_wait, now)),
+                    Some(build_airing(episode_id, moved_air, moved_air, now)),
+                    Some(build_airing(
+                        episode_id,
+                        moved_air,
+                        moved_air + HOUR * 2,
+                        moved_air + HOUR,
+                    )),
+                ],
+                TrackEpisodeOutcome::Aired,
+            ),
+        ] {
+            {
+                let mut guard = fake.state.lock().expect("lock");
+                guard.airing_responses.push_back(Some(on_wake));
+                guard.airing_responses.extend(checks_after_wait);
+            }
+            let tracker_run = run_tracker(&client, air_time).await?;
+            ensure!(tracker_run.outcome == expected_outcome);
+            ensure!(fake.state.lock().expect("lock").airing_responses.is_empty());
+        }
+        ensure!(fake.snapshot_marked() == [episode_id]);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn track_episode_workflow_hours_long_outage_still_notifies() -> anyhow::Result<()> {
+    let episode_id = Uuid::now_v7();
+    let fake = FakeTrackingPorts::default();
+    let settings = EpisodeTrackingSettings::new().try_with_follow_up_days(vec![])?;
+
+    with_tracking_workers(fake.clone(), settings, |client, now| async move {
+        let air_time = now - HOUR;
+        {
+            let mut guard = fake.state.lock().expect("lock");
+            // At one attempt every five minutes, 40 failures outlast three hours.
+            guard.failing_airing_reads = 40;
+            guard.airing_responses.extend([
+                Some(build_airing(episode_id, air_time, now, air_time - HOUR)),
+                Some(build_airing(
+                    episode_id,
+                    air_time,
+                    now + HOUR * 2,
+                    now + HOUR,
+                )),
+            ]);
+        }
+        let tracker_run = run_tracker(&client, air_time).await?;
+        ensure!(tracker_run.outcome == TrackEpisodeOutcome::Aired);
+        ensure!(fake.snapshot_marked() == [episode_id]);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn track_episode_workflow_failing_workflow_task_is_counted_on_tracking_queue()
+-> anyhow::Result<()> {
+    let meter = Arc::new(RecordingCoreMeter::default());
+    let shared_meter = Arc::clone(&meter);
+
+    with_tracking_workers_and_meter(
+        FakeTrackingPorts::default(),
+        EpisodeTrackingSettings::default(),
+        Some(Arc::clone(&meter)),
+        |client, _now| async move {
+            let handle = client
+                .start_workflow(
+                    UntypedWorkflow::new("TrackEpisodeWorkflow"),
+                    RawValue::default(),
+                    WorkflowStartOptions::new(EPISODE_TRACKING_TASK_QUEUE, "x02-bad-input").build(),
+                )
+                .await?;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+            while shared_meter.sum_counter(
+                "temporal_workflow_task_execution_failed",
+                EPISODE_TRACKING_TASK_QUEUE,
+                "TrackEpisodeWorkflow",
+            ) == 0
+            {
+                ensure!(
+                    tokio::time::Instant::now() < deadline,
+                    "no failed workflow task was counted: {:?}",
+                    shared_meter.records.lock().expect("lock")
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            handle
+                .terminate(WorkflowTerminateOptions::default())
+                .await?;
+            Ok(())
+        },
+    )
+    .await
+}
+
+#[tokio::test]
+async fn track_episode_workflow_cancelled_while_waiting_ends_cancelled() -> anyhow::Result<()> {
+    let environment = start_local_environment(None).await?;
+    let client = environment.client().clone();
+    let runtime = Runtime::from_current_tokio(RuntimeOptions::default())?;
+    let config = UpdateServiceWorkerConfig {
+        deployment_version: WorkerDeploymentVersion::builder()
+            .deployment_name("update-service".to_owned())
+            .build_id("episode-tracking-cancel-test".to_owned())
+            .build(),
+        versioning_behavior: None,
+        graceful_shutdown_period: None,
+        ports: UpdateServicePorts::noop(),
+        refresh_settings: RefreshSettings::default(),
+        bulk_refresh_settings: BulkRefreshSettings::default(),
+        episode_tracking_settings: EpisodeTrackingSettings::default(),
+        anidb_daily_budget: DEFAULT_ANIDB_DAILY_BUDGET,
+    };
+    let mut worker = Worker::new(
+        &runtime,
+        client.clone(),
+        build_update_service_worker_options(WorkerQueueSpec::EpisodeTracking, &config)?,
+    )?;
+    let stop_worker = worker.shutdown_handle();
+    let cancel_check = async {
+        let handle = client
+            .start_workflow(
+                TrackEpisodeWorkflow::run,
+                TrackEpisodeInput {
+                    anime_id: Uuid::now_v7(),
+                    episode_number: 1,
+                    expected_air_at: SystemTime::now() + DAY,
+                },
+                WorkflowStartOptions::new(EPISODE_TRACKING_TASK_QUEUE, "cancelled-tracker").build(),
+            )
+            .await?;
+        handle.cancel(WorkflowCancelOptions::default()).await?;
+        let cancel_error = handle
+            .get_result(WorkflowGetResultOptions::default())
+            .await
+            .expect_err("a cancelled tracker has no outcome");
+        ensure!(format!("{cancel_error:?}").contains("Cancelled"));
+        Ok::<(), anyhow::Error>(())
+    };
+    let (worker_outcome, cancel_outcome) = tokio::join!(worker.run(), async {
+        let cancel_outcome = cancel_check.await;
+        stop_worker();
+        cancel_outcome
+    });
+    worker_outcome?;
+    cancel_outcome?;
+    environment.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn track_episode_workflow_saved_history_replays_on_current_code() -> anyhow::Result<()> {
+    let saved_history = WorkflowHistory::from_json(include_bytes!("histories/track_episode.json"))?;
+    let replayer = WorkflowReplayer::new(
+        WorkflowReplayerOptions::new()
+            .register_workflow::<TrackEpisodeWorkflow>()?
+            .build(),
+    )?;
+
+    replayer.replay_workflow(saved_history).await?;
     Ok(())
 }
