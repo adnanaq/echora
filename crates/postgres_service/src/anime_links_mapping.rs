@@ -1,7 +1,5 @@
 //! Protobuf request parsing and response mapping for work creation, page lookups, relinking, and deletion.
 
-// Rust guideline compliant 2026-10-09
-
 use echora_domain::PageKey;
 use echora_protos::postgres_service_proto::v1::{
     AnimeSourcePage as ProtoAnimeSourcePage, CreateAnimeRequest, CreateAnimeResponse,

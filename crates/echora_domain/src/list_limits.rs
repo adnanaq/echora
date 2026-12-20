@@ -17,3 +17,10 @@ pub const MAX_PAGE_SIZE: u16 = 1_000;
 /// inside PostgreSQL's integer range, so a caller's mistake is refused rather than failing the
 /// query.
 pub const MAX_ON_DEMAND_REFRESH_AGE_YEARS: u16 = 1_000;
+
+/// Largest day window `ListUpcomingEpisodes` accepts for `window_days` and `retry_days`.
+///
+/// A window of a hundred years covers every schedule the services use. Bounding it keeps
+/// `make_interval(days => ...)` added to or subtracted from `now()` inside PostgreSQL's
+/// timestamp range, so a caller's mistake is refused rather than failing the query.
+pub const MAX_WINDOW_DAYS: u16 = 36_500;

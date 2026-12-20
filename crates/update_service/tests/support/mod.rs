@@ -33,17 +33,18 @@ use echora_protos::postgres_service_proto::v1::{
     AnimeSourcePage, CreateAnimeRequest, CreateAnimeResponse, DeleteAnimeRequest,
     DeleteAnimeResponse, DueEntity, EntityPage, FindEntitiesByPagesRequest,
     FindEntitiesByPagesResponse, GetAnimeRequest, GetAnimeResponse, GetCharacterRequest,
-    GetCharacterResponse, GetEpisodeRequest, GetEpisodeResponse, ListAnimeSourcePagesRequest,
-    ListAnimeSourcePagesResponse, ListDueEntitiesRequest, ListDueEntitiesResponse,
-    ListDuePagesRequest, ListDuePagesResponse, ListEntityVersionsRequest,
-    ListEntityVersionsResponse, ListEpisodesRequest, ListEpisodesResponse,
-    ListRequestedMergesRequest, ListRequestedMergesResponse, ListUpcomingEpisodesRequest,
-    ListUpcomingEpisodesResponse, LoadAnimeRequest, LoadAnimeResponse, LoadCharacterRequest,
-    LoadCharacterResponse, LoadEpisodeRequest, LoadEpisodeResponse, LoadRefreshStateRequest,
-    LoadRefreshStateResponse, MarkEpisodeAiredRequest, MarkEpisodeAiredResponse, PageOwner,
-    RecordRefreshRequest, RecordRefreshResponse, RelinkPagesRequest, RelinkPagesResponse,
-    SaveAnimeRequest, SaveAnimeResponse, SaveCharacterRequest, SaveCharacterResponse,
-    SaveEpisodeRequest, SaveEpisodeResponse, StorePageRequest, StorePageResponse,
+    GetCharacterResponse, GetEpisodeAiringRequest, GetEpisodeAiringResponse, GetEpisodeRequest,
+    GetEpisodeResponse, ListAnimeSourcePagesRequest, ListAnimeSourcePagesResponse,
+    ListDueEntitiesRequest, ListDueEntitiesResponse, ListDuePagesRequest, ListDuePagesResponse,
+    ListEntityVersionsRequest, ListEntityVersionsResponse, ListEpisodesRequest,
+    ListEpisodesResponse, ListRequestedMergesRequest, ListRequestedMergesResponse,
+    ListUpcomingEpisodesRequest, ListUpcomingEpisodesResponse, LoadAnimeRequest, LoadAnimeResponse,
+    LoadCharacterRequest, LoadCharacterResponse, LoadEpisodeRequest, LoadEpisodeResponse,
+    LoadRefreshStateRequest, LoadRefreshStateResponse, MarkEpisodeAiredRequest,
+    MarkEpisodeAiredResponse, PageOwner, RecordRefreshRequest, RecordRefreshResponse,
+    RelinkPagesRequest, RelinkPagesResponse, SaveAnimeRequest, SaveAnimeResponse,
+    SaveCharacterRequest, SaveCharacterResponse, SaveEpisodeRequest, SaveEpisodeResponse,
+    StorePageRequest, StorePageResponse, UpcomingEpisode as ProtoUpcomingEpisode,
 };
 use echora_protos::shared_proto::v1::{
     EntityType as ProtoEntityType, PageKey, PageResponse, PageSource, StoredPage,
@@ -110,6 +111,10 @@ pub struct MockCatalogueState {
     pub due_requests: Vec<ListDueEntitiesRequest>,
     pub requested_merge_ids: Vec<String>,
     pub requested_merge_requests: Vec<ListRequestedMergesRequest>,
+    pub upcoming_episodes: Vec<ProtoUpcomingEpisode>,
+    pub upcoming_episode_requests: Vec<ListUpcomingEpisodesRequest>,
+    pub episode_airing_response: Option<GetEpisodeAiringResponse>,
+    pub marked_episode_ids: Vec<String>,
     pub fetch_page_calls: usize,
     pub merge_calls: usize,
 }
@@ -149,6 +154,10 @@ impl Default for MockCatalogueState {
             due_requests: Vec::new(),
             requested_merge_ids: Vec::new(),
             requested_merge_requests: Vec::new(),
+            upcoming_episodes: Vec::new(),
+            upcoming_episode_requests: Vec::new(),
+            episode_airing_response: None,
+            marked_episode_ids: Vec::new(),
             fetch_page_calls: 0,
             merge_calls: 0,
         }
@@ -373,9 +382,18 @@ impl PostgresService for ConfigurableCatalogueMock {
 
     async fn mark_episode_aired(
         &self,
-        _request: Request<MarkEpisodeAiredRequest>,
+        request: Request<MarkEpisodeAiredRequest>,
     ) -> Result<Response<MarkEpisodeAiredResponse>, Status> {
-        Err(Status::unimplemented("unused"))
+        let mut guard = self.state.lock().expect("lock");
+        if guard.fail_postgres_not_found {
+            return Err(Status::not_found("missing episode"));
+        }
+        guard
+            .marked_episode_ids
+            .push(request.into_inner().episode_id);
+        Ok(Response::new(MarkEpisodeAiredResponse {
+            has_notified: true,
+        }))
     }
 
     async fn load_character(
@@ -431,9 +449,30 @@ impl PostgresService for ConfigurableCatalogueMock {
 
     async fn list_upcoming_episodes(
         &self,
-        _request: Request<ListUpcomingEpisodesRequest>,
+        request: Request<ListUpcomingEpisodesRequest>,
     ) -> Result<Response<ListUpcomingEpisodesResponse>, Status> {
-        Err(Status::unimplemented("unused"))
+        let mut guard = self.state.lock().expect("lock");
+        if guard.fail_postgres_not_found {
+            return Err(Status::invalid_argument("invalid upcoming window"));
+        }
+        guard.upcoming_episode_requests.push(request.into_inner());
+        Ok(Response::new(ListUpcomingEpisodesResponse {
+            episodes: guard.upcoming_episodes.clone(),
+        }))
+    }
+
+    async fn get_episode_airing(
+        &self,
+        _request: Request<GetEpisodeAiringRequest>,
+    ) -> Result<Response<GetEpisodeAiringResponse>, Status> {
+        let guard = self.state.lock().expect("lock");
+        if guard.fail_postgres_not_found {
+            return Err(Status::not_found("work is deleted or unmerged"));
+        }
+        let Some(response) = guard.episode_airing_response.clone() else {
+            return Err(Status::not_found("no airing state configured in mock"));
+        };
+        Ok(Response::new(response))
     }
 
     async fn list_requested_merges(

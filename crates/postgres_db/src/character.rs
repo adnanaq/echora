@@ -29,9 +29,6 @@ use crate::provider_page::{
 };
 use crate::{Error, PageResponse, PageSource};
 
-/// Current canonical hash format version stored in `character.hash_format`.
-pub const CHARACTER_HASH_FORMAT: i16 = 1;
-
 /// A work a character's pages name, by the work's page, with the character's role there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CharacterAppearanceInput {
@@ -104,10 +101,8 @@ pub struct SaveCharacterInput {
     pub animeography: Vec<CharacterAppearanceInput>,
     /// The manga and novels the character's pages name.
     pub mangaography: Vec<CharacterMangaographyInput>,
-    /// Canonical hash of the merged character record.
+    /// Version-prefixed canonical hash of the merged character record.
     pub merged_record_hash: String,
-    /// Format identifier of `merged_record_hash`.
-    pub hash_format: i16,
     /// Version of the mapping and merge code that produced this save.
     pub merge_version: i32,
     /// Optional W3C `traceparent` header propagated into outbox rows.
@@ -370,7 +365,7 @@ async fn record_character_save_pages(
 /// # use uuid::Uuid;
 /// # use echora_domain::{EntityType, PageKey, Provider};
 /// # use postgres_db::{
-/// #     CHARACTER_HASH_FORMAT, CharacterAppearanceInput, PageSource, SaveCharacterInput,
+/// #     CharacterAppearanceInput, PageSource, SaveCharacterInput,
 /// #     SaveCharacterOutcome, save_character,
 /// # };
 /// # async fn example(pool: &PgPool, character_id: Uuid) -> Result<(), Box<dyn std::error::Error>> {
@@ -395,8 +390,7 @@ async fn record_character_save_pages(
 ///         role: "MAIN".to_owned(),
 ///     }],
 ///     mangaography: Vec::new(),
-///     merged_record_hash: "blake3-hash-value".to_owned(),
-///     hash_format: CHARACTER_HASH_FORMAT,
+///     merged_record_hash: "1:hash-value".to_owned(),
 ///     merge_version: 1,
 ///     traceparent: None,
 ///     page_sources: Vec::new(),
@@ -431,7 +425,7 @@ pub async fn save_character(
 
     let existing = sqlx::query!(
         r#"
-        SELECT version, merged_record_hash, hash_format, merged_at
+        SELECT version, merged_record_hash, merged_at
         FROM character
         WHERE id = $1 AND deleted_at IS NULL
         FOR UPDATE
@@ -449,9 +443,7 @@ pub async fn save_character(
         )));
     }
 
-    if existing.merged_record_hash.as_deref() == Some(input.merged_record_hash.as_str())
-        && existing.hash_format == Some(input.hash_format)
-    {
+    if existing.merged_record_hash.as_deref() == Some(input.merged_record_hash.as_str()) {
         sqlx::query!(
             r#"
             UPDATE character
@@ -720,11 +712,10 @@ async fn update_character_row(
             favorites = $4,
             version = $5,
             merged_record_hash = $6,
-            hash_format = $7,
-            merge_version = $8,
+            merge_version = $7,
             merge_requested_at = NULL,
-            merged_at = COALESCE(merged_at, $9),
-            updated_at = $9
+            merged_at = COALESCE(merged_at, $8),
+            updated_at = $8
         WHERE id = $1
         "#,
         input.character_id,
@@ -733,7 +724,6 @@ async fn update_character_row(
         input.favorites,
         next_version,
         input.merged_record_hash,
-        input.hash_format,
         input.merge_version,
         now,
     )

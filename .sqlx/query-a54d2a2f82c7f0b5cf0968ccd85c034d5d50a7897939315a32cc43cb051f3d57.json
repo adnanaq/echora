@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO episode_source (episode_id, provider, entity_type, address)\n        SELECT link.episode_id, link.provider, 'episode', link.address\n        FROM UNNEST($1::uuid[], $2::text[], $3::text[]) AS link(episode_id, provider, address)\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a54d2a2f82c7f0b5cf0968ccd85c034d5d50a7897939315a32cc43cb051f3d57"
+}

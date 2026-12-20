@@ -152,7 +152,7 @@ PostgreSQL holds the only copy of what cannot be fetched again: entity IDs, revi
 - **NATS needs no backup.** It holds only notices, and PostgreSQL is current.
 - **Temporal's databases** can be lost.
   - ~~The Update Service creates the `RefreshTrigger` search attribute at startup if it is missing. (ECHO-95)~~
-  - The Update Service creates its schedules at startup if they are missing. (~~ECHO-117~~, ECHO-118)
+  - The Update Service creates its schedules at startup if they are missing. (~~ECHO-117~~, ~~ECHO-118~~)
   - The next sweep picks up refreshes that were in flight. (~~ECHO-117~~)
 
 Restore PostgreSQL first, then start the services, then run the vector comparison job. (P-ECHO-21)

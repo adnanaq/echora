@@ -18,11 +18,12 @@ use temporalio_common::{Priority, RetryPolicy};
 use temporalio_macros::{workflow, workflow_methods};
 use temporalio_sdk::workflows::{WorkflowImplementation, select};
 use temporalio_sdk::{
-    ActivityOptions, ApplicationFailure, CancellableFuture, SyncWorkflowContext, WorkflowContext,
-    WorkflowContextView, WorkflowResult,
+    ActivityOptions, ApplicationFailure, CancellableFuture, ContinueAsNewOptions,
+    SyncWorkflowContext, WorkflowContext, WorkflowContextView, WorkflowResult,
 };
 use temporalio_workflow::{
-    ActivityExecutionError, TimerResult, WorkflowCancellationToken, WorkflowTermination,
+    ActivityExecutionError, ContinueAsNewVersioningBehavior, TimerResult,
+    WorkflowCancellationToken, WorkflowTermination,
 };
 use tracing::{Level, event};
 use uuid::Uuid;
@@ -175,6 +176,16 @@ pub(crate) fn build_update_service_activity_options(
         .retry_policy(standard_retry_policy())
         .priority(build_priority(priority_key, trigger))
         .maybe_cancellation_token(cancellation_token)
+        .build()
+}
+
+/// Builds options that start a continued run on the current worker build.
+///
+/// A pinned workflow otherwise stays on the build that started it through its whole chain of
+/// runs, so a long sweep or seed load would miss every deploy made while it runs.
+pub(crate) fn build_continue_on_current_build_options() -> ContinueAsNewOptions {
+    ContinueAsNewOptions::builder()
+        .initial_versioning_behavior(ContinueAsNewVersioningBehavior::AutoUpgrade)
         .build()
 }
 

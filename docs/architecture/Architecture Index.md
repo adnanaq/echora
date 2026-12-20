@@ -66,6 +66,11 @@ Why NATS JetStream, thin events, when each entity's `created`, `updated` and `de
 
 The protobuf messages: catalogue and notification events, the shared merge messages, and the planned `EnrichmentService`, `AgentService` and `PostgresService` methods.
 
+### Backend Service
+🌐 **[[backend_service|Backend Service]]**
+
+The Rust GraphQL BFF (`crates/backend_core` + `crates/backend`) behind a thin infrastructure edge, and the end-to-end read/discovery system design spine across Product Milestones 1–5: GraphQL schema & companion HTTP upload routes, service ownership matrix, downstream contract gap register, L1 `moka` + L2 Redis DB 3 caching with per-replica ephemeral NATS JetStream invalidation, 4-stage refresh-on-open gating, canonical error model, Milestone 5 multi-provider sync & hybrid recommendation pipeline, and Rust resilience/testing blueprint.
+
 ### Temporal Infrastructure
 ⚙️ **[[temporal_infrastructure|Temporal Infrastructure]]**
 
@@ -192,7 +197,7 @@ Tracked in the Linear initiative "Catalogue platform". Cleanup issues follow the
 
 1. **PostgreSQL Service** with the page, work, episode, character and outbox tables, and the store, load and save methods. ECHO-87, ECHO-93, ECHO-97, ECHO-98, ECHO-100 to ECHO-103, ECHO-133, ECHO-104, ~~ECHO-107~~, ~~ECHO-108~~
 2. **Enrichment methods** `FetchPage`, `MergeAnime`, `MergeEpisode` and `MergeCharacter`, with the merge taking the work's ID instead of deriving it. ~~ECHO-88~~, ~~ECHO-89~~, ~~ECHO-94~~, ~~ECHO-99~~, ~~ECHO-105~~, ~~ECHO-109~~, ~~ECHO-110~~
-3. **Update Service** refresh workflows, `SweepCatalogueWorkflow` and episode tracking, with queue rate limits, priority and fairness. ~~ECHO-95~~, ~~ECHO-111~~, ~~ECHO-112~~, ~~ECHO-113~~, ~~ECHO-117~~, ECHO-118, ECHO-119
+3. **Update Service** refresh workflows, `SweepCatalogueWorkflow` and episode tracking, with queue rate limits, priority and fairness. ~~ECHO-95~~, ~~ECHO-111~~, ~~ECHO-112~~, ~~ECHO-113~~, ~~ECHO-117~~, ~~ECHO-118~~, ECHO-119
 4. **Cleaned seed and seed load**: write `cleaned_seed.jsonl`, then `LoadSeedReleaseWorkflow`; then the character list, built from works' character lists, and its load. ~~ECHO-92~~, ~~ECHO-120~~, ECHO-135
 5. **Vector Service consumers** for the catalogue events, with the version stored in each point. ~~ECHO-90~~, ~~ECHO-106~~, ECHO-114, ECHO-121, ECHO-122
 6. **Backend**, once GraphQL or REST is decided. Backend project

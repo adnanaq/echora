@@ -15,23 +15,25 @@ use std::time::{Duration, SystemTime};
 use anyhow::Context as _;
 use echora_domain::{EntityType, PageKey, Provider};
 use echora_protos::postgres_service_proto::v1::{
-    AnimeSourcePage, DueEntity as ProtoDueEntity, EntityPage, PageOwner,
+    AnimeSourcePage, DueEntity as ProtoDueEntity, EntityPage, GetEpisodeAiringResponse, PageOwner,
+    UpcomingEpisode as ProtoUpcomingEpisode,
 };
 use echora_protos::shared_proto::v1::{EntityType as ProtoEntityType, PageKey as ProtoPageKey};
 use futures::future::BoxFuture;
 use support::{MockCatalogueState, start_configurable_mock_grpc_server};
 use temporal_workflows::testing::start_local_environment;
 use temporal_workflows::{
-    BulkRefreshSettings, CatalogueDataPort, CharacterFetchTarget, CountedRuns,
-    DEFAULT_ANIDB_DAILY_BUDGET, DeleteAnimeAttempt, DueCursor, DueEntitiesRequest, DueEntity,
-    FetchRequestedUpdate, MergeAttemptOutcome, MergeEntityOutput, NewAnime, PageMove, PageRename,
-    PortError, RecordRefreshInput, RefreshAnimeWorkflow, RefreshCharacterWorkflow,
-    RefreshEpisodeWorkflow, RefreshOutcome, RefreshPageOutput, RefreshSettings, RefreshState,
-    RefreshTarget, RefreshTrigger, SeedLoadDataPort, StartEntityWorkflowsInput, UpdateServicePorts,
-    UpdateServiceWorkerConfig, WorkerQueueSpec, WorkflowStarterPort, WriteSynopsisWorkflow,
-    build_refresh_anime_workflow_id, build_refresh_character_workflow_id,
-    build_refresh_episode_workflow_id, build_update_service_worker_options,
-    build_write_synopsis_workflow_id,
+    BulkRefreshSettings, CatalogueDataPort, CountedRuns, DEFAULT_ANIDB_DAILY_BUDGET,
+    DeleteAnimeAttempt, DueCursor, DueEntitiesRequest, DueEntity, EntityFetchTarget, EpisodeAiring,
+    EpisodeTrackingSettings, FetchRequestedUpdate, MergeAttemptOutcome, MergeEntityOutput,
+    NewAnime, PageMove, PageRename, PortError, RecordRefreshInput, RefreshAnimeWorkflow,
+    RefreshCharacterWorkflow, RefreshEpisodeWorkflow, RefreshOutcome, RefreshPageOutput,
+    RefreshSettings, RefreshState, RefreshTarget, RefreshTrigger, SeedLoadDataPort,
+    StartEntityWorkflowsInput, TrackEpisodeInput, TrackEpisodeWorkflow, UpcomingEpisode,
+    UpdateServicePorts, UpdateServiceWorkerConfig, WorkerQueueSpec, WorkflowStarterPort,
+    WriteSynopsisWorkflow, build_refresh_anime_workflow_id, build_refresh_character_workflow_id,
+    build_refresh_episode_workflow_id, build_track_episode_workflow_id,
+    build_update_service_worker_options, build_write_synopsis_workflow_id,
 };
 use temporalio_client::errors::{
     WorkflowStartError, WorkflowUpdateError, WorkflowUpdateWithStartError,
@@ -775,6 +777,26 @@ impl CatalogueDataPort for HoldingCataloguePort {
     ) -> BoxFuture<'_, Result<Vec<Uuid>, PortError>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+
+    fn list_upcoming_episodes(
+        &self,
+        _window_days: u16,
+        _retry_days: u16,
+    ) -> BoxFuture<'_, Result<Vec<UpcomingEpisode>, PortError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn get_episode_airing(
+        &self,
+        _anime_id: Uuid,
+        _episode_number: u32,
+    ) -> BoxFuture<'_, Result<Option<EpisodeAiring>, PortError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn mark_episode_aired(&self, _episode_id: Uuid) -> BoxFuture<'_, Result<bool, PortError>> {
+        Box::pin(async { Ok(false) })
+    }
 }
 
 async fn fetch_run_id<W: temporalio_common::HasWorkflowDefinition>(
@@ -859,6 +881,7 @@ async fn temporal_workflow_starter_starts_and_deduplicates_downstream_workflows(
         ports,
         refresh_settings: RefreshSettings::default(),
         bulk_refresh_settings: BulkRefreshSettings::default(),
+        episode_tracking_settings: EpisodeTrackingSettings::default(),
         anidb_daily_budget: DEFAULT_ANIDB_DAILY_BUDGET,
     };
     let mut worker = Worker::new(
@@ -898,25 +921,25 @@ async fn temporal_workflow_starter_starts_and_deduplicates_downstream_workflows(
                 RefreshTarget::new(EntityType::Anime, anime_merged),
                 RefreshTarget::new(EntityType::Character, ch_merged),
             ],
-            character_fetch_requests: vec![
-                CharacterFetchTarget {
-                    character_id: ch_fetch,
+            fetch_requests: vec![
+                EntityFetchTarget {
+                    target: RefreshTarget::new(EntityType::Character, ch_fetch),
                     fetch: FetchRequestedUpdate {
                         providers: vec![Provider::AniList],
                         max_age: Duration::from_secs(60),
                         priority: NonZeroU32::new(3),
                     },
                 },
-                CharacterFetchTarget {
-                    character_id: ch_fetch,
+                EntityFetchTarget {
+                    target: RefreshTarget::new(EntityType::Character, ch_fetch),
                     fetch: FetchRequestedUpdate {
                         providers: vec![Provider::Kitsu, Provider::AniList],
                         max_age: Duration::ZERO,
                         priority: NonZeroU32::new(2),
                     },
                 },
-                CharacterFetchTarget {
-                    character_id: ch_merged,
+                EntityFetchTarget {
+                    target: RefreshTarget::new(EntityType::Character, ch_merged),
                     fetch: FetchRequestedUpdate {
                         providers: vec![Provider::Mal],
                         max_age: Duration::ZERO,
@@ -924,6 +947,7 @@ async fn temporal_workflow_starter_starts_and_deduplicates_downstream_workflows(
                     },
                 },
             ],
+            episode_tracking_starts: Vec::new(),
             synopsis_anime_id: Some(anime_id),
             trigger: RefreshTrigger::Fanout,
             priority: None,
@@ -978,8 +1002,8 @@ async fn temporal_workflow_starter_starts_and_deduplicates_downstream_workflows(
         // Invalid update priority (> 5) must be rejected non-retryably by #[update_validator].
         let rejected_err = starter
             .start_entity_workflows(StartEntityWorkflowsInput {
-                character_fetch_requests: vec![CharacterFetchTarget {
-                    character_id: ch_fetch,
+                fetch_requests: vec![EntityFetchTarget {
+                    target: RefreshTarget::new(EntityType::Character, ch_fetch),
                     fetch: FetchRequestedUpdate {
                         providers: Vec::new(),
                         max_age: Duration::ZERO,
@@ -1313,6 +1337,251 @@ async fn start_seed_load_with_client_refuses_invalid_inputs_and_concurrent_secon
              wait for it to finish before starting another load"
         )
     );
+    environment.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn grpc_catalogue_adapter_episode_tracking_rpcs_and_starter_dispatch() -> anyhow::Result<()> {
+    let state = Arc::new(Mutex::new(MockCatalogueState::default()));
+    let endpoint = start_configurable_mock_grpc_server(state.clone()).await?;
+    let channel = Channel::from_shared(endpoint)?.connect().await?;
+    let adapter = GrpcCatalogueAdapter::new(
+        build_postgres_client(channel.clone()),
+        build_enrichment_client(channel),
+    );
+
+    let anime_id = Uuid::now_v7();
+    let episode_id = Uuid::now_v7();
+    let expected_ts = prost_types::Timestamp {
+        seconds: 1_800_000_000,
+        nanos: 0,
+    };
+    {
+        let mut guard = state.lock().expect("lock");
+        guard.upcoming_episodes = vec![ProtoUpcomingEpisode {
+            anime_id: anime_id.to_string(),
+            episode_id: Some(episode_id.to_string()),
+            episode_number: 4,
+            expected_air_at: Some(expected_ts),
+        }];
+        guard.episode_airing_response = Some(GetEpisodeAiringResponse {
+            episode_id: Some(episode_id.to_string()),
+            aired_at: Some(expected_ts),
+            expected_air_at: Some(expected_ts),
+            has_aired_notification: false,
+            is_on_hiatus: false,
+            work_refreshed_at: Some(prost_types::Timestamp {
+                seconds: 1_800_003_600,
+                nanos: 0,
+            }),
+            has_broadcast_advanced: true,
+            checked_at: Some(prost_types::Timestamp {
+                seconds: 1_800_007_200,
+                nanos: 0,
+            }),
+        });
+    }
+
+    let upcoming = adapter.list_upcoming_episodes(7, 3).await?;
+    assert_eq!(upcoming.len(), 1);
+    assert_eq!(upcoming[0].anime_id, anime_id);
+    assert_eq!(upcoming[0].episode_id, Some(episode_id));
+    assert_eq!(upcoming[0].episode_number, 4);
+    {
+        let reqs = &state.lock().expect("lock").upcoming_episode_requests;
+        assert_eq!(reqs.len(), 1);
+        assert_eq!((reqs[0].window_days, reqs[0].retry_days), (7, 3));
+    }
+
+    let airing = adapter
+        .get_episode_airing(anime_id, 4)
+        .await?
+        .expect("airing state present");
+    assert_eq!(airing.episode_id, Some(episode_id));
+    assert!(airing.has_broadcast_advanced);
+    assert!(airing.work_refreshed_at.is_some());
+
+    assert!(adapter.mark_episode_aired(episode_id).await?);
+    assert_eq!(
+        state.lock().expect("lock").marked_episode_ids,
+        vec![episode_id.to_string()]
+    );
+
+    // NOT_FOUND maps cleanly to Ok(None).
+    state.lock().expect("lock").fail_postgres_not_found = true;
+    assert_eq!(adapter.get_episode_airing(anime_id, 4).await?, None);
+    assert!(!adapter.mark_episode_aired(episode_id).await?);
+    state.lock().expect("lock").fail_postgres_not_found = false;
+
+    // A malformed answer is refused at once, naming the field that is wrong.
+    let valid_airing = state
+        .lock()
+        .expect("lock")
+        .episode_airing_response
+        .clone()
+        .expect("airing response is set");
+    for (field_name, malformed_airing) in [
+        (
+            "checked_at",
+            GetEpisodeAiringResponse {
+                checked_at: None,
+                ..valid_airing.clone()
+            },
+        ),
+        (
+            "episode_id",
+            GetEpisodeAiringResponse {
+                episode_id: Some("not-a-uuid".to_owned()),
+                ..valid_airing
+            },
+        ),
+    ] {
+        state.lock().expect("lock").episode_airing_response = Some(malformed_airing);
+        let airing_error = adapter
+            .get_episode_airing(anime_id, 4)
+            .await
+            .expect_err("a malformed airing answer must fail");
+        assert!(airing_error.is_non_retryable());
+        assert!(airing_error.to_string().contains(field_name));
+    }
+    let number_error = adapter
+        .get_episode_airing(anime_id, u32::MAX)
+        .await
+        .expect_err("an episode number past int32 must fail");
+    assert!(number_error.is_non_retryable());
+
+    let valid_upcoming = state.lock().expect("lock").upcoming_episodes[0].clone();
+    for (field_name, malformed_upcoming) in [
+        (
+            "anime_id",
+            ProtoUpcomingEpisode {
+                anime_id: "not-a-uuid".to_owned(),
+                ..valid_upcoming.clone()
+            },
+        ),
+        (
+            "episode_id",
+            ProtoUpcomingEpisode {
+                episode_id: Some("not-a-uuid".to_owned()),
+                ..valid_upcoming.clone()
+            },
+        ),
+        (
+            "episode_number",
+            ProtoUpcomingEpisode {
+                episode_number: -1,
+                ..valid_upcoming.clone()
+            },
+        ),
+        (
+            "expected_air_at",
+            ProtoUpcomingEpisode {
+                expected_air_at: None,
+                ..valid_upcoming
+            },
+        ),
+    ] {
+        state.lock().expect("lock").upcoming_episodes = vec![malformed_upcoming];
+        let upcoming_error = adapter
+            .list_upcoming_episodes(7, 3)
+            .await
+            .expect_err("a malformed upcoming episode must fail");
+        assert!(upcoming_error.is_non_retryable());
+        assert!(upcoming_error.to_string().contains(field_name));
+    }
+
+    // The fetch requests start the work's and the episode's refresh when none runs.
+    // A tracker that is still running is kept, so its run ID stays the same.
+    let environment = start_local_environment(None).await?;
+    let client = environment.client().clone();
+    let release = Arc::new(Notify::new());
+    let runtime = Runtime::from_current_tokio(RuntimeOptions::default())?;
+    let ports = UpdateServicePorts::new(
+        HoldingCataloguePort {
+            release: release.clone(),
+        },
+        TemporalWorkflowStarter::new(client.clone()),
+    );
+    let worker_config = UpdateServiceWorkerConfig {
+        deployment_version: WorkerDeploymentVersion::builder()
+            .deployment_name("update-service".to_owned())
+            .build_id("test-episode-starter".to_owned())
+            .build(),
+        versioning_behavior: None,
+        graceful_shutdown_period: None,
+        ports,
+        refresh_settings: RefreshSettings::default(),
+        bulk_refresh_settings: BulkRefreshSettings::default(),
+        episode_tracking_settings: EpisodeTrackingSettings::default(),
+        anidb_daily_budget: DEFAULT_ANIDB_DAILY_BUDGET,
+    };
+    let mut worker = Worker::new(
+        &runtime,
+        client.clone(),
+        build_update_service_worker_options(WorkerQueueSpec::UpdateService, &worker_config)?,
+    )?;
+    let shutdown = worker.shutdown_handle();
+    let starter = TemporalWorkflowStarter::new(client.clone());
+
+    let (worker_res, test_res): (_, anyhow::Result<()>) = tokio::join!(worker.run(), async {
+        let later = SystemTime::now() + Duration::from_secs(3_600);
+        let earlier = SystemTime::now() + Duration::from_mins(30);
+        let dispatch_input = StartEntityWorkflowsInput {
+            fetch_requests: vec![
+                EntityFetchTarget {
+                    target: RefreshTarget::new(EntityType::Anime, anime_id),
+                    fetch: FetchRequestedUpdate {
+                        providers: Vec::new(),
+                        max_age: Duration::ZERO,
+                        priority: None,
+                    },
+                },
+                EntityFetchTarget {
+                    target: RefreshTarget::new(EntityType::Episode, episode_id),
+                    fetch: FetchRequestedUpdate {
+                        providers: Vec::new(),
+                        max_age: Duration::ZERO,
+                        priority: None,
+                    },
+                },
+            ],
+            episode_tracking_starts: vec![
+                TrackEpisodeInput {
+                    anime_id,
+                    episode_number: 4,
+                    expected_air_at: later,
+                },
+                TrackEpisodeInput {
+                    anime_id,
+                    episode_number: 4,
+                    expected_air_at: earlier,
+                },
+            ],
+            trigger: RefreshTrigger::Episode,
+            ..StartEntityWorkflowsInput::default()
+        };
+        // 1 anime fetch + 1 episode fetch + 1 deduplicated episode tracker = 3.
+        assert_eq!(
+            starter
+                .start_entity_workflows(dispatch_input.clone())
+                .await?,
+            3
+        );
+
+        let tracker_handle = client.get_workflow_handle::<TrackEpisodeWorkflow>(
+            build_track_episode_workflow_id(anime_id, 4),
+        );
+        let first_run_id = fetch_run_id(&tracker_handle).await?;
+        assert_eq!(starter.start_entity_workflows(dispatch_input).await?, 3);
+        assert_eq!(fetch_run_id(&tracker_handle).await?, first_run_id);
+
+        release.notify_waiters();
+        shutdown();
+        Ok(())
+    });
+    worker_res?;
+    test_res?;
     environment.shutdown().await?;
     Ok(())
 }

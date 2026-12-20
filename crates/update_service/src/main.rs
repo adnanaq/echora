@@ -70,7 +70,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let common_settings = CommonSettings::from_env()?;
-    let _telemetry_guard = init_telemetry("update-service", &common_settings)?;
+    let _telemetry_guard = init_telemetry(update_service::SERVICE_NAME, &common_settings)?;
     match cli_action {
         CliAction::ShowHelp => unreachable!(),
         CliAction::ConfigureQueues => {

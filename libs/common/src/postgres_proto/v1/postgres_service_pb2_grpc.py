@@ -120,6 +120,11 @@ class PostgresServiceStub:
                 request_serializer=v1_dot_postgres__service__pb2.ListUpcomingEpisodesRequest.SerializeToString,
                 response_deserializer=v1_dot_postgres__service__pb2.ListUpcomingEpisodesResponse.FromString,
                 _registered_method=True)
+        self.GetEpisodeAiring = channel.unary_unary(
+                '/postgres_service.v1.PostgresService/GetEpisodeAiring',
+                request_serializer=v1_dot_postgres__service__pb2.GetEpisodeAiringRequest.SerializeToString,
+                response_deserializer=v1_dot_postgres__service__pb2.GetEpisodeAiringResponse.FromString,
+                _registered_method=True)
         self.ListRequestedMerges = channel.unary_unary(
                 '/postgres_service.v1.PostgresService/ListRequestedMerges',
                 request_serializer=v1_dot_postgres__service__pb2.ListRequestedMergesRequest.SerializeToString,
@@ -280,6 +285,13 @@ class PostgresServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def GetEpisodeAiring(self, request, context):
+        """Read one episode's airing state, its work's hiatus and verified refresh time.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
     def ListRequestedMerges(self, request, context):
         """List entities whose merge_requested_at timestamp is set.
         """
@@ -416,6 +428,11 @@ def add_PostgresServiceServicer_to_server(servicer, server):
                     servicer.ListUpcomingEpisodes,
                     request_deserializer=v1_dot_postgres__service__pb2.ListUpcomingEpisodesRequest.FromString,
                     response_serializer=v1_dot_postgres__service__pb2.ListUpcomingEpisodesResponse.SerializeToString,
+            ),
+            'GetEpisodeAiring': grpc.unary_unary_rpc_method_handler(
+                    servicer.GetEpisodeAiring,
+                    request_deserializer=v1_dot_postgres__service__pb2.GetEpisodeAiringRequest.FromString,
+                    response_serializer=v1_dot_postgres__service__pb2.GetEpisodeAiringResponse.SerializeToString,
             ),
             'ListRequestedMerges': grpc.unary_unary_rpc_method_handler(
                     servicer.ListRequestedMerges,
@@ -913,6 +930,33 @@ class PostgresService:
             '/postgres_service.v1.PostgresService/ListUpcomingEpisodes',
             v1_dot_postgres__service__pb2.ListUpcomingEpisodesRequest.SerializeToString,
             v1_dot_postgres__service__pb2.ListUpcomingEpisodesResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def GetEpisodeAiring(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/postgres_service.v1.PostgresService/GetEpisodeAiring',
+            v1_dot_postgres__service__pb2.GetEpisodeAiringRequest.SerializeToString,
+            v1_dot_postgres__service__pb2.GetEpisodeAiringResponse.FromString,
             options,
             channel_credentials,
             insecure,

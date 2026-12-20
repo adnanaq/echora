@@ -13,6 +13,7 @@ workspace = true
 dotenvy.workspace = true
 opentelemetry.workspace = true
 opentelemetry-otlp.workspace = true
+opentelemetry-resource-detectors.workspace = true
 opentelemetry_sdk.workspace = true
 tokio.workspace = true
 tracing.workspace = true

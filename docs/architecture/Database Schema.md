@@ -733,6 +733,7 @@ WHERE r.from_anime_id = 'uuid-a';
 
 - ~~The seed load creates the work with its ID and page links, and nothing has been fetched. A linked page that was never fetched has a NULL `fetched_at` and `responses_hash`, which also makes it due. (ECHO-107)~~
 - ~~An episode's number is the one its work's episode list assigned. `LoadEpisode` returns it and the episode merge keeps it; `SaveEpisode` refuses a different number, so only the work's save renumbers. (ECHO-108)~~
+- The merge keeps an episode's ID with its pages, so when a provider adds or drops an episode at the front, the work's save gives the episodes behind it their new numbers and moves pages between the work's episodes. An episode the merge no longer lists is soft-deleted when a renumbered one takes its number, and otherwise stays. (~~ECHO-118~~)
 - ~~The work's `merged_at` is NULL, so `title`, `type` and `status` may be empty, and a check constraint requires all three once `merged_at` is set. The save that first sets `merged_at` writes the `created` event; every later changing save writes `updated`. (ECHO-98)~~
 - ~~Every read for consumers and the backend (`Get*`, `ListEpisodes`, `ListUpcomingEpisodes`, the graph primitives) reads the `*_visible` views, which skip rows whose `merged_at` is NULL. The due queries do not: an unmerged work has never been refreshed, so it is due. (ECHO-108)~~
 
@@ -764,7 +765,7 @@ WHERE r.from_anime_id = 'uuid-a';
 - **The refresh finished, with or without failed pages:** `refreshed_at = now()`, `refresh_failures = 0`, and `next_refresh_at = now() + refresh_after`, whether the merge changed something, changed nothing or did not run. `PagesFailed` is recorded as its own outcome but sets the same columns. (~~ECHO-117~~)
 - **Every outcome stores the version the refresh loaded.** The refresh passes the `version` that `LoadRefreshState` returned, and `RecordRefresh` stores it in `refreshed_version`. A refresh that failed before loading one stores the current version instead. Every write that requests a merge raises the version, so `version <> refreshed_version` means a request arrived after the refresh loaded the entity. (~~ECHO-117~~)
 - **The refresh had nothing to merge:** a work or character with no stored source page cannot merge, such as a work whose only page belongs to a budgeted provider. When every page it fetches succeeded, the refresh says so, and `RecordRefresh` clears `merge_requested_at` if the entity is still at the version it loaded. No merge can serve the request, and the 15-minute pass would otherwise signal the entity every time. A request that arrived during the refresh raised the version and stays. A refresh with failed pages keeps the request, so the pass tries it again. (~~ECHO-117~~)
-- **The refresh failed:** ~~`refresh_failed_at = now()`, one more `refresh_failures`, and `next_refresh_at = now() + 2^refresh_failures` hours, at most a week, so a work that keeps failing is not picked by every sweep and every open. (ECHO-108)~~
+- **The refresh failed:** `refreshed_at = now()`, one more `refresh_failures`, and `next_refresh_at = now() + 2^refresh_failures` hours, at most a week, so a work that keeps failing is not picked by every sweep and every open. `refresh_failures > 0` tells a failed last attempt apart from a finished one without a separate timestamp column. (~~ECHO-118~~)
 
 The workflow computes `refresh_after` and passes it with the call: `REFRESH_AFTER_DAYS` after a full success, the earliest retry time of a failed page, and after a partial run, such as a remerge, the earliest due or retry time of its untouched pages, clamped to `[1 second, REFRESH_AFTER_DAYS]`. It counts only live source pages that have a page fetcher and are not budgeted. `RecordRefresh` SQL never computes a time from the stored pages itself, because `postgres_db` does not know `has_page_fetcher(provider, entity_type)` or `BUDGETED_PROVIDERS`, and unfetchable (`fetched_at IS NULL`) or budgeted (`anidb`) pages would otherwise pull `next_refresh_at` earlier or pin it in the past. See [[update_service#How a Refresh Runs|Update Service]]. (~~ECHO-117~~)
 
@@ -803,7 +804,7 @@ The workflow computes `refresh_after` and passes it with the call: `REFRESH_AFTE
   - ~~Something to merge. Once refreshed, a work or character is due this way only while it has a fetched, live source page, since its refresh cannot merge without one. A work whose only source page belongs to a budgeted provider follows its `next_refresh_at` instead of being refreshed daily. An episode always merges.~~ (~~ECHO-117~~)
 - Their refresh merges them from stored pages without fetching, so they cannot use up any provider's rate. They run at priority 4 with the fairness key `remerge`, below the sweep's priority 3, so the weekly refreshes go first. (~~ECHO-111~~)
 
-~~**The change hash.** `merged_record_hash` is computed over a canonical form of everything the save writes: the merged entity and its episode and character lists. Maps are encoded in key order (`prost` is configured to generate `BTreeMap` for map fields, since its default `HashMap` encodes in a different order on every run), and the merge returns every list sorted. `hash_format` records the form used, so changing it is a planned re-save of every entity, not an accident. (ECHO-98)~~
+**The change hash.** `merged_record_hash` is computed over a canonical form of everything the save writes: the merged entity and its episode and character lists. Maps are encoded in key order (`prost` is configured to generate `BTreeMap` for map fields, since its default `HashMap` encodes in a different order on every run), and the merge returns every list sorted. The stored value carries its format version as a prefix (such as `"1:<hash>"`), like the Vector Service's embed hashes, so bumping the format is a planned re-save of every entity with no separate `hash_format` column. (~~ECHO-118~~)
 
 ~~**`updated_at`.** The save that changes a row sets `updated_at = now()` in the same statement. There is no trigger. (ECHO-98)~~
 
@@ -872,7 +873,7 @@ The canonical model in `anime.py` and `anime.proto` is the only vocabulary. Ever
 - A URL column is named `source`, or `<subject>_source` when a table holds more than one URL, such as `trailer.thumbnail_source`.
 - Booleans start with `is_` or `has_`, and a number with a unit names it, such as `duration_seconds`, in the model and the database alike.
 - ~~A lookup table is named after the model enum whose values it holds, in snake case, and a column holding one of its values takes the same name, with a `from_` or `to_` prefix when a row holds two, such as `graph_edge.from_node_type`. A page key's `entity_type` names what its page describes, with the values of `EntityType`, so pages, records and vector search use one word for one idea. (ECHO-133)~~
-- Bookkeeping columns the database needs are not model fields: `version`, `merged_record_hash`, `hash_format`, `merge_version`, `merge_requested_at`, `merged_at`, `refreshed_at`, `refresh_failed_at`, `next_refresh_at`, `refresh_failures`, `deleted_at`, `merged_into_*_id`, `created_at` and `updated_at`.
+- Bookkeeping columns the database needs are not model fields: `version`, `merged_record_hash`, `merge_version`, `merge_requested_at`, `merged_at`, `refreshed_at`, `next_refresh_at`, `refresh_failures`, `refreshed_version`, `deleted_at`, `merged_into_*_id`, `created_at` and `updated_at`.
 - ~~`scripts/check_postgres_schema.py` reads the model in `anime.py`, which `anime.proto` mirrors, and the migrations, applies the rule, and fails on a stored model field with no matching table or column. Its short list of exceptions, each with its reason, holds the fields not stored yet, such as `voice_actors`, and the fields stored where the rule cannot derive, such as a company's roles. An exception naming a field that no longer exists fails the check too. The same script checks the lookup tables against their enums. (ECHO-133)~~
 - ~~Every index is named explicitly, and so is every constraint whose generated name would pass 63 bytes, since PostgreSQL silently truncates longer names. A test in `postgres_db` fails on any table, index or constraint name PostgreSQL would cut. (ECHO-133)~~
 
@@ -1041,13 +1042,11 @@ CREATE TABLE anime (  -- (ECHO-98)
   score_mean          numeric(4,2) CHECK (score_mean BETWEEN 0 AND 10),
   score_median        numeric(4,2) CHECK (score_median BETWEEN 0 AND 10),
   version             bigint NOT NULL DEFAULT 1,        -- increased by every change to the work or its merge inputs; sent in events
-  merged_record_hash  text,                             -- canonical hash of the last saved merge; an unchanged merge is not saved
-  hash_format         smallint,                         -- format of merged_record_hash; a new format re-saves once, by design
+  merged_record_hash  text,                             -- format-prefixed canonical hash (e.g. "1:<hash>") of the last saved merge; an unchanged merge is not saved
   merge_version       int,                              -- version of the mapping and merge code of the last merge
   merge_requested_at  timestamptz,                      -- a change in the database needs a merge; cleared by the next save
   merged_at           timestamptz,                      -- first merge; NULL while the work exists only as page links
-  refreshed_at        timestamptz,                      -- last refresh that succeeded, changed or not (RecordRefresh)
-  refresh_failed_at   timestamptz,                      -- last refresh that failed or left a page failed
+  refreshed_at        timestamptz,                      -- last refresh attempt, finished or failed (RecordRefresh); refresh_failures > 0 marks a failed attempt
   next_refresh_at     timestamptz,                      -- when the work is due again; NULL means due now
   refresh_failures    int NOT NULL DEFAULT 0 CHECK (refresh_failures >= 0),  -- failures since the last success
   refreshed_version   bigint,                           -- the version the last refresh loaded (RecordRefresh)
@@ -1482,12 +1481,10 @@ CREATE TABLE character (
   favorites            int CHECK (favorites >= 0),
   version              bigint NOT NULL DEFAULT 1,
   merged_record_hash   text,
-  hash_format          smallint,
   merge_version        int,
   merge_requested_at   timestamptz,
   merged_at            timestamptz,                     -- first merge of its own pages
-  refreshed_at         timestamptz,
-  refresh_failed_at    timestamptz,
+  refreshed_at         timestamptz,                     -- last refresh attempt, finished or failed; refresh_failures > 0 marks failure
   next_refresh_at      timestamptz,                     -- when the character is due again; NULL means due now
   refresh_failures     int NOT NULL DEFAULT 0 CHECK (refresh_failures >= 0),
   refreshed_version    bigint,                          -- the version the last refresh loaded
@@ -1614,19 +1611,17 @@ CREATE TABLE episode (
   synopsis            text,                             -- from a correction or an AI value only (ECHO-161)
   spoilers            text,                             -- from a correction or an AI value only, once the episode has aired (ECHO-159)
   aired_at            timestamptz,
-  aired_notified_at   timestamptz,                      -- when notification.episode.aired was written; written once
+  aired_notified_at   timestamptz,                      -- when notification.episode.aired was written; cleared when aired_at moves over a day past it (~~ECHO-118~~)
   duration_seconds    int CHECK (duration_seconds >= 0),
   is_filler           boolean NOT NULL DEFAULT false,
   is_recap            boolean NOT NULL DEFAULT false,
   score               numeric(5,2) CHECK (score >= 0),
   version             bigint NOT NULL DEFAULT 1,
   merged_record_hash  text,
-  hash_format         smallint,
   merge_version       int,
   merge_requested_at  timestamptz,
   merged_at           timestamptz,                      -- first merge of its own pages
-  refreshed_at        timestamptz,
-  refresh_failed_at   timestamptz,
+  refreshed_at        timestamptz,                      -- last refresh attempt, finished or failed; refresh_failures > 0 marks failure
   next_refresh_at     timestamptz,                      -- when the episode is due again; NULL means due now
   refresh_failures    int NOT NULL DEFAULT 0 CHECK (refresh_failures >= 0),
   refreshed_version   bigint,                           -- the version the last refresh loaded
@@ -2083,7 +2078,9 @@ Until then, those model fields are not stored.
 -- next_refresh_at already holds every rule: the refresh interval after a success, the earliest
 -- retry of a failed page, and the backoff after a failed refresh. NULL means due now, and sorts
 -- as '-infinity', so no part of the sort key is NULL. Unmerged works are due, and are included.
--- Works first aired more than ON_DEMAND_REFRESH_AGE_YEARS ago refresh only when opened.
+-- Works first aired more than ON_DEMAND_REFRESH_AGE_YEARS ago refresh only when opened, unless they
+-- are still ONGOING or UPCOMING (so active multi-decade series stay on the weekly sweep alongside
+-- episode tracking). (~~ECHO-118~~)
 -- The first page, with no previous_page_cursor, passes ('-infinity', the nil UUID); a cursor whose
 -- row was due now has no time, and passes '-infinity' with its ID.
 -- A work merged by older code, or never merged, is due whatever its age, so a mapping fix reaches
@@ -2092,11 +2089,13 @@ Until then, those model fields are not stored.
 SELECT id, next_refresh_at FROM anime
 WHERE deleted_at IS NULL
   AND (   (coalesce(next_refresh_at, '-infinity') < $1             -- the sweep's cutoff
-           AND (year IS NULL OR year > extract(year FROM now()) - $2))  -- ON_DEMAND_REFRESH_AGE_YEARS
+           AND (status IN ('ONGOING', 'UPCOMING')
+                OR year IS NULL
+                OR year > extract(year FROM now()) - $2))          -- ON_DEMAND_REFRESH_AGE_YEARS
        OR (coalesce(merge_version, 0) < $6                         -- the current merge version
-           AND coalesce(greatest(refreshed_at, refresh_failed_at), '-infinity') < $1  -- once per sweep
+           AND coalesce(refreshed_at, '-infinity') < $1            -- once per sweep
            AND (refresh_failures = 0 OR coalesce(next_refresh_at, '-infinity') < $1)  -- failure backoff
-           AND (greatest(refreshed_at, refresh_failed_at) IS NULL                     -- never refreshed
+           AND (refreshed_at IS NULL                               -- never refreshed
                 OR EXISTS (SELECT 1 FROM anime_source link
                            JOIN provider_page page USING (provider, entity_type, address)
                            WHERE link.anime_id = anime.id
@@ -2117,16 +2116,17 @@ WHERE merge_requested_at IS NOT NULL AND deleted_at IS NULL
 ORDER BY merge_requested_at
 LIMIT $1;
 
--- ListUpcomingEpisodes: episodes of ongoing works expected from EPISODE_RETRY_DAYS ($2) back to
--- EPISODE_TRACKING_WINDOW_DAYS ($1) ahead (ECHO-118), both those the work lists and the next
--- episode its broadcast names. Only merged works and
--- episodes are read. An episode row exists before its first merge with no air date, so the
--- broadcast row is skipped only when a merged episode already has a date; it then carries the
--- unmerged row's ID when one exists.
+-- ListUpcomingEpisodes: episodes of ongoing and upcoming works expected from EPISODE_RETRY_DAYS ($2)
+-- back to EPISODE_TRACKING_WINDOW_DAYS ($1) ahead (~~ECHO-118~~), both those the work lists and the next
+-- episode its broadcast names. Every ongoing or upcoming work is tracked regardless of start year, so
+-- active multi-decade series stay tracked. Only merged works and episodes are read. An episode row
+-- exists before its first merge with no air date, so the broadcast row is skipped when a merged
+-- episode already has a date or an aired notification; it carries the unmerged row's ID when one exists.
 SELECT e.anime_id, e.id AS episode_id, e.episode_number, e.aired_at AS expected_air_at
 FROM episode_visible e
 JOIN anime_visible a ON a.id = e.anime_id
-WHERE a.status IN ('ONGOING', 'UPCOMING')
+WHERE (a.status IN ('ONGOING', 'UPCOMING')
+       OR (a.status = 'FINISHED' AND e.aired_at <= now()))      -- the last episode, not confirmed yet
   AND e.aired_at BETWEEN now() - make_interval(days => $2) AND now() + make_interval(days => $1)
   AND e.aired_notified_at IS NULL                                -- a delayed episode stays tracked
 UNION ALL
@@ -2137,29 +2137,43 @@ SELECT b.anime_id,
        b.next_episode_number, b.next_episode_at
 FROM anime_broadcast b
 JOIN anime_visible a ON a.id = b.anime_id
-WHERE a.status IN ('ONGOING', 'UPCOMING')
+WHERE (a.status IN ('ONGOING', 'UPCOMING')
+       OR (a.status = 'FINISHED' AND b.next_episode_at <= now()))
   AND b.next_episode_number IS NOT NULL
   AND b.next_episode_at BETWEEN now() - make_interval(days => $2) AND now() + make_interval(days => $1)
   AND NOT EXISTS (
     SELECT 1 FROM episode_visible dated
     WHERE dated.anime_id = b.anime_id AND dated.episode_number = b.next_episode_number
-      AND dated.aired_at IS NOT NULL
+      AND (dated.aired_at IS NOT NULL OR dated.aired_notified_at IS NOT NULL)
   )
 ORDER BY expected_air_at, anime_id, episode_number;
 
--- GetEpisodeAiring: what an episode tracker checks after each wait, for one work ($1) and episode
--- number ($2). One episode row through episode_number_uniq and one broadcast row by its key. The
--- expected time follows the same rule as ListUpcomingEpisodes: the merged episode's date, else the
--- broadcast's time when it names this number. No row means the work is deleted or unmerged,
--- answered NOT_FOUND. (ECHO-118)
+-- GetEpisodeAiring: what an episode tracker checks on wake and after each wait, for one work ($1) and
+-- episode number ($2). Reads one episode row through episode_number_uniq, one broadcast row, the latest
+-- hiatus row, and the latest live source page fetch time. The expected time follows the same rule as
+-- ListUpcomingEpisodes: the merged episode's date, else the broadcast's time when it names this number.
+-- work_refreshed_at requires both a non-failed work refresh and at least one live source page fetch
+-- (LEAST of the two when refresh_failures = 0), so a total page failure (PagesFailed with 0 fetched),
+-- a merge-only run, or a crashed save never falsely confirms airing, with no extra column on anime.
+-- Once the Agent Service owns airing fields, the page-fetch subquery swaps to the agent's check
+-- timestamp. has_broadcast_advanced catches broadcast rollover past $2 before episode $2 is merged,
+-- and checked_at (DB now()) prevents Temporal-vs-PostgreSQL clock skew from dropping MarkEpisodeAired.
+-- No row means the work is deleted or unmerged, answered NOT_FOUND. (~~ECHO-118~~)
 SELECT e.id AS episode_id,
        v.aired_at,
        coalesce(v.aired_at,
                 CASE WHEN b.next_episode_number = $2 THEN b.next_episode_at END) AS expected_air_at,
        coalesce(e.aired_notified_at IS NOT NULL, false) AS has_aired_notification,
-       coalesce(h.hiatus_from <= current_date
-                AND (h.hiatus_until IS NULL OR h.hiatus_until >= current_date), false) AS is_on_hiatus
-       , a.refreshed_at AS work_refreshed_at
+       coalesce(h.hiatus_from <= (now() AT TIME ZONE 'UTC')::date
+                AND (h.hiatus_until IS NULL OR h.hiatus_until >= (now() AT TIME ZONE 'UTC')::date), false) AS is_on_hiatus,
+       CASE
+         WHEN a.refresh_failures = 0
+          AND a.refreshed_at IS NOT NULL
+          AND p.latest_fetched_at IS NOT NULL
+         THEN least(a.refreshed_at, p.latest_fetched_at)
+       END AS work_refreshed_at,
+       coalesce(b.next_episode_number > $2, false) AS has_broadcast_advanced,
+       now() AS checked_at
 FROM anime_visible a
 LEFT JOIN episode e ON e.anime_id = a.id AND e.episode_number = $2 AND e.deleted_at IS NULL
 LEFT JOIN episode_visible v ON v.id = e.id
@@ -2168,6 +2182,12 @@ LEFT JOIN LATERAL (                                     -- the latest hiatus, th
   SELECT hiatus_from, hiatus_until FROM anime_hiatus
   WHERE anime_id = a.id ORDER BY recorded_at DESC, id DESC LIMIT 1
 ) h ON true
+LEFT JOIN LATERAL (                                     -- latest live source fetch, proving fresh data arrived
+  SELECT max(pp.fetched_at) AS latest_fetched_at
+  FROM anime_source s
+  JOIN provider_page pp USING (provider, entity_type, address)
+  WHERE s.anime_id = a.id AND NOT pp.is_dead
+) p ON true
 WHERE a.id = $1;
 ```
 
@@ -2186,7 +2206,7 @@ ORDER BY p.fetched_at NULLS FIRST, p.address
 LIMIT $2;
 ```
 
-For episodes and characters, `ListDueEntities` returns only those of ongoing and upcoming works. An episode whose air time is still in the future is left out, since its pages hold little before it airs and episode tracking fetches it at its air time; an episode with no air time stays in, since no tracker can time it. (ECHO-118) A character shared by several works is due when any of its undeleted works is ongoing or upcoming and not older. Those of finished works refresh when a user opens them, or when the work's weekly merge changes what it says about them: a changed `episode_list_entry` row, or a character added to or changed in the work's cast, sets that entity's `next_refresh_at` to NULL in the same save, and `SaveAnime` returns its ID so the work's refresh starts its refresh at once. The sweep does not pick up these entities, so the returned ID is what refreshes them. MAL alone lists about 420,000 episodes, and refreshing them all weekly at MAL's pace of one request every 1.5 seconds would need more than a day's capacity every day.
+For episodes and characters, `ListDueEntities` returns only those of ongoing and upcoming works (regardless of premiere year, since active multi-decade series are exempt from `ON_DEMAND_REFRESH_AGE_YEARS`). On the normal refresh cadence branch, an episode whose `aired_at` is still after the sweep's fixed `due_before` cutoff (`aired_at > $1`) is left out, since its pages hold little before it airs and episode tracking fetches it at its air time; an episode with no air time (`aired_at IS NULL`) stays in, since no tracker can time it, and the `merge_version < $6` re-merge branch stays unfiltered so a mapper fix still repairs stored future episodes without fetching. (~~ECHO-118~~) A character shared by several works is due when any of its undeleted works is ongoing or upcoming. Those of finished works refresh when a user opens them, or when the work's weekly merge changes what it says about them: a changed `episode_list_entry` row, or a character added to or changed in the work's cast, sets that entity's `next_refresh_at` to NULL in the same save, and `SaveAnime` returns its ID so the work's refresh starts its refresh at once. The sweep does not pick up these entities, so the returned ID is what refreshes them. MAL alone lists about 420,000 episodes, and refreshing them all weekly at MAL's pace of one request every 1.5 seconds would need more than a day's capacity every day.
 
 ### Airing Schedule Queries
 

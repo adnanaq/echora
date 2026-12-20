@@ -21,7 +21,7 @@ The service is defined in `protos/postgres_service/v1/postgres_service.proto`.
 | `CreateAnime`, `RelinkPages`, `DeleteAnime` | Creates unmerged works with UUIDv7 IDs and page links, links, moves or renames pages of works, and soft-deletes works (cascading to child episodes) with optimistic version checking and idempotent retries |
 | `LoadRefreshState`, `RecordRefresh` | Loads where a refresh starts (an entity's linked pages with their fetch state, its merge version, its version and whether a merge is requested), and records refresh outcomes with the version the refresh loaded, clearing a merge request a refresh with nothing to merge could not serve |
 | `ListDueEntities` | Pages through one entity type's due entities: works, episodes and characters of ongoing and upcoming works |
-| `ListUpcomingEpisodes`, `ListRequestedMerges`, `ListDuePages` | Lists upcoming episodes, pending merges, and one provider's due source pages for the budgeted fetcher |
+| `ListUpcomingEpisodes`, `GetEpisodeAiring`, `ListRequestedMerges`, `ListDuePages` | Lists upcoming episodes, reads one episode's airing state, lists pending merges, and lists one provider's due source pages for the budgeted fetcher |
 | `GetAnime`, `GetEpisode`, `ListEpisodes`, `GetCharacter`, `ListEntityVersions` | Reads visible entities (`VisibleAnime`, `VisibleEpisode`, `VisibleCharacter`: merged and undeleted, with `version` and `next_refresh_at`), and pages entity versions |
 
 Every paged list takes a `page_size` from 1 to 1,000, and `ListRequestedMerges` a `limit` in the same range. Each save refuses an entity whose `id` is set and differs from the request's.

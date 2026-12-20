@@ -7,11 +7,12 @@
 
 mod support;
 
+use chrono::{DateTime, Duration, Utc};
 use echora_domain::{EntityType, PageKey, Provider};
 use postgres_db::{
-    AnimeTitleInput, EPISODE_HASH_FORMAT, EpisodeCharacterInput, EpisodeListEntry,
-    EpisodeReference, EpisodeStreamingInput, EpisodeTitleInput, PageSource, SaveEpisodeInput,
-    delete_episode, load_anime, load_episode, mark_episode_aired, save_anime, save_episode,
+    AnimeTitleInput, EpisodeCharacterInput, EpisodeListEntry, EpisodeReference,
+    EpisodeStreamingInput, EpisodeTitleInput, PageSource, SaveEpisodeInput, delete_episode,
+    list_upcoming_episodes, load_anime, load_episode, mark_episode_aired, save_anime, save_episode,
 };
 use sqlx::PgPool;
 use tracing_test::traced_test;
@@ -53,7 +54,6 @@ fn build_episode_save(
         streaming: Vec::new(),
         characters: Vec::new(),
         merged_record_hash: merged_record_hash.to_owned(),
-        hash_format: EPISODE_HASH_FORMAT,
         merge_version: 1,
         traceparent: None,
         page_sources: Vec::new(),
@@ -624,4 +624,535 @@ async fn save_anime_listed_episode_page_url_waits_for_episode_url(pool: PgPool) 
         read_episode_page_source(&pool, "21:1").await.as_deref(),
         Some("https://myanimelist.net/anime/21/One_Piece_Renamed/episode/1")
     );
+}
+
+/// One stored episode as its ID, its number and its pages in provider order.
+type StoredEpisode = (Uuid, i32, Vec<String>);
+
+/// Builds a reference that lists `pages`, each a provider and an address.
+fn build_paged_reference(
+    episode_id: Uuid,
+    episode_number: i32,
+    pages: &[(Provider, &str)],
+) -> EpisodeReference {
+    let mut episode_reference = build_episode_reference(episode_id, episode_number);
+    episode_reference.page_sources = pages
+        .iter()
+        .map(|&(provider, address)| PageSource {
+            page_key: PageKey::new(provider, EntityType::Episode, address).expect("valid page key"),
+            source: None,
+            title: None,
+        })
+        .collect();
+    episode_reference
+}
+
+async fn read_undeleted_episodes(pool: &PgPool, anime_id: Uuid) -> Vec<StoredEpisode> {
+    sqlx::query_as(
+        "SELECT e.id, e.episode_number,
+                COALESCE(array_agg(s.provider || ' ' || s.address ORDER BY s.provider)
+                         FILTER (WHERE s.address IS NOT NULL), '{}')
+         FROM episode e
+         LEFT JOIN episode_source s ON s.episode_id = e.id
+         WHERE e.anime_id = $1 AND e.deleted_at IS NULL
+         GROUP BY e.id
+         ORDER BY e.episode_number",
+    )
+    .bind(anime_id)
+    .fetch_all(pool)
+    .await
+    .expect("read the work's episodes")
+}
+
+/// Saves a work's first list, then its next one, and returns the second save's answer.
+async fn save_two_episode_lists(
+    pool: &PgPool,
+    anime_id: Uuid,
+    first_list: Vec<EpisodeReference>,
+    next_list: Vec<EpisodeReference>,
+) -> Result<postgres_db::SaveAnimeOutcome, postgres_db::Error> {
+    save_anime(
+        pool,
+        &build_anime_save(anime_id, 1, "1:work-v1", first_list),
+    )
+    .await?;
+    save_anime(pool, &build_anime_save(anime_id, 2, "1:work-v2", next_list)).await
+}
+
+/// Providers that key an episode page by their own ID, which stays when the number shifts.
+const OWN_ID_PROVIDERS: [Provider; 2] = [Provider::AniDb, Provider::Kitsu];
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_episode_added_at_front_shifts_pages_between_matched_episodes(pool: PgPool) {
+    for (mal_anime_id, provider) in (21..).zip(OWN_ID_PROVIDERS) {
+        let anime_id = insert_unmerged_anime(&pool).await;
+        let [first, second, added] = [(); 3].map(|()| Uuid::now_v7());
+        let mal = |number: i32| format!("{mal_anime_id}:{number}");
+        let pages = [101, 102, 100].map(|page_id| format!("{page_id}"));
+
+        save_two_episode_lists(
+            &pool,
+            anime_id,
+            vec![
+                build_paged_reference(first, 1, &[(provider, &pages[0]), (Provider::Mal, &mal(1))]),
+                build_paged_reference(
+                    second,
+                    2,
+                    &[(provider, &pages[1]), (Provider::Mal, &mal(2))],
+                ),
+            ],
+            vec![
+                build_paged_reference(first, 1, &[(provider, &pages[2]), (Provider::Mal, &mal(1))]),
+                build_paged_reference(
+                    second,
+                    2,
+                    &[(provider, &pages[0]), (Provider::Mal, &mal(2))],
+                ),
+                build_paged_reference(added, 3, &[(provider, &pages[1])]),
+            ],
+        )
+        .await
+        .expect("shifted pages are saved");
+
+        assert_eq!(
+            read_undeleted_episodes(&pool, anime_id).await,
+            vec![
+                (
+                    first,
+                    1,
+                    vec![format!("{provider} 100"), format!("mal {mal_anime_id}:1")]
+                ),
+                (
+                    second,
+                    2,
+                    vec![format!("{provider} 101"), format!("mal {mal_anime_id}:2")]
+                ),
+                (added, 3, vec![format!("{provider} 102")]),
+            ]
+        );
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_episode_added_at_front_renumbers_episodes_behind_it(pool: PgPool) {
+    for provider in OWN_ID_PROVIDERS {
+        let anime_id = insert_unmerged_anime(&pool).await;
+        let [first, second, added] = [(); 3].map(|()| Uuid::now_v7());
+
+        let save_outcome = save_two_episode_lists(
+            &pool,
+            anime_id,
+            vec![
+                build_paged_reference(first, 1, &[(provider, "101")]),
+                build_paged_reference(second, 2, &[(provider, "102")]),
+            ],
+            vec![
+                build_paged_reference(added, 1, &[(provider, "100")]),
+                build_paged_reference(first, 2, &[(provider, "101")]),
+                build_paged_reference(second, 3, &[(provider, "102")]),
+            ],
+        )
+        .await
+        .expect("renumbered episodes are saved");
+
+        assert_eq!(
+            read_undeleted_episodes(&pool, anime_id).await,
+            vec![
+                (added, 1, vec![format!("{provider} 100")]),
+                (first, 2, vec![format!("{provider} 101")]),
+                (second, 3, vec![format!("{provider} 102")]),
+            ]
+        );
+        assert_eq!(save_outcome.created_episode_ids, vec![added]);
+        assert_eq!(save_outcome.updated_episode_ids, vec![first, second]);
+        let first_version: i64 = sqlx::query_scalar("SELECT version FROM episode WHERE id = $1")
+            .bind(first)
+            .fetch_one(&pool)
+            .await
+            .expect("read the renumbered episode");
+        assert_eq!(first_version, 2);
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_first_episode_dropped_moves_numbers_and_every_page(pool: PgPool) {
+    for (mal_anime_id, provider) in (21..).zip(OWN_ID_PROVIDERS) {
+        let anime_id = insert_unmerged_anime(&pool).await;
+        let [first, second, added] = [(); 3].map(|()| Uuid::now_v7());
+        let mal = |number: i32| format!("{mal_anime_id}:{number}");
+
+        save_two_episode_lists(
+            &pool,
+            anime_id,
+            vec![
+                build_paged_reference(first, 1, &[(provider, "101"), (Provider::Mal, &mal(1))]),
+                build_paged_reference(second, 2, &[(provider, "102"), (Provider::Mal, &mal(2))]),
+            ],
+            vec![
+                build_paged_reference(second, 1, &[(provider, "102"), (Provider::Mal, &mal(1))]),
+                build_paged_reference(added, 2, &[(Provider::Mal, &mal(2))]),
+            ],
+        )
+        .await
+        .expect("a dropped first episode is saved");
+
+        assert_eq!(
+            read_undeleted_episodes(&pool, anime_id).await,
+            vec![
+                (
+                    second,
+                    1,
+                    vec![format!("{provider} 102"), format!("mal {mal_anime_id}:1")]
+                ),
+                (added, 2, vec![format!("mal {mal_anime_id}:2")]),
+            ]
+        );
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_episode_whose_number_is_taken_returns_with_its_correction(pool: PgPool) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    let [first, second] = [(); 2].map(|()| Uuid::now_v7());
+    let first_list = vec![
+        build_paged_reference(first, 1, &[(Provider::Kitsu, "101")]),
+        build_paged_reference(second, 2, &[(Provider::Kitsu, "102")]),
+    ];
+    save_anime(
+        &pool,
+        &build_anime_save(anime_id, 1, "1:work-v1", first_list.clone()),
+    )
+    .await
+    .expect("save the first list");
+    sqlx::query(
+        "INSERT INTO episode_field_correction
+             (episode_id, field_name, value_message, value, approved_by)
+         VALUES ($1, 'title', 'google.protobuf.StringValue', '\\x00', 'reviewer')",
+    )
+    .bind(first)
+    .execute(&pool)
+    .await
+    .expect("store a correction");
+
+    save_anime(
+        &pool,
+        &build_anime_save(
+            anime_id,
+            2,
+            "1:work-v2",
+            vec![build_paged_reference(
+                second,
+                1,
+                &[(Provider::Kitsu, "102")],
+            )],
+        ),
+    )
+    .await
+    .expect("save the list without its first episode");
+    assert_eq!(
+        read_undeleted_episodes(&pool, anime_id).await,
+        vec![(second, 1, vec!["kitsu 102".to_owned()])]
+    );
+    assert_eq!(
+        count_episode_rows(&pool, "episode_field_correction", first).await,
+        1
+    );
+
+    save_anime(
+        &pool,
+        &build_anime_save(anime_id, 3, "1:work-v3", first_list),
+    )
+    .await
+    .expect("save the first list again");
+    assert_eq!(
+        read_undeleted_episodes(&pool, anime_id).await,
+        vec![
+            (first, 1, vec!["kitsu 101".to_owned()]),
+            (second, 2, vec!["kitsu 102".to_owned()]),
+        ]
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_unlisted_episode_keeps_number_nobody_takes(pool: PgPool) {
+    for (provider, first_address, second_address) in [
+        (Provider::AniDb, "201", "202"),
+        (Provider::Kitsu, "201", "202"),
+        (Provider::Mal, "201:1", "201:2"),
+    ] {
+        let anime_id = insert_unmerged_anime(&pool).await;
+        let [first, second] = [(); 2].map(|()| Uuid::now_v7());
+        let first_reference = build_paged_reference(first, 1, &[(provider, first_address)]);
+
+        save_two_episode_lists(
+            &pool,
+            anime_id,
+            vec![
+                first_reference.clone(),
+                build_paged_reference(second, 2, &[(provider, second_address)]),
+            ],
+            vec![first_reference],
+        )
+        .await
+        .expect("save a list with one episode fewer");
+
+        assert_eq!(
+            read_undeleted_episodes(&pool, anime_id).await,
+            vec![
+                (first, 1, vec![format!("{provider} {first_address}")]),
+                (second, 2, vec![format!("{provider} {second_address}")]),
+            ]
+        );
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_unlisted_anisearch_episode_without_page_keeps_number(pool: PgPool) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    let [first, second] = [(); 2].map(|()| Uuid::now_v7());
+    let [first_reference, second_reference] = [(first, 1), (second, 2)].map(|(id, number)| {
+        let mut episode_reference = build_episode_reference(id, number);
+        episode_reference.list_entries = vec![EpisodeListEntry {
+            provider: Provider::AniSearch,
+            title: None,
+            aired_at: None,
+            duration_seconds: Some(1440),
+            is_filler: None,
+            is_recap: None,
+        }];
+        episode_reference
+    });
+
+    save_two_episode_lists(
+        &pool,
+        anime_id,
+        vec![first_reference.clone(), second_reference],
+        vec![first_reference],
+    )
+    .await
+    .expect("save a list with one episode fewer");
+
+    assert_eq!(
+        read_undeleted_episodes(&pool, anime_id).await,
+        vec![(first, 1, Vec::new()), (second, 2, Vec::new())]
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_anisearch_episode_added_at_front_moves_list_entries(pool: PgPool) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    let [first, second] = [(); 2].map(|()| Uuid::now_v7());
+    let build_listed = |episode_id, episode_number, title: &str| {
+        let mut episode_reference = build_episode_reference(episode_id, episode_number);
+        episode_reference.list_entries = vec![EpisodeListEntry {
+            provider: Provider::AniSearch,
+            title: Some(title.to_owned()),
+            aired_at: None,
+            duration_seconds: Some(1440),
+            is_filler: Some(false),
+            is_recap: Some(false),
+        }];
+        episode_reference
+    };
+
+    let save_outcome = save_two_episode_lists(
+        &pool,
+        anime_id,
+        vec![build_listed(first, 1, "Departure")],
+        vec![
+            build_listed(first, 1, "Prologue"),
+            build_listed(second, 2, "Departure"),
+        ],
+    )
+    .await
+    .expect("save the list with a new first episode");
+
+    assert_eq!(save_outcome.created_episode_ids, vec![second]);
+    assert_eq!(save_outcome.updated_episode_ids, vec![first]);
+    let stored_titles: Vec<(i32, String)> = sqlx::query_as(
+        "SELECT e.episode_number, entry.title
+         FROM episode e JOIN episode_list_entry entry ON entry.episode_id = e.id
+         WHERE e.anime_id = $1 ORDER BY e.episode_number",
+    )
+    .bind(anime_id)
+    .fetch_all(&pool)
+    .await
+    .expect("read the stored list entries");
+    assert_eq!(
+        stored_titles,
+        vec![(1, "Prologue".to_owned()), (2, "Departure".to_owned())]
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_page_moved_off_unchanged_episode_requests_its_merge(pool: PgPool) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    let [first, second] = [(); 2].map(|()| Uuid::now_v7());
+
+    save_two_episode_lists(
+        &pool,
+        anime_id,
+        vec![
+            build_paged_reference(
+                first,
+                1,
+                &[(Provider::Kitsu, "101"), (Provider::Mal, "21:1")],
+            ),
+            build_paged_reference(second, 2, &[(Provider::Mal, "21:2")]),
+        ],
+        vec![
+            build_paged_reference(first, 1, &[(Provider::Mal, "21:1")]),
+            build_paged_reference(
+                second,
+                2,
+                &[(Provider::Kitsu, "101"), (Provider::Mal, "21:2")],
+            ),
+        ],
+    )
+    .await
+    .expect("a page moves between two episodes");
+
+    assert_eq!(
+        read_undeleted_episodes(&pool, anime_id).await,
+        vec![
+            (first, 1, vec!["mal 21:1".to_owned()]),
+            (
+                second,
+                2,
+                vec!["kitsu 101".to_owned(), "mal 21:2".to_owned()]
+            ),
+        ]
+    );
+    let first_state: (i64, bool) =
+        sqlx::query_as("SELECT version, merge_requested_at IS NOT NULL FROM episode WHERE id = $1")
+            .bind(first)
+            .fetch_one(&pool)
+            .await
+            .expect("read the episode that lost its page");
+    assert_eq!(first_state, (2, true));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_page_of_another_work_stays_refused(pool: PgPool) {
+    let owning_anime_id = insert_unmerged_anime(&pool).await;
+    let owner = Uuid::now_v7();
+    save_anime(
+        &pool,
+        &build_anime_save(
+            owning_anime_id,
+            1,
+            "1:owner",
+            vec![build_paged_reference(owner, 1, &[(Provider::Kitsu, "101")])],
+        ),
+    )
+    .await
+    .expect("save the owning work");
+
+    let claiming_anime_id = insert_unmerged_anime(&pool).await;
+    let save_error = save_anime(
+        &pool,
+        &build_anime_save(
+            claiming_anime_id,
+            1,
+            "1:claimer",
+            vec![build_paged_reference(
+                Uuid::now_v7(),
+                1,
+                &[(Provider::Kitsu, "101")],
+            )],
+        ),
+    )
+    .await
+    .expect_err("another work's page must be refused");
+
+    assert!(save_error.is_invalid_argument());
+    assert_eq!(
+        read_undeleted_episodes(&pool, owning_anime_id).await,
+        vec![(owner, 1, vec!["kitsu 101".to_owned()])]
+    );
+}
+
+/// Saves an episode that aired an hour ago and was notified, then saves it with `next_aired_at`.
+///
+/// Returns whether the episode still has its aired notification.
+async fn change_air_time_after_notification(
+    pool: &PgPool,
+    episode_id: Uuid,
+    next_aired_at: Option<DateTime<Utc>>,
+) -> bool {
+    let mut first_save = build_episode_save(episode_id, 1, "1:aired");
+    first_save.aired_at = Some(Utc::now() - Duration::hours(1));
+    save_episode(pool, &first_save)
+        .await
+        .expect("save the aired episode");
+    let mark_outcome = mark_episode_aired(pool, episode_id, None)
+        .await
+        .expect("notify the aired episode");
+    assert!(mark_outcome.has_notified);
+
+    let mut moved_save = build_episode_save(episode_id, 2, "1:moved");
+    moved_save.aired_at = next_aired_at;
+    save_episode(pool, &moved_save)
+        .await
+        .expect("save the moved episode");
+    sqlx::query_scalar("SELECT aired_notified_at IS NOT NULL FROM episode WHERE id = $1")
+        .bind(episode_id)
+        .fetch_one(pool)
+        .await
+        .expect("read the notified mark")
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_episode_air_time_moved_days_past_notification_clears_notified_mark(pool: PgPool) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    let episode_id = Uuid::now_v7();
+    let mut work_save = build_anime_save(
+        anime_id,
+        1,
+        "1:work-v1",
+        vec![build_episode_reference(episode_id, 1)],
+    );
+    work_save.status = "ONGOING".to_owned();
+    save_anime(&pool, &work_save)
+        .await
+        .expect("save an ongoing work");
+
+    let has_aired_notification =
+        change_air_time_after_notification(&pool, episode_id, Some(Utc::now() + Duration::days(6)))
+            .await;
+
+    assert!(!has_aired_notification);
+    let upcoming_episodes = list_upcoming_episodes(&pool, 7, 3)
+        .await
+        .expect("list upcoming episodes");
+    assert_eq!(upcoming_episodes.len(), 1);
+    assert_eq!(upcoming_episodes[0].episode_id, Some(episode_id));
+
+    let mut aired_save = build_episode_save(episode_id, 3, "1:aired-again");
+    aired_save.aired_at = Some(Utc::now() - Duration::minutes(1));
+    save_episode(&pool, &aired_save)
+        .await
+        .expect("save the episode once it aired");
+    let second_mark = mark_episode_aired(&pool, episode_id, None)
+        .await
+        .expect("notify at the new air time");
+    assert!(second_mark.has_notified);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_episode_air_time_corrected_within_day_or_earlier_keeps_notified_mark(pool: PgPool) {
+    for next_aired_at in [
+        Some(Utc::now() + Duration::hours(23)),
+        Some(Utc::now() - Duration::days(7)),
+        None,
+    ] {
+        let episode_id = create_listed_episode(&pool, build_episode_reference(Uuid::now_v7(), 1))
+            .await
+            .expect("work save creates the episode");
+
+        assert!(
+            change_air_time_after_notification(&pool, episode_id, next_aired_at).await,
+            "{next_aired_at:?} cleared the mark"
+        );
+    }
 }

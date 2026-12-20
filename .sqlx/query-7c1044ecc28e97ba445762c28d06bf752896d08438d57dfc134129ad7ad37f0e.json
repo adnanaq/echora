@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        UPDATE episode\n        SET deleted_at = NULL,\n            episode_number = renumbered.episode_number\n        FROM UNNEST($1::uuid[], $2::int4[]) AS renumbered(episode_id, episode_number)\n        WHERE episode.id = renumbered.episode_id\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "Int4Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "7c1044ecc28e97ba445762c28d06bf752896d08438d57dfc134129ad7ad37f0e"
+}

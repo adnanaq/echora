@@ -7,8 +7,8 @@
 
 use echora_domain::EntityType as DbEntityType;
 use postgres_db::{
-    CHARACTER_HASH_FORMAT, CharacterAppearanceInput, CharacterMangaographyInput,
-    SaveCharacterInput, SourceMaterialXrefInput,
+    CharacterAppearanceInput, CharacterMangaographyInput, SaveCharacterInput,
+    SourceMaterialXrefInput,
 };
 use prost::Message as _;
 use sha2::{Digest as _, Sha256};
@@ -22,6 +22,9 @@ use crate::episode_mapping::map_character_role;
 use crate::service::postgres_service_proto::v1::SaveCharacterRequest;
 use crate::service::shared_proto::v1::{Character, Ography};
 use crate::service::{parse_page_sources, validate_body_entity_id, validate_merge_version};
+
+/// Current canonical hash format prefix embedded in `character.merged_record_hash`.
+const CHARACTER_HASH_FORMAT: u16 = 1;
 
 /// Maps a `SaveCharacterRequest` payload into [`SaveCharacterInput`].
 ///
@@ -99,7 +102,6 @@ pub fn build_save_character_input(
         animeography: map_character_animeography(animeography)?,
         mangaography: map_character_mangaography(mangaography)?,
         merged_record_hash,
-        hash_format: CHARACTER_HASH_FORMAT,
         merge_version,
         traceparent,
         page_sources,
@@ -243,14 +245,7 @@ pub fn compute_save_character_hash(character: &Character) -> String {
     let mut hasher = Sha256::new();
     hasher.update(encoded_bytes.len().to_be_bytes());
     hasher.update(&encoded_bytes);
-    let digest = hasher.finalize();
-
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
+    format!("{CHARACTER_HASH_FORMAT}:{:x}", hasher.finalize())
 }
 
 #[cfg(test)]
@@ -325,6 +320,15 @@ mod tests {
     }
 
     #[test]
+    fn compute_save_character_hash_empty_character_is_version_and_padded_lowercase_hex() {
+        // SHA-256 of the eight zero bytes that give an empty record's length.
+        assert_eq!(
+            compute_save_character_hash(&Character::default()),
+            "1:af5570f5a1810b7af78caf4bc70a660f0df51e42baf91d4de5b2328de0e83dfc"
+        );
+    }
+
+    #[test]
     fn build_save_character_input_maps_fields_anime_pages_and_source_material() {
         let character_id = Uuid::now_v7();
 
@@ -343,7 +347,7 @@ mod tests {
         assert_eq!(input.character_id, character_id);
         assert_eq!((input.expected_version, input.merge_version), (3, 2));
         assert_eq!(input.favorites, Some(150_000));
-        assert_eq!(input.hash_format, CHARACTER_HASH_FORMAT);
+        assert!(input.merged_record_hash.starts_with("1:"));
         assert_eq!(input.traceparent.as_deref(), Some("00-trace"));
         assert_eq!(
             input.attributes,
@@ -499,7 +503,8 @@ mod tests {
 
         let character_hash = compute_save_character_hash(&character);
 
-        assert_eq!(character_hash.len(), 64);
+        assert!(character_hash.starts_with("1:"));
+        assert_eq!(character_hash.len(), 66);
         assert_eq!(
             character_hash,
             compute_save_character_hash(&reordered_character)

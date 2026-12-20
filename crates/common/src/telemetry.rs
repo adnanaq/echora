@@ -1,11 +1,15 @@
 //! Structured logging and OpenTelemetry bootstrap for Echora Rust services.
 
+use std::collections::HashMap;
+
 use opentelemetry::KeyValue;
 use opentelemetry::global;
 use opentelemetry::trace::TracerProvider as _;
 use opentelemetry_otlp::WithExportConfig as _;
+use opentelemetry_resource_detectors::ServiceInstanceIdResourceDetector;
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::metrics::SdkMeterProvider;
+use opentelemetry_sdk::resource::ResourceBuilder;
 use opentelemetry_sdk::trace::SdkTracerProvider;
 use tracing::Level;
 use tracing_subscriber::EnvFilter;
@@ -13,6 +17,48 @@ use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
 use crate::{CommonSettings, Error};
+
+/// Builds the resource a service reports with its traces and metrics.
+///
+/// The instance ID is new each time the process starts. Without it, a counter that starts again
+/// after a restart continues the old series, and an alert on its increase misses the first count.
+fn build_service_resource(
+    resource_builder: ResourceBuilder,
+    service_name: &str,
+    environment: &str,
+) -> Resource {
+    resource_builder
+        .with_detector(Box::new(ServiceInstanceIdResourceDetector))
+        .with_service_name(service_name.to_owned())
+        .with_attribute(KeyValue::new(
+            "deployment.environment.name",
+            environment.to_owned(),
+        ))
+        .build()
+}
+
+/// Builds the attributes [`init_telemetry`] reports, for an exporter that is set up on its own.
+///
+/// Holds the service's name, its deployment environment, and an instance ID that every call in
+/// one process shares and every start of the process changes.
+///
+/// # Examples
+///
+/// ```
+/// use common::build_service_attributes;
+///
+/// let attributes = build_service_attributes("example-service", "production");
+/// assert_eq!(attributes["service.name"], "example-service");
+/// assert_eq!(attributes["deployment.environment.name"], "production");
+/// assert!(attributes.contains_key("service.instance.id"));
+/// ```
+#[must_use]
+pub fn build_service_attributes(service_name: &str, environment: &str) -> HashMap<String, String> {
+    build_service_resource(Resource::builder_empty(), service_name, environment)
+        .iter()
+        .map(|(attribute_name, value)| (attribute_name.to_string(), value.to_string()))
+        .collect()
+}
 
 /// Flushes pending OpenTelemetry spans and metrics when dropped.
 #[derive(Debug)]
@@ -82,13 +128,7 @@ pub fn init_telemetry(
     let env_filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| build_env_filter(map_log_level(&settings.log_level)));
 
-    let resource = Resource::builder()
-        .with_service_name(service_name.to_owned())
-        .with_attribute(KeyValue::new(
-            "deployment.environment.name",
-            settings.environment.clone(),
-        ))
-        .build();
+    let resource = build_service_resource(Resource::builder(), service_name, &settings.environment);
 
     let (tracer_provider, otel_layer) =
         if settings.observability.otel_enabled && settings.observability.otel_enable_tracing {
@@ -194,6 +234,19 @@ mod tests {
             build_env_filter("error").to_string(),
             "async_nats=error,error"
         );
+    }
+
+    #[test]
+    fn build_service_attributes_calls_in_one_process_share_instance_id() {
+        let first_attributes = build_service_attributes("first", "development");
+        let second_attributes = build_service_attributes("second", "production");
+
+        assert_eq!(
+            first_attributes["service.instance.id"],
+            second_attributes["service.instance.id"]
+        );
+        assert_eq!(second_attributes["service.name"], "second");
+        assert_eq!(second_attributes.len(), 3);
     }
 
     #[test]

@@ -9,4 +9,4 @@ pub use config::{CommonSettings, ObservabilitySettings};
 #[doc(inline)]
 pub use error::Error;
 #[doc(inline)]
-pub use telemetry::{TelemetryGuard, init_telemetry};
+pub use telemetry::{TelemetryGuard, build_service_attributes, init_telemetry};

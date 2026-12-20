@@ -1,12 +1,13 @@
 # `update_service`
 
-The Temporal worker binary for Echora's Update Service. It opens one Temporal client and runs one worker per task queue it owns, `update-service` and a `provider-<name>` queue for each provider in `PAGE_FETCH_PROVIDERS`. The `agent-service` queue belongs to `agent_service` and is not polled here.
+The Temporal worker binary for Echora's Update Service. It opens one Temporal client and runs one worker per task queue it owns: `update-service`, `episode-tracking`, and a `provider-<name>` queue for each provider in `PAGE_FETCH_PROVIDERS`. The `agent-service` queue belongs to `agent_service` and is not polled here.
 
 ## Task Queues
 
 | Queue | What runs on it |
 | --- | --- |
-| `update-service` | `RefreshAnimeWorkflow`, `RefreshEpisodeWorkflow`, `RefreshCharacterWorkflow`, `SweepCatalogueWorkflow`, `RequestedMergesWorkflow`, `LoadSeedReleaseWorkflow`, `load_refresh_state`, `record_page_failure`, `merge_anime`, `merge_episode`, `merge_character`, `start_entity_workflows`, `record_refresh`, `start_due_refreshes`, `signal_requested_merges`, `count_remaining_bulk_capacity`, `plan_seed_load`, `apply_seed_load_items` and `start_seed_load_refreshes` |
+| `update-service` | `RefreshAnimeWorkflow`, `RefreshEpisodeWorkflow`, `RefreshCharacterWorkflow`, `SweepCatalogueWorkflow`, `RequestedMergesWorkflow`, `LoadSeedReleaseWorkflow`, `load_refresh_state`, `record_page_failure`, `merge_anime`, `merge_episode`, `merge_character`, `start_entity_workflows`, `record_refresh`, `start_due_refreshes`, `signal_requested_merges`, `count_remaining_bulk_capacity`, `plan_seed_load`, `apply_seed_load_items`, `start_seed_load_refreshes`, `start_upcoming_episode_trackers`, `get_episode_airing`, and `mark_episode_aired` |
+| `episode-tracking` | `TrackEpisodesWorkflow` and `TrackEpisodeWorkflow` (`AutoUpgrade` when Worker Versioning is enabled) |
 | `provider-<name>` | `refresh_page` fetches for that provider, one queue per provider the enrichment service fetches |
 
 ## Configuration
@@ -29,10 +30,9 @@ Worker Versioning, shutdown drain, downstream gRPC endpoints, and refresh defaul
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `WORKER_VERSIONING_ENABLED` | `false` | `true`, `false`, `1`, `0`, `yes` or `no` |
-| `WORKER_VERSIONING_BEHAVIOR` | `pinned` | `pinned` or `auto_upgrade`, used only with versioning on |
+| `WORKER_VERSIONING_BEHAVIOR` | unset | `pinned` or `auto_upgrade`; set together with `WORKER_BUILD_ID` to enable Worker Versioning (`episode-tracking` always uses `auto_upgrade` when versioning is enabled) |
 | `WORKER_DEPLOYMENT_NAME` | `update-service` | Worker Deployment name |
-| `WORKER_BUILD_ID` | crate version | Build ID; required with versioning on, since each deploy needs its own |
+| `WORKER_BUILD_ID` | crate version | Build ID; set together with `WORKER_VERSIONING_BEHAVIOR` to enable Worker Versioning, since each deploy needs its own |
 | `WORKER_GRACEFUL_SHUTDOWN_SECONDS` | `20` | Grace window before in-flight activities receive cancellation on shutdown |
 | `POSTGRES_SERVICE_ADDRESS` | `http://localhost:8004` | PostgreSQL Service gRPC URL (64 MiB + gzip) |
 | `ENRICHMENT_SERVICE_ADDRESS` | `http://localhost:8002` | Default Enrichment Service gRPC URL (64 MiB + gzip) |
@@ -47,12 +47,17 @@ Worker Versioning, shutdown drain, downstream gRPC endpoints, and refresh defaul
 | `ON_DEMAND_REFRESH_AGE_YEARS` | `30` | Works first aired longer ago, with their episodes and characters, refresh only when opened; 0 to 1000 |
 | `MAX_PENDING_BULK_REFRESHES` | `500` | Running refreshes a sweep or seed load allows before it waits; the seed load also waits while this many of its refreshes' agent runs are open |
 | `SEED_STORE_URL` | `file:///app/data/seed_cleaning` | Where the seed load reads the cleaned seed and writes `seed_load_plan.jsonl`, through the `object_store` crate; a `file://` folder today, an `s3://` bucket once the store exists. The compose files mount the seed-cleaning folder at this path |
+| `EPISODE_TRACKING_WINDOW_DAYS` | `7` | Forward days `ListUpcomingEpisodes` tracks (`1` to `36500`) |
+| `EPISODE_RETRY_DAYS` | `3` | Lookback days `ListUpcomingEpisodes` includes for delayed episodes (`0` to `36500`) |
+| `EPISODE_FOLLOW_UP_DAYS` | `1,3,7` | Strictly increasing positive whole days after `aired_at` for post-air episode refreshes; blank disables follow-ups |
+| `EPISODE_DAILY_RETRIES` | `3` | Retry rounds after the initial air-time check before alerting (`>= 0`) |
+| `EPISODE_RETRY_WAIT_HOURS` | `2` | Wait in hours between air-time fetch and airing check (`>= 1`) |
 
-The binary refuses to start when a value is not one it accepts, when `WORKER_VERSIONING_BEHAVIOR` is set with versioning off, when the namespace does not exist on the server, or when `RefreshTrigger` exists with a non-`Keyword` type.
+The binary refuses to start when a value is not one it accepts, when only one of `WORKER_BUILD_ID` and `WORKER_VERSIONING_BEHAVIOR` is set, when the namespace does not exist on the server, or when `RefreshTrigger` exists with a non-`Keyword` type.
 
 ## Schedules
 
-At startup the binary creates two schedules when they are missing: `sweep-catalogue`, which starts `SweepCatalogueWorkflow` daily, and `requested-merges`, which starts `RequestedMergesWorkflow` every 15 minutes, both with the `Skip` overlap policy, so a lost Temporal database needs no manual setup. An existing schedule gets this build's action, interval and overlap policy when any differs, so a workflow input stored by an older build is replaced. The update starts from the stored schedule, so an operator's pause and its note survive restarts, and an unchanged schedule is not rewritten.
+At startup the binary creates three schedules when they are missing: `sweep-catalogue` (daily on `update-service`), `requested-merges` (every 15 minutes on `update-service`), and `track-episodes` (daily on `episode-tracking`), all with the `Skip` overlap policy, so a lost Temporal database needs no manual setup. An existing schedule gets this build's action, interval and overlap policy when any differs, so a workflow input stored by an older build is replaced. The update starts from the stored schedule, so an operator's pause and its note survive restarts, and an unchanged schedule is not rewritten.
 
 ## Shutdown
 

@@ -21,6 +21,8 @@
 //!   `UpdateServicePorts::noop` and `with_heartbeat_interval`.
 
 mod activities;
+mod episode_tracking_types;
+mod episode_tracking_workflows;
 mod ports;
 mod refresh_entity_workflows;
 mod refresh_types;
@@ -51,6 +53,18 @@ pub use activities::{
     UpdateServiceActivities,
 };
 #[doc(inline)]
+pub use episode_tracking_types::{
+    AiringDecision, DEFAULT_EPISODE_DAILY_RETRIES, DEFAULT_EPISODE_FOLLOW_UP_DAYS,
+    DEFAULT_EPISODE_RETRY_DAYS, DEFAULT_EPISODE_RETRY_WAIT_HOURS,
+    DEFAULT_EPISODE_TRACKING_WINDOW_DAYS, EPISODE_TRACKING_TASK_QUEUE, EpisodeAiring,
+    EpisodeTrackingSettings, GetEpisodeAiringInput, GetEpisodeAiringOutput,
+    InvalidEpisodeTrackingSettingsError, TRACK_EPISODES_INTERVAL, TRACK_EPISODES_SCHEDULE_ID,
+    TrackEpisodeInput, TrackEpisodeOutcome, TrackEpisodesOutcome, UpcomingEpisode,
+    build_track_episode_workflow_id, resolve_airing_decision,
+};
+#[doc(inline)]
+pub use episode_tracking_workflows::{TrackEpisodeWorkflow, TrackEpisodesWorkflow};
+#[doc(inline)]
 pub use ports::{
     CatalogueDataPort, MergeAttemptOutcome, PortError, SeedLoadDataPort, UpdateServicePorts,
     WorkflowStarterPort,
@@ -59,17 +73,17 @@ pub use ports::{
 pub use refresh_entity_workflows::{RefreshCharacterWorkflow, RefreshEpisodeWorkflow};
 #[doc(inline)]
 pub use refresh_types::{
-    CharacterFetchTarget, DEFAULT_BUDGETED_PROVIDERS, DEFAULT_MERGE_COALESCE_WAIT_SECONDS,
+    DEFAULT_BUDGETED_PROVIDERS, DEFAULT_MERGE_COALESCE_WAIT_SECONDS,
     DEFAULT_MERGE_FIRST_WAIT_MINUTES, DEFAULT_MERGE_VERSION, DEFAULT_REFRESH_AFTER_DAYS,
-    EntityPageSummary, FetchRequestedUpdate, InvalidRefreshSettingsError, LoadRefreshStateInput,
-    LoadRefreshStateOutput, MAX_PAGE_RETRY_BACKOFF_HOURS, MAX_PRIORITY_KEY, MIN_PRIORITY_KEY,
-    MergeEntityOutput, ParseTriggerError, RecordRefreshInput, RefreshAnimeOutcome,
-    RefreshEntityInput, RefreshEntityOutcome, RefreshOutcome, RefreshPageInput, RefreshPageOutput,
-    RefreshSettings, RefreshState, RefreshTarget, RefreshTrigger, SECONDS_PER_DAY,
-    SECONDS_PER_MINUTE, StartEntityWorkflowsInput, SynopsisWorkflowInput, WriteSynopsisWorkflow,
-    build_refresh_anime_workflow_id, build_refresh_character_workflow_id,
-    build_refresh_entity_workflow_id, build_refresh_episode_workflow_id,
-    build_write_synopsis_workflow_id, encode_workflow_input,
+    EntityFetchTarget, EntityPageSummary, FetchRequestedUpdate, InvalidRefreshSettingsError,
+    LoadRefreshStateInput, LoadRefreshStateOutput, MAX_PAGE_RETRY_BACKOFF_HOURS, MAX_PRIORITY_KEY,
+    MIN_PRIORITY_KEY, MergeEntityOutput, ParseTriggerError, RecordRefreshInput,
+    RefreshAnimeOutcome, RefreshEntityInput, RefreshEntityOutcome, RefreshOutcome,
+    RefreshPageInput, RefreshPageOutput, RefreshSettings, RefreshState, RefreshTarget,
+    RefreshTrigger, SECONDS_PER_DAY, SECONDS_PER_MINUTE, StartEntityWorkflowsInput,
+    SynopsisWorkflowInput, WriteSynopsisWorkflow, build_refresh_anime_workflow_id,
+    build_refresh_character_workflow_id, build_refresh_entity_workflow_id,
+    build_refresh_episode_workflow_id, build_write_synopsis_workflow_id, encode_workflow_input,
 };
 #[doc(inline)]
 pub use refresh_workflow::{
@@ -178,6 +192,8 @@ pub const fn has_page_fetcher(provider: Provider, entity_type: EntityType) -> bo
 pub enum WorkerQueueSpec {
     /// Registers workflows and core orchestration activities on `update-service`.
     UpdateService,
+    /// Registers episode airing tracking workflows on `episode-tracking` (`AutoUpgrade` when versioned).
+    EpisodeTracking,
     /// Registers provider fetch activities on `provider-<name>`.
     Provider(Provider),
     /// Registers AI activities on `agent-service`.
@@ -203,6 +219,7 @@ impl WorkerQueueSpec {
     pub const fn task_queue(self) -> &'static str {
         match self {
             Self::UpdateService => UPDATE_SERVICE_TASK_QUEUE,
+            Self::EpisodeTracking => EPISODE_TRACKING_TASK_QUEUE,
             Self::Provider(provider) => match provider {
                 Provider::Mal => "provider-mal",
                 Provider::AniList => "provider-anilist",
@@ -403,6 +420,8 @@ pub struct UpdateServiceWorkerConfig {
     pub refresh_settings: RefreshSettings,
     /// Page size, on-demand age and pending cap of the sweep and other bulk refresh starters.
     pub bulk_refresh_settings: BulkRefreshSettings,
+    /// Window, retry, and follow-up settings for episode airing tracking.
+    pub episode_tracking_settings: EpisodeTrackingSettings,
     /// Daily request budget used to compute `provider-anidb`'s fallback rate limit.
     pub anidb_daily_budget: NonZeroU32,
 }
@@ -471,8 +490,9 @@ pub fn build_worker_options(
 /// # fn example() -> Result<(), Box<dyn std::error::Error>> {
 /// use std::time::Duration;
 /// use temporal_workflows::{
-///     BulkRefreshSettings, DEFAULT_ANIDB_DAILY_BUDGET, RefreshSettings, UpdateServicePorts,
-///     UpdateServiceWorkerConfig, WorkerQueueSpec, build_update_service_worker_options,
+///     BulkRefreshSettings, DEFAULT_ANIDB_DAILY_BUDGET, EpisodeTrackingSettings, RefreshSettings,
+///     UpdateServicePorts, UpdateServiceWorkerConfig, WorkerQueueSpec,
+///     build_update_service_worker_options,
 /// };
 /// use temporalio_common::worker::WorkerDeploymentVersion;
 ///
@@ -486,6 +506,7 @@ pub fn build_worker_options(
 ///     ports: UpdateServicePorts::noop(),
 ///     refresh_settings: RefreshSettings::default(),
 ///     bulk_refresh_settings: BulkRefreshSettings::default(),
+///     episode_tracking_settings: EpisodeTrackingSettings::default(),
 ///     anidb_daily_budget: DEFAULT_ANIDB_DAILY_BUDGET,
 /// };
 /// let options = build_update_service_worker_options(WorkerQueueSpec::UpdateService, &config)?;
@@ -498,10 +519,18 @@ pub fn build_update_service_worker_options(
     queue_spec: WorkerQueueSpec,
     config: &UpdateServiceWorkerConfig,
 ) -> Result<WorkerOptions, WorkflowRegistrationError> {
+    let effective_versioning = match queue_spec {
+        WorkerQueueSpec::EpisodeTracking => config
+            .versioning_behavior
+            .map(|_| VersioningBehavior::AutoUpgrade),
+        WorkerQueueSpec::UpdateService
+        | WorkerQueueSpec::Provider(_)
+        | WorkerQueueSpec::AgentService => config.versioning_behavior,
+    };
     let builder = build_worker_options(
         queue_spec,
         config.deployment_version.clone(),
-        config.versioning_behavior,
+        effective_versioning,
     )
     .maybe_graceful_shutdown_period(config.graceful_shutdown_period);
 
@@ -511,6 +540,7 @@ pub fn build_update_service_worker_options(
                 config.ports.clone(),
                 config.refresh_settings.clone(),
                 config.bulk_refresh_settings,
+                config.episode_tracking_settings.clone(),
             ));
             let builder = builder.register_workflow::<RefreshAnimeWorkflow>()?;
             let builder = builder.register_workflow::<RefreshEpisodeWorkflow>()?;
@@ -520,6 +550,10 @@ pub fn build_update_service_worker_options(
             Ok(builder
                 .register_workflow::<LoadSeedReleaseWorkflow>()?
                 .build())
+        }
+        WorkerQueueSpec::EpisodeTracking => {
+            let builder = builder.register_workflow::<TrackEpisodesWorkflow>()?;
+            Ok(builder.register_workflow::<TrackEpisodeWorkflow>()?.build())
         }
         WorkerQueueSpec::Provider(provider) => {
             let policy = resolve_provider_worker_policy(provider, config.anidb_daily_budget);
@@ -610,7 +644,9 @@ mod spike {
 
         let builder = match queue_spec {
             WorkerQueueSpec::UpdateService => builder.register_workflow::<SpikeWorkflow>()?,
-            WorkerQueueSpec::Provider(_) | WorkerQueueSpec::AgentService => builder,
+            WorkerQueueSpec::EpisodeTracking
+            | WorkerQueueSpec::Provider(_)
+            | WorkerQueueSpec::AgentService => builder,
         };
 
         Ok(builder.build())
@@ -710,8 +746,10 @@ const _: () = {
     assert_send_sync::<PortError>();
     assert_send_sync::<ParseTriggerError>();
     assert_send_sync::<InvalidRefreshSettingsError>();
+    assert_send_sync::<InvalidEpisodeTrackingSettingsError>();
     assert_send_sync::<RefreshSettings>();
     assert_send_sync::<BulkRefreshSettings>();
+    assert_send_sync::<EpisodeTrackingSettings>();
     assert_send_sync::<ProviderWorkerPolicy>();
     assert_send_sync::<WorkerQueueSpec>();
     assert_send_sync::<UpdateServiceWorkerConfig>();
@@ -728,12 +766,123 @@ pub mod testing {
     //! partition per task queue. Each call starts its own server with in-memory
     //! storage, so tests never share workflows or pollers.
 
-    use temporalio_client::ClientOptions;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    use temporalio_client::tonic::Request;
+    use temporalio_client::{Client, ClientOptions, ConnectionOptions};
+    use temporalio_common::protos::temporal::api::testservice::v1::UnlockTimeSkippingRequest;
     use temporalio_sdk::testing::{
         LocalServer, LocalWorkflowEnvironmentOptions, WorkflowEnvironment, WorkflowEnvironmentError,
     };
+    use temporalio_sdk_core::ephemeral_server::{
+        EphemeralServer, TestServerConfig, default_cached_download,
+    };
+    use url::Url;
 
     use crate::{DEFAULT_TEMPORAL_NAMESPACE, REFRESH_TRIGGER_SEARCH_ATTRIBUTE};
+
+    /// Owned Temporal Java test server with automatic time skipping for long-timer tests.
+    #[derive(Debug)]
+    pub struct TimeSkippingEnvironment {
+        client: Client,
+        server: EphemeralServer,
+    }
+
+    impl TimeSkippingEnvironment {
+        /// Returns the client connected to the test server's `default` namespace.
+        #[must_use]
+        pub const fn client(&self) -> &Client {
+            &self.client
+        }
+
+        /// Reads the test server's current simulated UTC time.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if the `TestService.GetCurrentTime` RPC fails or returns no timestamp.
+        pub async fn current_time(&self) -> Result<SystemTime, String> {
+            let mut test_service = self.client.connection().test_service();
+            let response = test_service
+                .get_current_time(Request::new(()))
+                .await
+                .map_err(|err| format!("TestService.GetCurrentTime failed: {err}"))?
+                .into_inner();
+            let ts = response
+                .time
+                .ok_or_else(|| "TestService.GetCurrentTime returned no timestamp".to_owned())?;
+            let secs = u64::try_from(ts.seconds)
+                .map_err(|_| format!("negative test server timestamp seconds: {}", ts.seconds))?;
+            let nanos = u32::try_from(ts.nanos)
+                .map_err(|_| format!("invalid test server timestamp nanos: {}", ts.nanos))?;
+            Ok(UNIX_EPOCH + Duration::new(secs, nanos))
+        }
+
+        /// Unlocks automatic time skipping so sleeping workflows fast-forward through timers.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if `TestService.UnlockTimeSkipping` fails.
+        pub async fn unlock_time_skipping(&self) -> Result<(), String> {
+            let mut test_service = self.client.connection().test_service();
+            test_service
+                .unlock_time_skipping(Request::new(UnlockTimeSkippingRequest {}))
+                .await
+                .map_err(|err| format!("TestService.UnlockTimeSkipping failed: {err}"))?;
+            Ok(())
+        }
+
+        /// Shuts down the owned `temporal-test-server` process cleanly.
+        ///
+        /// # Errors
+        ///
+        /// Returns an error if stopping the ephemeral server process fails.
+        pub async fn shutdown(mut self) -> Result<(), String> {
+            self.server
+                .shutdown()
+                .await
+                .map_err(|err| format!("failed to shut down temporal-test-server: {err}"))
+        }
+    }
+
+    /// Starts a Temporal Java test server supporting automatic time skipping (`TestServerConfig`).
+    ///
+    /// Downloads and caches `temporal-test-server` in the system temp directory on first use.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `temporal-test-server` cannot be started or connected to.
+    pub async fn start_time_skipping_environment() -> Result<TimeSkippingEnvironment, String> {
+        let server_config = TestServerConfig::builder()
+            .exe(default_cached_download())
+            .startup_timeout(Duration::from_secs(30))
+            .build();
+        let mut server = server_config
+            .start_server()
+            .await
+            .map_err(|err| format!("failed to start temporal-test-server: {err}"))?;
+        let target = Url::parse(&format!("http://{}", server.target)).map_err(|err| {
+            format!(
+                "invalid temporal-test-server target {}: {err}",
+                server.target
+            )
+        })?;
+        let connection_options = ConnectionOptions::new(target)
+            .identity("temporalio-sdk-time-skipping".to_owned())
+            .client_name("temporalio-sdk".to_owned())
+            .client_version(env!("CARGO_PKG_VERSION").to_owned())
+            .build();
+        let client_options = ClientOptions::new("default").build();
+        let client = match Client::connect(connection_options, client_options).await {
+            Ok(client) => client,
+            Err(connect_err) => {
+                let _ = server.shutdown().await;
+                return Err(format!(
+                    "failed to connect client to temporal-test-server: {connect_err}"
+                ));
+            }
+        };
+        Ok(TimeSkippingEnvironment { client, server })
+    }
 
     /// Starts a dev server configured like Echora's development server.
     ///

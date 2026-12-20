@@ -2,8 +2,8 @@
 
 use echora_domain::EntityType as DbEntityType;
 use postgres_db::{
-    EPISODE_HASH_FORMAT, EpisodeCharacterInput, EpisodeListEntry, EpisodeReference,
-    EpisodeStreamingInput, EpisodeTitleInput, PageSource, SaveEpisodeInput,
+    EpisodeCharacterInput, EpisodeListEntry, EpisodeReference, EpisodeStreamingInput,
+    EpisodeTitleInput, PageSource, SaveEpisodeInput,
 };
 use prost::Message as _;
 use sha2::{Digest as _, Sha256};
@@ -23,6 +23,9 @@ use crate::service::{
     validate_merge_version,
 };
 use postgres_db::LookupText as _;
+
+/// Current canonical hash format prefix embedded in `episode.merged_record_hash`.
+const EPISODE_HASH_FORMAT: u16 = 1;
 
 /// Maps repeated proto `EpisodeReference` messages into `postgres_db` [`EpisodeReference`]s.
 ///
@@ -228,7 +231,6 @@ pub fn build_save_episode_input(
         streaming: mapped_streaming,
         characters: mapped_characters,
         merged_record_hash,
-        hash_format: EPISODE_HASH_FORMAT,
         merge_version,
         traceparent,
         page_sources,
@@ -307,14 +309,7 @@ pub fn compute_save_episode_hash(episode: &Episode) -> String {
     let encoded_bytes = canonical_episode.encode_to_vec();
     hasher.update(encoded_bytes.len().to_be_bytes());
     hasher.update(&encoded_bytes);
-    let digest = hasher.finalize();
-
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(hex, "{byte:02x}");
-    }
-    hex
+    format!("{EPISODE_HASH_FORMAT}:{:x}", hasher.finalize())
 }
 
 #[cfg(test)]

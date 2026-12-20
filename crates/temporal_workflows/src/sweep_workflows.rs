@@ -8,14 +8,17 @@
 use std::time::Duration;
 
 use temporalio_common::WorkflowDefinition as _;
-use temporalio_sdk::{ApplicationFailure, ContinueAsNewOptions, WorkflowContext, WorkflowResult};
+use temporalio_sdk::{ApplicationFailure, WorkflowContext, WorkflowResult};
 use temporalio_workflow::{TimerResult, WorkflowTermination};
 
 use crate::REFRESH_TRIGGER_SEARCH_ATTRIBUTE;
 use crate::activities::UpdateServiceActivities;
 use crate::refresh_entity_workflows::{RefreshCharacterWorkflow, RefreshEpisodeWorkflow};
 use crate::refresh_types::RefreshTrigger;
-use crate::refresh_workflow::{RefreshAnimeWorkflow, build_update_service_activity_options};
+use crate::refresh_workflow::{
+    RefreshAnimeWorkflow, build_continue_on_current_build_options,
+    build_update_service_activity_options,
+};
 use crate::seed_load_types::AGENT_RUN_WORKFLOW_TYPE;
 use crate::sweep_types::{
     BULK_CAPACITY_CHECK_INTERVAL, CountBulkCapacityInput, CountedRuns, DueCursor,
@@ -332,7 +335,7 @@ fn continue_sweep_as_new(
     ctx: &WorkflowContext<SweepCatalogueWorkflow>,
     next_input: SweepCatalogueInput,
 ) -> WorkflowResult<SweepCatalogueOutcome> {
-    match ctx.continue_as_new(next_input, ContinueAsNewOptions::default()) {
+    match ctx.continue_as_new(next_input, build_continue_on_current_build_options()) {
         Ok(never) => match never {},
         Err(termination) => Err(termination),
     }

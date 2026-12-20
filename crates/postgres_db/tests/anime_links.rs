@@ -1,7 +1,5 @@
 //! Integration tests for page ownership lookups, work creation, relinking, and soft deletion.
 
-// Rust guideline compliant 2026-10-09
-
 #![expect(
     clippy::expect_used,
     reason = "a failed setup step stops the test, as a test's own expect does"
@@ -16,12 +14,11 @@ use chrono::{Duration, Utc};
 use echora_domain::{EntityType, PageKey, Provider};
 use postgres_db::{
     AnimeCompanyInput, AnimeRelationClaimInput, AnimeRelationInput, AnimeRelationsAndGraphInput,
-    AnimeSourceMaterialInput, AnimeSourcePageRecord, CHARACTER_HASH_FORMAT,
-    CharacterAppearanceInput, CompanyXrefInput, DeleteAnimeInput, DeleteAnimeOutcome,
-    DueEntitiesQuery, EPISODE_HASH_FORMAT, EpisodeListEntry, EpisodeReference, FetchOutcome,
-    NewAnimeInput, PageMoveInput, PageObservation, PageOwnerRecord, PageRenameInput, PageResponse,
-    PageSource, SaveCharacterInput, SaveEpisodeInput, SourceMaterialXrefInput, create_anime,
-    delete_anime, delete_episode, find_entities_by_pages, link_anime_source_page,
+    AnimeSourceMaterialInput, AnimeSourcePageRecord, CharacterAppearanceInput, CompanyXrefInput,
+    DeleteAnimeInput, DeleteAnimeOutcome, DueEntitiesQuery, EpisodeListEntry, EpisodeReference,
+    FetchOutcome, NewAnimeInput, PageMoveInput, PageObservation, PageOwnerRecord, PageRenameInput,
+    PageResponse, PageSource, SaveCharacterInput, SaveEpisodeInput, SourceMaterialXrefInput,
+    create_anime, delete_anime, delete_episode, find_entities_by_pages, link_anime_source_page,
     list_anime_source_pages, list_character_anime, list_due_entities, list_requested_merges,
     load_anime, read_visible_anime, read_visible_episode, record_page_observation, relink_pages,
     save_anime, save_character, save_episode,
@@ -78,7 +75,6 @@ fn build_character_save(
         animeography,
         mangaography: Vec::new(),
         merged_record_hash: record_hash.to_owned(),
-        hash_format: CHARACTER_HASH_FORMAT,
         merge_version: 1,
         traceparent: None,
         page_sources: Vec::new(),
@@ -2857,7 +2853,6 @@ async fn delete_anime_soft_deletes_child_episodes_and_allows_survivor_to_reclaim
             streaming: Vec::new(),
             characters: Vec::new(),
             merged_record_hash: "merged-ep-1".to_owned(),
-            hash_format: EPISODE_HASH_FORMAT,
             merge_version: 1,
             traceparent: None,
             page_sources: Vec::new(),

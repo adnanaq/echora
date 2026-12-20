@@ -7,9 +7,8 @@
 //!   variables, or a profile in a `temporal.toml` file. An API key or a TLS setting turns
 //!   TLS on, and an address without a scheme gets `https://` when TLS is on, `http://`
 //!   otherwise.
-//! - Worker Versioning and shutdown drain: `WORKER_VERSIONING_ENABLED`,
-//!   `WORKER_VERSIONING_BEHAVIOR`, `WORKER_DEPLOYMENT_NAME`, `WORKER_BUILD_ID`, and
-//!   `WORKER_GRACEFUL_SHUTDOWN_SECONDS`.
+//! - Worker Versioning and shutdown drain: `WORKER_VERSIONING_BEHAVIOR`,
+//!   `WORKER_DEPLOYMENT_NAME`, `WORKER_BUILD_ID`, and `WORKER_GRACEFUL_SHUTDOWN_SECONDS`.
 //! - Downstream gRPC addresses and refresh defaults:
 //!   `POSTGRES_SERVICE_ADDRESS`, `ENRICHMENT_SERVICE_ADDRESS`, optional split
 //!   `ENRICHMENT_FETCH_SERVICE_ADDRESS` and `ENRICHMENT_MERGE_SERVICE_ADDRESS`,
@@ -17,6 +16,8 @@
 //!   `BUDGETED_PROVIDERS`, and `ANIDB_DAILY_BUDGET`.
 //! - The sweep and other bulk refresh starters: `SWEEP_PAGE_SIZE`,
 //!   `ON_DEMAND_REFRESH_AGE_YEARS`, and `MAX_PENDING_BULK_REFRESHES`.
+//! - Episode airing tracking: `EPISODE_TRACKING_WINDOW_DAYS`, `EPISODE_RETRY_DAYS`,
+//!   `EPISODE_FOLLOW_UP_DAYS`, `EPISODE_DAILY_RETRIES`, and `EPISODE_RETRY_WAIT_HOURS`.
 //!
 //! Temporal SDK Core OTLP metrics reuse [`common::CommonSettings`] (`OTEL_ENABLED`,
 //! `OTEL_ENABLE_METRICS`, `OTEL_EXPORTER_OTLP_ENDPOINT`, and `ENVIRONMENT`) rather than
@@ -41,7 +42,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, anyhow, bail, ensure};
-use common::CommonSettings;
+use common::{CommonSettings, build_service_attributes};
 use echora_domain::Provider;
 use futures::future::join_all;
 #[doc(inline)]
@@ -55,13 +56,17 @@ use object_store::ObjectStore;
 use object_store::prefix::PrefixStore;
 use temporal_workflows::{
     BulkRefreshSettings, DEFAULT_ANIDB_DAILY_BUDGET, DEFAULT_BUDGETED_PROVIDERS,
+    DEFAULT_EPISODE_DAILY_RETRIES, DEFAULT_EPISODE_FOLLOW_UP_DAYS, DEFAULT_EPISODE_RETRY_DAYS,
+    DEFAULT_EPISODE_RETRY_WAIT_HOURS, DEFAULT_EPISODE_TRACKING_WINDOW_DAYS,
     DEFAULT_MAX_PENDING_BULK_REFRESHES, DEFAULT_MERGE_FIRST_WAIT_MINUTES, DEFAULT_MERGE_VERSION,
     DEFAULT_ON_DEMAND_REFRESH_AGE_YEARS, DEFAULT_REFRESH_AFTER_DAYS, DEFAULT_SWEEP_PAGE_SIZE,
-    DEFAULT_TEMPORAL_NAMESPACE, LoadSeedReleaseInput, LoadSeedReleaseWorkflow,
-    PAGE_FETCH_PROVIDERS, REFRESH_TRIGGER_SEARCH_ATTRIBUTE, REQUESTED_MERGES_INTERVAL,
-    REQUESTED_MERGES_SCHEDULE_ID, RefreshSettings, RequestedMergesWorkflow, SECONDS_PER_MINUTE,
-    SEED_LOAD_WORKFLOW_ID, SWEEP_CATALOGUE_INTERVAL, SWEEP_CATALOGUE_SCHEDULE_ID,
-    SweepCatalogueInput, SweepCatalogueWorkflow, UPDATE_SERVICE_TASK_QUEUE, UpdateServicePorts,
+    DEFAULT_TEMPORAL_NAMESPACE, EPISODE_TRACKING_TASK_QUEUE, EpisodeTrackingSettings,
+    LoadSeedReleaseInput, LoadSeedReleaseWorkflow, PAGE_FETCH_PROVIDERS,
+    REFRESH_TRIGGER_SEARCH_ATTRIBUTE, REQUESTED_MERGES_INTERVAL, REQUESTED_MERGES_SCHEDULE_ID,
+    RefreshSettings, RequestedMergesWorkflow, SECONDS_PER_MINUTE, SEED_LOAD_WORKFLOW_ID,
+    SWEEP_CATALOGUE_INTERVAL, SWEEP_CATALOGUE_SCHEDULE_ID, SweepCatalogueInput,
+    SweepCatalogueWorkflow, TRACK_EPISODES_INTERVAL, TRACK_EPISODES_SCHEDULE_ID,
+    TrackEpisodesWorkflow, UPDATE_SERVICE_TASK_QUEUE, UpdateServicePorts,
     UpdateServiceWorkerConfig, WorkerQueueSpec, build_update_service_worker_options,
     resolve_provider_worker_policy,
 };
@@ -99,6 +104,9 @@ use tokio::sync::watch;
 use tonic::transport::Endpoint;
 use tracing::{Level, event};
 use url::Url;
+
+/// Name this service reports in its traces, metrics and logs.
+pub const SERVICE_NAME: &str = "echora-update-service";
 
 /// Default PostgreSQL Service gRPC URL for local development.
 const DEFAULT_POSTGRES_SERVICE_ADDRESS: &str = "http://localhost:8004";
@@ -166,7 +174,7 @@ impl QueueConfigSettings {
     ///
     /// let vars = HashMap::from([
     ///     ("TEMPORAL_ADDRESS".to_owned(), "temporal:7233".to_owned()),
-    ///     ("WORKER_VERSIONING_ENABLED".to_owned(), "true".to_owned()),
+    ///     ("WORKER_BUILD_ID".to_owned(), "build-1".to_owned()),
     /// ]);
     /// let settings = QueueConfigSettings::from_vars(&vars)?;
     /// assert_eq!(settings.connection.target.as_str(), "http://temporal:7233/");
@@ -267,6 +275,8 @@ pub struct UpdateServiceSettings {
     pub budgeted_providers: BTreeSet<Provider>,
     /// Page size, on-demand age and pending cap of the sweep and other bulk refresh starters.
     pub bulk_refresh_settings: BulkRefreshSettings,
+    /// Window, retry, and follow-up settings for episode airing tracking.
+    pub episode_tracking_settings: EpisodeTrackingSettings,
     /// Where the seed load reads the cleaned seed and writes its plan (`SEED_STORE_URL`,
     /// default `file:///app/data/seed_cleaning`).
     pub seed_store_url: Url,
@@ -299,10 +309,8 @@ impl UpdateServiceSettings {
     ///
     /// - `TEMPORAL_ADDRESS` is blank or not a `host:port` address or URL without
     ///   a path, or the TLS variables are inconsistent (a client certificate without its key);
-    /// - `WORKER_VERSIONING_ENABLED` is not one of `true`, `false`, `1`, `0`, `yes` or `no`;
-    /// - `WORKER_VERSIONING_BEHAVIOR` is not `pinned` or `auto_upgrade`, or is
-    ///   set while Worker Versioning is off;
-    /// - Worker Versioning is on and `WORKER_BUILD_ID` is unset;
+    /// - `WORKER_VERSIONING_BEHAVIOR` is not `pinned` or `auto_upgrade`, or only one of
+    ///   `WORKER_BUILD_ID` and `WORKER_VERSIONING_BEHAVIOR` is set;
     /// - `POSTGRES_SERVICE_ADDRESS`, `ENRICHMENT_SERVICE_ADDRESS`,
     ///   `ENRICHMENT_FETCH_SERVICE_ADDRESS`, or `ENRICHMENT_MERGE_SERVICE_ADDRESS` is not a
     ///   valid URL without a path;
@@ -312,6 +320,8 @@ impl UpdateServiceSettings {
     /// - `BUDGETED_PROVIDERS` names an unknown provider;
     /// - `SWEEP_PAGE_SIZE` is outside `1..=1000`, `ON_DEMAND_REFRESH_AGE_YEARS` is above
     ///   `1000`, or `MAX_PENDING_BULK_REFRESHES` is `0`;
+    /// - `EPISODE_TRACKING_WINDOW_DAYS`, `EPISODE_RETRY_DAYS`, `EPISODE_FOLLOW_UP_DAYS`,
+    ///   `EPISODE_DAILY_RETRIES`, or `EPISODE_RETRY_WAIT_HOURS` is malformed or out of range;
     /// - `SEED_STORE_URL` is not a URL of a store `object_store` knows, such as `file://` or
     ///   `s3://`.
     ///
@@ -394,6 +404,7 @@ impl UpdateServiceSettings {
         )?;
         let budgeted_providers = parse_budgeted_providers(lookup("BUDGETED_PROVIDERS"))?;
         let bulk_refresh_settings = load_bulk_refresh_settings(&lookup)?;
+        let episode_tracking_settings = load_episode_tracking_settings(&lookup)?;
         let seed_store_url = parse_seed_store_url(
             find_non_blank(&lookup, "SEED_STORE_URL")
                 .as_deref()
@@ -415,6 +426,7 @@ impl UpdateServiceSettings {
             anidb_daily_budget: queue_settings.anidb_daily_budget,
             budgeted_providers,
             bulk_refresh_settings,
+            episode_tracking_settings,
             seed_store_url,
             graceful_shutdown_period: Duration::from_secs(graceful_shutdown_seconds),
         })
@@ -504,13 +516,14 @@ impl fmt::Debug for UpdateServiceSettings {
             .field("anidb_daily_budget", &self.anidb_daily_budget)
             .field("budgeted_providers", &self.budgeted_providers)
             .field("bulk_refresh_settings", &self.bulk_refresh_settings)
+            .field("episode_tracking_settings", &self.episode_tracking_settings)
             .field("seed_store_url", &self.seed_store_url.as_str())
             .field("graceful_shutdown_period", &self.graceful_shutdown_period)
             .finish_non_exhaustive()
     }
 }
 
-/// Lists every task queue the Update Service polls, `update-service` first.
+/// Lists every task queue the Update Service polls, `update-service` and `episode-tracking` first.
 ///
 /// One provider queue follows for each provider in [`PAGE_FETCH_PROVIDERS`], in that order.
 ///
@@ -523,13 +536,15 @@ impl fmt::Debug for UpdateServiceSettings {
 /// use update_service::list_worker_queue_specs;
 ///
 /// let specs = list_worker_queue_specs();
-/// assert_eq!(specs.len(), 1 + PAGE_FETCH_PROVIDERS.len());
+/// assert_eq!(specs.len(), 2 + PAGE_FETCH_PROVIDERS.len());
 /// assert_eq!(specs[0], WorkerQueueSpec::UpdateService);
+/// assert_eq!(specs[1], WorkerQueueSpec::EpisodeTracking);
 /// ```
 #[must_use]
 pub fn list_worker_queue_specs() -> Vec<WorkerQueueSpec> {
-    let mut specs = Vec::with_capacity(1 + PAGE_FETCH_PROVIDERS.len());
+    let mut specs = Vec::with_capacity(2 + PAGE_FETCH_PROVIDERS.len());
     specs.push(WorkerQueueSpec::UpdateService);
+    specs.push(WorkerQueueSpec::EpisodeTracking);
     specs.extend(
         PAGE_FETCH_PROVIDERS
             .into_iter()
@@ -557,13 +572,7 @@ pub fn build_runtime_options(common_settings: &CommonSettings) -> anyhow::Result
         "OTEL_EXPORTER_OTLP_ENDPOINT",
         &common_settings.observability.otel_exporter_otlp_endpoint,
     )?;
-    let global_tags = HashMap::from([
-        ("service.name".to_owned(), "update-service".to_owned()),
-        (
-            "deployment.environment.name".to_owned(),
-            common_settings.environment.clone(),
-        ),
-    ]);
+    let global_tags = build_service_attributes(SERVICE_NAME, &common_settings.environment);
     let collector_options = OtelCollectorOptions::builder()
         .url(endpoint)
         .global_tags(global_tags)
@@ -601,7 +610,7 @@ pub fn build_runtime_options(common_settings: &CommonSettings) -> anyhow::Result
 ///
 /// let settings = UpdateServiceSettings::from_vars(&HashMap::new())?;
 /// let options = build_all_worker_options(&settings, &UpdateServicePorts::noop())?;
-/// assert_eq!(options.len(), 1 + PAGE_FETCH_PROVIDERS.len());
+/// assert_eq!(options.len(), 2 + PAGE_FETCH_PROVIDERS.len());
 /// # Ok(())
 /// # }
 /// ```
@@ -616,6 +625,7 @@ pub fn build_all_worker_options(
         ports: ports.clone(),
         refresh_settings: settings.refresh_settings(),
         bulk_refresh_settings: settings.bulk_refresh_settings,
+        episode_tracking_settings: settings.episode_tracking_settings.clone(),
         anidb_daily_budget: settings.anidb_daily_budget,
     };
     list_worker_queue_specs()
@@ -1133,6 +1143,7 @@ pub async fn create_or_update_schedules(client: &Client) -> anyhow::Result<()> {
     create_or_update_schedule(
         client,
         SWEEP_CATALOGUE_SCHEDULE_ID,
+        UPDATE_SERVICE_TASK_QUEUE,
         || SweepCatalogueWorkflow::run,
         SweepCatalogueInput::default(),
         SWEEP_CATALOGUE_INTERVAL,
@@ -1141,21 +1152,32 @@ pub async fn create_or_update_schedules(client: &Client) -> anyhow::Result<()> {
     create_or_update_schedule(
         client,
         REQUESTED_MERGES_SCHEDULE_ID,
+        UPDATE_SERVICE_TASK_QUEUE,
         || RequestedMergesWorkflow::run,
         (),
         REQUESTED_MERGES_INTERVAL,
     )
+    .await?;
+    create_or_update_schedule(
+        client,
+        TRACK_EPISODES_SCHEDULE_ID,
+        EPISODE_TRACKING_TASK_QUEUE,
+        || TrackEpisodesWorkflow::run,
+        (),
+        TRACK_EPISODES_INTERVAL,
+    )
     .await
 }
 
-/// Creates the schedule `schedule_id` starting the workflow `build_workflow` returns with `input`
-/// every `interval`, or updates it.
+/// Creates the schedule `schedule_id` starting the workflow `build_workflow` returns on
+/// `task_queue` with `input` every `interval`, or updates it.
 ///
 /// An existing schedule is updated only when its action, spec or overlap policy differs; see
 /// [`create_or_update_schedules`].
 async fn create_or_update_schedule<W>(
     client: &Client,
     schedule_id: &str,
+    task_queue: &str,
     build_workflow: impl Fn() -> W,
     input: W::Input,
     interval: Duration,
@@ -1168,7 +1190,7 @@ where
         .action(ScheduleAction::start_workflow(
             build_workflow(),
             input.clone(),
-            UPDATE_SERVICE_TASK_QUEUE,
+            task_queue,
             schedule_id,
         ))
         .spec(ScheduleSpec::from_interval(interval))
@@ -1180,13 +1202,22 @@ where
                 name: "update_service.schedule.created",
                 Level::INFO,
                 schedule.id = schedule_id,
+                schedule.task_queue = task_queue,
                 schedule.interval_seconds = interval.as_secs(),
-                "created schedule {{schedule.id}} every {{schedule.interval_seconds}} seconds",
+                "created schedule {{schedule.id}} on {{schedule.task_queue}} every {{schedule.interval_seconds}} seconds",
             );
             Ok(())
         }
         Err(ScheduleError::Rpc(status)) if status.code() == Code::AlreadyExists => {
-            update_schedule_when_changed(client, schedule_id, build_workflow, input, interval).await
+            update_schedule_when_changed(
+                client,
+                schedule_id,
+                task_queue,
+                build_workflow,
+                input,
+                interval,
+            )
+            .await
         }
         Err(other) => {
             Err(anyhow::Error::from(other)
@@ -1195,8 +1226,8 @@ where
     }
 }
 
-/// Sets the existing schedule `schedule_id` to start the workflow `build_workflow` returns with
-/// `input` every `interval` with the `Skip` policy.
+/// Sets the existing schedule `schedule_id` to start the workflow `build_workflow` returns on
+/// `task_queue` with `input` every `interval` with the `Skip` policy.
 ///
 /// The update starts from the described schedule, so its pause and note stay, and it is sent
 /// only when the action, the spec or the overlap policy differs. The action is replaced when its
@@ -1205,6 +1236,7 @@ where
 async fn update_schedule_when_changed<W>(
     client: &Client,
     schedule_id: &str,
+    task_queue: &str,
     build_workflow: impl Fn() -> W,
     input: W::Input,
     interval: Duration,
@@ -1222,6 +1254,7 @@ where
         client,
         &description.action(),
         schedule_id,
+        task_queue,
         &build_workflow(),
         &input,
     )
@@ -1238,7 +1271,7 @@ where
         update.set_action(ScheduleAction::start_workflow(
             build_workflow(),
             input,
-            UPDATE_SERVICE_TASK_QUEUE,
+            task_queue,
             schedule_id,
         ));
     }
@@ -1250,13 +1283,15 @@ where
         name: "update_service.schedule.updated",
         Level::INFO,
         schedule.id = schedule_id,
+        schedule.task_queue = task_queue,
         schedule.interval_seconds = interval.as_secs(),
-        "updated schedule {{schedule.id}} to every {{schedule.interval_seconds}} seconds",
+        "updated schedule {{schedule.id}} on {{schedule.task_queue}} to every {{schedule.interval_seconds}} seconds",
     );
     Ok(())
 }
 
-/// Returns whether a schedule's stored `action` starts `workflow` with `input` as `schedule_id`.
+/// Returns whether a schedule's stored `action` starts `workflow` on `task_queue` with `input`
+/// as `schedule_id`.
 ///
 /// Compares the stored input payloads with `input` encoded by the client's data converter, as
 /// the schedule stored it. An input that encodes to no payloads, such as `()`, is stored as none.
@@ -1268,6 +1303,7 @@ async fn is_schedule_action_current<W>(
     client: &Client,
     action: &ScheduleDescriptionAction,
     schedule_id: &str,
+    task_queue: &str,
     workflow: &W,
     input: &W::Input,
 ) -> anyhow::Result<bool>
@@ -1287,7 +1323,7 @@ where
         .await
         .with_context(|| format!("failed to encode the input of schedule {schedule_id}"))?;
     Ok(start_action.workflow_type() == workflow.name()
-        && start_action.task_queue() == UPDATE_SERVICE_TASK_QUEUE
+        && start_action.task_queue() == task_queue
         && start_action.workflow_id() == schedule_id
         && start_action.raw_args().unwrap_or_default() == expected_payloads.as_slice())
 }
@@ -1344,25 +1380,68 @@ fn load_bulk_refresh_settings(
         .map_err(|settings_error| anyhow!("invalid sweep settings: {settings_error}"))
 }
 
+/// Loads the five episode tracking settings and validates their bounds.
+fn load_episode_tracking_settings(
+    lookup: &impl Fn(&str) -> Option<String>,
+) -> anyhow::Result<EpisodeTrackingSettings> {
+    let window_days = parse_int(
+        "EPISODE_TRACKING_WINDOW_DAYS",
+        find_non_blank(lookup, "EPISODE_TRACKING_WINDOW_DAYS"),
+        DEFAULT_EPISODE_TRACKING_WINDOW_DAYS,
+    )?;
+    let retry_days = parse_int(
+        "EPISODE_RETRY_DAYS",
+        find_non_blank(lookup, "EPISODE_RETRY_DAYS"),
+        DEFAULT_EPISODE_RETRY_DAYS,
+    )?;
+    let follow_up_days = parse_follow_up_days(lookup("EPISODE_FOLLOW_UP_DAYS"))?;
+    let daily_retries = parse_int(
+        "EPISODE_DAILY_RETRIES",
+        find_non_blank(lookup, "EPISODE_DAILY_RETRIES"),
+        DEFAULT_EPISODE_DAILY_RETRIES,
+    )?;
+    let retry_wait_hours = parse_int(
+        "EPISODE_RETRY_WAIT_HOURS",
+        find_non_blank(lookup, "EPISODE_RETRY_WAIT_HOURS"),
+        DEFAULT_EPISODE_RETRY_WAIT_HOURS,
+    )?;
+    EpisodeTrackingSettings::new()
+        .try_with_window_days(window_days)
+        .and_then(|settings| settings.try_with_retry_days(retry_days))
+        .and_then(|settings| settings.try_with_follow_up_days(follow_up_days))
+        .map(|settings| settings.with_daily_retries(daily_retries))
+        .and_then(|settings| settings.try_with_retry_wait_hours(retry_wait_hours))
+        .map_err(|settings_error| anyhow!("invalid episode tracking settings: {settings_error}"))
+}
+
+/// Parses `EPISODE_FOLLOW_UP_DAYS`, a comma-separated list of whole days.
+///
+/// Unset keeps [`DEFAULT_EPISODE_FOLLOW_UP_DAYS`]; set to blank disables follow-ups (`vec![]`).
+fn parse_follow_up_days(raw_value: Option<String>) -> anyhow::Result<Vec<u32>> {
+    let Some(days_text) = raw_value else {
+        return Ok(DEFAULT_EPISODE_FOLLOW_UP_DAYS.to_vec());
+    };
+    let trimmed = days_text.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    trimmed
+        .split(',')
+        .map(|raw_entry| {
+            let entry_text = raw_entry.trim();
+            entry_text.parse::<u32>().with_context(|| {
+                format!(
+                    "invalid EPISODE_FOLLOW_UP_DAYS: {entry_text:?} in {days_text:?} must be a positive whole day integer"
+                )
+            })
+        })
+        .collect()
+}
+
 fn find_non_blank(lookup: impl Fn(&str) -> Option<String>, key: &str) -> Option<String> {
     lookup(key)
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
-}
-
-fn parse_bool_flag(
-    name: &str,
-    raw_value: Option<String>,
-    default_value: bool,
-) -> anyhow::Result<bool> {
-    let Some(value) = raw_value else {
-        return Ok(default_value);
-    };
-    match value.to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" => Ok(true),
-        "0" | "false" | "no" => Ok(false),
-        _ => bail!("invalid {name}: {value:?} (expected true, false, 1, 0, yes or no)"),
-    }
 }
 
 fn parse_optional_grpc_endpoint_url(
@@ -1456,21 +1535,24 @@ fn parse_positive_budget(
 fn load_worker_versioning(
     lookup: &impl Fn(&str) -> Option<String>,
 ) -> anyhow::Result<(WorkerDeploymentVersion, Option<VersioningBehavior>)> {
-    let versioning_enabled = parse_bool_flag(
-        "WORKER_VERSIONING_ENABLED",
-        find_non_blank(lookup, "WORKER_VERSIONING_ENABLED"),
-        false,
-    )?;
-    let versioning_behavior = resolve_versioning_behavior(
-        versioning_enabled,
-        find_non_blank(lookup, "WORKER_VERSIONING_BEHAVIOR"),
-    )?;
-    let build_id = match find_non_blank(lookup, "WORKER_BUILD_ID") {
-        Some(build_id) => build_id,
-        None if versioning_enabled => {
-            bail!("WORKER_BUILD_ID must be set when WORKER_VERSIONING_ENABLED is true")
+    let raw_build_id = find_non_blank(lookup, "WORKER_BUILD_ID");
+    let raw_behavior = find_non_blank(lookup, "WORKER_VERSIONING_BEHAVIOR");
+    let (build_id, versioning_behavior) = match (raw_build_id, raw_behavior) {
+        (None, None) => (env!("CARGO_PKG_VERSION").to_owned(), None),
+        (Some(build_id), Some(behavior_text)) => {
+            (build_id, Some(parse_versioning_behavior(&behavior_text)?))
         }
-        None => env!("CARGO_PKG_VERSION").to_owned(),
+        (Some(build_id), None) => bail!(
+            "WORKER_VERSIONING_BEHAVIOR must be set when WORKER_BUILD_ID ({build_id:?}) is set \
+             (expected pinned or auto_upgrade)"
+        ),
+        (None, Some(behavior_text)) => {
+            // Validate the behavior value first so a typo is reported clearly alongside the missing build ID.
+            let _ = parse_versioning_behavior(&behavior_text)?;
+            bail!(
+                "WORKER_BUILD_ID must be set when WORKER_VERSIONING_BEHAVIOR ({behavior_text:?}) is set"
+            );
+        }
     };
     let deployment_name = find_non_blank(lookup, "WORKER_DEPLOYMENT_NAME")
         .unwrap_or_else(|| UPDATE_SERVICE_TASK_QUEUE.to_owned());
@@ -1481,24 +1563,13 @@ fn load_worker_versioning(
     Ok((deployment_version, versioning_behavior))
 }
 
-fn resolve_versioning_behavior(
-    versioning_enabled: bool,
-    raw_value: Option<String>,
-) -> anyhow::Result<Option<VersioningBehavior>> {
-    let behavior = match raw_value.as_deref().map(str::to_ascii_lowercase).as_deref() {
-        None | Some("pinned") => VersioningBehavior::Pinned,
-        Some("auto_upgrade" | "auto-upgrade") => VersioningBehavior::AutoUpgrade,
-        Some(_) => bail!(
-            "invalid WORKER_VERSIONING_BEHAVIOR: {:?} (expected pinned or auto_upgrade)",
-            raw_value.unwrap_or_default()
+fn parse_versioning_behavior(raw_value: &str) -> anyhow::Result<VersioningBehavior> {
+    match raw_value.to_ascii_lowercase().as_str() {
+        "pinned" => Ok(VersioningBehavior::Pinned),
+        "auto_upgrade" | "auto-upgrade" => Ok(VersioningBehavior::AutoUpgrade),
+        _ => bail!(
+            "invalid WORKER_VERSIONING_BEHAVIOR: {raw_value:?} (expected pinned or auto_upgrade)"
         ),
-    };
-    match (versioning_enabled, raw_value) {
-        (true, _) => Ok(Some(behavior)),
-        (false, None) => Ok(None),
-        (false, Some(_)) => {
-            bail!("WORKER_VERSIONING_BEHAVIOR is set but WORKER_VERSIONING_ENABLED is not true")
-        }
     }
 }
 

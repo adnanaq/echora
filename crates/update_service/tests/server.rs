@@ -158,12 +158,12 @@ async fn update_service_unreachable_server_exits_nonzero() -> anyhow::Result<()>
 
 #[tokio::test]
 async fn update_service_invalid_versioning_setting_exits_nonzero() -> anyhow::Result<()> {
-    let mut worker = start_worker_process(&[("WORKER_VERSIONING_ENABLED", "maybe")])?;
+    let mut worker = start_worker_process(&[("WORKER_VERSIONING_BEHAVIOR", "maybe")])?;
     let exit_status = wait_for_exit(&mut worker.child).await?;
     let stderr_text = read_stderr(&mut worker.child)?;
     ensure!(!exit_status.success());
     ensure!(
-        stderr_text.contains("WORKER_VERSIONING_ENABLED"),
+        stderr_text.contains("WORKER_VERSIONING_BEHAVIOR"),
         "{stderr_text}"
     );
     Ok(())
@@ -179,7 +179,7 @@ async fn update_service_configure_queues_subcommand_applies_limits_and_exits_zer
             ("TEMPORAL_ADDRESS", address.as_str()),
             ("ANIDB_DAILY_BUDGET", "180"),
             // Worker-only settings must not break configure-queues.
-            ("WORKER_VERSIONING_ENABLED", "true"),
+            ("WORKER_VERSIONING_BEHAVIOR", "pinned"),
             ("POSTGRES_SERVICE_ADDRESS", "ftp://invalid/path"),
         ],
     )?;
@@ -239,10 +239,37 @@ async fn update_service_help_flag_prints_usage_and_exits_zero() -> anyhow::Resul
             "{flag} exit {exit_status}: {stderr_text}"
         );
         ensure!(
-            stdout_text.contains("usage: update_service [configure-queues | start-seed-load <seed-key> <seed-sha256> | --help]"),
+            stdout_text.contains(
+                "usage: update_service [configure-queues | start-seed-load <seed-key> <seed-sha256> | --help]"
+            ),
             "{stdout_text}"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn update_service_start_seed_load_subcommand_starts_one_load() -> anyhow::Result<()> {
+    let (environment, address) = start_local_environment_on_free_port().await?;
+    let seed_sha256 = "0".repeat(64);
+    let load_args = ["start-seed-load", "cleaned_seed.jsonl", &seed_sha256];
+    let load_vars = [("TEMPORAL_ADDRESS", address.as_str())];
+
+    let mut first_load = start_update_service_process(&load_args, &load_vars)?;
+    let first_status = wait_for_exit(&mut first_load.child).await?;
+    ensure!(
+        first_status.success(),
+        "first load exit {first_status}: {}",
+        read_stderr(&mut first_load.child)?
+    );
+
+    let mut second_load = start_update_service_process(&load_args, &load_vars)?;
+    let second_status = wait_for_exit(&mut second_load.child).await?;
+    let second_stderr = read_stderr(&mut second_load.child)?;
+    ensure!(!second_status.success());
+    ensure!(second_stderr.contains("already running"), "{second_stderr}");
+
+    environment.shutdown().await?;
     Ok(())
 }
 
@@ -279,7 +306,9 @@ async fn update_service_unknown_cli_arg_exits_nonzero() -> anyhow::Result<()> {
         let stderr_text = read_stderr(&mut process.child)?;
         ensure!(!exit_status.success());
         ensure!(
-            stderr_text.contains("usage: update_service [configure-queues | start-seed-load <seed-key> <seed-sha256> | --help]"),
+            stderr_text.contains(
+                "usage: update_service [configure-queues | start-seed-load <seed-key> <seed-sha256> | --help]"
+            ),
             "{stderr_text}"
         );
     }

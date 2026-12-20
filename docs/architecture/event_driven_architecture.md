@@ -195,12 +195,12 @@ Each save stores the merged entity in its tables (see [[Database Schema]]) and w
 const ANIME_CREATED_SUBJECT: &str = "anime.created";
 /// Subject of the notice for a later change to a work.
 const ANIME_UPDATED_SUBJECT: &str = "anime.updated";
-/// Format of `merged_record_hash`. Raising it makes every entity's next save count as a change.
-const HASH_FORMAT: i16 = 1;
+/// Format prefix of `merged_record_hash` (e.g. `"1:<hash>"`). Raising it makes every entity's next save count as a change.
+const HASH_FORMAT_PREFIX: &str = "1:";
 
 let mut transaction = pool.begin().await?;
-// Canonical hash of everything the save writes: the work and its episode list
-let record_hash = hash_merged_record(&merged_anime, &episodes);
+// Version-prefixed canonical hash of everything the save writes: the work and its episode list
+let record_hash = format!("{HASH_FORMAT_PREFIX}{}", hash_merged_record(&merged_anime, &episodes));
 
 let stored_work = sqlx::query!(
     "SELECT version, merged_record_hash, merged_at FROM anime WHERE id = $1 FOR UPDATE",
@@ -222,9 +222,9 @@ if stored_work.merged_record_hash.as_deref() != Some(record_hash.as_str()) {
     };
     write_anime_tables(&mut transaction, anime_id, &merged_anime).await?;
     sqlx::query!(
-        "UPDATE anime SET version = $2, merged_record_hash = $3, hash_format = $4,
+        "UPDATE anime SET version = $2, merged_record_hash = $3,
                           merged_at = coalesce(merged_at, now()) WHERE id = $1",
-        anime_id, version, record_hash, HASH_FORMAT,
+        anime_id, version, record_hash,
     )
     .execute(&mut *transaction)
     .await?;
@@ -273,7 +273,7 @@ fn map_db_error(error: &postgres_db::Error) -> Status {
 
 ~~It sorts its keys and writes the shared tables (`genre`, `tag`, `company`, `character`, `graph_edge` and the others) in a fixed order, so two refreshes saving at once take their locks in the same order and cannot deadlock. (ECHO-98)~~
 
-~~The episode-aired notification is not written by a save. `MarkEpisodeAired` writes it, once, when episode tracking confirms the episode aired. (ECHO-103)~~
+~~The episode-aired notification is not written by a save. `MarkEpisodeAired` writes it, once, when episode tracking confirms the episode aired. (ECHO-103)~~ It is written again only when the episode's air time later moves to more than a day after the notification. (~~ECHO-118~~)
 
 ### 2. The outbox relay publishes
 
