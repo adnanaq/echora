@@ -35,9 +35,10 @@ futures = { version = "0.3", default-features = false, features = ["std"] }
 icu_properties = { version = "2.4", default-features = false }
 mimalloc = { version = "0.1", default-features = false }
 object_store = { version = "0.14", default-features = false }
-opentelemetry = { version = "0.30", default-features = false, features = ["trace", "metrics", "logs"] }
-opentelemetry-otlp = { version = "0.30", default-features = false, features = ["grpc-tonic", "trace", "metrics", "logs"] }
-opentelemetry_sdk = { version = "0.30", default-features = false, features = ["rt-tokio", "trace", "metrics", "logs"] }
+opentelemetry = { version = "0.32", default-features = false, features = ["trace", "metrics", "logs"] }
+opentelemetry-otlp = { version = "0.32", default-features = false, features = ["grpc-tonic", "trace", "metrics", "logs"] }
+opentelemetry-resource-detectors = { version = "0.12", default-features = false }
+opentelemetry_sdk = { version = "0.32", default-features = false, features = ["rt-tokio", "trace", "metrics", "logs"] }
 prost = { version = "0.14", default-features = false }
 prost-build = { version = "0.14", default-features = false }
 prost-types = { version = "0.14", default-features = false }
@@ -60,7 +61,7 @@ tonic-health = { version = "0.14", default-features = false }
 tonic-prost = { version = "0.14", default-features = false }
 tonic-prost-build = { version = "0.14", default-features = false }
 tracing = { version = "0.1", default-features = false, features = ["std", "attributes"] }
-tracing-opentelemetry = { version = "0.31", default-features = false }
+tracing-opentelemetry = { version = "0.33", default-features = false }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "env-filter", "json", "ansi"] }
 tracing-test = { version = "0.2", default-features = false }
 uuid = { version = "1.16", default-features = false, features = ["std", "v7"] }

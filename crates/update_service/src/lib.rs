@@ -42,7 +42,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context as _, anyhow, bail, ensure};
-use common::CommonSettings;
+use common::{CommonSettings, build_service_attributes};
 use echora_domain::Provider;
 use futures::future::join_all;
 #[doc(inline)]
@@ -572,13 +572,7 @@ pub fn build_runtime_options(common_settings: &CommonSettings) -> anyhow::Result
         "OTEL_EXPORTER_OTLP_ENDPOINT",
         &common_settings.observability.otel_exporter_otlp_endpoint,
     )?;
-    let global_tags = HashMap::from([
-        ("service.name".to_owned(), SERVICE_NAME.to_owned()),
-        (
-            "deployment.environment.name".to_owned(),
-            common_settings.environment.clone(),
-        ),
-    ]);
+    let global_tags = build_service_attributes(SERVICE_NAME, &common_settings.environment);
     let collector_options = OtelCollectorOptions::builder()
         .url(endpoint)
         .global_tags(global_tags)

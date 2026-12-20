@@ -318,9 +318,10 @@ name = "common"
 version = "0.1.0"
 dependencies = [
  "dotenvy",
- "opentelemetry 0.30.0",
- "opentelemetry-otlp 0.30.0",
- "opentelemetry_sdk 0.30.0",
+ "opentelemetry",
+ "opentelemetry-otlp",
+ "opentelemetry-resource-detectors",
+ "opentelemetry_sdk",
  "tokio",
  "tracing",
  "tracing-opentelemetry",
@@ -597,11 +598,11 @@ dependencies = [
 name = "echora_protos"
 version = "0.1.0"
 dependencies = [
- "prost 0.14.6",
+ "prost",
  "prost-build",
  "prost-types",
  "protoc-bin-vendored",
- "tonic 0.14.9",
+ "tonic",
  "tonic-prost",
  "tonic-prost-build",
 ]
@@ -1897,20 +1898,6 @@ checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
 
 [[package]]
 name = "opentelemetry"
-version = "0.30.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aaf416e4cb72756655126f7dd7bb0af49c674f4c1b9903e80c009e0c37e552e6"
-dependencies = [
- "futures-core",
- "futures-sink",
- "js-sys",
- "pin-project-lite",
- "thiserror",
- "tracing",
-]
-
-[[package]]
-name = "opentelemetry"
 version = "0.32.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b0142c63252a9e054e68a4c61a5778f7b14f576274d593f8ce883d191a099682"
@@ -1931,24 +1918,8 @@ dependencies = [
  "async-trait",
  "bytes",
  "http",
- "opentelemetry 0.32.0",
+ "opentelemetry",
  "reqwest",
-]
-
-[[package]]
-name = "opentelemetry-otlp"
-version = "0.30.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dbee664a43e07615731afc539ca60c6d9f1a9425e25ca09c57bc36c87c55852b"
-dependencies = [
- "http",
- "opentelemetry 0.30.0",
- "opentelemetry-proto 0.30.0",
- "opentelemetry_sdk 0.30.0",
- "prost 0.13.5",
- "thiserror",
- "tokio",
- "tonic 0.13.1",
 ]
 
 [[package]]
@@ -1958,28 +1929,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9966929966d17620d7c316c643ba62631826e10021409357772d5eea84f62c35"
 dependencies = [
  "http",
- "opentelemetry 0.32.0",
+ "opentelemetry",
  "opentelemetry-http",
- "opentelemetry-proto 0.32.0",
- "opentelemetry_sdk 0.32.1",
- "prost 0.14.6",
+ "opentelemetry-proto",
+ "opentelemetry_sdk",
+ "prost",
  "reqwest",
  "thiserror",
  "tokio",
- "tonic 0.14.9",
+ "tonic",
  "tonic-types",
-]
-
-[[package]]
-name = "opentelemetry-proto"
-version = "0.30.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e046fd7660710fe5a05e8748e70d9058dc15c94ba914e7c4faa7c728f0e8ddc"
-dependencies = [
- "opentelemetry 0.30.0",
- "opentelemetry_sdk 0.30.0",
- "prost 0.13.5",
- "tonic 0.13.1",
 ]
 
 [[package]]
@@ -1988,30 +1947,29 @@ version = "0.32.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "56d658ba1faf63f7b9c492cfbe6e0ec365440a16132d3270c1065f7b33f1b638"
 dependencies = [
- "opentelemetry 0.32.0",
- "opentelemetry_sdk 0.32.1",
- "prost 0.14.6",
- "tonic 0.14.9",
+ "opentelemetry",
+ "opentelemetry_sdk",
+ "prost",
+ "tonic",
  "tonic-prost",
 ]
 
 [[package]]
-name = "opentelemetry_sdk"
-version = "0.30.0"
+name = "opentelemetry-resource-detectors"
+version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "11f644aa9e5e31d11896e024305d7e3c98a88884d9f8919dbf37a9991bc47a4b"
+checksum = "90ca3c069db41e9a9319dc075cf05aac4841d7c174995270223f1f16ad2eab18"
 dependencies = [
- "futures-channel",
- "futures-executor",
- "futures-util",
- "opentelemetry 0.30.0",
- "percent-encoding",
- "rand 0.9.5",
- "serde_json",
- "thiserror",
- "tokio",
- "tokio-stream",
+ "opentelemetry",
+ "opentelemetry-semantic-conventions",
+ "opentelemetry_sdk",
 ]
+
+[[package]]
+name = "opentelemetry-semantic-conventions"
+version = "0.32.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c913ac17a6c451661ee255f4625d143e51647ae78ebd969b75e41c4442f4fe47"
 
 [[package]]
 name = "opentelemetry_sdk"
@@ -2022,7 +1980,7 @@ dependencies = [
  "futures-channel",
  "futures-executor",
  "futures-util",
- "opentelemetry 0.32.0",
+ "opentelemetry",
  "percent-encoding",
  "portable-atomic",
  "rand 0.9.5",
@@ -2084,7 +2042,7 @@ checksum = "2ed4d5c6ae95e08ac768883c8401cf0e8deb4e6e1d6a4e1fd3d2ec4f0ec63200"
 dependencies = [
  "heck",
  "itertools 0.14.0",
- "prost 0.14.6",
+ "prost",
  "prost-types",
 ]
 
@@ -2207,7 +2165,7 @@ dependencies = [
  "event_bus",
  "flate2",
  "postgres_db",
- "prost 0.14.6",
+ "prost",
  "prost-types",
  "sha2",
  "sqlx",
@@ -2231,16 +2189,16 @@ dependencies = [
  "event_bus",
  "futures",
  "mimalloc",
- "opentelemetry 0.30.0",
- "opentelemetry_sdk 0.30.0",
+ "opentelemetry",
+ "opentelemetry_sdk",
  "postgres_db",
- "prost 0.14.6",
+ "prost",
  "prost-types",
  "serde_json",
  "sha2",
  "sqlx",
  "tokio",
- "tonic 0.14.9",
+ "tonic",
  "tonic-health",
  "tracing",
  "tracing-test",
@@ -2338,22 +2296,12 @@ dependencies = [
 
 [[package]]
 name = "prost"
-version = "0.13.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2796faa41db3ec313a31f7624d9286acf277b52de526150b7e69f3debf891ee5"
-dependencies = [
- "bytes",
- "prost-derive 0.13.5",
-]
-
-[[package]]
-name = "prost"
 version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ef0b569d1d907ab3a28596aee62cf1f61dacb0529a4bedcd8e7460e2d5228b4"
 dependencies = [
  "bytes",
- "prost-derive 0.14.6",
+ "prost-derive",
 ]
 
 [[package]]
@@ -2368,26 +2316,13 @@ dependencies = [
  "multimap",
  "petgraph",
  "prettyplease 0.3.0",
- "prost 0.14.6",
+ "prost",
  "prost-types",
  "pulldown-cmark",
  "pulldown-cmark-to-cmark",
  "regex",
  "syn 3.0.10",
  "tempfile",
-]
-
-[[package]]
-name = "prost-derive"
-version = "0.13.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a56d757972c98b346a9b766e3f02746cde6dd1cd1d1d563472929fdd74bec4d"
-dependencies = [
- "anyhow",
- "itertools 0.14.0",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]
@@ -2411,7 +2346,7 @@ checksum = "01b80ea363c31af2de2b92e3c07ed1156628f7838c4afb4df75ee78a37fedbd1"
 dependencies = [
  "logos 0.16.1",
  "miette",
- "prost 0.14.6",
+ "prost",
  "prost-types",
 ]
 
@@ -2421,7 +2356,7 @@ version = "0.14.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f29a7c4c7a84cef41a53d338a2d10d4f1b043ea5c3dde26db22ee2c9c1b1c75b"
 dependencies = [
- "prost 0.14.6",
+ "prost",
 ]
 
 [[package]]
@@ -2432,7 +2367,7 @@ checksum = "4bf89e78de037257a7be0177e894311c31bf7f0a02b752e74f402a5b324cc0fc"
 dependencies = [
  "chrono",
  "inventory",
- "prost 0.14.6",
+ "prost",
  "serde",
  "serde_derive",
  "serde_json",
@@ -2446,7 +2381,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cb5cd191fad9142d096efc97c64715db73db4adb60c38ebdf22f5b54cd6ea712"
 dependencies = [
  "heck",
- "prost 0.14.6",
+ "prost",
  "prost-build",
  "prost-types",
  "quote",
@@ -2459,7 +2394,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9c46d9cbfee659aaabc63e8ab7d88e4814c2ad6eacdc09b404244ce3c7fbcdfc"
 dependencies = [
  "chrono",
- "prost 0.14.6",
+ "prost",
  "prost-build",
  "prost-types",
  "prost-wkt",
@@ -2543,7 +2478,7 @@ checksum = "4f25a07a73c6717f0b9bbbd685918f5df9815f7efba450b83d9c9dea41f0e3a1"
 dependencies = [
  "bytes",
  "miette",
- "prost 0.14.6",
+ "prost",
  "prost-reflect",
  "prost-types",
  "protox-parse",
@@ -3571,7 +3506,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-rustls",
- "tonic 0.14.9",
+ "tonic",
  "tower",
  "tracing",
  "url",
@@ -3593,11 +3528,11 @@ dependencies = [
  "erased-serde",
  "futures",
  "futures-channel",
- "opentelemetry 0.32.0",
- "opentelemetry-otlp 0.32.0",
- "opentelemetry_sdk 0.32.1",
+ "opentelemetry",
+ "opentelemetry-otlp",
+ "opentelemetry_sdk",
  "parking_lot",
- "prost 0.14.6",
+ "prost",
  "prost-types",
  "reqwest",
  "ringbuf",
@@ -3608,7 +3543,7 @@ dependencies = [
  "temporalio-protos",
  "thiserror",
  "toml",
- "tonic 0.14.9",
+ "tonic",
  "tracing",
  "tracing-core",
  "tracing-subscriber",
@@ -3630,7 +3565,7 @@ dependencies = [
  "erased-serde",
  "futures",
  "parking_lot",
- "prost 0.14.6",
+ "prost",
  "prost-wkt-types",
  "serde",
  "serde_json",
@@ -3663,13 +3598,13 @@ dependencies = [
  "http",
  "pbjson",
  "pbjson-build",
- "prost 0.14.6",
+ "prost",
  "prost-wkt-types",
  "protox",
  "serde",
  "serde_json",
  "thiserror",
- "tonic 0.14.9",
+ "tonic",
  "tonic-prost",
  "tonic-prost-build",
 ]
@@ -3687,7 +3622,7 @@ dependencies = [
  "futures-util",
  "gethostname",
  "parking_lot",
- "prost 0.14.6",
+ "prost",
  "prost-wkt-types",
  "serde",
  "temporalio-client",
@@ -3727,11 +3662,11 @@ dependencies = [
  "itertools 0.14.0",
  "lru",
  "mockall",
- "opentelemetry-otlp 0.32.0",
+ "opentelemetry-otlp",
  "parking_lot",
  "pid",
  "pin-project",
- "prost 0.14.6",
+ "prost",
  "prost-wkt-types",
  "rand 0.10.4",
  "reqwest",
@@ -3748,7 +3683,7 @@ dependencies = [
  "tokio",
  "tokio-stream",
  "tokio-util",
- "tonic 0.14.9",
+ "tonic",
  "tracing",
  "url",
  "uuid",
@@ -3767,7 +3702,7 @@ dependencies = [
  "futures-channel",
  "futures-util",
  "nexus-rpc",
- "prost 0.14.6",
+ "prost",
  "prost-wkt-types",
  "rand 0.10.4",
  "rand_pcg",
@@ -3979,32 +3914,6 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tonic"
-version = "0.13.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e581ba15a835f4d9ea06c55ab1bd4dce26fc53752c69a04aac00703bfb49ba9"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "bytes",
- "http",
- "http-body",
- "http-body-util",
- "hyper",
- "hyper-timeout",
- "hyper-util",
- "percent-encoding",
- "pin-project",
- "prost 0.13.5",
- "tokio",
- "tokio-stream",
- "tower",
- "tower-layer",
- "tower-service",
- "tracing",
-]
-
-[[package]]
-name = "tonic"
 version = "0.14.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e2cdfc673aabd30fe8fee92e65837b644c37c5d47f0f97ae6d5e0f1237d15e1b"
@@ -4054,10 +3963,10 @@ version = "0.14.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bc97d645691d64d96db1afe386d0d2918ac84ab56e2c91e153f22f6349a378cd"
 dependencies = [
- "prost 0.14.6",
+ "prost",
  "tokio",
  "tokio-stream",
- "tonic 0.14.9",
+ "tonic",
  "tonic-prost",
 ]
 
@@ -4068,8 +3977,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "eba464054e2226f182a34489b8b079bf4c6e3e7ab5fd7fc30e024f24aa92a484"
 dependencies = [
  "bytes",
- "prost 0.14.6",
- "tonic 0.14.9",
+ "prost",
+ "tonic",
 ]
 
 [[package]]
@@ -4094,9 +4003,9 @@ version = "0.14.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ccbb6c31deb8e99dcdf87df19c5289b7838a600da74a8224baa671e52fe7c5ad"
 dependencies = [
- "prost 0.14.6",
+ "prost",
  "prost-types",
- "tonic 0.14.9",
+ "tonic",
 ]
 
 [[package]]
@@ -4194,14 +4103,12 @@ dependencies = [
 
 [[package]]
 name = "tracing-opentelemetry"
-version = "0.31.0"
+version = "0.33.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ddcf5959f39507d0d04d6413119c04f33b623f4f951ebcbdddddfad2d0623a9c"
+checksum = "adbc64cba7137545b8044cb1fe9814f7aacf3c6b5f9b45be8bb5db538befdb26"
 dependencies = [
  "js-sys",
- "once_cell",
- "opentelemetry 0.30.0",
- "opentelemetry_sdk 0.30.0",
+ "opentelemetry",
  "tracing",
  "tracing-core",
  "tracing-subscriber",
@@ -4390,8 +4297,8 @@ dependencies = [
  "futures",
  "mimalloc",
  "object_store",
- "opentelemetry 0.30.0",
- "prost 0.14.6",
+ "opentelemetry",
+ "prost",
  "prost-types",
  "serde_json",
  "temporal_workflows",
@@ -4399,7 +4306,7 @@ dependencies = [
  "temporalio-common",
  "temporalio-sdk",
  "tokio",
- "tonic 0.14.9",
+ "tonic",
  "tracing",
  "url",
  "uuid",
