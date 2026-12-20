@@ -4,8 +4,9 @@
 //! page observations, and link changes cannot deadlock:
 //!
 //! 1. Exclusive advisory locks on every touched anime page in ascending hashed lock-key order.
-//! 2. Entity row locks in ascending UUID order (`anime`, then `episode`, then `character`).
-//! 3. Pairwise `graph_edge` advisory locks in ascending 64-bit hash order.
+//! 2. The `provider_page` rows of those pages, since a save locks its pages before its work.
+//! 3. Entity row locks in ascending UUID order (`anime`, then `episode`, then `character`).
+//! 4. Pairwise `graph_edge` advisory locks in ascending 64-bit hash order.
 
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -618,6 +619,8 @@ pub async fn relink_pages(
     let mut touched_pages = moved_pages.clone();
     touched_pages.extend(collect_rename_pages(page_renames));
     lock_anime_pages_exclusive(&mut transaction, &touched_pages).await?;
+    // A save locks its pages before its work, so the page rows come first here too.
+    ensure_anime_provider_pages(&mut transaction, &touched_pages).await?;
     // A rename keeps every relation reaching the same work, so only moved pages' relating
     // works can change and need locking.
     let relating_rows = read_relating_anime_for_pages(&mut transaction, &moved_pages).await?;
@@ -635,8 +638,6 @@ pub async fn relink_pages(
     let referenced_anime_ids: Vec<Uuid> = referenced_anime_ids.into_iter().collect();
     let active_locked_anime_ids =
         lock_anime_rows_for_relink(&mut transaction, &referenced_anime_ids, &relating_rows).await?;
-
-    ensure_anime_provider_pages(&mut transaction, &touched_pages).await?;
 
     let current_source_owners = read_current_source_owners(&mut transaction, &moved_pages).await?;
     let current_partial_links = read_current_partial_links(&mut transaction, &moved_pages).await?;
