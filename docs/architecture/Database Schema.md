@@ -778,7 +778,7 @@ The workflow computes `refresh_after` and passes it with the call: `REFRESH_AFTE
 
 **Purging deleted rows.** A deleted entity keeps its own row for good, with its ID, version, `deleted_at` and `merged_into_anime_id`, so old links and users' lists can be redirected. Its detail rows (titles, genres, images and the others) are purged 30 days after the delete by the cleanup job. Unique constraints that a deleted row could block, such as an episode's number, count only undeleted rows. (ECHO-116)
 
-**Missing and dead pages.** A seed release never removes a work or a page; it only adds them and moves pages between works. A renamed page is the one case where a release replaces a page key, and its old `provider_page` row still stays (see [[#1. Entities Built From Provider Pages|Entities Built From Provider Pages]]). (~~ECHO-120~~) A page is found to be gone only by a refresh. When `FetchPage` reports the provider's own "not found" (not a block or an error), `StorePage` records `missing_since` and counts `missing_answers`, and keeps the page's last stored responses, which still take part in merges. After two such answers at least a day apart, with no successful fetch between them, the page becomes a `dead_page` approval item. A reviewer's approval sets `is_dead`, which takes the page out of merges and refreshes; a rejection clears the count. Once reviews of a provider's dead pages keep being confirmed, its `DEAD_PAGE_REVIEW` setting is turned off and two answers a day apart set `is_dead` directly. A successful fetch clears both `missing_since` and `missing_answers`, so two isolated answers months apart never add up to a review item. (ECHO-97) (ECHO-131)
+**Missing and dead pages.** A seed release never removes a work or a page; it only adds them and moves pages between works. A renamed page is the one case where a release replaces a page key, and its old `provider_page` row still stays (see [[#1. Entities Built From Provider Pages|Entities Built From Provider Pages]]). (~~ECHO-120~~) A page is found to be gone only by a refresh. When `FetchPage` reports the provider's own "not found" (not a block or an error), `StorePage` records `missing_since` and counts `missing_answers`, and keeps the page's last stored responses, which still take part in merges. After two such answers at least a day apart, with no successful fetch between them, the page becomes a `dead_page` approval item. A reviewer's approval sets `is_dead`, which takes the page out of merges and refreshes; a rejection clears the count. Once reviews of a provider's dead pages keep being confirmed, its `DEAD_PAGE_REVIEW` setting is turned off and two answers a day apart set `is_dead` directly. A successful fetch clears both `missing_since` and `missing_answers`, so two isolated answers months apart never add up to a review item. A rejection clears both too, but keeps `missing_last_at`, so a late retry of an answer already counted is still ignored. While a request is open the page is fetched and merged as before, and a successful fetch closes the request as rejected. (~~ECHO-97~~, ~~ECHO-131~~)
 
 **Merges the database requests.** A change made in the database that the next merge must see sets `merge_requested_at` on the entity in the same transaction: `RelinkPages` (for existing works that gained, lost or renamed a page), and an approved correction of a provider field, dead page or character merge. Newly created works from `CreateAnime` or split creation in `RelinkPages` leave `merge_requested_at` empty; their `next_refresh_at` is already NULL, so the daily sweep picks them up under bulk capacity if the seed load is interrupted. An AI-written text, or a correction of an AI-only field, writes the visible field itself and sets nothing (ECHO-162). The caller also sends the entity's refresh `merge_requested` at once, so the merge usually runs within seconds. The column guarantees it runs even when that signal is lost or nothing is refreshing the entity, such as a finished work's episode the sweep skips.
 
@@ -787,7 +787,7 @@ The workflow computes `refresh_after` and passes it with the call: `REFRESH_AFTE
 - ~~`LoadRefreshState` says whether the entity holds a merge request, and the refresh merges when it does, so a refresh the sweep started serves a request whose signal was lost.~~ (~~ECHO-117~~)
 - ~~A pass every 15 minutes reads `ListRequestedMerges` and sends each entity's refresh `merge_requested`.~~ (~~ECHO-117~~)
 
-**Approvals apply themselves.** `DecideApproval` records a reviewer's decision and, when approved, applies it in the same transaction: inserts the correction, moves the pages, sets `is_dead`, or merges two characters, and sets `merge_requested_at` on every entity it touched. It refuses a correction whose `field_name` the model does not have. Renaming a field includes a migration that renames the stored paths, and the daily cleanup job reports any stored correction whose path no longer names a field. (P-ECHO-15)
+**Approvals apply themselves.** ~~For a `dead_page` request, `DecideApproval` locks the page before it closes the request, the order a fetch takes, and refuses a request that is not open, so a decision is applied once. (ECHO-131)~~ `DecideApproval` records a reviewer's decision and, when approved, applies it in the same transaction: inserts the correction, moves the pages, sets `is_dead`, or merges two characters, and sets `merge_requested_at` on every entity it touched. It refuses a correction whose `field_name` the model does not have. Renaming a field includes a migration that renames the stored paths, and the daily cleanup job reports any stored correction whose path no longer names a field. (P-ECHO-15)
 
 **Merging two characters.**
 
@@ -1700,7 +1700,8 @@ CREATE TABLE provider_page (  -- (ECHO-97)
   fetched_at  timestamptz,                   -- NULL until first fetched; an older fetch never replaces a newer one
   is_dead     boolean NOT NULL DEFAULT false,-- confirmed gone: by a reviewer, or automatically once the provider is trusted
   missing_since timestamptz,                 -- first 'not found' answer; cleared when the page is found again
-  missing_answers int NOT NULL DEFAULT 0 CHECK (missing_answers >= 0),  -- 'not found' answers since then
+  missing_last_at timestamptz,               -- latest 'not found' answer; an older fetch is ignored, after a rejection too
+  missing_answers int NOT NULL DEFAULT 0 CHECK (missing_answers >= 0),  -- 'not found' answers since missing_since
   responses_hash text,                       -- hash of the uncompressed responses; StorePage compares it
   fetch_failed_at timestamptz,               -- last fetch that failed every attempt
   fetch_failures  int NOT NULL DEFAULT 0 CHECK (fetch_failures >= 0),  -- failures since the last success
@@ -1823,7 +1824,7 @@ CREATE TABLE approval_request (  -- (P-ECHO-15)
   decided_by        text,
   decided_at        timestamptz,
   decision_message  text,
-  decision          bytea,                     -- the answer given, kept as history
+  decision          bytea,                     -- the answer given, kept as history; empty when status says it all, as for dead_page
   UNIQUE (id, kind)
 );
 
