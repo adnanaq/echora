@@ -28,7 +28,7 @@ pub enum ApprovalDecision {
 
 impl ApprovalDecision {
     /// Returns the `approval_status` lookup value a decided request is stored with.
-    const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Approved => "approved",
             Self::Rejected => "rejected",

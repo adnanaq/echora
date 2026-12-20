@@ -98,6 +98,22 @@ async fn open_dead_page_request(pool: &PgPool, page_key: &PageKey) -> i64 {
         .expect("two answers a day apart open a request")
 }
 
+/// Inserts a work, an episode and a character, each holding one MAL page.
+///
+/// Returns each one's type, page address and ID.
+async fn insert_entity_of_every_type(pool: &PgPool) -> [(EntityType, &'static str, Uuid); 3] {
+    let anime_id = insert_unmerged_anime(pool).await;
+    link_mal_anime_pages(pool, anime_id, &["21"]).await;
+    let (_, episode_id) = insert_episode_with_mal_page(pool, 7, "30:7").await;
+    let character_id = insert_unmerged_character(pool, "Monkey D. Luffy").await;
+    link_character_page(pool, character_id, "mal", "40").await;
+    [
+        (EntityType::Anime, "21", anime_id),
+        (EntityType::Episode, "30:7", episode_id),
+        (EntityType::Character, "40", character_id),
+    ]
+}
+
 async fn read_open_request_ids(pool: &PgPool) -> Vec<i64> {
     sqlx::query_scalar("SELECT id FROM approval_request WHERE status = 'open' ORDER BY id")
         .fetch_all(pool)
@@ -138,17 +154,7 @@ async fn read_merge_state(pool: &PgPool, entity_type: EntityType, entity_id: Uui
 
 #[sqlx::test(migrations = "./migrations")]
 async fn decide_approval_approved_marks_page_dead_and_requests_owner_merge(pool: PgPool) {
-    let anime_id = insert_unmerged_anime(&pool).await;
-    link_mal_anime_pages(&pool, anime_id, &["21"]).await;
-    let (episode_anime_id, episode_id) = insert_episode_with_mal_page(&pool, 7, "30:7").await;
-    let character_id = insert_unmerged_character(&pool, "Monkey D. Luffy").await;
-    link_character_page(&pool, character_id, "mal", "40").await;
-
-    for (entity_type, address, entity_id) in [
-        (EntityType::Anime, "21", anime_id),
-        (EntityType::Episode, "30:7", episode_id),
-        (EntityType::Character, "40", character_id),
-    ] {
+    for (entity_type, address, entity_id) in insert_entity_of_every_type(&pool).await {
         let page_key = build_mal_page_key(entity_type, address);
         let approval_request_id = open_dead_page_request(&pool, &page_key).await;
 
@@ -172,10 +178,13 @@ async fn decide_approval_approved_marks_page_dead_and_requests_owner_merge(pool:
             (2, true)
         );
     }
-    assert_eq!(
-        read_merge_state(&pool, EntityType::Anime, episode_anime_id).await,
-        (1, false)
-    );
+    let queued_anime_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM anime WHERE version > 1 OR merge_requested_at IS NOT NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count the queued works");
+    assert_eq!(queued_anime_count, 1, "the episode's work is not queued");
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -420,40 +429,93 @@ async fn decide_approval_approved_page_of_deleted_anime_requests_no_merge(pool: 
 
 #[sqlx::test(migrations = "./migrations")]
 async fn decide_approval_rejected_restarts_missing_count_and_changes_no_entity(pool: PgPool) {
+    for (entity_type, address, entity_id) in insert_entity_of_every_type(&pool).await {
+        let page_key = build_mal_page_key(entity_type, address);
+        let approval_request_id = open_dead_page_request(&pool, &page_key).await;
+
+        let outcome = decide_approval(
+            &pool,
+            &build_decision(approval_request_id, ApprovalDecision::Rejected),
+        )
+        .await
+        .expect("reject the request");
+
+        assert_eq!(
+            outcome,
+            DecideApprovalOutcome {
+                entity_type,
+                entity_ids: Vec::new(),
+            }
+        );
+        assert_eq!(
+            read_request_status(&pool, approval_request_id).await,
+            "rejected"
+        );
+        assert_eq!(read_missing_state(&pool, &page_key).await, (false, None, 0));
+        assert_eq!(
+            read_merge_state(&pool, entity_type, entity_id).await,
+            (1, false)
+        );
+
+        record_not_found(&pool, &page_key, Utc::now() - Duration::days(9)).await;
+        assert_eq!(
+            read_missing_state(&pool, &page_key).await,
+            (false, None, 0),
+            "a late retry of an answer already counted stays ignored"
+        );
+        record_not_found(&pool, &page_key, Utc::now() - Duration::days(3)).await;
+        assert_eq!(read_open_request_ids(&pool).await, Vec::<i64>::new());
+        record_not_found(&pool, &page_key, Utc::now() - Duration::days(1)).await;
+        assert_eq!(read_open_request_ids(&pool).await.len(), 1);
+        record_found(&pool, &page_key, Utc::now()).await;
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn decide_approval_page_marked_dead_without_review_returns_precondition_failed(pool: PgPool) {
     let anime_id = insert_unmerged_anime(&pool).await;
     link_mal_anime_pages(&pool, anime_id, &["21"]).await;
     let page_key = build_mal_page_key(EntityType::Anime, "21");
     let approval_request_id = open_dead_page_request(&pool, &page_key).await;
+    open_dead_page_request(&pool, &build_mal_page_key(EntityType::Anime, "22")).await;
+    let other_request_ids: Vec<i64> = read_open_request_ids(&pool)
+        .await
+        .into_iter()
+        .filter(|&open_id| open_id != approval_request_id)
+        .collect();
 
-    let outcome = decide_approval(
+    record_fetch(
         &pool,
-        &build_decision(approval_request_id, ApprovalDecision::Rejected),
+        &page_key,
+        Utc::now() - Duration::days(1),
+        FetchOutcome::NotFound {
+            require_review: false,
+        },
     )
-    .await
-    .expect("reject the request");
+    .await;
 
-    assert_eq!(outcome.entity_type, EntityType::Anime);
-    assert_eq!(outcome.entity_ids, Vec::<Uuid>::new());
-    assert_eq!(
-        read_request_status(&pool, approval_request_id).await,
-        "rejected"
-    );
-    assert_eq!(read_missing_state(&pool, &page_key).await, (false, None, 0));
+    assert_eq!(read_open_request_ids(&pool).await, other_request_ids);
+    for decision in [ApprovalDecision::Rejected, ApprovalDecision::Approved] {
+        let refused = decide_approval(&pool, &build_decision(approval_request_id, decision))
+            .await
+            .expect_err("the fetch already settled the request");
+        assert!(refused.is_precondition_failed());
+        assert!(
+            refused
+                .to_string()
+                .contains("it was already approved by postgres_service"),
+            "{refused}"
+        );
+    }
+    let (is_dead, missing_since, missing_answers) = read_missing_state(&pool, &page_key).await;
+    assert!(is_dead);
+    assert!(missing_since.is_some());
+    assert_eq!(missing_answers, 3);
     assert_eq!(
         read_merge_state(&pool, EntityType::Anime, anime_id).await,
-        (1, false)
+        (2, true),
+        "the work is queued once, by the fetch"
     );
-
-    record_not_found(&pool, &page_key, Utc::now() - Duration::days(9)).await;
-    assert_eq!(
-        read_missing_state(&pool, &page_key).await,
-        (false, None, 0),
-        "a late retry of an answer already counted stays ignored"
-    );
-    record_not_found(&pool, &page_key, Utc::now() - Duration::days(3)).await;
-    assert_eq!(read_open_request_ids(&pool).await, Vec::<i64>::new());
-    record_not_found(&pool, &page_key, Utc::now() - Duration::days(1)).await;
-    assert_eq!(read_open_request_ids(&pool).await.len(), 1);
 }
 
 #[sqlx::test(migrations = "./migrations")]

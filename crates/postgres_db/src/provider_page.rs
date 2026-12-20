@@ -18,6 +18,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::Error;
+use crate::approval::ApprovalDecision;
 
 /// Minimum consecutive 404 observations required before a page is considered dead.
 const MIN_NOT_FOUND_OBSERVATIONS: i32 = 2;
@@ -834,7 +835,8 @@ async fn lock_existing_page(
 ///
 /// - Two answers at least a day apart reach the dead threshold.
 /// - With review required, reaching the threshold opens a `dead_page` approval request.
-/// - Without review, reaching the threshold marks the page dead.
+/// - Without review, reaching the threshold marks the page dead, and approves a request still
+///   open from before the provider's review was turned off.
 ///
 /// # Errors
 ///
@@ -884,6 +886,8 @@ async fn record_not_found(
 
     if reached_dead_threshold && require_review && !next_is_dead {
         enqueue_dead_page_approval(tx, page_key).await?;
+    } else if next_is_dead && !was_dead {
+        close_open_dead_page_approval(tx, page_key, ApprovalDecision::Approved).await?;
     }
 
     Ok(RecordOutcome {
@@ -932,28 +936,31 @@ async fn enqueue_dead_page_approval(
     Ok(())
 }
 
-/// Closes a page's open `dead_page` approval request as rejected.
+/// Closes a page's open `dead_page` approval request with the `decision` a fetch settled.
 ///
-/// A successful fetch shows the page is not dead, so the request no longer applies.
+/// A successful fetch rejects it, since the page is not dead. A "not found" answer that marks
+/// the page dead without review approves it. A reviewer's later decision is then refused.
 ///
 /// # Errors
 ///
 /// Returns a database error when a query fails.
-async fn reject_open_dead_page_approval(
+async fn close_open_dead_page_approval(
     tx: &mut Transaction<'_, Postgres>,
     page_key: &PageKey,
+    decision: ApprovalDecision,
 ) -> Result<(), Error> {
     let dead_page_kind = ApprovalKind::DeadPage.as_str();
     let proposal = encode_page_key_proto(page_key);
     sqlx::query!(
         "UPDATE approval_request
-         SET status = 'rejected', decided_by = 'postgres_service', decided_at = now()
+         SET status = $3, decided_by = 'postgres_service', decided_at = now()
          WHERE kind = $1
            AND status = 'open'
            AND proposal_message = 'shared_proto.v1.PageKey'
            AND proposal = $2",
         dead_page_kind,
         proposal.as_slice(),
+        decision.as_str(),
     )
     .execute(&mut **tx)
     .await?;
@@ -1036,7 +1043,7 @@ async fn record_success(
     .await?;
 
     if existing_page.is_some_and(|row| row.missing_since.is_some()) {
-        reject_open_dead_page_approval(tx, page_key).await?;
+        close_open_dead_page_approval(tx, page_key, ApprovalDecision::Rejected).await?;
     }
 
     if responses_changed {

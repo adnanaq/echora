@@ -1429,7 +1429,7 @@ mod tests {
                 approval_request_id,
                 decision,
                 decided_by: "reviewer".to_owned(),
-                decision_message: None,
+                decision_message: Some("removed by MAL".to_owned()),
             })
         };
 
@@ -1459,6 +1459,21 @@ mod tests {
             }
         );
         assert_eq!(repeated_status.code(), tonic::Code::FailedPrecondition);
+        let stored_decision: (String, String, String) = sqlx::query_as(
+            "SELECT status, decided_by, decision_message FROM approval_request WHERE id = $1",
+        )
+        .bind(approval_request_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read the decided request");
+        assert_eq!(
+            stored_decision,
+            (
+                "approved".to_owned(),
+                "reviewer".to_owned(),
+                "removed by MAL".to_owned()
+            )
+        );
     }
 
     #[test]
