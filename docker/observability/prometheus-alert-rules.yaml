@@ -257,8 +257,8 @@ groups:
       # relay records the counter as 0 when it is created, so increase() sees the first park after a
       # restart, and reads a restart's reset to 0 as a reset rather than a fall. Note: the default
       # 60s OTel PeriodicReader interval (plus the 15s Prometheus scrape interval) leaves a brief
-      # startup window before 0 is scraped, and running multiple replicas without instance labels
-      # shares one counter series; a standing SQL gauge of parked rows closes both gaps.
+      # startup window before 0 is scraped; a standing SQL gauge of parked rows closes that gap. Every
+      # process reports its own instance ID, so replicas and restarts never share a counter series.
       - alert: OutboxRowParked
         expr: sum by (exported_job, deployment_environment) (increase(outbox_relay_rows_parked_total[5m])) > 0
         labels:
@@ -279,8 +279,10 @@ groups:
   # ---------------------------------------------------------------------------
   - name: echora.update_service
     rules:
+      # Temporal retries a failing workflow task at most every 10 minutes, so a shorter range
+      # would hold no failure between two retries and clear while the workflow is still stuck.
       - alert: UpdateServiceWorkflowTaskFailures
-        expr: sum(rate(temporal_workflow_task_execution_failed_total{task_queue=~"update-service|episode-tracking|provider-.*"}[5m])) > 0
+        expr: sum(rate(temporal_workflow_task_execution_failed_total{task_queue=~"update-service|episode-tracking|provider-.*"}[15m])) > 0
         for: 5m
         labels:
           severity: warning
