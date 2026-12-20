@@ -16,11 +16,10 @@ use postgres_db::{
 use sqlx::PgPool;
 use tracing_test::traced_test;
 use url::Url;
-use uuid::Uuid;
 
 use crate::support::{
-    build_anime_save, build_mal_page_source, insert_unmerged_anime, insert_unmerged_character,
-    link_character_page, link_mal_anime_pages,
+    build_anime_save, build_mal_page_source, insert_episode_with_mal_page, insert_unmerged_anime,
+    insert_unmerged_character, link_character_page, link_mal_anime_pages,
 };
 
 fn build_success(body: &[u8]) -> FetchOutcome {
@@ -91,35 +90,9 @@ async fn record_page_observation_not_found_keeps_responses_and_page_alive(pool: 
 
 #[sqlx::test(migrations = "./migrations")]
 async fn record_page_observation_changed_episode_page_queues_episode_merge(pool: PgPool) {
-    let anime_id = Uuid::now_v7();
-    let episode_id = Uuid::now_v7();
     let page_key =
         PageKey::new(Provider::Mal, EntityType::Episode, "21:7").expect("valid page key");
-    sqlx::query("INSERT INTO anime (id) VALUES ($1)")
-        .bind(anime_id)
-        .execute(&pool)
-        .await
-        .expect("insert placeholder work");
-    sqlx::query("INSERT INTO episode (id, anime_id, episode_number) VALUES ($1, $2, 7)")
-        .bind(episode_id)
-        .bind(anime_id)
-        .execute(&pool)
-        .await
-        .expect("insert placeholder episode");
-    sqlx::query(
-        "INSERT INTO provider_page (provider, entity_type, address) VALUES ('mal', 'episode', '21:7')",
-    )
-    .execute(&pool)
-    .await
-    .expect("insert placeholder page");
-    sqlx::query(
-        "INSERT INTO episode_source (episode_id, provider, entity_type, address)
-         VALUES ($1, 'mal', 'episode', '21:7')",
-    )
-    .bind(episode_id)
-    .execute(&pool)
-    .await
-    .expect("link the page");
+    let (anime_id, episode_id) = insert_episode_with_mal_page(&pool, 7, "21:7").await;
 
     record_page_observation(
         &pool,

@@ -23,6 +23,7 @@ The service is defined in `protos/postgres_service/v1/postgres_service.proto`.
 | `ListDueEntities` | Pages through one entity type's due entities: works, episodes and characters of ongoing and upcoming works |
 | `ListUpcomingEpisodes`, `GetEpisodeAiring`, `ListRequestedMerges`, `ListDuePages` | Lists upcoming episodes, reads one episode's airing state, lists pending merges, and lists one provider's due source pages for the budgeted fetcher |
 | `GetAnime`, `GetEpisode`, `ListEpisodes`, `GetCharacter`, `ListEntityVersions` | Reads visible entities (`VisibleAnime`, `VisibleEpisode`, `VisibleCharacter`: merged and undeleted, with `version` and `next_refresh_at`), and pages entity versions |
+| `DecideApproval` | Records a reviewer's decision on an open `dead_page` approval request, applies it, and returns the entities to merge again |
 
 Every paged list takes a `page_size` from 1 to 1,000, and `ListRequestedMerges` a `limit` in the same range. Each save refuses an entity whose `id` is set and differs from the request's.
 
@@ -39,7 +40,7 @@ The server also answers `grpc.health.v1.Health`.
 - `SaveEpisode` refuses an `episode_number` other than the one the work's episode list assigned, which `LoadEpisode` returns.
 - Enum fields are stored as their lookup text (`TV SPECIAL`, `PG-13 - Teens 13 or older`), which differs from the proto value names. `lookup_text.rs` holds one table per enum, used by both the saves and the reads, so the two directions cannot drift. Each table becomes a complete `match`, so a value added to the proto fails the build until its table lists it. A save refuses an unspecified type, status, season, source material or character role, stores an unspecified rating as `UNKNOWN`, and leaves out an unspecified company role; a read returns `INTERNAL` for stored text that has no proto value.
 - A page key's address is lowercased, as work matching builds page keys, so a slug written with capitals names the same stored page. Character page URLs are read in the singular (`/character/`) and in the plural (`/characters/`, as Kitsu and Anime-Planet write them).
-- `StorePage` refuses a page marked dead. Only a review or the provider's two "not found" answers mark a page dead.
+- `StorePage` refuses a page marked dead. Only an approval through `DecideApproval`, or the provider's two "not found" answers once its review is off, mark a page dead.
 
 ## Status Codes
 

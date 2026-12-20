@@ -18,6 +18,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::Error;
+use crate::approval::ApprovalDecision;
 
 /// Minimum consecutive 404 observations required before a page is considered dead.
 const MIN_NOT_FOUND_OBSERVATIONS: i32 = 2;
@@ -652,19 +653,21 @@ pub async fn record_page_observation(
 /// - An episode page queues the episode that owns it.
 /// - A character page queues the character that owns it.
 ///
+/// Returns the IDs of the queued entities, which all have the page's entity type.
+///
 /// # Errors
 ///
 /// Returns a database error when an update fails.
 async fn queue_page_owners_for_merge(
     tx: &mut Transaction<'_, Postgres>,
     page_key: &PageKey,
-) -> Result<(), Error> {
+) -> Result<Vec<Uuid>, Error> {
     let provider = page_key.provider().as_str();
     let entity_type = page_key.entity_type().as_str();
     let address = page_key.address().as_str();
-    match page_key.entity_type() {
+    let queued_entity_ids = match page_key.entity_type() {
         EntityType::Anime => {
-            sqlx::query!(
+            sqlx::query_scalar!(
                 r#"
                 UPDATE anime
                 SET version = version + 1,
@@ -675,16 +678,17 @@ async fn queue_page_owners_for_merge(
                     WHERE provider = $1 AND entity_type = $2 AND address = $3
                 )
                   AND deleted_at IS NULL
+                RETURNING id
                 "#,
                 provider,
                 entity_type,
                 address,
             )
-            .execute(&mut **tx)
-            .await?;
+            .fetch_all(&mut **tx)
+            .await?
         }
         EntityType::Episode => {
-            sqlx::query!(
+            sqlx::query_scalar!(
                 r#"
                 UPDATE episode
                 SET version = version + 1,
@@ -695,16 +699,17 @@ async fn queue_page_owners_for_merge(
                     WHERE provider = $1 AND entity_type = $2 AND address = $3
                 )
                   AND deleted_at IS NULL
+                RETURNING id
                 "#,
                 provider,
                 entity_type,
                 address,
             )
-            .execute(&mut **tx)
-            .await?;
+            .fetch_all(&mut **tx)
+            .await?
         }
         EntityType::Character => {
-            sqlx::query!(
+            sqlx::query_scalar!(
                 r#"
                 UPDATE character
                 SET version = version + 1,
@@ -715,30 +720,79 @@ async fn queue_page_owners_for_merge(
                     WHERE provider = $1 AND entity_type = $2 AND address = $3
                 )
                   AND deleted_at IS NULL
+                RETURNING id
                 "#,
                 provider,
                 entity_type,
                 address,
             )
-            .execute(&mut **tx)
-            .await?;
+            .fetch_all(&mut **tx)
+            .await?
         }
-    }
+    };
+    Ok(queued_entity_ids)
+}
+
+/// Marks a page dead as a reviewer approved, and requests a merge of every entity built from it.
+///
+/// Returns the IDs of those entities, which all have the page's entity type.
+///
+/// # Errors
+///
+/// Returns a database error when a query fails.
+pub(crate) async fn mark_page_dead(
+    tx: &mut Transaction<'_, Postgres>,
+    page_key: &PageKey,
+) -> Result<Vec<Uuid>, Error> {
+    sqlx::query!(
+        "UPDATE provider_page
+         SET is_dead = TRUE
+         WHERE provider = $1 AND entity_type = $2 AND address = $3",
+        page_key.provider().as_str(),
+        page_key.entity_type().as_str(),
+        page_key.address().as_str(),
+    )
+    .execute(&mut **tx)
+    .await?;
+    queue_page_owners_for_merge(tx, page_key).await
+}
+
+/// Starts a page's "not found" count again, as a reviewer who rejected its death asked.
+///
+/// `missing_last_at` is kept, so a late retry of an answer already counted stays stale and
+/// never counts as a new one.
+///
+/// # Errors
+///
+/// Returns a database error when the update fails.
+pub(crate) async fn reset_missing_answers(
+    tx: &mut Transaction<'_, Postgres>,
+    page_key: &PageKey,
+) -> Result<(), Error> {
+    sqlx::query!(
+        "UPDATE provider_page
+         SET missing_since = NULL, missing_answers = 0
+         WHERE provider = $1 AND entity_type = $2 AND address = $3",
+        page_key.provider().as_str(),
+        page_key.entity_type().as_str(),
+        page_key.address().as_str(),
+    )
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
-/// Locks a page key for this transaction and reads the stored page, if any.
+/// Locks a page key exclusively until this transaction ends.
 ///
 /// The lock also covers a page not stored yet, so two first fetches cannot race.
 ///
 /// # Errors
 ///
-/// Returns a database error when a query fails.
-async fn lock_existing_page(
+/// Returns a database error when the query fails.
+pub(crate) async fn lock_page_key(
     tx: &mut Transaction<'_, Postgres>,
     page_key: &PageKey,
-) -> Result<Option<ExistingPageRow>, Error> {
-    // Serialize creation as well as updates when no row exists yet.
+) -> Result<(), Error> {
     sqlx::query!(
         "SELECT pg_advisory_xact_lock(hashtextextended($1 || ':' || $2 || ':' || $3, 0))",
         page_key.provider().as_str(),
@@ -747,6 +801,19 @@ async fn lock_existing_page(
     )
     .execute(&mut **tx)
     .await?;
+    Ok(())
+}
+
+/// Locks a page key for this transaction and reads the stored page, if any.
+///
+/// # Errors
+///
+/// Returns a database error when a query fails.
+async fn lock_existing_page(
+    tx: &mut Transaction<'_, Postgres>,
+    page_key: &PageKey,
+) -> Result<Option<ExistingPageRow>, Error> {
+    lock_page_key(tx, page_key).await?;
 
     let row = sqlx::query_as!(
         ExistingPageRow,
@@ -768,7 +835,8 @@ async fn lock_existing_page(
 ///
 /// - Two answers at least a day apart reach the dead threshold.
 /// - With review required, reaching the threshold opens a `dead_page` approval request.
-/// - Without review, reaching the threshold marks the page dead.
+/// - Without review, reaching the threshold marks the page dead, and approves a request still
+///   open from before the provider's review was turned off.
 ///
 /// # Errors
 ///
@@ -818,6 +886,8 @@ async fn record_not_found(
 
     if reached_dead_threshold && require_review && !next_is_dead {
         enqueue_dead_page_approval(tx, page_key).await?;
+    } else if next_is_dead && !was_dead {
+        close_open_dead_page_approval(tx, page_key, ApprovalDecision::Approved).await?;
     }
 
     Ok(RecordOutcome {
@@ -866,28 +936,31 @@ async fn enqueue_dead_page_approval(
     Ok(())
 }
 
-/// Closes a page's open `dead_page` approval request as rejected.
+/// Closes a page's open `dead_page` approval request with the `decision` a fetch settled.
 ///
-/// A successful fetch shows the page is not dead, so the request no longer applies.
+/// A successful fetch rejects it, since the page is not dead. A "not found" answer that marks
+/// the page dead without review approves it. A reviewer's later decision is then refused.
 ///
 /// # Errors
 ///
 /// Returns a database error when a query fails.
-async fn reject_open_dead_page_approval(
+async fn close_open_dead_page_approval(
     tx: &mut Transaction<'_, Postgres>,
     page_key: &PageKey,
+    decision: ApprovalDecision,
 ) -> Result<(), Error> {
     let dead_page_kind = ApprovalKind::DeadPage.as_str();
     let proposal = encode_page_key_proto(page_key);
     sqlx::query!(
         "UPDATE approval_request
-         SET status = 'rejected', decided_by = 'postgres_service', decided_at = now()
+         SET status = $3, decided_by = 'postgres_service', decided_at = now()
          WHERE kind = $1
            AND status = 'open'
            AND proposal_message = 'shared_proto.v1.PageKey'
            AND proposal = $2",
         dead_page_kind,
         proposal.as_slice(),
+        decision.as_str(),
     )
     .execute(&mut **tx)
     .await?;
@@ -970,7 +1043,7 @@ async fn record_success(
     .await?;
 
     if existing_page.is_some_and(|row| row.missing_since.is_some()) {
-        reject_open_dead_page_approval(tx, page_key).await?;
+        close_open_dead_page_approval(tx, page_key, ApprovalDecision::Rejected).await?;
     }
 
     if responses_changed {

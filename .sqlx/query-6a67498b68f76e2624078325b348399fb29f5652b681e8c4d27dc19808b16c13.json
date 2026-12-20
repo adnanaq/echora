@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE provider_page\n         SET missing_since = NULL, missing_answers = 0\n         WHERE provider = $1 AND entity_type = $2 AND address = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6a67498b68f76e2624078325b348399fb29f5652b681e8c4d27dc19808b16c13"
+}

@@ -442,6 +442,9 @@ service PostgresService {
   rpc ListFranchiseLinks(ListFranchiseLinksRequest) returns (stream ListFranchiseLinksResponse);  // (P-ECHO-22)
   rpc CreateLinkCheckApprovals(CreateLinkCheckApprovalsRequest) returns (CreateLinkCheckApprovalsResponse);  // (P-ECHO-22)
 
+  // Reviewers' decisions
+  rpc DecideApproval(DecideApprovalRequest) returns (DecideApprovalResponse);  // ~~(ECHO-131)~~
+
   // Corrections kept in the repository; messages defined with the approval queue
   rpc ExportCorrections(ExportCorrectionsRequest) returns (stream ExportCorrectionsResponse);  // (P-ECHO-15)
   rpc ImportCorrections(stream ImportCorrectionsRequest) returns (ImportCorrectionsResponse);  // (P-ECHO-15)
@@ -965,6 +968,24 @@ message DuePage {  // (ECHO-108)
   shared_proto.v1.PageKey page_key = 1;
   string anime_id = 2;                       // the work to send merge_requested when the page changed
 }
+
+message DecideApprovalRequest {  // ~~(ECHO-131)~~
+  int64 approval_request_id = 1;
+  ApprovalDecision decision = 2;
+  string decided_by = 3;                     // who decided; required
+  optional string decision_message = 4;      // the reviewer's reason, kept on the request
+}
+
+enum ApprovalDecision {  // ~~(ECHO-131)~~
+  APPROVAL_DECISION_UNSPECIFIED = 0;
+  APPROVAL_DECISION_APPROVED = 1;
+  APPROVAL_DECISION_REJECTED = 2;
+}
+
+message DecideApprovalResponse {  // ~~(ECHO-131)~~
+  shared_proto.v1.EntityType entity_type = 1;
+  repeated string entity_ids = 2;            // entities to send merge_requested; empty after a rejection
+}
 ```
 
 - **Saves check the version.** A save writes only when the stored version still equals `expected_version`, and otherwise returns `ABORTED`.
@@ -1013,7 +1034,7 @@ message DuePage {  // (ECHO-108)
 - ~~**`DeleteAnime`** soft-deletes the work and every undeleted child episode (clearing their `episode_source` and `graph_edge` rows and writing `episode.deleted` events), removes the work's page links, its own relations and every `graph_edge` row from or to it, all in one transaction. Relations other works assert towards it keep their target page and need no change, since the target is found by the page's current owner. (ECHO-133) A work merged into another keeps `merged_into_anime_id`, so its old links can redirect. An exact retry of an already-applied delete (same `merged_into_anime_id` and `stored_version == expected_version + 1`) returns `has_changed = false` without writing a second event. See [[Database Schema#4. Writes and Deletes|Database Schema]]. (ECHO-107)~~
 - **A page view writes nothing.** The backend decides from `next_refresh_at` in the `Get*` response whether an opened entity is due, so a view costs one read, and a cached one none. (ECHO-108)
 - **`ListRequestedMerges`** returns the entities whose `merge_requested_at` is set, through a partial index. The sweep starts their refreshes before paging the due queries. (ECHO-108) ~~An entity whose last refresh loaded its current version (`version = refreshed_version`) waits until its `next_refresh_at`.~~ (~~ECHO-117~~)
-- **`DecideApproval`** (planned with the approval queue) records a reviewer's decision and, when approved, applies it in the same transaction: a correction, a page move, a dead page or a character merge. It sets `merge_requested_at` on every entity it touched, except for an AI-only field, which it writes into the visible field itself with the entity's version and outbox row, see [[agent_service#Who writes an AI-only field|Agent Service]]. It refuses a correction whose field name the model does not have. An approved `ai_draft` saves its AI value, and an approved feel term joins its list and is given to the works that proposed it by the same rule as `AssignFeelTerms`: only a work with that field's AI value, no correction of that field, and fewer than 7 terms in `anime_atmosphere` or `anime_mood`, in chunks of about 100 works, each its own transaction. (P-ECHO-15; ECHO-167 for AI drafts and feel terms, ECHO-132 for corrections)
+- ~~**`DecideApproval`** decides `dead_page` requests and returns the entities it requested a merge of, so the caller can signal their refreshes at once. An unknown request is `NOT_FOUND`, and one that is not open or of another kind is `FAILED_PRECONDITION`, with the earlier decision in the message. (ECHO-131)~~ For the other kinds it records a reviewer's decision and, when approved, applies it in the same transaction: a correction, a page move or a character merge. It sets `merge_requested_at` on every entity it touched, except for an AI-only field, which it writes into the visible field itself with the entity's version and outbox row, see [[agent_service#Who writes an AI-only field|Agent Service]]. It refuses a correction whose field name the model does not have. An approved `ai_draft` saves its AI value, and an approved feel term joins its list and is given to the works that proposed it by the same rule as `AssignFeelTerms`: only a work with that field's AI value, no correction of that field, and fewer than 7 terms in `anime_atmosphere` or `anime_mood`, in chunks of about 100 works, each its own transaction. (P-ECHO-15; ECHO-167 for AI drafts and feel terms, ECHO-132 for corrections)
 - **`ListDueEntities`** pages one entity type's due entities by `(next_refresh_at, id)` from a fixed cutoff, through a `DueCursor` holding the previous page's last row. `RecordRefresh` sets `next_refresh_at` past the cutoff for every refresh that finishes, so a sweep never picks the same entity twice. (ECHO-108) ~~(ECHO-176)~~
 - ~~**Paged lists are bounded.** Every `page_size`, and the `limit` of `ListRequestedMerges`, is 1 to 1,000, so one call never returns everything at once. A larger value is `INVALID_ARGUMENT`. (ECHO-176)~~
 - ~~**A save keeps its entity's ID.** `SaveAnime`, `SaveEpisode` and `SaveCharacter` refuse with `INVALID_ARGUMENT` an entity whose `id` is set and differs from the request's, since an ID is assigned once and never changes. (ECHO-176)~~

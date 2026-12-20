@@ -74,7 +74,7 @@
 		{"id":"8afc65d03b6bcccd","fromNode":"nats","fromSide":"left","toNode":"backend","toSide":"bottom","label":"cache invalidation"},
 		{"id":"108c83d80ad66235","fromNode":"notify","fromSide":"right","toNode":"91481017cc92821a","toSide":"left","label":"messages"},
 		{"id":"856da28acbcbe1ba","fromNode":"review","fromSide":"left","toNode":"47b807f4787734fa","toSide":"right","label":"reads cases, writes answers (now)"},
-		{"id":"c895e8e73f916b55","fromNode":"review","fromSide":"bottom","toNode":"pgservice","toSide":"top","label":"approval queue, DecideApproval (gRPC, planned)"},
+		{"id":"c895e8e73f916b55","fromNode":"review","fromSide":"bottom","toNode":"pgservice","toSide":"top","label":"DecideApproval (gRPC), approval queue (planned)"},
 		{"id":"19351409ac2553c9","fromNode":"review","fromSide":"bottom","toNode":"temporal","toSide":"bottom","label":"merge after a provider-field or page approval (planned)"},
 		{"id":"a1b2c3d4e5f60718","fromNode":"notify","fromSide":"left","toNode":"users","toSide":"right","label":"subscriber lookup (gRPC, planned)"},
 		{"id":"b2c3d4e5f6071829","fromNode":"users","fromSide":"right","toNode":"pgservice","toSide":"top","label":"list import links (gRPC, planned)"},

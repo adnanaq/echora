@@ -30,21 +30,22 @@ use echora_protos::postgres_service_proto::v1::postgres_service_server::{
     PostgresService, PostgresServiceServer,
 };
 use echora_protos::postgres_service_proto::v1::{
-    AnimeSourcePage, CreateAnimeRequest, CreateAnimeResponse, DeleteAnimeRequest,
-    DeleteAnimeResponse, DueEntity, EntityPage, FindEntitiesByPagesRequest,
-    FindEntitiesByPagesResponse, GetAnimeRequest, GetAnimeResponse, GetCharacterRequest,
-    GetCharacterResponse, GetEpisodeAiringRequest, GetEpisodeAiringResponse, GetEpisodeRequest,
-    GetEpisodeResponse, ListAnimeSourcePagesRequest, ListAnimeSourcePagesResponse,
-    ListDueEntitiesRequest, ListDueEntitiesResponse, ListDuePagesRequest, ListDuePagesResponse,
-    ListEntityVersionsRequest, ListEntityVersionsResponse, ListEpisodesRequest,
-    ListEpisodesResponse, ListRequestedMergesRequest, ListRequestedMergesResponse,
-    ListUpcomingEpisodesRequest, ListUpcomingEpisodesResponse, LoadAnimeRequest, LoadAnimeResponse,
-    LoadCharacterRequest, LoadCharacterResponse, LoadEpisodeRequest, LoadEpisodeResponse,
-    LoadRefreshStateRequest, LoadRefreshStateResponse, MarkEpisodeAiredRequest,
-    MarkEpisodeAiredResponse, PageOwner, RecordRefreshRequest, RecordRefreshResponse,
-    RelinkPagesRequest, RelinkPagesResponse, SaveAnimeRequest, SaveAnimeResponse,
-    SaveCharacterRequest, SaveCharacterResponse, SaveEpisodeRequest, SaveEpisodeResponse,
-    StorePageRequest, StorePageResponse, UpcomingEpisode as ProtoUpcomingEpisode,
+    AnimeSourcePage, CreateAnimeRequest, CreateAnimeResponse, DecideApprovalRequest,
+    DecideApprovalResponse, DeleteAnimeRequest, DeleteAnimeResponse, DueEntity, EntityPage,
+    FindEntitiesByPagesRequest, FindEntitiesByPagesResponse, GetAnimeRequest, GetAnimeResponse,
+    GetCharacterRequest, GetCharacterResponse, GetEpisodeAiringRequest, GetEpisodeAiringResponse,
+    GetEpisodeRequest, GetEpisodeResponse, ListAnimeSourcePagesRequest,
+    ListAnimeSourcePagesResponse, ListDueEntitiesRequest, ListDueEntitiesResponse,
+    ListDuePagesRequest, ListDuePagesResponse, ListEntityVersionsRequest,
+    ListEntityVersionsResponse, ListEpisodesRequest, ListEpisodesResponse,
+    ListRequestedMergesRequest, ListRequestedMergesResponse, ListUpcomingEpisodesRequest,
+    ListUpcomingEpisodesResponse, LoadAnimeRequest, LoadAnimeResponse, LoadCharacterRequest,
+    LoadCharacterResponse, LoadEpisodeRequest, LoadEpisodeResponse, LoadRefreshStateRequest,
+    LoadRefreshStateResponse, MarkEpisodeAiredRequest, MarkEpisodeAiredResponse, PageOwner,
+    RecordRefreshRequest, RecordRefreshResponse, RelinkPagesRequest, RelinkPagesResponse,
+    SaveAnimeRequest, SaveAnimeResponse, SaveCharacterRequest, SaveCharacterResponse,
+    SaveEpisodeRequest, SaveEpisodeResponse, StorePageRequest, StorePageResponse,
+    UpcomingEpisode as ProtoUpcomingEpisode,
 };
 use echora_protos::shared_proto::v1::{
     EntityType as ProtoEntityType, PageKey, PageResponse, PageSource, StoredPage,
@@ -528,6 +529,13 @@ impl PostgresService for ConfigurableCatalogueMock {
         &self,
         _request: Request<ListDuePagesRequest>,
     ) -> Result<Response<ListDuePagesResponse>, Status> {
+        Err(Status::unimplemented("unused"))
+    }
+
+    async fn decide_approval(
+        &self,
+        _request: Request<DecideApprovalRequest>,
+    ) -> Result<Response<DecideApprovalResponse>, Status> {
         Err(Status::unimplemented("unused"))
     }
 

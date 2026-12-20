@@ -6,6 +6,7 @@ mod anime_links;
 mod anime_reads;
 mod anime_relations;
 mod anime_schedule_and_stats;
+mod approval;
 mod character;
 mod character_reads;
 mod episode;
@@ -49,6 +50,8 @@ pub use anime_schedule_and_stats::{
     AnimeScheduleAndStatsInput, AnimeStatisticsInput, AnimeStreamingSourceInput,
     AnimeThemeSongInput, AnimeTrailerInput, EpisodeRangeInput,
 };
+#[doc(inline)]
+pub use approval::{ApprovalDecision, DecideApprovalInput, DecideApprovalOutcome, decide_approval};
 #[doc(inline)]
 pub use character::{
     CharacterAnime, CharacterAppearanceInput, CharacterMangaographyInput, LoadCharacterOutcome,

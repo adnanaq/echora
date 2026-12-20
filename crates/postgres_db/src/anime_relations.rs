@@ -429,8 +429,10 @@ pub(crate) async fn link_anime_source_page_in_tx(
     page_key: &PageKey,
 ) -> Result<u64, Error> {
     let locked_pages = BTreeSet::from([(page_key.provider(), page_key.address().as_str())]);
-    // Lock the page exclusively and discover relating works before locking any anime row.
+    // Lock the page, store its row and discover relating works before locking any anime row,
+    // since a save locks its pages before its work.
     lock_anime_pages_exclusive(tx, &locked_pages).await?;
+    ensure_anime_provider_pages(tx, &locked_pages).await?;
     let relating_rows = read_relating_anime_for_pages(tx, &locked_pages).await?;
 
     let mut anime_ids_to_lock = BTreeSet::from([anime_id]);
@@ -454,8 +456,6 @@ pub(crate) async fn link_anime_source_page_in_tx(
     if !locked_active_ids.contains(&anime_id) {
         return Err(Error::not_found());
     }
-
-    ensure_anime_provider_pages(tx, &locked_pages).await?;
 
     let source_owner_id: Option<Uuid> = sqlx::query_scalar!(
         "SELECT anime_id

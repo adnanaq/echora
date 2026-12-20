@@ -17,11 +17,11 @@ use postgres_db::{
     AnimeSourceMaterialInput, AnimeSourcePageRecord, CharacterAppearanceInput, CompanyXrefInput,
     DeleteAnimeInput, DeleteAnimeOutcome, DueEntitiesQuery, EpisodeListEntry, EpisodeReference,
     FetchOutcome, NewAnimeInput, PageMoveInput, PageObservation, PageOwnerRecord, PageRenameInput,
-    PageResponse, PageSource, SaveCharacterInput, SaveEpisodeInput, SourceMaterialXrefInput,
-    create_anime, delete_anime, delete_episode, find_entities_by_pages, link_anime_source_page,
-    list_anime_source_pages, list_character_anime, list_due_entities, list_requested_merges,
-    load_anime, read_visible_anime, read_visible_episode, record_page_observation, relink_pages,
-    save_anime, save_character, save_episode,
+    PageResponse, PageSource, SaveAnimeInput, SaveCharacterInput, SaveEpisodeInput,
+    SourceMaterialXrefInput, create_anime, delete_anime, delete_episode, find_entities_by_pages,
+    link_anime_source_page, list_anime_source_pages, list_character_anime, list_due_entities,
+    list_requested_merges, load_anime, read_visible_anime, read_visible_episode,
+    record_page_observation, relink_pages, save_anime, save_character, save_episode,
 };
 use sqlx::PgPool;
 use tokio::sync::Barrier;
@@ -2340,6 +2340,116 @@ async fn relink_pages_concurrent_with_saves_and_page_observation_never_deadlocks
                 (second_work_id, character_id, "FEATURES".to_owned()),
             ]
         );
+    }
+}
+
+/// Builds a first save of a work that stores a URL for each of its pages.
+fn build_save_with_page_urls(anime_id: Uuid, page_keys: &[PageKey]) -> SaveAnimeInput {
+    let mut anime_save = build_anime_save(anime_id, 1, "1:with-urls", Vec::new());
+    anime_save.page_sources = page_keys
+        .iter()
+        .map(|page_key| PageSource {
+            page_key: page_key.clone(),
+            source: Some(
+                Url::parse(&format!(
+                    "https://{}.test/anime/{}",
+                    page_key.provider(),
+                    page_key.address()
+                ))
+                .expect("valid URL"),
+            ),
+            title: None,
+        })
+        .collect();
+    anime_save
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn relink_pages_concurrent_with_save_of_moved_pages_never_deadlocks(pool: PgPool) {
+    for attempt in 1..=20 {
+        let address = attempt.to_string();
+        let source_anime_id = Uuid::now_v7();
+        let target_anime_id = Uuid::now_v7();
+        let moved_pages = [Provider::Mal, Provider::Kitsu, Provider::AniList]
+            .map(|provider| build_page_key(provider, EntityType::Anime, &address));
+        let unowned_page = build_page_key(Provider::AniDb, EntityType::Anime, &address);
+        let new_works = [
+            (source_anime_id, moved_pages.to_vec()),
+            (target_anime_id, Vec::new()),
+        ]
+        .map(|(anime_id, source_pages)| NewAnimeInput {
+            anime_id,
+            source_pages,
+            partial_source_pages: Vec::new(),
+        });
+        create_anime(&pool, &new_works, None)
+            .await
+            .expect("create the works");
+        let mut page_moves: Vec<PageMoveInput> = moved_pages
+            .iter()
+            .map(|page_key| PageMoveInput {
+                page_key: page_key.clone(),
+                from_anime_id: Some(source_anime_id),
+                to_anime_id: target_anime_id,
+                is_partial_source: false,
+            })
+            .collect();
+        page_moves.push(PageMoveInput {
+            page_key: unowned_page,
+            from_anime_id: None,
+            to_anime_id: target_anime_id,
+            is_partial_source: false,
+        });
+        let anime_save = build_save_with_page_urls(source_anime_id, &moved_pages);
+
+        let (save_outcome, move_outcome) = tokio::join!(
+            save_anime(&pool, &anime_save),
+            relink_pages(&pool, &page_moves, &[], &[], None)
+        );
+
+        move_outcome.unwrap_or_else(|error| panic!("attempt {attempt}: move failed: {error}"));
+        if let Err(save_error) = save_outcome {
+            assert!(
+                save_error.is_version_conflict(),
+                "attempt {attempt}: unexpected save error: {save_error}"
+            );
+        }
+        let pages_per_work: Vec<(Uuid, i64)> = sqlx::query_as(
+            "SELECT anime_id, count(*) FROM anime_source WHERE anime_id = ANY($1) GROUP BY 1",
+        )
+        .bind(vec![source_anime_id, target_anime_id])
+        .fetch_all(&pool)
+        .await
+        .expect("read the page links");
+        assert_eq!(pages_per_work, vec![(target_anime_id, 4)]);
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn link_anime_source_page_concurrent_with_save_of_page_never_deadlocks(pool: PgPool) {
+    for attempt in 1..=20 {
+        let anime_id = Uuid::now_v7();
+        let page_key = build_page_key(Provider::Mal, EntityType::Anime, &attempt.to_string());
+        create_anime(
+            &pool,
+            &[NewAnimeInput {
+                anime_id,
+                source_pages: vec![page_key.clone()],
+                partial_source_pages: Vec::new(),
+            }],
+            None,
+        )
+        .await
+        .expect("create the work");
+        let anime_save = build_save_with_page_urls(anime_id, std::slice::from_ref(&page_key));
+
+        let (save_outcome, link_outcome) = tokio::join!(
+            save_anime(&pool, &anime_save),
+            link_anime_source_page(&pool, anime_id, &page_key)
+        );
+
+        save_outcome.unwrap_or_else(|error| panic!("attempt {attempt}: save failed: {error}"));
+        link_outcome.unwrap_or_else(|error| panic!("attempt {attempt}: link failed: {error}"));
     }
 }
 

@@ -164,7 +164,7 @@ An episode's or a character's refresh shares the same parameterized workflow eng
   - ~~Seed releases never remove pages. (ECHO-107)~~
   - `FetchPage` reports the provider's own "not found" as `is_not_found`. (ECHO-99)
   - ~~`StorePage` marks the page missing, keeps its last data in the merge, and after two answers a day apart sends it for review as a `dead_page`. With the provider's `DEAD_PAGE_REVIEW` setting turned off, once reviews keep confirming, it marks the page dead directly. (ECHO-97)~~
-  - Otherwise only an approval marks it dead. (P-ECHO-15)
+  - ~~Otherwise only an approval marks it dead. (ECHO-131)~~
 - **A failed page does not fail the refresh.** When `refresh_page` fails for any non-cancellation reason (provider block, permanent gRPC status, exhausted attempts, or timeout), the workflow records the failure through `record_page_failure` (`PostgresService.StorePage` with empty responses) and continues with the pages that were stored. Only a failed `load_refresh_state`, `record_page_failure`, merge, save, downstream start, or workflow cancellation fails the refresh, which `RecordRefresh(Failed)` then records (using a detached cancellation token so cancellation also records backoff). (~~ECHO-111~~)
 
 A partial-source page is linked to a work but never merged into it, so a change to it starts no merge. (~~ECHO-111~~)

@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n                UPDATE character\n                SET version = version + 1,\n                    merge_requested_at = COALESCE(merge_requested_at, now())\n                WHERE id IN (\n                    SELECT character_id\n                    FROM character_source\n                    WHERE provider = $1 AND entity_type = $2 AND address = $3\n                )\n                  AND deleted_at IS NULL\n                RETURNING id\n                ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "af7824e094143e230533476d065cb56a4fdf66e93ad931301fc2b7a84b6fc375"
+}
