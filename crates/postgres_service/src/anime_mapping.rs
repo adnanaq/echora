@@ -204,12 +204,15 @@ pub fn build_save_anime_input(
         broadcast,
         hiatus,
     )?;
-    let relations_and_graph = build_relations_and_graph(
-        related_anime,
-        related_source_material,
-        companies,
-        relation_claims,
-    )?;
+    if !related_anime.is_empty() {
+        return Err(Status::invalid_argument(format!(
+            "anime.related_anime holds {} relation types, but it is built when the work is read; \
+             send each provider's related links as relation_claims",
+            related_anime.len()
+        )));
+    }
+    let relations_and_graph =
+        build_relations_and_graph(relation_claims, related_source_material, companies)?;
 
     Ok(SaveAnimeInput {
         anime_id,
@@ -599,11 +602,12 @@ mod tests {
                     entity_type: EntityType::Anime as i32,
                     address: "2".to_owned(),
                 }),
+                ..RelationClaim::default()
             },
             RelationClaim {
                 provider: "anilist".to_owned(),
                 relation_type: 2,
-                target_page: None,
+                ..RelationClaim::default()
             },
         ];
         let mut reversed_claims = relation_claims.clone();

@@ -41,8 +41,8 @@ pub use anime_reads::{
 };
 #[doc(inline)]
 pub use anime_relations::{
-    AnimeCompanyInput, AnimeRelationClaimInput, AnimeRelationInput, AnimeRelationsAndGraphInput,
-    AnimeSourceMaterialInput, CompanyXrefInput, SourceMaterialXrefInput, link_anime_source_page,
+    AnimeCompanyInput, AnimeRelationInput, AnimeRelationsAndGraphInput, AnimeSourceMaterialInput,
+    CompanyXrefInput, SourceMaterialXrefInput, link_anime_source_page,
 };
 #[doc(inline)]
 pub use anime_schedule_and_stats::{

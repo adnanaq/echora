@@ -550,7 +550,7 @@ pub async fn create_anime(
 /// Each rename in `page_renames` moves every row naming the old page key to the new key in the
 /// same transaction: the source link (`anime_source`), the partial-source links
 /// (`anime_partial_source`), the relations other works store by the page
-/// (`anime_related_anime`, `anime_related_anime_claim`) and the appearances characters store by
+/// (`anime_related_anime`) and the appearances characters store by
 /// it (`character_animeography`). A row already naming the new key is kept once. The old
 /// `provider_page` row stays, holding no work. Each work holding the page gets a new version
 /// and a merge request and is returned, since its new page has never been fetched. Relations
@@ -695,7 +695,7 @@ pub async fn relink_pages(
 /// In the same transaction, soft-deletes every undeleted child episode (clearing its
 /// `episode_source` and `graph_edge` rows and writing `episode.deleted`), removes the work's
 /// `anime_source` and `anime_partial_source` links so a surviving work can claim them, deletes its
-/// own `anime_related_anime` and claim rows, removes every `graph_edge` row touching it, and
+/// own `anime_related_anime` rows, removes every `graph_edge` row touching it, and
 /// updates every other work whose relations or character whose appearances named its source pages.
 ///
 /// Retrying a delete whose response was lost (matching `merged_into_anime_id` and
@@ -976,12 +976,6 @@ async fn execute_anime_soft_delete(
     .await?;
     sqlx::query!(
         "DELETE FROM anime_related_anime WHERE from_anime_id = $1",
-        anime_id
-    )
-    .execute(&mut **transaction)
-    .await?;
-    sqlx::query!(
-        "DELETE FROM anime_related_anime_claim WHERE from_anime_id = $1",
         anime_id
     )
     .execute(&mut **transaction)
@@ -1553,7 +1547,7 @@ async fn apply_page_renames(
     rename_character_appearances(transaction, provider_names, old_addresses, new_addresses).await
 }
 
-/// Moves relations and relation claims naming each old page to its new page.
+/// Moves relations naming each old page to its new page.
 ///
 /// # Errors
 ///
@@ -1573,6 +1567,7 @@ async fn rename_relation_targets(
            AND EXISTS (
                SELECT 1 FROM anime_related_anime kept
                WHERE kept.from_anime_id = relation.from_anime_id
+                 AND kept.provider = relation.provider
                  AND kept.relation_type = relation.relation_type
                  AND kept.to_page_provider = renamed.provider
                  AND kept.to_page_address = renamed.new_address
@@ -1590,40 +1585,6 @@ async fn rename_relation_targets(
               AS renamed(provider, old_address, new_address)
          WHERE relation.to_page_provider = renamed.provider
            AND relation.to_page_address = renamed.old_address",
-        provider_names as &[&str],
-        old_addresses as &[&str],
-        new_addresses as &[&str],
-    )
-    .execute(&mut **transaction)
-    .await?;
-
-    sqlx::query!(
-        "DELETE FROM anime_related_anime_claim claim
-         USING UNNEST($1::text[], $2::text[], $3::text[])
-               AS renamed(provider, old_address, new_address)
-         WHERE claim.to_page_provider = renamed.provider
-           AND claim.to_page_address = renamed.old_address
-           AND EXISTS (
-               SELECT 1 FROM anime_related_anime_claim kept
-               WHERE kept.from_anime_id = claim.from_anime_id
-                 AND kept.provider = claim.provider
-                 AND kept.relation_type = claim.relation_type
-                 AND kept.to_page_provider = renamed.provider
-                 AND kept.to_page_address = renamed.new_address
-           )",
-        provider_names as &[&str],
-        old_addresses as &[&str],
-        new_addresses as &[&str],
-    )
-    .execute(&mut **transaction)
-    .await?;
-    sqlx::query!(
-        "UPDATE anime_related_anime_claim claim
-         SET to_page_address = renamed.new_address
-         FROM UNNEST($1::text[], $2::text[], $3::text[])
-              AS renamed(provider, old_address, new_address)
-         WHERE claim.to_page_provider = renamed.provider
-           AND claim.to_page_address = renamed.old_address",
         provider_names as &[&str],
         old_addresses as &[&str],
         new_addresses as &[&str],

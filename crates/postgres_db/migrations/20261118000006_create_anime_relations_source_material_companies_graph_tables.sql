@@ -1,23 +1,9 @@
 -- ECHO-102: Relations, source material, companies, and graph_edge projection.
 
--- Anime.related_anime, stored by the target's page. The target work is found by
--- joining that page to anime_source, so nothing here changes when the page moves.
+-- Anime.related_anime as each provider's page states it: one row per provider, relation type
+-- and target page. The target work is found by joining that page to anime_source, so nothing
+-- here changes when the page moves, and one type per target work is picked when it is read.
 CREATE TABLE anime_related_anime (
-  id                bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-  from_anime_id     uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
-  relation_type     text NOT NULL REFERENCES anime_relation_type(value),
-  to_page_provider  text NOT NULL,
-  to_page_address   text NOT NULL,
-  CONSTRAINT anime_related_anime_target_key
-    UNIQUE (from_anime_id, relation_type, to_page_provider, to_page_address)
-);
-
--- The relations pointing at a page, for the join to its work and for recomputing
--- the pairs of a page that moves. Lookups by from_anime_id use the unique constraint.
-CREATE INDEX anime_related_anime_target_page_idx
-  ON anime_related_anime(to_page_provider, to_page_address);
-
-CREATE TABLE anime_related_anime_claim (
   from_anime_id     uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
   provider          text NOT NULL REFERENCES provider(value),
   relation_type     text NOT NULL REFERENCES anime_relation_type(value),
@@ -26,8 +12,10 @@ CREATE TABLE anime_related_anime_claim (
   PRIMARY KEY (from_anime_id, provider, relation_type, to_page_provider, to_page_address)
 );
 
-CREATE INDEX anime_related_anime_claim_target_idx
-  ON anime_related_anime_claim(to_page_provider, to_page_address);
+-- The relations pointing at a page, for the join to its work and for recomputing
+-- the pairs of a page that moves. Lookups by from_anime_id use the primary key.
+CREATE INDEX anime_related_anime_target_page_idx
+  ON anime_related_anime(to_page_provider, to_page_address);
 
 CREATE TABLE source_material (
   id              uuid PRIMARY KEY DEFAULT uuidv7(),

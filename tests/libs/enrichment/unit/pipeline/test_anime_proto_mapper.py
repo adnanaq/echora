@@ -256,6 +256,7 @@ def test_build_anime_proto_populates_all_fields_and_sorts() -> None:
     assert [
         item.title for item in proto.related_source_material["ADAPTATION"].items
     ] == ["Manga A", "Manga Z"]
+    assert len(proto.related_anime) == 0
 
 
 def test_apply_field_corrections_handles_nested_enum_message_and_invalid_paths() -> (
@@ -667,16 +668,6 @@ def test_sort_anime_proto_lists_reversed_nested_collections_produce_identical_by
                 ]
             )
         },
-        related_anime={
-            "SEQUEL": anime_pb2.RelatedAnimeList(
-                items=[
-                    anime_pb2.RelatedAnime(
-                        title="Seq",
-                        sources=["https://a/1", "https://a/2"],
-                    )
-                ]
-            )
-        },
         related_source_material={
             "ADAPTATION": anime_pb2.RelatedSourceMaterialList(
                 items=[
@@ -740,16 +731,6 @@ def test_sort_anime_proto_lists_reversed_nested_collections_produce_identical_by
                 contextual_ranks=[
                     anime_pb2.ContextualRank(rank=2, context="Top", year=2026),
                     anime_pb2.ContextualRank(rank=1, context="Top", year=2025),
-                ]
-            )
-        },
-        related_anime={
-            "SEQUEL": anime_pb2.RelatedAnimeList(
-                items=[
-                    anime_pb2.RelatedAnime(
-                        title="Seq",
-                        sources=["https://a/2", "https://a/1"],
-                    )
                 ]
             )
         },

@@ -74,14 +74,18 @@ class StringList(_message.Message):
     def __init__(self, values: _Optional[_Iterable[str]] = ...) -> None: ...
 
 class RelationClaim(_message.Message):
-    __slots__ = ("provider", "relation_type", "target_page")
+    __slots__ = ("provider", "relation_type", "target_page", "source", "title")
     PROVIDER_FIELD_NUMBER: _ClassVar[int]
     RELATION_TYPE_FIELD_NUMBER: _ClassVar[int]
     TARGET_PAGE_FIELD_NUMBER: _ClassVar[int]
+    SOURCE_FIELD_NUMBER: _ClassVar[int]
+    TITLE_FIELD_NUMBER: _ClassVar[int]
     provider: str
     relation_type: _anime_pb2.AnimeRelationType
     target_page: PageKey
-    def __init__(self, provider: _Optional[str] = ..., relation_type: _Optional[_Union[_anime_pb2.AnimeRelationType, str]] = ..., target_page: _Optional[_Union[PageKey, _Mapping]] = ...) -> None: ...
+    source: str
+    title: str
+    def __init__(self, provider: _Optional[str] = ..., relation_type: _Optional[_Union[_anime_pb2.AnimeRelationType, str]] = ..., target_page: _Optional[_Union[PageKey, _Mapping]] = ..., source: _Optional[str] = ..., title: _Optional[str] = ...) -> None: ...
 
 class EpisodeListEntry(_message.Message):
     __slots__ = ("provider", "title", "aired_at", "duration_seconds", "is_filler", "is_recap")

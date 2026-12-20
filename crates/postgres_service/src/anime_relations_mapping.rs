@@ -1,5 +1,4 @@
-//! Protobuf-to-SQL mapping for anime relations, relation claims, source material,
-//! and companies.
+//! Protobuf-to-SQL mapping for anime relation claims, source material, and companies.
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -8,8 +7,8 @@ use echora_domain::{
     EntityType as DbEntityType, PageKey, Provider, build_proto_entity_type_choices,
 };
 use postgres_db::{
-    AnimeCompanyInput, AnimeRelationClaimInput, AnimeRelationInput, AnimeRelationsAndGraphInput,
-    AnimeSourceMaterialInput, CompanyXrefInput, PageSource, SourceMaterialXrefInput,
+    AnimeCompanyInput, AnimeRelationInput, AnimeRelationsAndGraphInput, AnimeSourceMaterialInput,
+    CompanyXrefInput, PageSource, SourceMaterialXrefInput,
 };
 use tonic::Status;
 use url::Url;
@@ -17,73 +16,39 @@ use url::Url;
 use crate::anime_mapping::map_source_material_type;
 use crate::service::shared_proto::v1::{
     AnimeRelationType, AnimeStatus, CompanyEntry, CompanyRole, PageKey as ProtoPageKey,
-    RelatedAnimeList, RelatedSourceMaterial, RelatedSourceMaterialList, RelationClaim,
+    RelatedSourceMaterial, RelatedSourceMaterialList, RelationClaim,
 };
-use crate::service::{map_key_error, parse_page_title};
+use crate::service::{map_key_error, parse_page_title, parse_page_url};
 use postgres_db::LookupText as _;
 
-/// Collects a work's relations, claims, source material and companies for the save.
+/// Collects a work's relations, source material and companies for the save.
 ///
 /// # Errors
 ///
-/// Returns `INVALID_ARGUMENT` for an unknown relation type, role or entity type, or a related
-/// page whose provider or address is not valid.
+/// Returns `INVALID_ARGUMENT` for an unknown relation type, role, provider or entity type, a
+/// related page whose provider or address is not valid, or a related page URL that is not a URL.
 pub(crate) fn build_relations_and_graph(
-    related_anime: BTreeMap<String, RelatedAnimeList>,
+    relation_claims: Vec<RelationClaim>,
     related_source_material: BTreeMap<String, RelatedSourceMaterialList>,
     companies: Vec<CompanyEntry>,
-    relation_claims: Vec<RelationClaim>,
 ) -> Result<AnimeRelationsAndGraphInput, Status> {
-    let mapped_relations = map_related_anime(related_anime)?;
-    let mapped_claims = map_relation_claims(relation_claims)?;
-    let mapped_source_materials = map_related_source_material(related_source_material)?;
-    let mapped_companies = map_companies(companies)?;
-
     Ok(AnimeRelationsAndGraphInput {
-        relations: mapped_relations,
-        relation_claims: mapped_claims,
-        source_materials: mapped_source_materials,
-        companies: mapped_companies,
+        relations: map_relation_claims(relation_claims)?,
+        source_materials: map_related_source_material(related_source_material)?,
+        companies: map_companies(companies)?,
     })
 }
 
-/// Converts related works into relations keyed by the target's page.
+/// Converts each provider's relation claims into relations, keeping the provider and its type.
+///
+/// Each claim's target page carries the URL and title the provider gives, which the page keeps
+/// until a work holds it.
 ///
 /// # Errors
 ///
-/// Returns `INVALID_ARGUMENT` for an unknown relation type.
-fn map_related_anime(
-    related_anime: BTreeMap<String, RelatedAnimeList>,
-) -> Result<Vec<AnimeRelationInput>, Status> {
-    let mut anime_relations = Vec::new();
-    for (raw_relation_type, RelatedAnimeList { items }) in related_anime {
-        let relation_type = normalize_anime_relation_type(&raw_relation_type)?;
-        for item in items {
-            for source_url in item.sources {
-                if let Some(target_page_source) = build_page_source_from_url(
-                    &source_url,
-                    &item.title,
-                    DbEntityType::Anime,
-                    parse_anime_target_from_url,
-                ) {
-                    anime_relations.push(AnimeRelationInput {
-                        relation_type: relation_type.to_owned(),
-                        target_page_source,
-                    });
-                }
-            }
-        }
-    }
-    Ok(anime_relations)
-}
-
-/// Converts each provider's relation claims into claim inputs.
-///
-/// # Errors
-///
-/// Returns `INVALID_ARGUMENT` for an unknown provider, relation type or entity type, or a
-/// target page that is missing or not valid.
-fn map_relation_claims(claims: Vec<RelationClaim>) -> Result<Vec<AnimeRelationClaimInput>, Status> {
+/// Returns `INVALID_ARGUMENT` for an unknown provider, relation type or entity type, a target
+/// page that is missing or not valid, or a target URL that is not a URL.
+fn map_relation_claims(claims: Vec<RelationClaim>) -> Result<Vec<AnimeRelationInput>, Status> {
     claims
         .into_iter()
         .map(
@@ -91,6 +56,8 @@ fn map_relation_claims(claims: Vec<RelationClaim>) -> Result<Vec<AnimeRelationCl
                  provider,
                  relation_type,
                  target_page,
+                 source,
+                 title,
              }| {
                 let claiming_provider: Provider = provider.parse().map_err(map_key_error)?;
                 let relation_type_text = map_anime_relation_type(relation_type)?.to_owned();
@@ -99,17 +66,22 @@ fn map_relation_claims(claims: Vec<RelationClaim>) -> Result<Vec<AnimeRelationCl
                     entity_type,
                     address,
                 } = target_page.ok_or_else(|| {
-                    Status::invalid_argument("relation_claim requires target_page")
+                    Status::invalid_argument(format!(
+                        "relation_claim from {claiming_provider} requires target_page"
+                    ))
                 })?;
-
                 let parsed_target_provider: Provider =
                     target_provider.parse().map_err(map_key_error)?;
                 let mapped_entity_type = map_entity_type(entity_type)?;
-                Ok(AnimeRelationClaimInput {
+                Ok(AnimeRelationInput {
                     provider: claiming_provider,
                     relation_type: relation_type_text,
-                    target_page: PageKey::new(parsed_target_provider, mapped_entity_type, address)
-                        .map_err(map_key_error)?,
+                    target_page_source: PageSource {
+                        page_key: PageKey::new(parsed_target_provider, mapped_entity_type, address)
+                            .map_err(map_key_error)?,
+                        source: parse_page_url(&source)?,
+                        title: parse_page_title(&title),
+                    },
                 })
             },
         )
@@ -210,34 +182,6 @@ fn map_companies(companies: Vec<CompanyEntry>) -> Result<Vec<AnimeCompanyInput>,
         });
     }
     Ok(anime_companies)
-}
-
-/// Converts a relation type name from the model's map key into its lookup text.
-///
-/// # Errors
-///
-/// Returns `INVALID_ARGUMENT` for a name no relation type has.
-fn normalize_anime_relation_type(raw_text: &str) -> Result<&'static str, Status> {
-    match raw_text.trim().to_ascii_uppercase().as_str() {
-        "ADAPTATION" => Ok("ADAPTATION"),
-        "ALTERNATIVE_VERSION" | "ALTERNATIVE VERSION" => Ok("ALTERNATIVE_VERSION"),
-        "ALTERNATIVE_SETTING" | "ALTERNATIVE SETTING" => Ok("ALTERNATIVE_SETTING"),
-        "CHARACTER" => Ok("CHARACTER"),
-        "CROSSOVER" => Ok("CROSSOVER"),
-        "FULL_STORY" | "FULL STORY" => Ok("FULL_STORY"),
-        "OTHER" => Ok("OTHER"),
-        "PARENT_STORY" | "PARENT STORY" => Ok("PARENT_STORY"),
-        "PREQUEL" => Ok("PREQUEL"),
-        "SAME_FRANCHISE" | "SAME FRANCHISE" => Ok("SAME_FRANCHISE"),
-        "SAME_SETTING" | "SAME SETTING" => Ok("SAME_SETTING"),
-        "SEQUEL" => Ok("SEQUEL"),
-        "SIDE_STORY" | "SIDE STORY" => Ok("SIDE_STORY"),
-        "SPIN_OFF" | "SPIN-OFF" | "SPIN OFF" => Ok("SPIN_OFF"),
-        "SUMMARY" => Ok("SUMMARY"),
-        _ => Err(Status::invalid_argument(format!(
-            "unknown anime_relation_type {raw_text:?}"
-        ))),
-    }
 }
 
 /// Converts a source material relation name into its lookup text.
@@ -487,28 +431,22 @@ fn parse_provider_target_with_path_segments(
 mod tests {
     use super::*;
 
+    use crate::service::shared_proto::v1::{EntityType, SourceMaterialType};
+
     fn parse_test_url(url_text: &str) -> Url {
         Url::parse(url_text).expect("valid URL")
     }
-    use crate::service::shared_proto::v1::{EntityType, RelatedAnime, SourceMaterialType};
+
+    fn build_anime_page_key(provider: &str, address: &str) -> ProtoPageKey {
+        ProtoPageKey {
+            provider: provider.to_owned(),
+            entity_type: EntityType::Anime as i32,
+            address: address.to_owned(),
+        }
+    }
 
     #[test]
-    fn build_relations_and_graph_maps_relations_claims_sources_and_companies() {
-        let mut related_anime = BTreeMap::new();
-        related_anime.insert(
-            "SPIN_OFF".to_owned(),
-            RelatedAnimeList {
-                items: vec![RelatedAnime {
-                    title: "Spin Off".to_owned(),
-                    sources: vec![
-                        "https://myanimelist.net/anime/21/One_Piece".to_owned(),
-                        "https://myanimelist.net/manga/13/One_Piece".to_owned(),
-                    ],
-                    ..RelatedAnime::default()
-                }],
-            },
-        );
-
+    fn build_relations_and_graph_maps_claims_sources_and_companies() {
         let mut related_sources = BTreeMap::new();
         related_sources.insert(
             "ADAPTATION".to_owned(),
@@ -529,15 +467,22 @@ mod tests {
             },
         );
 
-        let claims = vec![RelationClaim {
-            provider: "mal".to_owned(),
-            relation_type: AnimeRelationType::SpinOff as i32,
-            target_page: Some(ProtoPageKey {
+        let claims = vec![
+            RelationClaim {
                 provider: "mal".to_owned(),
-                entity_type: EntityType::Anime as i32,
-                address: "21".to_owned(),
-            }),
-        }];
+                relation_type: AnimeRelationType::SpinOff as i32,
+                target_page: Some(build_anime_page_key("mal", "21")),
+                source: "https://myanimelist.net/anime/21/One_Piece".to_owned(),
+                title: "One Piece".to_owned(),
+            },
+            RelationClaim {
+                provider: "anilist".to_owned(),
+                relation_type: AnimeRelationType::SideStory as i32,
+                target_page: Some(build_anime_page_key("anilist", "21")),
+                source: String::new(),
+                title: String::new(),
+            },
+        ];
 
         let companies = vec![CompanyEntry {
             name: "Toei Animation".to_owned(),
@@ -546,26 +491,33 @@ mod tests {
             roles: vec![CompanyRole::Studio as i32],
         }];
 
-        let mapped = build_relations_and_graph(related_anime, related_sources, companies, claims)
-            .expect("valid ECHO-102 payload should map");
-        assert_eq!(mapped.relations.len(), 1);
+        let mapped = build_relations_and_graph(claims, related_sources, companies)
+            .expect("a valid relations payload maps");
         assert_eq!(
-            mapped.relations[0]
-                .target_page_source
-                .page_key
-                .address()
-                .as_str(),
-            "21"
+            mapped.relations,
+            vec![
+                AnimeRelationInput {
+                    provider: Provider::Mal,
+                    relation_type: "SPIN_OFF".to_owned(),
+                    target_page_source: PageSource {
+                        page_key: PageKey::new(Provider::Mal, DbEntityType::Anime, "21")
+                            .expect("valid page key"),
+                        source: Some(parse_test_url("https://myanimelist.net/anime/21/One_Piece")),
+                        title: Some("One Piece".to_owned()),
+                    },
+                },
+                AnimeRelationInput {
+                    provider: Provider::AniList,
+                    relation_type: "SIDE_STORY".to_owned(),
+                    target_page_source: PageSource {
+                        page_key: PageKey::new(Provider::AniList, DbEntityType::Anime, "21")
+                            .expect("valid page key"),
+                        source: None,
+                        title: None,
+                    },
+                },
+            ]
         );
-        assert_eq!(
-            mapped.relations[0]
-                .target_page_source
-                .source
-                .as_ref()
-                .map(Url::as_str),
-            Some("https://myanimelist.net/anime/21/One_Piece")
-        );
-        assert_eq!(mapped.relation_claims.len(), 1);
         assert_eq!(mapped.source_materials.len(), 1);
         assert_eq!(mapped.source_materials[0].xrefs.len(), 1);
         assert_eq!(mapped.source_materials[0].xrefs[0].external_id, "13");
@@ -716,28 +668,6 @@ mod tests {
     fn normalize_relation_type_names_return_lookup_text() {
         for (relation_name, lookup_text) in [
             ("adaptation", "ADAPTATION"),
-            ("Alternative Version", "ALTERNATIVE_VERSION"),
-            ("ALTERNATIVE_SETTING", "ALTERNATIVE_SETTING"),
-            ("character", "CHARACTER"),
-            ("Crossover", "CROSSOVER"),
-            ("full story", "FULL_STORY"),
-            ("other", "OTHER"),
-            ("Parent Story", "PARENT_STORY"),
-            ("prequel", "PREQUEL"),
-            ("same franchise", "SAME_FRANCHISE"),
-            ("Same Setting", "SAME_SETTING"),
-            ("sequel", "SEQUEL"),
-            ("side story", "SIDE_STORY"),
-            ("Spin-off", "SPIN_OFF"),
-            ("summary", "SUMMARY"),
-        ] {
-            assert_eq!(
-                normalize_anime_relation_type(relation_name).expect(relation_name),
-                lookup_text
-            );
-        }
-        for (relation_name, lookup_text) in [
-            ("adaptation", "ADAPTATION"),
             ("source", "SOURCE"),
             ("Alternative", "ALTERNATIVE"),
             ("spin off", "SPIN_OFF"),
@@ -753,7 +683,6 @@ mod tests {
                 lookup_text
             );
         }
-        assert!(normalize_anime_relation_type("remake").is_err());
         assert!(normalize_source_material_relation_type("remake").is_err());
     }
 
@@ -837,15 +766,6 @@ mod tests {
 
     #[test]
     fn build_relations_and_graph_unusable_entries_are_left_out() {
-        let related_anime = BTreeMap::from([(
-            "SEQUEL".to_owned(),
-            RelatedAnimeList {
-                items: vec![RelatedAnime {
-                    sources: vec!["https://example.com/anime/2".to_owned()],
-                    ..RelatedAnime::default()
-                }],
-            },
-        )]);
         let related_sources = BTreeMap::from([(
             "ADAPTATION".to_owned(),
             RelatedSourceMaterialList {
@@ -872,11 +792,9 @@ mod tests {
             },
         ];
 
-        let mapped =
-            build_relations_and_graph(related_anime, related_sources, companies, Vec::new())
-                .expect("unusable entries are dropped, not refused");
+        let mapped = build_relations_and_graph(Vec::new(), related_sources, companies)
+            .expect("unusable entries are dropped, not refused");
 
-        assert_eq!(mapped.relations, Vec::new());
         assert_eq!(mapped.source_materials, Vec::new());
         assert_eq!(mapped.companies, Vec::new());
     }
@@ -886,11 +804,9 @@ mod tests {
         let valid_claim = RelationClaim {
             provider: "mal".to_owned(),
             relation_type: AnimeRelationType::Sequel as i32,
-            target_page: Some(ProtoPageKey {
-                provider: "mal".to_owned(),
-                entity_type: EntityType::Anime as i32,
-                address: "2".to_owned(),
-            }),
+            target_page: Some(build_anime_page_key("mal", "2")),
+            source: "https://myanimelist.net/anime/2".to_owned(),
+            title: "Sequel".to_owned(),
         };
         let breaking_changes: Vec<fn(&mut RelationClaim)> = vec![
             |claim| claim.provider = "not_a_provider".to_owned(),
@@ -910,18 +826,14 @@ mod tests {
                     .expect("valid target page")
                     .address = "not-numeric".to_owned();
             },
+            |claim| claim.source = "not a url".to_owned(),
         ];
         for break_rule in breaking_changes {
             let mut broken_claim = valid_claim.clone();
             break_rule(&mut broken_claim);
 
-            let status = build_relations_and_graph(
-                BTreeMap::new(),
-                BTreeMap::new(),
-                Vec::new(),
-                vec![broken_claim],
-            )
-            .expect_err("an invalid claim must be refused");
+            let status = build_relations_and_graph(vec![broken_claim], BTreeMap::new(), Vec::new())
+                .expect_err("an invalid claim must be refused");
 
             assert_eq!(status.code(), tonic::Code::InvalidArgument);
         }
