@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE provider_page\n         SET is_dead = TRUE\n         WHERE provider = $1 AND entity_type = $2 AND address = $3",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "280cc41cbb1026dae359cacfb5ead1c05567f0e48304a270465b572ee5408964"
+}

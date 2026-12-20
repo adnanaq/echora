@@ -66,6 +66,43 @@ pub async fn link_character_page(pool: &PgPool, character_id: Uuid, provider: &s
     .expect("link the character page");
 }
 
+/// Inserts an unmerged work with one unmerged episode, and links a MAL episode page to it.
+///
+/// Returns the work's and the episode's IDs.
+pub async fn insert_episode_with_mal_page(
+    pool: &PgPool,
+    episode_number: i32,
+    address: &str,
+) -> (Uuid, Uuid) {
+    let anime_id = insert_unmerged_anime(pool).await;
+    let episode_id = Uuid::now_v7();
+    sqlx::query("INSERT INTO episode (id, anime_id, episode_number) VALUES ($1, $2, $3)")
+        .bind(episode_id)
+        .bind(anime_id)
+        .bind(episode_number)
+        .execute(pool)
+        .await
+        .expect("insert placeholder episode");
+    sqlx::query(
+        "INSERT INTO provider_page (provider, entity_type, address)
+         VALUES ('mal', 'episode', $1) ON CONFLICT DO NOTHING",
+    )
+    .bind(address)
+    .execute(pool)
+    .await
+    .expect("insert placeholder page");
+    sqlx::query(
+        "INSERT INTO episode_source (episode_id, provider, entity_type, address)
+         VALUES ($1, 'mal', 'episode', $2)",
+    )
+    .bind(episode_id)
+    .bind(address)
+    .execute(pool)
+    .await
+    .expect("link the page");
+    (anime_id, episode_id)
+}
+
 /// Links MAL work pages, created when missing, to a work as its source pages.
 pub async fn link_mal_anime_pages(pool: &PgPool, anime_id: Uuid, source_addresses: &[&str]) {
     for address in source_addresses {

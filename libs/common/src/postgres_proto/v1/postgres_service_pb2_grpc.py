@@ -160,6 +160,11 @@ class PostgresServiceStub:
                 request_serializer=v1_dot_postgres__service__pb2.ListDuePagesRequest.SerializeToString,
                 response_deserializer=v1_dot_postgres__service__pb2.ListDuePagesResponse.FromString,
                 _registered_method=True)
+        self.DecideApproval = channel.unary_unary(
+                '/postgres_service.v1.PostgresService/DecideApproval',
+                request_serializer=v1_dot_postgres__service__pb2.DecideApprovalRequest.SerializeToString,
+                response_deserializer=v1_dot_postgres__service__pb2.DecideApprovalResponse.FromString,
+                _registered_method=True)
 
 
 class PostgresServiceServicer:
@@ -341,6 +346,13 @@ class PostgresServiceServicer:
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
+    def DecideApproval(self, request, context):
+        """Record a reviewer's decision on an open approval request and apply it in one transaction.
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
 
 def add_PostgresServiceServicer_to_server(servicer, server):
     rpc_method_handlers = {
@@ -468,6 +480,11 @@ def add_PostgresServiceServicer_to_server(servicer, server):
                     servicer.ListDuePages,
                     request_deserializer=v1_dot_postgres__service__pb2.ListDuePagesRequest.FromString,
                     response_serializer=v1_dot_postgres__service__pb2.ListDuePagesResponse.SerializeToString,
+            ),
+            'DecideApproval': grpc.unary_unary_rpc_method_handler(
+                    servicer.DecideApproval,
+                    request_deserializer=v1_dot_postgres__service__pb2.DecideApprovalRequest.FromString,
+                    response_serializer=v1_dot_postgres__service__pb2.DecideApprovalResponse.SerializeToString,
             ),
     }
     generic_handler = grpc.method_handlers_generic_handler(
@@ -1146,6 +1163,33 @@ class PostgresService:
             '/postgres_service.v1.PostgresService/ListDuePages',
             v1_dot_postgres__service__pb2.ListDuePagesRequest.SerializeToString,
             v1_dot_postgres__service__pb2.ListDuePagesResponse.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def DecideApproval(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/postgres_service.v1.PostgresService/DecideApproval',
+            v1_dot_postgres__service__pb2.DecideApprovalRequest.SerializeToString,
+            v1_dot_postgres__service__pb2.DecideApprovalResponse.FromString,
             options,
             channel_credentials,
             insecure,

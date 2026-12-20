@@ -19,10 +19,19 @@ class RefreshOutcome(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     REFRESH_OUTCOME_SUCCEEDED: _ClassVar[RefreshOutcome]
     REFRESH_OUTCOME_PAGES_FAILED: _ClassVar[RefreshOutcome]
     REFRESH_OUTCOME_FAILED: _ClassVar[RefreshOutcome]
+
+class ApprovalDecision(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    APPROVAL_DECISION_UNSPECIFIED: _ClassVar[ApprovalDecision]
+    APPROVAL_DECISION_APPROVED: _ClassVar[ApprovalDecision]
+    APPROVAL_DECISION_REJECTED: _ClassVar[ApprovalDecision]
 REFRESH_OUTCOME_UNSPECIFIED: RefreshOutcome
 REFRESH_OUTCOME_SUCCEEDED: RefreshOutcome
 REFRESH_OUTCOME_PAGES_FAILED: RefreshOutcome
 REFRESH_OUTCOME_FAILED: RefreshOutcome
+APPROVAL_DECISION_UNSPECIFIED: ApprovalDecision
+APPROVAL_DECISION_APPROVED: ApprovalDecision
+APPROVAL_DECISION_REJECTED: ApprovalDecision
 
 class StorePageRequest(_message.Message):
     __slots__ = ("page",)
@@ -587,3 +596,23 @@ class DuePage(_message.Message):
     page_key: _merge_pb2.PageKey
     anime_id: str
     def __init__(self, page_key: _Optional[_Union[_merge_pb2.PageKey, _Mapping]] = ..., anime_id: _Optional[str] = ...) -> None: ...
+
+class DecideApprovalRequest(_message.Message):
+    __slots__ = ("approval_request_id", "decision", "decided_by", "decision_message")
+    APPROVAL_REQUEST_ID_FIELD_NUMBER: _ClassVar[int]
+    DECISION_FIELD_NUMBER: _ClassVar[int]
+    DECIDED_BY_FIELD_NUMBER: _ClassVar[int]
+    DECISION_MESSAGE_FIELD_NUMBER: _ClassVar[int]
+    approval_request_id: int
+    decision: ApprovalDecision
+    decided_by: str
+    decision_message: str
+    def __init__(self, approval_request_id: _Optional[int] = ..., decision: _Optional[_Union[ApprovalDecision, str]] = ..., decided_by: _Optional[str] = ..., decision_message: _Optional[str] = ...) -> None: ...
+
+class DecideApprovalResponse(_message.Message):
+    __slots__ = ("entity_type", "entity_ids")
+    ENTITY_TYPE_FIELD_NUMBER: _ClassVar[int]
+    ENTITY_IDS_FIELD_NUMBER: _ClassVar[int]
+    entity_type: _anime_pb2.EntityType
+    entity_ids: _containers.RepeatedScalarFieldContainer[str]
+    def __init__(self, entity_type: _Optional[_Union[_anime_pb2.EntityType, str]] = ..., entity_ids: _Optional[_Iterable[str]] = ...) -> None: ...

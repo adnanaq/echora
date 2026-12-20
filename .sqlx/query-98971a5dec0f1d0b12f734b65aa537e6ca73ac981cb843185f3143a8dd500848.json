@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT kind AS \"kind: ApprovalKind\", proposal FROM approval_request WHERE id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "kind: ApprovalKind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "proposal",
+        "type_info": "Bytea"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "98971a5dec0f1d0b12f734b65aa537e6ca73ac981cb843185f3143a8dd500848"
+}

@@ -83,6 +83,9 @@ service PostgresService {
 
   // List one provider's due source pages in due order, for the budgeted fetcher.
   rpc ListDuePages(ListDuePagesRequest) returns (ListDuePagesResponse);
+
+  // Record a reviewer's decision on an open approval request and apply it in one transaction.
+  rpc DecideApproval(DecideApprovalRequest) returns (DecideApprovalResponse);
 }
 
 // Request carrying a fetched provider page to store.
@@ -509,4 +512,25 @@ message ListDuePagesResponse {
 message DuePage {
   shared_proto.v1.PageKey page_key = 1;
   string anime_id = 2;
+}
+
+// A reviewer's decision on one open approval request.
+message DecideApprovalRequest {
+  int64 approval_request_id = 1;
+  ApprovalDecision decision = 2;
+  string decided_by = 3;                 // who decided; required
+  optional string decision_message = 4;  // the reviewer's reason, kept on the request
+}
+
+// What a reviewer decided.
+enum ApprovalDecision {
+  APPROVAL_DECISION_UNSPECIFIED = 0;
+  APPROVAL_DECISION_APPROVED = 1;
+  APPROVAL_DECISION_REJECTED = 2;
+}
+
+// Entities the decision changed, whose refreshes the caller signals merge_requested.
+message DecideApprovalResponse {
+  shared_proto.v1.EntityType entity_type = 1;
+  repeated string entity_ids = 2;  // empty after a rejection, or when no undeleted entity holds the page
 }

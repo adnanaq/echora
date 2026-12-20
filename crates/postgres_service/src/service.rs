@@ -8,14 +8,15 @@ use echora_domain::{KeyError, PageKey, Provider, build_proto_entity_type_choices
 use opentelemetry::global;
 use opentelemetry::metrics::Gauge;
 use postgres_db::{
-    DueCursor, DueEntitiesQuery, EpisodeListEntry, FetchOutcome, FieldCorrectionRecord,
-    LoadedSourcePage, PageObservation, PageResponse, PageSource, RefreshOutcome, create_anime,
-    delete_anime, find_entities_by_pages, list_anime_source_pages, list_due_entities,
-    list_due_pages, list_entity_versions, list_requested_merges, list_upcoming_episodes,
-    list_visible_episodes, load_anime, load_character, load_episode, load_refresh_state,
-    mark_episode_aired, read_episode_airing, read_visible_anime, read_visible_character,
-    read_visible_episode, record_page_observation, record_refresh, relink_pages, save_anime,
-    save_character, save_episode, to_proto_timestamp,
+    ApprovalDecision, DecideApprovalInput, DueCursor, DueEntitiesQuery, EpisodeListEntry,
+    FetchOutcome, FieldCorrectionRecord, LoadedSourcePage, PageObservation, PageResponse,
+    PageSource, RefreshOutcome, create_anime, decide_approval, delete_anime,
+    find_entities_by_pages, list_anime_source_pages, list_due_entities, list_due_pages,
+    list_entity_versions, list_requested_merges, list_upcoming_episodes, list_visible_episodes,
+    load_anime, load_character, load_episode, load_refresh_state, mark_episode_aired,
+    read_episode_airing, read_visible_anime, read_visible_character, read_visible_episode,
+    record_page_observation, record_refresh, relink_pages, save_anime, save_character,
+    save_episode, to_proto_timestamp,
 };
 use prost::Message as _;
 use sqlx::PgPool;
@@ -39,7 +40,8 @@ pub use echora_protos::{postgres_service_proto, shared_proto};
 
 use postgres_service_proto::v1::postgres_service_server::PostgresService;
 use postgres_service_proto::v1::{
-    CreateAnimeRequest, CreateAnimeResponse, DeleteAnimeRequest, DeleteAnimeResponse,
+    ApprovalDecision as ProtoApprovalDecision, CreateAnimeRequest, CreateAnimeResponse,
+    DecideApprovalRequest, DecideApprovalResponse, DeleteAnimeRequest, DeleteAnimeResponse,
     DueCursor as ProtoDueCursor, DueEntity as ProtoDueEntity, DuePage as ProtoDuePage,
     EntityPage as ProtoEntityPage, EntityVersion as ProtoEntityVersion, FindEntitiesByPagesRequest,
     FindEntitiesByPagesResponse, GetAnimeRequest, GetAnimeResponse, GetCharacterRequest,
@@ -58,8 +60,9 @@ use postgres_service_proto::v1::{
     UpcomingEpisode as ProtoUpcomingEpisode,
 };
 use shared_proto::v1::{
-    EpisodeListEntry as ProtoEpisodeListEntry, FieldCorrection as ProtoFieldCorrection,
-    PageKey as ProtoPageKey, PageResponse as ProtoPageResponse, PageSource as ProtoPageSource,
+    EntityType as ProtoEntityType, EpisodeListEntry as ProtoEpisodeListEntry,
+    FieldCorrection as ProtoFieldCorrection, PageKey as ProtoPageKey,
+    PageResponse as ProtoPageResponse, PageSource as ProtoPageSource,
     StoredPage as ProtoStoredPage,
 };
 
@@ -775,6 +778,43 @@ impl PostgresService for PostgresGrpcService {
                 .collect(),
         }))
     }
+
+    /// Records a reviewer's decision on an approval request and applies it.
+    ///
+    /// # Errors
+    ///
+    /// Returns `INVALID_ARGUMENT` for an unspecified decision or a blank `decided_by`,
+    /// `NOT_FOUND` for an unknown request, `FAILED_PRECONDITION` for a request that is not open
+    /// or of a kind this method does not decide, or the mapped status of a database error.
+    async fn decide_approval(
+        &self,
+        request: Request<DecideApprovalRequest>,
+    ) -> Result<Response<DecideApprovalResponse>, Status> {
+        let DecideApprovalRequest {
+            approval_request_id,
+            decision,
+            decided_by,
+            decision_message,
+        } = request.into_inner();
+        let input = DecideApprovalInput {
+            approval_request_id,
+            decision: map_approval_decision(decision)?,
+            decided_by,
+            decision_message,
+        };
+        let outcome = decide_approval(&self.pool, &input)
+            .await
+            .map_err(|err| map_db_error(&err))?;
+
+        Ok(Response::new(DecideApprovalResponse {
+            entity_type: ProtoEntityType::from(outcome.entity_type).into(),
+            entity_ids: outcome
+                .entity_ids
+                .into_iter()
+                .map(|entity_id| entity_id.to_string())
+                .collect(),
+        }))
+    }
 }
 
 /// Parses a UUID string argument for an RPC field, returning `INVALID_ARGUMENT` on failure.
@@ -792,6 +832,18 @@ fn map_refresh_outcome(raw: i32) -> Result<RefreshOutcome, Status> {
         Ok(ProtoRefreshOutcome::Unspecified) | Err(_) => Err(Status::invalid_argument(
             "outcome must be SUCCEEDED, PAGES_FAILED, or FAILED",
         )),
+    }
+}
+
+/// Maps a proto `ApprovalDecision` enum value to `postgres_db::ApprovalDecision`.
+fn map_approval_decision(raw: i32) -> Result<ApprovalDecision, Status> {
+    match ProtoApprovalDecision::try_from(raw) {
+        Ok(ProtoApprovalDecision::Approved) => Ok(ApprovalDecision::Approved),
+        Ok(ProtoApprovalDecision::Rejected) => Ok(ApprovalDecision::Rejected),
+        Ok(ProtoApprovalDecision::Unspecified) | Err(_) => Err(Status::invalid_argument(format!(
+            "decision {raw} must be APPROVAL_DECISION_APPROVED (1) or \
+             APPROVAL_DECISION_REJECTED (2)"
+        ))),
     }
 }
 
@@ -1128,8 +1180,8 @@ mod tests {
 
     use super::*;
     use crate::service::shared_proto::v1::{
-        Anime, AnimeStatus, AnimeType, Character, CharacterRole, EntityType as ProtoEntityType,
-        Episode, EpisodeListEntry, EpisodeReference, Ography,
+        Anime, AnimeStatus, AnimeType, Character, CharacterRole, Episode, EpisodeListEntry,
+        EpisodeReference, Ography,
     };
 
     const WORK_PAGE_ADDRESS: &str = "21";
@@ -1336,6 +1388,77 @@ mod tests {
 
         assert_eq!(missing_status.code(), tonic::Code::InvalidArgument);
         assert_eq!(repeated_status.code(), tonic::Code::InvalidArgument);
+    }
+
+    #[sqlx::test(migrations = "../postgres_db/migrations")]
+    async fn decide_approval_returns_changed_entities_and_refuses_repeated_decision(pool: PgPool) {
+        let service = build_service(pool.clone());
+        let work_page = build_page_key(ProtoEntityType::Anime, WORK_PAGE_ADDRESS);
+        let anime_id = Uuid::now_v7().to_string();
+        service
+            .create_anime(Request::new(CreateAnimeRequest {
+                new_works: vec![postgres_service_proto::v1::NewAnime {
+                    anime_id: anime_id.clone(),
+                    source_pages: vec![work_page.clone()],
+                    partial_source_pages: Vec::new(),
+                }],
+            }))
+            .await
+            .expect("create the work");
+        for days_ago in [3, 1] {
+            service
+                .store_page(Request::new(StorePageRequest {
+                    page: Some(ProtoStoredPage {
+                        page_key: Some(work_page.clone()),
+                        fetched_at: Some(to_proto_timestamp(
+                            Utc::now() - ChronoDuration::days(days_ago),
+                        )),
+                        is_not_found: true,
+                        ..build_stored_page(Vec::new())
+                    }),
+                }))
+                .await
+                .expect("store the not-found answer");
+        }
+        let approval_request_id: i64 = sqlx::query_scalar("SELECT id FROM approval_request")
+            .fetch_one(&pool)
+            .await
+            .expect("read the opened request");
+        let build_request = |decision: i32| {
+            Request::new(DecideApprovalRequest {
+                approval_request_id,
+                decision,
+                decided_by: "reviewer".to_owned(),
+                decision_message: None,
+            })
+        };
+
+        for unusable_decision in [ProtoApprovalDecision::Unspecified as i32, 99] {
+            let status = service
+                .decide_approval(build_request(unusable_decision))
+                .await
+                .expect_err("a decision must be given");
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+            assert!(status.message().contains(&unusable_decision.to_string()));
+        }
+        let approved = service
+            .decide_approval(build_request(ProtoApprovalDecision::Approved as i32))
+            .await
+            .expect("approve the request")
+            .into_inner();
+        let repeated_status = service
+            .decide_approval(build_request(ProtoApprovalDecision::Rejected as i32))
+            .await
+            .expect_err("a decided request is refused");
+
+        assert_eq!(
+            approved,
+            DecideApprovalResponse {
+                entity_type: ProtoEntityType::Anime as i32,
+                entity_ids: vec![anime_id],
+            }
+        );
+        assert_eq!(repeated_status.code(), tonic::Code::FailedPrecondition);
     }
 
     #[test]
@@ -2525,6 +2648,15 @@ mod tests {
         };
         let statuses = vec![
             service
+                .decide_approval(Request::new(DecideApprovalRequest {
+                    approval_request_id: 1,
+                    decision: ProtoApprovalDecision::Approved as i32,
+                    decided_by: "reviewer".to_owned(),
+                    decision_message: None,
+                }))
+                .await
+                .map(|_| ()),
+            service
                 .store_page(Request::new(StorePageRequest {
                     page: Some(build_stored_page(vec![build_main_response()])),
                 }))
@@ -2707,7 +2839,7 @@ mod tests {
             .into_iter()
             .map(|rpc_result| rpc_result.map_or_else(|status| status.code(), |()| tonic::Code::Ok))
             .collect();
-        assert_eq!(status_codes, vec![tonic::Code::Internal; 26]);
+        assert_eq!(status_codes, vec![tonic::Code::Internal; 27]);
     }
 
     #[test]
