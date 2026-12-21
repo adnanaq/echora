@@ -383,6 +383,11 @@ services:
           create_host_path: false
     networks:
       - echora-network
+    depends_on:
+      postgres-service:
+        condition: service_healthy
+      enrichment-service:
+        condition: service_healthy
     restart: unless-stopped
 
 networks:

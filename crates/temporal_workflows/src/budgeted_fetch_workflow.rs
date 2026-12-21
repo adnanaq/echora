@@ -23,8 +23,8 @@ use crate::budgeted_fetch_types::{
     FetchBudgetedPagesInput, MAX_PENDING_PAGE_REQUESTS, ProviderPause,
 };
 use crate::ports::{
-    PROVIDER_BLOCKED_FAILURE_TYPE, PROVIDER_ERROR_RESPONSE_FAILURE_TYPE,
-    PROVIDER_UNREACHABLE_FAILURE_TYPE,
+    INTERNAL_SERVICE_UNREACHABLE_FAILURE_TYPE, PROVIDER_BLOCKED_FAILURE_TYPE,
+    PROVIDER_ERROR_RESPONSE_FAILURE_TYPE, PROVIDER_UNREACHABLE_FAILURE_TYPE,
 };
 use crate::refresh_types::{
     RefreshPageInput, RefreshTarget, RefreshTrigger, StartEntityWorkflowsInput,
@@ -44,6 +44,14 @@ const LIST_BUDGETED_PAGES_TIMEOUT: Duration = Duration::from_secs(30);
 /// Those steps are retried without a limit, since the fetcher has nothing better to do during an
 /// outage of the PostgreSQL Service, and giving up would lose a changed page's merge.
 const STEP_RETRY_INTERVAL_CAP: Duration = Duration::from_mins(5);
+
+/// Wait before the fetcher tries a page again while an Echora service is down.
+///
+/// An Echora service, such as the Enrichment or PostgreSQL Service, refused the connection, so
+/// no provider was asked. Such a failure says nothing about the page or the provider, so the page
+/// keeps its place and gets no failure. A minute lets a restarting service come back, such as
+/// during a deploy, without leaving the fetcher idle for long.
+const INTERNAL_SERVICE_RETRY_WAIT: Duration = Duration::from_mins(1);
 
 /// Attempts per page fetch.
 ///
@@ -134,6 +142,8 @@ enum PageFetchOutcome {
     ProviderUnreachable { reason: String },
     /// The provider answered with an error in place of the page.
     ProviderErrorResponse { reason: String },
+    /// An Echora service, such as the Enrichment Service, refused the connection.
+    InternalServiceUnreachable { reason: String },
     /// The fetch failed for a reason that says nothing about the provider.
     Failed { reason: String },
 }
@@ -282,6 +292,11 @@ async fn fetch_page_batch(
         };
 
         let fetch_outcome = fetch_budgeted_page(ctx, &page, refresh_after, trigger).await?;
+        if let PageFetchOutcome::InternalServiceUnreachable { reason } = &fetch_outcome {
+            log_internal_service_unreachable(ctx, &page, reason);
+            sleep_duration(ctx, INTERNAL_SERVICE_RETRY_WAIT).await?;
+            continue;
+        }
         if !matches!(fetch_outcome, PageFetchOutcome::ProviderBlocked { .. }) {
             // A request that arrived while the page was fetched is served by that fetch.
             due_pages.retain(|due_page| due_page.page_key != page.page_key);
@@ -355,6 +370,9 @@ fn classify_fetch_error(activity_error: &ActivityExecutionError) -> PageFetchOut
         Some(PROVIDER_ERROR_RESPONSE_FAILURE_TYPE) => {
             PageFetchOutcome::ProviderErrorResponse { reason }
         }
+        Some(INTERNAL_SERVICE_UNREACHABLE_FAILURE_TYPE) => {
+            PageFetchOutcome::InternalServiceUnreachable { reason }
+        }
         _ => PageFetchOutcome::Failed { reason },
     }
 }
@@ -387,6 +405,7 @@ async fn record_fetch_outcome(
             record_provider_failure(ctx, page, "answered with an error", &reason).await?;
         }
         PageFetchOutcome::Failed { reason } => record_page_failure(ctx, page, &reason).await?,
+        PageFetchOutcome::InternalServiceUnreachable { .. } => {}
     }
     Ok(())
 }
@@ -553,6 +572,26 @@ fn log_pause(
         pause.cause = pause_cause,
         error.message = reason,
         "{{provider}} {{pause.cause}} at page {{page.address}}; sending it nothing for {{pause.hours}} hours: {{error.message}}",
+    );
+}
+
+/// Logs that a page waits for an Echora service to accept connections again.
+fn log_internal_service_unreachable(
+    ctx: &WorkflowContext<FetchBudgetedPagesWorkflow>,
+    page: &BudgetedPage,
+    reason: &str,
+) {
+    if ctx.is_replaying() {
+        return;
+    }
+    event!(
+        name: "update_service.budgeted_fetch.internal_service_unreachable",
+        Level::WARN,
+        provider = page.page_key.provider().as_str(),
+        page.address = page.page_key.address().as_str(),
+        retry.seconds = INTERNAL_SERVICE_RETRY_WAIT.as_secs(),
+        error.message = reason,
+        "could not reach an Echora service for {{provider}} page {{page.address}}; trying the same page again in {{retry.seconds}} s without recording a failure: {{error.message}}",
     );
 }
 

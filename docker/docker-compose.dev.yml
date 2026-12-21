@@ -488,6 +488,10 @@ services:
     depends_on:
       temporal:
         condition: service_healthy
+      postgres-service:
+        condition: service_healthy
+      enrichment-service:
+        condition: service_healthy
     restart: unless-stopped
 
 networks:

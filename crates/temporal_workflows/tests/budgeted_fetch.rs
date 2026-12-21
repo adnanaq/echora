@@ -51,6 +51,7 @@ enum ScriptedFetch {
     Unreachable,
     ErrorResponse,
     NotFound,
+    InternalServiceDown,
     ServiceDown,
     Refused,
 }
@@ -181,6 +182,11 @@ impl CatalogueDataPort for FakePorts {
                 ScriptedFetch::ErrorResponse => {
                     return Err(PortError::provider_error_response(
                         "AniDB error response: client version missing or invalid",
+                    ));
+                }
+                ScriptedFetch::InternalServiceDown => {
+                    return Err(PortError::internal_service_unreachable(
+                        "enrichment service refused the connection",
                     ));
                 }
                 ScriptedFetch::ServiceDown => {
@@ -726,6 +732,51 @@ async fn fetch_budgeted_pages_workflow_not_found_answer_resets_count_without_fai
         ensure!(fake.list_merge_requests().is_empty());
         let fetch_times = read_fetch_times(&client, first_run_id, 6).await?;
         ensure!(fetch_times[5].duration_since(fetch_times[0])? < HOUR);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn fetch_budgeted_pages_workflow_unreachable_internal_service_retries_same_page_without_failure()
+-> anyhow::Result<()> {
+    let fake = FakePorts::with_due_pages(&["1", "2"]);
+    fake.script_fetches(
+        "1",
+        [
+            ScriptedFetch::InternalServiceDown,
+            ScriptedFetch::InternalServiceDown,
+            ScriptedFetch::InternalServiceDown,
+            ScriptedFetch::InternalServiceDown,
+            ScriptedFetch::Changed,
+        ],
+    );
+
+    let shared_fake = fake.clone();
+    with_fetcher_workers(fake, RefreshSettings::default(), |client| async move {
+        let fake = shared_fake;
+        let handle = start_fetcher(&client, FetchBudgetedPagesInput::new(Provider::AniDb)).await?;
+        let first_run_id = read_first_run_id(&handle).await?;
+        fake.wait_for_fetches(6).await?;
+        stop_fetcher(&handle).await?;
+
+        ensure!(fake.list_fetched_addresses() == ["1", "1", "1", "1", "1", "2"]);
+        ensure!(
+            fake.state
+                .lock()
+                .expect("lock")
+                .recorded_failures
+                .is_empty()
+        );
+        ensure!(fake.list_merge_requests() == [build_merge_request("1")]);
+        let fetch_times = read_fetch_times(&client, first_run_id, 6).await?;
+        for retry in fetch_times[..5].windows(2) {
+            let wait = retry[1].duration_since(retry[0])?;
+            ensure!(
+                wait >= Duration::from_mins(1) && wait < HOUR,
+                "waited {wait:?}"
+            );
+        }
         Ok(())
     })
     .await

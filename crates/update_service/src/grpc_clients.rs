@@ -168,6 +168,9 @@ pub fn build_enrichment_client(channel: Channel) -> EnrichmentServiceClient<Chan
 #[must_use]
 pub fn map_grpc_status(status: tonic::Status) -> PortError {
     let message = status.to_string();
+    if status.code() == Code::Unavailable && has_connect_error_source(&status) {
+        return PortError::internal_service_unreachable(message).with_source(status);
+    }
     if status.code() == Code::Unavailable {
         let fetch_error = status
             .metadata()
@@ -206,6 +209,15 @@ pub fn map_grpc_status(status: tonic::Status) -> PortError {
         | Code::DataLoss
         | Code::Unauthenticated => PortError::retryable(message).with_source(status),
     }
+}
+
+/// Returns whether `status` was raised because the connection to the service was refused.
+///
+/// tonic wraps a failed connection in [`tonic::ConnectError`] and keeps it in the status's source
+/// chain, so this tells an Echora service being down from an `UNAVAILABLE` the service sent.
+fn has_connect_error_source(status: &tonic::Status) -> bool {
+    std::iter::successors(std::error::Error::source(status), |error| error.source())
+        .any(<dyn std::error::Error>::is::<tonic::ConnectError>)
 }
 
 /// Maps a Temporal [`WorkflowStartError`] into a [`PortError`], classifying permanent failures.
