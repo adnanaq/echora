@@ -79,6 +79,9 @@ pub struct EntityPageRecord {
     pub fetch_failed_at: Option<DateTime<Utc>>,
     /// Failed fetches since the last successful one.
     pub fetch_failures: i32,
+    /// When the provider last answered that the page does not exist, or `None` when it never did
+    /// or a later fetch found the page.
+    pub missing_last_at: Option<DateTime<Utc>>,
 }
 
 /// Parameters of one page of a due query.
@@ -203,7 +206,8 @@ pub async fn load_refresh_state(
                page.fetched_at,
                page.is_dead,
                page.fetch_failed_at,
-               page.fetch_failures
+               page.fetch_failures,
+               page.missing_last_at
         FROM (
             SELECT provider, entity_type, address, false AS is_partial_source
             FROM anime_source WHERE $2 = 'anime' AND anime_id = $1
@@ -250,6 +254,7 @@ pub async fn load_refresh_state(
             is_dead: page_row.is_dead,
             fetch_failed_at: page_row.fetch_failed_at,
             fetch_failures: page_row.fetch_failures,
+            missing_last_at: page_row.missing_last_at,
         });
     }
 
@@ -322,16 +327,7 @@ pub async fn record_refresh(
     loaded_version: Option<i64>,
     has_nothing_to_merge: bool,
 ) -> Result<(), Error> {
-    if refresh_after < Duration::zero() {
-        return Err(Error::invalid_argument(
-            "refresh_after must not be negative",
-        ));
-    }
-    let refresh_interval = PgInterval::try_from(refresh_after).map_err(|conversion_error| {
-        Error::invalid_argument(format!(
-            "refresh_after is not a PostgreSQL interval: {conversion_error}"
-        ))
-    })?;
+    let refresh_interval = build_refresh_interval(refresh_after)?;
 
     let rows_affected = match outcome {
         RefreshOutcome::Succeeded | RefreshOutcome::PagesFailed => {
@@ -354,6 +350,25 @@ pub async fn record_refresh(
         return Err(Error::not_found());
     }
     Ok(())
+}
+
+/// Converts `refresh_after` to a PostgreSQL interval.
+///
+/// # Errors
+///
+/// Returns an invalid-argument error when `refresh_after` is negative or does not fit
+/// PostgreSQL's microsecond intervals.
+fn build_refresh_interval(refresh_after: Duration) -> Result<PgInterval, Error> {
+    if refresh_after < Duration::zero() {
+        return Err(Error::invalid_argument(format!(
+            "refresh_after must not be negative, got {refresh_after}"
+        )));
+    }
+    PgInterval::try_from(refresh_after).map_err(|conversion_error| {
+        Error::invalid_argument(format!(
+            "refresh_after {refresh_after} is not a PostgreSQL interval: {conversion_error}"
+        ))
+    })
 }
 
 /// Writes a refresh that finished, with or without failed pages, and returns the rows updated.
@@ -865,15 +880,23 @@ pub async fn list_entity_versions(
 /// Lists one provider's due source pages, never-fetched first, then oldest fetch.
 ///
 /// The budgeted fetcher reads it for a provider whose daily requests are limited; the service
-/// itself does not know which providers are budgeted. Only source pages of undeleted works are listed, since a partial-source page is never
-/// merged. Dead pages are left out, and a page whose last fetch failed waits
-/// `2^fetch_failures` hours, at most a week, after the failure.
+/// itself does not know which providers are budgeted. Only source pages of undeleted works are
+/// listed, since a partial-source page is never merged. Dead pages are left out, as is a page
+/// stored, or answered as not found, less than `refresh_after` ago, so neither a small catalogue
+/// nor a page the provider no longer has is fetched in a loop. A page whose last fetch failed
+/// waits `2^fetch_failures` hours, at most a week, after the failure.
 ///
 /// # Examples
 ///
 /// ```no_run
 /// # async fn example(pool: &sqlx::PgPool) -> Result<(), postgres_db::Error> {
-/// let due_pages = postgres_db::list_due_pages(pool, echora_domain::Provider::AniDb, 50).await?;
+/// let due_pages = postgres_db::list_due_pages(
+///     pool,
+///     echora_domain::Provider::AniDb,
+///     chrono::Duration::days(7),
+///     50,
+/// )
+/// .await?;
 /// assert!(due_pages.len() <= 50);
 /// # Ok(())
 /// # }
@@ -881,14 +904,17 @@ pub async fn list_entity_versions(
 ///
 /// # Errors
 ///
-/// Returns an invalid-argument error when `page_size` is outside 1 to [`MAX_PAGE_SIZE`] or a
-/// stored page key no longer passes validation, or a database error when the query fails.
+/// Returns an invalid-argument error when `page_size` is outside 1 to [`MAX_PAGE_SIZE`],
+/// `refresh_after` is negative or a stored page key no longer passes validation, or a database
+/// error when the query fails.
 pub async fn list_due_pages(
     pool: &PgPool,
     provider: Provider,
+    refresh_after: Duration,
     page_size: i32,
 ) -> Result<Vec<DuePageRecord>, Error> {
     validate_page_size("page_size", page_size)?;
+    let refresh_interval = build_refresh_interval(refresh_after)?;
 
     let page_rows = sqlx::query!(
         r#"
@@ -905,13 +931,16 @@ pub async fn list_due_pages(
           AND (page.fetch_failed_at IS NULL
                OR page.fetch_failed_at < now() - make_interval(
                       hours => least(power(2, least(page.fetch_failures, $3))::int, $4)))
+          AND (page.fetched_at IS NULL OR page.fetched_at <= now() - $5::interval)
+          AND (page.missing_last_at IS NULL OR page.missing_last_at <= now() - $5::interval)
         ORDER BY page.fetched_at NULLS FIRST, page.address
         LIMIT $2
         "#,
         provider.as_str(),
         i64::from(page_size),
         MAX_BACKOFF_EXPONENT,
-        MAX_BACKOFF_HOURS
+        MAX_BACKOFF_HOURS,
+        refresh_interval
     )
     .fetch_all(pool)
     .await?;

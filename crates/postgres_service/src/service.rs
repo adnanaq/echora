@@ -497,6 +497,7 @@ impl PostgresService for PostgresGrpcService {
                     is_dead: page.is_dead,
                     fetch_failed_at: page.fetch_failed_at.map(to_proto_timestamp),
                     fetch_failures: page.fetch_failures,
+                    missing_last_at: page.missing_last_at.map(to_proto_timestamp),
                 })
                 .collect(),
             merge_version: refresh_state.merge_version,
@@ -756,15 +757,17 @@ impl PostgresService for PostgresGrpcService {
     ///
     /// # Errors
     ///
-    /// Returns `INVALID_ARGUMENT` for an unknown provider or a `page_size` outside 1 to
-    /// `MAX_PAGE_SIZE`, or the mapped status of a database error.
+    /// Returns `INVALID_ARGUMENT` for an unknown provider, a missing or negative
+    /// `refresh_after` or a `page_size` outside 1 to `MAX_PAGE_SIZE`, or the mapped status of a
+    /// database error.
     async fn list_due_pages(
         &self,
         request: Request<ListDuePagesRequest>,
     ) -> Result<Response<ListDuePagesResponse>, Status> {
         let req = request.into_inner();
         let provider: Provider = req.provider.parse().map_err(map_key_error)?;
-        let pages = list_due_pages(&self.pool, provider, req.page_size)
+        let refresh_after = parse_proto_duration(req.refresh_after)?;
+        let pages = list_due_pages(&self.pool, provider, refresh_after, req.page_size)
             .await
             .map_err(|err| map_db_error(&err))?;
 
@@ -2432,6 +2435,7 @@ mod tests {
             .into_inner();
         assert_eq!(pages_resp.pages.len(), 1);
         assert_eq!(pages_resp.merge_version, Some(1));
+        assert_eq!(pages_resp.pages[0].missing_last_at, None);
 
         // RecordRefresh (Failed, PagesFailed, Succeeded)
         for (outcome, loaded_version) in [
@@ -2633,6 +2637,7 @@ mod tests {
             .list_due_pages(Request::new(ListDuePagesRequest {
                 provider: "mal".to_owned(),
                 page_size: 10,
+                refresh_after: Some(prost_types::Duration::default()),
             }))
             .await
             .expect("list_due_pages")
@@ -2723,11 +2728,25 @@ mod tests {
                 .list_due_pages(Request::new(ListDuePagesRequest {
                     provider: "unknown".to_owned(),
                     page_size: 10,
+                    refresh_after: Some(prost_types::Duration::default()),
                 }))
                 .await
                 .expect_err("unknown provider")
                 .code(),
             tonic::Code::InvalidArgument
+        );
+        let missing_refresh_after = service
+            .list_due_pages(Request::new(ListDuePagesRequest {
+                provider: "mal".to_owned(),
+                page_size: 10,
+                refresh_after: None,
+            }))
+            .await
+            .expect_err("missing refresh_after");
+        assert_eq!(missing_refresh_after.code(), tonic::Code::InvalidArgument);
+        assert_eq!(
+            missing_refresh_after.message(),
+            "refresh_after must be provided"
         );
     }
 
@@ -2958,6 +2977,7 @@ mod tests {
                 .list_due_pages(Request::new(ListDuePagesRequest {
                     provider: "anidb".to_owned(),
                     page_size: 10,
+                    refresh_after: Some(prost_types::Duration::default()),
                 }))
                 .await
                 .map(|_| ()),

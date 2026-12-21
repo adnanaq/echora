@@ -20,13 +20,13 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::ensure;
-use echora_domain::{EntityType, MAX_WINDOW_DAYS, PageKey};
+use echora_domain::{EntityType, MAX_WINDOW_DAYS, PageKey, Provider};
 use futures::future::{BoxFuture, LocalBoxFuture};
 use temporal_workflows::testing::{
     TimeSkippingEnvironment, start_local_environment, start_time_skipping_environment,
 };
 use temporal_workflows::{
-    AiringDecision, BulkRefreshSettings, CatalogueDataPort, CountedRuns,
+    AiringDecision, BudgetedPage, BulkRefreshSettings, CatalogueDataPort, CountedRuns,
     DEFAULT_ANIDB_DAILY_BUDGET, DueEntitiesRequest, DueEntity, EPISODE_TRACKING_TASK_QUEUE,
     EpisodeAiring, EpisodeTrackingSettings, MergeAttemptOutcome, PortError, RecordRefreshInput,
     RefreshPageOutput, RefreshSettings, RefreshState, RefreshTarget, RefreshTrigger,
@@ -443,6 +443,15 @@ impl CatalogueDataPort for FakeTrackingPorts {
         _entity_type: EntityType,
         _limit: u32,
     ) -> BoxFuture<'_, Result<Vec<Uuid>, PortError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
+    fn list_due_pages(
+        &self,
+        _provider: Provider,
+        _refresh_after: Duration,
+        _limit: u32,
+    ) -> BoxFuture<'_, Result<Vec<BudgetedPage>, PortError>> {
         Box::pin(async { Ok(Vec::new()) })
     }
 

@@ -6,13 +6,14 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
-use echora_domain::{EntityType, KeyError, PageKey};
+use echora_domain::{EntityType, KeyError, PageKey, Provider};
 use futures::future::BoxFuture;
 use object_store::ObjectStore;
 use temporalio_sdk::ApplicationFailure;
 use temporalio_sdk::activities::ActivityError;
 use uuid::Uuid;
 
+use crate::budgeted_fetch_types::BudgetedPage;
 use crate::episode_tracking_types::{EpisodeAiring, UpcomingEpisode};
 use crate::refresh_types::{
     MergeEntityOutput, RecordRefreshInput, RefreshPageOutput, RefreshState, RefreshTrigger,
@@ -30,6 +31,17 @@ pub enum MergeAttemptOutcome {
     VersionConflict(String),
 }
 
+/// Application failure type of a `refresh_page` whose provider blocked the client.
+///
+/// Workflows only see the failure Temporal recorded, so the type name carries the classification.
+pub(crate) const PROVIDER_BLOCKED_FAILURE_TYPE: &str = "ProviderBlocked";
+
+/// Application failure type of a `refresh_page` whose provider did not answer.
+pub(crate) const PROVIDER_UNREACHABLE_FAILURE_TYPE: &str = "ProviderUnreachable";
+
+/// Application failure type of a `refresh_page` whose provider answered with an error.
+pub(crate) const PROVIDER_ERROR_RESPONSE_FAILURE_TYPE: &str = "ProviderErrorResponse";
+
 /// Internal classification driving Temporal retry behavior for [`PortError`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PortErrorKind {
@@ -39,6 +51,10 @@ enum PortErrorKind {
     Retryable,
     /// Provider rejected requests with a block/ban; fail fast and record page failure.
     ProviderBlocked,
+    /// Provider did not answer, which an outage of our own services never reports.
+    ProviderUnreachable,
+    /// Provider answered with an error in place of the page.
+    ProviderErrorResponse,
 }
 
 /// Canonical error returned by [`CatalogueDataPort`] or [`WorkflowStarterPort`].
@@ -100,6 +116,38 @@ impl PortError {
         Self::new(PortErrorKind::ProviderBlocked, message)
     }
 
+    /// Creates a transient error for a provider that did not answer a page fetch.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use temporal_workflows::PortError;
+    ///
+    /// let error = PortError::provider_unreachable("anidb did not answer within 30s");
+    /// assert!(error.is_provider_unreachable());
+    /// assert!(error.is_retryable());
+    /// ```
+    #[must_use]
+    pub fn provider_unreachable(message: impl Into<String>) -> Self {
+        Self::new(PortErrorKind::ProviderUnreachable, message)
+    }
+
+    /// Creates a transient error for a provider that answered a page fetch with an error.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use temporal_workflows::PortError;
+    ///
+    /// let error = PortError::provider_error_response("anidb answered error 302");
+    /// assert!(error.is_provider_error_response());
+    /// assert!(error.is_retryable());
+    /// ```
+    #[must_use]
+    pub fn provider_error_response(message: impl Into<String>) -> Self {
+        Self::new(PortErrorKind::ProviderErrorResponse, message)
+    }
+
     fn new(kind: PortErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
@@ -138,13 +186,30 @@ impl PortError {
     /// Returns `true` when this failure is transient and safe for Temporal to retry.
     #[must_use]
     pub const fn is_retryable(&self) -> bool {
-        matches!(self.kind, PortErrorKind::Retryable)
+        matches!(
+            self.kind,
+            PortErrorKind::Retryable
+                | PortErrorKind::ProviderUnreachable
+                | PortErrorKind::ProviderErrorResponse
+        )
     }
 
     /// Returns `true` when the upstream provider blocked the request.
     #[must_use]
     pub const fn is_provider_blocked(&self) -> bool {
         matches!(self.kind, PortErrorKind::ProviderBlocked)
+    }
+
+    /// Returns `true` when the upstream provider did not answer.
+    #[must_use]
+    pub const fn is_provider_unreachable(&self) -> bool {
+        matches!(self.kind, PortErrorKind::ProviderUnreachable)
+    }
+
+    /// Returns `true` when the upstream provider answered with an error.
+    #[must_use]
+    pub const fn is_provider_error_response(&self) -> bool {
+        matches!(self.kind, PortErrorKind::ProviderErrorResponse)
     }
 
     /// Converts this error into an [`ActivityError`] preserving its retry classification.
@@ -198,10 +263,18 @@ impl StdError for PortError {
 impl From<PortError> for ApplicationFailure {
     fn from(error: PortError) -> Self {
         match error.kind {
-            PortErrorKind::NonRetryable | PortErrorKind::ProviderBlocked => {
-                Self::non_retryable(error)
-            }
+            PortErrorKind::NonRetryable => Self::non_retryable(error),
             PortErrorKind::Retryable => Self::new(error),
+            PortErrorKind::ProviderBlocked => Self::builder(error)
+                .type_name(PROVIDER_BLOCKED_FAILURE_TYPE.to_owned())
+                .non_retryable(true)
+                .build(),
+            PortErrorKind::ProviderUnreachable => Self::builder(error)
+                .type_name(PROVIDER_UNREACHABLE_FAILURE_TYPE.to_owned())
+                .build(),
+            PortErrorKind::ProviderErrorResponse => Self::builder(error)
+                .type_name(PROVIDER_ERROR_RESPONSE_FAILURE_TYPE.to_owned())
+                .build(),
         }
     }
 }
@@ -294,6 +367,21 @@ pub trait CatalogueDataPort: Send + Sync {
         entity_type: EntityType,
         limit: u32,
     ) -> BoxFuture<'_, Result<Vec<Uuid>, PortError>>;
+
+    /// Lists up to `limit` of `provider`'s due work pages via `PostgresService.ListDuePages`.
+    ///
+    /// A page is due when it was never stored, or its last stored fetch is `refresh_after` old.
+    ///
+    /// # Errors
+    ///
+    /// Returns a non-retryable [`PortError`] on invalid arguments or a malformed response, or
+    /// a retryable [`PortError`] on transient `PostgresService` failures.
+    fn list_due_pages(
+        &self,
+        provider: Provider,
+        refresh_after: Duration,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<Vec<BudgetedPage>, PortError>>;
 
     /// Lists upcoming episodes of ongoing/upcoming works via `PostgresService.ListUpcomingEpisodes`.
     ///
@@ -585,6 +673,15 @@ impl CatalogueDataPort for NoopPort {
         _entity_type: EntityType,
         _limit: u32,
     ) -> BoxFuture<'_, Result<Vec<Uuid>, PortError>> {
+        not_configured("CatalogueDataPort")
+    }
+
+    fn list_due_pages(
+        &self,
+        _provider: Provider,
+        _refresh_after: Duration,
+        _limit: u32,
+    ) -> BoxFuture<'_, Result<Vec<BudgetedPage>, PortError>> {
         not_configured("CatalogueDataPort")
     }
 

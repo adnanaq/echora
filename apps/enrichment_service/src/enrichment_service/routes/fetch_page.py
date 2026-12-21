@@ -20,6 +20,7 @@ from enrichment.sources.base.exceptions import (
     ServiceNotConfiguredError,
     ServiceParseError,
     ServiceRateLimitedError,
+    ServiceResponseError,
 )
 from enrichment.sources.base.page_fetcher import PageFetcher
 from enrichment.sources.kitsu.kitsu_fetcher import KitsuFetcher
@@ -32,10 +33,12 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _MAX_DURATION_NANOS = 999_999_999
-# Must stay in sync with FETCH_ERROR_METADATA_KEY / FETCH_ERROR_PROVIDER_BLOCKED
-# in crates/update_service/src/grpc_clients.rs.
+# Must stay in sync with the FETCH_ERROR_* constants in
+# crates/update_service/src/grpc_clients.rs.
 FETCH_ERROR_METADATA_KEY = "x-echora-fetch-error"
 FETCH_ERROR_PROVIDER_BLOCKED = "provider_blocked"
+FETCH_ERROR_PROVIDER_UNREACHABLE = "provider_unreachable"
+FETCH_ERROR_PROVIDER_ERROR_RESPONSE = "provider_error_response"
 
 
 def build_page_fetchers(runtime: EnrichmentRuntime) -> dict[str, PageFetcher]:
@@ -132,11 +135,25 @@ async def fetch_page(
                 (FETCH_ERROR_METADATA_KEY, FETCH_ERROR_PROVIDER_BLOCKED),
             ),
         )
-    except ServiceRateLimitedError as exc:
-        await context.abort(grpc.StatusCode.UNAVAILABLE, str(exc))
     except ServiceNotConfiguredError as exc:
         await context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(exc))
-    except (ServiceNetworkError, ServiceParseError) as exc:
+    except ServiceResponseError as exc:
+        await context.abort(
+            grpc.StatusCode.UNAVAILABLE,
+            str(exc),
+            trailing_metadata=(
+                (FETCH_ERROR_METADATA_KEY, FETCH_ERROR_PROVIDER_ERROR_RESPONSE),
+            ),
+        )
+    except ServiceNetworkError as exc:
+        await context.abort(
+            grpc.StatusCode.UNAVAILABLE,
+            str(exc),
+            trailing_metadata=(
+                (FETCH_ERROR_METADATA_KEY, FETCH_ERROR_PROVIDER_UNREACHABLE),
+            ),
+        )
+    except (ServiceRateLimitedError, ServiceParseError) as exc:
         await context.abort(grpc.StatusCode.UNAVAILABLE, str(exc))
 
     return enrichment_service_pb2.FetchPageResponse(page=fetched.to_stored_page())

@@ -275,7 +275,7 @@ async fn decide_approval_approved_page_leaves_due_pages(pool: PgPool) {
     let page_key = build_mal_page_key(EntityType::Anime, "21");
     let approval_request_id = open_dead_page_request(&pool, &page_key).await;
 
-    let undecided_pages = list_due_pages(&pool, Provider::Mal, 10)
+    let undecided_pages = list_due_pages(&pool, Provider::Mal, Duration::zero(), 10)
         .await
         .expect("list due pages while undecided");
     assert_eq!(undecided_pages.len(), 1);
@@ -287,7 +287,7 @@ async fn decide_approval_approved_page_leaves_due_pages(pool: PgPool) {
     .await
     .expect("approve the request");
 
-    let remaining_pages = list_due_pages(&pool, Provider::Mal, 10)
+    let remaining_pages = list_due_pages(&pool, Provider::Mal, Duration::zero(), 10)
         .await
         .expect("list due pages after approval");
     assert_eq!(remaining_pages.len(), 0);

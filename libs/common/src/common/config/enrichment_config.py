@@ -59,9 +59,12 @@ class EnrichmentConfig(EnvSettings):
         default=3, ge=0, description="Retries before giving up on an AniDB request"
     )
     anidb_ban_cooldown: float = Field(
-        default=300.0,
+        default=86_400.0,
         ge=0,
-        description="Seconds to stop contacting AniDB after it returns a 555 ban",
+        description=(
+            "Seconds to stop contacting AniDB after it returns a 555 ban. AniDB "
+            "publishes no ban length, and a request sent during a ban may extend it"
+        ),
     )
     animeschedule_token: SecretStr | None = Field(
         default=None,

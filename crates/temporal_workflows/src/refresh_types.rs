@@ -16,6 +16,7 @@ use temporalio_common::data_converters::{
 use temporalio_common::{HasWorkflowDefinition, WorkflowDefinition};
 use uuid::Uuid;
 
+use crate::budgeted_fetch_types::BudgetedPage;
 use crate::episode_tracking_types::TrackEpisodeInput;
 
 /// Seconds in one minute, used to convert wait-minute settings into seconds.
@@ -49,7 +50,7 @@ pub const DEFAULT_MERGE_COALESCE_WAIT_SECONDS: u64 = 5;
 /// Default providers whose pages a refresh leaves to the budgeted fetcher.
 ///
 /// Matches `BUDGETED_PROVIDERS` in `docs/architecture/update_service.md`. `AniDB` bans on daily
-/// volume near 200 requests, so its 150-a-day queue cannot keep up with a weekly cycle of its
+/// request volume, so its 200-a-day queue cannot keep up with a weekly cycle of its
 /// pages; `FetchBudgetedPagesWorkflow` fetches them at the budget's pace.
 pub const DEFAULT_BUDGETED_PROVIDERS: [Provider; 1] = [Provider::AniDb];
 
@@ -70,7 +71,7 @@ pub const MAX_PRIORITY_KEY: u32 = 5;
 /// capacity evenly without starving higher-priority user or episode refreshes.
 const PRIORITY_3_FAIRNESS_WEIGHT: f32 = 1.0;
 
-mod duration_seconds {
+pub(crate) mod duration_seconds {
     use std::time::Duration;
 
     use serde::{Deserialize as _, Deserializer, Serializer};
@@ -860,6 +861,10 @@ pub struct EntityPageSummary {
     /// Consecutive failed fetch count since the last success.
     #[serde(default)]
     pub fetch_failures: i32,
+    /// UTC epoch seconds of the provider's last "not found" answer, or `None` when it never gave
+    /// one or a later fetch found the page.
+    #[serde(default)]
+    pub missing_last_at_epoch_seconds: Option<i64>,
 }
 
 /// Input passed to the `load_refresh_state` activity.
@@ -997,6 +1002,9 @@ pub struct StartEntityWorkflowsInput {
     /// Per-episode airing tracker workflows started on `episode-tracking` with `USE_EXISTING`.
     #[serde(default)]
     pub episode_tracking_starts: Vec<TrackEpisodeInput>,
+    /// Budgeted pages sent to their provider's fetcher with a `page_requested` signal-with-start.
+    #[serde(default)]
+    pub page_requests: Vec<BudgetedPage>,
     /// Work UUID whose `WriteSynopsisWorkflow` should be started, if provider synopses changed.
     #[serde(default)]
     pub synopsis_anime_id: Option<Uuid>,
@@ -1031,6 +1039,7 @@ impl StartEntityWorkflowsInput {
             + self.merge_requests.len()
             + self.fetch_requests.len()
             + self.episode_tracking_starts.len()
+            + self.page_requests.len()
             + usize::from(self.synopsis_anime_id.is_some())
     }
 }

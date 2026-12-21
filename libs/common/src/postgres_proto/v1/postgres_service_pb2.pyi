@@ -332,20 +332,22 @@ class LoadRefreshStateResponse(_message.Message):
     def __init__(self, pages: _Optional[_Iterable[_Union[EntityPage, _Mapping]]] = ..., merge_version: _Optional[int] = ..., version: _Optional[int] = ..., is_merge_requested: _Optional[bool] = ...) -> None: ...
 
 class EntityPage(_message.Message):
-    __slots__ = ("page_key", "is_partial_source", "fetched_at", "is_dead", "fetch_failed_at", "fetch_failures")
+    __slots__ = ("page_key", "is_partial_source", "fetched_at", "is_dead", "fetch_failed_at", "fetch_failures", "missing_last_at")
     PAGE_KEY_FIELD_NUMBER: _ClassVar[int]
     IS_PARTIAL_SOURCE_FIELD_NUMBER: _ClassVar[int]
     FETCHED_AT_FIELD_NUMBER: _ClassVar[int]
     IS_DEAD_FIELD_NUMBER: _ClassVar[int]
     FETCH_FAILED_AT_FIELD_NUMBER: _ClassVar[int]
     FETCH_FAILURES_FIELD_NUMBER: _ClassVar[int]
+    MISSING_LAST_AT_FIELD_NUMBER: _ClassVar[int]
     page_key: _merge_pb2.PageKey
     is_partial_source: bool
     fetched_at: _timestamp_pb2.Timestamp
     is_dead: bool
     fetch_failed_at: _timestamp_pb2.Timestamp
     fetch_failures: int
-    def __init__(self, page_key: _Optional[_Union[_merge_pb2.PageKey, _Mapping]] = ..., is_partial_source: _Optional[bool] = ..., fetched_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., is_dead: _Optional[bool] = ..., fetch_failed_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., fetch_failures: _Optional[int] = ...) -> None: ...
+    missing_last_at: _timestamp_pb2.Timestamp
+    def __init__(self, page_key: _Optional[_Union[_merge_pb2.PageKey, _Mapping]] = ..., is_partial_source: _Optional[bool] = ..., fetched_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., is_dead: _Optional[bool] = ..., fetch_failed_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., fetch_failures: _Optional[int] = ..., missing_last_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
 
 class RecordRefreshRequest(_message.Message):
     __slots__ = ("entity_type", "entity_id", "outcome", "refresh_after", "loaded_version", "has_nothing_to_merge")
@@ -576,12 +578,14 @@ class EntityVersion(_message.Message):
     def __init__(self, entity_id: _Optional[str] = ..., version: _Optional[int] = ...) -> None: ...
 
 class ListDuePagesRequest(_message.Message):
-    __slots__ = ("provider", "page_size")
+    __slots__ = ("provider", "page_size", "refresh_after")
     PROVIDER_FIELD_NUMBER: _ClassVar[int]
     PAGE_SIZE_FIELD_NUMBER: _ClassVar[int]
+    REFRESH_AFTER_FIELD_NUMBER: _ClassVar[int]
     provider: str
     page_size: int
-    def __init__(self, provider: _Optional[str] = ..., page_size: _Optional[int] = ...) -> None: ...
+    refresh_after: _duration_pb2.Duration
+    def __init__(self, provider: _Optional[str] = ..., page_size: _Optional[int] = ..., refresh_after: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ...) -> None: ...
 
 class ListDuePagesResponse(_message.Message):
     __slots__ = ("pages",)

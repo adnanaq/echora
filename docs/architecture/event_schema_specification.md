@@ -703,6 +703,7 @@ message EntityPage {  // (ECHO-108)
   bool is_dead = 4;
   optional google.protobuf.Timestamp fetch_failed_at = 5;
   int32 fetch_failures = 6;
+  optional google.protobuf.Timestamp missing_last_at = 7;  // the provider's last "not found" answer ~~(ECHO-119)~~
 }
 
 message RecordRefreshRequest {  // (ECHO-108)
@@ -960,6 +961,7 @@ message EntityVersion {  // (ECHO-108)
 message ListDuePagesRequest {  // (ECHO-108)
   string provider = 1;                       // any provider; the budgeted fetcher asks for 'anidb'
   int32 page_size = 2;                       // 1 to 1000 ~~(ECHO-176)~~
+  google.protobuf.Duration refresh_after = 3;  // age of the last stored fetch before a page is due; required ~~(ECHO-119)~~
 }
 
 message ListDuePagesResponse {  // (ECHO-108)
@@ -1019,7 +1021,7 @@ message DecideApprovalResponse {  // ~~(ECHO-131)~~
 - ~~**`LoadAnime` returns the work's known episodes.** `known_episodes` holds every undeleted episode with its page keys and list entries, so the merge keeps their IDs. (ECHO-103)~~
 - ~~**Rule violations are not retried.** A unique violation returns `FAILED_PRECONDITION`, such as a new episode ID for a number an undeleted episode holds, and a foreign-key violation returns `INVALID_ARGUMENT`, such as an unknown lookup value. Both are permanent, so the activity does not retry them, where `INTERNAL` would be retried. (ECHO-103)~~
 - ~~**`MarkEpisodeAired`** writes `notification.episode.aired` once, when the episode's `aired_at` has passed and `aired_notified_at` is unset. The tracker calls it at air time, so the notification does not depend on a save changing something. (ECHO-103)~~ A save that moves `aired_at` to more than a day after the notification unsets `aired_notified_at`, so the episode is notified again at its new time. (~~ECHO-118~~)
-- **`ListDuePages`** lists one provider's source pages in due order with their work, for the budgeted fetcher. The service does not know which providers are budgeted. (ECHO-108) ~~(ECHO-176)~~
+- **`ListDuePages`** lists one provider's source pages in due order with their work, for the budgeted fetcher. A page stored less than `refresh_after` ago is left out. The service does not know which providers are budgeted. (ECHO-108) ~~(ECHO-176)~~ ~~(ECHO-119)~~
 - ~~**`SaveAnime` stores each episode's list entries** in `episode_list_entry`.~~
   - ~~An existing episode whose entries changed is made due at once and returned in `updated_episode_ids`, so the refresh starts it. (ECHO-103)~~
 - **Works exist before their first merge.** See [[Database Schema#4. Writes and Deletes|Database Schema]].

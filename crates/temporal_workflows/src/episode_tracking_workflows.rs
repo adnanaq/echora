@@ -16,7 +16,7 @@ use temporalio_common::{ActivityCloseTimeouts, RetryPolicy};
 use temporalio_sdk::{
     ActivityOptions, ApplicationFailure, ContinueAsNewOptions, WorkflowContext, WorkflowResult,
 };
-use temporalio_workflow::{TimerResult, WorkflowTermination};
+use temporalio_workflow::WorkflowTermination;
 use tracing::{Level, event};
 use uuid::Uuid;
 
@@ -31,7 +31,7 @@ use crate::refresh_types::{
     EntityFetchTarget, FetchRequestedUpdate, RefreshTarget, RefreshTrigger, SECONDS_PER_DAY,
     StartEntityWorkflowsInput,
 };
-use crate::refresh_workflow::build_priority;
+use crate::refresh_workflow::{build_priority, read_workflow_time, sleep_duration};
 
 /// Start-to-close timeout for `start_upcoming_episode_trackers` (lists + starts in parallel).
 const START_TRACKERS_TIMEOUT: Duration = Duration::from_secs(120);
@@ -541,29 +541,6 @@ async fn fetch_episode_airing(
     )
     .await
     .map_err(Into::into)
-}
-
-/// Sleeps for `duration` on a durable Temporal timer, returning cancelled if cancelled.
-async fn sleep_duration(
-    ctx: &WorkflowContext<TrackEpisodeWorkflow>,
-    duration: Duration,
-) -> WorkflowResult<()> {
-    if duration.is_zero() {
-        return Ok(());
-    }
-    match ctx.timer(duration).await {
-        TimerResult::Fired => Ok(()),
-        TimerResult::Cancelled => Err(WorkflowTermination::cancelled()),
-    }
-}
-
-/// Reads deterministic workflow time or fails non-retryably if Temporal did not supply one.
-fn read_workflow_time(ctx: &WorkflowContext<TrackEpisodeWorkflow>) -> WorkflowResult<SystemTime> {
-    ctx.workflow_time().ok_or_else(|| {
-        WorkflowTermination::from(ApplicationFailure::non_retryable(
-            "TrackEpisodeWorkflow has no deterministic workflow time available",
-        ))
-    })
 }
 
 /// Emits a replay-safe structured info event when a tracker ends quietly without alerting.

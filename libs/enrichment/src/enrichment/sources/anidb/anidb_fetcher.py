@@ -27,6 +27,7 @@ from enrichment.sources.base.exceptions import (
     ServiceBlockedError,
     ServiceNetworkError,
     ServiceParseError,
+    ServiceResponseError,
 )
 from enrichment.sources.base.page_fetcher import (
     FetchedPage,
@@ -209,7 +210,7 @@ class AniDBFetcher(PageFetcher):
             if "anime not found" in error_message:
                 return FetchedPage(page_key=page_key, responses=(), is_not_found=True)
             cause_message = f"AniDB error response: {raw_text[:200]}"
-            raise ServiceNetworkError(service="anidb", cause=cause_message)
+            raise ServiceResponseError(service="anidb", cause=cause_message)
 
         return FetchedPage(
             page_key=page_key,

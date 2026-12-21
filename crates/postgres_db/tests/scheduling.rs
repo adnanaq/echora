@@ -126,9 +126,34 @@ async fn load_refresh_state_and_record_refresh_cover_all_entities_and_outcomes(p
     .await
     .expect("link anime partial source");
 
+    let missing_last_at = now - Duration::days(2);
+    sqlx::query(
+        "UPDATE provider_page SET missing_since = $1, missing_last_at = $1, missing_answers = 1
+         WHERE provider = 'anilist' AND address = '300'",
+    )
+    .bind(missing_last_at)
+    .execute(&pool)
+    .await
+    .expect("mark 300 answered as not found");
     let anime_pages = load_refresh_state(&pool, EntityType::Anime, anime_id)
         .await
         .expect("list anime pages");
+    let missing_page = anime_pages
+        .pages
+        .iter()
+        .find(|page| page.page_key.address().as_str() == "300")
+        .expect("page 300 is listed");
+    assert_eq!(
+        missing_page.missing_last_at.map(|at| at.timestamp_micros()),
+        Some(missing_last_at.timestamp_micros())
+    );
+    assert!(
+        anime_pages
+            .pages
+            .iter()
+            .filter(|page| page.page_key.address().as_str() != "300")
+            .all(|page| page.missing_last_at.is_none())
+    );
     assert_eq!(anime_pages.merge_version, None);
     assert!(!anime_pages.is_merge_requested);
     assert_eq!(anime_pages.pages.len(), 4);
@@ -666,10 +691,15 @@ async fn list_due_entities_covers_paging_age_status_and_merge_version(pool: PgPo
         );
     }
     assert!(
-        list_due_pages(&pool, Provider::AniDb, i32::from(MAX_PAGE_SIZE) + 1)
-            .await
-            .expect_err("due pages page_size above bound")
-            .is_invalid_argument()
+        list_due_pages(
+            &pool,
+            Provider::AniDb,
+            Duration::days(7),
+            i32::from(MAX_PAGE_SIZE) + 1
+        )
+        .await
+        .expect_err("due pages page_size above bound")
+        .is_invalid_argument()
     );
 }
 
@@ -832,13 +862,25 @@ async fn list_upcoming_requested_versions_and_due_pages_cover_all_rules(pool: Pg
         1,
     )
     .await;
-    sqlx::query("INSERT INTO anime_source (anime_id, provider, entity_type, address) VALUES ($1, 'anidb', 'anime', '901'), ($2, 'anidb', 'anime', '902')")
+    insert_page(
+        &pool,
+        "anidb",
+        "anime",
+        "905",
+        Some(now - Duration::days(6)),
+        false,
+        None,
+        0,
+    )
+    .await;
+    sqlx::query("INSERT INTO anime_source (anime_id, provider, entity_type, address) VALUES ($1, 'anidb', 'anime', '901'), ($2, 'anidb', 'anime', '902'), ($3, 'anidb', 'anime', '905')")
         .bind(ongoing_id)
         .bind(finished_recent_id)
+        .bind(finished_old_id)
         .execute(&pool)
         .await
         .expect("link due pages");
-    let due_pages = list_due_pages(&pool, Provider::AniDb, 10)
+    let due_pages = list_due_pages(&pool, Provider::AniDb, Duration::days(7), 10)
         .await
         .expect("list_due_pages");
     assert_eq!(due_pages.len(), 2);
@@ -849,6 +891,68 @@ async fn list_upcoming_requested_versions_and_due_pages_cover_all_rules(pool: Pg
     assert_eq!(
         due_pages[1].page_key,
         PageKey::new(Provider::AniDb, EntityType::Anime, "902").expect("key")
+    );
+
+    let missing_yesterday_id = insert_unmerged_anime(&pool).await;
+    let missing_last_week_id = insert_unmerged_anime(&pool).await;
+    insert_page(&pool, "anidb", "anime", "906", None, false, None, 0).await;
+    insert_page(&pool, "anidb", "anime", "907", None, false, None, 0).await;
+    sqlx::query(
+        "UPDATE provider_page SET missing_since = $1, missing_last_at = $1, missing_answers = 1
+         WHERE provider = 'anidb' AND address = '906'",
+    )
+    .bind(now - Duration::days(1))
+    .execute(&pool)
+    .await
+    .expect("mark 906 answered as not found yesterday");
+    sqlx::query(
+        "UPDATE provider_page SET missing_since = $1, missing_last_at = $1, missing_answers = 1
+         WHERE provider = 'anidb' AND address = '907'",
+    )
+    .bind(now - Duration::days(8))
+    .execute(&pool)
+    .await
+    .expect("mark 907 answered as not found eight days ago");
+    sqlx::query("INSERT INTO anime_source (anime_id, provider, entity_type, address) VALUES ($1, 'anidb', 'anime', '906'), ($2, 'anidb', 'anime', '907')")
+        .bind(missing_yesterday_id)
+        .bind(missing_last_week_id)
+        .execute(&pool)
+        .await
+        .expect("link missing pages");
+    let pages_after_not_found = list_due_pages(&pool, Provider::AniDb, Duration::days(7), 10)
+        .await
+        .expect("list_due_pages after not-found answers");
+    assert_eq!(
+        pages_after_not_found
+            .iter()
+            .map(|due_page| due_page.page_key.address().as_str())
+            .collect::<Vec<_>>(),
+        ["901", "907", "902"]
+    );
+    sqlx::query("DELETE FROM anime_source WHERE address IN ('906', '907')")
+        .execute(&pool)
+        .await
+        .expect("unlink missing pages");
+
+    let six_day_pages = list_due_pages(&pool, Provider::AniDb, Duration::days(6), 10)
+        .await
+        .expect("list_due_pages after six days");
+    assert_eq!(
+        six_day_pages
+            .iter()
+            .map(|due_page| due_page.page_key.address().as_str())
+            .collect::<Vec<_>>(),
+        ["901", "902", "905"]
+    );
+    let negative_age = list_due_pages(&pool, Provider::AniDb, Duration::seconds(-1), 10)
+        .await
+        .expect_err("negative refresh_after");
+    assert!(negative_age.is_invalid_argument());
+    assert!(
+        negative_age
+            .to_string()
+            .contains("refresh_after must not be negative, got -PT1S"),
+        "{negative_age}"
     );
 
     // Validation checks
@@ -877,7 +981,7 @@ async fn list_upcoming_requested_versions_and_due_pages_cover_all_rules(pool: Pg
             .is_invalid_argument()
     );
     assert!(
-        list_due_pages(&pool, Provider::AniDb, 0)
+        list_due_pages(&pool, Provider::AniDb, Duration::days(7), 0)
             .await
             .expect_err("zero page_size")
             .is_invalid_argument()

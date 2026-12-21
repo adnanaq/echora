@@ -90,6 +90,10 @@ def test_log_configuration_failed_providers_not_skipped_logs_fatal(
     assert "failed providers fatal" in caplog.text
 
 
+def test_enrichment_config_anidb_ban_cooldown_defaults_to_one_day() -> None:
+    assert EnrichmentConfig().anidb_ban_cooldown == 86_400.0
+
+
 def test_enrichment_config_animeschedule_token_unset_by_default() -> None:
     assert EnrichmentConfig().animeschedule_token is None
 

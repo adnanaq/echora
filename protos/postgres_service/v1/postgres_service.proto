@@ -316,6 +316,8 @@ message EntityPage {
   bool is_dead = 4;
   optional google.protobuf.Timestamp fetch_failed_at = 5;
   int32 fetch_failures = 6;
+  // When the provider last answered that the page does not exist.
+  optional google.protobuf.Timestamp missing_last_at = 7;
 }
 
 // Request to record the outcome of an entity refresh.
@@ -501,6 +503,8 @@ message EntityVersion {
 message ListDuePagesRequest {
   string provider = 1;
   int32 page_size = 2;  // 1 to 1000
+  // How old a page's last stored fetch must be before the page is due; required.
+  google.protobuf.Duration refresh_after = 3;
 }
 
 // One provider's due source pages in due order.
