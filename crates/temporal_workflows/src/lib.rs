@@ -58,8 +58,8 @@ pub use activities::{
 pub use budgeted_fetch_types::{
     BUDGETED_FETCH_BATCH_SIZE, BUDGETED_FETCH_CHECK_INTERVAL, BudgetedPage, BudgetedPageBatch,
     FIRST_PROVIDER_PAUSE, FetchBudgetedPagesInput, MAX_PENDING_PAGE_REQUESTS, MAX_PROVIDER_PAUSE,
-    ProviderPause, UNREACHABLE_FETCHES_BEFORE_PAUSE, build_budgeted_fetch_workflow_id,
-    select_due_budgeted_pages,
+    PROVIDER_FAILURES_BEFORE_PAUSE, ProviderPause, build_budgeted_fetch_workflow_id,
+    has_recent_missing_answer, select_due_budgeted_pages,
 };
 #[doc(inline)]
 pub use budgeted_fetch_workflow::FetchBudgetedPagesWorkflow;

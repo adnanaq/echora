@@ -48,10 +48,10 @@ use futures::future::join_all;
 use grpc_clients::build_budgeted_fetch_start_options;
 #[doc(inline)]
 pub use grpc_clients::{
-    FETCH_ERROR_METADATA_KEY, FETCH_ERROR_PROVIDER_BLOCKED, FETCH_ERROR_PROVIDER_UNREACHABLE,
-    GrpcCatalogueAdapter, MAX_GRPC_MESSAGE_BYTES, TemporalWorkflowStarter, build_enrichment_client,
-    build_postgres_client, map_grpc_status, map_workflow_start_error,
-    map_workflow_update_with_start_error,
+    FETCH_ERROR_METADATA_KEY, FETCH_ERROR_PROVIDER_BLOCKED, FETCH_ERROR_PROVIDER_ERROR_RESPONSE,
+    FETCH_ERROR_PROVIDER_UNREACHABLE, GrpcCatalogueAdapter, MAX_GRPC_MESSAGE_BYTES,
+    TemporalWorkflowStarter, build_enrichment_client, build_postgres_client, map_grpc_status,
+    map_workflow_start_error, map_workflow_update_with_start_error,
 };
 use object_store::ObjectStore;
 use object_store::prefix::PrefixStore;
@@ -145,7 +145,7 @@ pub struct QueueConfigSettings {
     pub connection: ConnectionOptions,
     /// Temporal namespace whose provider task queues are configured.
     pub namespace: String,
-    /// Daily `AniDB` request budget used to pace `provider-anidb` (`ANIDB_DAILY_BUDGET`, default `200`).
+    /// Daily `AniDB` request budget pacing `provider-anidb` (`ANIDB_DAILY_BUDGET`, default `200`).
     pub anidb_daily_budget: NonZeroU32,
 }
 
@@ -271,7 +271,7 @@ pub struct UpdateServiceSettings {
     pub merge_version: i32,
     /// Wait after the first stored page before merging (`MERGE_FIRST_WAIT_MINUTES`, default `10`).
     pub merge_first_wait_minutes: u64,
-    /// Daily `AniDB` request budget used to pace `provider-anidb` (`ANIDB_DAILY_BUDGET`, default `200`).
+    /// Daily `AniDB` request budget pacing `provider-anidb` (`ANIDB_DAILY_BUDGET`, default `200`).
     pub anidb_daily_budget: NonZeroU32,
     /// Providers whose pages refreshes never fetch (`BUDGETED_PROVIDERS`, default `anidb`).
     pub budgeted_providers: BTreeSet<Provider>,

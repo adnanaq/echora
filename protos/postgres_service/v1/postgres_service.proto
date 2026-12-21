@@ -316,6 +316,8 @@ message EntityPage {
   bool is_dead = 4;
   optional google.protobuf.Timestamp fetch_failed_at = 5;
   int32 fetch_failures = 6;
+  // When the provider last answered that the page does not exist.
+  optional google.protobuf.Timestamp missing_last_at = 7;
 }
 
 // Request to record the outcome of an entity refresh.

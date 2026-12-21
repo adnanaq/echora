@@ -5,9 +5,11 @@
 //! due pages. A page that changed asks its work for a merge. When the provider blocks the
 //! client, the fetcher sends nothing until its pause ends.
 
+use std::backtrace::{Backtrace, BacktraceStatus};
+use std::fmt;
 use std::time::Duration;
 
-use echora_domain::{EntityType, Provider};
+use echora_domain::{EntityType, PageKey, Provider};
 use temporalio_common::RetryPolicy;
 use temporalio_common::error::IncomingError;
 use temporalio_sdk::workflows::select;
@@ -20,14 +22,17 @@ use crate::budgeted_fetch_types::{
     BUDGETED_FETCH_BATCH_SIZE, BUDGETED_FETCH_CHECK_INTERVAL, BudgetedPage, BudgetedPageBatch,
     FetchBudgetedPagesInput, MAX_PENDING_PAGE_REQUESTS, ProviderPause,
 };
-use crate::ports::{PROVIDER_BLOCKED_FAILURE_TYPE, PROVIDER_UNREACHABLE_FAILURE_TYPE};
+use crate::ports::{
+    PROVIDER_BLOCKED_FAILURE_TYPE, PROVIDER_ERROR_RESPONSE_FAILURE_TYPE,
+    PROVIDER_UNREACHABLE_FAILURE_TYPE,
+};
 use crate::refresh_types::{
     RefreshPageInput, RefreshTarget, RefreshTrigger, StartEntityWorkflowsInput,
 };
 use crate::refresh_workflow::{
     RECORD_PAGE_FAILURE_TIMEOUT, REFRESH_PAGE_HEARTBEAT_TIMEOUT, REFRESH_PAGE_TIMEOUT,
-    START_WORKFLOWS_TIMEOUT, build_continue_on_current_build_options, build_priority,
-    read_workflow_time, sleep_duration,
+    SECONDS_PER_HOUR, START_WORKFLOWS_TIMEOUT, build_continue_on_current_build_options,
+    build_priority, read_workflow_time, sleep_duration,
 };
 use crate::{UPDATE_SERVICE_TASK_QUEUE, WorkerQueueSpec};
 
@@ -127,19 +132,84 @@ enum PageFetchOutcome {
     ProviderBlocked { reason: String },
     /// The provider did not answer.
     ProviderUnreachable { reason: String },
+    /// The provider answered with an error in place of the page.
+    ProviderErrorResponse { reason: String },
     /// The fetch failed for a reason that says nothing about the provider.
     Failed { reason: String },
 }
 
+/// Why the fetcher left out a `page_requested` signal.
+#[derive(Debug)]
+enum PageRequestErrorKind {
+    /// The page belongs to another provider than the fetcher's.
+    OtherProvider { fetcher_provider: Provider },
+    /// [`MAX_PENDING_PAGE_REQUESTS`] pages are already waiting.
+    QueueFull,
+}
+
+/// Error returned when the fetcher refuses a page request.
+///
+/// The refused page is never lost: a page of the fetcher's own provider is still fetched in due
+/// order.
+#[derive(Debug)]
+struct PageRequestError {
+    page_key: PageKey,
+    kind: PageRequestErrorKind,
+    backtrace: Backtrace,
+}
+
+impl PageRequestError {
+    /// Creates the error for `page_key` refused for `kind`.
+    fn new(page_key: PageKey, kind: PageRequestErrorKind) -> Self {
+        Self {
+            page_key,
+            kind,
+            backtrace: Backtrace::capture(),
+        }
+    }
+}
+
+impl fmt::Display for PageRequestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let page_key = &self.page_key;
+        match &self.kind {
+            PageRequestErrorKind::OtherProvider { fetcher_provider } => write!(
+                f,
+                "page {page_key} belongs to {}, but this fetcher only takes {fetcher_provider} pages",
+                page_key.provider()
+            )?,
+            PageRequestErrorKind::QueueFull => write!(
+                f,
+                "page {page_key} is not moved to the front, since {MAX_PENDING_PAGE_REQUESTS} \
+                 requested pages are already waiting; it is fetched in due order instead"
+            )?,
+        }
+        if self.backtrace.status() == BacktraceStatus::Captured {
+            write!(f, "\n{}", self.backtrace)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for PageRequestError {}
+
 impl FetchBudgetedPagesWorkflow {
-    /// Queues `requested_page`, or returns why it is refused.
-    fn add_requested_page(&mut self, requested_page: BudgetedPage) -> Result<(), String> {
+    /// Queues `requested_page` behind the pages already waiting.
+    ///
+    /// A page that is already waiting is accepted without a second entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PageRequestError`] when the page belongs to another provider, or when
+    /// [`MAX_PENDING_PAGE_REQUESTS`] pages are already waiting.
+    fn add_requested_page(&mut self, requested_page: BudgetedPage) -> Result<(), PageRequestError> {
         let page_key = &requested_page.page_key;
         if page_key.provider() != self.provider {
-            return Err(format!(
-                "page {page_key} belongs to {}, but this fetcher only takes {} pages",
-                page_key.provider(),
-                self.provider
+            return Err(PageRequestError::new(
+                page_key.clone(),
+                PageRequestErrorKind::OtherProvider {
+                    fetcher_provider: self.provider,
+                },
             ));
         }
         if self
@@ -150,9 +220,9 @@ impl FetchBudgetedPagesWorkflow {
             return Ok(());
         }
         if self.requested_pages.len() >= MAX_PENDING_PAGE_REQUESTS {
-            return Err(format!(
-                "page {page_key} is not moved to the front, since {MAX_PENDING_PAGE_REQUESTS} \
-                 requested pages are already waiting; it is fetched in due order instead"
+            return Err(PageRequestError::new(
+                page_key.clone(),
+                PageRequestErrorKind::QueueFull,
             ));
         }
         self.requested_pages.push_back(requested_page);
@@ -267,7 +337,10 @@ async fn fetch_budgeted_page(
     }
 }
 
-/// Reads from a failed `refresh_page` whether the provider refused or never answered.
+/// Reads from a failed `refresh_page` how the provider failed it.
+///
+/// The provider refused the client, did not answer, or answered with an error; any other failure
+/// says nothing about the provider.
 fn classify_fetch_error(activity_error: &ActivityExecutionError) -> PageFetchOutcome {
     let failure_type = match activity_error.reason() {
         Some(IncomingError::Application(application_failure)) => application_failure.type_name(),
@@ -279,11 +352,14 @@ fn classify_fetch_error(activity_error: &ActivityExecutionError) -> PageFetchOut
     match failure_type {
         Some(PROVIDER_BLOCKED_FAILURE_TYPE) => PageFetchOutcome::ProviderBlocked { reason },
         Some(PROVIDER_UNREACHABLE_FAILURE_TYPE) => PageFetchOutcome::ProviderUnreachable { reason },
+        Some(PROVIDER_ERROR_RESPONSE_FAILURE_TYPE) => {
+            PageFetchOutcome::ProviderErrorResponse { reason }
+        }
         _ => PageFetchOutcome::Failed { reason },
     }
 }
 
-/// Requests the merge of a changed page, records a failed one, or pauses a refusing provider.
+/// Acts on how a page fetch ended: merge, record a failure, or pause.
 ///
 /// A page the provider refused keeps its place and gets no failure, since the refusal concerns
 /// the client and not the page. An answered fetch ends every earlier pause and count.
@@ -302,18 +378,31 @@ async fn record_fetch_outcome(
         PageFetchOutcome::ProviderBlocked { reason } => {
             let now = read_workflow_time(ctx)?;
             let pause_length = ctx.state_mut(|state| state.provider_pause.start_pause(now));
-            log_pause(ctx, page, pause_length, &reason);
+            log_pause(ctx, page, pause_length, "blocked the client", &reason);
         }
         PageFetchOutcome::ProviderUnreachable { reason } => {
-            record_page_failure(ctx, page, &reason).await?;
-            let now = read_workflow_time(ctx)?;
-            let started_pause =
-                ctx.state_mut(|state| state.provider_pause.record_unreachable_fetch(now));
-            if let Some(pause_length) = started_pause {
-                log_pause(ctx, page, pause_length, &reason);
-            }
+            record_provider_failure(ctx, page, "did not answer", &reason).await?;
+        }
+        PageFetchOutcome::ProviderErrorResponse { reason } => {
+            record_provider_failure(ctx, page, "answered with an error", &reason).await?;
         }
         PageFetchOutcome::Failed { reason } => record_page_failure(ctx, page, &reason).await?,
+    }
+    Ok(())
+}
+
+/// Records a fetch the provider failed, pausing once too many fail in a row.
+async fn record_provider_failure(
+    ctx: &WorkflowContext<FetchBudgetedPagesWorkflow>,
+    page: &BudgetedPage,
+    pause_cause: &str,
+    reason: &str,
+) -> WorkflowResult<()> {
+    record_page_failure(ctx, page, reason).await?;
+    let now = read_workflow_time(ctx)?;
+    let started_pause = ctx.state_mut(|state| state.provider_pause.record_provider_failure(now));
+    if let Some(pause_length) = started_pause {
+        log_pause(ctx, page, pause_length, pause_cause, reason);
     }
     Ok(())
 }
@@ -321,7 +410,8 @@ async fn record_fetch_outcome(
 /// Sends `merge_requested` to the refresh of the work whose page changed.
 ///
 /// A request Temporal refuses for good is logged and left, so one broken work never stops the
-/// fetcher. Its page is stored, so the work's next refresh with another change merges it.
+/// fetcher. Storing the changed page already marked the work for a merge, so the 15-minute
+/// requested-merge pass still merges it.
 async fn request_work_merge(
     ctx: &WorkflowContext<FetchBudgetedPagesWorkflow>,
     page: &BudgetedPage,
@@ -340,7 +430,7 @@ async fn request_work_merge(
     skip_failed_step(ctx, page, "request the merge of its work", merge_request)
 }
 
-/// Records a failed fetch on its page, so the page waits out its backoff before the next one.
+/// Records a failed fetch on its page, which then waits out its backoff.
 async fn record_page_failure(
     ctx: &WorkflowContext<FetchBudgetedPagesWorkflow>,
     page: &BudgetedPage,
@@ -367,7 +457,9 @@ async fn record_page_failure(
     skip_failed_step(ctx, page, "record its failed fetch", failure_record)
 }
 
-/// Logs a step that failed for good and lets the fetcher continue, unless it was cancelled.
+/// Logs a step that failed for good so the fetcher can continue.
+///
+/// A cancellation is passed on instead, since it ends the fetcher.
 fn skip_failed_step<T>(
     ctx: &WorkflowContext<FetchBudgetedPagesWorkflow>,
     page: &BudgetedPage,
@@ -441,11 +533,12 @@ fn build_fetcher_step_options(attempt_timeout: Duration) -> ActivityOptions {
         .build()
 }
 
-/// Logs that fetching from the provider pauses, and for how long.
+/// Logs that fetching from the provider pauses, why, and for how long.
 fn log_pause(
     ctx: &WorkflowContext<FetchBudgetedPagesWorkflow>,
     page: &BudgetedPage,
     pause_length: Duration,
+    pause_cause: &str,
     reason: &str,
 ) {
     if ctx.is_replaying() {
@@ -456,19 +549,20 @@ fn log_pause(
         Level::WARN,
         provider = page.page_key.provider().as_str(),
         page.address = page.page_key.address().as_str(),
-        pause.hours = pause_length.as_secs() / 3_600,
+        pause.hours = pause_length.as_secs() / SECONDS_PER_HOUR.unsigned_abs(),
+        pause.cause = pause_cause,
         error.message = reason,
-        "{{provider}} refused or did not answer at page {{page.address}}; sending it nothing for {{pause.hours}} hours: {{error.message}}",
+        "{{provider}} {{pause.cause}} at page {{page.address}}; sending it nothing for {{pause.hours}} hours: {{error.message}}",
     );
 }
 
 /// Logs a `page_requested` signal the fetcher does not take.
-fn log_refused_request(provider: Provider, refusal: &str) {
+fn log_refused_request(provider: Provider, refusal: &PageRequestError) {
     event!(
         name: "update_service.budgeted_fetch.request_refused",
         Level::WARN,
         provider = provider.as_str(),
-        error.message = refusal,
+        error.message = %refusal,
         "the {{provider}} fetcher left out a page_requested signal: {{error.message}}",
     );
 }
@@ -477,7 +571,6 @@ fn log_refused_request(provider: Provider, refusal: &str) {
 mod tests {
     use std::collections::VecDeque;
 
-    use echora_domain::PageKey;
     use uuid::Uuid;
 
     use super::*;
@@ -500,8 +593,16 @@ mod tests {
         let refusal = fetcher
             .add_requested_page(build_page(Provider::Mal, 1))
             .expect_err("a MAL page is refused");
+        assert!(matches!(
+            refusal.kind,
+            PageRequestErrorKind::OtherProvider {
+                fetcher_provider: Provider::AniDb
+            }
+        ));
         assert!(
-            refusal.contains("belongs to mal, but this fetcher only takes anidb pages"),
+            refusal.to_string().starts_with(
+                "page mal:anime:1 belongs to mal, but this fetcher only takes anidb pages"
+            ),
             "{refusal}"
         );
 
@@ -516,7 +617,14 @@ mod tests {
         let refusal = fetcher
             .add_requested_page(build_page(Provider::AniDb, 5_000))
             .expect_err("a request beyond the cap is refused");
-        assert!(refusal.contains("it is fetched in due order"), "{refusal}");
+        assert!(matches!(refusal.kind, PageRequestErrorKind::QueueFull));
+        assert!(
+            refusal.to_string().starts_with(
+                "page anidb:anime:5000 is not moved to the front, since 1000 requested pages are \
+                 already waiting; it is fetched in due order instead"
+            ),
+            "{refusal}"
+        );
         assert_eq!(fetcher.requested_pages.len(), MAX_PENDING_PAGE_REQUESTS);
     }
 }

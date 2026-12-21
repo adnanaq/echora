@@ -16,6 +16,7 @@ from enrichment.sources.base.exceptions import (
     ServiceBlockedError,
     ServiceNetworkError,
     ServiceParseError,
+    ServiceResponseError,
 )
 from http_cache import HTTPCacheManager
 from http_cache.network_request_pacer import NetworkRequestPacer
@@ -132,8 +133,9 @@ async def test_anidb_fetcher_non_ban_error_xml_raises_network_error() -> None:
         provider="anidb", entity_type=EntityType.ENTITY_TYPE_ANIME, address="23"
     )
 
-    with pytest.raises(ServiceNetworkError, match="client version missing"):
+    with pytest.raises(ServiceResponseError, match="client version missing") as raised:
         await fetcher.fetch_page(page_key)
+    assert isinstance(raised.value, ServiceNetworkError)
 
 
 @pytest.mark.asyncio

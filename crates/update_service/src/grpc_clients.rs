@@ -84,6 +84,12 @@ pub const FETCH_ERROR_PROVIDER_BLOCKED: &str = "provider_blocked";
 /// `apps/enrichment_service/src/enrichment_service/routes/fetch_page.py`.
 pub const FETCH_ERROR_PROVIDER_UNREACHABLE: &str = "provider_unreachable";
 
+/// Metadata value indicating the provider answered the fetch with an error.
+///
+/// Must stay in sync with `FETCH_ERROR_PROVIDER_ERROR_RESPONSE` in
+/// `apps/enrichment_service/src/enrichment_service/routes/fetch_page.py`.
+pub const FETCH_ERROR_PROVIDER_ERROR_RESPONSE: &str = "provider_error_response";
+
 /// Maximum concurrent `start_workflow` RPCs issued inside one `start_entity_workflows` batch.
 ///
 /// Bounds pressure on the Temporal frontend while letting 1,100+ episode series (such as
@@ -173,6 +179,9 @@ pub fn map_grpc_status(status: tonic::Status) -> PortError {
             }
             Some(FETCH_ERROR_PROVIDER_UNREACHABLE) => {
                 return PortError::provider_unreachable(message).with_source(status);
+            }
+            Some(FETCH_ERROR_PROVIDER_ERROR_RESPONSE) => {
+                return PortError::provider_error_response(message).with_source(status);
             }
             Some(_) | None => {}
         }
@@ -608,6 +617,7 @@ impl CatalogueDataPort for GrpcCatalogueAdapter {
                         is_dead: page.is_dead,
                         fetch_failed_at_epoch_seconds: page.fetch_failed_at.map(|ts| ts.seconds),
                         fetch_failures: page.fetch_failures,
+                        missing_last_at_epoch_seconds: page.missing_last_at.map(|ts| ts.seconds),
                     })
                 })
                 .collect::<Result<Vec<_>, PortError>>()?;

@@ -39,6 +39,9 @@ pub(crate) const PROVIDER_BLOCKED_FAILURE_TYPE: &str = "ProviderBlocked";
 /// Application failure type of a `refresh_page` whose provider did not answer.
 pub(crate) const PROVIDER_UNREACHABLE_FAILURE_TYPE: &str = "ProviderUnreachable";
 
+/// Application failure type of a `refresh_page` whose provider answered with an error.
+pub(crate) const PROVIDER_ERROR_RESPONSE_FAILURE_TYPE: &str = "ProviderErrorResponse";
+
 /// Internal classification driving Temporal retry behavior for [`PortError`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PortErrorKind {
@@ -50,6 +53,8 @@ enum PortErrorKind {
     ProviderBlocked,
     /// Provider did not answer, which an outage of our own services never reports.
     ProviderUnreachable,
+    /// Provider answered with an error in place of the page.
+    ProviderErrorResponse,
 }
 
 /// Canonical error returned by [`CatalogueDataPort`] or [`WorkflowStarterPort`].
@@ -127,6 +132,22 @@ impl PortError {
         Self::new(PortErrorKind::ProviderUnreachable, message)
     }
 
+    /// Creates a transient error for a provider that answered a page fetch with an error.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use temporal_workflows::PortError;
+    ///
+    /// let error = PortError::provider_error_response("anidb answered error 302");
+    /// assert!(error.is_provider_error_response());
+    /// assert!(error.is_retryable());
+    /// ```
+    #[must_use]
+    pub fn provider_error_response(message: impl Into<String>) -> Self {
+        Self::new(PortErrorKind::ProviderErrorResponse, message)
+    }
+
     fn new(kind: PortErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
@@ -167,7 +188,9 @@ impl PortError {
     pub const fn is_retryable(&self) -> bool {
         matches!(
             self.kind,
-            PortErrorKind::Retryable | PortErrorKind::ProviderUnreachable
+            PortErrorKind::Retryable
+                | PortErrorKind::ProviderUnreachable
+                | PortErrorKind::ProviderErrorResponse
         )
     }
 
@@ -181,6 +204,12 @@ impl PortError {
     #[must_use]
     pub const fn is_provider_unreachable(&self) -> bool {
         matches!(self.kind, PortErrorKind::ProviderUnreachable)
+    }
+
+    /// Returns `true` when the upstream provider answered with an error.
+    #[must_use]
+    pub const fn is_provider_error_response(&self) -> bool {
+        matches!(self.kind, PortErrorKind::ProviderErrorResponse)
     }
 
     /// Converts this error into an [`ActivityError`] preserving its retry classification.
@@ -242,6 +271,9 @@ impl From<PortError> for ApplicationFailure {
                 .build(),
             PortErrorKind::ProviderUnreachable => Self::builder(error)
                 .type_name(PROVIDER_UNREACHABLE_FAILURE_TYPE.to_owned())
+                .build(),
+            PortErrorKind::ProviderErrorResponse => Self::builder(error)
+                .type_name(PROVIDER_ERROR_RESPONSE_FAILURE_TYPE.to_owned())
                 .build(),
         }
     }

@@ -79,6 +79,9 @@ pub struct EntityPageRecord {
     pub fetch_failed_at: Option<DateTime<Utc>>,
     /// Failed fetches since the last successful one.
     pub fetch_failures: i32,
+    /// When the provider last answered that the page does not exist, or `None` when it never did
+    /// or a later fetch found the page.
+    pub missing_last_at: Option<DateTime<Utc>>,
 }
 
 /// Parameters of one page of a due query.
@@ -203,7 +206,8 @@ pub async fn load_refresh_state(
                page.fetched_at,
                page.is_dead,
                page.fetch_failed_at,
-               page.fetch_failures
+               page.fetch_failures,
+               page.missing_last_at
         FROM (
             SELECT provider, entity_type, address, false AS is_partial_source
             FROM anime_source WHERE $2 = 'anime' AND anime_id = $1
@@ -250,6 +254,7 @@ pub async fn load_refresh_state(
             is_dead: page_row.is_dead,
             fetch_failed_at: page_row.fetch_failed_at,
             fetch_failures: page_row.fetch_failures,
+            missing_last_at: page_row.missing_last_at,
         });
     }
 
@@ -877,8 +882,9 @@ pub async fn list_entity_versions(
 /// The budgeted fetcher reads it for a provider whose daily requests are limited; the service
 /// itself does not know which providers are budgeted. Only source pages of undeleted works are
 /// listed, since a partial-source page is never merged. Dead pages are left out, as is a page
-/// stored less than `refresh_after` ago, so a small catalogue is never fetched in a loop. A page
-/// whose last fetch failed waits `2^fetch_failures` hours, at most a week, after the failure.
+/// stored, or answered as not found, less than `refresh_after` ago, so neither a small catalogue
+/// nor a page the provider no longer has is fetched in a loop. A page whose last fetch failed
+/// waits `2^fetch_failures` hours, at most a week, after the failure.
 ///
 /// # Examples
 ///
@@ -926,6 +932,7 @@ pub async fn list_due_pages(
                OR page.fetch_failed_at < now() - make_interval(
                       hours => least(power(2, least(page.fetch_failures, $3))::int, $4)))
           AND (page.fetched_at IS NULL OR page.fetched_at <= now() - $5::interval)
+          AND (page.missing_last_at IS NULL OR page.missing_last_at <= now() - $5::interval)
         ORDER BY page.fetched_at NULLS FIRST, page.address
         LIMIT $2
         "#,

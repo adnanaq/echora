@@ -10,6 +10,7 @@ from enrichment.sources.base.exceptions import (
     ServiceNotConfiguredError,
     ServiceParseError,
     ServiceRateLimitedError,
+    ServiceResponseError,
 )
 from enrichment.sources.base.page_fetcher import FetchedPage, PageFetcher
 from enrichment_proto.v1.enrichment_service_pb2 import FetchPageRequest
@@ -214,6 +215,17 @@ async def test_fetch_page_invalid_max_age_aborts_invalid_argument(
             ServiceNetworkError(service="syoboi", cause="timeout"),
             grpc.StatusCode.UNAVAILABLE,
         ),
+        (
+            lambda: FetchPageRequest(
+                page_key=PageKey(
+                    provider="anidb",
+                    entity_type=EntityType.ENTITY_TYPE_ANIME,
+                    address="23",
+                )
+            ),
+            ServiceResponseError(service="anidb", cause="error 302"),
+            grpc.StatusCode.UNAVAILABLE,
+        ),
     ],
 )
 async def test_fetch_page_maps_errors_to_expected_grpc_codes(
@@ -239,6 +251,10 @@ async def test_fetch_page_maps_errors_to_expected_grpc_codes(
     if isinstance(fetcher_error, ServiceBlockedError):
         assert context.abort.call_args.kwargs["trailing_metadata"] == (
             ("x-echora-fetch-error", "provider_blocked"),
+        )
+    elif isinstance(fetcher_error, ServiceResponseError):
+        assert context.abort.call_args.kwargs["trailing_metadata"] == (
+            ("x-echora-fetch-error", "provider_error_response"),
         )
     elif isinstance(fetcher_error, ServiceNetworkError):
         assert context.abort.call_args.kwargs["trailing_metadata"] == (

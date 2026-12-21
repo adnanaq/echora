@@ -54,10 +54,10 @@ use tonic::metadata::MetadataValue;
 use tonic::transport::Channel;
 use tonic::{Code, Status};
 use update_service::{
-    FETCH_ERROR_METADATA_KEY, FETCH_ERROR_PROVIDER_BLOCKED, FETCH_ERROR_PROVIDER_UNREACHABLE,
-    GrpcCatalogueAdapter, TemporalWorkflowStarter, build_enrichment_client, build_postgres_client,
-    map_grpc_status, map_workflow_start_error, map_workflow_update_with_start_error,
-    start_budgeted_fetchers,
+    FETCH_ERROR_METADATA_KEY, FETCH_ERROR_PROVIDER_BLOCKED, FETCH_ERROR_PROVIDER_ERROR_RESPONSE,
+    FETCH_ERROR_PROVIDER_UNREACHABLE, GrpcCatalogueAdapter, TemporalWorkflowStarter,
+    build_enrichment_client, build_postgres_client, map_grpc_status, map_workflow_start_error,
+    map_workflow_update_with_start_error, start_budgeted_fetchers,
 };
 use uuid::Uuid;
 
@@ -113,6 +113,15 @@ fn map_grpc_status_classifies_permanent_blocked_and_transient_codes_and_keeps_so
         FETCH_ERROR_METADATA_KEY,
         MetadataValue::from_static("something_else"),
     );
+    let mut error_response_status = Status::unavailable("anidb answered error 302");
+    error_response_status.metadata_mut().insert(
+        FETCH_ERROR_METADATA_KEY,
+        MetadataValue::from_static(FETCH_ERROR_PROVIDER_ERROR_RESPONSE),
+    );
+    let error_response_err = map_grpc_status(error_response_status);
+    assert!(error_response_err.is_provider_error_response());
+    assert!(error_response_err.is_retryable() && !error_response_err.is_provider_unreachable());
+
     let unknown_err = map_grpc_status(unknown_status);
     assert!(unknown_err.is_retryable() && !unknown_err.is_provider_unreachable());
 }
@@ -135,6 +144,10 @@ async fn grpc_catalogue_adapter_covers_happy_blocked_transient_aborted_and_page_
                 is_dead: false,
                 fetch_failed_at: None,
                 fetch_failures: 0,
+                missing_last_at: Some(prost_types::Timestamp {
+                    seconds: 1_700_000_000,
+                    nanos: 0,
+                }),
             },
             EntityPage {
                 page_key: Some(ProtoPageKey {
@@ -147,6 +160,7 @@ async fn grpc_catalogue_adapter_covers_happy_blocked_transient_aborted_and_page_
                 is_dead: false,
                 fetch_failed_at: None,
                 fetch_failures: 0,
+                missing_last_at: None,
             },
             EntityPage {
                 page_key: Some(ProtoPageKey {
@@ -159,6 +173,7 @@ async fn grpc_catalogue_adapter_covers_happy_blocked_transient_aborted_and_page_
                 is_dead: false,
                 fetch_failed_at: None,
                 fetch_failures: 0,
+                missing_last_at: None,
             },
         ],
         merge_version: Some(3),
@@ -193,6 +208,14 @@ async fn grpc_catalogue_adapter_covers_happy_blocked_transient_aborted_and_page_
         assert_eq!(listed.merge_version, Some(3));
         assert_eq!(listed.version, 1);
         assert!(listed.is_merge_requested);
+        assert_eq!(
+            listed
+                .pages
+                .iter()
+                .map(|page| page.missing_last_at_epoch_seconds)
+                .collect::<Vec<_>>(),
+            [Some(1_700_000_000), None, None]
+        );
     }
     assert!(format!("{adapter:?}").contains("GrpcCatalogueAdapter"));
     state.lock().expect("lock").is_merge_requested = false;

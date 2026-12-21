@@ -49,6 +49,8 @@ enum ScriptedFetch {
     Unchanged,
     Blocked,
     Unreachable,
+    ErrorResponse,
+    NotFound,
     ServiceDown,
     Refused,
 }
@@ -166,14 +168,20 @@ impl CatalogueDataPort for FakePorts {
             if let Some(gate) = fetch_gate {
                 gate.notified().await;
             }
-            let has_changed = match scripted_fetch {
-                ScriptedFetch::Changed => true,
-                ScriptedFetch::Unchanged => false,
+            let (has_changed, has_stored_responses) = match scripted_fetch {
+                ScriptedFetch::Changed => (true, true),
+                ScriptedFetch::Unchanged => (false, true),
+                ScriptedFetch::NotFound => (false, false),
                 ScriptedFetch::Blocked => {
                     return Err(PortError::provider_blocked("AniDB returned HTTP 555 ban"));
                 }
                 ScriptedFetch::Unreachable => {
                     return Err(PortError::provider_unreachable("AniDB did not answer"));
+                }
+                ScriptedFetch::ErrorResponse => {
+                    return Err(PortError::provider_error_response(
+                        "AniDB error response: client version missing or invalid",
+                    ));
                 }
                 ScriptedFetch::ServiceDown => {
                     return Err(PortError::retryable("enrichment service is down"));
@@ -191,7 +199,7 @@ impl CatalogueDataPort for FakePorts {
                 page_key,
                 has_changed,
                 has_failed: false,
-                has_stored_responses: true,
+                has_stored_responses,
             })
         })
     }
@@ -664,6 +672,60 @@ async fn fetch_budgeted_pages_workflow_three_unanswered_fetches_pause_but_servic
         let second_wait = fetch_times[7].duration_since(fetch_times[6])?;
         ensure!(first_wait >= FIRST_PROVIDER_PAUSE && first_wait < FIRST_PROVIDER_PAUSE + HOUR);
         ensure!(second_wait >= FIRST_PROVIDER_PAUSE * 2);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn fetch_budgeted_pages_workflow_error_answers_count_with_unanswered_fetches_toward_pause()
+-> anyhow::Result<()> {
+    let fake = FakePorts::with_due_pages(&["1", "2", "3", "4"]);
+    fake.script_fetches("1", [ScriptedFetch::ErrorResponse]);
+    fake.script_fetches("2", [ScriptedFetch::Unreachable]);
+    fake.script_fetches("3", [ScriptedFetch::ErrorResponse]);
+
+    let shared_fake = fake.clone();
+    with_fetcher_workers(fake, RefreshSettings::default(), |client| async move {
+        let fake = shared_fake;
+        let handle = start_fetcher(&client, FetchBudgetedPagesInput::new(Provider::AniDb)).await?;
+        let first_run_id = read_first_run_id(&handle).await?;
+        fake.wait_for_fetches(4).await?;
+        stop_fetcher(&handle).await?;
+
+        ensure!(fake.list_fetched_addresses() == ["1", "2", "3", "4"]);
+        ensure!(fake.state.lock().expect("lock").recorded_failures == ["1", "2", "3"]);
+        let fetch_times = read_fetch_times(&client, first_run_id, 4).await?;
+        let pause = fetch_times[3].duration_since(fetch_times[2])?;
+        ensure!(pause >= FIRST_PROVIDER_PAUSE && pause < FIRST_PROVIDER_PAUSE + HOUR);
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn fetch_budgeted_pages_workflow_not_found_answer_resets_count_without_failure_or_merge()
+-> anyhow::Result<()> {
+    let fake = FakePorts::with_due_pages(&["1", "2", "3", "4", "5", "6"]);
+    fake.script_fetches("1", [ScriptedFetch::Unreachable]);
+    fake.script_fetches("2", [ScriptedFetch::ErrorResponse]);
+    fake.script_fetches("3", [ScriptedFetch::NotFound]);
+    fake.script_fetches("4", [ScriptedFetch::Unreachable]);
+    fake.script_fetches("5", [ScriptedFetch::ErrorResponse]);
+
+    let shared_fake = fake.clone();
+    with_fetcher_workers(fake, RefreshSettings::default(), |client| async move {
+        let fake = shared_fake;
+        let handle = start_fetcher(&client, FetchBudgetedPagesInput::new(Provider::AniDb)).await?;
+        let first_run_id = read_first_run_id(&handle).await?;
+        fake.wait_for_fetches(6).await?;
+        stop_fetcher(&handle).await?;
+
+        ensure!(fake.list_fetched_addresses() == ["1", "2", "3", "4", "5", "6"]);
+        ensure!(fake.state.lock().expect("lock").recorded_failures == ["1", "2", "4", "5"]);
+        ensure!(fake.list_merge_requests().is_empty());
+        let fetch_times = read_fetch_times(&client, first_run_id, 6).await?;
+        ensure!(fetch_times[5].duration_since(fetch_times[0])? < HOUR);
         Ok(())
     })
     .await

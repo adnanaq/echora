@@ -35,6 +35,15 @@ class ServiceNetworkError(ServiceError):
         super().__init__(f"network error: {cause}", service=service)
 
 
+class ServiceResponseError(ServiceNetworkError):
+    """Answer that names an error in place of the requested page.
+
+    A subclass of ``ServiceNetworkError``, so code that retries network failures
+    treats it the same way, while ``FetchPage`` can tell callers the provider
+    did answer.
+    """
+
+
 class ServiceNotFoundError(ServiceError):
     """404 — the requested resource does not exist."""
 

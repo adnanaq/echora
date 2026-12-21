@@ -861,6 +861,10 @@ pub struct EntityPageSummary {
     /// Consecutive failed fetch count since the last success.
     #[serde(default)]
     pub fetch_failures: i32,
+    /// UTC epoch seconds of the provider's last "not found" answer, or `None` when it never gave
+    /// one or a later fetch found the page.
+    #[serde(default)]
+    pub missing_last_at_epoch_seconds: Option<i64>,
 }
 
 /// Input passed to the `load_refresh_state` activity.

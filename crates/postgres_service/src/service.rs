@@ -497,6 +497,7 @@ impl PostgresService for PostgresGrpcService {
                     is_dead: page.is_dead,
                     fetch_failed_at: page.fetch_failed_at.map(to_proto_timestamp),
                     fetch_failures: page.fetch_failures,
+                    missing_last_at: page.missing_last_at.map(to_proto_timestamp),
                 })
                 .collect(),
             merge_version: refresh_state.merge_version,
@@ -2434,6 +2435,7 @@ mod tests {
             .into_inner();
         assert_eq!(pages_resp.pages.len(), 1);
         assert_eq!(pages_resp.merge_version, Some(1));
+        assert_eq!(pages_resp.pages[0].missing_last_at, None);
 
         // RecordRefresh (Failed, PagesFailed, Succeeded)
         for (outcome, loaded_version) in [

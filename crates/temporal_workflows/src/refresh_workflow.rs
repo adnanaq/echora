@@ -41,7 +41,7 @@ use crate::refresh_types::{
 use crate::{UPDATE_SERVICE_TASK_QUEUE, WorkerQueueSpec, has_page_fetcher};
 
 /// Seconds in one hour, used to convert backoff hours into seconds.
-const SECONDS_PER_HOUR: i64 = 3_600;
+pub(crate) const SECONDS_PER_HOUR: i64 = 3_600;
 
 /// Largest exponent for `2^failures` hours before clamping to [`MAX_PAGE_RETRY_BACKOFF_HOURS`].
 ///
@@ -260,6 +260,7 @@ pub fn compute_page_backoff_seconds(fetch_failures: i32) -> i64 {
 ///     is_dead: false,
 ///     fetch_failed_at_epoch_seconds: None,
 ///     fetch_failures: 0,
+///     missing_last_at_epoch_seconds: None,
 /// };
 /// assert!(is_page_due(&page, 1_700_000_000, 7));
 /// ```
@@ -309,6 +310,7 @@ pub fn is_page_due(
 ///     is_dead: false,
 ///     fetch_failed_at_epoch_seconds: None,
 ///     fetch_failures: 0,
+///     missing_last_at_epoch_seconds: None,
 /// };
 /// let signal = FetchRequestedUpdate {
 ///     providers: vec![Provider::Kitsu],
@@ -358,6 +360,7 @@ pub fn matches_fetch_request(
 ///     is_dead: false,
 ///     fetch_failed_at_epoch_seconds: None,
 ///     fetch_failures: 0,
+///     missing_last_at_epoch_seconds: None,
 /// };
 /// let pages = [
 ///     build_page(Provider::Mal, EntityType::Episode, "1:1"),
@@ -405,6 +408,7 @@ fn is_refresh_fetchable(page_key: &PageKey, settings: &RefreshSettings) -> bool 
 ///     is_dead: false,
 ///     fetch_failed_at_epoch_seconds: None,
 ///     fetch_failures: 0,
+///     missing_last_at_epoch_seconds: None,
 /// };
 /// let pages = [
 ///     build_page(Provider::Mal, "1"),
@@ -513,6 +517,7 @@ pub enum PageFetchResult {
 ///     is_dead: false,
 ///     fetch_failed_at_epoch_seconds: None,
 ///     fetch_failures: 0,
+///     missing_last_at_epoch_seconds: None,
 /// };
 /// let settings = RefreshSettings::default();
 /// let partial = compute_refresh_after(&[kitsu_page.clone()], &BTreeMap::new(), now, &settings, false);
@@ -706,6 +711,11 @@ pub(crate) struct RefreshCoreState {
     pub(crate) current_priority: Option<NonZeroU32>,
     pub(crate) merge_requested: bool,
     pub(crate) pending_fetch_requests: Vec<FetchRequestedUpdate>,
+    /// Whether a user opened the work and its due budgeted pages are not yet sent to their fetcher.
+    pub(crate) is_user_waiting: bool,
+    /// Whether this run already sent the work's due budgeted pages to their fetcher, which keeps
+    /// them queued until fetched, so later visits during the run send nothing.
+    pub(crate) has_sent_page_requests: bool,
     /// The version the latest cycle loaded, recorded by `record_refresh` even when the refresh
     /// fails after loading it; `None` before the first load.
     pub(crate) loaded_version: Option<i64>,
@@ -719,6 +729,8 @@ impl RefreshCoreState {
             current_priority: None,
             merge_requested: false,
             pending_fetch_requests: Vec::new(),
+            is_user_waiting: false,
+            has_sent_page_requests: false,
             loaded_version: None,
         }
     }
@@ -738,6 +750,11 @@ impl RefreshCoreState {
     /// Marks that the entity needs another merge before the workflow finishes.
     pub(crate) fn apply_merge_requested(&mut self) {
         self.merge_requested = true;
+    }
+
+    /// Marks that a user opened the work and waits on its budgeted pages.
+    pub(crate) fn apply_user_opened(&mut self) {
+        self.is_user_waiting = true;
     }
 }
 
@@ -824,6 +841,16 @@ mod workflow_impl {
         #[signal]
         pub fn merge_requested(&mut self, _ctx: &mut SyncWorkflowContext<Self>) {
             self.core.apply_merge_requested();
+        }
+
+        /// Sends the work's due budgeted pages to their fetcher, since a user opened the work.
+        ///
+        /// The backend sends it with signal-with-start, so a visit reaches a refresh that is
+        /// already running, such as one the sweep started. Nothing else about the refresh
+        /// changes: it fetches and merges as it would without the signal.
+        #[signal]
+        pub fn user_opened(&mut self, _ctx: &mut SyncWorkflowContext<Self>) {
+            self.core.apply_user_opened();
         }
 
         /// Runs the full refresh lifecycle and records the outcome via `record_refresh`.
@@ -922,7 +949,13 @@ where
     if let Err(err) = validate_priority_key(input.priority) {
         return Err(invalid_start_input_failure(W::ENTITY_TYPE, &err));
     }
-    ctx.state_mut(|state| state.core_state_mut().apply_initial_priority(&input));
+    ctx.state_mut(|state| {
+        let core = state.core_state_mut();
+        core.apply_initial_priority(&input);
+        if W::ENTITY_TYPE == EntityType::Anime && input.trigger == RefreshTrigger::User {
+            core.apply_user_opened();
+        }
+    });
 
     match run_refresh_cycles(ctx, &input).await {
         Ok(summary) => Ok(summary),
@@ -1017,17 +1050,9 @@ async fn run_refresh_cycles<W: EntityRefreshWorkflowState>(
             &pending_requests,
             include_due_pages,
         );
-        if is_first_cycle && W::ENTITY_TYPE == EntityType::Anime {
-            request_budgeted_pages(
-                ctx,
-                input,
-                &refresh_state.pages,
-                now_epoch_seconds,
-                &settings,
-            )
+        request_budgeted_pages(ctx, input, &refresh_state.pages, &settings)
             .await
             .map_err(RefreshBodyError::NeedsFailureRecord)?;
-        }
         is_first_cycle = false;
 
         progress.pending_merge |= pages_relinked
@@ -1038,9 +1063,16 @@ async fn run_refresh_cycles<W: EntityRefreshWorkflowState>(
         ctx.state_mut(|state| state.core_state_mut().merge_requested = false);
 
         if !pages_to_refresh.is_empty() {
-            run_refresh_page_batch(ctx, input, pages_to_refresh, &settings, &mut progress)
-                .await
-                .map_err(RefreshBodyError::NeedsFailureRecord)?;
+            run_refresh_page_batch(
+                ctx,
+                input,
+                pages_to_refresh,
+                &refresh_state.pages,
+                &settings,
+                &mut progress,
+            )
+            .await
+            .map_err(RefreshBodyError::NeedsFailureRecord)?;
         }
 
         while progress.pending_merge || ctx.state(|state| state.core_state().merge_requested) {
@@ -1054,12 +1086,15 @@ async fn run_refresh_cycles<W: EntityRefreshWorkflowState>(
                 .map_err(RefreshBodyError::NeedsFailureRecord)?;
         }
 
+        request_budgeted_pages(ctx, input, &refresh_state.pages, &settings)
+            .await
+            .map_err(RefreshBodyError::NeedsFailureRecord)?;
         let final_outcome =
             finish_cycle(ctx, input, &refresh_state, &settings, &mut progress).await?;
 
         let has_more_work = ctx.state(|state| {
             let core = state.core_state();
-            core.merge_requested || !core.pending_fetch_requests.is_empty()
+            core.merge_requested || core.is_user_waiting || !core.pending_fetch_requests.is_empty()
         });
         if !has_more_work {
             return Ok(build_refresh_summary(input, &progress, Some(final_outcome)));
@@ -1067,21 +1102,28 @@ async fn run_refresh_cycles<W: EntityRefreshWorkflowState>(
     }
 }
 
-/// Moves the due budgeted pages of a work a user opened to the front of their fetcher's queue.
+/// Moves an opened work's due budgeted pages to the front of their fetcher's queue.
 ///
-/// Only a `User` refresh asks, since every other trigger would push thousands of pages in front
-/// of the ones users wait for. The user's refresh never depends on the fetcher, so a request
-/// that cannot be delivered is logged, and the page is fetched in due order.
+/// Runs only while a user is waiting on a work: its refresh was started by a user, or received
+/// `user_opened` while it ran. Episodes and characters never wait this way. Every other trigger
+/// would push thousands of pages in front of the ones users wait for. A run sends its pages once,
+/// since the fetcher keeps them queued until it fetches them. The user's refresh never depends on
+/// the fetcher, so a request that cannot be delivered is logged, a later visit during the run tries
+/// again, and otherwise the page is fetched in due order.
 async fn request_budgeted_pages<W: EntityRefreshWorkflowState>(
     ctx: &WorkflowContext<W>,
     input: &RefreshEntityInput,
     pages: &[EntityPageSummary],
-    now_epoch_seconds: i64,
     settings: &RefreshSettings,
 ) -> WorkflowResult<()> {
-    if input.trigger != RefreshTrigger::User {
+    let should_send = ctx.state_mut(|state| {
+        let core = state.core_state_mut();
+        std::mem::take(&mut core.is_user_waiting) && !core.has_sent_page_requests
+    });
+    if !should_send {
         return Ok(());
     }
+    let now_epoch_seconds = to_epoch_seconds(ctx.workflow_time());
     let page_requests =
         select_due_budgeted_pages(input.entity_id, pages, now_epoch_seconds, settings);
     if page_requests.is_empty() {
@@ -1093,20 +1135,23 @@ async fn request_budgeted_pages<W: EntityRefreshWorkflowState>(
             UpdateServiceActivities::start_entity_workflows,
             StartEntityWorkflowsInput {
                 page_requests,
-                trigger: input.trigger,
+                trigger: RefreshTrigger::User,
                 priority: priority_key,
                 ..StartEntityWorkflowsInput::default()
             },
             build_update_service_activity_options(
                 START_WORKFLOWS_TIMEOUT,
                 priority_key,
-                input.trigger,
+                RefreshTrigger::User,
                 None,
             ),
         )
         .await;
     match request_result {
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            ctx.state_mut(|state| state.core_state_mut().has_sent_page_requests = true);
+            Ok(())
+        }
         Err(ActivityExecutionError::Cancelled(_)) => Err(WorkflowTermination::cancelled()),
         Err(activity_error) => {
             if !ctx.is_replaying() {
@@ -1215,6 +1260,7 @@ async fn run_refresh_page_batch<W: EntityRefreshWorkflowState>(
     ctx: &WorkflowContext<W>,
     input: &RefreshEntityInput,
     pages_to_refresh: Vec<RefreshPageInput>,
+    loaded_pages: &[EntityPageSummary],
     settings: &RefreshSettings,
     progress: &mut RefreshProgress,
 ) -> WorkflowResult<()> {
@@ -1301,22 +1347,41 @@ async fn run_refresh_page_batch<W: EntityRefreshWorkflowState>(
                 if let Some(timer) = merge_timer.take() {
                     timer.cancel();
                 }
-                let merge_wanted =
-                    progress.pending_merge || ctx.state(|state| state.core_state().merge_requested);
-                if merge_wanted && can_merge_entity(W::ENTITY_TYPE, progress.has_stored_source_page)
-                {
-                    if let Err(err) = run_pending_merge(ctx, input, progress).await {
-                        cancel_batch_handles(&page_futures, merge_timer.as_deref());
-                        return Err(err);
-                    }
-                } else if merge_wanted {
-                    progress.pending_merge = false;
-                    ctx.state_mut(|state| state.core_state_mut().merge_requested = false);
+                if let Err(err) = run_wanted_merge(ctx, input, progress).await {
+                    cancel_batch_handles(&page_futures, merge_timer.as_deref());
+                    return Err(err);
+                }
+            }
+            BatchEvent::UserOpened => {
+                let request = request_budgeted_pages(ctx, input, loaded_pages, settings).await;
+                if let Err(err) = request {
+                    cancel_batch_handles(&page_futures, merge_timer.as_deref());
+                    return Err(err);
                 }
             }
         }
     }
 
+    Ok(())
+}
+
+/// Merges when a page or `merge_requested` asked for it and the entity can.
+///
+/// A merge the entity cannot run, such as a work with no stored source page, is dropped, so the
+/// timer or signal that asked for it does not fire again.
+async fn run_wanted_merge<W: EntityRefreshWorkflowState>(
+    ctx: &WorkflowContext<W>,
+    input: &RefreshEntityInput,
+    progress: &mut RefreshProgress,
+) -> WorkflowResult<()> {
+    let merge_wanted =
+        progress.pending_merge || ctx.state(|state| state.core_state().merge_requested);
+    if merge_wanted && can_merge_entity(W::ENTITY_TYPE, progress.has_stored_source_page) {
+        run_pending_merge(ctx, input, progress).await?;
+    } else if merge_wanted {
+        progress.pending_merge = false;
+        ctx.state_mut(|state| state.core_state_mut().merge_requested = false);
+    }
     Ok(())
 }
 
@@ -1337,9 +1402,11 @@ enum BatchEvent {
         Box<Result<RefreshPageOutput, ActivityExecutionError>>,
     ),
     TriggerMerge,
+    /// A user opened the work while its pages were being fetched.
+    UserOpened,
 }
 
-/// Waits for cancellation, a page result, a merge timer, or `merge_requested`.
+/// Waits for cancellation, a page result, a merge timer, `merge_requested`, or `user_opened`.
 async fn wait_next_batch_event<'a, W, F>(
     ctx: &'a WorkflowContext<W>,
     page_futures: &mut Vec<PendingPageFetch<F>>,
@@ -1352,6 +1419,8 @@ where
     let mut cancelled = std::pin::pin!(ctx.cancelled());
     let mut merge_signal =
         std::pin::pin!(ctx.wait_condition(|state| state.core_state().merge_requested));
+    let mut user_signal =
+        std::pin::pin!(ctx.wait_condition(|state| state.core_state().is_user_waiting));
     let mut next_page = std::pin::pin!(poll_any_ready(page_futures).fuse());
     let mut timer_wait = std::pin::pin!(OptionFuture::from(merge_timer.as_mut()));
 
@@ -1360,6 +1429,7 @@ where
         (page_key, result) = next_page => (BatchEvent::PageCompleted(page_key, Box::new(result)), false),
         _ = timer_wait => (BatchEvent::TriggerMerge, true),
         _ = merge_signal => (BatchEvent::TriggerMerge, false),
+        _ = user_signal => (BatchEvent::UserOpened, false),
     };
     if timer_fired {
         *merge_timer = None;

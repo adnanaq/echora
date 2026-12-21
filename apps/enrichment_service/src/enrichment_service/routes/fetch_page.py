@@ -20,6 +20,7 @@ from enrichment.sources.base.exceptions import (
     ServiceNotConfiguredError,
     ServiceParseError,
     ServiceRateLimitedError,
+    ServiceResponseError,
 )
 from enrichment.sources.base.page_fetcher import PageFetcher
 from enrichment.sources.kitsu.kitsu_fetcher import KitsuFetcher
@@ -37,6 +38,7 @@ _MAX_DURATION_NANOS = 999_999_999
 FETCH_ERROR_METADATA_KEY = "x-echora-fetch-error"
 FETCH_ERROR_PROVIDER_BLOCKED = "provider_blocked"
 FETCH_ERROR_PROVIDER_UNREACHABLE = "provider_unreachable"
+FETCH_ERROR_PROVIDER_ERROR_RESPONSE = "provider_error_response"
 
 
 def build_page_fetchers(runtime: EnrichmentRuntime) -> dict[str, PageFetcher]:
@@ -133,10 +135,16 @@ async def fetch_page(
                 (FETCH_ERROR_METADATA_KEY, FETCH_ERROR_PROVIDER_BLOCKED),
             ),
         )
-    except ServiceRateLimitedError as exc:
-        await context.abort(grpc.StatusCode.UNAVAILABLE, str(exc))
     except ServiceNotConfiguredError as exc:
         await context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(exc))
+    except ServiceResponseError as exc:
+        await context.abort(
+            grpc.StatusCode.UNAVAILABLE,
+            str(exc),
+            trailing_metadata=(
+                (FETCH_ERROR_METADATA_KEY, FETCH_ERROR_PROVIDER_ERROR_RESPONSE),
+            ),
+        )
     except ServiceNetworkError as exc:
         await context.abort(
             grpc.StatusCode.UNAVAILABLE,
@@ -145,7 +153,7 @@ async def fetch_page(
                 (FETCH_ERROR_METADATA_KEY, FETCH_ERROR_PROVIDER_UNREACHABLE),
             ),
         )
-    except ServiceParseError as exc:
+    except (ServiceRateLimitedError, ServiceParseError) as exc:
         await context.abort(grpc.StatusCode.UNAVAILABLE, str(exc))
 
     return enrichment_service_pb2.FetchPageResponse(page=fetched.to_stored_page())

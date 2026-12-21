@@ -47,8 +47,9 @@ use temporal_workflows::{
     build_running_refreshes_query, build_update_service_worker_options, build_worker_options,
     build_write_synopsis_workflow_id, compute_page_backoff_seconds, compute_refresh_after,
     encode_workflow_input, find_next_sweep_input, find_providers_without_page_fetcher,
-    has_page_fetcher, is_page_due, matches_fetch_request, merge_priority,
-    resolve_provider_worker_policy, select_pages_to_refresh,
+    has_page_fetcher, has_recent_missing_answer, is_page_due, matches_fetch_request,
+    merge_priority, resolve_provider_worker_policy, select_due_budgeted_pages,
+    select_pages_to_refresh,
 };
 use temporalio_client::tonic::Request;
 use temporalio_client::{
@@ -89,7 +90,7 @@ struct FakeState {
     aborted_remaining: usize,
     merge_fail_non_retryable: bool,
     synopsis_start_fail: bool,
-    page_request_fail: bool,
+    page_request_failures_left: usize,
     record_refresh_fail: bool,
     record_page_failure_fail: bool,
     has_changed_synopses: bool,
@@ -437,7 +438,11 @@ impl WorkflowStarterPort for FakePorts {
                         guard.synopsis_start_fail,
                     )
                 } else {
-                    let is_refused = guard.page_request_fail && !input.page_requests.is_empty();
+                    let is_refused =
+                        guard.page_request_failures_left > 0 && !input.page_requests.is_empty();
+                    if is_refused {
+                        guard.page_request_failures_left -= 1;
+                    }
                     (Duration::ZERO, None, is_refused)
                 }
             };
@@ -484,6 +489,7 @@ fn build_page_summary(
         is_dead: false,
         fetch_failed_at_epoch_seconds: None,
         fetch_failures: 0,
+        missing_last_at_epoch_seconds: None,
     }
 }
 
@@ -2655,6 +2661,7 @@ async fn refresh_episode_workflow_executes_end_to_end_with_aborted_retry() -> an
                 is_dead: false,
                 fetch_failed_at_epoch_seconds: None,
                 fetch_failures: 0,
+                missing_last_at_epoch_seconds: None,
             }],
             merge_version: Some(1),
             version: 1,
@@ -2734,6 +2741,7 @@ async fn refresh_character_workflow_executes_end_to_end_with_signals() -> anyhow
                 is_dead: false,
                 fetch_failed_at_epoch_seconds: None,
                 fetch_failures: 0,
+                missing_last_at_epoch_seconds: None,
             }],
             merge_version: Some(1),
             version: 1,
@@ -2903,6 +2911,7 @@ async fn refresh_episode_workflow_handles_fetch_requested_signal() -> anyhow::Re
                 is_dead: false,
                 fetch_failed_at_epoch_seconds: None,
                 fetch_failures: 0,
+                missing_last_at_epoch_seconds: None,
             }],
             merge_version: Some(1),
             version: 1,
@@ -2980,6 +2989,7 @@ async fn refresh_episode_and_character_workflows_record_failed_on_merge_error() 
                 is_dead: false,
                 fetch_failed_at_epoch_seconds: None,
                 fetch_failures: 0,
+                missing_last_at_epoch_seconds: None,
             }],
             merge_version: Some(0),
             version: 1,
@@ -3313,6 +3323,7 @@ fn build_entity_page_summary(
         is_dead: false,
         fetch_failed_at_epoch_seconds: None,
         fetch_failures: 0,
+        missing_last_at_epoch_seconds: None,
     }
 }
 
@@ -3449,6 +3460,7 @@ async fn unmerged_character_and_anime_skip_merge_when_all_fetches_fail_or_not_fo
                 is_dead: false,
                 fetch_failed_at_epoch_seconds: None,
                 fetch_failures: 0,
+                missing_last_at_epoch_seconds: None,
             }],
             merge_version: None,
             version: 1,
@@ -3495,6 +3507,80 @@ async fn unmerged_character_and_anime_skip_merge_when_all_fetches_fail_or_not_fo
     let fail_state = fake_fail.state.lock().expect("lock");
     ensure!(fail_state.merge_calls == 0);
     ensure!(fail_state.recorded_refresh_versions == vec![(Some(1), false)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn unmerged_anime_merge_requested_mid_batch_without_stored_page_is_dropped()
+-> anyhow::Result<()> {
+    let fake = FakePorts::default();
+    let mal_started = Arc::new(Notify::new());
+    let mal_release = Arc::new(Notify::new());
+    {
+        let mut guard = fake.state.lock().expect("lock");
+        guard.pages = RefreshState {
+            pages: vec![build_anime_page(Provider::Mal, "1", None)],
+            merge_version: None,
+            version: 1,
+            is_merge_requested: false,
+        };
+        guard.page_has_stored_responses.insert(Provider::Mal, false);
+        guard
+            .page_started
+            .insert(Provider::Mal, mal_started.clone());
+        guard
+            .page_release
+            .insert(Provider::Mal, mal_release.clone());
+    }
+    let anime_id = Uuid::now_v7();
+    let outcome = run_with_workers(
+        "test-dropped-merge",
+        fake.clone(),
+        fast_refresh_settings(1),
+        &[Provider::Mal],
+        None,
+        |client| async move {
+            let handle = client
+                .start_workflow(
+                    RefreshAnimeWorkflow::run,
+                    encode_raw(
+                        &client,
+                        &RefreshEntityInput {
+                            entity_id: anime_id,
+                            trigger: RefreshTrigger::Sweep,
+                            ..RefreshEntityInput::default()
+                        },
+                    ),
+                    WorkflowStartOptions::new(
+                        UPDATE_SERVICE_TASK_QUEUE,
+                        build_refresh_anime_workflow_id(anime_id),
+                    )
+                    .build(),
+                )
+                .await?;
+            mal_started.notified().await;
+            handle
+                .signal(
+                    RefreshAnimeWorkflow::merge_requested,
+                    (),
+                    WorkflowSignalOptions::default(),
+                )
+                .await?;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            mal_release.notify_one();
+            Ok(tokio::time::timeout(
+                TEST_WAIT,
+                handle.get_result(WorkflowGetResultOptions::default()),
+            )
+            .await??)
+        },
+    )
+    .await?;
+    ensure!(outcome.merges_run == 0);
+    ensure!(outcome.final_outcome == Some(RefreshOutcome::Succeeded));
+    let state = fake.state.lock().expect("lock");
+    ensure!(state.merge_calls == 0);
+    ensure!(state.recorded_refresh_versions == vec![(Some(1), true)]);
     Ok(())
 }
 
@@ -3686,6 +3772,7 @@ async fn refresh_episode_workflow_skips_anidb_episode_and_preserves_backoff() ->
                     is_dead: false,
                     fetch_failed_at_epoch_seconds: Some(i64::MAX / 2),
                     fetch_failures: 2,
+                    missing_last_at_epoch_seconds: None,
                 },
                 EntityPageSummary {
                     page_key: PageKey::new(Provider::Mal, EntityType::Episode, "1:3")
@@ -3695,6 +3782,7 @@ async fn refresh_episode_workflow_skips_anidb_episode_and_preserves_backoff() ->
                     is_dead: false,
                     fetch_failed_at_epoch_seconds: None,
                     fetch_failures: 0,
+                    missing_last_at_epoch_seconds: None,
                 },
             ],
             merge_version: Some(1),
@@ -3767,6 +3855,7 @@ async fn followup_refresh_during_page_backoff_preserves_pages_failed_outcome() -
                     is_dead: false,
                     fetch_failed_at_epoch_seconds: Some(i64::MAX / 2),
                     fetch_failures: 2,
+                    missing_last_at_epoch_seconds: None,
                 },
                 EntityPageSummary {
                     page_key: PageKey::new(Provider::Mal, EntityType::Episode, "1:3")
@@ -3776,6 +3865,7 @@ async fn followup_refresh_during_page_backoff_preserves_pages_failed_outcome() -
                     is_dead: false,
                     fetch_failed_at_epoch_seconds: None,
                     fetch_failures: 0,
+                    missing_last_at_epoch_seconds: None,
                 },
             ],
             merge_version: Some(1),
@@ -3845,6 +3935,7 @@ async fn refresh_character_workflow_clears_failed_outcome_when_second_cycle_reco
                 is_dead: false,
                 fetch_failed_at_epoch_seconds: None,
                 fetch_failures: 0,
+                missing_last_at_epoch_seconds: None,
             }],
             merge_version: Some(1),
             version: 1,
@@ -4081,6 +4172,7 @@ async fn refresh_episode_workflow_cancellation_records_failed_via_detached_token
                 is_dead: false,
                 fetch_failed_at_epoch_seconds: None,
                 fetch_failures: 0,
+                missing_last_at_epoch_seconds: None,
             }],
             merge_version: Some(1),
             version: 1,
@@ -4344,6 +4436,7 @@ fn build_entity_page(
         is_dead: false,
         fetch_failed_at_epoch_seconds,
         fetch_failures,
+        missing_last_at_epoch_seconds: None,
     }
 }
 
@@ -5706,7 +5799,7 @@ async fn refresh_anime_workflow_user_trigger_requests_due_budgeted_pages_even_wh
         let fake = FakePorts::default();
         {
             let mut guard = fake.state.lock().expect("lock");
-            guard.page_request_fail = is_request_refused;
+            guard.page_request_failures_left = if is_request_refused { usize::MAX } else { 0 };
             guard.pages = RefreshState {
                 pages: vec![
                     build_anime_page(Provider::Mal, "1", None),
@@ -5754,6 +5847,228 @@ async fn refresh_anime_workflow_user_trigger_requests_due_budgeted_pages_even_wh
                     anime_id,
                 }]
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn budgeted_pages_wait_after_not_found_while_other_providers_stay_due() {
+    let now = 1_700_000_000;
+    let settings = RefreshSettings::default();
+    let missing_page = |provider, days_ago: i64| EntityPageSummary {
+        missing_last_at_epoch_seconds: Some(now - days_ago * 86_400),
+        ..build_anime_page(provider, "41", None)
+    };
+
+    let mal_missing_yesterday = missing_page(Provider::Mal, 1);
+    assert!(is_page_due(&mal_missing_yesterday, now, 7));
+    assert_eq!(
+        select_pages_to_refresh(&[mal_missing_yesterday], now, &settings, &[], true).len(),
+        1
+    );
+
+    let anime_id = Uuid::now_v7();
+    assert_eq!(
+        select_due_budgeted_pages(
+            anime_id,
+            &[missing_page(Provider::AniDb, 1)],
+            now,
+            &settings
+        ),
+        Vec::new()
+    );
+    assert!(has_recent_missing_answer(
+        &missing_page(Provider::AniDb, 6),
+        now,
+        7
+    ));
+    assert_eq!(
+        select_due_budgeted_pages(
+            anime_id,
+            &[missing_page(Provider::AniDb, 7)],
+            now,
+            &settings
+        ),
+        vec![BudgetedPage {
+            page_key: PageKey::new(Provider::AniDb, EntityType::Anime, "41").expect("valid key"),
+            anime_id,
+        }]
+    );
+}
+
+fn list_page_requests(fake: &FakePorts) -> Vec<BudgetedPage> {
+    let state = fake.state.lock().expect("lock");
+    state
+        .started_batches
+        .iter()
+        .flat_map(|batch| batch.page_requests.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn refresh_anime_workflow_user_opened_during_sweep_refresh_sends_pages_once_and_retries_failed_send()
+-> anyhow::Result<()> {
+    for first_send_failures in [0, 1] {
+        let fake = FakePorts::default();
+        let mal_started = Arc::new(Notify::new());
+        let mal_release = Arc::new(Notify::new());
+        {
+            let mut guard = fake.state.lock().expect("lock");
+            guard.page_request_failures_left = first_send_failures;
+            guard.pages = RefreshState {
+                pages: vec![
+                    build_anime_page(Provider::Mal, "1", None),
+                    build_anime_page(Provider::AniDb, "2", None),
+                ],
+                merge_version: Some(1),
+                version: 1,
+                is_merge_requested: false,
+            };
+            guard
+                .page_started
+                .insert(Provider::Mal, mal_started.clone());
+            guard
+                .page_release
+                .insert(Provider::Mal, mal_release.clone());
+        }
+        let anime_id = Uuid::now_v7();
+        let shared_fake = fake.clone();
+        let outcome = run_with_workers(
+            "test-user-opened",
+            fake.clone(),
+            fast_refresh_settings(1),
+            &[Provider::Mal, Provider::AniDb],
+            None,
+            |client| async move {
+                let fake = shared_fake;
+                let workflow_id = build_refresh_anime_workflow_id(anime_id);
+                let handle = client
+                    .start_workflow(
+                        RefreshAnimeWorkflow::run,
+                        encode_raw(
+                            &client,
+                            &RefreshEntityInput {
+                                entity_id: anime_id,
+                                trigger: RefreshTrigger::Sweep,
+                                ..RefreshEntityInput::default()
+                            },
+                        ),
+                        WorkflowStartOptions::new(UPDATE_SERVICE_TASK_QUEUE, workflow_id).build(),
+                    )
+                    .await?;
+                mal_started.notified().await;
+                ensure!(list_page_requests(&fake).is_empty());
+                for sent_visits in 1..=2 {
+                    handle
+                        .signal(
+                            RefreshAnimeWorkflow::user_opened,
+                            (),
+                            WorkflowSignalOptions::default(),
+                        )
+                        .await?;
+                    let expected_sends = sent_visits.min(1 + first_send_failures);
+                    tokio::time::timeout(TEST_WAIT, async {
+                        while list_page_requests(&fake).len() < expected_sends {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                    })
+                    .await?;
+                }
+                ensure!(fake.state.lock().expect("lock").merge_calls == 0);
+                mal_release.notify_one();
+                Ok(tokio::time::timeout(
+                    TEST_WAIT,
+                    handle.get_result(WorkflowGetResultOptions::default()),
+                )
+                .await??)
+            },
+        )
+        .await?;
+        ensure!(outcome.final_outcome == Some(RefreshOutcome::Succeeded));
+        ensure!(outcome.pages_refreshed == 1 && outcome.merges_run == 1);
+        let anidb_request = BudgetedPage {
+            page_key: PageKey::new(Provider::AniDb, EntityType::Anime, "2")?,
+            anime_id,
+        };
+        ensure!(list_page_requests(&fake) == vec![anidb_request; 1 + first_send_failures]);
+        let state = fake.state.lock().expect("lock");
+        ensure!(state.fetch_calls.len() == 1);
+        ensure!(
+            state
+                .fetch_calls
+                .iter()
+                .map(|(page_key, _)| page_key.provider())
+                .collect::<Vec<_>>()
+                == vec![Provider::Mal]
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn refresh_anime_workflow_user_opened_with_start_requests_only_due_budgeted_pages()
+-> anyhow::Result<()> {
+    let now_epoch_seconds = i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
+    for (anidb_page, expected_request_count) in [
+        (build_anime_page(Provider::AniDb, "2", None), 1),
+        (
+            build_anime_page(Provider::AniDb, "2", Some(now_epoch_seconds - 60)),
+            0,
+        ),
+        (
+            EntityPageSummary {
+                missing_last_at_epoch_seconds: Some(now_epoch_seconds - 60),
+                ..build_anime_page(Provider::AniDb, "2", None)
+            },
+            0,
+        ),
+    ] {
+        let fake = FakePorts::default();
+        fake.state.lock().expect("lock").pages = RefreshState {
+            pages: vec![anidb_page],
+            merge_version: Some(1),
+            version: 1,
+            is_merge_requested: false,
+        };
+        let anime_id = Uuid::now_v7();
+        run_with_workers(
+            "test-user-opened-with-start",
+            fake.clone(),
+            fast_refresh_settings(1),
+            &[Provider::AniDb],
+            None,
+            |client| async move {
+                let workflow_id = build_refresh_anime_workflow_id(anime_id);
+                client
+                    .signal_with_start_workflow(
+                        RefreshAnimeWorkflow::run,
+                        encode_raw(
+                            &client,
+                            &RefreshEntityInput {
+                                entity_id: anime_id,
+                                trigger: RefreshTrigger::Sweep,
+                                ..RefreshEntityInput::default()
+                            },
+                        ),
+                        RefreshAnimeWorkflow::user_opened,
+                        (),
+                        WorkflowStartOptions::new(UPDATE_SERVICE_TASK_QUEUE, workflow_id.clone())
+                            .build(),
+                    )
+                    .await?;
+                tokio::time::timeout(
+                    TEST_WAIT,
+                    client
+                        .get_workflow_handle::<RefreshAnimeWorkflow>(workflow_id)
+                        .get_result(WorkflowGetResultOptions::default()),
+                )
+                .await??;
+                Ok(())
+            },
+        )
+        .await?;
+        ensure!(list_page_requests(&fake).len() == expected_request_count);
+        ensure!(fake.state.lock().expect("lock").fetch_calls.is_empty());
     }
     Ok(())
 }
