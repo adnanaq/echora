@@ -8,9 +8,10 @@ use event_bus::{CatalogueChange, catalogue_subject};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::anime_relation_type::invert_anime_relation_type;
 use crate::error::Error;
 use crate::graph_projection::{
-    invert_anime_relation_type, recompute_anime_pair_graph_edges, replace_company_graph_edges,
+    recompute_anime_pair_graph_edges, replace_company_graph_edges,
     replace_source_material_graph_edges,
 };
 use crate::provider_page::PageSource;
@@ -19,8 +20,8 @@ use crate::provider_page::PageSource;
 /// `anime_related_anime`.
 ///
 /// The statement is kept as the provider made it. The target work is the one holding the page
-/// when the relation is read, and one type per target work is picked then, so this records the
-/// type the provider gave, not a type chosen across providers.
+/// when the relation is read, and `graph_edge` holds the one type picked for the two works, so
+/// this records the type the provider gave, not a type chosen across providers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnimeRelationInput {
     /// The provider whose page states the relation.

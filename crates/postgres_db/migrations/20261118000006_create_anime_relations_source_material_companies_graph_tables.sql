@@ -2,7 +2,7 @@
 
 -- Anime.related_anime as each provider's page states it: one row per provider, relation type
 -- and target page. The target work is found by joining that page to anime_source, so nothing
--- here changes when the page moves, and one type per target work is picked when it is read.
+-- here changes when the page moves. graph_edge holds the one type picked for each pair of works.
 CREATE TABLE anime_related_anime (
   from_anime_id     uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
   provider          text NOT NULL REFERENCES provider(value),

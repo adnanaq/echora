@@ -1,5 +1,6 @@
 //! Read queries for merged, undeleted works (`anime_visible`) and their child tables.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
@@ -7,7 +8,7 @@ use echora_domain::Provider;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::graph_projection::pick_anime_relation_type;
+use crate::anime_relation_type::rank_provider_relation;
 use crate::{
     AnimeBroadcastInput, AnimeCompanyInput, AnimeContextualRankInput, AnimeExternalSourceInput,
     AnimeHiatusInput, AnimeImageInput, AnimeSourceMaterialInput, AnimeStatisticsInput,
@@ -668,9 +669,10 @@ async fn read_anime_broadcast_and_hiatus(
 ///
 /// The target is whichever visible work holds a target page as a source when the read runs,
 /// other than the work itself. Every provider's relation to pages of the same target forms
-/// one relation, with every target page URL and the type [`pick_anime_relation_type`] picks
-/// from the types those providers give. A target page that no visible work holds stays a relation of its
-/// own, shown by its page URL and title when they are stored.
+/// one relation, with every target page URL and the type of the `graph_edge` row between the two
+/// works. A target page that no visible work holds stays a relation of its own, shown by its page
+/// URL and title when they are stored, with the type
+/// [`rank_provider_relation`] ranks first among this work's own relations.
 async fn read_related_anime(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
@@ -685,7 +687,8 @@ async fn read_related_anime(
                target_page.title AS "target_page_title?",
                target.id AS "target_anime_id?", target.title AS "target_title?",
                target.type AS "target_type?", target.status AS "target_status?",
-               target.year AS "target_year?", target.episode_count AS "target_episode_count?"
+               target.year AS "target_year?", target.episode_count AS "target_episode_count?",
+               pair_edge.edge_type AS "pair_edge_type?"
         FROM anime_related_anime relation
         LEFT JOIN provider_page target_page
           ON target_page.provider = relation.to_page_provider
@@ -697,6 +700,11 @@ async fn read_related_anime(
          AND target_link.address = relation.to_page_address
          AND target_link.anime_id <> relation.from_anime_id
         LEFT JOIN anime_visible target ON target.id = target_link.anime_id
+        LEFT JOIN graph_edge pair_edge
+          ON pair_edge.from_id = relation.from_anime_id
+         AND pair_edge.from_node_type = 'anime'
+         AND pair_edge.to_id = target.id
+         AND pair_edge.to_node_type = 'anime'
         WHERE relation.from_anime_id = $1
         ORDER BY relation.to_page_provider, relation.to_page_address
         "#,
@@ -731,26 +739,36 @@ async fn read_related_anime(
             || RelationTarget::Page(page_key.clone()),
             |summary| RelationTarget::Work(summary.anime_id),
         );
-        let target_relations =
-            relations_by_target
-                .entry(target)
-                .or_insert_with(|| RelatedAnimeRelations {
+        let provider_relation = (row.provider, row.relation_type);
+        match relations_by_target.entry(target) {
+            Entry::Vacant(vacant) => {
+                vacant.insert(RelatedAnimeRelations {
                     first_page_key: page_key,
                     target_anime,
-                    ..RelatedAnimeRelations::default()
+                    pair_edge_type: row.pair_edge_type,
+                    picked_relation: provider_relation,
+                    page_sources: row.target_page_source.into_iter().collect(),
+                    page_title: row.target_page_title,
                 });
-        target_relations
-            .stated_types
-            .push((row.provider, row.relation_type));
-        target_relations.page_sources.extend(row.target_page_source);
-        if target_relations.page_title.is_none() {
-            target_relations.page_title = row.target_page_title;
+            }
+            Entry::Occupied(mut occupied) => {
+                let target_relations = occupied.get_mut();
+                if rank_provider_relation(&provider_relation)
+                    < rank_provider_relation(&target_relations.picked_relation)
+                {
+                    target_relations.picked_relation = provider_relation;
+                }
+                target_relations.page_sources.extend(row.target_page_source);
+                if target_relations.page_title.is_none() {
+                    target_relations.page_title = row.target_page_title;
+                }
+            }
         }
     }
 
-    let mut related_anime: Vec<(String, VisibleAnimeRelation)> = relations_by_target
+    let mut related_anime: Vec<_> = relations_by_target
         .into_values()
-        .filter_map(RelatedAnimeRelations::into_relation)
+        .map(RelatedAnimeRelations::into_relation)
         .collect();
     related_anime.sort_by(|left, right| order_related_anime(left).cmp(&order_related_anime(right)));
     Ok(related_anime
@@ -786,15 +804,17 @@ enum RelationTarget {
     Page(String),
 }
 
-/// Every provider's relation to one target, gathered before one type is picked.
-#[derive(Debug, Default)]
+/// Every provider's relation to one target, gathered into the one relation shown for it.
+#[derive(Debug)]
 struct RelatedAnimeRelations {
     /// The first target page in page key order, which orders targets that share a type.
     first_page_key: String,
     /// The visible work holding the target pages, when one does.
     target_anime: Option<RelatedAnimeSummary>,
-    /// Each `(provider, relation type)` stated about the target's pages.
-    stated_types: Vec<(Provider, String)>,
+    /// The type of the graph edge to the visible work holding the target pages.
+    pair_edge_type: Option<String>,
+    /// The provider and relation type picked so far among those this work's pages give.
+    picked_relation: (Provider, String),
     /// The URLs of the target pages that have one, in URL order.
     page_sources: BTreeSet<String>,
     /// The first stored title of a target page, in page key order.
@@ -802,25 +822,21 @@ struct RelatedAnimeRelations {
 }
 
 impl RelatedAnimeRelations {
-    /// Turns the gathered relations into one relation with the picked type, keyed by its first
-    /// page.
+    /// Turns the gathered relations into the one relation shown, keyed by its first page.
     ///
-    /// Returns `None` when no relation was gathered, which never happens for a gathered target.
-    fn into_relation(self) -> Option<(String, VisibleAnimeRelation)> {
-        let stated = self
-            .stated_types
-            .iter()
-            .map(|(provider, relation_type)| (*provider, relation_type.as_str()));
-        let relation_type = pick_anime_relation_type(stated)?.to_owned();
-        Some((
+    /// A target held by a visible work takes the type of its graph edge, which weighs both works'
+    /// relations. A page no visible work holds has only this work's relations to go by.
+    fn into_relation(self) -> (String, VisibleAnimeRelation) {
+        let (_, picked_type) = self.picked_relation;
+        (
             self.first_page_key,
             VisibleAnimeRelation {
-                relation_type,
+                relation_type: self.pair_edge_type.unwrap_or(picked_type),
                 target_page_sources: self.page_sources.into_iter().collect(),
                 target_page_title: self.page_title,
                 target_anime: self.target_anime,
             },
-        ))
+        )
     }
 }
 

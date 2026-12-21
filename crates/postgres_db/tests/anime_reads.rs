@@ -503,6 +503,16 @@ async fn read_visible_anime_unheld_target_pages_join_once_a_work_holds_them(pool
                 relation_type: "SEQUEL".to_owned(),
                 target_page_source: target_page(Provider::Mal, "MAL Movie"),
             },
+            AnimeRelationInput {
+                provider: Provider::AniDb,
+                relation_type: "OTHER".to_owned(),
+                target_page_source: target_page(Provider::Mal, "MAL Movie"),
+            },
+            AnimeRelationInput {
+                provider: Provider::AnimeSchedule,
+                relation_type: "SPIN_OFF".to_owned(),
+                target_page_source: target_page(Provider::Mal, "MAL Movie"),
+            },
         ],
         ..AnimeRelationsAndGraphInput::default()
     };
@@ -566,6 +576,84 @@ async fn read_visible_anime_unheld_target_pages_join_once_a_work_holds_them(pool
             .as_ref()
             .map(|summary| (summary.anime_id, summary.title.as_str())),
         Some((movie_id, "The Movie"))
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn read_visible_anime_related_types_match_graph_edges_from_both_works(pool: PgPool) {
+    let stay_night_id = insert_unmerged_anime(&pool).await;
+    let prototype_id = insert_unmerged_anime(&pool).await;
+    link_mal_anime_pages(&pool, stay_night_id, &["1"]).await;
+    link_mal_anime_pages(&pool, prototype_id, &["2"]).await;
+    let relation = |provider: Provider, relation_type: &str, address: &str| AnimeRelationInput {
+        provider,
+        relation_type: relation_type.to_owned(),
+        target_page_source: build_mal_page_source(
+            EntityType::Anime,
+            address,
+            &format!("https://myanimelist.net/anime/{address}"),
+        ),
+    };
+    let read_types = async || {
+        let mut shown_types = Vec::new();
+        for anime_id in [stay_night_id, prototype_id] {
+            let related_anime = read_visible_anime(&pool, anime_id)
+                .await
+                .expect("read work")
+                .related_anime;
+            shown_types.push(
+                related_anime
+                    .into_iter()
+                    .map(|related| related.relation_type)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let edge_types: Vec<Vec<String>> = sqlx::query_scalar(
+            "SELECT ARRAY(SELECT edge_type FROM graph_edge WHERE from_id = work.id)
+             FROM UNNEST($1::uuid[]) WITH ORDINALITY AS work(id, position)
+             ORDER BY work.position",
+        )
+        .bind(vec![stay_night_id, prototype_id])
+        .fetch_all(&pool)
+        .await
+        .expect("read graph edges");
+        (shown_types, edge_types)
+    };
+
+    let mut stay_night_save = build_anime_save(stay_night_id, 1, "stay-night-v1", Vec::new());
+    stay_night_save.relations_and_graph.relations = vec![
+        relation(Provider::Mal, "OTHER", "2"),
+        relation(Provider::AniList, "ALTERNATIVE_VERSION", "2"),
+    ];
+    save_anime(&pool, &stay_night_save)
+        .await
+        .expect("save the first work");
+    save_anime(
+        &pool,
+        &build_anime_save(prototype_id, 1, "prototype-v1", Vec::new()),
+    )
+    .await
+    .expect("save the second work without relations");
+    let alternative_version = vec!["ALTERNATIVE_VERSION".to_owned()];
+    assert_eq!(
+        read_types().await,
+        (
+            vec![alternative_version.clone(), Vec::new()],
+            vec![alternative_version.clone(), alternative_version]
+        ),
+        "a work whose pages link nothing lists nothing, but the graph has its edge"
+    );
+
+    let mut prototype_save = build_anime_save(prototype_id, 2, "prototype-v2", Vec::new());
+    prototype_save.relations_and_graph.relations = vec![relation(Provider::Mal, "PREQUEL", "1")];
+    save_anime(&pool, &prototype_save)
+        .await
+        .expect("save the second work's relation");
+    let opposite_types = vec![vec!["SEQUEL".to_owned()], vec!["PREQUEL".to_owned()]];
+    assert_eq!(
+        read_types().await,
+        (opposite_types.clone(), opposite_types),
+        "the second work's MAL page decides the type both works show"
     );
 }
 

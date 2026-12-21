@@ -3576,6 +3576,10 @@ async fn relink_pages_rename_moves_every_row_to_new_key_and_retry_is_noop(pool: 
         relations: vec![
             build_anime_relation("SEQUEL", Provider::AnimePlanet, "old-slug"),
             build_anime_relation("SEQUEL", Provider::AnimePlanet, "new-slug"),
+            AnimeRelationInput {
+                provider: Provider::Kitsu,
+                ..build_anime_relation("SEQUEL", Provider::AnimePlanet, "old-slug")
+            },
         ],
         ..AnimeRelationsAndGraphInput::default()
     };
@@ -3622,7 +3626,7 @@ async fn relink_pages_rename_moves_every_row_to_new_key_and_retry_is_noop(pool: 
     let character_version_before = read_character_version(&pool, character_id).await;
     assert_eq!(
         count_rows_naming_anime_page(&pool, "old-slug").await,
-        [1, 1, 2, 2]
+        [1, 1, 3, 2]
     );
 
     let page_rename = PageRenameInput {
@@ -3642,7 +3646,20 @@ async fn relink_pages_rename_moves_every_row_to_new_key_and_retry_is_noop(pool: 
     );
     assert_eq!(
         count_rows_naming_anime_page(&pool, "new-slug").await,
-        [1, 1, 2, 2]
+        [1, 1, 3, 2]
+    );
+    let doubly_relating_providers: Vec<String> = sqlx::query_scalar(
+        "SELECT provider FROM anime_related_anime
+         WHERE from_anime_id = $1 AND to_page_address = 'new-slug' ORDER BY provider",
+    )
+    .bind(doubly_relating_work_id)
+    .fetch_all(&pool)
+    .await
+    .expect("read the doubly relating work's relations");
+    assert_eq!(
+        doubly_relating_providers,
+        vec!["anime_planet".to_owned(), "kitsu".to_owned()],
+        "Kitsu's statement on the old page moves; Anime-Planet's repeat of its own is kept once"
     );
     assert_eq!(
         read_anime_version_and_merge_flag(&pool, renamed_work_id).await,

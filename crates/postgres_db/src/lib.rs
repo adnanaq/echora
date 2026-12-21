@@ -4,6 +4,7 @@ mod anime;
 mod anime_details;
 mod anime_links;
 mod anime_reads;
+mod anime_relation_type;
 mod anime_relations;
 mod anime_schedule_and_stats;
 mod approval;
