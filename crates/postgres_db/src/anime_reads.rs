@@ -594,7 +594,7 @@ async fn read_anime_statistics(
     let rank_rows = sqlx::query!(
         "SELECT provider, context, rank, is_all_time, format, season, year
          FROM anime_statistics_contextual_rank
-         WHERE anime_id = $1 ORDER BY provider, context",
+         WHERE anime_id = $1 ORDER BY provider, context, format, year, season",
         anime_id
     )
     .fetch_all(&mut **tx)

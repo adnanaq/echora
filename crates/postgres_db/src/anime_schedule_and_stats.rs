@@ -298,7 +298,7 @@ fn validate_trailers_and_links(
 /// # Errors
 ///
 /// Returns an invalid-argument error for a score outside 0 to 10, a negative count, a rank or
-/// popularity below 1, or a contextual rank with no context, a rank below 1 or a year too early.
+/// popularity below 1, or an invalid contextual rank (see [`validate_contextual_ranks`]).
 fn validate_statistics(statistics: &[AnimeStatisticsInput]) -> Result<(), Error> {
     for stats in statistics {
         if let Some(score) = stats.score
@@ -324,19 +324,54 @@ fn validate_statistics(statistics: &[AnimeStatisticsInput]) -> Result<(), Error>
                 "statistics rank and popularity must be > 0",
             ));
         }
-        for contextual in &stats.contextual_ranks {
-            if contextual.context.trim().is_empty() || contextual.rank <= 0 {
-                return Err(Error::invalid_argument(
-                    "contextual rank requires non-empty context and rank > 0",
-                ));
-            }
-            if let Some(year) = contextual.year
-                && year < MIN_ANIME_YEAR
-            {
-                return Err(Error::invalid_argument(format!(
-                    "contextual rank year {year} must be >= {MIN_ANIME_YEAR}"
-                )));
-            }
+        validate_contextual_ranks(stats)?;
+    }
+    Ok(())
+}
+
+/// Checks one provider's contextual ranks.
+///
+/// A ranking is identified by its context, format, year and season together, matching the
+/// table's unique key, since a provider can give one context for a year and again for a season.
+///
+/// # Errors
+///
+/// Returns an invalid-argument error for a contextual rank with no context, a rank below 1 or
+/// a year too early, or for two ranks with the same context, format, year and season.
+fn validate_contextual_ranks(stats: &AnimeStatisticsInput) -> Result<(), Error> {
+    let mut seen_rankings = BTreeSet::new();
+    for contextual in &stats.contextual_ranks {
+        if contextual.context.trim().is_empty() || contextual.rank <= 0 {
+            return Err(Error::invalid_argument(
+                "contextual rank requires non-empty context and rank > 0",
+            ));
+        }
+        if let Some(year) = contextual.year
+            && year < MIN_ANIME_YEAR
+        {
+            return Err(Error::invalid_argument(format!(
+                "contextual rank year {year} must be >= {MIN_ANIME_YEAR}"
+            )));
+        }
+        let ranking_key = (
+            contextual.context.as_str(),
+            contextual.format.as_deref(),
+            contextual.year,
+            contextual.season.as_deref(),
+        );
+        if !seen_rankings.insert(ranking_key) {
+            return Err(Error::invalid_argument(format!(
+                "{provider} gives contextual rank {context:?} with format {format}, year {year} \
+                 and season {season} more than once; each must differ in context, format, year \
+                 or season",
+                provider = stats.provider,
+                context = contextual.context,
+                format = contextual.format.as_deref().unwrap_or("none"),
+                year = contextual
+                    .year
+                    .map_or_else(|| "none".to_owned(), |year| year.to_string()),
+                season = contextual.season.as_deref().unwrap_or("none"),
+            )));
         }
     }
     Ok(())
@@ -823,45 +858,67 @@ async fn replace_statistics(
         .execute(&mut **tx)
         .await?;
 
-        let rank_map: BTreeMap<&str, &AnimeContextualRankInput> = stats
-            .contextual_ranks
-            .iter()
-            .map(|rank| (rank.context.as_str(), rank))
-            .collect();
-        if rank_map.is_empty() {
-            continue;
-        }
-
-        let contexts: Vec<String> = rank_map.keys().copied().map(str::to_owned).collect();
-        let ranks: Vec<i32> = rank_map.values().map(|item| item.rank).collect();
-        let is_all_times: Vec<Option<bool>> =
-            rank_map.values().map(|item| item.is_all_time).collect();
-        let formats: Vec<Option<String>> =
-            rank_map.values().map(|item| item.format.clone()).collect();
-        let seasons: Vec<Option<String>> =
-            rank_map.values().map(|item| item.season.clone()).collect();
-        let years: Vec<Option<i16>> = rank_map.values().map(|item| item.year).collect();
-
-        sqlx::query!(
-            "INSERT INTO anime_statistics_contextual_rank (
-                 anime_id, provider, context, rank, is_all_time, format, season, year
-             )
-             SELECT $1, $2, context, rank, is_all_time, format, season, year
-             FROM UNNEST($3::text[], $4::int4[], $5::bool[], $6::text[], $7::text[], $8::int2[])
-               AS entry(context, rank, is_all_time, format, season, year)",
-            anime_id,
-            stats.provider,
-            &contexts,
-            &ranks,
-            &is_all_times as &[Option<bool>],
-            &formats as &[Option<String>],
-            &seasons as &[Option<String>],
-            &years as &[Option<i16>],
-        )
-        .execute(&mut **tx)
-        .await?;
+        insert_contextual_ranks(tx, anime_id, stats).await?;
     }
 
+    Ok(())
+}
+
+/// Inserts every contextual rank of one provider's statistics for a work.
+///
+/// Each rank is written as given. Validation has already refused two ranks with the same
+/// context, format, year and season, the table's unique key.
+///
+/// # Errors
+///
+/// Returns a database error when the insert fails.
+async fn insert_contextual_ranks(
+    tx: &mut Transaction<'_, Postgres>,
+    anime_id: Uuid,
+    stats: &AnimeStatisticsInput,
+) -> Result<(), Error> {
+    let contextual_ranks = &stats.contextual_ranks;
+    if contextual_ranks.is_empty() {
+        return Ok(());
+    }
+
+    let contexts: Vec<String> = contextual_ranks
+        .iter()
+        .map(|item| item.context.clone())
+        .collect();
+    let ranks: Vec<i32> = contextual_ranks.iter().map(|item| item.rank).collect();
+    let is_all_times: Vec<Option<bool>> = contextual_ranks
+        .iter()
+        .map(|item| item.is_all_time)
+        .collect();
+    let formats: Vec<Option<String>> = contextual_ranks
+        .iter()
+        .map(|item| item.format.clone())
+        .collect();
+    let seasons: Vec<Option<String>> = contextual_ranks
+        .iter()
+        .map(|item| item.season.clone())
+        .collect();
+    let years: Vec<Option<i16>> = contextual_ranks.iter().map(|item| item.year).collect();
+
+    sqlx::query!(
+        "INSERT INTO anime_statistics_contextual_rank (
+             anime_id, provider, context, rank, is_all_time, format, season, year
+         )
+         SELECT $1, $2, context, rank, is_all_time, format, season, year
+         FROM UNNEST($3::text[], $4::int4[], $5::bool[], $6::text[], $7::text[], $8::int2[])
+           AS entry(context, rank, is_all_time, format, season, year)",
+        anime_id,
+        stats.provider,
+        &contexts,
+        &ranks,
+        &is_all_times as &[Option<bool>],
+        &formats as &[Option<String>],
+        &seasons as &[Option<String>],
+        &years as &[Option<i16>],
+    )
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
@@ -1048,6 +1105,14 @@ mod tests {
         let valid_schedule = build_valid_schedule_and_stats();
         assert!(validate_schedule_and_stats(&valid_schedule).is_ok());
 
+        let mut season_and_year_ranks = valid_schedule.clone();
+        let mut season_rank = season_and_year_ranks.statistics[0].contextual_ranks[0].clone();
+        season_rank.season = Some("FALL".to_owned());
+        season_and_year_ranks.statistics[0]
+            .contextual_ranks
+            .push(season_rank);
+        assert!(validate_schedule_and_stats(&season_and_year_ranks).is_ok());
+
         let breaking_changes: Vec<fn(&mut AnimeScheduleAndStatsInput)> = vec![
             |input| input.opening_themes[0].position = -1,
             |input| input.opening_themes[0].title = " ".to_owned(),
@@ -1075,6 +1140,10 @@ mod tests {
             |input| input.statistics[0].contextual_ranks[0].rank = 0,
             |input| input.statistics[0].contextual_ranks[0].year = Some(1800),
             |input| {
+                let repeated_rank = input.statistics[0].contextual_ranks[0].clone();
+                input.statistics[0].contextual_ranks.push(repeated_rank);
+            },
+            |input| {
                 input.broadcast.as_mut().expect("valid broadcast").weekday = Some(8);
             },
             |input| {
@@ -1094,5 +1163,21 @@ mod tests {
 
             assert!(validation_error.is_invalid_argument());
         }
+
+        let mut repeated_ranks = valid_schedule.clone();
+        let repeated_rank = repeated_ranks.statistics[0].contextual_ranks[0].clone();
+        repeated_ranks.statistics[0]
+            .contextual_ranks
+            .push(repeated_rank);
+        let repeated_error = validate_schedule_and_stats(&repeated_ranks)
+            .expect_err("a repeated ranking must be refused")
+            .to_string();
+        assert!(
+            repeated_error.contains(
+                "mal gives contextual rank \"highest rated all time\" with format none, \
+                 year 2004 and season none more than once"
+            ),
+            "{repeated_error}"
+        );
     }
 }

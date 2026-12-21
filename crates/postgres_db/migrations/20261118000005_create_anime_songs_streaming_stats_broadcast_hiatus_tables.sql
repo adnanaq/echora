@@ -113,7 +113,10 @@ CREATE TABLE anime_statistics (
   PRIMARY KEY (anime_id, provider)
 );
 
--- Statistics.contextual_ranks
+-- Statistics.contextual_ranks. A provider can give one context for a year and again for a
+-- season of it, such as AniList's "highest rated" for 2011 and for Fall 2011, so a ranking is
+-- the context together with its format, year and season. Any of those three can be absent,
+-- which a primary key cannot hold, so a unique constraint with NULLS NOT DISTINCT is the key.
 CREATE TABLE anime_statistics_contextual_rank (
   anime_id     uuid NOT NULL,
   provider     text NOT NULL,
@@ -123,7 +126,8 @@ CREATE TABLE anime_statistics_contextual_rank (
   format       text,
   season       text REFERENCES anime_season(value),
   year         smallint CHECK (year >= 1900),
-  PRIMARY KEY (anime_id, provider, context),
+  CONSTRAINT anime_statistics_contextual_rank_ranking_key
+    UNIQUE NULLS NOT DISTINCT (anime_id, provider, context, format, year, season),
   FOREIGN KEY (anime_id, provider)
     REFERENCES anime_statistics(anime_id, provider) ON DELETE CASCADE
 );

@@ -98,14 +98,24 @@ fn build_full_schedule_and_stats() -> AnimeScheduleAndStatsInput {
             favorites: Some(500),
             rank: Some(40),
             popularity: Some(45),
-            contextual_ranks: vec![AnimeContextualRankInput {
-                context: "SPRING 1998".to_owned(),
-                rank: 1,
-                is_all_time: Some(false),
-                format: Some("TV".to_owned()),
-                season: Some("SPRING".to_owned()),
-                year: Some(1998),
-            }],
+            contextual_ranks: vec![
+                AnimeContextualRankInput {
+                    context: "highest rated".to_owned(),
+                    rank: 1,
+                    is_all_time: Some(false),
+                    format: Some("TV".to_owned()),
+                    season: Some("SPRING".to_owned()),
+                    year: Some(1998),
+                },
+                AnimeContextualRankInput {
+                    context: "highest rated".to_owned(),
+                    rank: 4,
+                    is_all_time: Some(false),
+                    format: Some("TV".to_owned()),
+                    season: None,
+                    year: Some(1998),
+                },
+            ],
         }],
         broadcast: Some(AnimeBroadcastInput {
             weekday: Some(5),
