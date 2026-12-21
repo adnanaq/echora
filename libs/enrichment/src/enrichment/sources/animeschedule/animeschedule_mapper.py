@@ -37,7 +37,7 @@ from common.utils.datetime_utils import (
 )
 from enrichment.sources.animeschedule.animeschedule_models import AnimeScheduleAnime
 from enrichment.sources.base.companies import companies_from_roles
-from enrichment.sources.base.external_links import external_link
+from enrichment.sources.base.external_links import external_link, host_of
 from enrichment.sources.base.page_fetcher import (
     index_responses_by_name,
     parse_json_response,
@@ -58,8 +58,25 @@ _WEBSITE_KEYS = ("mal", "aniList", "kitsu", "animePlanet", "anidb")
 
 
 def _full_url(partial: str) -> str:
-    """Prepend https:// to a partial URL if no scheme is present."""
-    return partial if partial.startswith("http") else f"https://{partial}"
+    """Prepend https:// to a partial URL if no scheme is present.
+
+    AnimeSchedule sends a few URLs with a space around them, and one in front would hide
+    the scheme.
+
+    Args:
+        partial: The URL as AnimeSchedule sent it.
+
+    Returns:
+        The URL with its scheme and without surrounding whitespace.
+
+    Examples:
+        >>> _full_url("myanimelist.net/anime/21")
+        'https://myanimelist.net/anime/21'
+        >>> _full_url(" https://www.disneyplus.com/series/x")
+        'https://www.disneyplus.com/series/x'
+    """
+    url = partial.strip()
+    return url if url.startswith("http") else f"https://{url}"
 
 
 # ── Public mapper ────────────────────────────────────────────────────────────
@@ -169,14 +186,17 @@ def anime_from_animeschedule(anime: AnimeScheduleAnime) -> dict[str, Any]:
         )
 
     # ── Streaming ────────────────────────────────────────────────────────
+    # AnimeSchedule sends placeholder text such as "page-stream-link" for a few links.
     streaming_sources: list[StreamingEntry] = []
     raw_streams = anime.websites.get("streams")
     if isinstance(raw_streams, list):
         for s in raw_streams:
             if isinstance(s, dict) and s.get("platform") and s.get("url"):
-                streaming_sources.append(
-                    StreamingEntry(platform=s["platform"], source=_full_url(s["url"]))
-                )
+                stream_url = _full_url(s["url"])
+                if host_of(stream_url):
+                    streaming_sources.append(
+                        StreamingEntry(platform=s["platform"], source=stream_url)
+                    )
 
     # ── Related anime ─────────────────────────────────────────────────────
     # AnimeSchedule provides slugs only; slug is used as fallback title until
