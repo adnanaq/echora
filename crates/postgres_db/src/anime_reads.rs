@@ -587,14 +587,21 @@ async fn read_anime_links(
 }
 
 /// Reads per-provider statistics and contextual ranks of a work.
+///
+/// Each provider's ranks come back in the order the merge sorts them, by rank, context,
+/// format, year, season and all-time flag, so a read lists them as the merged record does. An
+/// absent value sorts first, as the merge's unset protobuf field does, and text compares by
+/// code point (`COLLATE "C"`), as Python does.
 async fn read_anime_statistics(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
 ) -> Result<Vec<AnimeStatisticsInput>, Error> {
     let rank_rows = sqlx::query!(
-        "SELECT provider, context, rank, is_all_time, format, season, year
-         FROM anime_statistics_contextual_rank
-         WHERE anime_id = $1 ORDER BY provider, context, format, year, season",
+        r#"SELECT provider, context, rank, is_all_time, format, season, year
+           FROM anime_statistics_contextual_rank
+           WHERE anime_id = $1
+           ORDER BY provider, rank, context COLLATE "C", format COLLATE "C" NULLS FIRST,
+                    year NULLS FIRST, season COLLATE "C" NULLS FIRST, is_all_time NULLS FIRST"#,
         anime_id
     )
     .fetch_all(&mut **tx)

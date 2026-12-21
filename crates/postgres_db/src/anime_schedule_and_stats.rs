@@ -1105,13 +1105,20 @@ mod tests {
         let valid_schedule = build_valid_schedule_and_stats();
         assert!(validate_schedule_and_stats(&valid_schedule).is_ok());
 
-        let mut season_and_year_ranks = valid_schedule.clone();
-        let mut season_rank = season_and_year_ranks.statistics[0].contextual_ranks[0].clone();
-        season_rank.season = Some("FALL".to_owned());
-        season_and_year_ranks.statistics[0]
-            .contextual_ranks
-            .push(season_rank);
-        assert!(validate_schedule_and_stats(&season_and_year_ranks).is_ok());
+        let ranking_differences: Vec<fn(&mut AnimeContextualRankInput)> = vec![
+            |rank| rank.season = Some("FALL".to_owned()),
+            |rank| rank.format = Some("TV".to_owned()),
+            |rank| rank.year = Some(2005),
+        ];
+        for change_ranking in ranking_differences {
+            let mut two_rankings = valid_schedule.clone();
+            let mut second_ranking = two_rankings.statistics[0].contextual_ranks[0].clone();
+            change_ranking(&mut second_ranking);
+            two_rankings.statistics[0]
+                .contextual_ranks
+                .push(second_ranking);
+            assert!(validate_schedule_and_stats(&two_rankings).is_ok());
+        }
 
         let breaking_changes: Vec<fn(&mut AnimeScheduleAndStatsInput)> = vec![
             |input| input.opening_themes[0].position = -1,
@@ -1140,10 +1147,6 @@ mod tests {
             |input| input.statistics[0].contextual_ranks[0].rank = 0,
             |input| input.statistics[0].contextual_ranks[0].year = Some(1800),
             |input| {
-                let repeated_rank = input.statistics[0].contextual_ranks[0].clone();
-                input.statistics[0].contextual_ranks.push(repeated_rank);
-            },
-            |input| {
                 input.broadcast.as_mut().expect("valid broadcast").weekday = Some(8);
             },
             |input| {
@@ -1165,7 +1168,9 @@ mod tests {
         }
 
         let mut repeated_ranks = valid_schedule.clone();
-        let repeated_rank = repeated_ranks.statistics[0].contextual_ranks[0].clone();
+        let mut repeated_rank = repeated_ranks.statistics[0].contextual_ranks[0].clone();
+        repeated_rank.rank = 7;
+        repeated_rank.is_all_time = Some(false);
         repeated_ranks.statistics[0]
             .contextual_ranks
             .push(repeated_rank);

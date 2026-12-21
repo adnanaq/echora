@@ -510,7 +510,7 @@ def test_anime_from_anilist_rankings_become_contextual_ranks() -> None:
             rankings=[
                 {
                     "rank": 22,
-                    "context": "highest rated all time",
+                    "context": " highest rated all time ",
                     "format": "TV",
                     "allTime": True,
                 },

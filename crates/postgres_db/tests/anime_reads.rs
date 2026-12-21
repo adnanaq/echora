@@ -101,6 +101,14 @@ fn build_full_schedule_and_stats() -> AnimeScheduleAndStatsInput {
             contextual_ranks: vec![
                 AnimeContextualRankInput {
                     context: "highest rated".to_owned(),
+                    rank: 4,
+                    is_all_time: Some(false),
+                    format: Some("TV".to_owned()),
+                    season: None,
+                    year: Some(1998),
+                },
+                AnimeContextualRankInput {
+                    context: "highest rated".to_owned(),
                     rank: 1,
                     is_all_time: Some(false),
                     format: Some("TV".to_owned()),
@@ -111,7 +119,7 @@ fn build_full_schedule_and_stats() -> AnimeScheduleAndStatsInput {
                     context: "highest rated".to_owned(),
                     rank: 4,
                     is_all_time: Some(false),
-                    format: Some("TV".to_owned()),
+                    format: None,
                     season: None,
                     year: Some(1998),
                 },
@@ -305,7 +313,14 @@ async fn read_visible_anime_returns_every_saved_field(pool: PgPool) {
         visible_anime.streaming_sources,
         saved_schedule.streaming_sources
     );
-    assert_eq!(visible_anime.statistics, saved_schedule.statistics);
+    let mut merge_ordered_statistics = saved_schedule.statistics.clone();
+    let saved_ranks = &saved_schedule.statistics[0].contextual_ranks;
+    merge_ordered_statistics[0].contextual_ranks = vec![
+        saved_ranks[1].clone(),
+        saved_ranks[2].clone(),
+        saved_ranks[0].clone(),
+    ];
+    assert_eq!(visible_anime.statistics, merge_ordered_statistics);
     assert_eq!(visible_anime.broadcast, saved_schedule.broadcast);
     assert_eq!(visible_anime.hiatus, saved_schedule.hiatus);
     assert_eq!(visible_anime.related_source_material, vec![source_material]);
