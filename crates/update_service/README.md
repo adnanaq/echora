@@ -41,8 +41,8 @@ Worker Versioning, shutdown drain, downstream gRPC endpoints, and refresh defaul
 | `REFRESH_AFTER_DAYS` | `7` | Age in days before a work or page counts as due |
 | `MERGE_VERSION` | `1` | Current mapping/merge code version |
 | `MERGE_FIRST_WAIT_MINUTES` | `10` | Wait after the first stored page before merging |
-| `ANIDB_DAILY_BUDGET` | `150` | Daily AniDB request budget used to pace `provider-anidb` (`budget / 86_400` RPS) |
-| `BUDGETED_PROVIDERS` | `anidb` | Comma-separated providers whose work and character pages refreshes never fetch; a set but blank value budgets none |
+| `ANIDB_DAILY_BUDGET` | `200` | Daily AniDB request budget used to pace `provider-anidb` (`budget / 86_400` RPS) |
+| `BUDGETED_PROVIDERS` | `anidb` | Comma-separated providers whose work and character pages refreshes never fetch; startup starts one `budgeted-fetch-<provider>` workflow for each; a set but blank value budgets none |
 | `SWEEP_PAGE_SIZE` | `500` | Entities the sweep lists and starts per page, and requested merges signalled per kind per pass; 1 to 1000 |
 | `ON_DEMAND_REFRESH_AGE_YEARS` | `30` | Works first aired longer ago, with their episodes and characters, refresh only when opened; 0 to 1000 |
 | `MAX_PENDING_BULK_REFRESHES` | `500` | Running refreshes a sweep or seed load allows before it waits; the seed load also waits while this many of its refreshes' agent runs are open |

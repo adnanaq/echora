@@ -2183,7 +2183,7 @@ WHERE a.id = $1;
 ~~The same due queries exist for `episode` and `character`. An episode is older when its work is. A character is due only through a work that is due itself, one that is ongoing or upcoming and not older. An entity merged by older code is due whatever its age or its works' status, as for works. (ECHO-108)~~
 
 ```sql
--- ListDuePages: one provider's source pages in due order, for the budgeted fetcher (AniDB), with the work each page is merged into. Never-fetched pages come first. Only source
+-- ListDuePages: one provider's source pages in due order, for the budgeted fetcher (AniDB), with the work each page is merged into. Never-fetched pages come first, and a page stored less than $3 ago is left out. Only source
 -- pages are listed, since a partial-source page is never merged. (ECHO-133)
 SELECT p.provider, p.entity_type, p.address, ap.anime_id
 FROM provider_page p
@@ -2191,6 +2191,7 @@ JOIN anime_source ap USING (provider, entity_type, address)
 WHERE p.provider = $1 AND NOT p.is_dead
   AND (p.fetch_failed_at IS NULL
        OR p.fetch_failed_at < now() - make_interval(hours => least(power(2, p.fetch_failures)::int, 168)))
+  AND (p.fetched_at IS NULL OR p.fetched_at <= now() - $3::interval)
 ORDER BY p.fetched_at NULLS FIRST, p.address
 LIMIT $2;
 ```

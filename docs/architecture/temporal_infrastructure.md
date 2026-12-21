@@ -141,7 +141,7 @@ temporal task-queue config set \
   --task-queue provider-anidb \
   --task-queue-type activity \
   --queue-rps-limit 0.00174 \
-  --queue-rps-limit-reason "AniDB daily budget: 150 a day"
+  --queue-rps-limit-reason "AniDB daily budget: 200 a day"
 ```
 
 A limit set this way takes precedence over `max_task_queue_activities_per_second` in the workers' options, so workers deployed with different values cannot fight over it, and normal worker restarts (`update_service` without `configure-queues`) never overwrite live operator overrides. A per-fairness-key limit (`fairness-key-rps-limit-default`) can also cap the seed load's share of a provider.
