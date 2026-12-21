@@ -54,6 +54,10 @@ name = "sdk_spike"
 required-features = ["spike", "test-util"]
 
 [[test]]
+name = "budgeted_fetch"
+required-features = ["test-util"]
+
+[[test]]
 name = "refresh"
 required-features = ["test-util"]
 

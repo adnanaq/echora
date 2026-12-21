@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
-use echora_domain::{EntityType, PageKey};
+use echora_domain::{EntityType, PageKey, Provider};
 use echora_protos::enrichment_service_proto::v1::enrichment_service_client::EnrichmentServiceClient;
 use echora_protos::enrichment_service_proto::v1::{
     FetchPageRequest, MergeAnimeRequest, MergeCharacterRequest, MergeEpisodeRequest,
@@ -16,12 +16,12 @@ use echora_protos::postgres_service_proto::v1::postgres_service_client::Postgres
 use echora_protos::postgres_service_proto::v1::{
     CreateAnimeRequest, DeleteAnimeRequest, DueCursor as ProtoDueCursor,
     FindEntitiesByPagesRequest, GetEpisodeAiringRequest, ListAnimeSourcePagesRequest,
-    ListDueEntitiesRequest, ListRequestedMergesRequest, ListUpcomingEpisodesRequest,
-    LoadAnimeRequest, LoadCharacterRequest, LoadEpisodeRequest, LoadRefreshStateRequest,
-    MarkEpisodeAiredRequest, NewAnime as ProtoNewAnime, PageMove as ProtoPageMove,
-    PageRename as ProtoPageRename, RecordRefreshRequest, RefreshOutcome as ProtoRefreshOutcome,
-    RelinkPagesRequest, SaveAnimeRequest, SaveCharacterRequest, SaveEpisodeRequest,
-    StorePageRequest,
+    ListDueEntitiesRequest, ListDuePagesRequest, ListRequestedMergesRequest,
+    ListUpcomingEpisodesRequest, LoadAnimeRequest, LoadCharacterRequest, LoadEpisodeRequest,
+    LoadRefreshStateRequest, MarkEpisodeAiredRequest, NewAnime as ProtoNewAnime,
+    PageMove as ProtoPageMove, PageRename as ProtoPageRename, RecordRefreshRequest,
+    RefreshOutcome as ProtoRefreshOutcome, RelinkPagesRequest, SaveAnimeRequest,
+    SaveCharacterRequest, SaveEpisodeRequest, StorePageRequest,
 };
 use echora_protos::shared_proto::v1::{
     EntityType as ProtoEntityType, PageKey as ProtoPageKey, StoredPage,
@@ -32,15 +32,16 @@ use opentelemetry::global;
 use opentelemetry::metrics::Gauge;
 use prost::Message;
 use temporal_workflows::{
-    AnimePageOwner, CatalogueDataPort, CountedRuns, DeleteAnimeAttempt, DueCursor,
+    AnimePageOwner, BudgetedPage, CatalogueDataPort, CountedRuns, DeleteAnimeAttempt, DueCursor,
     DueEntitiesRequest, DueEntity, EPISODE_TRACKING_TASK_QUEUE, EntityFetchTarget,
-    EntityPageSummary, EpisodeAiring, FetchRequestedUpdate, MergeAttemptOutcome, MergeEntityOutput,
-    NewAnime, PageMove, PageRename, PortError, REFRESH_TRIGGER_SEARCH_ATTRIBUTE,
-    RecordRefreshInput, RefreshAnimeWorkflow, RefreshCharacterWorkflow, RefreshEntityInput,
-    RefreshEpisodeWorkflow, RefreshOutcome, RefreshPageOutput, RefreshState, RefreshTarget,
-    RefreshTrigger, SECONDS_PER_DAY, SeedLoadDataPort, StartEntityWorkflowsInput,
-    SynopsisWorkflowInput, TrackEpisodeInput, TrackEpisodeWorkflow, UPDATE_SERVICE_TASK_QUEUE,
-    UpcomingEpisode, WorkflowStarterPort, WriteSynopsisWorkflow, build_open_bulk_runs_query,
+    EntityPageSummary, EpisodeAiring, FetchBudgetedPagesInput, FetchBudgetedPagesWorkflow,
+    FetchRequestedUpdate, MergeAttemptOutcome, MergeEntityOutput, NewAnime, PageMove, PageRename,
+    PortError, REFRESH_TRIGGER_SEARCH_ATTRIBUTE, RecordRefreshInput, RefreshAnimeWorkflow,
+    RefreshCharacterWorkflow, RefreshEntityInput, RefreshEpisodeWorkflow, RefreshOutcome,
+    RefreshPageOutput, RefreshState, RefreshTarget, RefreshTrigger, SECONDS_PER_DAY,
+    SeedLoadDataPort, StartEntityWorkflowsInput, SynopsisWorkflowInput, TrackEpisodeInput,
+    TrackEpisodeWorkflow, UPDATE_SERVICE_TASK_QUEUE, UpcomingEpisode, WorkflowStarterPort,
+    WriteSynopsisWorkflow, build_budgeted_fetch_workflow_id, build_open_bulk_runs_query,
     build_priority, build_refresh_entity_workflow_id, build_track_episode_workflow_id,
     build_write_synopsis_workflow_id, encode_workflow_input, merge_priority,
 };
@@ -76,6 +77,12 @@ pub const FETCH_ERROR_METADATA_KEY: &str = "x-echora-fetch-error";
 /// Must stay in sync with `FETCH_ERROR_PROVIDER_BLOCKED` in
 /// `apps/enrichment_service/src/enrichment_service/routes/fetch_page.py`.
 pub const FETCH_ERROR_PROVIDER_BLOCKED: &str = "provider_blocked";
+
+/// Metadata value indicating the provider did not answer the fetch.
+///
+/// Must stay in sync with `FETCH_ERROR_PROVIDER_UNREACHABLE` in
+/// `apps/enrichment_service/src/enrichment_service/routes/fetch_page.py`.
+pub const FETCH_ERROR_PROVIDER_UNREACHABLE: &str = "provider_unreachable";
 
 /// Maximum concurrent `start_workflow` RPCs issued inside one `start_entity_workflows` batch.
 ///
@@ -155,14 +162,20 @@ pub fn build_enrichment_client(channel: Channel) -> EnrichmentServiceClient<Chan
 #[must_use]
 pub fn map_grpc_status(status: tonic::Status) -> PortError {
     let message = status.to_string();
-    if status.code() == Code::Unavailable
-        && status
+    if status.code() == Code::Unavailable {
+        let fetch_error = status
             .metadata()
             .get(FETCH_ERROR_METADATA_KEY)
-            .and_then(|value| value.to_str().ok())
-            == Some(FETCH_ERROR_PROVIDER_BLOCKED)
-    {
-        return PortError::provider_blocked(message).with_source(status);
+            .and_then(|value| value.to_str().ok());
+        match fetch_error {
+            Some(FETCH_ERROR_PROVIDER_BLOCKED) => {
+                return PortError::provider_blocked(message).with_source(status);
+            }
+            Some(FETCH_ERROR_PROVIDER_UNREACHABLE) => {
+                return PortError::provider_unreachable(message).with_source(status);
+            }
+            Some(_) | None => {}
+        }
     }
 
     match status.code() {
@@ -769,6 +782,42 @@ impl CatalogueDataPort for GrpcCatalogueAdapter {
         })
     }
 
+    fn list_due_pages(
+        &self,
+        provider: Provider,
+        refresh_after: Duration,
+        limit: u32,
+    ) -> BoxFuture<'_, Result<Vec<BudgetedPage>, PortError>> {
+        let mut postgres = self.postgres.clone();
+        Box::pin(async move {
+            let response = postgres
+                .list_due_pages(ListDuePagesRequest {
+                    provider: provider.as_str().to_owned(),
+                    page_size: to_proto_count("page_size", limit)?,
+                    refresh_after: Some(to_proto_duration(refresh_after)),
+                })
+                .await
+                .map_err(map_grpc_status)?
+                .into_inner();
+            response
+                .pages
+                .into_iter()
+                .map(|due_page| {
+                    let raw_key = due_page.page_key.ok_or_else(|| {
+                        PortError::non_retryable(format!(
+                            "ListDuePages returned an entry of provider {provider} and work {} without its page_key",
+                            due_page.anime_id
+                        ))
+                    })?;
+                    Ok(BudgetedPage {
+                        page_key: PageKey::try_from(raw_key)?,
+                        anime_id: parse_uuid("ListDuePages anime_id", &due_page.anime_id)?,
+                    })
+                })
+                .collect()
+        })
+    }
+
     fn list_upcoming_episodes(
         &self,
         window_days: u16,
@@ -1243,6 +1292,20 @@ impl StartDispatchContext {
                     .map_err(map_workflow_start_error)?;
                 Ok(())
             }
+            WorkflowStartAction::RequestPage(requested_page) => {
+                let provider = requested_page.page_key.provider();
+                client
+                    .signal_with_start_workflow(
+                        FetchBudgetedPagesWorkflow::run,
+                        FetchBudgetedPagesInput::new(provider),
+                        FetchBudgetedPagesWorkflow::page_requested,
+                        requested_page,
+                        build_budgeted_fetch_start_options(provider),
+                    )
+                    .await
+                    .map_err(map_workflow_start_error)?;
+                Ok(())
+            }
             WorkflowStartAction::StartSynopsis(anime_id) => {
                 client
                     .start_workflow(
@@ -1357,6 +1420,19 @@ impl StartDispatchContext {
     }
 }
 
+/// Builds the start options of a provider's budgeted fetcher, whose running copy is joined.
+///
+/// The fetcher outlives whatever started it, so it takes neither a trigger nor a priority from
+/// its starter.
+pub(crate) fn build_budgeted_fetch_start_options(provider: Provider) -> WorkflowStartOptions {
+    WorkflowStartOptions::new(
+        UPDATE_SERVICE_TASK_QUEUE,
+        build_budgeted_fetch_workflow_id(provider),
+    )
+    .id_conflict_policy(WorkflowIdConflictPolicy::UseExisting)
+    .build()
+}
+
 /// Starts a refresh, or signals `merge_requested` with signal-with-start when `needs_merge`.
 ///
 /// One function serves the work, episode and character refreshes, which differ only in their
@@ -1416,6 +1492,8 @@ enum WorkflowStartAction {
     },
     UpdateFetch(EntityFetchTarget),
     StartEpisodeTracking(TrackEpisodeInput),
+    /// Sends `page_requested` to the fetcher of the page's provider, starting it when none runs.
+    RequestPage(BudgetedPage),
     StartSynopsis(Uuid),
 }
 
@@ -1480,6 +1558,7 @@ fn build_deduplicated_actions(input: StartEntityWorkflowsInput) -> Vec<WorkflowS
         merge_needed_by_target.len()
             + entity_fetches.len()
             + tracking_starts.len()
+            + input.page_requests.len()
             + usize::from(input.synopsis_anime_id.is_some()),
     );
     for (target, needs_merge) in merge_needed_by_target {
@@ -1499,6 +1578,9 @@ fn build_deduplicated_actions(input: StartEntityWorkflowsInput) -> Vec<WorkflowS
     }
     for track_input in tracking_starts.into_values() {
         actions.push(WorkflowStartAction::StartEpisodeTracking(track_input));
+    }
+    for requested_page in input.page_requests {
+        actions.push(WorkflowStartAction::RequestPage(requested_page));
     }
     if let Some(anime_id) = input.synopsis_anime_id {
         actions.push(WorkflowStartAction::StartSynopsis(anime_id));

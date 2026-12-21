@@ -7,6 +7,7 @@
 
 mod support;
 
+use std::collections::BTreeSet;
 use std::error::Error as _;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
@@ -15,32 +16,36 @@ use std::time::{Duration, SystemTime};
 use anyhow::Context as _;
 use echora_domain::{EntityType, PageKey, Provider};
 use echora_protos::postgres_service_proto::v1::{
-    AnimeSourcePage, DueEntity as ProtoDueEntity, EntityPage, GetEpisodeAiringResponse, PageOwner,
-    UpcomingEpisode as ProtoUpcomingEpisode,
+    AnimeSourcePage, DueEntity as ProtoDueEntity, DuePage, EntityPage, GetEpisodeAiringResponse,
+    ListDuePagesRequest, PageOwner, UpcomingEpisode as ProtoUpcomingEpisode,
 };
 use echora_protos::shared_proto::v1::{EntityType as ProtoEntityType, PageKey as ProtoPageKey};
 use futures::future::BoxFuture;
 use support::{MockCatalogueState, start_configurable_mock_grpc_server};
 use temporal_workflows::testing::start_local_environment;
 use temporal_workflows::{
-    BulkRefreshSettings, CatalogueDataPort, CountedRuns, DEFAULT_ANIDB_DAILY_BUDGET,
+    BudgetedPage, BulkRefreshSettings, CatalogueDataPort, CountedRuns, DEFAULT_ANIDB_DAILY_BUDGET,
     DeleteAnimeAttempt, DueCursor, DueEntitiesRequest, DueEntity, EntityFetchTarget, EpisodeAiring,
-    EpisodeTrackingSettings, FetchRequestedUpdate, MergeAttemptOutcome, MergeEntityOutput,
-    NewAnime, PageMove, PageRename, PortError, RecordRefreshInput, RefreshAnimeWorkflow,
-    RefreshCharacterWorkflow, RefreshEpisodeWorkflow, RefreshOutcome, RefreshPageOutput,
-    RefreshSettings, RefreshState, RefreshTarget, RefreshTrigger, SeedLoadDataPort,
-    StartEntityWorkflowsInput, TrackEpisodeInput, TrackEpisodeWorkflow, UpcomingEpisode,
-    UpdateServicePorts, UpdateServiceWorkerConfig, WorkerQueueSpec, WorkflowStarterPort,
-    WriteSynopsisWorkflow, build_refresh_anime_workflow_id, build_refresh_character_workflow_id,
+    EpisodeTrackingSettings, FetchBudgetedPagesWorkflow, FetchRequestedUpdate, MergeAttemptOutcome,
+    MergeEntityOutput, NewAnime, PageMove, PageRename, PortError, RecordRefreshInput,
+    RefreshAnimeWorkflow, RefreshCharacterWorkflow, RefreshEpisodeWorkflow, RefreshOutcome,
+    RefreshPageOutput, RefreshSettings, RefreshState, RefreshTarget, RefreshTrigger,
+    SeedLoadDataPort, StartEntityWorkflowsInput, TrackEpisodeInput, TrackEpisodeWorkflow,
+    UpcomingEpisode, UpdateServicePorts, UpdateServiceWorkerConfig, WorkerQueueSpec,
+    WorkflowStarterPort, WriteSynopsisWorkflow, build_budgeted_fetch_workflow_id,
+    build_refresh_anime_workflow_id, build_refresh_character_workflow_id,
     build_refresh_episode_workflow_id, build_track_episode_workflow_id,
     build_update_service_worker_options, build_write_synopsis_workflow_id,
 };
 use temporalio_client::errors::{
     WorkflowStartError, WorkflowUpdateError, WorkflowUpdateWithStartError,
 };
-use temporalio_client::{WorkflowDescribeOptions, WorkflowHandle};
+use temporalio_client::{
+    Client, WorkflowDescribeOptions, WorkflowFetchHistoryOptions, WorkflowHandle,
+};
 use temporalio_common::data_converters::PayloadConversionError;
 use temporalio_common::protos::temporal::api::failure::v1::Failure;
+use temporalio_common::protos::temporal::api::history::v1::history_event::Attributes;
 use temporalio_common::worker::WorkerDeploymentVersion;
 use temporalio_sdk::Worker;
 use temporalio_sdk::runtime::{Runtime, RuntimeOptions};
@@ -49,9 +54,10 @@ use tonic::metadata::MetadataValue;
 use tonic::transport::Channel;
 use tonic::{Code, Status};
 use update_service::{
-    FETCH_ERROR_METADATA_KEY, FETCH_ERROR_PROVIDER_BLOCKED, GrpcCatalogueAdapter,
-    TemporalWorkflowStarter, build_enrichment_client, build_postgres_client, map_grpc_status,
-    map_workflow_start_error, map_workflow_update_with_start_error,
+    FETCH_ERROR_METADATA_KEY, FETCH_ERROR_PROVIDER_BLOCKED, FETCH_ERROR_PROVIDER_UNREACHABLE,
+    GrpcCatalogueAdapter, TemporalWorkflowStarter, build_enrichment_client, build_postgres_client,
+    map_grpc_status, map_workflow_start_error, map_workflow_update_with_start_error,
+    start_budgeted_fetchers,
 };
 use uuid::Uuid;
 
@@ -92,6 +98,23 @@ fn map_grpc_status_classifies_permanent_blocked_and_transient_codes_and_keeps_so
     let blocked_err = map_grpc_status(blocked_status);
     assert!(blocked_err.is_provider_blocked());
     assert!(blocked_err.source().is_some());
+
+    let mut unreachable_status = Status::unavailable("anidb did not answer");
+    unreachable_status.metadata_mut().insert(
+        FETCH_ERROR_METADATA_KEY,
+        MetadataValue::from_static(FETCH_ERROR_PROVIDER_UNREACHABLE),
+    );
+    let unreachable_err = map_grpc_status(unreachable_status);
+    assert!(unreachable_err.is_provider_unreachable());
+    assert!(unreachable_err.is_retryable());
+
+    let mut unknown_status = Status::unavailable("busy");
+    unknown_status.metadata_mut().insert(
+        FETCH_ERROR_METADATA_KEY,
+        MetadataValue::from_static("something_else"),
+    );
+    let unknown_err = map_grpc_status(unknown_status);
+    assert!(unknown_err.is_retryable() && !unknown_err.is_provider_unreachable());
 }
 
 #[tokio::test]
@@ -778,6 +801,15 @@ impl CatalogueDataPort for HoldingCataloguePort {
         Box::pin(async { Ok(Vec::new()) })
     }
 
+    fn list_due_pages(
+        &self,
+        _provider: Provider,
+        _refresh_after: Duration,
+        _limit: u32,
+    ) -> BoxFuture<'_, Result<Vec<BudgetedPage>, PortError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     fn list_upcoming_episodes(
         &self,
         _window_days: u16,
@@ -948,6 +980,7 @@ async fn temporal_workflow_starter_starts_and_deduplicates_downstream_workflows(
                 },
             ],
             episode_tracking_starts: Vec::new(),
+            page_requests: Vec::new(),
             synopsis_anime_id: Some(anime_id),
             trigger: RefreshTrigger::Fanout,
             priority: None,
@@ -1055,6 +1088,161 @@ async fn temporal_workflow_starter_starts_and_deduplicates_downstream_workflows(
 ///
 /// Temporal's visibility store is eventually consistent, so a just-started workflow can take
 /// a moment to be counted.
+/// Lists the addresses of the `page_requested` signals a provider's fetcher received.
+async fn read_requested_addresses(
+    client: &Client,
+    provider: Provider,
+) -> anyhow::Result<Vec<String>> {
+    let events = client
+        .get_workflow_handle::<FetchBudgetedPagesWorkflow>(build_budgeted_fetch_workflow_id(
+            provider,
+        ))
+        .fetch_history(WorkflowFetchHistoryOptions::default())
+        .into_events()
+        .await?;
+    events
+        .into_iter()
+        .filter_map(|event| match event.attributes {
+            Some(Attributes::WorkflowExecutionSignaledEventAttributes(signal)) => signal.input,
+            _ => None,
+        })
+        .map(|input| {
+            let payload = input.payloads.first().context("signal without a payload")?;
+            let requested_page: BudgetedPage = serde_json::from_slice(&payload.data)?;
+            Ok(requested_page.page_key.address().as_str().to_owned())
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn start_budgeted_fetchers_starts_one_per_provider_and_requests_reach_running_fetcher()
+-> anyhow::Result<()> {
+    let environment = start_local_environment(None).await?;
+    let client = environment.client().clone();
+    let anidb_handle = client.get_workflow_handle::<FetchBudgetedPagesWorkflow>(
+        build_budgeted_fetch_workflow_id(Provider::AniDb),
+    );
+
+    let budgeted_providers = BTreeSet::from([Provider::AniDb, Provider::Ann]);
+    start_budgeted_fetchers(&client, &budgeted_providers).await?;
+    let first_run_id = fetch_run_id(&anidb_handle).await?;
+    start_budgeted_fetchers(&client, &budgeted_providers).await?;
+    assert_eq!(fetch_run_id(&anidb_handle).await?, first_run_id);
+    let ann_handle = client.get_workflow_handle::<FetchBudgetedPagesWorkflow>(
+        build_budgeted_fetch_workflow_id(Provider::Ann),
+    );
+    assert!(fetch_run_id(&ann_handle).await.is_err());
+
+    let starter = TemporalWorkflowStarter::new(client.clone());
+    let build_request = |provider, address| -> anyhow::Result<BudgetedPage> {
+        Ok(BudgetedPage {
+            page_key: PageKey::new(provider, EntityType::Anime, address)?,
+            anime_id: Uuid::now_v7(),
+        })
+    };
+    let dispatched_count = starter
+        .start_entity_workflows(StartEntityWorkflowsInput {
+            page_requests: vec![
+                build_request(Provider::AniDb, "23")?,
+                build_request(Provider::Kitsu, "1")?,
+            ],
+            trigger: RefreshTrigger::User,
+            ..StartEntityWorkflowsInput::default()
+        })
+        .await?;
+    assert_eq!(dispatched_count, 2);
+    assert_eq!(fetch_run_id(&anidb_handle).await?, first_run_id);
+    assert_eq!(
+        read_requested_addresses(&client, Provider::AniDb).await?,
+        ["23"]
+    );
+    assert_eq!(
+        read_requested_addresses(&client, Provider::Kitsu).await?,
+        ["1"]
+    );
+
+    environment.shutdown().await?;
+    let start_error = start_budgeted_fetchers(&client, &budgeted_providers)
+        .await
+        .expect_err("no server answers after shutdown");
+    assert_eq!(
+        start_error.to_string(),
+        "failed to start the budgeted fetcher of anidb as workflow \"budgeted-fetch-anidb\""
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn grpc_catalogue_adapter_list_due_pages_maps_request_answer_and_malformed_pages()
+-> anyhow::Result<()> {
+    let state = Arc::new(Mutex::new(MockCatalogueState::default()));
+    let endpoint = start_configurable_mock_grpc_server(state.clone()).await?;
+    let channel = Channel::from_shared(endpoint)?.connect().await?;
+    let adapter = GrpcCatalogueAdapter::new(
+        build_postgres_client(channel.clone()),
+        build_enrichment_client(channel),
+    );
+    let anime_id = Uuid::now_v7();
+    let anidb_page = ProtoPageKey {
+        provider: "anidb".to_owned(),
+        entity_type: ProtoEntityType::Anime as i32,
+        address: "23".to_owned(),
+    };
+    state.lock().expect("lock").due_pages = vec![DuePage {
+        page_key: Some(anidb_page.clone()),
+        anime_id: anime_id.to_string(),
+    }];
+
+    let seven_days = Duration::from_hours(7 * 24);
+    let due_pages = adapter
+        .list_due_pages(Provider::AniDb, seven_days, 20)
+        .await?;
+    assert_eq!(
+        due_pages,
+        [BudgetedPage {
+            page_key: PageKey::new(Provider::AniDb, EntityType::Anime, "23")?,
+            anime_id,
+        }]
+    );
+    assert_eq!(
+        state.lock().expect("lock").due_page_requests,
+        [ListDuePagesRequest {
+            provider: "anidb".to_owned(),
+            page_size: 20,
+            refresh_after: Some(prost_types::Duration {
+                seconds: 604_800,
+                nanos: 0,
+            }),
+        }]
+    );
+
+    for (malformed_page, expected_message) in [
+        (
+            DuePage {
+                page_key: None,
+                anime_id: "work-1".to_owned(),
+            },
+            "ListDuePages returned an entry of provider anidb and work work-1 without its page_key",
+        ),
+        (
+            DuePage {
+                page_key: Some(anidb_page),
+                anime_id: "work-1".to_owned(),
+            },
+            "ListDuePages anime_id",
+        ),
+    ] {
+        state.lock().expect("lock").due_pages = vec![malformed_page];
+        let refusal = adapter
+            .list_due_pages(Provider::AniDb, seven_days, 20)
+            .await
+            .expect_err("a malformed page is refused");
+        assert!(refusal.is_non_retryable());
+        assert!(refusal.to_string().contains(expected_message), "{refusal}");
+    }
+    Ok(())
+}
+
 async fn wait_for_running_refreshes(
     starter: &TemporalWorkflowStarter,
     trigger: RefreshTrigger,

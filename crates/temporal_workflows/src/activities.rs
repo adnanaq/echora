@@ -9,12 +9,13 @@ mod definitions {
     use std::sync::Arc;
     use std::time::{Duration, SystemTime};
 
-    use echora_domain::{EntityType, PageKey};
+    use echora_domain::{EntityType, PageKey, Provider};
     use temporalio_macros::activities;
     use temporalio_sdk::activities::{ActivityContext, ActivityError};
     use tracing::{Level, event};
     use uuid::Uuid;
 
+    use crate::budgeted_fetch_types::{BUDGETED_FETCH_BATCH_SIZE, BudgetedPageBatch};
     use crate::episode_tracking_types::{
         EpisodeTrackingSettings, GetEpisodeAiringInput, GetEpisodeAiringOutput, TrackEpisodeInput,
     };
@@ -530,6 +531,39 @@ mod definitions {
                 },
             )
             .await
+        }
+
+        /// Lists the next pages of a budgeted provider's fetcher, or `None` to end the fetcher.
+        ///
+        /// `None` means `provider` is not in this worker's `BUDGETED_PROVIDERS`, so refreshes
+        /// fetch its pages themselves.
+        ///
+        /// # Errors
+        ///
+        /// Returns a non-retryable [`ActivityError`] on a refused request or a malformed
+        /// response, or a retryable [`ActivityError`] on transient `PostgresService` failures.
+        #[activity]
+        pub async fn list_budgeted_pages(
+            self: Arc<Self>,
+            _ctx: ActivityContext,
+            provider: Provider,
+        ) -> Result<Option<BudgetedPageBatch>, ActivityError> {
+            let settings = &self.deps.settings;
+            if !settings.budgeted_providers().contains(&provider) {
+                return Ok(None);
+            }
+            let refresh_after = settings.refresh_after();
+            let due_pages = self
+                .deps
+                .ports
+                .catalogue()
+                .list_due_pages(provider, refresh_after, BUDGETED_FETCH_BATCH_SIZE)
+                .await
+                .map_err(PortError::into_activity_error)?;
+            Ok(Some(BudgetedPageBatch {
+                due_pages,
+                refresh_after,
+            }))
         }
 
         /// Returns how many more open runs of `counted_runs` under `trigger` may start below

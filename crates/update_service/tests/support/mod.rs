@@ -31,12 +31,12 @@ use echora_protos::postgres_service_proto::v1::postgres_service_server::{
 };
 use echora_protos::postgres_service_proto::v1::{
     AnimeSourcePage, CreateAnimeRequest, CreateAnimeResponse, DecideApprovalRequest,
-    DecideApprovalResponse, DeleteAnimeRequest, DeleteAnimeResponse, DueEntity, EntityPage,
-    FindEntitiesByPagesRequest, FindEntitiesByPagesResponse, GetAnimeRequest, GetAnimeResponse,
-    GetCharacterRequest, GetCharacterResponse, GetEpisodeAiringRequest, GetEpisodeAiringResponse,
-    GetEpisodeRequest, GetEpisodeResponse, ListAnimeSourcePagesRequest,
-    ListAnimeSourcePagesResponse, ListDueEntitiesRequest, ListDueEntitiesResponse,
-    ListDuePagesRequest, ListDuePagesResponse, ListEntityVersionsRequest,
+    DecideApprovalResponse, DeleteAnimeRequest, DeleteAnimeResponse, DueEntity,
+    DuePage as ProtoDuePage, EntityPage, FindEntitiesByPagesRequest, FindEntitiesByPagesResponse,
+    GetAnimeRequest, GetAnimeResponse, GetCharacterRequest, GetCharacterResponse,
+    GetEpisodeAiringRequest, GetEpisodeAiringResponse, GetEpisodeRequest, GetEpisodeResponse,
+    ListAnimeSourcePagesRequest, ListAnimeSourcePagesResponse, ListDueEntitiesRequest,
+    ListDueEntitiesResponse, ListDuePagesRequest, ListDuePagesResponse, ListEntityVersionsRequest,
     ListEntityVersionsResponse, ListEpisodesRequest, ListEpisodesResponse,
     ListRequestedMergesRequest, ListRequestedMergesResponse, ListUpcomingEpisodesRequest,
     ListUpcomingEpisodesResponse, LoadAnimeRequest, LoadAnimeResponse, LoadCharacterRequest,
@@ -110,6 +110,8 @@ pub struct MockCatalogueState {
     pub fail_load_refresh_state_unavailable: bool,
     pub due_entities: Vec<DueEntity>,
     pub due_requests: Vec<ListDueEntitiesRequest>,
+    pub due_pages: Vec<ProtoDuePage>,
+    pub due_page_requests: Vec<ListDuePagesRequest>,
     pub requested_merge_ids: Vec<String>,
     pub requested_merge_requests: Vec<ListRequestedMergesRequest>,
     pub upcoming_episodes: Vec<ProtoUpcomingEpisode>,
@@ -153,6 +155,8 @@ impl Default for MockCatalogueState {
             fail_load_refresh_state_unavailable: false,
             due_entities: Vec::new(),
             due_requests: Vec::new(),
+            due_pages: Vec::new(),
+            due_page_requests: Vec::new(),
             requested_merge_ids: Vec::new(),
             requested_merge_requests: Vec::new(),
             upcoming_episodes: Vec::new(),
@@ -527,9 +531,13 @@ impl PostgresService for ConfigurableCatalogueMock {
 
     async fn list_due_pages(
         &self,
-        _request: Request<ListDuePagesRequest>,
+        request: Request<ListDuePagesRequest>,
     ) -> Result<Response<ListDuePagesResponse>, Status> {
-        Err(Status::unimplemented("unused"))
+        let mut guard = self.state.lock().expect("lock");
+        guard.due_page_requests.push(request.into_inner());
+        Ok(Response::new(ListDuePagesResponse {
+            pages: guard.due_pages.clone(),
+        }))
     }
 
     async fn decide_approval(

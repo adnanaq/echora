@@ -21,6 +21,8 @@
 //!   `UpdateServicePorts::noop` and `with_heartbeat_interval`.
 
 mod activities;
+mod budgeted_fetch_types;
+mod budgeted_fetch_workflow;
 mod episode_tracking_types;
 mod episode_tracking_workflows;
 mod ports;
@@ -52,6 +54,15 @@ pub use activities::{
     MAX_ABORTED_RETRIES_PER_ATTEMPT, ProviderActivities, REFRESH_PAGE_HEARTBEAT_INTERVAL,
     UpdateServiceActivities,
 };
+#[doc(inline)]
+pub use budgeted_fetch_types::{
+    BUDGETED_FETCH_BATCH_SIZE, BUDGETED_FETCH_CHECK_INTERVAL, BudgetedPage, BudgetedPageBatch,
+    FIRST_PROVIDER_PAUSE, FetchBudgetedPagesInput, MAX_PENDING_PAGE_REQUESTS, MAX_PROVIDER_PAUSE,
+    ProviderPause, UNREACHABLE_FETCHES_BEFORE_PAUSE, build_budgeted_fetch_workflow_id,
+    select_due_budgeted_pages,
+};
+#[doc(inline)]
+pub use budgeted_fetch_workflow::FetchBudgetedPagesWorkflow;
 #[doc(inline)]
 pub use episode_tracking_types::{
     AiringDecision, DEFAULT_EPISODE_DAILY_RETRIES, DEFAULT_EPISODE_FOLLOW_UP_DAYS,
@@ -247,9 +258,10 @@ impl fmt::Display for WorkerQueueSpec {
 
 /// Default daily `AniDB` request budget (`ANIDB_DAILY_BUDGET` in `docs/architecture/update_service.md`).
 ///
-/// `AniDB` bans on daily volume near 200 requests/day; 150/day paces `provider-anidb` at
-/// roughly one request every 10 minutes (~0.00174 RPS) with headroom against bans.
-pub const DEFAULT_ANIDB_DAILY_BUDGET: NonZeroU32 = require_non_zero_budget(150);
+/// `AniDB` publishes no daily limit, but banned this client after about 235 requests in one day.
+/// 200 a day paces `provider-anidb` at one request about every 7 minutes (~0.00231 RPS) and
+/// leaves about 35 requests a day for everything else that uses `AniDB` from the same address.
+pub const DEFAULT_ANIDB_DAILY_BUDGET: NonZeroU32 = require_non_zero_budget(200);
 
 /// Default concurrent `refresh_page` activity cap for browser-crawled and strictly paced providers.
 ///
@@ -329,10 +341,10 @@ pub struct ProviderWorkerPolicy {
 /// use temporal_workflows::{DEFAULT_ANIDB_DAILY_BUDGET, resolve_provider_worker_policy};
 ///
 /// let anidb_policy = resolve_provider_worker_policy(Provider::AniDb, DEFAULT_ANIDB_DAILY_BUDGET);
-/// assert!((anidb_policy.queue_rps_limit * 86_400.0 - 150.0).abs() < 1e-9);
+/// assert!((anidb_policy.queue_rps_limit * 86_400.0 - 200.0).abs() < 1e-9);
 /// assert_eq!(
 ///     anidb_policy.rate_limit_reason,
-///     "AniDB daily budget: 150 requests/day"
+///     "AniDB daily budget: 200 requests/day"
 /// );
 /// assert_eq!(anidb_policy.max_concurrent_activities, NonZeroUsize::new(1));
 ///
@@ -547,6 +559,7 @@ pub fn build_update_service_worker_options(
             let builder = builder.register_workflow::<RefreshCharacterWorkflow>()?;
             let builder = builder.register_workflow::<SweepCatalogueWorkflow>()?;
             let builder = builder.register_workflow::<RequestedMergesWorkflow>()?;
+            let builder = builder.register_workflow::<FetchBudgetedPagesWorkflow>()?;
             Ok(builder
                 .register_workflow::<LoadSeedReleaseWorkflow>()?
                 .build())

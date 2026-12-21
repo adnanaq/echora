@@ -9,24 +9,24 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use echora_domain::{EntityType, PageKey};
+use echora_domain::{EntityType, PageKey, Provider};
 use futures::future::{BoxFuture, join_all};
 use object_store::memory::InMemory;
 use object_store::path::Path as StorePath;
 use object_store::{ObjectStore, ObjectStoreExt as _};
 use temporal_workflows::testing::start_local_environment_with_dynamic_config;
 use temporal_workflows::{
-    AnimePageOwner, ApplySeedLoadItemsInput, BULK_CAPACITY_CHECK_INTERVAL, BulkRefreshSettings,
-    CatalogueDataPort, CountedRuns, DEFAULT_ANIDB_DAILY_BUDGET, DEFAULT_MAX_PENDING_BULK_REFRESHES,
-    DeleteAnimeAttempt, DueEntitiesRequest, DueEntity, EpisodeAiring, EpisodeTrackingSettings,
-    LoadSeedReleaseInput, LoadSeedReleaseOutcome, LoadSeedReleaseWorkflow, MergeAttemptOutcome,
-    NewAnime, PageMove, PageRename, PlanSeedLoadInput, PortError, RecordRefreshInput,
-    RefreshPageOutput, RefreshSettings, RefreshState, RefreshTrigger, SEED_LOAD_PLAN_KEY,
-    SEED_LOAD_WORKFLOW_ID, SeedLoadDataPort, SeedLoadPlanItem, StartEntityWorkflowsInput,
-    UPDATE_SERVICE_TASK_QUEUE, UpcomingEpisode, UpdateServiceActivities, UpdateServicePorts,
-    UpdateServiceWorkerConfig, WorkerQueueSpec, WorkflowStarterPort, build_open_agent_runs_query,
-    build_open_bulk_runs_query, build_update_service_worker_options, compute_sha256_hex,
-    write_plan_lines,
+    AnimePageOwner, ApplySeedLoadItemsInput, BULK_CAPACITY_CHECK_INTERVAL, BudgetedPage,
+    BulkRefreshSettings, CatalogueDataPort, CountedRuns, DEFAULT_ANIDB_DAILY_BUDGET,
+    DEFAULT_MAX_PENDING_BULK_REFRESHES, DeleteAnimeAttempt, DueEntitiesRequest, DueEntity,
+    EpisodeAiring, EpisodeTrackingSettings, LoadSeedReleaseInput, LoadSeedReleaseOutcome,
+    LoadSeedReleaseWorkflow, MergeAttemptOutcome, NewAnime, PageMove, PageRename,
+    PlanSeedLoadInput, PortError, RecordRefreshInput, RefreshPageOutput, RefreshSettings,
+    RefreshState, RefreshTrigger, SEED_LOAD_PLAN_KEY, SEED_LOAD_WORKFLOW_ID, SeedLoadDataPort,
+    SeedLoadPlanItem, StartEntityWorkflowsInput, UPDATE_SERVICE_TASK_QUEUE, UpcomingEpisode,
+    UpdateServiceActivities, UpdateServicePorts, UpdateServiceWorkerConfig, WorkerQueueSpec,
+    WorkflowStarterPort, build_open_agent_runs_query, build_open_bulk_runs_query,
+    build_update_service_worker_options, compute_sha256_hex, write_plan_lines,
 };
 use temporalio_client::{
     Client, WorkflowGetResultOptions, WorkflowIdConflictPolicy, WorkflowStartOptions,
@@ -496,6 +496,15 @@ impl CatalogueDataPort for FakeCatalogue {
         _limit: u32,
     ) -> BoxFuture<'_, Result<Vec<Uuid>, PortError>> {
         build_refused_reply()
+    }
+
+    fn list_due_pages(
+        &self,
+        _provider: Provider,
+        _refresh_after: Duration,
+        _limit: u32,
+    ) -> BoxFuture<'_, Result<Vec<BudgetedPage>, PortError>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 
     fn list_upcoming_episodes(

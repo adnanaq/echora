@@ -43,12 +43,13 @@ use std::time::Duration;
 
 use anyhow::{Context as _, anyhow, bail, ensure};
 use common::{CommonSettings, build_service_attributes};
-use echora_domain::Provider;
+use echora_domain::{EntityType, Provider};
 use futures::future::join_all;
+use grpc_clients::build_budgeted_fetch_start_options;
 #[doc(inline)]
 pub use grpc_clients::{
-    FETCH_ERROR_METADATA_KEY, FETCH_ERROR_PROVIDER_BLOCKED, GrpcCatalogueAdapter,
-    MAX_GRPC_MESSAGE_BYTES, TemporalWorkflowStarter, build_enrichment_client,
+    FETCH_ERROR_METADATA_KEY, FETCH_ERROR_PROVIDER_BLOCKED, FETCH_ERROR_PROVIDER_UNREACHABLE,
+    GrpcCatalogueAdapter, MAX_GRPC_MESSAGE_BYTES, TemporalWorkflowStarter, build_enrichment_client,
     build_postgres_client, map_grpc_status, map_workflow_start_error,
     map_workflow_update_with_start_error,
 };
@@ -61,13 +62,14 @@ use temporal_workflows::{
     DEFAULT_MAX_PENDING_BULK_REFRESHES, DEFAULT_MERGE_FIRST_WAIT_MINUTES, DEFAULT_MERGE_VERSION,
     DEFAULT_ON_DEMAND_REFRESH_AGE_YEARS, DEFAULT_REFRESH_AFTER_DAYS, DEFAULT_SWEEP_PAGE_SIZE,
     DEFAULT_TEMPORAL_NAMESPACE, EPISODE_TRACKING_TASK_QUEUE, EpisodeTrackingSettings,
-    LoadSeedReleaseInput, LoadSeedReleaseWorkflow, PAGE_FETCH_PROVIDERS,
-    REFRESH_TRIGGER_SEARCH_ATTRIBUTE, REQUESTED_MERGES_INTERVAL, REQUESTED_MERGES_SCHEDULE_ID,
-    RefreshSettings, RequestedMergesWorkflow, SECONDS_PER_MINUTE, SEED_LOAD_WORKFLOW_ID,
-    SWEEP_CATALOGUE_INTERVAL, SWEEP_CATALOGUE_SCHEDULE_ID, SweepCatalogueInput,
-    SweepCatalogueWorkflow, TRACK_EPISODES_INTERVAL, TRACK_EPISODES_SCHEDULE_ID,
-    TrackEpisodesWorkflow, UPDATE_SERVICE_TASK_QUEUE, UpdateServicePorts,
-    UpdateServiceWorkerConfig, WorkerQueueSpec, build_update_service_worker_options,
+    FetchBudgetedPagesInput, FetchBudgetedPagesWorkflow, LoadSeedReleaseInput,
+    LoadSeedReleaseWorkflow, PAGE_FETCH_PROVIDERS, REFRESH_TRIGGER_SEARCH_ATTRIBUTE,
+    REQUESTED_MERGES_INTERVAL, REQUESTED_MERGES_SCHEDULE_ID, RefreshSettings,
+    RequestedMergesWorkflow, SECONDS_PER_MINUTE, SEED_LOAD_WORKFLOW_ID, SWEEP_CATALOGUE_INTERVAL,
+    SWEEP_CATALOGUE_SCHEDULE_ID, SweepCatalogueInput, SweepCatalogueWorkflow,
+    TRACK_EPISODES_INTERVAL, TRACK_EPISODES_SCHEDULE_ID, TrackEpisodesWorkflow,
+    UPDATE_SERVICE_TASK_QUEUE, UpdateServicePorts, UpdateServiceWorkerConfig, WorkerQueueSpec,
+    build_budgeted_fetch_workflow_id, build_update_service_worker_options, has_page_fetcher,
     resolve_provider_worker_policy,
 };
 use temporalio_client::errors::WorkflowStartError;
@@ -143,7 +145,7 @@ pub struct QueueConfigSettings {
     pub connection: ConnectionOptions,
     /// Temporal namespace whose provider task queues are configured.
     pub namespace: String,
-    /// Daily `AniDB` request budget used to pace `provider-anidb` (`ANIDB_DAILY_BUDGET`, default `150`).
+    /// Daily `AniDB` request budget used to pace `provider-anidb` (`ANIDB_DAILY_BUDGET`, default `200`).
     pub anidb_daily_budget: NonZeroU32,
 }
 
@@ -179,7 +181,7 @@ impl QueueConfigSettings {
     /// let settings = QueueConfigSettings::from_vars(&vars)?;
     /// assert_eq!(settings.connection.target.as_str(), "http://temporal:7233/");
     /// assert_eq!(settings.namespace, "echora-dev");
-    /// assert_eq!(settings.anidb_daily_budget.get(), 150);
+    /// assert_eq!(settings.anidb_daily_budget.get(), 200);
     /// # Ok::<(), anyhow::Error>(())
     /// ```
     pub fn from_vars(vars: &HashMap<String, String>) -> anyhow::Result<Self> {
@@ -269,7 +271,7 @@ pub struct UpdateServiceSettings {
     pub merge_version: i32,
     /// Wait after the first stored page before merging (`MERGE_FIRST_WAIT_MINUTES`, default `10`).
     pub merge_first_wait_minutes: u64,
-    /// Daily `AniDB` request budget used to pace `provider-anidb` (`ANIDB_DAILY_BUDGET`, default `150`).
+    /// Daily `AniDB` request budget used to pace `provider-anidb` (`ANIDB_DAILY_BUDGET`, default `200`).
     pub anidb_daily_budget: NonZeroU32,
     /// Providers whose pages refreshes never fetch (`BUDGETED_PROVIDERS`, default `anidb`).
     pub budgeted_providers: BTreeSet<Provider>,
@@ -1042,6 +1044,7 @@ async fn start_workers(
         build_enrichment_client(fetch_channel),
         build_enrichment_client(merge_channel),
     );
+    start_budgeted_fetchers(&client, &settings.budgeted_providers).await?;
     let ports = UpdateServicePorts::new(
         catalogue_adapter.clone(),
         TemporalWorkflowStarter::new(client.clone()),
@@ -1054,6 +1057,60 @@ async fn start_workers(
         .map(|options| Worker::new(runtime, client.clone(), options))
         .collect::<Result<Vec<_>, _>>()
         .context("failed to create Temporal workers")
+}
+
+/// Starts the budgeted fetcher of each provider, or joins the one already running.
+///
+/// The fetcher runs under a fixed workflow ID so refreshes can signal it, which a schedule
+/// cannot give it, since Temporal appends the start time to a scheduled workflow's ID. A
+/// provider whose work pages have no fetcher is skipped and logged, since no worker would
+/// take its fetches. A fetcher of a provider that is no longer budgeted ends by itself.
+///
+/// # Errors
+///
+/// Returns an error naming the provider if Temporal refuses to start its fetcher.
+///
+/// # Examples
+///
+/// ```no_run
+/// use echora_domain::Provider;
+/// use temporalio_client::Client;
+/// use update_service::start_budgeted_fetchers;
+///
+/// # async fn example(client: &Client) -> anyhow::Result<()> {
+/// start_budgeted_fetchers(client, &[Provider::AniDb].into()).await?;
+/// # Ok(())
+/// # }
+/// ```
+pub async fn start_budgeted_fetchers(
+    client: &Client,
+    budgeted_providers: &BTreeSet<Provider>,
+) -> anyhow::Result<()> {
+    for &provider in budgeted_providers {
+        if !has_page_fetcher(provider, EntityType::Anime) {
+            event!(
+                name: "update_service.budgeted_fetch.provider_skipped",
+                Level::WARN,
+                provider = provider.as_str(),
+                "BUDGETED_PROVIDERS names {{provider}}, whose work pages have no fetcher yet; no budgeted fetcher is started for it",
+            );
+            continue;
+        }
+        client
+            .start_workflow(
+                FetchBudgetedPagesWorkflow::run,
+                FetchBudgetedPagesInput::new(provider),
+                build_budgeted_fetch_start_options(provider),
+            )
+            .await
+            .with_context(|| {
+                format!(
+                    "failed to start the budgeted fetcher of {provider} as workflow {:?}",
+                    build_budgeted_fetch_workflow_id(provider)
+                )
+            })?;
+    }
+    Ok(())
 }
 
 /// Creates the `RefreshTrigger` keyword search attribute when the namespace lacks it.

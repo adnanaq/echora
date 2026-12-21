@@ -501,6 +501,8 @@ message EntityVersion {
 message ListDuePagesRequest {
   string provider = 1;
   int32 page_size = 2;  // 1 to 1000
+  // How old a page's last stored fetch must be before the page is due; required.
+  google.protobuf.Duration refresh_after = 3;
 }
 
 // One provider's due source pages in due order.

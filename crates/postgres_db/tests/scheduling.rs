@@ -666,10 +666,15 @@ async fn list_due_entities_covers_paging_age_status_and_merge_version(pool: PgPo
         );
     }
     assert!(
-        list_due_pages(&pool, Provider::AniDb, i32::from(MAX_PAGE_SIZE) + 1)
-            .await
-            .expect_err("due pages page_size above bound")
-            .is_invalid_argument()
+        list_due_pages(
+            &pool,
+            Provider::AniDb,
+            Duration::days(7),
+            i32::from(MAX_PAGE_SIZE) + 1
+        )
+        .await
+        .expect_err("due pages page_size above bound")
+        .is_invalid_argument()
     );
 }
 
@@ -832,13 +837,25 @@ async fn list_upcoming_requested_versions_and_due_pages_cover_all_rules(pool: Pg
         1,
     )
     .await;
-    sqlx::query("INSERT INTO anime_source (anime_id, provider, entity_type, address) VALUES ($1, 'anidb', 'anime', '901'), ($2, 'anidb', 'anime', '902')")
+    insert_page(
+        &pool,
+        "anidb",
+        "anime",
+        "905",
+        Some(now - Duration::days(6)),
+        false,
+        None,
+        0,
+    )
+    .await;
+    sqlx::query("INSERT INTO anime_source (anime_id, provider, entity_type, address) VALUES ($1, 'anidb', 'anime', '901'), ($2, 'anidb', 'anime', '902'), ($3, 'anidb', 'anime', '905')")
         .bind(ongoing_id)
         .bind(finished_recent_id)
+        .bind(finished_old_id)
         .execute(&pool)
         .await
         .expect("link due pages");
-    let due_pages = list_due_pages(&pool, Provider::AniDb, 10)
+    let due_pages = list_due_pages(&pool, Provider::AniDb, Duration::days(7), 10)
         .await
         .expect("list_due_pages");
     assert_eq!(due_pages.len(), 2);
@@ -849,6 +866,27 @@ async fn list_upcoming_requested_versions_and_due_pages_cover_all_rules(pool: Pg
     assert_eq!(
         due_pages[1].page_key,
         PageKey::new(Provider::AniDb, EntityType::Anime, "902").expect("key")
+    );
+
+    let six_day_pages = list_due_pages(&pool, Provider::AniDb, Duration::days(6), 10)
+        .await
+        .expect("list_due_pages after six days");
+    assert_eq!(
+        six_day_pages
+            .iter()
+            .map(|due_page| due_page.page_key.address().as_str())
+            .collect::<Vec<_>>(),
+        ["901", "902", "905"]
+    );
+    let negative_age = list_due_pages(&pool, Provider::AniDb, Duration::seconds(-1), 10)
+        .await
+        .expect_err("negative refresh_after");
+    assert!(negative_age.is_invalid_argument());
+    assert!(
+        negative_age
+            .to_string()
+            .contains("refresh_after must not be negative, got -PT1S"),
+        "{negative_age}"
     );
 
     // Validation checks
@@ -877,7 +915,7 @@ async fn list_upcoming_requested_versions_and_due_pages_cover_all_rules(pool: Pg
             .is_invalid_argument()
     );
     assert!(
-        list_due_pages(&pool, Provider::AniDb, 0)
+        list_due_pages(&pool, Provider::AniDb, Duration::days(7), 0)
             .await
             .expect_err("zero page_size")
             .is_invalid_argument()

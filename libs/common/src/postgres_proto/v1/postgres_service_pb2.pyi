@@ -576,12 +576,14 @@ class EntityVersion(_message.Message):
     def __init__(self, entity_id: _Optional[str] = ..., version: _Optional[int] = ...) -> None: ...
 
 class ListDuePagesRequest(_message.Message):
-    __slots__ = ("provider", "page_size")
+    __slots__ = ("provider", "page_size", "refresh_after")
     PROVIDER_FIELD_NUMBER: _ClassVar[int]
     PAGE_SIZE_FIELD_NUMBER: _ClassVar[int]
+    REFRESH_AFTER_FIELD_NUMBER: _ClassVar[int]
     provider: str
     page_size: int
-    def __init__(self, provider: _Optional[str] = ..., page_size: _Optional[int] = ...) -> None: ...
+    refresh_after: _duration_pb2.Duration
+    def __init__(self, provider: _Optional[str] = ..., page_size: _Optional[int] = ..., refresh_after: _Optional[_Union[datetime.timedelta, _duration_pb2.Duration, _Mapping]] = ...) -> None: ...
 
 class ListDuePagesResponse(_message.Message):
     __slots__ = ("pages",)

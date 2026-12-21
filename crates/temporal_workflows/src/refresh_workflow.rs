@@ -29,6 +29,7 @@ use tracing::{Level, event};
 use uuid::Uuid;
 
 use crate::activities::{ProviderActivities, UpdateServiceActivities};
+use crate::budgeted_fetch_types::select_due_budgeted_pages;
 use crate::refresh_types::{
     EntityPageSummary, FetchRequestedUpdate, LoadRefreshStateInput, LoadRefreshStateOutput,
     MAX_PAGE_RETRY_BACKOFF_HOURS, MAX_PRIORITY_KEY, MIN_PRIORITY_KEY, MergeEntityOutput,
@@ -51,20 +52,20 @@ const MAX_BACKOFF_EXPONENT: u32 = 10;
 const LOAD_REFRESH_STATE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Start-to-close timeout for `refresh_page` (browser-crawled pages can take minutes).
-const REFRESH_PAGE_TIMEOUT: Duration = Duration::from_secs(300);
+pub(crate) const REFRESH_PAGE_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Heartbeat timeout for `refresh_page`, matching `docs/architecture/update_service.md`.
-const REFRESH_PAGE_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const REFRESH_PAGE_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Start-to-close timeout for `record_page_failure`.
-const RECORD_PAGE_FAILURE_TIMEOUT: Duration = Duration::from_secs(30);
+pub(crate) const RECORD_PAGE_FAILURE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Start-to-close timeout for `merge_anime`, `merge_episode`, and `merge_character`,
 /// including in-attempt `ABORTED` retries.
 const MERGE_ENTITY_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Start-to-close timeout for `start_entity_workflows` batches.
-const START_WORKFLOWS_TIMEOUT: Duration = Duration::from_secs(60);
+pub(crate) const START_WORKFLOWS_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Start-to-close timeout for `record_refresh`.
 const RECORD_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -187,6 +188,30 @@ pub(crate) fn build_continue_on_current_build_options() -> ContinueAsNewOptions 
     ContinueAsNewOptions::builder()
         .initial_versioning_behavior(ContinueAsNewVersioningBehavior::AutoUpgrade)
         .build()
+}
+
+/// Sleeps for `duration` on a durable Temporal timer, returning cancelled if cancelled.
+pub(crate) async fn sleep_duration<W>(
+    ctx: &WorkflowContext<W>,
+    duration: Duration,
+) -> WorkflowResult<()> {
+    if duration.is_zero() {
+        return Ok(());
+    }
+    match ctx.timer(duration).await {
+        TimerResult::Fired => Ok(()),
+        TimerResult::Cancelled => Err(WorkflowTermination::cancelled()),
+    }
+}
+
+/// Reads deterministic workflow time or fails non-retryably if Temporal did not supply one.
+pub(crate) fn read_workflow_time<W>(ctx: &WorkflowContext<W>) -> WorkflowResult<SystemTime> {
+    ctx.workflow_time().ok_or_else(|| {
+        WorkflowTermination::from(ApplicationFailure::non_retryable(
+            "Temporal sent this workflow task without a workflow time, which the workflow needs \
+             to decide what is due",
+        ))
+    })
 }
 
 /// Converts a workflow `SystemTime` into UTC epoch seconds.
@@ -992,6 +1017,17 @@ async fn run_refresh_cycles<W: EntityRefreshWorkflowState>(
             &pending_requests,
             include_due_pages,
         );
+        if is_first_cycle && W::ENTITY_TYPE == EntityType::Anime {
+            request_budgeted_pages(
+                ctx,
+                input,
+                &refresh_state.pages,
+                now_epoch_seconds,
+                &settings,
+            )
+            .await
+            .map_err(RefreshBodyError::NeedsFailureRecord)?;
+        }
         is_first_cycle = false;
 
         progress.pending_merge |= pages_relinked
@@ -1027,6 +1063,62 @@ async fn run_refresh_cycles<W: EntityRefreshWorkflowState>(
         });
         if !has_more_work {
             return Ok(build_refresh_summary(input, &progress, Some(final_outcome)));
+        }
+    }
+}
+
+/// Moves the due budgeted pages of a work a user opened to the front of their fetcher's queue.
+///
+/// Only a `User` refresh asks, since every other trigger would push thousands of pages in front
+/// of the ones users wait for. The user's refresh never depends on the fetcher, so a request
+/// that cannot be delivered is logged, and the page is fetched in due order.
+async fn request_budgeted_pages<W: EntityRefreshWorkflowState>(
+    ctx: &WorkflowContext<W>,
+    input: &RefreshEntityInput,
+    pages: &[EntityPageSummary],
+    now_epoch_seconds: i64,
+    settings: &RefreshSettings,
+) -> WorkflowResult<()> {
+    if input.trigger != RefreshTrigger::User {
+        return Ok(());
+    }
+    let page_requests =
+        select_due_budgeted_pages(input.entity_id, pages, now_epoch_seconds, settings);
+    if page_requests.is_empty() {
+        return Ok(());
+    }
+    let priority_key = ctx.state(|state| state.core_state().current_priority);
+    let request_result = ctx
+        .execute_activity(
+            UpdateServiceActivities::start_entity_workflows,
+            StartEntityWorkflowsInput {
+                page_requests,
+                trigger: input.trigger,
+                priority: priority_key,
+                ..StartEntityWorkflowsInput::default()
+            },
+            build_update_service_activity_options(
+                START_WORKFLOWS_TIMEOUT,
+                priority_key,
+                input.trigger,
+                None,
+            ),
+        )
+        .await;
+    match request_result {
+        Ok(_) => Ok(()),
+        Err(ActivityExecutionError::Cancelled(_)) => Err(WorkflowTermination::cancelled()),
+        Err(activity_error) => {
+            if !ctx.is_replaying() {
+                event!(
+                    name: "update_service.refresh.page_request_failed",
+                    Level::WARN,
+                    anime.id = %input.entity_id,
+                    error.message = %activity_error,
+                    "could not move the budgeted pages of opened work {{anime.id}} to the front of their fetcher's queue; they are fetched in due order: {{error.message}}",
+                );
+            }
+            Ok(())
         }
     }
 }

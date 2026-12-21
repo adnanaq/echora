@@ -240,5 +240,9 @@ async def test_fetch_page_maps_errors_to_expected_grpc_codes(
         assert context.abort.call_args.kwargs["trailing_metadata"] == (
             ("x-echora-fetch-error", "provider_blocked"),
         )
+    elif isinstance(fetcher_error, ServiceNetworkError):
+        assert context.abort.call_args.kwargs["trailing_metadata"] == (
+            ("x-echora-fetch-error", "provider_unreachable"),
+        )
     else:
         assert "trailing_metadata" not in context.abort.call_args.kwargs

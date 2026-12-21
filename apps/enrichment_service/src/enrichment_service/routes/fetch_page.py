@@ -32,10 +32,11 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 _MAX_DURATION_NANOS = 999_999_999
-# Must stay in sync with FETCH_ERROR_METADATA_KEY / FETCH_ERROR_PROVIDER_BLOCKED
-# in crates/update_service/src/grpc_clients.rs.
+# Must stay in sync with the FETCH_ERROR_* constants in
+# crates/update_service/src/grpc_clients.rs.
 FETCH_ERROR_METADATA_KEY = "x-echora-fetch-error"
 FETCH_ERROR_PROVIDER_BLOCKED = "provider_blocked"
+FETCH_ERROR_PROVIDER_UNREACHABLE = "provider_unreachable"
 
 
 def build_page_fetchers(runtime: EnrichmentRuntime) -> dict[str, PageFetcher]:
@@ -136,7 +137,15 @@ async def fetch_page(
         await context.abort(grpc.StatusCode.UNAVAILABLE, str(exc))
     except ServiceNotConfiguredError as exc:
         await context.abort(grpc.StatusCode.FAILED_PRECONDITION, str(exc))
-    except (ServiceNetworkError, ServiceParseError) as exc:
+    except ServiceNetworkError as exc:
+        await context.abort(
+            grpc.StatusCode.UNAVAILABLE,
+            str(exc),
+            trailing_metadata=(
+                (FETCH_ERROR_METADATA_KEY, FETCH_ERROR_PROVIDER_UNREACHABLE),
+            ),
+        )
+    except ServiceParseError as exc:
         await context.abort(grpc.StatusCode.UNAVAILABLE, str(exc))
 
     return enrichment_service_pb2.FetchPageResponse(page=fetched.to_stored_page())

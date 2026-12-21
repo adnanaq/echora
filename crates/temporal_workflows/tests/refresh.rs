@@ -6,13 +6,15 @@
     reason = "integration tests unwrap setup locks and mock state flags"
 )]
 
+mod support;
+
 use std::any::Any;
 use std::collections::{BTreeMap, VecDeque};
 use std::error::Error as _;
 use std::future::Future;
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::str::FromStr as _;
-use std::sync::{Arc, Mutex, Once};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::ensure;
@@ -20,13 +22,15 @@ use echora_domain::{
     EntityType, MAX_ON_DEMAND_REFRESH_AGE_YEARS, MAX_PAGE_SIZE, PageKey, Provider,
 };
 use futures::future::{BoxFuture, join_all};
+use support::ensure_tracing_enabled;
 use temporal_workflows::testing::start_local_environment_with_dynamic_config;
 use temporal_workflows::{
-    BULK_CAPACITY_CHECK_INTERVAL, BulkRefreshSettings, CatalogueDataPort, CountBulkCapacityInput,
-    CountedRuns, DEFAULT_ANIDB_DAILY_BUDGET, DEFAULT_CAPPED_PROVIDER_ACTIVITY_SLOTS,
-    DEFAULT_MAX_PENDING_BULK_REFRESHES, DEFAULT_ON_DEMAND_REFRESH_AGE_YEARS,
-    DEFAULT_SWEEP_PAGE_SIZE, DueCursor, DueEntitiesRequest, DueEntity, EPISODE_TRACKING_TASK_QUEUE,
-    EntityFetchTarget, EntityPageSummary, EpisodeAiring, EpisodeTrackingSettings,
+    BULK_CAPACITY_CHECK_INTERVAL, BudgetedPage, BulkRefreshSettings, CatalogueDataPort,
+    CountBulkCapacityInput, CountedRuns, DEFAULT_ANIDB_DAILY_BUDGET,
+    DEFAULT_CAPPED_PROVIDER_ACTIVITY_SLOTS, DEFAULT_MAX_PENDING_BULK_REFRESHES,
+    DEFAULT_ON_DEMAND_REFRESH_AGE_YEARS, DEFAULT_SWEEP_PAGE_SIZE, DueCursor, DueEntitiesRequest,
+    DueEntity, EPISODE_TRACKING_TASK_QUEUE, EntityFetchTarget, EntityPageSummary, EpisodeAiring,
+    EpisodeTrackingSettings, FetchBudgetedPagesInput, FetchBudgetedPagesWorkflow,
     FetchRequestedUpdate, MAX_ABORTED_RETRIES_PER_ATTEMPT, MAX_PAGE_RETRY_BACKOFF_HOURS,
     MergeAttemptOutcome, MergeEntityOutput, PAGE_FETCH_PROVIDERS, PageFetchResult, PortError,
     ProviderActivities, RecordRefreshInput, RefreshAnimeOutcome, RefreshAnimeWorkflow,
@@ -37,13 +41,14 @@ use temporal_workflows::{
     StartEntityWorkflowsInput, SweepCatalogueInput, SweepCatalogueOutcome, SweepCatalogueWorkflow,
     TrackEpisodeInput, TrackEpisodeWorkflow, UPDATE_SERVICE_TASK_QUEUE, UpcomingEpisode,
     UpdateServiceActivities, UpdateServicePorts, UpdateServiceWorkerConfig, WorkerQueueSpec,
-    WorkflowStarterPort, WriteSynopsisWorkflow, build_priority, build_refresh_anime_workflow_id,
-    build_refresh_character_workflow_id, build_refresh_entity_workflow_id,
-    build_refresh_episode_workflow_id, build_running_refreshes_query,
-    build_update_service_worker_options, build_worker_options, build_write_synopsis_workflow_id,
-    compute_page_backoff_seconds, compute_refresh_after, encode_workflow_input,
-    find_next_sweep_input, find_providers_without_page_fetcher, has_page_fetcher, is_page_due,
-    matches_fetch_request, merge_priority, resolve_provider_worker_policy, select_pages_to_refresh,
+    WorkflowStarterPort, WriteSynopsisWorkflow, build_budgeted_fetch_workflow_id, build_priority,
+    build_refresh_anime_workflow_id, build_refresh_character_workflow_id,
+    build_refresh_entity_workflow_id, build_refresh_episode_workflow_id,
+    build_running_refreshes_query, build_update_service_worker_options, build_worker_options,
+    build_write_synopsis_workflow_id, compute_page_backoff_seconds, compute_refresh_after,
+    encode_workflow_input, find_next_sweep_input, find_providers_without_page_fetcher,
+    has_page_fetcher, is_page_due, matches_fetch_request, merge_priority,
+    resolve_provider_worker_policy, select_pages_to_refresh,
 };
 use temporalio_client::tonic::Request;
 use temporalio_client::{
@@ -76,35 +81,6 @@ const SECONDS_PER_DAY_U64: u64 = 86_400;
 
 const SEVEN_DAYS_SECONDS: u64 = 7 * SECONDS_PER_DAY_U64;
 
-struct EnabledTracingSubscriber;
-
-impl tracing::Subscriber for EnabledTracingSubscriber {
-    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
-        true
-    }
-
-    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-
-    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
-
-    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
-
-    fn event(&self, _event: &tracing::Event<'_>) {}
-
-    fn enter(&self, _span: &tracing::span::Id) {}
-
-    fn exit(&self, _span: &tracing::span::Id) {}
-}
-
-fn ensure_tracing_enabled() {
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
-        let _ = tracing::subscriber::set_global_default(EnabledTracingSubscriber);
-    });
-}
-
 #[derive(Default)]
 struct FakeState {
     pages: RefreshState,
@@ -113,6 +89,7 @@ struct FakeState {
     aborted_remaining: usize,
     merge_fail_non_retryable: bool,
     synopsis_start_fail: bool,
+    page_request_fail: bool,
     record_refresh_fail: bool,
     record_page_failure_fail: bool,
     has_changed_synopses: bool,
@@ -412,6 +389,15 @@ impl CatalogueDataPort for FakePorts {
         })
     }
 
+    fn list_due_pages(
+        &self,
+        _provider: Provider,
+        _refresh_after: Duration,
+        _limit: u32,
+    ) -> BoxFuture<'_, Result<Vec<BudgetedPage>, PortError>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+
     fn list_upcoming_episodes(
         &self,
         _window_days: u16,
@@ -451,7 +437,8 @@ impl WorkflowStarterPort for FakePorts {
                         guard.synopsis_start_fail,
                     )
                 } else {
-                    (Duration::ZERO, None, false)
+                    let is_refused = guard.page_request_fail && !input.page_requests.is_empty();
+                    (Duration::ZERO, None, is_refused)
                 }
             };
             if let Some(notify) = entered {
@@ -461,7 +448,7 @@ impl WorkflowStarterPort for FakePorts {
                 tokio::time::sleep(delay).await;
             }
             if should_fail {
-                return Err(PortError::non_retryable("synopsis workflow start failed"));
+                return Err(PortError::non_retryable("workflow start failed"));
             }
             Ok(count)
         })
@@ -842,7 +829,7 @@ fn provider_worker_policies_wire_fallback_rps_and_activity_slot_caps() {
     }
     let doubled_anidb_policy = resolve_provider_worker_policy(
         Provider::AniDb,
-        NonZeroU32::new(300).expect("non-zero budget"),
+        NonZeroU32::new(400).expect("non-zero budget"),
     );
     let default_anidb_policy =
         resolve_provider_worker_policy(Provider::AniDb, DEFAULT_ANIDB_DAILY_BUDGET);
@@ -896,8 +883,8 @@ fn provider_worker_policies_pin_exact_rps_and_concurrency_caps() {
     let expected_policies = [
         (
             Provider::AniDb,
-            150.0 / 86_400.0,
-            "AniDB daily budget: 150 requests/day",
+            200.0 / 86_400.0,
+            "AniDB daily budget: 200 requests/day",
             NonZeroUsize::new(1),
         ),
         (
@@ -1579,6 +1566,13 @@ async fn noop_ports_reject_all_operations() {
         ports
             .catalogue()
             .list_requested_merges(EntityType::Anime, 1)
+            .await
+            .is_err()
+    );
+    assert!(
+        ports
+            .catalogue()
+            .list_due_pages(Provider::AniDb, Duration::ZERO, 1)
             .await
             .is_err()
     );
@@ -4804,10 +4798,14 @@ fn start_entity_workflows_input_target_count_sums_every_dispatch_kind() {
             episode_number: 1,
             expected_air_at: SystemTime::UNIX_EPOCH,
         }],
+        page_requests: vec![BudgetedPage {
+            page_key: PageKey::new(Provider::AniDb, EntityType::Anime, "1").expect("valid key"),
+            anime_id: Uuid::now_v7(),
+        }],
         synopsis_anime_id: Some(Uuid::now_v7()),
         ..StartEntityWorkflowsInput::default()
     };
-    assert_eq!(input.target_count(), 6);
+    assert_eq!(input.target_count(), 7);
     assert_eq!(StartEntityWorkflowsInput::default().target_count(), 0);
 }
 
@@ -5248,6 +5246,7 @@ where
         for queue_spec in [
             WorkerQueueSpec::UpdateService,
             WorkerQueueSpec::EpisodeTracking,
+            WorkerQueueSpec::Provider(Provider::AniDb),
         ] {
             workers.push(Worker::new(
                 &runtime,
@@ -5333,6 +5332,53 @@ async fn sweep_catalogue_workflow_deploy_during_sweep_continues_on_new_build() -
             .await?;
         let last_build = read_last_build::<SweepCatalogueWorkflow>(&client, workflow_id).await?;
         ensure!(last_build.as_deref() == Some(SECOND_BUILD));
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test]
+async fn fetch_budgeted_pages_workflow_deploy_during_fetch_continues_on_new_build()
+-> anyhow::Result<()> {
+    let fake = FakePorts::default();
+    let fetch_started = Arc::new(Notify::new());
+    let fetch_release = Arc::new(Notify::new());
+    {
+        let mut guard = fake.state.lock().expect("lock");
+        guard
+            .page_started
+            .insert(Provider::AniDb, fetch_started.clone());
+        guard
+            .page_release
+            .insert(Provider::AniDb, fetch_release.clone());
+    }
+
+    run_with_two_builds(&fake, |client| async move {
+        let workflow_id = build_budgeted_fetch_workflow_id(Provider::AniDb);
+        let input = FetchBudgetedPagesInput {
+            requested_pages: vec![BudgetedPage {
+                page_key: PageKey::new(Provider::AniDb, EntityType::Anime, "23")?,
+                anime_id: Uuid::now_v7(),
+            }],
+            ..FetchBudgetedPagesInput::new(Provider::AniDb)
+        };
+        client
+            .start_workflow(
+                FetchBudgetedPagesWorkflow::run,
+                input,
+                WorkflowStartOptions::new(UPDATE_SERVICE_TASK_QUEUE, workflow_id.clone()).build(),
+            )
+            .await?;
+        fetch_started.notified().await;
+        set_current_build(&client, SECOND_BUILD).await?;
+        fetch_release.notify_one();
+        while read_last_build::<FetchBudgetedPagesWorkflow>(&client, &workflow_id)
+            .await?
+            .as_deref()
+            != Some(SECOND_BUILD)
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         Ok(())
     })
     .await
@@ -5629,6 +5675,12 @@ async fn refresh_anime_workflow_skips_budgeted_pages_and_records_full_interval()
     let state = fake.state.lock().expect("lock");
     ensure!(
         state
+            .started_batches
+            .iter()
+            .all(|batch| batch.page_requests.is_empty())
+    );
+    ensure!(
+        state
             .fetch_calls
             .iter()
             .map(|(page_key, _)| page_key.provider())
@@ -5644,6 +5696,65 @@ async fn refresh_anime_workflow_skips_budgeted_pages_and_records_full_interval()
                 SEVEN_DAYS_SECONDS
             )]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn refresh_anime_workflow_user_trigger_requests_due_budgeted_pages_even_when_refused()
+-> anyhow::Result<()> {
+    for is_request_refused in [false, true] {
+        let fake = FakePorts::default();
+        {
+            let mut guard = fake.state.lock().expect("lock");
+            guard.page_request_fail = is_request_refused;
+            guard.pages = RefreshState {
+                pages: vec![
+                    build_anime_page(Provider::Mal, "1", None),
+                    build_anime_page(Provider::AniDb, "2", None),
+                ],
+                merge_version: Some(1),
+                version: 1,
+                is_merge_requested: false,
+            };
+        }
+        let anime_id = Uuid::now_v7();
+        let outcome = run_with_workers(
+            "test-user-budgeted-anime",
+            fake.clone(),
+            fast_refresh_settings(1),
+            &[Provider::Mal, Provider::AniDb],
+            None,
+            |client| async move {
+                run_refresh_and_wait(
+                    &client,
+                    RefreshAnimeWorkflow::run,
+                    EntityType::Anime,
+                    &RefreshEntityInput {
+                        entity_id: anime_id,
+                        trigger: RefreshTrigger::User,
+                        ..RefreshEntityInput::default()
+                    },
+                )
+                .await
+            },
+        )
+        .await?;
+        ensure!(outcome.final_outcome == Some(RefreshOutcome::Succeeded));
+        ensure!(outcome.pages_refreshed == 1 && outcome.merges_run == 1);
+        let state = fake.state.lock().expect("lock");
+        let page_requests: Vec<_> = state
+            .started_batches
+            .iter()
+            .flat_map(|batch| batch.page_requests.clone())
+            .collect();
+        ensure!(
+            page_requests
+                == vec![BudgetedPage {
+                    page_key: PageKey::new(Provider::AniDb, EntityType::Anime, "2")?,
+                    anime_id,
+                }]
+        );
+    }
     Ok(())
 }
 
@@ -5673,7 +5784,7 @@ async fn refresh_character_workflow_skips_budgeted_character_pages() -> anyhow::
                 EntityType::Character,
                 &RefreshEntityInput {
                     entity_id: character_id,
-                    trigger: RefreshTrigger::Sweep,
+                    trigger: RefreshTrigger::User,
                     ..RefreshEntityInput::default()
                 },
             )
@@ -5683,6 +5794,7 @@ async fn refresh_character_workflow_skips_budgeted_character_pages() -> anyhow::
     .await?;
     ensure!(outcome.final_outcome == Some(RefreshOutcome::Succeeded));
     let state = fake.state.lock().expect("lock");
+    ensure!(state.started_batches.is_empty());
     ensure!(state.fetch_calls.len() == 1);
     ensure!(state.fetch_calls[0].0.provider() == Provider::Mal);
     ensure!(state.recorded_outcomes[0].3 == SEVEN_DAYS_SECONDS);
