@@ -1737,10 +1737,12 @@ mod tests {
             "{own_page_status:?}"
         );
 
-        service
-            .save_anime(Request::new(save_request))
+        let saved_version = service
+            .save_anime(Request::new(save_request.clone()))
             .await
-            .expect("a mistyped related link does not stop the save");
+            .expect("a mistyped related link does not stop the save")
+            .into_inner()
+            .version;
         let stored_addresses: Vec<String> = sqlx::query_scalar(
             "SELECT to_page_address FROM anime_related_anime WHERE from_anime_id = $1",
         )
@@ -1749,6 +1751,18 @@ mod tests {
         .await
         .expect("read the stored relations");
         assert_eq!(stored_addresses, ["free-the-final-stroke"]);
+        let mut corrected_request = save_request;
+        corrected_request.expected_version = saved_version;
+        corrected_request.relation_claims.remove(0);
+        let corrected_outcome = service
+            .save_anime(Request::new(corrected_request))
+            .await
+            .expect("save the work without the mistyped link")
+            .into_inner();
+        assert!(
+            !corrected_outcome.has_changed,
+            "a link the save leaves out is not part of the record hash"
+        );
         let has_mistyped_page: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM provider_page WHERE strpos(address, '%') > 0)",
         )

@@ -67,12 +67,12 @@ def test_anim_schedule_names_empty_name_becomes_none(field: str) -> None:
 def test_anim_schedule_anime_relation_slugs_lose_spaces_and_slashes() -> None:
     anime = _anime(
         relations={
-            "sequels": [" spookiz-2", " "],
+            "sequels": [" spookiz-2", " ", "/", "/ dandadan"],
             "prequels": ["/xing-qia-meng-shao-nu-2", "kidou-senshi-gundam-0083-"],
         }
     )
 
     assert anime.relations == {
-        "sequels": ["spookiz-2"],
+        "sequels": ["spookiz-2", "dandadan"],
         "prequels": ["xing-qia-meng-shao-nu-2", "kidou-senshi-gundam-0083-"],
     }
