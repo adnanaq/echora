@@ -473,8 +473,9 @@ async fn save_anime_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     input: &SaveAnimeInput,
 ) -> Result<SaveAnimeOutcome, Error> {
-    // Every path takes page locks, then shared rows, then entity rows, so two writers
-    // always lock in the same order; see lock_relation_target_pages.
+    // Every path takes the locks of the work pages it names, then shared rows, then entity rows,
+    // so two writers always lock in the same order; see lock_relation_target_pages. The manga and
+    // episode pages are locked after the work's row, each before its own rows are written.
     crate::anime_relations::lock_relation_target_pages(tx, &input.relations_and_graph.relations)
         .await?;
     record_page_sources(tx, EntityType::Anime, input.anime_id, &input.page_sources).await?;

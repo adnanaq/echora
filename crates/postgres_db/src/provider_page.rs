@@ -220,6 +220,10 @@ pub(crate) fn collect_named_page_details<'a, K: Ord>(
 /// holds is skipped, since that save is the page's holder or another save filling the same URL.
 /// The save therefore never waits on a stored page row another save holds.
 ///
+/// A skipped URL can stay missing for a while. When a page moves to another episode while the
+/// first episode is being saved, that save holds the row and then fails its version check, so
+/// neither save stores the URL. The move requests a merge of the page's new episode, which does.
+///
 /// # Errors
 ///
 /// Returns a database error when the insert or the update fails.

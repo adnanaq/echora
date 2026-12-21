@@ -12,12 +12,12 @@ use std::sync::Arc;
 use chrono::{Duration, Utc};
 use echora_domain::{EntityType, PageKey, Provider};
 use postgres_db::{
-    AnimeRelationInput, AnimeRelationsAndGraphInput, CharacterAppearanceInput,
-    CharacterMangaographyInput, EpisodeCharacterInput, EpisodeReference, FetchOutcome,
-    PageObservation, PageResponse, PageSource, SaveAnimeInput, SourceMaterialXrefInput,
-    record_page_observation, save_anime, save_character, save_episode,
+    AnimeRelationInput, AnimeRelationsAndGraphInput, AnimeSourceMaterialInput,
+    CharacterAppearanceInput, CharacterMangaographyInput, EpisodeCharacterInput, EpisodeReference,
+    FetchOutcome, PageObservation, PageResponse, PageSource, SaveAnimeInput,
+    SourceMaterialXrefInput, record_page_observation, save_anime, save_character, save_episode,
 };
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 use tokio::sync::Barrier;
 use tokio::task::JoinSet;
 use tracing_test::traced_test;
@@ -1132,4 +1132,80 @@ async fn save_character_waits_for_manga_page_lock_holding_no_manga_row(pool: PgP
         manga_titles,
         [Some("Manga 1".to_owned()), Some("Manga 2".to_owned())]
     );
+}
+
+/// Holds the lock of MAL manga page 1 as a character's save does, until the transaction ends.
+async fn hold_manga_page_lock_shared(pool: &PgPool) -> Transaction<'static, Postgres> {
+    let mut character_tx = pool.begin().await.expect("begin character transaction");
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock_shared(
+             hashtextextended('source_material_xref:mal:1', 0)
+         )",
+    )
+    .execute(&mut *character_tx)
+    .await
+    .expect("lock the manga page as a character's save does");
+    character_tx
+}
+
+fn build_manga_xref() -> SourceMaterialXrefInput {
+    SourceMaterialXrefInput {
+        provider: "mal".to_owned(),
+        external_id: "1".to_owned(),
+        url: "https://myanimelist.net/manga/1".to_owned(),
+        title: Some("Monster".to_owned()),
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_waits_for_manga_page_locked_by_other_save(pool: PgPool) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    let mut anime_save = build_anime_save(anime_id, 1, "v1", Vec::new());
+    anime_save.relations_and_graph.source_materials = vec![AnimeSourceMaterialInput {
+        relation_type: "ADAPTATION".to_owned(),
+        title: "Monster".to_owned(),
+        title_english: None,
+        title_japanese: None,
+        source_material_type: "MANGA".to_owned(),
+        status: None,
+        score: None,
+        chapters: None,
+        volumes: None,
+        images: Vec::new(),
+        xrefs: vec![build_manga_xref()],
+    }];
+    let character_tx = hold_manga_page_lock_shared(&pool).await;
+
+    let save_pool = pool.clone();
+    let running_save = tokio::spawn(async move { save_anime(&save_pool, &anime_save).await });
+    wait_until_save_awaits_page_lock(&pool).await;
+    character_tx.commit().await.expect("release the manga page");
+
+    running_save
+        .await
+        .expect("join the save")
+        .expect("save work after the page is released");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_character_does_not_wait_for_other_character_naming_same_manga_page(pool: PgPool) {
+    let character_id = insert_unmerged_character(&pool, "Johan").await;
+    let mut character_save = build_character_save(character_id, "Johan");
+    character_save.mangaography = vec![CharacterMangaographyInput {
+        role: "MAIN".to_owned(),
+        xrefs: vec![build_manga_xref()],
+    }];
+    let other_character_tx = hold_manga_page_lock_shared(&pool).await;
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        save_character(&pool, &character_save),
+    )
+    .await
+    .expect("characters naming one manga page do not wait for each other")
+    .expect("save character");
+    other_character_tx
+        .commit()
+        .await
+        .expect("release the manga page");
 }

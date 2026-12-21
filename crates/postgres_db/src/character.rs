@@ -356,7 +356,8 @@ async fn record_character_save_pages(
 ///
 /// It takes the locks in the order every save does: a shared lock on each work page it
 /// names, so it waits for a link of the page but not for other saves, then the shared
-/// `trait` rows, then the character's own row.
+/// `trait` rows, then a shared lock on each manga page it names, so it waits for a work's save
+/// of the page but not for other characters, then the character's own row.
 ///
 /// # Examples
 ///
