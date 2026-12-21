@@ -76,6 +76,8 @@ def test_canonical_platform_names_site_after_its_domain(
         ("https://tubitv.com/series/x", "tubi"),
         ("https://x.com/OnePieceAnime", "twitter"),
         ("https://youtu.be/abc123", "youtube"),
+        ("https://amzn.to/3xyz", "amazon"),
+        ("https://apple.co/3abc", "apple"),
     ],
 )
 def test_canonical_platform_site_with_different_name_uses_listed_name(
@@ -109,13 +111,11 @@ def test_canonical_platform_wikipedia_keeps_language(url: str, expected: str) ->
 @pytest.mark.parametrize(
     "url",
     [
-        "https://amzn.to/3xyz",
-        "https://apple.co/3abc",
         "https://192.168.0.1/",
         "not a link",
     ],
 )
-def test_canonical_platform_shortener_or_address_on_no_domain_returns_unknown(
+def test_canonical_platform_address_on_no_domain_returns_unknown(
     url: str,
 ) -> None:
     assert canonical_platform(url) == "unknown"
