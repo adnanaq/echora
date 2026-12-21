@@ -61,7 +61,7 @@ Whenever you add or modify compile-time checked SQLx queries:
    ```bash
    SQLX_OFFLINE=true cargo clippy --workspace --all-targets -- -D warnings
    ```
-3. If lookup enums, table columns, or stored field names changed, run the cross-language schema check from repo root:
+3. If lookup enums, table columns, stored field names, or the provider order changed, run the cross-language schema check from repo root:
    ```bash
    ./pants run scripts/check_postgres_schema.py
    ```

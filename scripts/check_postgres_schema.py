@@ -1,10 +1,12 @@
-"""Check that the PostgreSQL migrations match the canonical model in ``anime.py``.
+"""Check that the PostgreSQL schema and Rust code match the Python model and rules.
 
-Two checks run over the same migration files:
+Two checks run over the migration files, and one over the source files:
 
 - Lookup values: each lookup table holds exactly the values of its enum.
 - Stored field names: every stored field of ``Anime``, ``Episode`` and ``Character`` has the table or
   column the naming rule in ``docs/architecture/Database Schema.md`` gives it.
+- Provider order: the PostgreSQL Service ranks the providers of related anime in the order the
+  Enrichment Service ranks them for every other merged field.
 
 The naming rule:
 
@@ -21,6 +23,7 @@ in ``FIELD_EXCEPTIONS`` with the reason. An exception naming a field that no lon
 fails the check too, so the list stays current.
 """
 
+import ast
 import re
 import sys
 import types
@@ -47,6 +50,21 @@ from pydantic import BaseModel
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MIGRATIONS_DIR = REPO_ROOT / "crates" / "postgres_db" / "migrations"
+PYTHON_PROVIDER_PRIORITY_PATH = (
+    REPO_ROOT
+    / "libs"
+    / "enrichment"
+    / "src"
+    / "enrichment"
+    / "pipeline"
+    / "relationship_merger.py"
+)
+RUST_PROVIDER_PRIORITY_PATH = (
+    REPO_ROOT / "crates" / "postgres_db" / "src" / "anime_relation_type.rs"
+)
+RUST_PROVIDER_NAMES_PATH = (
+    REPO_ROOT / "crates" / "echora_domain" / "src" / "provider.rs"
+)
 
 ENUM_TABLE_MAP: dict[str, type[StrEnum]] = {
     "anime_type": AnimeType,
@@ -499,15 +517,97 @@ def find_naming_problems(migrations_dir: Path) -> list[str]:
     return field_check.missing_fields + stale_exceptions
 
 
-def main() -> int:
-    """Run both checks against the repository's migrations and report every problem.
+def read_python_provider_priority(module_path: Path) -> list[str]:
+    """Read ``PROVIDER_PRIORITY`` from a Python module without importing it.
+
+    Parsing keeps the check free of the Enrichment Service's dependencies.
+
+    Args:
+        module_path: Python file assigning ``PROVIDER_PRIORITY`` a literal tuple or list.
 
     Returns:
-        Zero when the lookup tables and stored field names match the model; one otherwise.
+        The provider names in priority order, or an empty list when none is assigned.
+    """
+    for node in ast.parse(module_path.read_text(encoding="utf-8")).body:
+        if isinstance(node, ast.AnnAssign):
+            targets, value = [node.target], node.value
+        elif isinstance(node, ast.Assign):
+            targets, value = node.targets, node.value
+        else:
+            continue
+        names_provider_priority = any(
+            isinstance(target, ast.Name) and target.id == "PROVIDER_PRIORITY"
+            for target in targets
+        )
+        if names_provider_priority and value is not None:
+            return list(ast.literal_eval(value))
+    return []
+
+
+def read_rust_provider_priority(priority_path: Path, names_path: Path) -> list[str]:
+    """Read ``RELATION_PROVIDER_PRIORITY`` from Rust source as provider lookup names.
+
+    Args:
+        priority_path: Rust file declaring ``RELATION_PROVIDER_PRIORITY`` as ``Provider::`` variants.
+        names_path: Rust file mapping each ``Provider`` variant to its lookup name in ``as_str``.
+
+    Returns:
+        The provider lookup names in priority order, or an empty list when none is declared.
+    """
+    declaration = re.search(
+        r"RELATION_PROVIDER_PRIORITY\s*:[^=]*=\s*\[(?P<variants>[^\]]*)\]",
+        priority_path.read_text(encoding="utf-8"),
+    )
+    if declaration is None:
+        return []
+    lookup_names = dict(
+        re.findall(
+            r'Self::(\w+)\s*=>\s*"(\w+)"', names_path.read_text(encoding="utf-8")
+        )
+    )
+    return [
+        lookup_names.get(variant, variant)
+        for variant in re.findall(r"Provider::(\w+)", declaration["variants"])
+    ]
+
+
+def find_provider_priority_mismatch(
+    python_priority: list[str], rust_priority: list[str]
+) -> list[str]:
+    """Report the two provider orders when they differ or one cannot be read.
+
+    Args:
+        python_priority: The Enrichment Service's provider order.
+        rust_priority: The PostgreSQL Service's provider order for related anime.
+
+    Returns:
+        One problem naming both orders, or an empty list when they match.
+    """
+    if python_priority and python_priority == rust_priority:
+        return []
+    return [
+        "provider order differs: PROVIDER_PRIORITY in relationship_merger.py is "
+        f"{python_priority}, RELATION_PROVIDER_PRIORITY in anime_relation_type.rs is "
+        f"{rust_priority}"
+    ]
+
+
+def main() -> int:
+    """Run every check against the repository and report every problem.
+
+    Returns:
+        Zero when the lookup tables, stored field names and provider orders match; one otherwise.
     """
     values_by_table = extract_lookup_values(MIGRATIONS_DIR)
-    schema_problems = find_lookup_mismatches(values_by_table) + find_naming_problems(
-        MIGRATIONS_DIR
+    schema_problems = (
+        find_lookup_mismatches(values_by_table)
+        + find_naming_problems(MIGRATIONS_DIR)
+        + find_provider_priority_mismatch(
+            read_python_provider_priority(PYTHON_PROVIDER_PRIORITY_PATH),
+            read_rust_provider_priority(
+                RUST_PROVIDER_PRIORITY_PATH, RUST_PROVIDER_NAMES_PATH
+            ),
+        )
     )
     if schema_problems:
         for schema_problem in schema_problems:
@@ -515,6 +615,7 @@ def main() -> int:
         return 1
     print(f"All {len(ENUM_TABLE_MAP)} lookup tables match anime.py enums.")
     print("Every stored model field follows the naming rule.")
+    print("Related anime rank providers in the Enrichment Service's order.")
     return 0
 
 

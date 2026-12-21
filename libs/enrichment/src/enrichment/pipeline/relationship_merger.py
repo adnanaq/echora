@@ -10,8 +10,8 @@ real-world work appears exactly once, under exactly one relation key, carrying
 every source URL that mentioned it. Source material pages are not stored, so
 the title is often all two providers' entries share.
 
-Related anime are not merged here. Their linked pages belong to stored works, so
-the PostgreSQL Service groups each provider's links by the work holding the page.
+Related anime are not merged here. Each linked anime page belongs to a stored work,
+so the PostgreSQL Service groups each provider's links by the work holding the page.
 
 Resolution rules:
   * Identity      - exact source-URL match, else normalized title.
@@ -81,6 +81,8 @@ logger = logging.getLogger(__name__)
 #
 # Kitsu is placed last: it supplies no relationship data in any observed run, so
 # there is no evidence on which to rank it higher.
+# The PostgreSQL Service ranks related anime providers in this same order
+# (RELATION_PROVIDER_PRIORITY), and scripts/check_postgres_schema.py fails when they differ.
 PROVIDER_PRIORITY: tuple[str, ...] = (
     "mal",
     "anilist",
