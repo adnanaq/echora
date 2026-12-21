@@ -23,6 +23,7 @@ OFFICIAL_SITE = "official_site"
 
 # Sites whose domain is not the name used for them, by host or by domain.
 _PLATFORM_NAMES: dict[str, str] = {
+    "amzn.to": "amazon",
     "animenewsnetwork.com": "anime_news_network",
     "baike.baidu.com": "baidu_baike",
     "bgm.tv": "bangumi",
@@ -38,10 +39,6 @@ _PLATFORM_NAMES: dict[str, str] = {
     "x.com": "twitter",
     "youtu.be": "youtube",
 }
-
-# Link shorteners: the domain names no service, so a caller that knows one
-# from elsewhere, such as the provider's label, has to supply it.
-_SHORTENERS = frozenset({"amzn.to", "apple.co"})
 
 # Provider labels that mark a link as the work's own site.
 _OFFICIAL_LABELS = frozenset({"official site", "official website", "official"})
@@ -150,8 +147,7 @@ def canonical_platform(url: str) -> str:
         url: The link, with or without its scheme.
 
     Returns:
-        The platform name, or ``"unknown"`` for a url on no public domain or
-        on a link shortener.
+        The platform name, or ``"unknown"`` for a url on no public domain.
 
     Examples:
         >>> canonical_platform("https://www.imdb.com/title/tt0388629")
@@ -165,11 +161,11 @@ def canonical_platform(url: str) -> str:
         >>> canonical_platform("https://ja.wikipedia.org/wiki/x")
         'wikipedia_ja'
         >>> canonical_platform("https://amzn.to/3xyz")
-        'unknown'
+        'amazon'
     """
     parts = _DOMAIN_PARTS(url.strip())
     domain = parts.top_domain_under_public_suffix.lower()
-    if not domain or domain in _SHORTENERS:
+    if not domain:
         return "unknown"
     if domain == "wikipedia.org":
         return f"wikipedia_{parts.subdomain.lower().partition('.')[0]}"

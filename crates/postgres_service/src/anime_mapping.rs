@@ -11,7 +11,8 @@ use tonic::Status;
 use uuid::Uuid;
 
 use crate::anime_relations_mapping::{
-    build_page_source_from_url, build_relations_and_graph, parse_anime_target_from_url,
+    build_page_source_from_url, build_relations_and_graph, map_relation_claims,
+    parse_anime_target_from_url,
 };
 use crate::anime_schedule_and_stats_mapping::build_schedule_and_stats;
 use crate::episode_mapping::build_episode_references;
@@ -72,7 +73,8 @@ pub fn build_save_anime_input(
     let anime = anime.ok_or_else(|| Status::invalid_argument("anime must be provided"))?;
     let page_sources = parse_page_sources(page_sources)?;
 
-    let merged_record_hash = compute_save_record_hash(&anime, &relation_claims, &episodes);
+    let (relations, kept_claims) = map_relation_claims(anime_id, relation_claims)?;
+    let merged_record_hash = compute_save_record_hash(&anime, &kept_claims, &episodes);
     let mapped_episodes = build_episode_references(episodes)?;
 
     let Anime {
@@ -212,7 +214,7 @@ pub fn build_save_anime_input(
         )));
     }
     let relations_and_graph =
-        build_relations_and_graph(relation_claims, related_source_material, companies)?;
+        build_relations_and_graph(relations, related_source_material, companies)?;
 
     Ok(SaveAnimeInput {
         anime_id,
@@ -304,11 +306,12 @@ fn build_anime_details(
 /// Computes the change hash of a work save as a SHA-256 hex digest.
 ///
 /// The hash covers the canonical [`Anime`], its sorted [`RelationClaim`] list and its sorted
-/// episode list, so a save whose hash matches the stored one changes nothing. A claim's target
-/// page and an episode's pages count by their page keys alone: the save stores a listed page's
-/// URL and title only while the page has none, so a changed URL or title changes nothing
-/// stored. A claim also counts whether it gives a title at all, so the first title known for a
-/// page that no work holds is still stored. The AI-only fields are cleared, since the save
+/// episode list, so a save whose hash matches the stored one changes nothing. `relation_claims`
+/// holds only the claims the save stores, without those [`map_relation_claims`] left out. A
+/// claim's target page and an episode's pages count by their page keys alone: the save stores a
+/// listed page's URL and title only while the page has none, so a changed URL or title changes
+/// nothing stored. A claim also counts whether it gives a title at all, so the first title known
+/// for a page that no work holds is still stored. The AI-only fields are cleared, since the save
 /// never writes them.
 #[must_use]
 pub fn compute_save_record_hash(

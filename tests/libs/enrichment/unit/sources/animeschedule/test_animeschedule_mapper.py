@@ -143,6 +143,29 @@ def test_anime_from_animeschedule_own_page_listed_first_in_sources() -> None:
     ]
 
 
+def test_anime_from_animeschedule_mistyped_links_are_trimmed_or_left_out() -> None:
+    anime = _anime(
+        websites={
+            "official": " http://anime.monster-strike.com/news/news_072.html",
+            "streams": [
+                {"platform": "apple", "url": "page-stream-link"},
+                {"platform": "disney", "url": " https://www.disneyplus.com/series/x"},
+                {"platform": "crunchyroll", "url": "www.crunchyroll.com/x "},
+            ],
+        }
+    )
+
+    record = anime_from_animeschedule(anime)
+
+    assert [entry["source"] for entry in record["streaming_sources"]] == [
+        "https://www.disneyplus.com/series/x",
+        "https://www.crunchyroll.com/x",
+    ]
+    assert [link["source"] for link in record["external_sources"]] == [
+        "http://anime.monster-strike.com/news/news_072.html"
+    ]
+
+
 def test_map_animeschedule_anime_responses_valid_json_returns_canonical_anime() -> None:
     payload = {
         "id": "as-1",

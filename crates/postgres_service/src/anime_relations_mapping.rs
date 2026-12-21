@@ -11,7 +11,9 @@ use postgres_db::{
     CompanyXrefInput, PageSource, SourceMaterialXrefInput,
 };
 use tonic::Status;
+use tracing::Level;
 use url::Url;
+use uuid::Uuid;
 
 use crate::anime_mapping::map_source_material_type;
 use crate::service::shared_proto::v1::{
@@ -25,15 +27,14 @@ use postgres_db::LookupText as _;
 ///
 /// # Errors
 ///
-/// Returns `INVALID_ARGUMENT` for an unknown relation type, role, provider or entity type, a
-/// related page whose provider or address is not valid, or a related page URL that is not a URL.
+/// Returns `INVALID_ARGUMENT` for an unknown relation type, material type, status or role.
 pub(crate) fn build_relations_and_graph(
-    relation_claims: Vec<RelationClaim>,
+    relations: Vec<AnimeRelationInput>,
     related_source_material: BTreeMap<String, RelatedSourceMaterialList>,
     companies: Vec<CompanyEntry>,
 ) -> Result<AnimeRelationsAndGraphInput, Status> {
     Ok(AnimeRelationsAndGraphInput {
-        relations: map_relation_claims(relation_claims)?,
+        relations,
         source_materials: map_related_source_material(related_source_material)?,
         companies: map_companies(companies)?,
     })
@@ -42,50 +43,85 @@ pub(crate) fn build_relations_and_graph(
 /// Converts each provider's relation claims into relations, keeping the provider and its type.
 ///
 /// Each claim's target page carries the URL and title the provider gives, which the page keeps
-/// until a work holds it.
+/// until a work holds it. Providers mistype links to other works, so a claim whose target
+/// address is not valid is left out with a warning, and the rest of the work is still saved.
+///
+/// The claims the relations come from are returned too, since the record hash covers only what
+/// the save stores.
 ///
 /// # Errors
 ///
-/// Returns `INVALID_ARGUMENT` for an unknown provider, relation type or entity type, a target
-/// page that is missing or not valid, or a target URL that is not a URL.
-fn map_relation_claims(claims: Vec<RelationClaim>) -> Result<Vec<AnimeRelationInput>, Status> {
-    claims
-        .into_iter()
-        .map(
-            |RelationClaim {
-                 provider,
-                 relation_type,
-                 target_page,
-                 source,
-                 title,
-             }| {
-                let claiming_provider: Provider = provider.parse().map_err(map_key_error)?;
-                let relation_type_text = map_anime_relation_type(relation_type)?.to_owned();
-                let ProtoPageKey {
-                    provider: target_provider,
-                    entity_type,
-                    address,
-                } = target_page.ok_or_else(|| {
-                    Status::invalid_argument(format!(
-                        "relation_claim from {claiming_provider} requires target_page"
-                    ))
-                })?;
-                let parsed_target_provider: Provider =
-                    target_provider.parse().map_err(map_key_error)?;
-                let mapped_entity_type = map_entity_type(entity_type)?;
-                Ok(AnimeRelationInput {
-                    provider: claiming_provider,
-                    relation_type: relation_type_text,
-                    target_page_source: PageSource {
-                        page_key: PageKey::new(parsed_target_provider, mapped_entity_type, address)
-                            .map_err(map_key_error)?,
-                        source: parse_page_url(&source)?,
-                        title: parse_page_title(&title),
-                    },
-                })
-            },
-        )
-        .collect()
+/// Returns `INVALID_ARGUMENT` for an unknown provider, relation type or entity type, a missing
+/// target page, or a target URL that is not a URL.
+pub(crate) fn map_relation_claims(
+    anime_id: Uuid,
+    claims: Vec<RelationClaim>,
+) -> Result<(Vec<AnimeRelationInput>, Vec<RelationClaim>), Status> {
+    let mut relations = Vec::with_capacity(claims.len());
+    let mut kept_claims = Vec::with_capacity(claims.len());
+    for claim in claims {
+        if let Some(relation) = map_relation_claim(anime_id, &claim)? {
+            relations.push(relation);
+            kept_claims.push(claim);
+        }
+    }
+    Ok((relations, kept_claims))
+}
+
+/// Converts one relation claim, or gives `None` when its target address is not valid.
+///
+/// # Errors
+///
+/// Returns `INVALID_ARGUMENT` as [`map_relation_claims`] describes.
+fn map_relation_claim(
+    anime_id: Uuid,
+    claim: &RelationClaim,
+) -> Result<Option<AnimeRelationInput>, Status> {
+    let RelationClaim {
+        provider,
+        relation_type,
+        target_page,
+        source,
+        title,
+    } = claim;
+    let claiming_provider: Provider = provider.parse().map_err(map_key_error)?;
+    let relation_type_text = map_anime_relation_type(*relation_type)?.to_owned();
+    let ProtoPageKey {
+        provider: target_provider,
+        entity_type,
+        address,
+    } = target_page.as_ref().ok_or_else(|| {
+        Status::invalid_argument(format!(
+            "relation_claim from {claiming_provider} requires target_page"
+        ))
+    })?;
+    let parsed_target_provider: Provider = target_provider.parse().map_err(map_key_error)?;
+    let mapped_entity_type = map_entity_type(*entity_type)?;
+    let page_key = match PageKey::new(parsed_target_provider, mapped_entity_type, address.as_str())
+    {
+        Ok(page_key) => page_key,
+        Err(address_error) => {
+            tracing::event!(
+                name: "anime.relation_claim.skipped",
+                Level::WARN,
+                anime.id = %anime_id,
+                relation.provider = %claiming_provider,
+                relation.type = %relation_type_text,
+                error.message = %address_error,
+                "left out a {{relation.type}} link {{relation.provider}} gives for anime {{anime.id}}, since its target page is not valid: {{error.message}}",
+            );
+            return Ok(None);
+        }
+    };
+    Ok(Some(AnimeRelationInput {
+        provider: claiming_provider,
+        relation_type: relation_type_text,
+        target_page_source: PageSource {
+            page_key,
+            source: parse_page_url(source)?,
+            title: parse_page_title(title),
+        },
+    }))
 }
 
 /// Converts related source material into source material inputs with cross-references.
@@ -431,6 +467,8 @@ fn parse_provider_target_with_path_segments(
 mod tests {
     use super::*;
 
+    use tracing_test::traced_test;
+
     use crate::service::shared_proto::v1::{EntityType, SourceMaterialType};
 
     fn parse_test_url(url_text: &str) -> Url {
@@ -491,7 +529,9 @@ mod tests {
             roles: vec![CompanyRole::Studio as i32],
         }];
 
-        let mapped = build_relations_and_graph(claims, related_sources, companies)
+        let (relations, _) =
+            map_relation_claims(Uuid::nil(), claims).expect("valid relation claims map");
+        let mapped = build_relations_and_graph(relations, related_sources, companies)
             .expect("a valid relations payload maps");
         assert_eq!(
             mapped.relations,
@@ -800,7 +840,7 @@ mod tests {
     }
 
     #[test]
-    fn build_relations_and_graph_invalid_claim_returns_invalid_argument() {
+    fn map_relation_claims_invalid_claim_returns_invalid_argument() {
         let valid_claim = RelationClaim {
             provider: "mal".to_owned(),
             relation_type: AnimeRelationType::Sequel as i32,
@@ -819,23 +859,88 @@ mod tests {
                     .expect("valid target page")
                     .provider = "not_a_provider".to_owned();
             },
-            |claim| {
-                claim
-                    .target_page
-                    .as_mut()
-                    .expect("valid target page")
-                    .address = "not-numeric".to_owned();
-            },
             |claim| claim.source = "not a url".to_owned(),
         ];
         for break_rule in breaking_changes {
             let mut broken_claim = valid_claim.clone();
             break_rule(&mut broken_claim);
 
-            let status = build_relations_and_graph(vec![broken_claim], BTreeMap::new(), Vec::new())
+            let status = map_relation_claims(Uuid::nil(), vec![broken_claim])
                 .expect_err("an invalid claim must be refused");
 
             assert_eq!(status.code(), tonic::Code::InvalidArgument);
         }
+    }
+
+    fn build_sequel_claim(provider: &str, address: &str) -> RelationClaim {
+        RelationClaim {
+            provider: provider.to_owned(),
+            relation_type: AnimeRelationType::Sequel as i32,
+            target_page: Some(build_anime_page_key(provider, address)),
+            source: String::new(),
+            title: String::new(),
+        }
+    }
+
+    #[traced_test]
+    #[test]
+    fn map_relation_claims_invalid_target_address_is_left_out_with_warning() {
+        let anime_id = Uuid::from_u128(7);
+        let kept_claim = build_sequel_claim("mal", "2");
+
+        let (relations, kept_claims) = map_relation_claims(
+            anime_id,
+            vec![
+                build_sequel_claim("animeschedule", "chanto suenai kyuuketsuki-chan"),
+                kept_claim.clone(),
+                build_sequel_claim("mal", "not-numeric"),
+            ],
+        )
+        .expect("a mistyped link does not refuse the work");
+
+        let kept_pages: Vec<String> = relations
+            .iter()
+            .map(|relation| relation.target_page_source.page_key.to_string())
+            .collect();
+        assert_eq!(kept_pages, ["mal:anime:2"]);
+        assert_eq!(kept_claims, [kept_claim]);
+        logs_assert(|log_lines: &[&str]| {
+            for (provider, address) in [
+                ("animeschedule", "chanto suenai kyuuketsuki-chan"),
+                ("mal", "not-numeric"),
+            ] {
+                let expected_parts = [
+                    " WARN ".to_owned(),
+                    format!("anime.id={anime_id}"),
+                    format!("relation.provider={provider}"),
+                    "relation.type=SEQUEL".to_owned(),
+                    format!("got {address:?}"),
+                ];
+                if !log_lines
+                    .iter()
+                    .any(|log_line| expected_parts.iter().all(|part| log_line.contains(part)))
+                {
+                    return Err(format!(
+                        "no warning holds {expected_parts:?}: {log_lines:?}"
+                    ));
+                }
+            }
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn map_relation_claims_only_broken_links_give_no_relations() {
+        let mut malformed_url_claim = build_sequel_claim("animeschedule", "free%e2%80%93");
+        malformed_url_claim.source = "not a url".to_owned();
+
+        let (relations, kept_claims) = map_relation_claims(
+            Uuid::nil(),
+            vec![build_sequel_claim("kitsu", "a b"), malformed_url_claim],
+        )
+        .expect("broken links do not refuse the work, whatever their URL");
+
+        assert_eq!(relations, []);
+        assert_eq!(kept_claims, []);
     }
 }

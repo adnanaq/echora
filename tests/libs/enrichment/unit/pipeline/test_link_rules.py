@@ -1,5 +1,9 @@
 import pytest
-from enrichment.pipeline.link_rules import find_anime_id_page_key, merged_anime_id
+from enrichment.pipeline.link_rules import (
+    find_anime_id_page_key,
+    merge_streaming_sources,
+    merged_anime_id,
+)
 
 
 @pytest.mark.parametrize(
@@ -54,3 +58,30 @@ def test_merged_anime_id_ann_only_work_ignores_address_spelling() -> None:
 def test_merged_anime_id_no_source_raises() -> None:
     with pytest.raises(ValueError, match="Cannot derive an anime id"):
         merged_anime_id([])
+
+
+@pytest.mark.parametrize(
+    ("url", "platforms", "expected_platform"),
+    [
+        ("https://apple.co/3NjICIj", ("apple", "crunchyroll"), "apple"),
+        ("https://apple.co/3NjICIj", ("crunchyroll", "apple"), "apple"),
+        ("https://amzn.to/4sFhAu1", ("youtube",), "amazon"),
+        (
+            "https://www.crunchyroll.com/yu-gi-oh-gx",
+            ("hulu", "crunchyroll"),
+            "crunchyroll",
+        ),
+    ],
+)
+def test_merge_streaming_sources_mistaken_label_gives_platform_url_names(
+    url: str, platforms: tuple[str, ...], expected_platform: str
+) -> None:
+    record = {
+        "streaming_sources": [
+            {"platform": platform, "source": url} for platform in platforms
+        ]
+    }
+
+    assert merge_streaming_sources([("animeschedule", record)]) == [
+        {"platform": expected_platform, "source": url}
+    ]

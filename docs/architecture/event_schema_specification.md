@@ -1012,7 +1012,7 @@ message DecideApprovalResponse {  // ~~(ECHO-131)~~
 - **`Get*` answers `NOT_FOUND`** for an entity that is deleted or not merged yet, so consumers confirm deletes by reading back. Otherwise they return the entity with its version, which the vector service stores in the point. (ECHO-108)
 - **`ListEntityVersions`** pages through the visible entities of one kind with their versions, for the vector service's comparison job. (ECHO-108)
 - ~~**`StorePage` records a missing page instead of deleting it.** A fetch with `is_not_found` sets `missing_since` and counts the answer, and keeps the stored responses. Two answers a day apart create a `dead_page` review item, or, once the provider is trusted, set `is_dead`. Seed releases never remove pages. See [[Database Schema#4. Writes and Deletes|Database Schema]]. (ECHO-97)~~
-- **Addresses are checked.** An address that does not match its provider's pattern is refused with `INVALID_ARGUMENT`, before it reaches a URL.
+- **Addresses are checked.** An address that does not match its provider's pattern is refused with `INVALID_ARGUMENT`, before it reaches a URL. A relation claim in `SaveAnime` is the exception: providers mistype links to other works, so a claim with such an address is left out with a warning, and the rest of the work is saved.
   - `FetchPage` checks it. (ECHO-99)
   - ~~`StorePage` checks it. (ECHO-97)~~
 - ~~**`StorePage` refuses `is_dead`.** A fetch reports what the provider answered, never that a page is dead. Only an approved `dead_page` review, or two "not found" answers a day apart once the provider's review is turned off, marks a page dead, so `StorePage` returns `INVALID_ARGUMENT` for a page with `is_dead` set. (ECHO-103)~~

@@ -1700,6 +1700,79 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../postgres_db/migrations")]
+    async fn save_anime_invalid_address_skips_related_link_and_refuses_own_page(pool: PgPool) {
+        let service = build_service(pool.clone());
+        let anime_id = insert_unmerged_anime(&pool).await;
+        let build_schedule_page = |address: &str| ProtoPageKey {
+            provider: "animeschedule".to_owned(),
+            entity_type: ProtoEntityType::Anime as i32,
+            address: address.to_owned(),
+        };
+        let mut save_request = build_anime_save_request(anime_id, 1);
+        save_request.relation_claims = ["free%e2%80%93the-final-stroke", "free-the-final-stroke"]
+            .map(|address| shared_proto::v1::RelationClaim {
+                provider: "animeschedule".to_owned(),
+                relation_type: shared_proto::v1::AnimeRelationType::Sequel as i32,
+                target_page: Some(build_schedule_page(address)),
+                source: format!("https://animeschedule.net/anime/{address}"),
+                title: "Free! the Final Stroke".to_owned(),
+            })
+            .to_vec();
+        let mut own_page_request = save_request.clone();
+        own_page_request.page_sources = vec![ProtoPageSource {
+            page_key: Some(build_schedule_page("free%e2%80%93eternal-summer")),
+            source: String::new(),
+            title: String::new(),
+        }];
+
+        let own_page_status = service
+            .save_anime(Request::new(own_page_request))
+            .await
+            .expect_err("a work's own page must have a valid address");
+        assert_eq!(own_page_status.code(), tonic::Code::InvalidArgument);
+        assert!(
+            own_page_status
+                .message()
+                .contains("free%e2%80%93eternal-summer"),
+            "{own_page_status:?}"
+        );
+
+        let saved_version = service
+            .save_anime(Request::new(save_request.clone()))
+            .await
+            .expect("a mistyped related link does not stop the save")
+            .into_inner()
+            .version;
+        let stored_addresses: Vec<String> = sqlx::query_scalar(
+            "SELECT to_page_address FROM anime_related_anime WHERE from_anime_id = $1",
+        )
+        .bind(anime_id)
+        .fetch_all(&pool)
+        .await
+        .expect("read the stored relations");
+        assert_eq!(stored_addresses, ["free-the-final-stroke"]);
+        let mut corrected_request = save_request;
+        corrected_request.expected_version = saved_version;
+        corrected_request.relation_claims.remove(0);
+        let corrected_outcome = service
+            .save_anime(Request::new(corrected_request))
+            .await
+            .expect("save the work without the mistyped link")
+            .into_inner();
+        assert!(
+            !corrected_outcome.has_changed,
+            "a link the save leaves out is not part of the record hash"
+        );
+        let has_mistyped_page: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM provider_page WHERE strpos(address, '%') > 0)",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("look for a mistyped page");
+        assert!(!has_mistyped_page);
+    }
+
+    #[sqlx::test(migrations = "../postgres_db/migrations")]
     async fn load_episode_returns_pages_list_entries_and_corrections(pool: PgPool) {
         let service = build_service(pool.clone());
         let (anime_id, episode_id) = create_listed_episode(&service, &pool).await;

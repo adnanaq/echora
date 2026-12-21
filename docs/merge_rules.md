@@ -960,7 +960,7 @@ Providers key by completely different things, which is why the label cannot be t
 
 AniSearch's and MAL's keys are per-link titles, not platform names. Those titles carry real information — `Toei Animation` vs `One Piece` distinguishes the studio's page from the show's — which is what `ExternalLink.label` is for.
 
-The same reasoning applies to `streaming_sources`, where the host names the service. The exception is AnimeSchedule's affiliate shorteners (`amzn.to`, `apple.co`), whose host names nothing, so the provider's own label is folded instead.
+The same reasoning applies to `streaming_sources`, where the host names the service. That holds for AnimeSchedule's short links too (`amzn.to` is Amazon and `apple.co` is Apple), so a link listed under two platforms becomes one entry. The provider's own label is folded and used only when the URL is on no public domain.
 
 ### Routing must not depend on which provider spoke
 

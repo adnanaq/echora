@@ -124,9 +124,9 @@ def merge_streaming_sources(ranked: Ranked) -> list[dict[str, Any]]:
     and ``crunchyroll.com/one-piece`` by another. Platform name and URL are
     therefore both folded before comparison.
 
-    AnimeSchedule also publishes affiliate shorteners (``amzn.to``,
-    ``apple.co``) whose host names no service, which is why the provider's own
-    platform label is kept rather than deriving everything from the URL.
+    AnimeSchedule lists a few links under two platforms, such as an Apple TV
+    link under Crunchyroll as well. The URL names the platform, so these become
+    one entry whatever order they come in.
 
     Streaming links filed under ``external_sources`` are collected here too.
     AniDB files Crunchyroll, Amazon and Funimation there, at urls no other
@@ -163,9 +163,9 @@ def _streaming_platform(label: str | None, source: str) -> str:
 
     Providers label the same service ``Crunchyroll``, ``crunchyroll`` and
     ``Bilibili TV``, which makes the field useless for filtering. The url's
-    host settles it where it names the service; AnimeSchedule's affiliate
-    shorteners (``amzn.to``, ``apple.co``) do not, so their own label is
-    folded instead.
+    host settles it, so a mistaken label never names the platform. The label is
+    folded and used only for a url on no public domain, and for an official
+    site.
 
     Args:
         label: The provider's name for the service.

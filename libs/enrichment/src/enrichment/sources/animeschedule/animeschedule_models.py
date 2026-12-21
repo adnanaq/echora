@@ -7,15 +7,17 @@ mapping to the canonical Anime model lives in animeschedule_mapper.py.
 """
 
 import logging
+from string import whitespace
 from typing import Annotated, Any
 
 from enrichment.sources.base.field_types import (
     PlainText,
     StrippedText,
     strip_text_or_none,
+    strip_texts,
 )
 from enrichment.sources.base.utils import parse_month_name
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +69,28 @@ def _read_month_number(value: object) -> int | None:
 
 
 AnimeScheduleMonth = Annotated[int | None, BeforeValidator(_read_month_number)]
+
+
+def _clean_related_slugs(slugs: list[str]) -> list[str]:
+    """Strip whitespace and slashes around the slugs of related works.
+
+    AnimeSchedule sends a few slugs with a space or a slash in front, and a page address
+    built from one would name no page.
+
+    Args:
+        slugs: The slugs as AnimeSchedule sent them.
+
+    Returns:
+        The clean slugs, in their order, without the empty ones.
+
+    Examples:
+        >>> _clean_related_slugs([" dandadan", "/ dandadan-2", "/"])
+        ['dandadan', 'dandadan-2']
+    """
+    return strip_texts([slug.strip(f"/{whitespace}") for slug in slugs])
+
+
+RelatedSlugList = Annotated[list[str], AfterValidator(_clean_related_slugs)]
 
 
 class AnimeScheduleStats(BaseModel):
@@ -171,7 +195,7 @@ class AnimeScheduleAnime(BaseModel):
 
     # ── Relations: key → list of slugs ───────────────────────────────────
     # Keys: "sequels"|"prequels"|"parents"|"sideStories"|"spinoffs"|"alternatives"|"other"
-    relations: dict[str, list[str]] = Field(default_factory=dict)
+    relations: dict[str, RelatedSlugList] = Field(default_factory=dict)
 
     # ── Cross-source links ───────────────────────────────────────────────
     # String values are partial URLs (no scheme).

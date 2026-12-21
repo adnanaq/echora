@@ -62,3 +62,17 @@ def test_anim_schedule_season_empty_season_becomes_none() -> None:
 @pytest.mark.parametrize("field", ["native", "romaji", "english", "abbreviation"])
 def test_anim_schedule_names_empty_name_becomes_none(field: str) -> None:
     assert getattr(AnimeScheduleNames.model_validate({field: " "}), field) is None
+
+
+def test_anim_schedule_anime_relation_slugs_lose_spaces_and_slashes() -> None:
+    anime = _anime(
+        relations={
+            "sequels": [" spookiz-2", " ", "/", "/ dandadan"],
+            "prequels": ["/xing-qia-meng-shao-nu-2", "kidou-senshi-gundam-0083-"],
+        }
+    )
+
+    assert anime.relations == {
+        "sequels": ["spookiz-2", "dandadan"],
+        "prequels": ["xing-qia-meng-shao-nu-2", "kidou-senshi-gundam-0083-"],
+    }
