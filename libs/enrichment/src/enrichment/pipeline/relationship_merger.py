@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
-"""Consolidate per-source relationship data into the canonical grouped shape.
+"""Consolidate per-source related source material into the canonical grouped shape.
 
 Each provider helper already writes canonical, model-shaped payloads:
 
-    related_anime:           dict[AnimeRelationType,         list[RelatedAnime]]
     related_source_material: dict[SourceMaterialRelationType, list[RelatedSourceMaterial]]
 
 This module merges those N per-provider payloads into one, so that a single
 real-world work appears exactly once, under exactly one relation key, carrying
-every source URL that mentioned it.
+every source URL that mentioned it. Source material pages are not stored, so
+the title is often all two providers' entries share.
+
+Related anime are not merged here. Each linked anime page belongs to a stored work,
+so the PostgreSQL Service groups each provider's links by the work holding the page.
 
 Resolution rules:
   * Identity      - exact source-URL match, else normalized title.
@@ -26,7 +29,7 @@ Usage
 From an agent directory, reading the per-provider files (what stage 3 does)::
 
     merged = merge_agent_relationships(Path("temp/One_agent5"))
-    # {"related_anime": {...}, "related_source_material": {...}}
+    # {"related_source_material": {...}}
 
 Directly from ApiFetcher output, with no temp directory involved::
 
@@ -42,7 +45,7 @@ Directly from ApiFetcher output, with no temp directory involved::
 PROVIDER_PRIORITY uses the same service names as ``ApiFetcher._REGISTRY``, so no
 key translation is needed. The only unwrapping required is ``payload["anime"]``:
 ``fetch_all_data`` returns the normalised envelope
-``{"anime", "episodes", "characters", "extras"}``, and the relation fields live
+``{"anime", "episodes", "characters", "extras"}``, and the relation field lives
 on the ``anime`` record.
 """
 
@@ -57,9 +60,6 @@ from typing import Any
 
 import jellyfish
 from common.models.anime import (
-    AnimeRelationType,
-    AnimeType,
-    RelatedAnime,
     RelatedSourceMaterial,
     SourceMaterialRelationType,
     SourceMaterialType,
@@ -81,6 +81,8 @@ logger = logging.getLogger(__name__)
 #
 # Kitsu is placed last: it supplies no relationship data in any observed run, so
 # there is no evidence on which to rank it higher.
+# The PostgreSQL Service ranks related anime providers in this same order
+# (RELATION_PROVIDER_PRIORITY), and scripts/check_postgres_schema.py fails when they differ.
 PROVIDER_PRIORITY: tuple[str, ...] = (
     "mal",
     "anilist",
@@ -104,15 +106,9 @@ PROVIDER_FILES: dict[str, str] = {
     "kitsu": "kitsu_anime.jsonl",
 }
 
-# Relation types that name a link without saying how the works relate. A specific
-# relation from any provider beats them, but they still beat OTHER and UNKNOWN.
-_GENERAL_RELATIONS: frozenset[str] = frozenset({AnimeRelationType.SAME_FRANCHISE.value})
-
 # Values that carry no information and must never beat a concrete value.
 _SENTINELS: frozenset[str] = frozenset(
     {
-        AnimeType.UNKNOWN.value,
-        AnimeRelationType.OTHER.value,
         SourceMaterialType.UNKNOWN.value,
         SourceMaterialType.OTHER.value,
         "UNKNOWN",
@@ -527,31 +523,25 @@ def _pick(members: list[tuple[int, str, dict[str, Any]]], field: str) -> Any:
     return None
 
 
-def _pick_relation(
-    members: list[tuple[int, str, dict[str, Any]]], relation_enum: type[StrEnum]
-) -> str:
+def _pick_relation(members: list[tuple[int, str, dict[str, Any]]]) -> str:
     """Choose the relation group a merged work belongs to.
 
-    Relation types are ranked in three tiers, each searched in source priority order:
-
-    - a specific relation, such as ``SEQUEL`` or ``SIDE_STORY``;
-    - a general relation (``SAME_FRANCHISE``), which names a link without saying how;
-    - ``OTHER`` or ``UNKNOWN``, which carry no information.
-
+    A relation that carries information, such as ``ADAPTATION``, wins over
+    ``OTHER`` whatever the providers' order; within each, source priority decides.
     The winning key is normalised through the enum so a provider's casing never
     reaches the output; ``validate`` requires canonical keys.
 
     Args:
         members: Group members, pre-sorted by source priority.
-        relation_enum: Relation type enum for this field.
 
     Returns:
         The winning relation key.
     """
-    relations = [relation_enum(relation).value for _, relation, _ in members]
-    specific = [r for r in relations if is_signal(r) and r not in _GENERAL_RELATIONS]
-    general = [r for r in relations if r in _GENERAL_RELATIONS]
-    return (specific or general or relations)[0]
+    relations = [
+        SourceMaterialRelationType(relation).value for _, relation, _ in members
+    ]
+    specific = [relation for relation in relations if is_signal(relation)]
+    return (specific or relations)[0]
 
 
 def _union(members: list[tuple[int, str, dict[str, Any]]], field: str) -> list[str]:
@@ -572,18 +562,15 @@ def _union(members: list[tuple[int, str, dict[str, Any]]], field: str) -> list[s
     return list(seen)
 
 
-def merge_relation_field(
+def merge_related_source_material(
     per_provider: dict[str, dict[str, list[dict[str, Any]]]],
-    *,
-    is_source_material: bool,
     resolver: WorkIdentityResolver | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Merge one relation field across providers into the grouped canonical shape.
+    """Merge related source material across providers into the grouped canonical shape.
 
     Args:
         per_provider: Mapping of provider name to that provider's grouped payload.
-        is_source_material: When ``True`` resolve ``chapters``/``volumes``
-            instead of ``year``/``episode_count``.
+        resolver: Optional identity resolver; by default titles decide identity.
 
     Returns:
         Relation key to merged entries, each entry denoting one distinct work.
@@ -601,26 +588,14 @@ def merge_relation_field(
                     groups.add(keys, rank, relation, entry)
 
     # "score" is left unset: it is a join away from the related entity itself.
-    scalars = ("status",)
-    scalars += (
-        ("chapters", "volumes") if is_source_material else ("year", "episode_count")
-    )
-
-    unknown_type = (
-        SourceMaterialType.UNKNOWN.value
-        if is_source_material
-        else AnimeType.UNKNOWN.value
-    )
-    relation_enum: type[StrEnum] = (
-        SourceMaterialRelationType if is_source_material else AnimeRelationType
-    )
+    scalars = ("status", "chapters", "volumes")
 
     out: dict[str, list[dict[str, Any]]] = {}
     for members in _fuzzy_union(groups.groups(), resolver):
         members.sort(key=lambda m: m[0])
         title = _pick(members, "title")
         if not title:
-            # RelatedAnime.title is required, so a group no source titled cannot
+            # RelatedSourceMaterial.title is required, so a group no source titled cannot
             # be represented. Emitting it anyway ships a document the next
             # consumer rejects; dropping it keeps the output loadable.
             logger.warning(
@@ -632,7 +607,7 @@ def merge_relation_field(
             "title": title,
             # Type is required too, but it has a sentinel that means "unknown",
             # which is truthful here and keeps the entry.
-            "type": _pick(members, "type") or unknown_type,
+            "type": _pick(members, "type") or SourceMaterialType.UNKNOWN.value,
             "sources": _union(members, "sources"),
             "images": _union(members, "images"),
         }
@@ -640,7 +615,7 @@ def merge_relation_field(
             value = _pick(members, field)
             if value is not None:
                 merged[field] = value
-        out.setdefault(_pick_relation(members, relation_enum), []).append(merged)
+        out.setdefault(_pick_relation(members), []).append(merged)
 
     for entries in out.values():
         entries.sort(key=lambda e: (e.get("title") or "").lower())
@@ -681,14 +656,14 @@ def load_agent_providers(agent_dir: Path) -> dict[str, dict[str, Any]]:
 def merge_agent_relationships(
     agent_dir: Path, resolver: WorkIdentityResolver | None = None
 ) -> dict[str, Any]:
-    """Merge both relation fields for one agent directory.
+    """Merge related source material for one agent directory.
 
     Args:
         agent_dir: Directory holding the per-source ``*.jsonl`` files.
+        resolver: Optional identity resolver; by default titles decide identity.
 
     Returns:
-        Mapping with ``related_anime`` and ``related_source_material``, each
-        grouped by relation type.
+        Mapping with ``related_source_material``, grouped by relation type.
     """
     return merge_provider_records(load_agent_providers(agent_dir), resolver)
 
@@ -697,7 +672,7 @@ def merge_provider_records(
     records: dict[str, dict[str, Any]],
     resolver: WorkIdentityResolver | None = None,
 ) -> dict[str, Any]:
-    """Merge both relation fields from per-provider records already in memory.
+    """Merge related source material from per-provider records already in memory.
 
     Entry point for in-process callers such as the enrichment pipeline, which
     hold the provider payloads directly and need no temp directory. Keys are the
@@ -705,26 +680,17 @@ def merge_provider_records(
 
     Args:
         records: Mapping of provider name to that provider's canonical record.
+        resolver: Optional identity resolver; by default titles decide identity.
 
     Returns:
-        Mapping with ``related_anime`` and ``related_source_material``, each
-        grouped by relation type.
+        Mapping with ``related_source_material``, grouped by relation type.
     """
     return {
-        "related_anime": merge_relation_field(
-            {
-                provider: record.get("related_anime") or {}
-                for provider, record in records.items()
-            },
-            is_source_material=False,
-            resolver=resolver,
-        ),
-        "related_source_material": merge_relation_field(
+        "related_source_material": merge_related_source_material(
             {
                 provider: record.get("related_source_material") or {}
                 for provider, record in records.items()
             },
-            is_source_material=True,
             resolver=resolver,
         ),
     }
@@ -757,14 +723,6 @@ def validate(merged: dict[str, Any]) -> list[str]:
         validates against the models in ``common.models.anime``.
     """
     errors: list[str] = []
-    for relation, entries in merged["related_anime"].items():
-        if not _is_canonical(AnimeRelationType, relation):
-            errors.append(f"bad AnimeRelationType: {relation!r}")
-        for entry in entries:
-            try:
-                RelatedAnime(**entry)
-            except Exception as exc:
-                errors.append(f"{relation}/{entry.get('title')!r}: {exc}")
     for relation, entries in merged["related_source_material"].items():
         if not _is_canonical(SourceMaterialRelationType, relation):
             errors.append(f"bad SourceMaterialRelationType: {relation!r}")

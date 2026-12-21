@@ -204,12 +204,15 @@ pub fn build_save_anime_input(
         broadcast,
         hiatus,
     )?;
-    let relations_and_graph = build_relations_and_graph(
-        related_anime,
-        related_source_material,
-        companies,
-        relation_claims,
-    )?;
+    if !related_anime.is_empty() {
+        return Err(Status::invalid_argument(format!(
+            "anime.related_anime holds {} relation types, but it is built when the work is read; \
+             send each provider's related links as relation_claims",
+            related_anime.len()
+        )));
+    }
+    let relations_and_graph =
+        build_relations_and_graph(relation_claims, related_source_material, companies)?;
 
     Ok(SaveAnimeInput {
         anime_id,
@@ -301,10 +304,12 @@ fn build_anime_details(
 /// Computes the change hash of a work save as a SHA-256 hex digest.
 ///
 /// The hash covers the canonical [`Anime`], its sorted [`RelationClaim`] list and its sorted
-/// episode list, so a save whose hash matches the stored one changes nothing. An episode's
-/// pages count by their page keys alone: the save stores a listed page's URL and title only
-/// while the page has none, so a changed URL or title changes nothing stored. The AI-only
-/// fields are cleared, since the save never writes them.
+/// episode list, so a save whose hash matches the stored one changes nothing. A claim's target
+/// page and an episode's pages count by their page keys alone: the save stores a listed page's
+/// URL and title only while the page has none, so a changed URL or title changes nothing
+/// stored. A claim also counts whether it gives a title at all, so the first title known for a
+/// page that no work holds is still stored. The AI-only fields are cleared, since the save
+/// never writes them.
 #[must_use]
 pub fn compute_save_record_hash(
     anime: &Anime,
@@ -327,6 +332,12 @@ pub fn compute_save_record_hash(
     canonical_anime.tags.sort();
 
     let mut canonical_claims = relation_claims.to_vec();
+    for claim in &mut canonical_claims {
+        claim.source.clear();
+        if !claim.title.is_empty() {
+            "titled".clone_into(&mut claim.title);
+        }
+    }
     canonical_claims.sort_by(|left, right| {
         let left_target = left.target_page.as_ref().map(|page| {
             (
@@ -599,11 +610,12 @@ mod tests {
                     entity_type: EntityType::Anime as i32,
                     address: "2".to_owned(),
                 }),
+                ..RelationClaim::default()
             },
             RelationClaim {
                 provider: "anilist".to_owned(),
                 relation_type: 2,
-                target_page: None,
+                ..RelationClaim::default()
             },
         ];
         let mut reversed_claims = relation_claims.clone();
@@ -620,6 +632,32 @@ mod tests {
         assert_ne!(
             compute_save_record_hash(&first_anime, &[], &first_episodes),
             compute_save_record_hash(&second_anime, &[], &second_episodes)
+        );
+    }
+
+    #[test]
+    fn compute_save_record_hash_reworded_claim_title_or_url_keeps_hash() {
+        let anime = build_valid_anime();
+        let compute_claim_hash = |title: &str, source: &str| {
+            let claim = RelationClaim {
+                provider: "mal".to_owned(),
+                relation_type: 1,
+                title: title.to_owned(),
+                source: source.to_owned(),
+                ..RelationClaim::default()
+            };
+            compute_save_record_hash(&anime, &[claim], &[])
+        };
+        let titled_hash =
+            compute_claim_hash("One Piece Film: Red", "https://myanimelist.net/anime/2");
+        assert_eq!(
+            titled_hash,
+            compute_claim_hash("Film Red", "https://myanimelist.net/anime/2/Film_Red")
+        );
+        assert_ne!(
+            titled_hash,
+            compute_claim_hash("", "https://myanimelist.net/anime/2"),
+            "the first title known for a page must reach the save"
         );
     }
 

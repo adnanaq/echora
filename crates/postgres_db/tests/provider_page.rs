@@ -355,6 +355,7 @@ fn build_relation_to(
     title: Option<&str>,
 ) -> AnimeRelationInput {
     AnimeRelationInput {
+        provider: Provider::Mal,
         relation_type: relation_type.to_owned(),
         target_page_source: PageSource {
             page_key: PageKey::new(Provider::Mal, EntityType::Anime, address)

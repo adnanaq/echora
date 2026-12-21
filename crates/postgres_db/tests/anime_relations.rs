@@ -142,6 +142,7 @@ async fn save_anime_relation_to_stored_anime_resolves_then_clears_graph_edges(po
     .expect("link the sequel's page");
     let sequel_relation = AnimeRelationsAndGraphInput {
         relations: vec![AnimeRelationInput {
+            provider: Provider::Mal,
             relation_type: "SEQUEL".to_owned(),
             target_page_source: PageSource {
                 page_key: PageKey::new(Provider::Mal, EntityType::Anime, "2")
@@ -402,6 +403,7 @@ async fn link_anime_source_page_partial_source_links_respect_roles(pool: PgPool)
 
 fn build_relation_to(page_address: &str) -> AnimeRelationInput {
     AnimeRelationInput {
+        provider: Provider::Mal,
         relation_type: "SEQUEL".to_owned(),
         target_page_source: PageSource {
             page_key: PageKey::new(Provider::Mal, EntityType::Anime, page_address)
@@ -450,8 +452,8 @@ async fn link_anime_source_page_relating_anime_get_version_merge_request_and_eve
     .await
     .expect("the merged relating work saves");
     sqlx::query(
-        "INSERT INTO anime_related_anime (from_anime_id, relation_type, to_page_provider, to_page_address)
-         VALUES ($1, 'PREQUEL', 'mal', '700')",
+        "INSERT INTO anime_related_anime (from_anime_id, provider, relation_type, to_page_provider, to_page_address)
+         VALUES ($1, 'mal', 'PREQUEL', 'mal', '700')",
     )
     .bind(unmerged_relating_id)
     .execute(&pool)

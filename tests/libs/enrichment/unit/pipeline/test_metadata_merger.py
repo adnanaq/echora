@@ -633,7 +633,9 @@ def test_synonyms_fold_apostrophe_variants() -> None:
     assert merged["synonyms"] == ["All`arrembaggio!"]
 
 
-def test_relations_are_merged_in_the_same_pass() -> None:
+def test_merge_provider_records_source_material_merged_and_related_anime_left_out() -> (
+    None
+):
     merged = merge_provider_records(
         {
             "mal": _record(
@@ -645,11 +647,21 @@ def test_relations_are_merged_in_the_same_pass() -> None:
                             "sources": ["https://myanimelist.net/anime/50410"],
                         }
                     ]
-                }
+                },
+                related_source_material={
+                    "ADAPTATION": [
+                        {
+                            "title": "One Piece",
+                            "type": "MANGA",
+                            "sources": ["https://myanimelist.net/manga/13"],
+                        }
+                    ]
+                },
             )
         }
     )
-    assert merged["related_anime"]["SEQUEL"][0]["title"] == "One Piece Film: Red"
+    assert merged["related_source_material"]["ADAPTATION"][0]["title"] == "One Piece"
+    assert "related_anime" not in merged
 
 
 def test_streaming_link_filed_as_external_is_moved_not_dropped() -> None:

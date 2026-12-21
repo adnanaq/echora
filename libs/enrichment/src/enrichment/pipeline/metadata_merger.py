@@ -244,7 +244,7 @@ def merge_provider_records(
             deriving a URL-based ID from merged sources.
 
     Returns:
-        A canonical ``Anime``-shaped dict, relations included.
+        A canonical ``Anime``-shaped dict, related source material included.
     """
     ranked = _ranked(records)
     merged: dict[str, Any] = {}
@@ -361,6 +361,6 @@ def merge_agent_metadata(
             values in code.
 
     Returns:
-        A canonical ``Anime``-shaped dict, relations included.
+        A canonical ``Anime``-shaped dict, related source material included.
     """
     return merge_provider_records(load_agent_providers(agent_dir), offline_data, config)

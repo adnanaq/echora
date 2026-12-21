@@ -3,7 +3,10 @@
 from datetime import timedelta
 from typing import ClassVar
 
-from enrichment.sources.anisearch.anisearch_http import fetch_anisearch_page
+from enrichment.sources.anisearch.anisearch_http import (
+    RELATIONS_TABLE_PATH,
+    fetch_anisearch_page,
+)
 from enrichment.sources.base.exceptions import ServiceNetworkError
 from enrichment.sources.base.page_fetcher import (
     FetchedPage,
@@ -93,7 +96,7 @@ class AniSearchFetcher(PageFetcher):
         sub_responses = await self._fetch_sub_pages(
             main_page.url,
             (
-                ("relations", "/relations?show=overall"),
+                ("relations", RELATIONS_TABLE_PATH),
                 ("episodes", "/episodes"),
                 ("characters", "/characters"),
             ),

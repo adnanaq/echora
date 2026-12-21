@@ -4,3 +4,8 @@ files(
     name="sources",
     sources=["Cargo.toml", "src/**/*.rs"],
 )
+
+files(
+    name="provider",
+    sources=["src/provider.rs"],
+)

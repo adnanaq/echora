@@ -10,11 +10,17 @@ import check_postgres_schema  # noqa: E402
 from check_postgres_schema import (  # noqa: E402
     ENUM_TABLE_MAP,
     MIGRATIONS_DIR,
+    PYTHON_PROVIDER_PRIORITY_PATH,
+    RUST_PROVIDER_NAMES_PATH,
+    RUST_PROVIDER_PRIORITY_PATH,
     extract_lookup_values,
     find_lookup_mismatches,
     find_naming_problems,
+    find_provider_priority_mismatch,
     main,
     make_singular,
+    read_python_provider_priority,
+    read_rust_provider_priority,
     strip_sql_comments,
 )
 
@@ -202,11 +208,14 @@ def test_find_naming_problems_stale_exception_reported(
     ]
 
 
-def test_main_matching_schema_reports_both_checks(
+def test_main_matching_schema_reports_every_check(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     assert main() == 0
-    assert "follows the naming rule" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "lookup tables match anime.py enums" in output
+    assert "follows the naming rule" in output
+    assert "rank providers in the Enrichment Service's order" in output
 
 
 def test_main_stale_exception_prints_error_and_returns_one(
@@ -218,3 +227,51 @@ def test_main_stale_exception_prints_error_and_returns_one(
 
     assert main() == 1
     assert "ERROR: anime.removed_field" in capsys.readouterr().err
+
+
+def test_read_provider_priorities_repository_files_match() -> None:
+    python_priority = read_python_provider_priority(PYTHON_PROVIDER_PRIORITY_PATH)
+    rust_priority = read_rust_provider_priority(
+        RUST_PROVIDER_PRIORITY_PATH, RUST_PROVIDER_NAMES_PATH
+    )
+
+    assert python_priority[:2] == ["mal", "anilist"]
+    assert rust_priority == python_priority
+    assert find_provider_priority_mismatch(python_priority, rust_priority) == []
+
+
+def test_find_provider_priority_mismatch_reordered_or_unread_list_reported() -> None:
+    reordered = find_provider_priority_mismatch(["mal", "anilist"], ["anilist", "mal"])
+    unread = find_provider_priority_mismatch([], [])
+
+    assert reordered == [
+        "provider order differs: PROVIDER_PRIORITY in relationship_merger.py is "
+        "['mal', 'anilist'], RELATION_PROVIDER_PRIORITY in anime_relation_type.rs is "
+        "['anilist', 'mal']"
+    ]
+    assert len(unread) == 1
+
+
+def test_main_rust_provider_order_drift_prints_error_and_returns_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    drifted_rust_path = tmp_path / "anime_relation_type.rs"
+    drifted_rust_path.write_text(
+        RUST_PROVIDER_PRIORITY_PATH.read_text(encoding="utf-8").replace(
+            "    Provider::Mal,\n    Provider::AniList,\n",
+            "    Provider::AniList,\n    Provider::Mal,\n",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    assert drifted_rust_path.read_text(encoding="utf-8") != (
+        RUST_PROVIDER_PRIORITY_PATH.read_text(encoding="utf-8")
+    )
+    monkeypatch.setattr(
+        check_postgres_schema, "RUST_PROVIDER_PRIORITY_PATH", drifted_rust_path
+    )
+
+    assert main() == 1
+    assert "ERROR: provider order differs" in capsys.readouterr().err

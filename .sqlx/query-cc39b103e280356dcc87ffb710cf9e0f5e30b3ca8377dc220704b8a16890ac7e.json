@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO anime_related_anime (from_anime_id, provider, relation_type, to_page_provider, to_page_address)\n             VALUES ($1, 'mal', 'SEQUEL', 'mal', '2'),\n                    ($1, 'anilist', 'ADAPTATION', 'mal', '2')",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cc39b103e280356dcc87ffb710cf9e0f5e30b3ca8377dc220704b8a16890ac7e"
+}

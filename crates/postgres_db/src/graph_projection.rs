@@ -2,9 +2,11 @@
 
 use std::collections::BTreeSet;
 
+use echora_domain::Provider;
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::anime_relation_type::resolve_pair_relation_types;
 use crate::error::Error;
 
 /// 64-bit FNV-1a offset basis used for deterministic cross-process advisory lock keys.
@@ -12,34 +14,6 @@ const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 
 /// 64-bit FNV-1a prime multiplier.
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
-
-/// Returns the inverse `graph_edge_type` for a directed anime relation.
-///
-/// # Errors
-///
-/// Returns [`Error::invalid_argument`] when `relation_type` is not a recognized
-/// `anime_relation_type` lookup value.
-pub(crate) fn invert_anime_relation_type(
-    relation_type: &str,
-) -> Result<Option<&'static str>, Error> {
-    match relation_type {
-        "SEQUEL" => Ok(Some("PREQUEL")),
-        "PREQUEL" => Ok(Some("SEQUEL")),
-        "SPIN_OFF" | "SIDE_STORY" => Ok(Some("PARENT_STORY")),
-        "PARENT_STORY" => Ok(Some("SIDE_STORY")),
-        "SUMMARY" => Ok(Some("FULL_STORY")),
-        "FULL_STORY" => Ok(Some("SUMMARY")),
-        "SAME_FRANCHISE" => Ok(Some("SAME_FRANCHISE")),
-        "SAME_SETTING" => Ok(Some("SAME_SETTING")),
-        "ALTERNATIVE_VERSION" => Ok(Some("ALTERNATIVE_VERSION")),
-        "ALTERNATIVE_SETTING" => Ok(Some("ALTERNATIVE_SETTING")),
-        "CROSSOVER" => Ok(Some("CROSSOVER")),
-        "ADAPTATION" | "CHARACTER" | "OTHER" => Ok(None),
-        unknown => Err(Error::invalid_argument(format!(
-            "unknown anime_relation_type {unknown:?}"
-        ))),
-    }
-}
 
 /// Computes a deterministic 64-bit advisory lock key for an unordered work pair.
 #[must_use]
@@ -102,6 +76,9 @@ pub(crate) async fn recompute_anime_pair_graph_edges(
 
 /// Recomputes the graph edges between two works from both works' relations.
 ///
+/// Each work gets at most one edge towards the other, with the type
+/// [`resolve_pair_relation_types`] gives it. A read of either work shows that same type.
+///
 /// # Errors
 ///
 /// Returns an invalid-argument error for an unknown relation type, or a database error
@@ -124,7 +101,8 @@ async fn recompute_single_anime_pair(
 
     // A relation reaches the work that holds its target page as a source page.
     let stored_relations = sqlx::query!(
-        r#"SELECT relation.from_anime_id, target.anime_id AS to_anime_id, relation.relation_type
+        r#"SELECT relation.from_anime_id, target.anime_id AS to_anime_id,
+                  relation.provider AS "provider: Provider", relation.relation_type
          FROM anime_related_anime relation
          JOIN anime_source target
            ON target.provider = relation.to_page_provider
@@ -138,26 +116,35 @@ async fn recompute_single_anime_pair(
     .fetch_all(&mut **tx)
     .await?;
 
-    let mut edges: BTreeSet<(Uuid, Uuid, String)> = BTreeSet::new();
-    for row in stored_relations {
-        let target_id = row.to_anime_id;
-        let inverse_type = invert_anime_relation_type(&row.relation_type)?;
-        edges.insert((row.from_anime_id, target_id, row.relation_type));
-        if let Some(reverse_edge_type) = inverse_type {
-            edges.insert((target_id, row.from_anime_id, reverse_edge_type.to_owned()));
+    let mut left_relations = BTreeSet::new();
+    let mut right_relations = BTreeSet::new();
+    for relation in stored_relations {
+        let work_relations = if relation.from_anime_id == left_id {
+            &mut left_relations
+        } else {
+            &mut right_relations
+        };
+        work_relations.insert((relation.provider, relation.relation_type));
+    }
+    let (left_to_right_type, right_to_left_type) =
+        resolve_pair_relation_types(&left_relations, &right_relations)?;
+
+    let mut from_ids = Vec::with_capacity(2);
+    let mut to_ids = Vec::with_capacity(2);
+    let mut edge_types = Vec::with_capacity(2);
+    for (from_id, to_id, resolved_type) in [
+        (left_id, right_id, left_to_right_type),
+        (right_id, left_id, right_to_left_type),
+    ] {
+        if let Some(edge_type) = resolved_type {
+            from_ids.push(from_id);
+            to_ids.push(to_id);
+            edge_types.push(edge_type);
         }
     }
-
-    if edges.is_empty() {
+    if edge_types.is_empty() {
         return Ok(());
     }
-
-    let from_ids: Vec<Uuid> = edges.iter().map(|(from_id, _, _)| *from_id).collect();
-    let to_ids: Vec<Uuid> = edges.iter().map(|(_, to_id, _)| *to_id).collect();
-    let edge_types: Vec<String> = edges
-        .into_iter()
-        .map(|(_, _, edge_type)| edge_type)
-        .collect();
 
     sqlx::query!(
         "INSERT INTO graph_edge (from_id, from_node_type, to_id, to_node_type, edge_type)
@@ -293,62 +280,6 @@ mod tests {
     use sqlx::PgPool;
 
     #[test]
-    fn invert_anime_relation_type_matches_design_rules() {
-        assert_eq!(
-            invert_anime_relation_type("SEQUEL").ok(),
-            Some(Some("PREQUEL"))
-        );
-        assert_eq!(
-            invert_anime_relation_type("PREQUEL").ok(),
-            Some(Some("SEQUEL"))
-        );
-        assert_eq!(
-            invert_anime_relation_type("SPIN_OFF").ok(),
-            Some(Some("PARENT_STORY"))
-        );
-        assert_eq!(
-            invert_anime_relation_type("SIDE_STORY").ok(),
-            Some(Some("PARENT_STORY"))
-        );
-        assert_eq!(
-            invert_anime_relation_type("PARENT_STORY").ok(),
-            Some(Some("SIDE_STORY"))
-        );
-        assert_eq!(
-            invert_anime_relation_type("SUMMARY").ok(),
-            Some(Some("FULL_STORY"))
-        );
-        assert_eq!(
-            invert_anime_relation_type("FULL_STORY").ok(),
-            Some(Some("SUMMARY"))
-        );
-        assert_eq!(
-            invert_anime_relation_type("SAME_FRANCHISE").ok(),
-            Some(Some("SAME_FRANCHISE"))
-        );
-        assert_eq!(
-            invert_anime_relation_type("SAME_SETTING").ok(),
-            Some(Some("SAME_SETTING"))
-        );
-        assert_eq!(
-            invert_anime_relation_type("ALTERNATIVE_VERSION").ok(),
-            Some(Some("ALTERNATIVE_VERSION"))
-        );
-        assert_eq!(
-            invert_anime_relation_type("ALTERNATIVE_SETTING").ok(),
-            Some(Some("ALTERNATIVE_SETTING"))
-        );
-        assert_eq!(
-            invert_anime_relation_type("CROSSOVER").ok(),
-            Some(Some("CROSSOVER"))
-        );
-        assert_eq!(invert_anime_relation_type("ADAPTATION").ok(), Some(None));
-        assert_eq!(invert_anime_relation_type("CHARACTER").ok(), Some(None));
-        assert_eq!(invert_anime_relation_type("OTHER").ok(), Some(None));
-        assert!(invert_anime_relation_type("INVALID").is_err());
-    }
-
-    #[test]
     fn pair_advisory_lock_key_is_symmetric() {
         let first_id = Uuid::from_u128(10);
         let second_id = Uuid::from_u128(20);
@@ -363,7 +294,7 @@ mod tests {
     }
 
     #[sqlx::test]
-    async fn graph_projection_recomputes_all_bidirectional_edge_types(pool: PgPool) {
+    async fn graph_projection_recomputes_picked_edge_and_its_inverse(pool: PgPool) {
         let anime_a = Uuid::now_v7();
         let anime_b = Uuid::now_v7();
         let unrelated_anime = Uuid::now_v7();
@@ -398,9 +329,9 @@ mod tests {
         .await
         .unwrap();
         sqlx::query!(
-            "INSERT INTO anime_related_anime (from_anime_id, relation_type, to_page_provider, to_page_address)
-             VALUES ($1, 'SEQUEL', 'mal', '2'),
-                    ($1, 'ADAPTATION', 'mal', '2')",
+            "INSERT INTO anime_related_anime (from_anime_id, provider, relation_type, to_page_provider, to_page_address)
+             VALUES ($1, 'mal', 'SEQUEL', 'mal', '2'),
+                    ($1, 'anilist', 'ADAPTATION', 'mal', '2')",
             anime_a,
         )
         .execute(&pool)
@@ -433,10 +364,10 @@ mod tests {
         assert_eq!(
             anime_edges,
             vec![
-                (anime_a, anime_b, "ADAPTATION".to_owned()),
                 (anime_b, anime_a, "PREQUEL".to_owned()),
                 (anime_a, anime_b, "SEQUEL".to_owned()),
-            ]
+            ],
+            "MAL's SEQUEL wins over AniList's ADAPTATION, so the pair gets one edge each way"
         );
 
         let source_id = sqlx::query_scalar!(

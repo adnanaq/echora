@@ -117,7 +117,8 @@ Disagreement on a field expected to be uniform is **logged**, because for those 
 | `type`, `status`, `season`, `year`, `duration`, `source_material`, `entity_type`, `country_of_origin` | Uniform across every provider that supplies them. First signal by priority; disagreement logged |
 | `hiatus`, `titles` | Single-source (animeschedule, anidb). First-signal over one candidate is a passthrough; kept in their own list so a second provider appearing later is noticed rather than silently absorbed |
 | `opening_themes`, `ending_themes` | MAL only, 30 and 27 entries. Union |
-| `related_anime`, `related_source_material` | See [Relationships](#relationships) |
+| `related_source_material` | See [Relationships](#relationships) |
+| `related_anime` | Passed on as each provider's relation claims; see [Relationships](#relationships) |
 | `id` | Assigned at merge time, deterministic from the work's identity |
 | `score` | Computed from provider scores and vote counts — mean, median and a confidence-adjusted figure. See [Score](#score) |
 | `production_staff` | Computed. No provider supplies it |
@@ -1056,16 +1057,23 @@ An active continuation exists: [`cedya77/anime-offline-database`](https://github
 ---
 ## Relationships
 
-`relationship_merger.py`, called from the same pass as the metadata merge so one
-call yields a complete record. Two fields:
+`relationship_merger.py` merges related source material, called from the same pass as
+the metadata merge so one call yields a complete record:
 
 ```
-related_anime:           dict[AnimeRelationType,         list[RelatedAnime]]
 related_source_material: dict[SourceMaterialRelationType, list[RelatedSourceMaterial]]
 ```
 
 The goal is that one real-world work appears **exactly once, under exactly one
-relation key**, carrying every source URL that mentioned it.
+relation key**, carrying every source URL that mentioned it. Source material pages are
+not stored, so the title is often all two providers' entries share.
+
+**Related anime are not merged here.** `MergeAnime` returns each provider's related
+links as `relation_claims`, with the URL and title the provider gives, and leaves
+`related_anime` empty. The PostgreSQL Service groups them by the work that holds each
+linked page, which seed cleaning has already decided, and picks one type per related
+work: a specific type beats `SAME_FRANCHISE`, which beats `OTHER`, then provider
+priority. See `Database Schema.md` (Relations, Source Material and Companies).
 
 ### The rules
 
@@ -1078,9 +1086,6 @@ relation key**, carrying every source URL that mentioned it.
   survive only when every provider agrees there is nothing better. This is why
   AniDB's rank does not matter for relation type: it reports `UNKNOWN` for every
   observed relation, so the guard discards it whatever its position.
-- **General relations come second.** `SAME_FRANCHISE` says two works belong to one
-  franchise without saying how. A specific relation such as `SEQUEL` from any provider
-  beats it, whatever the provider's rank, and it beats `OTHER` and `UNKNOWN`.
 - **Ties** — `PROVIDER_PRIORITY`, concrete values only.
 - **`sources` and `images`** — union across providers, order-preserving.
 - **Scalars** — first non-null by priority.

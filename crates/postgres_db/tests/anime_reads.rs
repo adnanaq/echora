@@ -10,8 +10,8 @@ use postgres_db::{
     AnimeRelationsAndGraphInput, AnimeScheduleAndStatsInput, AnimeSourceMaterialInput,
     AnimeStatisticsInput, AnimeStreamingSourceInput, AnimeThemeInput, AnimeThemeSongInput,
     AnimeTitleInput, AnimeTrailerInput, CompanyXrefInput, EpisodeRangeInput, PageSource,
-    RelatedAnimeSummary, SourceMaterialXrefInput, VisibleAnimeRelation, read_visible_anime,
-    save_anime,
+    RelatedAnimeSummary, SourceMaterialXrefInput, VisibleAnimeRelation, link_anime_source_page,
+    read_visible_anime, save_anime,
 };
 use sqlx::PgPool;
 use url::Url;
@@ -396,6 +396,7 @@ async fn read_visible_anime_relations_resolve_only_other_visible_works(pool: PgP
     save_anime(&pool, &sequel_save).await.expect("save sequel");
 
     let relation = |relation_type: &str, address: &str| AnimeRelationInput {
+        provider: Provider::Mal,
         relation_type: relation_type.to_owned(),
         target_page_source: PageSource {
             page_key: PageKey::new(Provider::Mal, EntityType::Anime, address)
@@ -407,7 +408,8 @@ async fn read_visible_anime_relations_resolve_only_other_visible_works(pool: PgP
         },
     };
     let anilist_relation = AnimeRelationInput {
-        relation_type: "SEQUEL".to_owned(),
+        provider: Provider::AniList,
+        relation_type: "SIDE_STORY".to_owned(),
         target_page_source: PageSource {
             page_key: PageKey::new(Provider::AniList, EntityType::Anime, "22")
                 .expect("valid page key"),
@@ -476,6 +478,182 @@ async fn read_visible_anime_relations_resolve_only_other_visible_works(pool: PgP
                 target_anime: None,
             },
         ]
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn read_visible_anime_unheld_target_pages_join_once_a_work_holds_them(pool: PgPool) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    link_mal_anime_pages(&pool, anime_id, &["1"]).await;
+    let target_page = |provider: Provider, title: &str| PageSource {
+        page_key: PageKey::new(provider, EntityType::Anime, "7").expect("valid page key"),
+        source: Some(Url::parse(&format!("https://{provider}.test/anime/7")).expect("valid URL")),
+        title: Some(title.to_owned()),
+    };
+    let mut save_input = build_anime_save(anime_id, 1, "work-v1", Vec::new());
+    save_input.relations_and_graph = AnimeRelationsAndGraphInput {
+        relations: vec![
+            AnimeRelationInput {
+                provider: Provider::AniList,
+                relation_type: "SIDE_STORY".to_owned(),
+                target_page_source: target_page(Provider::AniList, "AniList Movie"),
+            },
+            AnimeRelationInput {
+                provider: Provider::Mal,
+                relation_type: "SEQUEL".to_owned(),
+                target_page_source: target_page(Provider::Mal, "MAL Movie"),
+            },
+            AnimeRelationInput {
+                provider: Provider::AniDb,
+                relation_type: "OTHER".to_owned(),
+                target_page_source: target_page(Provider::Mal, "MAL Movie"),
+            },
+            AnimeRelationInput {
+                provider: Provider::AnimeSchedule,
+                relation_type: "SPIN_OFF".to_owned(),
+                target_page_source: target_page(Provider::Mal, "MAL Movie"),
+            },
+        ],
+        ..AnimeRelationsAndGraphInput::default()
+    };
+    save_anime(&pool, &save_input).await.expect("save work");
+
+    let unheld_relations = read_visible_anime(&pool, anime_id)
+        .await
+        .expect("read work")
+        .related_anime;
+    assert_eq!(
+        unheld_relations,
+        vec![
+            VisibleAnimeRelation {
+                relation_type: "SEQUEL".to_owned(),
+                target_page_sources: vec!["https://mal.test/anime/7".to_owned()],
+                target_page_title: Some("MAL Movie".to_owned()),
+                target_anime: None,
+            },
+            VisibleAnimeRelation {
+                relation_type: "SIDE_STORY".to_owned(),
+                target_page_sources: vec!["https://anilist.test/anime/7".to_owned()],
+                target_page_title: Some("AniList Movie".to_owned()),
+                target_anime: None,
+            },
+        ]
+    );
+
+    let movie_id = insert_unmerged_anime(&pool).await;
+    for provider in [Provider::Mal, Provider::AniList] {
+        link_anime_source_page(
+            &pool,
+            movie_id,
+            &PageKey::new(provider, EntityType::Anime, "7").expect("valid page key"),
+        )
+        .await
+        .expect("link the movie's page");
+    }
+    let mut movie_save = build_anime_save(movie_id, 3, "movie-v1", Vec::new());
+    movie_save.title = "The Movie".to_owned();
+    movie_save.anime_type = "MOVIE".to_owned();
+    save_anime(&pool, &movie_save)
+        .await
+        .expect("save the movie");
+
+    let held_relations = read_visible_anime(&pool, anime_id)
+        .await
+        .expect("read work again")
+        .related_anime;
+    assert_eq!(held_relations.len(), 1, "{held_relations:?}");
+    assert_eq!(held_relations[0].relation_type, "SEQUEL");
+    assert_eq!(
+        held_relations[0].target_page_sources,
+        vec![
+            "https://anilist.test/anime/7".to_owned(),
+            "https://mal.test/anime/7".to_owned(),
+        ]
+    );
+    assert_eq!(
+        held_relations[0]
+            .target_anime
+            .as_ref()
+            .map(|summary| (summary.anime_id, summary.title.as_str())),
+        Some((movie_id, "The Movie"))
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn read_visible_anime_related_types_match_graph_edges_from_both_works(pool: PgPool) {
+    let stay_night_id = insert_unmerged_anime(&pool).await;
+    let prototype_id = insert_unmerged_anime(&pool).await;
+    link_mal_anime_pages(&pool, stay_night_id, &["1"]).await;
+    link_mal_anime_pages(&pool, prototype_id, &["2"]).await;
+    let relation = |provider: Provider, relation_type: &str, address: &str| AnimeRelationInput {
+        provider,
+        relation_type: relation_type.to_owned(),
+        target_page_source: build_mal_page_source(
+            EntityType::Anime,
+            address,
+            &format!("https://myanimelist.net/anime/{address}"),
+        ),
+    };
+    let read_types = async || {
+        let mut shown_types = Vec::new();
+        for anime_id in [stay_night_id, prototype_id] {
+            let related_anime = read_visible_anime(&pool, anime_id)
+                .await
+                .expect("read work")
+                .related_anime;
+            shown_types.push(
+                related_anime
+                    .into_iter()
+                    .map(|related| related.relation_type)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        let edge_types: Vec<Vec<String>> = sqlx::query_scalar(
+            "SELECT ARRAY(SELECT edge_type FROM graph_edge WHERE from_id = work.id)
+             FROM UNNEST($1::uuid[]) WITH ORDINALITY AS work(id, position)
+             ORDER BY work.position",
+        )
+        .bind(vec![stay_night_id, prototype_id])
+        .fetch_all(&pool)
+        .await
+        .expect("read graph edges");
+        (shown_types, edge_types)
+    };
+
+    let mut stay_night_save = build_anime_save(stay_night_id, 1, "stay-night-v1", Vec::new());
+    stay_night_save.relations_and_graph.relations = vec![
+        relation(Provider::Mal, "OTHER", "2"),
+        relation(Provider::AniList, "ALTERNATIVE_VERSION", "2"),
+    ];
+    save_anime(&pool, &stay_night_save)
+        .await
+        .expect("save the first work");
+    save_anime(
+        &pool,
+        &build_anime_save(prototype_id, 1, "prototype-v1", Vec::new()),
+    )
+    .await
+    .expect("save the second work without relations");
+    let alternative_version = vec!["ALTERNATIVE_VERSION".to_owned()];
+    assert_eq!(
+        read_types().await,
+        (
+            vec![alternative_version.clone(), Vec::new()],
+            vec![alternative_version.clone(), alternative_version]
+        ),
+        "a work whose pages link nothing lists nothing, but the graph has its edge"
+    );
+
+    let mut prototype_save = build_anime_save(prototype_id, 2, "prototype-v2", Vec::new());
+    prototype_save.relations_and_graph.relations = vec![relation(Provider::Mal, "PREQUEL", "1")];
+    save_anime(&pool, &prototype_save)
+        .await
+        .expect("save the second work's relation");
+    let opposite_types = vec![vec!["SEQUEL".to_owned()], vec!["PREQUEL".to_owned()]];
+    assert_eq!(
+        read_types().await,
+        (opposite_types.clone(), opposite_types),
+        "the second work's MAL page decides the type both works show"
     );
 }
 

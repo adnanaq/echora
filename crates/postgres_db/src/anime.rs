@@ -154,7 +154,7 @@ pub struct SaveAnimeInput {
     pub details: AnimeDetailsInput,
     /// Theme songs, trailers, links, streaming, statistics, broadcast, and hiatus.
     pub schedule_and_stats: AnimeScheduleAndStatsInput,
-    /// Relations, relation claims, source material, and companies.
+    /// Relations, source material, and companies.
     pub relations_and_graph: AnimeRelationsAndGraphInput,
     /// Episodes listed by the work's merge.
     pub episodes: Vec<EpisodeReference>,

@@ -14,6 +14,15 @@ python_sources(
             "dependencies": ["//:reqs0#grpcio-tools"],
         },
         "check_anime_model_proto_contract.py": {"dependencies": []},
+        # The schema check reads these files as text, so Pants cannot infer them from imports.
+        "check_postgres_schema.py": {
+            "dependencies": [
+                "//crates/echora_domain:provider",
+                "//crates/postgres_db:anime_relation_type",
+                "//crates/postgres_db:migrations",
+                "//libs/enrichment/src/enrichment/pipeline/relationship_merger.py",
+            ],
+        },
         "reindex_anime_database.py": {"run_goal_use_sandbox": False},
     },
 )

@@ -19,6 +19,13 @@ from enrichment.sources.base.polite_http import FetchedPage, PoliteHttpClient
 
 _INTER_REQUEST_DELAY = 3.0
 
+# The relations sub-page in its table layout, appended to a work's slug URL.
+# ``show=overall`` lists every relation, and ``view=2`` asks for the table the
+# relations parser reads; without it AniSearch answers with its cover layout,
+# which holds the same entries in markup the parser does not read. A bare-ID URL
+# redirects to the slug URL and drops the query, so this goes after the slug.
+RELATIONS_TABLE_PATH = "/relations?show=overall&view=2"
+
 BROWSER_HEADERS = {
     "sec-ch-ua": '"Google Chrome";v="153", "Not_A Brand";v="8", "Chromium";v="153"',
     "sec-ch-ua-mobile": "?0",

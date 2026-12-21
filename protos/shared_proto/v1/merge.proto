@@ -57,6 +57,8 @@ message RelationClaim {
   string provider = 1;
   AnimeRelationType relation_type = 2;
   PageKey target_page = 3;
+  string source = 4;  // the target page's URL as the provider gave it
+  string title = 5;   // the target's title as the provider gave it; empty when unknown
 }
 
 // One provider's facts about an episode, sliced out of the work's page by the work's merge.

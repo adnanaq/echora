@@ -35,7 +35,7 @@ Services follow strict layered ownership:
 - **API / Transport (`apps/`, `crates/`) → Business Logic (`libs/`, domain modules) → Persistence (Qdrant, PostgreSQL, Redis, NATS).**
 - `libs/` never imports from `apps/`. Shared models and settings live in `libs/common/`.
 - Cross-language service boundaries communicate through `protos/` (gRPC) or NATS JetStream streams—never by sharing internal Python/Rust modules or bypassing another service's owning datastore.
-- Lookup enums and PostgreSQL stored field names share one schema contract across Python and Rust; never let them drift (`./pants run scripts/check_postgres_schema.py` enforces parity).
+- Lookup enums, PostgreSQL stored field names and the related anime provider order share one contract across Python and Rust; never let them drift (`./pants run scripts/check_postgres_schema.py` enforces parity).
 - `vector_service`, `enrichment_service`, `postgres_service`, and `agent_service` are **gRPC-only** with server reflection disabled; only `review_page` serves HTTP.
 
 ### Python Configuration & Validation Conventions
@@ -72,7 +72,7 @@ Never hand-edit generated stubs, lockfiles, or offline query caches. Always upda
 | `uv.lock`, `3rdparty/python/constraints.txt`, `3rdparty/python/default.lock` | `pyproject.toml`         | `uv lock` → `uv export` → `./pants generate-lockfiles` (see below) |
 | Protobuf stubs                                                               | `protos/`                | `./pants run scripts/generate-proto.py`                            |
 | SQLx offline metadata (`.sqlx/`)                                             | SQL queries in `crates/` | `DATABASE_URL=... cargo sqlx prepare --workspace -- --all-targets` |
-| PostgreSQL lookup enums & stored field names                                 | Models or DB schema      | `./pants run scripts/check_postgres_schema.py`                     |
+| PostgreSQL lookup enums, stored field names & provider order                 | Models, DB schema or provider order | `./pants run scripts/check_postgres_schema.py`                     |
 
 ### Changing Python Dependencies
 
@@ -144,7 +144,7 @@ Run checks in three tiers so iteration stays fast without letting regressions sl
 2. **Before committing (mandatory for every touched stack):**
    - Python: `./pants --changed-since=origin/main fmt lint check test` for fast diff-scoped validation, plus `./pants fmt lint check ::`, `uv run ty check scripts/ libs/ apps/`, and `./pants test :: -- -m "not integration"` (includes `tests/test_docstrings.py`).
    - Rust: `cargo fmt --all --check` and `SQLX_OFFLINE=true cargo clippy --workspace --all-targets -- -D warnings`.
-   - Contracts: Regenerate every affected row in the **Generated & Synced Files** table and run `./pants run scripts/check_postgres_schema.py` if models or schemas changed.
+   - Contracts: Regenerate every affected row in the **Generated & Synced Files** table and run `./pants run scripts/check_postgres_schema.py` if models, schemas or the provider order changed.
 3. **Integration verification:** Run `./pants test :: -- -m integration` when changing Qdrant, embeddings, or ML pipelines, and the Postgres/NATS Cargo suite (`crates/AGENTS.md`) when changing persistence or messaging code.
 
 A timeout or out-of-memory failure during a heavily loaded local run (especially embedding or container suites) is not evidence of a regression—rerun the failing test file alone before treating it as one.

@@ -1615,9 +1615,88 @@ mod tests {
             .save_anime(Request::new(build_anime_save_request(anime_id, 7)))
             .await
             .expect_err("stale version must be refused");
+        let mut related_anime_set = build_anime_save_request(anime_id, 1);
+        if let Some(anime) = related_anime_set.anime.as_mut() {
+            anime.related_anime = std::collections::BTreeMap::from([(
+                "SEQUEL".to_owned(),
+                shared_proto::v1::RelatedAnimeList::default(),
+            )]);
+        }
+        let related_anime_status = service
+            .save_anime(Request::new(related_anime_set))
+            .await
+            .expect_err("related_anime is built by the read, not saved");
 
         assert_eq!(missing_status.code(), tonic::Code::InvalidArgument);
         assert_eq!(stale_status.code(), tonic::Code::Aborted);
+        assert_eq!(related_anime_status.code(), tonic::Code::InvalidArgument);
+        assert!(
+            related_anime_status
+                .message()
+                .contains("send each provider's related links as relation_claims"),
+            "{related_anime_status:?}"
+        );
+    }
+
+    #[sqlx::test(migrations = "../postgres_db/migrations")]
+    async fn save_anime_relation_claims_store_target_page_url_and_title(pool: PgPool) {
+        let service = build_service(pool.clone());
+        let anime_id = insert_unmerged_anime(&pool).await;
+        let mut save_request = build_anime_save_request(anime_id, 1);
+        save_request.relation_claims = vec![
+            shared_proto::v1::RelationClaim {
+                provider: "mal".to_owned(),
+                relation_type: shared_proto::v1::AnimeRelationType::Sequel as i32,
+                target_page: Some(build_page_key(ProtoEntityType::Anime, "3201")),
+                source: "https://myanimelist.net/anime/3201/Sequel".to_owned(),
+                title: "Sequel Work".to_owned(),
+            },
+            shared_proto::v1::RelationClaim {
+                provider: "mal".to_owned(),
+                relation_type: shared_proto::v1::AnimeRelationType::Other as i32,
+                target_page: Some(build_page_key(ProtoEntityType::Anime, "3202")),
+                source: String::new(),
+                title: String::new(),
+            },
+        ];
+
+        service
+            .save_anime(Request::new(save_request))
+            .await
+            .expect("save the work with its relation claims");
+
+        let stored_pages: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT address, source, title FROM provider_page
+             WHERE provider = 'mal' AND entity_type = 'anime' AND address IN ('3201', '3202')
+             ORDER BY address",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("read the target pages");
+        assert_eq!(
+            stored_pages,
+            vec![(
+                "3201".to_owned(),
+                Some("https://myanimelist.net/anime/3201/Sequel".to_owned()),
+                Some("Sequel Work".to_owned())
+            )],
+            "a page named with neither URL nor title gets no page row"
+        );
+        let stored_relations: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT provider, relation_type, to_page_address FROM anime_related_anime
+             WHERE from_anime_id = $1 ORDER BY to_page_address",
+        )
+        .bind(anime_id)
+        .fetch_all(&pool)
+        .await
+        .expect("read the stored relations");
+        assert_eq!(
+            stored_relations,
+            vec![
+                ("mal".to_owned(), "SEQUEL".to_owned(), "3201".to_owned()),
+                ("mal".to_owned(), "OTHER".to_owned(), "3202".to_owned()),
+            ]
+        );
     }
 
     #[sqlx::test(migrations = "../postgres_db/migrations")]
@@ -3196,14 +3275,13 @@ mod tests {
 
     #[sqlx::test(migrations = "../postgres_db/migrations")]
     async fn anime_links_end_to_end_grpc_and_nats_outbox_lifecycle(pool: PgPool) {
-        use std::collections::BTreeMap;
         use std::net::SocketAddr;
 
         use echora_protos::events_proto::v1::CatalogueEvent;
         use event_bus::EventStream;
         use postgres_service_proto::v1::postgres_service_client::PostgresServiceClient;
         use postgres_service_proto::v1::postgres_service_server::PostgresServiceServer;
-        use shared_proto::v1::{CharacterRole, Ography, RelatedAnime, RelatedAnimeList};
+        use shared_proto::v1::{AnimeRelationType, CharacterRole, Ography, RelationClaim};
         use tokio::net::TcpListener;
         use tokio::sync::oneshot;
         use tonic::transport::{Endpoint, Server};
@@ -3344,18 +3422,15 @@ mod tests {
             title: "Relating Work".to_owned(),
             r#type: AnimeType::Tv as i32,
             status: AnimeStatus::Finished as i32,
-            related_anime: BTreeMap::from([(
-                "SEQUEL".to_owned(),
-                RelatedAnimeList {
-                    items: vec![RelatedAnime {
-                        title: "Target Work".to_owned(),
-                        sources: vec!["https://myanimelist.net/anime/3101".to_owned()],
-                        ..RelatedAnime::default()
-                    }],
-                },
-            )]),
             ..Anime::default()
         });
+        relating_save.relation_claims = vec![RelationClaim {
+            provider: "mal".to_owned(),
+            relation_type: AnimeRelationType::Sequel as i32,
+            target_page: Some(build_page_key(ProtoEntityType::Anime, "3101")),
+            source: "https://myanimelist.net/anime/3101".to_owned(),
+            title: "Target Work".to_owned(),
+        }];
         client
             .save_anime(relating_save)
             .await

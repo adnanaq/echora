@@ -8,13 +8,13 @@ use echora_domain::{ApprovalKind, EntityType, PageKey, Provider};
 use echora_protos::shared_proto::v1::StringList;
 use postgres_db::{
     AnimeBroadcastInput, AnimeCompanyInput, AnimeContextualRankInput, AnimeDetailsInput,
-    AnimeExternalSourceInput, AnimeHiatusInput, AnimeImageInput, AnimeRelationClaimInput,
-    AnimeRelationInput, AnimeRelationsAndGraphInput, AnimeScheduleAndStatsInput,
-    AnimeSourceMaterialInput, AnimeStatisticsInput, AnimeStreamingSourceInput, AnimeThemeInput,
-    AnimeThemeSongInput, AnimeTitleInput, AnimeTrailerInput, CompanyXrefInput, EpisodeRangeInput,
-    Error, FetchOutcome, PageObservation, PageResponse, PageSource, SaveAnimeInput,
-    SourceMaterialXrefInput, connect_pool, link_anime_source_page, load_anime,
-    record_page_observation, run_migrations, save_anime,
+    AnimeExternalSourceInput, AnimeHiatusInput, AnimeImageInput, AnimeRelationInput,
+    AnimeRelationsAndGraphInput, AnimeScheduleAndStatsInput, AnimeSourceMaterialInput,
+    AnimeStatisticsInput, AnimeStreamingSourceInput, AnimeThemeInput, AnimeThemeSongInput,
+    AnimeTitleInput, AnimeTrailerInput, CompanyXrefInput, EpisodeRangeInput, Error, FetchOutcome,
+    PageObservation, PageResponse, PageSource, SaveAnimeInput, SourceMaterialXrefInput,
+    connect_pool, link_anime_source_page, load_anime, record_page_observation, run_migrations,
+    save_anime,
 };
 use prost::Message as _;
 use url::Url;
@@ -1354,6 +1354,7 @@ async fn save_anime_and_link_page_persist_relations_xrefs_and_graph_edges() -> R
         schedule_and_stats: AnimeScheduleAndStatsInput::default(),
         relations_and_graph: AnimeRelationsAndGraphInput {
             relations: vec![AnimeRelationInput {
+                provider: Provider::Mal,
                 relation_type: "SPIN_OFF".to_owned(),
                 target_page_source: PageSource {
                     page_key: PageKey::new(
@@ -1368,15 +1369,6 @@ async fn save_anime_and_link_page_persist_relations_xrefs_and_graph_edges() -> R
                     ),
                     title: None,
                 },
-            }],
-            relation_claims: vec![AnimeRelationClaimInput {
-                provider: Provider::Mal,
-                relation_type: "SPIN_OFF".to_owned(),
-                target_page: PageKey::new(
-                    Provider::Mal,
-                    EntityType::Anime,
-                    target_address.clone(),
-                )?,
             }],
             source_materials: vec![AnimeSourceMaterialInput {
                 relation_type: "ADAPTATION".to_owned(),
@@ -1476,7 +1468,6 @@ async fn save_anime_and_link_page_persist_relations_xrefs_and_graph_edges() -> R
         merged_record_hash: "rel-b-v1".to_owned(),
         relations_and_graph: AnimeRelationsAndGraphInput {
             relations: Vec::new(),
-            relation_claims: Vec::new(),
             source_materials: Vec::new(),
             companies: vec![AnimeCompanyInput {
                 name: "Madhouse".to_owned(),

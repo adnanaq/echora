@@ -11,7 +11,7 @@ import pytest
 from enrichment.pipeline.relationship_merger import (
     load_agent_providers,
     merge_agent_relationships,
-    merge_relation_field,
+    merge_related_source_material,
     titles_match,
     validate,
 )
@@ -28,11 +28,11 @@ class _StubResolver:
 
 
 def _entry(title: str, url: str, **extra: object) -> dict[str, object]:
-    return {"title": title, "type": "MOVIE", "sources": [url], **extra}
+    return {"title": title, "type": "MANGA", "sources": [url], **extra}
 
 
-def _url(anime_id: int) -> str:
-    return f"https://myanimelist.net/anime/{anime_id}"
+def _url(manga_id: int) -> str:
+    return f"https://myanimelist.net/manga/{manga_id}"
 
 
 def _count(merged: dict[str, list[dict[str, object]]]) -> int:
@@ -89,57 +89,50 @@ def test_same_title_different_works_stay_apart() -> None:
     """
     per_provider = {
         "mal": {
-            "side_story": [_entry("Same Title", "https://myanimelist.net/anime/1")]
+            "side_story": [_entry("Same Title", "https://myanimelist.net/manga/1")]
         },
-        "anidb": {"side_story": [_entry("Same Title", "https://anidb.net/anime/2")]},
+        "anidb": {"side_story": [_entry("Same Title", "https://anidb.net/manga/2")]},
     }
     resolver = _StubResolver(
         {
-            "https://myanimelist.net/anime/1": "work-a",
-            "https://anidb.net/anime/2": "work-b",
+            "https://myanimelist.net/manga/1": "work-a",
+            "https://anidb.net/manga/2": "work-b",
         }
     )
-    merged = merge_relation_field(
-        per_provider, is_source_material=False, resolver=resolver
-    )
+    merged = merge_related_source_material(per_provider, resolver=resolver)
     assert _count(merged) == 2
 
 
 def test_same_work_id_fuses_across_providers() -> None:
     per_provider = {
         "mal": {
-            "side_story": [_entry("Romaji Title", "https://myanimelist.net/anime/1")]
+            "side_story": [_entry("Romaji Title", "https://myanimelist.net/manga/1")]
         },
-        "anidb": {"side_story": [_entry("English Title", "https://anidb.net/anime/2")]},
+        "anidb": {"side_story": [_entry("English Title", "https://anidb.net/manga/2")]},
     }
     resolver = _StubResolver(
         {
-            "https://myanimelist.net/anime/1": "work-a",
-            "https://anidb.net/anime/2": "work-a",
+            "https://myanimelist.net/manga/1": "work-a",
+            "https://anidb.net/manga/2": "work-a",
         }
     )
-    merged = merge_relation_field(
-        per_provider, is_source_material=False, resolver=resolver
-    )
+    merged = merge_related_source_material(per_provider, resolver=resolver)
     assert _count(merged) == 1
     entry = next(iter(merged.values()))[0]
     assert len(entry["sources"]) == 2
 
 
 def test_unresolved_entry_still_reaches_a_resolved_one() -> None:
-    """Withholding the title key must not strand entries the resolver misses."""
     per_provider = {
         "mal": {
-            "side_story": [_entry("Shared Title", "https://myanimelist.net/anime/1")]
+            "side_story": [_entry("Shared Title", "https://myanimelist.net/manga/1")]
         },
         "animeschedule": {
-            "side_story": [_entry("Shared Title", "https://animeschedule.net/anime/x")]
+            "side_story": [_entry("Shared Title", "https://anisearch.com/manga/x")]
         },
     }
-    resolver = _StubResolver({"https://myanimelist.net/anime/1": "work-a"})
-    merged = merge_relation_field(
-        per_provider, is_source_material=False, resolver=resolver
-    )
+    resolver = _StubResolver({"https://myanimelist.net/manga/1": "work-a"})
+    merged = merge_related_source_material(per_provider, resolver=resolver)
     assert _count(merged) == 1
 
 
@@ -150,7 +143,7 @@ def test_concrete_value_beats_sentinel_regardless_of_rank() -> None:
                 {
                     "title": "Work",
                     "type": "UNKNOWN",
-                    "sources": ["https://myanimelist.net/anime/1"],
+                    "sources": ["https://myanimelist.net/manga/1"],
                 }
             ]
         },
@@ -158,14 +151,14 @@ def test_concrete_value_beats_sentinel_regardless_of_rank() -> None:
             "side_story": [
                 {
                     "title": "Work",
-                    "type": "MOVIE",
-                    "sources": ["https://myanimelist.net/anime/1"],
+                    "type": "MANGA",
+                    "sources": ["https://myanimelist.net/manga/1"],
                 }
             ]
         },
     }
-    merged = merge_relation_field(per_provider, is_source_material=False)
-    assert next(iter(merged.values()))[0]["type"] == "MOVIE"
+    merged = merge_related_source_material(per_provider)
+    assert next(iter(merged.values()))[0]["type"] == "MANGA"
 
 
 def test_merged_output_validates_against_the_models() -> None:
@@ -174,43 +167,42 @@ def test_merged_output_validates_against_the_models() -> None:
             "side_story": [
                 _entry(
                     "Work",
-                    "https://myanimelist.net/anime/1",
-                    year=1999,
-                    episode_count=12,
+                    "https://myanimelist.net/manga/1",
+                    chapters=99,
+                    volumes=12,
                     status="FINISHED",
                 )
             ]
         }
     }
-    merged = merge_relation_field(per_provider, is_source_material=False)
+    merged = merge_related_source_material(per_provider)
     entry = next(iter(merged.values()))[0]
-    assert entry["year"] == 1999
-    assert entry["episode_count"] == 12
+    assert entry["chapters"] == 99
+    assert entry["volumes"] == 12
     assert entry["status"] == "FINISHED"
-    assert validate({"related_anime": merged, "related_source_material": {}}) == []
+    assert validate({"related_source_material": merged}) == []
 
 
 def test_untitled_entry_is_dropped_not_emitted() -> None:
-    """RelatedAnime.title is required, so an untitled group cannot be shipped."""
     per_provider = {
-        "mal": {"side_story": [{"sources": ["https://myanimelist.net/anime/1"]}]}
+        "mal": {"side_story": [{"sources": ["https://myanimelist.net/manga/1"]}]}
     }
-    merged = merge_relation_field(per_provider, is_source_material=False)
+    merged = merge_related_source_material(per_provider)
     assert _count(merged) == 0
-    assert validate({"related_anime": merged, "related_source_material": {}}) == []
+    assert validate({"related_source_material": merged}) == []
 
 
 def test_missing_type_falls_back_to_the_unknown_sentinel() -> None:
     per_provider = {
         "mal": {
             "side_story": [
-                {"title": "Work", "sources": ["https://myanimelist.net/anime/1"]}
+                {"title": "Work", "sources": ["https://myanimelist.net/manga/1"]}
             ]
         }
     }
-    merged = merge_relation_field(per_provider, is_source_material=False)
+    merged = merge_related_source_material(per_provider)
     assert next(iter(merged.values()))[0]["type"] == "UNKNOWN"
-    assert validate({"related_anime": merged, "related_source_material": {}}) == []
+    assert validate({"related_source_material": merged}) == []
 
 
 def test_validate_rejects_a_non_canonical_relation_key() -> None:
@@ -219,11 +211,6 @@ def test_validate_rejects_a_non_canonical_relation_key() -> None:
     Constructing one therefore never raises, so the check must compare values.
     """
     merged = {
-        "related_anime": {
-            "TOTALLY_BOGUS": [
-                {"title": "X", "type": "TV", "sources": ["u"], "images": []}
-            ]
-        },
         "related_source_material": {
             "ALSO_BOGUS": [
                 {"title": "Y", "type": "MANGA", "sources": ["v"], "images": []}
@@ -231,9 +218,8 @@ def test_validate_rejects_a_non_canonical_relation_key() -> None:
         },
     }
     errors = validate(merged)
-    assert len(errors) == 2
-    assert any("bad AnimeRelationType" in e for e in errors)
-    assert any("bad SourceMaterialRelationType" in e for e in errors)
+    assert len(errors) == 1
+    assert "bad SourceMaterialRelationType" in errors[0]
 
 
 def test_load_agent_providers_reads_the_latest_record(tmp_path) -> None:
@@ -273,20 +259,20 @@ def test_sentinel_type_survives_when_no_source_names_a_real_one() -> None:
                 {
                     "title": "Work",
                     "type": "UNKNOWN",
-                    "sources": ["https://myanimelist.net/anime/1"],
+                    "sources": ["https://myanimelist.net/manga/1"],
                 }
             ]
         }
     }
-    merged = merge_relation_field(per_provider, is_source_material=False)
+    merged = merge_related_source_material(per_provider)
     assert next(iter(merged.values()))[0]["type"] == "UNKNOWN"
 
 
 def test_the_sentinel_relation_is_kept_when_it_is_all_anyone_reported() -> None:
     per_provider = {
-        "mal": {"OTHER": [_entry("Work", "https://myanimelist.net/anime/1")]}
+        "mal": {"OTHER": [_entry("Work", "https://myanimelist.net/manga/1")]}
     }
-    merged = merge_relation_field(per_provider, is_source_material=False)
+    merged = merge_related_source_material(per_provider)
     assert list(merged) == ["OTHER"]
 
 
@@ -296,12 +282,12 @@ def test_three_spellings_of_one_title_fuse_into_a_single_work() -> None:
         "anidb": {"side_story": [_entry("choppers big adventure", _url(2))]},
         "kitsu": {"side_story": [_entry("Chopper's Big Adventures", _url(3))]},
     }
-    merged = merge_relation_field(per_provider, is_source_material=False)
+    merged = merge_related_source_material(per_provider)
     assert _count(merged) == 1
     assert len(next(iter(merged.values()))[0]["sources"]) == 3
 
 
-def test_merge_agent_relationships_reads_both_fields_from_a_directory(
+def test_merge_agent_relationships_reads_source_material_and_leaves_related_anime_out(
     tmp_path,
 ) -> None:
     (tmp_path / "mal_anime.jsonl").write_text(
@@ -324,40 +310,27 @@ def test_merge_agent_relationships_reads_both_fields_from_a_directory(
         + "\n"
     )
     merged = merge_agent_relationships(tmp_path)
-    assert _count(merged["related_anime"]) == 1
+    assert list(merged) == ["related_source_material"]
     assert _count(merged["related_source_material"]) == 1
 
 
 def test_validate_reports_an_entry_the_models_reject() -> None:
     merged = {
-        "related_anime": {
-            "SIDE_STORY": [{"title": "X", "type": "TV", "sources": "not-a-list"}]
-        },
         "related_source_material": {
             "ADAPTATION": [{"title": "Y", "type": "MANGA", "sources": "not-a-list"}]
         },
     }
     errors = validate(merged)
-    assert len(errors) == 2
-    assert any("SIDE_STORY/'X'" in error for error in errors)
-    assert any("ADAPTATION/'Y'" in error for error in errors)
+    assert len(errors) == 1
+    assert "ADAPTATION/'Y'" in errors[0]
 
 
-def test_merge_relation_field_specific_relation_beats_higher_ranked_same_franchise() -> (
+def test_merge_related_source_material_specific_relation_beats_higher_ranked_other() -> (
     None
 ):
     per_provider = {
-        "anime_planet": {"SAME_FRANCHISE": [_entry("Work", _url(1))]},
-        "kitsu": {"SEQUEL": [_entry("Work", _url(1))]},
-    }
-    merged = merge_relation_field(per_provider, is_source_material=False)
-    assert list(merged) == ["SEQUEL"]
-
-
-def test_merge_relation_field_same_franchise_beats_higher_ranked_other() -> None:
-    per_provider = {
         "mal": {"OTHER": [_entry("Work", _url(1))]},
-        "anime_planet": {"SAME_FRANCHISE": [_entry("Work", _url(1))]},
+        "kitsu": {"ADAPTATION": [_entry("Work", _url(1))]},
     }
-    merged = merge_relation_field(per_provider, is_source_material=False)
-    assert list(merged) == ["SAME_FRANCHISE"]
+    merged = merge_related_source_material(per_provider)
+    assert list(merged) == ["ADAPTATION"]

@@ -1,0 +1,41 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT relation.from_anime_id, target.anime_id AS to_anime_id,\n                  relation.provider AS \"provider: Provider\", relation.relation_type\n         FROM anime_related_anime relation\n         JOIN anime_source target\n           ON target.provider = relation.to_page_provider\n          AND target.entity_type = 'anime'\n          AND target.address = relation.to_page_address\n         WHERE (relation.from_anime_id = $1 AND target.anime_id = $2)\n            OR (relation.from_anime_id = $2 AND target.anime_id = $1)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "from_anime_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "to_anime_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 2,
+        "name": "provider: Provider",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "relation_type",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "d9ffa1785dea3bcdf5ee08c5380669b54666ea2749ab7cf5d59fbfdb2b0133cc"
+}

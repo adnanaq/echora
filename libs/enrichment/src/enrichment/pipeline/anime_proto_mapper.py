@@ -244,41 +244,6 @@ def _build_statistics(raw: dict[str, Any]) -> dict[str, anime_pb2.Statistics]:
     return mapped
 
 
-def _populate_related_anime(
-    msg: anime_pb2.Anime,
-    related_anime: dict[Any, list[dict[str, Any]]],
-) -> None:
-    """Populate the ``related_anime`` map on ``Anime``.
-
-    Args:
-        msg: Target ``anime_pb2.Anime`` protobuf message.
-        related_anime: Canonical ``related_anime`` mapping.
-    """
-    for rel_key, entries in related_anime.items():
-        target_list = msg.related_anime[_enum_key(rel_key)]
-        for entry in entries:
-            item = anime_pb2.RelatedAnime(
-                title=str(entry.get("title") or ""),
-                type=_ANIME_TYPE_MAP.get(
-                    _enum_key(entry.get("type") or "UNKNOWN"),
-                    anime_pb2.ANIME_TYPE_UNKNOWN,
-                ),
-                sources=sorted(str(s) for s in (entry.get("sources") or []) if s),
-                images=sorted(str(i) for i in (entry.get("images") or []) if i),
-            )
-            if entry.get("status"):
-                item.status = _ANIME_STATUS_MAP.get(
-                    _enum_key(entry["status"]), anime_pb2.ANIME_STATUS_UNKNOWN
-                )
-            if entry.get("year") is not None:
-                item.year = int(entry["year"])
-            if entry.get("score") is not None:
-                item.score = float(entry["score"])
-            if entry.get("episode_count") is not None:
-                item.episode_count = int(entry["episode_count"])
-            target_list.items.append(item)
-
-
 def _populate_related_source_material(
     msg: anime_pb2.Anime,
     related_source_material: dict[Any, list[dict[str, Any]]],
@@ -487,7 +452,6 @@ def build_anime_proto(record: dict[str, Any]) -> anime_pb2.Anime:
     _populate_scalar_and_list_fields(msg, record)
     _populate_media_and_links(msg, record)
     _populate_companies_and_nested(msg, record)
-    _populate_related_anime(msg, record.get("related_anime") or {})
     _populate_related_source_material(msg, record.get("related_source_material") or {})
     sort_anime_proto_lists(msg)
     return msg
@@ -526,35 +490,18 @@ def _sort_anime_nested_lists(anime: anime_pb2.Anime) -> None:
     for company in anime.companies:
         company.sources[:] = sorted(company.sources)
         company.roles[:] = sorted(company.roles)
-    for rel_list in anime.related_anime.values():
-        for related in rel_list.items:
-            related.sources[:] = sorted(related.sources)
-            related.images[:] = sorted(related.images)
     for rel_list in anime.related_source_material.values():
         for related in rel_list.items:
             related.sources[:] = sorted(related.sources)
             related.images[:] = sorted(related.images)
 
 
-def _sort_anime_relations(anime: anime_pb2.Anime) -> None:
-    """Sort related anime and source-material item lists on ``Anime``.
+def _sort_related_source_material(anime: anime_pb2.Anime) -> None:
+    """Sort the related source material item lists on ``Anime``.
 
     Args:
         anime: Target ``anime_pb2.Anime`` message mutated in place.
     """
-    for rel_list in anime.related_anime.values():
-        rel_list.items.sort(
-            key=lambda rel: (
-                rel.title,
-                rel.type,
-                tuple(rel.sources),
-                rel.status,
-                rel.year,
-                rel.score,
-                rel.episode_count,
-                tuple(rel.images),
-            )
-        )
     for rel_list in anime.related_source_material.values():
         rel_list.items.sort(
             key=lambda rel: (
@@ -641,4 +588,4 @@ def sort_anime_proto_lists(anime: anime_pb2.Anime) -> None:
             company.description,
         )
     )
-    _sort_anime_relations(anime)
+    _sort_related_source_material(anime)

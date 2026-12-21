@@ -1,4 +1,4 @@
-//! Persistence helpers for work relations, claims, source material, and companies.
+//! Persistence helpers for work relations, source material, and companies.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -8,33 +8,30 @@ use event_bus::{CatalogueChange, catalogue_subject};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::anime_relation_type::invert_anime_relation_type;
 use crate::error::Error;
 use crate::graph_projection::{
-    invert_anime_relation_type, recompute_anime_pair_graph_edges, replace_company_graph_edges,
+    recompute_anime_pair_graph_edges, replace_company_graph_edges,
     replace_source_material_graph_edges,
 };
 use crate::provider_page::PageSource;
 
-/// Directed anime-to-anime relation stored in `anime_related_anime`.
+/// One provider's statement that a work relates to a target page, stored in
+/// `anime_related_anime`.
+///
+/// The statement is kept as the provider made it. The target work is the one holding the page
+/// when the relation is read, and `graph_edge` holds the one type picked for the two works, so
+/// this records the type the provider gave, not a type chosen across providers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnimeRelationInput {
-    /// Canonical `anime_relation_type` lookup value.
-    pub relation_type: String,
-    /// The target work's page, with the URL the merge reported for it.
-    ///
-    /// The page keeps that URL until a work holds the page.
-    pub target_page_source: PageSource,
-}
-
-/// Provider-specific relation provenance stored in `anime_related_anime_claim`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AnimeRelationClaimInput {
-    /// Provider making the claim.
+    /// The provider whose page states the relation.
     pub provider: Provider,
-    /// Canonical `anime_relation_type` lookup value claimed by `provider`.
+    /// Canonical `anime_relation_type` lookup value the provider gives.
     pub relation_type: String,
-    /// Target provider page key.
-    pub target_page: PageKey,
+    /// The target work's page, with the URL and title the provider gives for it.
+    ///
+    /// The page keeps that URL and title until a work holds the page.
+    pub target_page_source: PageSource,
 }
 
 /// External cross-reference identifying a `source_material` row.
@@ -102,20 +99,18 @@ pub struct AnimeCompanyInput {
     pub xrefs: Vec<CompanyXrefInput>,
 }
 
-/// Relations, claims, source material, and companies saved with a work.
+/// Relations, source material, and companies saved with a work.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AnimeRelationsAndGraphInput {
-    /// Directed anime-to-anime relations.
+    /// Each provider's statements that the work relates to another work's page.
     pub relations: Vec<AnimeRelationInput>,
-    /// Per-provider relation claims.
-    pub relation_claims: Vec<AnimeRelationClaimInput>,
     /// Linked source materials.
     pub source_materials: Vec<AnimeSourceMaterialInput>,
     /// Linked companies.
     pub companies: Vec<AnimeCompanyInput>,
 }
 
-/// Validates relations, provider claims, source materials, and companies.
+/// Validates relations, source materials, and companies.
 ///
 /// # Errors
 ///
@@ -126,19 +121,12 @@ pub(crate) fn validate_relations_and_graph(
 ) -> Result<(), Error> {
     for relation in &input.relations {
         invert_anime_relation_type(&relation.relation_type)?;
-        if relation.target_page_source.page_key.entity_type() != EntityType::Anime {
-            return Err(Error::invalid_argument(
-                "anime_related_anime target page must be an anime page",
-            ));
-        }
-    }
-
-    for claim in &input.relation_claims {
-        invert_anime_relation_type(&claim.relation_type)?;
-        if claim.target_page.entity_type() != EntityType::Anime {
-            return Err(Error::invalid_argument(
-                "anime_related_anime_claim requires EntityType::Anime",
-            ));
+        let target_page_key = &relation.target_page_source.page_key;
+        if target_page_key.entity_type() != EntityType::Anime {
+            return Err(Error::invalid_argument(format!(
+                "relation from {} targets {target_page_key}, which is not a work page",
+                relation.provider
+            )));
         }
     }
 
@@ -531,7 +519,7 @@ pub(crate) async fn link_anime_source_page_in_tx(
     Ok(relating_count)
 }
 
-/// Replaces a work's relations, claims, source material and companies, with their graph edges.
+/// Replaces a work's relations, source material and companies, with their graph edges.
 ///
 /// # Errors
 ///
@@ -543,7 +531,6 @@ pub(crate) async fn replace_relations_and_graph(
     input: &AnimeRelationsAndGraphInput,
 ) -> Result<(), Error> {
     let affected_pairs = replace_anime_relations(tx, anime_id, &input.relations).await?;
-    replace_anime_relation_claims(tx, anime_id, &input.relation_claims).await?;
     recompute_anime_pair_graph_edges(tx, affected_pairs).await?;
 
     let linked_source_ids =
@@ -657,9 +644,10 @@ pub(crate) async fn lock_anime_pages_shared(
     Ok(())
 }
 
-/// Replaces the relations a work asserts, each stored by its target page.
+/// Replaces the relations a work's providers state, each stored by its target page.
 ///
-/// The caller holds the target pages' locks from [`lock_relation_target_pages`].
+/// A statement repeated with the same provider, type and page is stored once. The caller holds
+/// the target pages' locks from [`lock_relation_target_pages`].
 ///
 /// The result holds every work pair whose graph edges must be recomputed.
 ///
@@ -671,10 +659,11 @@ async fn replace_anime_relations(
     anime_id: Uuid,
     relations: &[AnimeRelationInput],
 ) -> Result<BTreeSet<(Uuid, Uuid)>, Error> {
-    let deduplicated_relations: BTreeSet<(&str, &PageKey)> = relations
+    let deduplicated_relations: BTreeSet<(Provider, &str, &PageKey)> = relations
         .iter()
         .map(|relation| {
             (
+                relation.provider,
                 relation.relation_type.as_str(),
                 &relation.target_page_source.page_key,
             )
@@ -699,22 +688,26 @@ async fn replace_anime_relations(
     .await?;
 
     if !deduplicated_relations.is_empty() {
-        let mut relation_types = Vec::with_capacity(deduplicated_relations.len());
-        let mut to_page_providers = Vec::with_capacity(deduplicated_relations.len());
-        let mut to_page_addresses = Vec::with_capacity(deduplicated_relations.len());
-        for (relation_type, target_page_key) in deduplicated_relations {
+        let relation_count = deduplicated_relations.len();
+        let mut providers = Vec::with_capacity(relation_count);
+        let mut relation_types = Vec::with_capacity(relation_count);
+        let mut to_page_providers = Vec::with_capacity(relation_count);
+        let mut to_page_addresses = Vec::with_capacity(relation_count);
+        for (provider, relation_type, target_page_key) in deduplicated_relations {
+            providers.push(provider.as_str());
             relation_types.push(relation_type);
             to_page_providers.push(target_page_key.provider().as_str());
             to_page_addresses.push(target_page_key.address().as_str());
         }
         sqlx::query!(
             "INSERT INTO anime_related_anime (
-                 from_anime_id, relation_type, to_page_provider, to_page_address
+                 from_anime_id, provider, relation_type, to_page_provider, to_page_address
              )
-             SELECT $1, relation_type, to_page_provider, to_page_address
-             FROM UNNEST($2::text[], $3::text[], $4::text[])
-               AS entry(relation_type, to_page_provider, to_page_address)",
+             SELECT $1, provider, relation_type, to_page_provider, to_page_address
+             FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[])
+               AS entry(provider, relation_type, to_page_provider, to_page_address)",
             anime_id,
+            &providers as &[&str],
             &relation_types as &[&str],
             &to_page_providers as &[&str],
             &to_page_addresses as &[&str],
@@ -783,74 +776,6 @@ async fn read_relation_target_ids(
     .fetch_all(&mut **tx)
     .await?;
     Ok(target_ids)
-}
-
-/// Replaces each provider's own relation claims for a work.
-///
-/// # Errors
-///
-/// Returns a database error when a query fails.
-async fn replace_anime_relation_claims(
-    tx: &mut Transaction<'_, Postgres>,
-    anime_id: Uuid,
-    claims: &[AnimeRelationClaimInput],
-) -> Result<(), Error> {
-    sqlx::query!(
-        "DELETE FROM anime_related_anime_claim WHERE from_anime_id = $1",
-        anime_id
-    )
-    .execute(&mut **tx)
-    .await?;
-
-    let deduplicated_relation_claims: BTreeSet<(&str, &str, &str, &str)> = claims
-        .iter()
-        .map(|claim| {
-            (
-                claim.provider.as_str(),
-                claim.relation_type.as_str(),
-                claim.target_page.provider().as_str(),
-                claim.target_page.address().as_str(),
-            )
-        })
-        .collect();
-    if deduplicated_relation_claims.is_empty() {
-        return Ok(());
-    }
-
-    let providers: Vec<String> = deduplicated_relation_claims
-        .iter()
-        .map(|(p, _, _, _)| (*p).to_owned())
-        .collect();
-    let relation_types: Vec<String> = deduplicated_relation_claims
-        .iter()
-        .map(|(_, r, _, _)| (*r).to_owned())
-        .collect();
-    let target_providers: Vec<String> = deduplicated_relation_claims
-        .iter()
-        .map(|(_, _, tp, _)| (*tp).to_owned())
-        .collect();
-    let target_addresses: Vec<String> = deduplicated_relation_claims
-        .into_iter()
-        .map(|(_, _, _, ta)| ta.to_owned())
-        .collect();
-
-    sqlx::query!(
-        "INSERT INTO anime_related_anime_claim (
-             from_anime_id, provider, relation_type, to_page_provider, to_page_address
-         )
-         SELECT $1, provider, relation_type, to_page_provider, to_page_address
-         FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[])
-           AS entry(provider, relation_type, to_page_provider, to_page_address)",
-        anime_id,
-        &providers,
-        &relation_types,
-        &target_providers,
-        &target_addresses,
-    )
-    .execute(&mut **tx)
-    .await?;
-
-    Ok(())
 }
 
 /// Replaces a work's source material links, creating or updating the shared rows.
@@ -1311,6 +1236,7 @@ mod tests {
     fn build_valid_relations() -> AnimeRelationsAndGraphInput {
         AnimeRelationsAndGraphInput {
             relations: vec![AnimeRelationInput {
+                provider: Provider::Mal,
                 relation_type: "SEQUEL".to_owned(),
                 target_page_source: PageSource {
                     page_key: PageKey::new(Provider::Mal, EntityType::Anime, "2")
@@ -1318,11 +1244,6 @@ mod tests {
                     source: Some(Url::parse("https://myanimelist.net/anime/2").expect("valid URL")),
                     title: None,
                 },
-            }],
-            relation_claims: vec![AnimeRelationClaimInput {
-                provider: Provider::Mal,
-                relation_type: "SEQUEL".to_owned(),
-                target_page: PageKey::new(Provider::Mal, EntityType::Anime, "2").unwrap(),
             }],
             source_materials: vec![AnimeSourceMaterialInput {
                 relation_type: "ADAPTATION".to_owned(),
@@ -1365,9 +1286,8 @@ mod tests {
                 input.relations[0].target_page_source.page_key =
                     PageKey::new(Provider::Mal, EntityType::Character, "2").unwrap();
             },
-            |input| input.relation_claims[0].relation_type = "NOT_A_TYPE".to_owned(),
             |input| {
-                input.relation_claims[0].target_page =
+                input.relations[0].target_page_source.page_key =
                     PageKey::new(Provider::Mal, EntityType::Episode, "21:2").unwrap();
             },
             |input| input.source_materials[0].title = " ".to_owned(),

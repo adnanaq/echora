@@ -308,6 +308,11 @@ def test_relation_claims_and_sorted_lists() -> None:
         resp.relation_claims[0].relation_type == anime_pb2.ANIME_RELATION_TYPE_PREQUEL
     )
     assert resp.relation_claims[1].relation_type == anime_pb2.ANIME_RELATION_TYPE_SEQUEL
+    assert [(c.source, c.title) for c in resp.relation_claims] == [
+        ("https://anilist.co/anime/100", "Prequel Work"),
+        ("https://anilist.co/anime/999", "Sequel Work"),
+    ]
+    assert len(resp.anime.related_anime) == 0
 
 
 def test_dead_not_found_unknown_provider_and_non_anime_claims() -> None:
@@ -736,7 +741,7 @@ def test_build_linked_page_sources_choose_reported_or_canonical_url_per_linked_p
     ]
 
 
-def test_extract_relation_claims_anime_planet_target_uses_stored_provider_name() -> (
+def test_extract_relation_claims_anime_planet_target_keeps_first_url_and_title() -> (
     None
 ):
     from enrichment.pipeline.anime_merge import _extract_relation_claims
@@ -747,11 +752,24 @@ def test_extract_relation_claims_anime_planet_target_uses_stored_provider_name()
                 "related_anime": {
                     "SEQUEL": [
                         {
+                            "title": "One Piece Film: Z",
                             "sources": [
                                 "https://www.anime-planet.com/anime/one-piece-film-z"
+                            ],
+                        },
+                        {
+                            "sources": [
+                                "https://anime-planet.com/anime/one-piece-film-z"
+                            ]
+                        },
+                    ],
+                    "OTHER": [
+                        {
+                            "sources": [
+                                "https://www.anime-planet.com/anime/one-piece-gold"
                             ]
                         }
-                    ]
+                    ],
                 }
             }
         }
@@ -760,13 +778,25 @@ def test_extract_relation_claims_anime_planet_target_uses_stored_provider_name()
     assert claims == [
         RelationClaim(
             provider="anime_planet",
+            relation_type=anime_pb2.ANIME_RELATION_TYPE_OTHER,
+            target_page=PageKey(
+                provider="anime_planet",
+                entity_type=anime_pb2.ENTITY_TYPE_ANIME,
+                address="one-piece-gold",
+            ),
+            source="https://www.anime-planet.com/anime/one-piece-gold",
+        ),
+        RelationClaim(
+            provider="anime_planet",
             relation_type=anime_pb2.ANIME_RELATION_TYPE_SEQUEL,
             target_page=PageKey(
                 provider="anime_planet",
                 entity_type=anime_pb2.ENTITY_TYPE_ANIME,
                 address="one-piece-film-z",
             ),
-        )
+            source="https://www.anime-planet.com/anime/one-piece-film-z",
+            title="One Piece Film: Z",
+        ),
     ]
 
 
