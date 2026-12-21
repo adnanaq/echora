@@ -141,8 +141,9 @@ def _extract_relation_claims(records: dict[str, dict[str, Any]]) -> list[Relatio
     """Extract each provider's related anime links as ``RelationClaim``s.
 
     The links are passed on as each provider states them, with the URL and title it
-    gives. They are not grouped here: the PostgreSQL Service groups them by the work
-    that owns each linked page, which a title cannot tell, and picks one type for each.
+    gives. The merge does not group the links: the PostgreSQL Service groups them by
+    the work that owns each linked page, which a title cannot tell, and picks one type
+    for each.
     A provider stating the same type for the same page twice keeps its first URL and
     title.
 
@@ -255,9 +256,9 @@ def merge_anime_pages(request: MergeAnimeRequest) -> MergeAnimeResponse:
 
     The merged ``Anime`` leaves the AI-only fields empty, since only the Agent
     Service's save, an approval and the feel pass write them. Provider synopses
-    feed only ``provider_synopses_hash``. It also leaves ``related_anime`` empty:
-    each provider's related links are returned as ``relation_claims``, and a read of
-    the work builds ``related_anime`` from them.
+    feed only ``provider_synopses_hash``. The merged ``Anime`` also leaves
+    ``related_anime`` empty: each provider's related links are returned as
+    ``relation_claims``, and a read of the work builds ``related_anime`` from them.
 
     Args:
         request: Incoming ``MergeAnimeRequest`` protobuf message.

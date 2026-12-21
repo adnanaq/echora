@@ -697,7 +697,7 @@ WHERE r.from_anime_id = 'uuid-a';
 **Who asserts an edge:**
 - ~~`anime_relation` holds only what each work's own provider pages say, in one direction, from that work. When work A lists B as a sequel and B lists A as a prequel, there are two rows, one asserted by each work. (ECHO-102)~~ ~~The table is `anime_related_anime`. (ECHO-133)~~
 - ~~`SaveAnime` replaces the work's own `anime_relation` rows with what the merge produced. It never touches rows another work asserted. (ECHO-102)~~
-- ~~**One row per provider's statement, one type per related work.** The merge passes each provider's related links on as it states them, with the page's URL and title, and does not group them by title. `SaveAnime` stores them in `anime_related_anime`, which holds the provider, so there is no separate claims table. The read groups the rows by the work holding each target page, or by the page when no work holds it, and both the read and the graph edges pick one type per related work: a specific type beats `SAME_FRANCHISE`, which beats `OTHER`, then the provider earlier in `RELATION_PROVIDER_PRIORITY` wins. A provider not in that list ranks last. Titles never decide which links are the same work, since seed cleaning already decided which pages belong to one work. (ECHO-187)~~
+- ~~**One row per provider's statement, one type per related work.** The merge passes each provider's related links on as it states them, with the page's URL and title, and does not group them by title. `SaveAnime` stores them in `anime_related_anime`, which holds the provider, so there is no separate claims table. The read groups the rows by the work holding each target page, or by the page when no work holds it. A related work shows the type of its `graph_edge` row, and a page no work holds shows the type picked from the work's own rows (see [[#One type per pair]]). A provider not in `RELATION_PROVIDER_PRIORITY` ranks last. That list follows the Enrichment Service's `PROVIDER_PRIORITY`, and `scripts/check_postgres_schema.py` fails when the two differ. Titles never decide which links are the same work, since seed cleaning already decided which pages belong to one work. (ECHO-187)~~
 - ~~Both directions exist only in `graph_edge`. The `graph_edge` rows between two works are recomputed from both works' `anime_relation` rows and the inverse map whenever either work's relations change, so removing one work's assertion never removes an edge the other work still asserts. (ECHO-102)~~
 - ~~Before recomputing a pair, the save takes a transaction-level advisory lock on that pair. `pg_advisory_xact_lock` takes a `bigint`, so the key is a 64-bit hash of the pair's two IDs in sorted order. A save that touches several pairs takes their locks in ascending order of those hashed keys, never of the raw IDs, since the hash does not keep the IDs' order. Two related works saving at once therefore recompute their pair one after the other, each reading the other's committed rows, and cannot deadlock. A hash collision only makes two unrelated pairs wait for each other. (ECHO-102)~~
 - ~~`graph_edge` is the one stored projection of relations. A pair's rows are recomputed from both works' relations joined to `anime_source`. (ECHO-133)~~
@@ -1347,7 +1347,7 @@ CREATE INDEX anime_hiatus_latest_idx ON anime_hiatus(anime_id, recorded_at DESC)
 ```sql
 -- Anime.related_anime as each provider's page states it: one row per provider, relation type
 -- and target page. The target work is found by joining that page to anime_source, so nothing
--- here changes when the page moves, and one type per target work is picked when it is read.
+-- here changes when the page moves. graph_edge holds the one type picked for each pair of works.
 -- Read too for how many providers stand behind a relation and whether they agree on its type.
 -- (ECHO-102) (ECHO-133) (~~ECHO-187~~)
 CREATE TABLE anime_related_anime (
@@ -2256,9 +2256,9 @@ JOIN anime a ON a.id = work_page.anime_id AND a.deleted_at IS NULL
 WHERE appearance.character_id = $1;
 
 -- Relations the work's own pages list, one per related visible work with every target page URL;
--- a page no visible work holds stays a relation of its own. The inverses other works assert are
--- in graph_edge. (ECHO-133) (ECHO-108)
-SELECT r.relation_type, t.id, t.title, t.type, t.status, t.year, t.episode_count,
+-- a page no visible work holds stays a relation of its own. A related work's type is the pair's
+-- graph_edge type; an unheld page's is picked from its rows. (ECHO-133) (ECHO-108)
+SELECT coalesce(pair_edge.edge_type, r.relation_type) AS relation_type, t.id, t.title, t.type, t.status, t.year, t.episode_count,
        coalesce(array_agg(page.source ORDER BY page.source) FILTER (WHERE page.source IS NOT NULL),
                 '{}') AS target_page_sources
 FROM anime_related_anime r
@@ -2269,8 +2269,11 @@ LEFT JOIN anime_source target
   ON target.provider = r.to_page_provider AND target.entity_type = 'anime'
  AND target.address = r.to_page_address AND target.anime_id <> r.from_anime_id
 LEFT JOIN anime_visible t ON t.id = target.anime_id
+LEFT JOIN graph_edge pair_edge
+  ON pair_edge.from_id = r.from_anime_id AND pair_edge.from_node_type = 'anime'
+ AND pair_edge.to_id = t.id AND pair_edge.to_node_type = 'anime'
 WHERE r.from_anime_id = $1
-GROUP BY r.relation_type, t.id, t.title, t.type, t.status, t.year, t.episode_count,
+GROUP BY coalesce(pair_edge.edge_type, r.relation_type), t.id, t.title, t.type, t.status, t.year, t.episode_count,
          CASE WHEN t.id IS NULL THEN r.to_page_provider || ':' || r.to_page_address END;
 
 -- Works by genre
@@ -2326,11 +2329,28 @@ Genres, tags, themes and demographics are **not** nodes. They are filters on wor
 | Category | Relation types | Behaviour |
 |---|---|---|
 | Strict inverses | `SEQUEL ↔ PREQUEL`, `SIDE_STORY ↔ PARENT_STORY`, `SUMMARY ↔ FULL_STORY` | Both edges; each gets the other's type |
-| Symmetric | `CROSSOVER`, `ALTERNATIVE_VERSION`, `ALTERNATIVE_SETTING`, `SAME_FRANCHISE`, `SAME_SETTING` | Both edges; the same type in both directions |
+| Symmetric | `CROSSOVER`, `ALTERNATIVE_VERSION`, `ALTERNATIVE_SETTING`, `SAME_FRANCHISE`, `SAME_SETTING`, `CHARACTER`, `OTHER` | Both edges; the same type in both directions |
 | One-way inverse | `SPIN_OFF → PARENT_STORY` | The spin-off's work gets `PARENT_STORY` back; `PARENT_STORY` keeps `SIDE_STORY` as its own inverse, since a stored relation keeps the type its provider gave |
-| No inverse | `ADAPTATION`, `CHARACTER`, `OTHER` | One directed edge |
+| No inverse | `ADAPTATION` | One directed edge, unless the other work's own pages state a type |
 
 Providers that state both directions confirm the `SPIN_OFF` inverse: AniList and AnimeSchedule pair `SPIN_OFF` with `PARENT_STORY` from the other work's side.
+
+#### One type per pair
+
+Two works have at most one edge each way, and `GetAnime` shows the same type as the edge. The statements on both works' pages are weighed together, and one of them decides the pair (`resolve_pair_relation_types`):
+
+1. A specific type beats `SAME_FRANCHISE`, which beats `OTHER`.
+2. Then the provider earlier in `RELATION_PROVIDER_PRIORITY` wins.
+3. When that provider contradicts itself, the type that agrees with the most statements wins.
+4. Then the first type in alphabetical order wins.
+
+The other work keeps its own best type when that type agrees with the deciding one, and otherwise gets the inverse. Two types agree when one is the inverse of the other. `PARENT_STORY` also agrees with `SUMMARY`, `CHARACTER` and `OTHER`, since AniList answers each of them with its parent relation. So a `SPIN_OFF` answered by `PARENT_STORY` stays a `SPIN_OFF`. `OTHER` is kept only when the work's own pages say nothing else.
+
+A page no visible work holds has only one work's statements, so rules 1, 2 and 4 pick its type when the work is read.
+
+A work's page lists only the works its own pages link. When only the other work states the link, the graph has the edge and the page does not list it.
+
+Because both works' statements count, saving one work can change the type the other shows. That save raises only the saved work's version.
 
 **Who writes edges.** `anime_related_anime` holds only what each work's own merged record says, in one direction. Both directions exist only in `graph_edge`. The `graph_edge` rows between two works are recomputed from both works' `anime_related_anime` rows, joined to `anime_source`, and the inversion map whenever either work's relations change or a page between them moves, under the pair's advisory lock (see [[#2. Links Stored by Target Page]]). Every junction-table write and its `graph_edge` rows commit in one transaction; a periodic reconciliation job repairs any drift (ECHO-116).
 

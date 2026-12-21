@@ -223,7 +223,7 @@ message EpisodeListEntry {  // (ECHO-105)
 }
 
 // One provider's own statement that the work relates to a target page, with the type that
-// provider gave. The read groups statements by the work holding each page and picks one type.
+// provider gave. The read groups statements by the work holding each page and shows one type per work.
 message RelationClaim {  // (ECHO-102) (~~ECHO-187~~)
   string provider = 1;                       // 'mal', 'anilist', ...
   AnimeRelationType relation_type = 2;

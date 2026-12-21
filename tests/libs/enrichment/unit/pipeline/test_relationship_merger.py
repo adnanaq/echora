@@ -123,7 +123,6 @@ def test_same_work_id_fuses_across_providers() -> None:
 
 
 def test_unresolved_entry_still_reaches_a_resolved_one() -> None:
-    """Withholding the title key must not strand entries the resolver misses."""
     per_provider = {
         "mal": {
             "side_story": [_entry("Shared Title", "https://myanimelist.net/manga/1")]
@@ -185,7 +184,6 @@ def test_merged_output_validates_against_the_models() -> None:
 
 
 def test_untitled_entry_is_dropped_not_emitted() -> None:
-    """RelatedAnime.title is required, so an untitled group cannot be shipped."""
     per_provider = {
         "mal": {"side_story": [{"sources": ["https://myanimelist.net/manga/1"]}]}
     }

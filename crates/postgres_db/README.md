@@ -44,7 +44,7 @@ A migration that builds an index with `CREATE INDEX CONCURRENTLY` starts with `-
 | `list_upcoming_episodes`, `read_episode_airing`, `list_requested_merges`, `list_due_pages` | Tracking window episodes, per-episode airing state, pending merge requests (an entity whose last refresh loaded its current version waits for its `next_refresh_at`), and one provider's due source pages for the budgeted fetcher |
 
 Every paged list takes a `page_size` from 1 to `echora_domain::MAX_PAGE_SIZE`, and `list_requested_merges` a `limit` in the same range.
-| `read_visible_anime`, `read_visible_episode`, `list_visible_episodes`, `read_visible_character`, `list_entity_versions` | Read merged, undeleted entities through `*_visible` views, each in one read-only snapshot, with page URLs from `provider_page.source` and the rows that name one target grouped into one entry, whose relation type is picked from every provider's statement about it; and page visible entity versions |
+| `read_visible_anime`, `read_visible_episode`, `list_visible_episodes`, `read_visible_character`, `list_entity_versions` | Read merged, undeleted entities through `*_visible` views, each in one read-only snapshot, with page URLs from `provider_page.source` and the rows that name one target grouped into one entry, whose relation type is the pair's `graph_edge` type; and page visible entity versions |
 
 ## Rules Every Save Follows
 
