@@ -47,10 +47,16 @@ const STEP_RETRY_INTERVAL_CAP: Duration = Duration::from_mins(5);
 
 /// Wait before the fetcher tries a page again while an Echora service is down.
 ///
-/// An Echora service, such as the Enrichment or PostgreSQL Service, refused the connection, so
-/// no provider was asked. Such a failure says nothing about the page or the provider, so the page
-/// keeps its place and gets no failure. A minute lets a restarting service come back, such as
-/// during a deploy, without leaving the fetcher idle for long.
+/// An Echora service, such as the Enrichment or PostgreSQL Service, refused the connection. Such
+/// a failure says nothing about the page or the provider, so the page keeps its place and gets no
+/// failure. A minute lets a restarting service come back, such as during a deploy, without
+/// leaving the fetcher idle for long. The fetch then waits for the provider queue's next free
+/// slot, so the actual wait can be longer.
+///
+/// A refused `FetchPage` asked no provider. A refused `StorePage` comes after `FetchPage` asked
+/// the provider, and the next try fetches the page again. The Enrichment Service's HTTP cache
+/// holds the response it just received, so that fetch is answered from the cache and does not
+/// reach the provider.
 const INTERNAL_SERVICE_RETRY_WAIT: Duration = Duration::from_mins(1);
 
 /// Attempts per page fetch.
