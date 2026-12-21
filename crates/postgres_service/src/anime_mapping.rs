@@ -211,8 +211,12 @@ pub fn build_save_anime_input(
             related_anime.len()
         )));
     }
-    let relations_and_graph =
-        build_relations_and_graph(relation_claims, related_source_material, companies)?;
+    let relations_and_graph = build_relations_and_graph(
+        anime_id,
+        relation_claims,
+        related_source_material,
+        companies,
+    )?;
 
     Ok(SaveAnimeInput {
         anime_id,

@@ -4609,7 +4609,7 @@ fn refresh_settings_budgeted_providers_cover_work_and_character_pages() {
         .with_budgeted_providers([Provider::Kitsu, Provider::Kitsu]);
     assert_eq!(kitsu_budget.budgeted_providers().len(), 1);
     assert!(kitsu_budget.is_budgeted_page(
-        &PageKey::new(Provider::Kitsu, EntityType::Episode, "1:1").expect("valid key")
+        &PageKey::new(Provider::Kitsu, EntityType::Episode, "229113").expect("valid key")
     ));
     assert_eq!(
         default_settings.refresh_after(),

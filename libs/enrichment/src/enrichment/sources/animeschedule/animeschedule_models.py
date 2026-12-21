@@ -12,10 +12,11 @@ from typing import Annotated, Any
 from enrichment.sources.base.field_types import (
     PlainText,
     StrippedText,
+    StrippedTextList,
     strip_text_or_none,
 )
 from enrichment.sources.base.utils import parse_month_name
-from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +68,28 @@ def _read_month_number(value: object) -> int | None:
 
 
 AnimeScheduleMonth = Annotated[int | None, BeforeValidator(_read_month_number)]
+
+
+def _strip_slashes(slugs: list[str]) -> list[str]:
+    """Strip slashes around the slugs of related works.
+
+    AnimeSchedule sends a few slugs with a slash in front, and a page address built from
+    one would name no page.
+
+    Args:
+        slugs: The slugs, already stripped of surrounding whitespace.
+
+    Returns:
+        The slugs without surrounding slashes, in their order.
+
+    Examples:
+        >>> _strip_slashes(["/dandadan", "dandadan-2"])
+        ['dandadan', 'dandadan-2']
+    """
+    return [slug.strip("/") for slug in slugs]
+
+
+RelatedSlugList = Annotated[StrippedTextList, AfterValidator(_strip_slashes)]
 
 
 class AnimeScheduleStats(BaseModel):
@@ -171,7 +194,8 @@ class AnimeScheduleAnime(BaseModel):
 
     # ── Relations: key → list of slugs ───────────────────────────────────
     # Keys: "sequels"|"prequels"|"parents"|"sideStories"|"spinoffs"|"alternatives"|"other"
-    relations: dict[str, list[str]] = Field(default_factory=dict)
+    # A few slugs come with a space or a slash in front, which no address holds.
+    relations: dict[str, RelatedSlugList] = Field(default_factory=dict)
 
     # ── Cross-source links ───────────────────────────────────────────────
     # String values are partial URLs (no scheme).

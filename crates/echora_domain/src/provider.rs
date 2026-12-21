@@ -106,8 +106,9 @@ impl Provider {
     ///   letters, digits and hyphens (`senryuu_shoujo`, `a3-season-autumn-&-winter`,
     ///   `bang-dream!-garupa-pico`, `xue-zhong-han-dao-xíng`), so a slug is refused only when it
     ///   is `.` or `..`, or holds whitespace, a control character, an uppercase letter, an
-    ///   invisible formatting character, or one of `/ ? # \`. Those would let two keys look
-    ///   alike, duplicate a lowercase key, or change a URL built from the address.
+    ///   invisible formatting character, or one of `/ ? # \ % :`. Those would let two keys look
+    ///   alike, duplicate a lowercase key, or change a URL built from the address. A `%` or `:`
+    ///   comes from a link that is still percent-encoded or has another URL pasted onto it.
     ///
     /// # Examples
     ///
@@ -182,7 +183,7 @@ impl Provider {
                 } else {
                     Err(KeyError::invalid_address(format!(
                         "provider {} address may not be \".\" or \"..\", or hold whitespace, control, \
-                         uppercase or invisible characters or any of / ? # \\, got {address:?}",
+                         uppercase or invisible characters or any of / ? # \\ % :, got {address:?}",
                         self.as_str()
                     )))
                 }
@@ -212,10 +213,7 @@ fn is_slug_address(address: &str) -> bool {
                 || character.is_control()
                 || character.is_uppercase()
                 || is_invisible_character(character)
-                // TODO(ECHO-141): refuse `%` and `:` too once saves skip a linked page key they
-                // refuse. Three live AnimeSchedule pages link broken keys holding them, and
-                // refusing those keys now would fail the whole save of each linking work.
-                || matches!(character, '/' | '?' | '#' | '\\')
+                || matches!(character, '/' | '?' | '#' | '\\' | '%' | ':')
         })
 }
 
@@ -405,6 +403,8 @@ mod tests {
                 "cowboy?bebop",
                 "cowboy#bebop",
                 "cowboy\\bebop",
+                "free%e2%80%93the-final-stroke",
+                "guilty-gear-strive-dual-rulershttps:",
             ] {
                 let error = provider
                     .validate_address(EntityType::Anime, refused_address)
@@ -414,7 +414,7 @@ mod tests {
                     error.to_string(),
                     format!(
                         "provider {} address may not be \".\" or \"..\", or hold whitespace, control, \
-                         uppercase or invisible characters or any of / ? # \\, got {refused_address:?}",
+                         uppercase or invisible characters or any of / ? # \\ % :, got {refused_address:?}",
                         provider.as_str()
                     )
                 );
