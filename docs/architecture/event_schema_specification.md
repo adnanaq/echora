@@ -703,6 +703,7 @@ message EntityPage {  // (ECHO-108)
   bool is_dead = 4;
   optional google.protobuf.Timestamp fetch_failed_at = 5;
   int32 fetch_failures = 6;
+  optional google.protobuf.Timestamp missing_last_at = 7;  // the provider's last "not found" answer ~~(ECHO-119)~~
 }
 
 message RecordRefreshRequest {  // (ECHO-108)

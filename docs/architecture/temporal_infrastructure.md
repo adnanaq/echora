@@ -140,7 +140,7 @@ temporal task-queue config set \
   --namespace echora \
   --task-queue provider-anidb \
   --task-queue-type activity \
-  --queue-rps-limit 0.00174 \
+  --queue-rps-limit 0.00231 \
   --queue-rps-limit-reason "AniDB daily budget: 200 a day"
 ```
 
