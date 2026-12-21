@@ -396,6 +396,10 @@ async fn acquire_page_advisory_locks(
 }
 
 /// Replaces each episode's page links for the updated providers and ensures `provider_page` rows.
+///
+/// Only missing page rows are inserted, in key order. The save already holds episode rows here,
+/// and `ON CONFLICT DO NOTHING` alone would wait for a stored page an episode's save is changing,
+/// while that save waits for its episode row.
 async fn upsert_episode_page_links(
     tx: &mut Transaction<'_, Postgres>,
     episode_ids: &[Uuid],
@@ -419,6 +423,13 @@ async fn upsert_episode_page_links(
         INSERT INTO provider_page (provider, entity_type, address)
         SELECT DISTINCT page_key.provider, 'episode', page_key.address
         FROM UNNEST($1::text[], $2::text[]) AS page_key(provider, address)
+        WHERE NOT EXISTS (
+            SELECT 1 FROM provider_page stored_page
+            WHERE stored_page.provider = page_key.provider
+              AND stored_page.entity_type = 'episode'
+              AND stored_page.address = page_key.address
+        )
+        ORDER BY page_key.provider, page_key.address
         ON CONFLICT (provider, entity_type, address) DO NOTHING
         "#,
         providers as &[&str],

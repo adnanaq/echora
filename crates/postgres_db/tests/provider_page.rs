@@ -7,19 +7,26 @@
 
 mod support;
 
+use std::sync::Arc;
+
 use chrono::{Duration, Utc};
 use echora_domain::{EntityType, PageKey, Provider};
 use postgres_db::{
-    AnimeRelationInput, AnimeRelationsAndGraphInput, FetchOutcome, PageObservation, PageResponse,
-    PageSource, record_page_observation, save_anime,
+    AnimeRelationInput, AnimeRelationsAndGraphInput, CharacterAppearanceInput,
+    EpisodeCharacterInput, EpisodeReference, FetchOutcome, PageObservation, PageResponse,
+    PageSource, SaveAnimeInput, record_page_observation, save_anime, save_character, save_episode,
 };
 use sqlx::PgPool;
+use tokio::sync::Barrier;
+use tokio::task::JoinSet;
 use tracing_test::traced_test;
 use url::Url;
+use uuid::Uuid;
 
 use crate::support::{
-    build_anime_save, build_mal_page_source, insert_episode_with_mal_page, insert_unmerged_anime,
-    insert_unmerged_character, link_character_page, link_mal_anime_pages,
+    build_anime_save, build_character_save, build_episode_save, build_mal_page_source,
+    insert_episode_with_mal_page, insert_unmerged_anime, insert_unmerged_character,
+    link_character_page, link_mal_anime_pages,
 };
 
 fn build_success(body: &[u8]) -> FetchOutcome {
@@ -664,4 +671,234 @@ async fn save_anime_relation_url_skips_page_row_locked_by_other_transaction(pool
     assert_eq!(read_page_source(&pool, "2").await, None);
     assert_eq!(read_page_title(&pool, "2").await, None);
     locking_tx.rollback().await.expect("release lock");
+}
+
+/// Builds the first save of a work that holds the MAL page `address` and relates to `related`.
+async fn build_related_anime_save(
+    pool: &PgPool,
+    address: &str,
+    related_addresses: &[String],
+) -> SaveAnimeInput {
+    let anime_id = insert_unmerged_anime(pool).await;
+    link_mal_anime_pages(pool, anime_id, &[address]).await;
+    let mut anime_save = build_anime_save(anime_id, 1, "v1", Vec::new());
+    anime_save.page_sources = vec![build_mal_page_source(
+        EntityType::Anime,
+        address,
+        &format!("https://myanimelist.net/anime/{address}/Work"),
+    )];
+    anime_save.relations_and_graph = build_relations(
+        related_addresses
+            .iter()
+            .map(|related_address| {
+                build_relation_to(
+                    "SAME_FRANCHISE",
+                    related_address,
+                    Some(&format!("https://myanimelist.net/anime/{related_address}")),
+                    Some(&format!("Work {related_address}")),
+                )
+            })
+            .collect(),
+    );
+    anime_save
+}
+
+async fn save_anime_together(pool: &PgPool, anime_saves: Vec<SaveAnimeInput>) {
+    let barrier = Arc::new(Barrier::new(anime_saves.len()));
+    let mut running_saves = JoinSet::new();
+    for anime_save in anime_saves {
+        let (pool, barrier) = (pool.clone(), Arc::clone(&barrier));
+        running_saves.spawn(async move {
+            barrier.wait().await;
+            save_anime(&pool, &anime_save).await
+        });
+    }
+    for save_outcome in running_saves.join_all().await {
+        assert!(
+            save_outcome.expect("a save together succeeds").has_changed,
+            "the first save of a work changes it"
+        );
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_naming_page_changed_by_other_transaction_does_not_wait(pool: PgPool) {
+    let owner_id = insert_unmerged_anime(&pool).await;
+    link_mal_anime_pages(&pool, owner_id, &["2"]).await;
+    let named_character_id = insert_unmerged_character(&pool, "Named Character").await;
+    link_character_page(&pool, named_character_id, "mal", "3").await;
+    let anime_save = build_related_anime_save(&pool, "1", &["2".to_owned()]).await;
+    let character_id = insert_unmerged_character(&pool, "Spike").await;
+    let mut character_save = build_character_save(character_id, "Spike");
+    character_save.animeography = vec![CharacterAppearanceInput {
+        anime_page_source: build_mal_page_source(
+            EntityType::Anime,
+            "2",
+            "https://myanimelist.net/anime/2",
+        ),
+        role: "MAIN".to_owned(),
+    }];
+    let (_, episode_id) = insert_episode_with_mal_page(&pool, 1, "1:1").await;
+    let mut episode_save = build_episode_save(episode_id, 1, "Asteroid Blues");
+    episode_save.characters = vec![EpisodeCharacterInput {
+        character_page_source: build_mal_page_source(
+            EntityType::Character,
+            "3",
+            "https://myanimelist.net/character/3",
+        ),
+        role: "MAIN".to_owned(),
+    }];
+
+    let mut changing_tx = pool.begin().await.expect("begin changing transaction");
+    let changed_pages = sqlx::query(
+        "UPDATE provider_page SET title = 'Changed'
+         WHERE (entity_type, address) IN (('anime', '2'), ('character', '3'))",
+    )
+    .execute(&mut *changing_tx)
+    .await
+    .expect("change the named pages");
+    assert_eq!(changed_pages.rows_affected(), 2);
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        save_anime(&pool, &anime_save).await.expect("save work");
+        save_character(&pool, &character_save)
+            .await
+            .expect("save character");
+        save_episode(&pool, &episode_save)
+            .await
+            .expect("save episode");
+    })
+    .await
+    .expect("no save waits for a page it only names");
+    changing_tx.commit().await.expect("commit the change");
+    assert_eq!(
+        read_page_title(&pool, "2").await.as_deref(),
+        Some("Changed")
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_related_works_saved_together_never_deadlock(pool: PgPool) {
+    for attempt in 0..5 {
+        let addresses: Vec<String> = (1..=4)
+            .map(|work_number| format!("{work_number}00{attempt}"))
+            .collect();
+        let mut anime_saves = Vec::new();
+        for address in &addresses {
+            let related_addresses: Vec<String> = addresses
+                .iter()
+                .filter(|related_address| *related_address != address)
+                .cloned()
+                .collect();
+            anime_saves.push(build_related_anime_save(&pool, address, &related_addresses).await);
+        }
+        let anime_ids: Vec<_> = anime_saves
+            .iter()
+            .map(|anime_save| anime_save.anime_id)
+            .collect();
+
+        save_anime_together(&pool, anime_saves).await;
+
+        let edge_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM graph_edge WHERE from_id = ANY($1) AND to_id = ANY($1)",
+        )
+        .bind(&anime_ids)
+        .fetch_one(&pool)
+        .await
+        .expect("count graph edges");
+        assert_eq!(edge_count, 12, "each work has one edge to each other work");
+        for address in &addresses {
+            assert_eq!(
+                read_page_source(&pool, address).await,
+                Some(format!("https://myanimelist.net/anime/{address}/Work")),
+                "a page keeps the URL of the work that holds it"
+            );
+        }
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_same_missing_pages_named_in_opposite_order_stores_each_page(pool: PgPool) {
+    for attempt in 0..10 {
+        let mut missing_addresses: Vec<String> = (0..20)
+            .map(|page_number| format!("9{attempt}{page_number:02}"))
+            .collect();
+        let (first_address, second_address) = (format!("1{attempt}"), format!("2{attempt}"));
+        let first_save = build_related_anime_save(&pool, &first_address, &missing_addresses).await;
+        missing_addresses.reverse();
+        let second_save =
+            build_related_anime_save(&pool, &second_address, &missing_addresses).await;
+
+        save_anime_together(&pool, vec![first_save, second_save]).await;
+
+        for address in &missing_addresses {
+            assert_eq!(
+                read_page_source(&pool, address).await,
+                Some(format!("https://myanimelist.net/anime/{address}"))
+            );
+            assert_eq!(
+                read_page_title(&pool, address).await,
+                Some(format!("Work {address}"))
+            );
+        }
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_moving_episode_page_changed_by_other_transaction_does_not_wait(pool: PgPool) {
+    for (address, source) in [
+        (
+            "1:1",
+            Some("https://myanimelist.net/anime/1/Work/episode/1"),
+        ),
+        ("2:1", None),
+    ] {
+        let (anime_id, _) = insert_episode_with_mal_page(&pool, 1, address).await;
+        let new_episode_id = Uuid::now_v7();
+        let page_key =
+            PageKey::new(Provider::Mal, EntityType::Episode, address).expect("valid page key");
+        let anime_save = build_anime_save(
+            anime_id,
+            1,
+            "v1",
+            vec![EpisodeReference {
+                episode_id: new_episode_id,
+                episode_number: 2,
+                title: "Asteroid Blues".to_owned(),
+                page_sources: vec![PageSource {
+                    page_key,
+                    source: source.map(|url| Url::parse(url).expect("valid URL")),
+                    title: None,
+                }],
+                list_entries: Vec::new(),
+            }],
+        );
+        let mut changing_tx = pool.begin().await.expect("begin changing transaction");
+        let changed_pages = sqlx::query(
+            "UPDATE provider_page SET title = 'Changed'
+             WHERE entity_type = 'episode' AND address = $1",
+        )
+        .bind(address)
+        .execute(&mut *changing_tx)
+        .await
+        .expect("change the episode page");
+        assert_eq!(changed_pages.rows_affected(), 1);
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            save_anime(&pool, &anime_save),
+        )
+        .await
+        .expect("the save holds episode rows, so it must not wait for the page")
+        .expect("save work");
+
+        changing_tx.commit().await.expect("commit the change");
+        let holder_id: Uuid =
+            sqlx::query_scalar("SELECT episode_id FROM episode_source WHERE address = $1")
+                .bind(address)
+                .fetch_one(&pool)
+                .await
+                .expect("read the page's episode");
+        assert_eq!(holder_id, new_episode_id);
+    }
 }

@@ -264,6 +264,9 @@ pub(crate) struct RelatingAnimePage {
 
 /// Ensures every `(provider, address)` anime page exists in `provider_page`.
 ///
+/// The insert waits for a save that is changing a stored page. Callers run it before they lock
+/// any stored work, so they take page rows before work rows, the order a save uses.
+///
 /// # Errors
 ///
 /// Returns a database error when the upsert query fails.
