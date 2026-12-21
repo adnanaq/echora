@@ -5760,44 +5760,46 @@ async fn refresh_anime_workflow_user_trigger_requests_due_budgeted_pages_even_wh
 
 #[tokio::test]
 async fn refresh_character_workflow_skips_budgeted_character_pages() -> anyhow::Result<()> {
-    let fake = FakePorts::default();
-    fake.state.lock().expect("lock").pages = RefreshState {
-        pages: vec![
-            build_entity_page(Provider::Mal, EntityType::Character, "1", None, None, 0),
-            build_entity_page(Provider::AniDb, EntityType::Character, "2", None, None, 0),
-        ],
-        merge_version: Some(1),
-        version: 1,
-        is_merge_requested: false,
-    };
-    let character_id = Uuid::now_v7();
-    let outcome = run_with_workers(
-        "test-budgeted-character",
-        fake.clone(),
-        fast_refresh_settings(1),
-        &[Provider::Mal, Provider::AniDb],
-        None,
-        |client| async move {
-            run_refresh_and_wait(
-                &client,
-                RefreshCharacterWorkflow::run,
-                EntityType::Character,
-                &RefreshEntityInput {
-                    entity_id: character_id,
-                    trigger: RefreshTrigger::User,
-                    ..RefreshEntityInput::default()
-                },
-            )
-            .await
-        },
-    )
-    .await?;
-    ensure!(outcome.final_outcome == Some(RefreshOutcome::Succeeded));
-    let state = fake.state.lock().expect("lock");
-    ensure!(state.started_batches.is_empty());
-    ensure!(state.fetch_calls.len() == 1);
-    ensure!(state.fetch_calls[0].0.provider() == Provider::Mal);
-    ensure!(state.recorded_outcomes[0].3 == SEVEN_DAYS_SECONDS);
+    for trigger in [RefreshTrigger::Sweep, RefreshTrigger::User] {
+        let fake = FakePorts::default();
+        fake.state.lock().expect("lock").pages = RefreshState {
+            pages: vec![
+                build_entity_page(Provider::Mal, EntityType::Character, "1", None, None, 0),
+                build_entity_page(Provider::AniDb, EntityType::Character, "2", None, None, 0),
+            ],
+            merge_version: Some(1),
+            version: 1,
+            is_merge_requested: false,
+        };
+        let character_id = Uuid::now_v7();
+        let outcome = run_with_workers(
+            "test-budgeted-character",
+            fake.clone(),
+            fast_refresh_settings(1),
+            &[Provider::Mal, Provider::AniDb],
+            None,
+            |client| async move {
+                run_refresh_and_wait(
+                    &client,
+                    RefreshCharacterWorkflow::run,
+                    EntityType::Character,
+                    &RefreshEntityInput {
+                        entity_id: character_id,
+                        trigger,
+                        ..RefreshEntityInput::default()
+                    },
+                )
+                .await
+            },
+        )
+        .await?;
+        ensure!(outcome.final_outcome == Some(RefreshOutcome::Succeeded));
+        let state = fake.state.lock().expect("lock");
+        ensure!(state.started_batches.is_empty());
+        ensure!(state.fetch_calls.len() == 1);
+        ensure!(state.fetch_calls[0].0.provider() == Provider::Mal);
+        ensure!(state.recorded_outcomes[0].3 == SEVEN_DAYS_SECONDS);
+    }
     Ok(())
 }
 
