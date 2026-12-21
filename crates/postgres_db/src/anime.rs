@@ -485,13 +485,7 @@ async fn save_anime_in_tx(
             .relations
             .iter()
             .map(|relation| &relation.target_page_source)
-            .chain(&input.partial_page_sources)
-            .chain(
-                input
-                    .episodes
-                    .iter()
-                    .flat_map(|episode| episode.page_sources.iter()),
-            ),
+            .chain(&input.partial_page_sources),
     )
     .await?;
     upsert_anime_shared_rows(tx, input).await?;
@@ -519,7 +513,12 @@ async fn save_anime_in_tx(
         )));
     }
 
+    let episode_page_sources = input
+        .episodes
+        .iter()
+        .flat_map(|episode| episode.page_sources.iter());
     if existing_anime.merged_record_hash.as_deref() == Some(input.merged_record_hash.as_str()) {
+        record_referenced_page_sources(tx, episode_page_sources).await?;
         sqlx::query!(
             r#"
             UPDATE anime
@@ -558,6 +557,9 @@ async fn save_anime_in_tx(
         input.traceparent.as_deref(),
     )
     .await?;
+    // The sync locks the pages it links. Filling a page's URL earlier would hold its row while
+    // waiting for that lock, against a fetch of the page, which takes the lock and then the row.
+    record_referenced_page_sources(tx, episode_page_sources).await?;
     emit_anime_outbox_events(
         tx,
         input,

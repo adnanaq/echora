@@ -13,7 +13,10 @@ use crate::episode_sync::{
     ChangedEpisode, SyncPlan, normalize_list_entries, select_desired_page_keys,
 };
 
-/// Locks the episodes the plan writes and applies its episode, page and list entry writes.
+/// Locks the pages and episodes the plan writes, then applies its writes.
+///
+/// The pages are locked before the episodes, the order a page fetch takes them in, so a fetch of
+/// a page that moves between episodes and this save cannot wait for each other.
 ///
 /// The result holds the created and restored episode IDs, then the IDs of existing episodes to
 /// refresh.
@@ -31,6 +34,8 @@ pub(crate) async fn apply_episode_sync_plan(
     now: DateTime<Utc>,
     traceparent: Option<&str>,
 ) -> Result<(Vec<Uuid>, Vec<Uuid>), Error> {
+    let page_links = collect_batch_page_links(plan);
+    lock_linked_pages(tx, &page_links).await?;
     lock_planned_episodes(tx, plan).await?;
     // Numbers are freed before any episode takes one.
     soft_delete_episodes(
@@ -46,7 +51,6 @@ pub(crate) async fn apply_episode_sync_plan(
     restore_deleted_episodes_batch(tx, &plan.restored_episodes).await?;
     bump_changed_episodes_batch(tx, plan).await?;
 
-    let page_links = collect_batch_page_links(plan);
     link_episode_pages_batch(tx, anime_id, &page_links).await?;
     replace_episode_list_entries_batch(tx, plan).await?;
 
@@ -344,6 +348,8 @@ fn collect_batch_page_links(plan: &SyncPlan<'_>) -> Vec<(Uuid, PageKey)> {
 
 /// Links new episode pages, taking them from the work's other episodes when they hold them.
 ///
+/// The caller holds the pages' locks from [`lock_linked_pages`].
+///
 /// # Errors
 ///
 /// Returns an invalid-argument error when a page belongs to another work's episode, or a
@@ -366,18 +372,27 @@ async fn link_episode_pages_batch(
         .collect();
     let episode_ids: Vec<Uuid> = links.iter().map(|(episode_id, _)| *episode_id).collect();
 
-    acquire_page_advisory_locks(tx, &providers, &addresses).await?;
     release_reassigned_pages(tx, anime_id, &providers, &addresses).await?;
     verify_batch_page_ownership(tx, links, &providers, &addresses).await?;
     upsert_episode_page_links(tx, &episode_ids, &providers, &addresses).await
 }
 
-/// Acquires transaction-scoped advisory locks on episode page keys in sorted `COLLATE "C"` order.
-async fn acquire_page_advisory_locks(
+/// Locks the episode pages in `links` for this transaction, in sorted `COLLATE "C"` order.
+///
+/// # Errors
+///
+/// Returns a database error when the lock query fails.
+async fn lock_linked_pages(
     tx: &mut Transaction<'_, Postgres>,
-    providers: &[&str],
-    addresses: &[&str],
+    links: &[(Uuid, PageKey)],
 ) -> Result<(), Error> {
+    if links.is_empty() {
+        return Ok(());
+    }
+    let (providers, addresses): (Vec<&str>, Vec<&str>) = links
+        .iter()
+        .map(|(_, key)| (key.provider().as_str(), key.address().as_str()))
+        .unzip();
     sqlx::query!(
         r#"
         SELECT pg_advisory_xact_lock(hashtextextended(page_key.provider || ':episode:' || page_key.address, 0))
@@ -387,8 +402,8 @@ async fn acquire_page_advisory_locks(
             ORDER BY provider COLLATE "C", address COLLATE "C"
         ) AS page_key
         "#,
-        providers as &[&str],
-        addresses as &[&str],
+        &providers as &[&str],
+        &addresses as &[&str],
     )
     .execute(&mut **tx)
     .await?;
@@ -400,6 +415,10 @@ async fn acquire_page_advisory_locks(
 /// Only missing page rows are inserted, in key order. The save already holds episode rows here,
 /// and `ON CONFLICT DO NOTHING` alone would wait for a stored page an episode's save is changing,
 /// while that save waits for its episode row.
+///
+/// # Errors
+///
+/// Returns a database error when a query fails.
 async fn upsert_episode_page_links(
     tx: &mut Transaction<'_, Postgres>,
     episode_ids: &[Uuid],

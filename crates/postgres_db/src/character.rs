@@ -20,7 +20,9 @@ use tracing::Level;
 use uuid::Uuid;
 
 use crate::anime::{FieldCorrectionRecord, LoadedSourcePage, decompress_body};
-use crate::anime_relations::{SourceMaterialXrefInput, lock_anime_pages_shared};
+use crate::anime_relations::{
+    PageLockMode, SourceMaterialXrefInput, lock_anime_pages_shared, lock_source_material_xrefs,
+};
 use crate::begin_read_snapshot;
 use crate::outbox::insert_catalogue_outbox_event;
 use crate::provider_page::{
@@ -579,13 +581,16 @@ fn validate_save_character_input(input: &SaveCharacterInput) -> Result<(), Error
 /// A page no work has related yet is added to `source_material_xref` with its URL, its title
 /// and no source material, so a read shows the entry's URL and title. A work's save that later
 /// relates the source material attaches the page to it. Several entries naming one page give
-/// the longest URL and the first title. The rows are written in page key order:
+/// the longest URL and the first title.
 ///
-/// - A missing row is added with `ON CONFLICT DO NOTHING`, which does not lock a row that
-///   already exists.
+/// The pages are locked shared first, so this save waits for a work's save of the same pages but
+/// not for other characters. The rows are then written in page key order:
+///
+/// - Only missing rows are inserted. `ON CONFLICT DO NOTHING` alone would wait for a recorded row
+///   another character's save has just given a title.
 /// - A recorded row keeps its URL, which the work relating the page owns, and gets the title
-///   only while its title is empty. The fill takes rows locked with `SKIP LOCKED`, so the save
-///   never waits on a row another transaction writes; a later save fills a row skipped here.
+///   only while its title is empty. The fill takes rows locked with `SKIP LOCKED`, since another
+///   character's save holding the row is giving it a title too.
 ///
 /// # Errors
 ///
@@ -594,6 +599,12 @@ async fn record_mangaography_pages(
     tx: &mut Transaction<'_, Postgres>,
     mangaography: &[CharacterMangaographyInput],
 ) -> Result<(), Error> {
+    lock_source_material_xrefs(
+        tx,
+        mangaography.iter().flat_map(|entry| entry.xrefs.iter()),
+        PageLockMode::Shared,
+    )
+    .await?;
     let details_by_page = collect_named_page_details(
         mangaography
             .iter()
@@ -630,8 +641,14 @@ async fn record_mangaography_pages(
         ),
         added AS (
             INSERT INTO source_material_xref (provider, external_id, source, title)
-            SELECT provider, external_id, source, title
+            SELECT named.provider, named.external_id, named.source, named.title
             FROM named
+            WHERE NOT EXISTS (
+                SELECT 1 FROM source_material_xref stored_xref
+                WHERE stored_xref.provider = named.provider
+                  AND stored_xref.external_id = named.external_id
+            )
+            ORDER BY named.provider, named.external_id
             ON CONFLICT (provider, external_id) DO NOTHING
         ),
         untitled AS (

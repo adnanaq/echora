@@ -781,6 +781,56 @@ async fn read_relation_target_ids(
     Ok(target_ids)
 }
 
+/// Whether saves can hold a lock on the same page side by side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PageLockMode {
+    /// Held by a save that only names the page, together with other such saves.
+    Shared,
+    /// Held by a save that decides which entity the page belongs to, and by no other.
+    Exclusive,
+}
+
+/// Locks source material pages for this transaction, in ascending hash order.
+///
+/// Every save takes this lock before it writes the pages' `source_material_xref` rows, so no save
+/// holds one page's row while it waits for another's. A work's save takes it
+/// [`PageLockMode::Exclusive`], and a character's save [`PageLockMode::Shared`].
+///
+/// # Errors
+///
+/// Returns a database error when the lock query fails.
+pub(crate) async fn lock_source_material_xrefs<'a>(
+    tx: &mut Transaction<'_, Postgres>,
+    xrefs: impl IntoIterator<Item = &'a SourceMaterialXrefInput>,
+    lock_mode: PageLockMode,
+) -> Result<(), Error> {
+    let (providers, external_ids): (Vec<&str>, Vec<&str>) = xrefs
+        .into_iter()
+        .map(|xref| (xref.provider.as_str(), xref.external_id.as_str()))
+        .unzip();
+    if providers.is_empty() {
+        return Ok(());
+    }
+    sqlx::query!(
+        "WITH ordered_locks AS MATERIALIZED (
+             SELECT DISTINCT hashtextextended(
+                 'source_material_xref:' || xref.provider || ':' || xref.external_id, 0
+             ) AS lock_key
+             FROM UNNEST($1::text[], $2::text[]) AS xref(provider, external_id)
+             ORDER BY lock_key
+         )
+         SELECT CASE WHEN $3 THEN pg_advisory_xact_lock_shared(lock_key)
+                     ELSE pg_advisory_xact_lock(lock_key) END
+         FROM ordered_locks",
+        &providers as &[&str],
+        &external_ids as &[&str],
+        lock_mode == PageLockMode::Shared,
+    )
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 /// Replaces a work's source material links, creating or updating the shared rows.
 ///
 /// # Errors
@@ -798,23 +848,14 @@ async fn replace_anime_source_materials(
     .execute(&mut **tx)
     .await?;
 
-    // Lock all source-material xref keys in sorted order before touching shared
-    // rows so concurrent saves cannot deadlock or create duplicate rows.
-    let mut xref_locks: BTreeSet<(&str, &str)> = BTreeSet::new();
-    for material in materials {
-        for xref in &material.xrefs {
-            xref_locks.insert((xref.provider.as_str(), xref.external_id.as_str()));
-        }
-    }
-    for (provider, external_id) in xref_locks {
-        sqlx::query!(
-            "SELECT pg_advisory_xact_lock(hashtextextended('source_material_xref:' || $1 || ':' || $2, 0))",
-            provider,
-            external_id,
-        )
-        .execute(&mut **tx)
-        .await?;
-    }
+    // The pages are locked before their rows are read, so two saves cannot both find a page
+    // missing and create its source material twice.
+    lock_source_material_xrefs(
+        tx,
+        materials.iter().flat_map(|material| material.xrefs.iter()),
+        PageLockMode::Exclusive,
+    )
+    .await?;
 
     let mut ordered_materials: Vec<&AnimeSourceMaterialInput> = materials.iter().collect();
     ordered_materials.sort_by_key(|material| {
