@@ -1273,6 +1273,29 @@ async fn save_anime_stores_songs_links_streaming_stats_broadcast_and_hiatus() ->
     .await?;
     assert_eq!(contextual_rank, 1);
 
+    for season in [None, Some("SPRING")] {
+        sqlx::query!(
+            "INSERT INTO anime_statistics_contextual_rank
+                 (anime_id, provider, context, rank, format, year, season)
+             VALUES ($1, 'mal', 'most popular', 3, NULL, 2004, $2)",
+            anime_id,
+            season,
+        )
+        .execute(&pool)
+        .await?;
+    }
+    assert_unique_violation(
+        sqlx::query!(
+            "INSERT INTO anime_statistics_contextual_rank
+                 (anime_id, provider, context, rank, format, year, season)
+             VALUES ($1, 'mal', 'most popular', 5, NULL, 2004, NULL)",
+            anime_id,
+        )
+        .execute(&pool)
+        .await,
+        "second ranking with the same context, format, year and an absent season",
+    );
+
     sqlx::query!("DELETE FROM outbox WHERE entity_id = $1", anime_id)
         .execute(&pool)
         .await?;

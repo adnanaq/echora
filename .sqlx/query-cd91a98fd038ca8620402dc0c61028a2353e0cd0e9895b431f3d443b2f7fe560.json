@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO anime_statistics_contextual_rank\n                 (anime_id, provider, context, rank, format, year, season)\n             VALUES ($1, 'mal', 'most popular', 3, NULL, 2004, $2)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "cd91a98fd038ca8620402dc0c61028a2353e0cd0e9895b431f3d443b2f7fe560"
+}

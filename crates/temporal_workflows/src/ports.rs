@@ -42,6 +42,9 @@ pub(crate) const PROVIDER_UNREACHABLE_FAILURE_TYPE: &str = "ProviderUnreachable"
 /// Application failure type of a `refresh_page` whose provider answered with an error.
 pub(crate) const PROVIDER_ERROR_RESPONSE_FAILURE_TYPE: &str = "ProviderErrorResponse";
 
+/// Application failure type of an activity whose Echora service refused the connection.
+pub(crate) const INTERNAL_SERVICE_UNREACHABLE_FAILURE_TYPE: &str = "InternalServiceUnreachable";
+
 /// Internal classification driving Temporal retry behavior for [`PortError`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PortErrorKind {
@@ -55,6 +58,8 @@ enum PortErrorKind {
     ProviderUnreachable,
     /// Provider answered with an error in place of the page.
     ProviderErrorResponse,
+    /// An Echora service, such as the Enrichment or PostgreSQL Service, refused the connection.
+    InternalServiceUnreachable,
 }
 
 /// Canonical error returned by [`CatalogueDataPort`] or [`WorkflowStarterPort`].
@@ -148,6 +153,22 @@ impl PortError {
         Self::new(PortErrorKind::ProviderErrorResponse, message)
     }
 
+    /// Creates a transient error for an Echora service that refused the connection.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use temporal_workflows::PortError;
+    ///
+    /// let error = PortError::internal_service_unreachable("connection refused");
+    /// assert!(error.is_internal_service_unreachable());
+    /// assert!(error.is_retryable());
+    /// ```
+    #[must_use]
+    pub fn internal_service_unreachable(message: impl Into<String>) -> Self {
+        Self::new(PortErrorKind::InternalServiceUnreachable, message)
+    }
+
     fn new(kind: PortErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
@@ -191,6 +212,7 @@ impl PortError {
             PortErrorKind::Retryable
                 | PortErrorKind::ProviderUnreachable
                 | PortErrorKind::ProviderErrorResponse
+                | PortErrorKind::InternalServiceUnreachable
         )
     }
 
@@ -210,6 +232,12 @@ impl PortError {
     #[must_use]
     pub const fn is_provider_error_response(&self) -> bool {
         matches!(self.kind, PortErrorKind::ProviderErrorResponse)
+    }
+
+    /// Returns `true` when an Echora service refused the connection.
+    #[must_use]
+    pub const fn is_internal_service_unreachable(&self) -> bool {
+        matches!(self.kind, PortErrorKind::InternalServiceUnreachable)
     }
 
     /// Converts this error into an [`ActivityError`] preserving its retry classification.
@@ -274,6 +302,9 @@ impl From<PortError> for ApplicationFailure {
                 .build(),
             PortErrorKind::ProviderErrorResponse => Self::builder(error)
                 .type_name(PROVIDER_ERROR_RESPONSE_FAILURE_TYPE.to_owned())
+                .build(),
+            PortErrorKind::InternalServiceUnreachable => Self::builder(error)
+                .type_name(INTERNAL_SERVICE_UNREACHABLE_FAILURE_TYPE.to_owned())
                 .build(),
         }
     }

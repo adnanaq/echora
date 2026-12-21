@@ -264,6 +264,7 @@ async fn grpc_catalogue_adapter_covers_happy_blocked_transient_aborted_and_page_
         .await
         .expect_err("transient error must propagate for Temporal retries");
     assert!(transient_err.is_retryable());
+    assert!(!transient_err.is_internal_service_unreachable());
     state.lock().expect("lock").fail_fetch_page_transient = false;
 
     state.lock().expect("lock").fail_fetch_page_blocked = true;
@@ -1192,6 +1193,28 @@ async fn start_budgeted_fetchers_starts_one_per_provider_and_requests_reach_runn
         start_error.to_string(),
         "failed to start the budgeted fetcher of anidb as workflow \"budgeted-fetch-anidb\""
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn grpc_catalogue_adapter_refused_connection_is_internal_service_unreachable()
+-> anyhow::Result<()> {
+    let closed_port = std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .port();
+    let channel = Channel::from_shared(format!("http://127.0.0.1:{closed_port}"))?.connect_lazy();
+    let adapter = GrpcCatalogueAdapter::new(
+        build_postgres_client(channel.clone()),
+        build_enrichment_client(channel),
+    );
+    let page_key = PageKey::new(Provider::AniDb, EntityType::Anime, "23")?;
+    let refused = adapter
+        .fetch_and_store_page(page_key, Duration::from_secs(60))
+        .await
+        .expect_err("nothing listens on a closed port");
+    assert!(refused.is_internal_service_unreachable(), "{refused}");
+    assert!(refused.is_retryable());
+    assert!(!refused.is_provider_unreachable());
     Ok(())
 }
 

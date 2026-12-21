@@ -344,9 +344,12 @@ erDiagram
     int members
   }
   anime_statistics_contextual_rank {
-    uuid anime_id PK
-    text provider PK
-    text context PK
+    uuid anime_id UK
+    text provider UK
+    text context UK
+    text format UK
+    smallint year UK
+    text season UK
     int rank
   }
   anime_broadcast {
@@ -1290,17 +1293,22 @@ CREATE TABLE anime_statistics (  -- (ECHO-101)
   PRIMARY KEY (anime_id, provider)
 );
 
--- Statistics.contextual_ranks (ECHO-101) (ECHO-133)
+-- Statistics.contextual_ranks (ECHO-101) (ECHO-133). A provider can give one context for a
+-- year and again for a season of it, such as AniList's "highest rated" for 2011 and for
+-- Fall 2011, so a ranking is the context with its format, year and season. Any of those three
+-- can be absent, which a primary key cannot hold, so the key is a unique constraint with
+-- NULLS NOT DISTINCT. A save refuses two rankings that share all four. (ECHO-189)
 CREATE TABLE anime_statistics_contextual_rank (
   anime_id     uuid NOT NULL,
   provider     text NOT NULL,
-  context      text NOT NULL,                  -- e.g. 'highest rated all time'
+  context      text NOT NULL,                  -- e.g. 'highest rated', 'most popular all time'
   rank         int NOT NULL CHECK (rank > 0),
   is_all_time  boolean,
   format       text,
   season       text REFERENCES anime_season(value),
   year         smallint CHECK (year >= 1900),
-  PRIMARY KEY (anime_id, provider, context),
+  CONSTRAINT anime_statistics_contextual_rank_ranking_key
+    UNIQUE NULLS NOT DISTINCT (anime_id, provider, context, format, year, season),
   FOREIGN KEY (anime_id, provider)
     REFERENCES anime_statistics(anime_id, provider) ON DELETE CASCADE
 );
@@ -2748,7 +2756,7 @@ Every field of the canonical models in `libs/common/src/common/models/anime.py` 
 - `external_sources` → `anime_external_source`, with each URL's platform and language in `external_source`.
 - `streaming_sources` → `anime_streaming_source` and `anime_streaming_source_subtitle_language`, with each URL's platform in `external_source`.
 - `images` → `anime_image` (types `cover`, `poster`, `banner`).
-- `statistics` → `anime_statistics` and `anime_statistics_contextual_rank`, one row per provider.
+- `statistics` → `anime_statistics`, one row per provider, and `anime_statistics_contextual_rank`, one row per ranking that provider gives. (ECHO-189)
 - `companies` → `company`, `company_xref`, `anime_company`, one row per role.
 - `broadcast` → `anime_broadcast`. `hiatus` → `anime_hiatus`, a row per change.
 - `related_anime` → `anime_related_anime`, by the target's page; the target work is found by the join.

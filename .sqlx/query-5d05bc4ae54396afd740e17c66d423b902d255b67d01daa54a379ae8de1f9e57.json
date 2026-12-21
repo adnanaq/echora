@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT provider, context, rank, is_all_time, format, season, year\n         FROM anime_statistics_contextual_rank\n         WHERE anime_id = $1 ORDER BY provider, context",
+  "query": "SELECT provider, context, rank, is_all_time, format, season, year\n           FROM anime_statistics_contextual_rank\n           WHERE anime_id = $1\n           ORDER BY provider, rank, context COLLATE \"C\", format COLLATE \"C\" NULLS FIRST,\n                    year NULLS FIRST, season COLLATE \"C\" NULLS FIRST, is_all_time NULLS FIRST",
   "describe": {
     "columns": [
       {
@@ -54,5 +54,5 @@
       true
     ]
   },
-  "hash": "5607e7040008554c782df59ab192da717d2c32d4f81bb5ffa4d4d85df6533d85"
+  "hash": "5d05bc4ae54396afd740e17c66d423b902d255b67d01daa54a379ae8de1f9e57"
 }
