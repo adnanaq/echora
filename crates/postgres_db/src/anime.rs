@@ -473,8 +473,9 @@ async fn save_anime_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     input: &SaveAnimeInput,
 ) -> Result<SaveAnimeOutcome, Error> {
-    // Every path takes page locks, then shared rows, then entity rows, so two writers
-    // always lock in the same order; see lock_relation_target_pages.
+    // Every path takes the locks of the work pages it names, then shared rows, then entity rows,
+    // so two writers always lock in the same order; see lock_relation_target_pages. The manga and
+    // episode pages are locked after the work's row, each before its own rows are written.
     crate::anime_relations::lock_relation_target_pages(tx, &input.relations_and_graph.relations)
         .await?;
     record_page_sources(tx, EntityType::Anime, input.anime_id, &input.page_sources).await?;
@@ -485,13 +486,7 @@ async fn save_anime_in_tx(
             .relations
             .iter()
             .map(|relation| &relation.target_page_source)
-            .chain(&input.partial_page_sources)
-            .chain(
-                input
-                    .episodes
-                    .iter()
-                    .flat_map(|episode| episode.page_sources.iter()),
-            ),
+            .chain(&input.partial_page_sources),
     )
     .await?;
     upsert_anime_shared_rows(tx, input).await?;
@@ -519,7 +514,12 @@ async fn save_anime_in_tx(
         )));
     }
 
+    let episode_page_sources = input
+        .episodes
+        .iter()
+        .flat_map(|episode| episode.page_sources.iter());
     if existing_anime.merged_record_hash.as_deref() == Some(input.merged_record_hash.as_str()) {
+        record_referenced_page_sources(tx, episode_page_sources).await?;
         sqlx::query!(
             r#"
             UPDATE anime
@@ -558,6 +558,9 @@ async fn save_anime_in_tx(
         input.traceparent.as_deref(),
     )
     .await?;
+    // The sync locks the pages it links. Filling a page's URL earlier would hold its row while
+    // waiting for that lock, against a fetch of the page, which takes the lock and then the row.
+    record_referenced_page_sources(tx, episode_page_sources).await?;
     emit_anime_outbox_events(
         tx,
         input,

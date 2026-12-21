@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH ordered_locks AS MATERIALIZED (\n             SELECT DISTINCT hashtextextended(\n                 'source_material_xref:' || xref.provider || ':' || xref.external_id, 0\n             ) AS lock_key\n             FROM UNNEST($1::text[], $2::text[]) AS xref(provider, external_id)\n             ORDER BY lock_key\n         )\n         SELECT CASE WHEN $3 THEN pg_advisory_xact_lock_shared(lock_key)\n                     ELSE pg_advisory_xact_lock(lock_key) END\n         FROM ordered_locks",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "pg_advisory_xact_lock",
+        "type_info": "Void"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "TextArray",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "d440c8f892e975f000e71069d73869ac961159a927041ee43a11fe2fb2da7589"
+}

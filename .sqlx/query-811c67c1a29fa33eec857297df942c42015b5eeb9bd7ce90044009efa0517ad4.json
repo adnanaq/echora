@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO provider_page (provider, entity_type, address)\n        SELECT DISTINCT page_key.provider, 'episode', page_key.address\n        FROM UNNEST($1::text[], $2::text[]) AS page_key(provider, address)\n        WHERE NOT EXISTS (\n            SELECT 1 FROM provider_page stored_page\n            WHERE stored_page.provider = page_key.provider\n              AND stored_page.entity_type = 'episode'\n              AND stored_page.address = page_key.address\n        )\n        ORDER BY page_key.provider, page_key.address\n        ON CONFLICT (provider, entity_type, address) DO NOTHING\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "811c67c1a29fa33eec857297df942c42015b5eeb9bd7ce90044009efa0517ad4"
+}

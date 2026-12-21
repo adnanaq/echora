@@ -210,10 +210,19 @@ pub(crate) fn collect_named_page_details<'a, K: Ord>(
 /// any entity holds the page. The entity that later holds the page replaces it with the URL
 /// its own merge chooses, through [`record_page_sources`].
 ///
-/// A missing page row is added with `ON CONFLICT DO NOTHING`, which does not lock a row that
-/// already exists. An empty URL or title is filled only on rows locked with `SKIP LOCKED`: a row
-/// another save holds is skipped, since that save is the page's holder or another save
-/// filling the same URL. The save therefore never waits on a page row another save holds.
+/// Only missing page rows are inserted. `ON CONFLICT DO NOTHING` alone would wait for another
+/// save's uncommitted change to a stored row, and two saves that each change their own page and
+/// name the other's would then deadlock. It stays for a page another save adds at the same
+/// moment, and the rows are added in key order, so two saves adding the same pages wait for each
+/// other in one order.
+///
+/// An empty URL or title is filled only on rows locked with `SKIP LOCKED`: a row another save
+/// holds is skipped, since that save is the page's holder or another save filling the same URL.
+/// The save therefore never waits on a stored page row another save holds.
+///
+/// A skipped URL can stay missing for a while. When a page moves to another episode while the
+/// first episode is being saved, that save holds the row and then fails its version check, so
+/// neither save stores the URL. The move requests a merge of the page's new episode, which does.
 ///
 /// # Errors
 ///
@@ -258,8 +267,15 @@ pub(crate) async fn record_referenced_page_sources<'a>(
         ),
         added AS (
             INSERT INTO provider_page (provider, entity_type, address, source, title)
-            SELECT provider, entity_type, address, source, title
+            SELECT named.provider, named.entity_type, named.address, named.source, named.title
             FROM named
+            WHERE NOT EXISTS (
+                SELECT 1 FROM provider_page stored_page
+                WHERE stored_page.provider = named.provider
+                  AND stored_page.entity_type = named.entity_type
+                  AND stored_page.address = named.address
+            )
+            ORDER BY named.provider, named.entity_type, named.address
             ON CONFLICT (provider, entity_type, address) DO NOTHING
         ),
         unnamed AS (
