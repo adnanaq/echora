@@ -84,14 +84,24 @@ CREATE TABLE anime_company (
 
 CREATE INDEX anime_company_company_idx ON anime_company(company_id);
 
+-- A node can live in any of four tables, so an edge has no foreign key to its nodes: every
+-- delete of a node removes its edges in the same transaction. The shape key refuses an edge type
+-- between node types it does not join.
 CREATE TABLE graph_edge (
   from_id         uuid NOT NULL,
-  from_node_type  text NOT NULL REFERENCES graph_node_type(value),
+  from_node_type  text NOT NULL,
   to_id           uuid NOT NULL,
-  to_node_type    text NOT NULL REFERENCES graph_node_type(value),
-  edge_type       text NOT NULL REFERENCES graph_edge_type(value),
-  PRIMARY KEY (from_id, to_id, edge_type)
+  to_node_type    text NOT NULL,
+  edge_type       text NOT NULL,
+  PRIMARY KEY (from_id, to_id, edge_type),
+  FOREIGN KEY (edge_type, from_node_type, to_node_type)
+    REFERENCES graph_edge_shape(edge_type, from_node_type, to_node_type)
 );
+
+-- Two works have at most one edge each way: the pair's type is decided once, and a work's page
+-- shows the type graph walks follow.
+CREATE UNIQUE INDEX graph_edge_anime_pair_key ON graph_edge(from_id, to_id)
+  WHERE from_node_type = 'anime' AND to_node_type = 'anime';
 
 CREATE INDEX graph_edge_from_idx ON graph_edge(from_id, from_node_type, edge_type);
 CREATE INDEX graph_edge_to_idx   ON graph_edge(to_id,   to_node_type,   edge_type);
