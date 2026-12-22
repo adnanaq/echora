@@ -558,20 +558,27 @@ def test_anidb_and_anisearch_episode_extraction_and_page_key_matching() -> None:
     anisearch_main = b"""<html><head>
 <link rel="canonical" href="https://www.anisearch.com/anime/2227,one-piece"/>
 </head><body><h1>One Piece</h1></body></html>"""
-    anisearch_eps = b"""<html><body>
-<table class="episodes">
-  <tr data-episode="true">
-    <th itemprop="episodeNumber">1</th>
-    <td data-title="Runtime"><div lang="ja">24 min</div></td>
-    <td data-title="Date of Original Release"><div lang="ja">20.10.1999</div></td>
-    <td data-title="Title"><div lang="en"><span itemprop="name">I'm Luffy!</span></div></td>
-  </tr>
-  <tr data-episode="true">
-    <th itemprop="episodeNumber"></th>
-    <td data-title="Title"><div lang="en"><span itemprop="name">Missing number</span></div></td>
-  </tr>
-</table>
-</body></html>"""
+    anisearch_eps = b"""<html><body><div class="episodes-list">
+<article class="episode-card">
+  <div class="episode-side"><span class="episode-index-number" itemprop="episodeNumber">1</span></div>
+  <div class="episode-body">
+    <div class="episode-translation" lang="en">
+      <span class="episode-title" itemprop="name">I'm Luffy!</span>
+    </div>
+    <div class="episode-translation" lang="ja">
+      <div class="episode-meta"><span>24 min</span><span class="episode-meta-separator">&#183;</span><span>20.10.1999</span></div>
+    </div>
+  </div>
+</article>
+<article class="episode-card">
+  <div class="episode-side"><span class="episode-index-number" itemprop="episodeNumber"></span></div>
+  <div class="episode-body">
+    <div class="episode-translation" lang="en">
+      <span class="episode-title" itemprop="name">Missing number</span>
+    </div>
+  </div>
+</article>
+</div></body></html>"""
 
     known_id = "0195b42a-0000-7000-8000-000000000555"
     req = MergeAnimeRequest(
