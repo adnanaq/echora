@@ -17,8 +17,9 @@ use postgres_db::{
     AnimeExternalSourceInput, AnimeHiatusInput, AnimeImageInput, AnimeRelationInput,
     AnimeRelationsAndGraphInput, AnimeScheduleAndStatsInput, AnimeSourceMaterialInput,
     AnimeStatisticsInput, AnimeStreamingSourceInput, AnimeThemeInput, AnimeThemeSongInput,
-    AnimeTitleInput, AnimeTrailerInput, CompanyXrefInput, EpisodeRangeInput, EpisodeReference,
-    PageSource, SaveAnimeInput, SaveCharacterInput, SaveEpisodeInput, SourceMaterialXrefInput,
+    AnimeTitleInput, AnimeTrailerInput, CompanyXrefInput, DefinedTermInput, EpisodeRangeInput,
+    EpisodeReference, PageSource, SaveAnimeInput, SaveCharacterInput, SaveEpisodeInput,
+    SourceMaterialXrefInput,
 };
 use sqlx::PgPool;
 use url::Url;
@@ -279,6 +280,15 @@ pub async fn read_row_versions<'table>(
     versions_by_table
 }
 
+/// Builds a genre, tag, demographic, content warning or trait as the merge sends it.
+pub fn build_defined_term(key: &str, name: &str, provider_rank: i16) -> DefinedTermInput {
+    DefinedTermInput {
+        key: key.to_owned(),
+        name: name.to_owned(),
+        provider_rank,
+    }
+}
+
 /// Builds work details with a value in every detail table.
 pub fn build_full_anime_details() -> AnimeDetailsInput {
     AnimeDetailsInput {
@@ -287,10 +297,10 @@ pub fn build_full_anime_details() -> AnimeDetailsInput {
             title: "Cowboy Bebop".to_owned(),
         }],
         synonyms: vec!["Bebop".to_owned()],
-        genres: vec!["Action".to_owned()],
-        tags: vec!["Space".to_owned()],
-        demographics: vec!["Shounen".to_owned()],
-        content_warnings: vec!["Violence".to_owned()],
+        genres: vec![build_defined_term("action", "Action", 1)],
+        tags: vec![build_defined_term("space", "Space", 2)],
+        demographics: vec![build_defined_term("shounen", "Shounen", 1)],
+        content_warnings: vec![build_defined_term("violence", "Violence", 2)],
         themes: vec![AnimeThemeInput {
             name: "Space".to_owned(),
             description: Some("Outer space setting".to_owned()),

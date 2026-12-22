@@ -111,14 +111,19 @@ def test_build_anime_proto_populates_all_fields_and_sorts() -> None:
         "status": "FINISHED",
         "type": "TV",
         "atmosphere": ["unhurried pacing", "rain-soaked neon"],
-        "content_warnings": ["Violence"],
-        "demographics": ["Shounen"],
-        "genres": ["Drama", "Action"],
+        "content_warnings": [
+            {"name": "Violence", "key": "violence", "provider_rank": 2}
+        ],
+        "demographics": [{"name": "Shounen", "key": "shounen", "provider_rank": 1}],
+        "genres": [
+            {"name": "Drama", "key": "drama", "provider_rank": 1},
+            {"name": "Action", "key": "action", "provider_rank": 1},
+        ],
         "mood": ["melancholic", "bittersweet"],
         "sources": ["https://myanimelist.net/anime/1"],
         "partial_sources": ["https://anidb.net/anime/2"],
         "synonyms": ["FTA"],
-        "tags": ["Time Loop"],
+        "tags": [{"name": "Time Loop", "key": "timeloop", "provider_rank": 2}],
         "opening_themes": [
             {
                 "title": "Opening 1",
@@ -259,7 +264,10 @@ def test_build_anime_proto_populates_all_fields_and_sorts() -> None:
     assert proto.season == anime_pb2.ANIME_SEASON_SPRING
     assert proto.rating == anime_pb2.ANIME_RATING_PG13
     assert proto.source_material == anime_pb2.SOURCE_MATERIAL_TYPE_MANGA
-    assert list(proto.genres) == ["Action", "Drama"]
+    assert [(g.key, g.name, g.provider_rank) for g in proto.genres] == [
+        ("action", "Action", 1),
+        ("drama", "Drama", 1),
+    ]
     assert [
         (song.title, song.artist, [(r.range_start, r.range_end) for r in song.episodes])
         for song in proto.opening_themes
@@ -419,7 +427,7 @@ def test_apply_field_corrections_guards_invalid_paths_types_and_protected_fields
             "id": "anime-safe",
             "title": "Original",
             "episode_count": 12,
-            "genres": ["Action"],
+            "genres": [{"name": "Action", "key": "action", "provider_rank": 1}],
             "status": "ONGOING",
         }
     )
@@ -495,7 +503,7 @@ def test_apply_field_corrections_guards_invalid_paths_types_and_protected_fields
     assert anime.entity_type == anime_pb2.ENTITY_TYPE_ANIME
     assert anime.title == "Original"
     assert anime.episode_count == 12
-    assert list(anime.genres) == ["Action"]
+    assert [genre.name for genre in anime.genres] == ["Action"]
     assert anime.status == anime_pb2.ANIME_STATUS_ONGOING
     assert anime.titles["en"] == "English Title"
     assert "ja" not in anime.titles

@@ -14,8 +14,8 @@ use sqlx::PgPool;
 use url::Url;
 
 use crate::support::{
-    build_anime_save, build_character_save, build_mal_page_source, insert_unmerged_anime,
-    insert_unmerged_character, link_character_page, link_mal_anime_pages,
+    build_anime_save, build_character_save, build_defined_term, build_mal_page_source,
+    insert_unmerged_anime, insert_unmerged_character, link_character_page, link_mal_anime_pages,
 };
 
 #[sqlx::test(migrations = "./migrations")]
@@ -103,7 +103,7 @@ async fn read_visible_character_lists_only_visible_works_with_titles(pool: PgPoo
     character_save.favorites = Some(10_000);
     character_save.name_variations = vec!["Spike".to_owned()];
     character_save.nicknames = vec!["Swimming Bird".to_owned()];
-    character_save.traits = vec!["Cool".to_owned()];
+    character_save.traits = vec![build_defined_term("cool", "Cool", 1)];
     character_save.images = vec!["https://cdn.example/spike.jpg".to_owned()];
     character_save.attributes = BTreeMap::from([
         ("age".to_owned(), "27".to_owned()),

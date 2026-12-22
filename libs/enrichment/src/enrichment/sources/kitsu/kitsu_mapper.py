@@ -25,6 +25,7 @@ from common.models.anime import (
     ThemeEntry,
     TrailerEntry,
     VoiceActor,
+    build_defined_terms,
 )
 from common.utils.datetime_utils import (
     determine_anime_season,
@@ -169,7 +170,7 @@ def anime_from_kitsu(anime: KitsuAnime) -> dict[str, Any]:
         season=season,
         is_nsfw=attrs.nsfw,
         rating=rating,
-        genres=anime.genres,
+        genres=build_defined_terms(anime.genres),
         themes=anime.themes,
         synonyms=attrs.abbreviatedTitles,
         sources=[_kitsu_page("anime", anime.id)],

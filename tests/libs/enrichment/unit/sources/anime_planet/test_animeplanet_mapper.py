@@ -261,7 +261,7 @@ def test_anime_from_animeplanet_genres_and_tags_merged_without_repeats_or_blanks
     mapped = anime_from_animeplanet(
         _anime(genres=["Action", "Comedy"], tags=["Comedy", "", "Pirates"])
     )
-    assert mapped["tags"] == ["Action", "Comedy", "Pirates"]
+    assert [term["name"] for term in mapped["tags"]] == ["Action", "Comedy", "Pirates"]
 
 
 def test_anime_from_animeplanet_cover_becomes_cover_image() -> None:
@@ -436,7 +436,11 @@ def test_character_from_animeplanet_profile_fields_map_to_character_fields() -> 
     )
     assert mapped["favorites"] == 36485
     assert mapped["description"] == "Captain of the Straw Hats."
-    assert (mapped["traits"], mapped["nicknames"], mapped["images"]) == (
+    assert (
+        [term["name"] for term in mapped["traits"]],
+        mapped["nicknames"],
+        mapped["images"],
+    ) == (
         ["Pirate"],
         ["Straw Hat"],
         ["https://cdn/luffy.jpg"],

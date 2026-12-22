@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT tag.key, tag.name, tag.provider_rank\n         FROM anime_tag JOIN tag ON tag.key = anime_tag.tag_key\n         WHERE anime_tag.anime_id = $1 ORDER BY tag.key",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "key",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "provider_rank",
+        "type_info": "Int2"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "51f366cb23b1c295ef7720b8c9225ede6f9e57029b2df1c4e5e13eb5daed3c7f"
+}

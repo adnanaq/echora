@@ -250,6 +250,15 @@ message ThemeEntry {
   optional string description = 2;
 }
 
+// A genre, tag, demographic, content warning or trait. A provider's record holds only the
+// name. The merge adds the key every spelling of the word shares and the rank of the
+// spelling it kept; a read gives the key and the word's one label as the name.
+message DefinedTerm {
+  string name = 1;
+  optional string key = 2;
+  optional int32 provider_rank = 3;
+}
+
 message EpisodeRange {
   int32 range_start = 1;
   optional int32 range_end = 2;
@@ -377,7 +386,7 @@ message Character {
   repeated CharacterRole roles = 7;
   repeated string anime_ids = 8;
   repeated Ography animeography = 9;
-  repeated string traits = 10;
+  repeated DefinedTerm traits = 10;
   repeated string images = 11;
   repeated Ography mangaography = 12;
   repeated string name_variations = 13;
@@ -433,17 +442,17 @@ message Anime {
   optional string title_japanese = 14;
   AnimeType type = 15;
   optional int32 year = 16;
-  repeated string content_warnings = 17;
-  repeated string demographics = 18;
+  repeated DefinedTerm content_warnings = 17;
+  repeated DefinedTerm demographics = 18;
   repeated ThemeSong ending_themes = 19;
-  repeated string genres = 20;
+  repeated DefinedTerm genres = 20;
   repeated ThemeSong opening_themes = 21;
   map<string, RelatedAnimeList> related_anime = 22;
   map<string, RelatedSourceMaterialList> related_source_material = 23;
   repeated string sources = 24;
   repeated StreamingEntry streaming_sources = 25;
   repeated string synonyms = 26;
-  repeated string tags = 27;
+  repeated DefinedTerm tags = 27;
   repeated ThemeEntry themes = 28;
   repeated TrailerEntry trailers = 29;
   AiredDates aired_dates = 30;

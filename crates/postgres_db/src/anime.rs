@@ -889,10 +889,21 @@ mod tests {
                     title: "Monster".to_owned(),
                 }],
                 synonyms: vec!["MONSTER".to_owned()],
-                genres: vec!["Mystery".to_owned(), "Thriller".to_owned()],
-                tags: vec!["Psychological".to_owned()],
-                demographics: vec!["Seinen".to_owned()],
-                content_warnings: vec!["Violence".to_owned()],
+                genres: vec![
+                    crate::defined_term::build_test_defined_term("mystery", "Mystery", 1),
+                    crate::defined_term::build_test_defined_term("thriller", "Thriller", 1),
+                ],
+                tags: vec![crate::defined_term::build_test_defined_term(
+                    "psychological",
+                    "Psychological",
+                    2,
+                )],
+                demographics: vec![crate::defined_term::build_test_defined_term(
+                    "seinen", "Seinen", 1,
+                )],
+                content_warnings: vec![crate::defined_term::build_test_defined_term(
+                    "violence", "Violence", 2,
+                )],
                 themes: vec![AnimeThemeInput {
                     name: "Psychological".to_owned(),
                     description: None,

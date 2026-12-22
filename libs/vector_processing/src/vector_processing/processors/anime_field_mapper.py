@@ -86,7 +86,7 @@ class AnimeFieldMapper:
             return ""
         genre_parts = []
         if anime.genres:
-            genres = ", ".join(anime.genres)
+            genres = ", ".join(genre.name for genre in anime.genres)
             # Expand demographic terms for broader search coverage
             genres = genres.replace("Shounen", "Shonen (young male)")
             genres = genres.replace("Shoujo", "Shojo (young female)")
@@ -94,9 +94,12 @@ class AnimeFieldMapper:
             genres = genres.replace("Josei", "Josei (adult female)")
             genre_parts.append(f"Genres: {genres}")
         if anime.demographics:
-            genre_parts.append(f"Demographics: {', '.join(anime.demographics)}")
+            demographics = ", ".join(
+                demographic.name for demographic in anime.demographics
+            )
+            genre_parts.append(f"Demographics: {demographics}")
         if anime.tags:
-            genre_parts.append(f"Tags: {', '.join(anime.tags)}")
+            genre_parts.append(f"Tags: {', '.join(tag.name for tag in anime.tags)}")
         theme_names = [t.name for t in anime.themes if hasattr(t, "name") and t.name]
         if theme_names:
             genre_parts.append(f"Themes: {', '.join(theme_names)}")

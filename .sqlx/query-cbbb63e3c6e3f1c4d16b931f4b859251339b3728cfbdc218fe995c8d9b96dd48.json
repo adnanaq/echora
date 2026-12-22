@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT anime_id FROM anime_genre WHERE genre = 'Drama' AND anime_id = $1",
+  "query": "SELECT anime_id FROM anime_genre WHERE genre_key = 'drama' AND anime_id = $1",
   "describe": {
     "columns": [
       {
@@ -18,5 +18,5 @@
       false
     ]
   },
-  "hash": "b505243d90a0d0f928b07f359b2b9e8669008d00fcfc16356d263dd9e736bc01"
+  "hash": "cbbb63e3c6e3f1c4d16b931f4b859251339b3728cfbdc218fe995c8d9b96dd48"
 }

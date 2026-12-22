@@ -3,7 +3,8 @@
 use chrono::{DateTime, Utc};
 use echora_domain::EntityType as DbEntityType;
 use postgres_db::{
-    AnimeDetailsInput, AnimeImageInput, AnimeThemeInput, AnimeTitleInput, SaveAnimeInput,
+    AnimeDetailsInput, AnimeImageInput, AnimeThemeInput, AnimeTitleInput, DefinedTermInput,
+    SaveAnimeInput,
 };
 use prost::Message as _;
 use sha2::{Digest as _, Sha256};
@@ -18,7 +19,7 @@ use crate::anime_schedule_and_stats_mapping::build_schedule_and_stats;
 use crate::episode_mapping::build_episode_references;
 use crate::service::postgres_service_proto::v1::SaveAnimeRequest;
 use crate::service::shared_proto::v1::{
-    Anime, AnimeImages, AnimeRating, AnimeSeason, AnimeStatus, AnimeType, EntityType,
+    Anime, AnimeImages, AnimeRating, AnimeSeason, AnimeStatus, AnimeType, DefinedTerm, EntityType,
     EpisodeReference, RelationClaim, SourceMaterialType, ThemeEntry,
 };
 use crate::service::{parse_page_sources, validate_body_entity_id, validate_merge_version};
@@ -188,10 +189,10 @@ pub fn build_save_anime_input(
     let details = build_anime_details(
         titles,
         synonyms,
-        genres,
-        tags,
-        demographics,
-        content_warnings,
+        build_defined_term_inputs("genre", genres)?,
+        build_defined_term_inputs("tag", tags)?,
+        build_defined_term_inputs("demographic", demographics)?,
+        build_defined_term_inputs("content_warning", content_warnings)?,
         themes,
         images,
     );
@@ -250,6 +251,58 @@ pub fn build_save_anime_input(
     })
 }
 
+/// Converts one list field's defined terms to save inputs.
+///
+/// The merge gives every defined term a key and a rank, so one without them is refused rather
+/// than stored under a made-up key.
+///
+/// # Errors
+///
+/// Returns `INVALID_ARGUMENT` naming the field and the defined term when its key or rank is
+/// missing, or its rank does not fit a `smallint`.
+pub(crate) fn build_defined_term_inputs(
+    field_name: &str,
+    terms: Vec<DefinedTerm>,
+) -> Result<Vec<DefinedTermInput>, Status> {
+    terms
+        .into_iter()
+        .map(
+            |DefinedTerm {
+                 name,
+                 key,
+                 provider_rank,
+             }| {
+                let key = key.filter(|key| !key.trim().is_empty()).ok_or_else(|| {
+                    Status::invalid_argument(format!(
+                        "{field_name} {name:?} has no key; the merge sets one for every term"
+                    ))
+                })?;
+                let provider_rank = provider_rank.ok_or_else(|| {
+                Status::invalid_argument(format!(
+                    "{field_name} {key:?} has no provider_rank; the merge sets one for every term"
+                ))
+            })?;
+                let provider_rank = i16::try_from(provider_rank).map_err(|_| {
+                Status::invalid_argument(format!(
+                    "{field_name} {key:?} has provider_rank {provider_rank}; it must be at most {}",
+                    i16::MAX
+                ))
+            })?;
+                Ok(DefinedTermInput {
+                    key,
+                    name,
+                    provider_rank,
+                })
+            },
+        )
+        .collect()
+}
+
+/// Sorts a list field's defined terms by key, then name, so the change hash ignores their order.
+pub(crate) fn sort_defined_terms(terms: &mut [DefinedTerm]) {
+    terms.sort_by(|left, right| (&left.key, &left.name).cmp(&(&right.key, &right.name)));
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Maps the eight ECHO-100 detail collections into AnimeDetailsInput"
@@ -258,10 +311,10 @@ pub fn build_save_anime_input(
 fn build_anime_details(
     titles: std::collections::BTreeMap<String, String>,
     synonyms: Vec<String>,
-    genres: Vec<String>,
-    tags: Vec<String>,
-    demographics: Vec<String>,
-    content_warnings: Vec<String>,
+    genres: Vec<DefinedTermInput>,
+    tags: Vec<DefinedTermInput>,
+    demographics: Vec<DefinedTermInput>,
+    content_warnings: Vec<DefinedTermInput>,
     themes: Vec<ThemeEntry>,
     images: Option<AnimeImages>,
 ) -> AnimeDetailsInput {
@@ -326,13 +379,17 @@ pub fn compute_save_record_hash(
     canonical_anime.spoilers = None;
     canonical_anime.atmosphere.clear();
     canonical_anime.mood.clear();
-    canonical_anime.content_warnings.sort();
-    canonical_anime.demographics.sort();
-    canonical_anime.genres.sort();
+    for terms in [
+        &mut canonical_anime.content_warnings,
+        &mut canonical_anime.demographics,
+        &mut canonical_anime.genres,
+        &mut canonical_anime.tags,
+    ] {
+        sort_defined_terms(terms);
+    }
     canonical_anime.sources.sort();
     canonical_anime.partial_sources.sort();
     canonical_anime.synonyms.sort();
-    canonical_anime.tags.sort();
 
     let mut canonical_claims = relation_claims.to_vec();
     for claim in &mut canonical_claims {
@@ -523,7 +580,7 @@ pub(crate) fn map_source_material_type(enum_number: i32) -> Result<&'static str,
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use echora_domain::{PageKey, Provider};
     use postgres_db::PageSource;
     use tonic::Code;
@@ -531,7 +588,76 @@ mod tests {
 
     use super::*;
 
+    /// Builds a defined term as the merge sends it, with its key and rank.
+    pub(crate) fn build_defined_term(key: &str, name: &str, provider_rank: i32) -> DefinedTerm {
+        DefinedTerm {
+            name: name.to_owned(),
+            key: Some(key.to_owned()),
+            provider_rank: Some(provider_rank),
+        }
+    }
+
     #[test]
+    fn build_term_inputs_term_with_key_and_rank_maps_to_save_input() {
+        assert_eq!(
+            build_defined_term_inputs("genre", vec![build_defined_term("scifi", "Sci-Fi", 1)])
+                .expect("a term with a key and a rank maps"),
+            vec![DefinedTermInput {
+                key: "scifi".to_owned(),
+                name: "Sci-Fi".to_owned(),
+                provider_rank: 1,
+            }]
+        );
+    }
+
+    #[test]
+    fn build_term_inputs_missing_key_or_rank_or_oversized_rank_is_refused() {
+        for (term, expected_message) in [
+            (
+                DefinedTerm {
+                    name: "Sci-Fi".to_owned(),
+                    key: None,
+                    provider_rank: Some(1),
+                },
+                "genre \"Sci-Fi\" has no key",
+            ),
+            (
+                DefinedTerm {
+                    name: "Sci-Fi".to_owned(),
+                    key: Some("  ".to_owned()),
+                    provider_rank: Some(1),
+                },
+                "genre \"Sci-Fi\" has no key",
+            ),
+            (
+                DefinedTerm {
+                    name: "Sci-Fi".to_owned(),
+                    key: Some("scifi".to_owned()),
+                    provider_rank: None,
+                },
+                "genre \"scifi\" has no provider_rank",
+            ),
+            (
+                build_defined_term("scifi", "Sci-Fi", 40_000),
+                "genre \"scifi\" has provider_rank 40000; it must be at most 32767",
+            ),
+        ] {
+            let status =
+                build_defined_term_inputs("genre", vec![term]).expect_err("the term is refused");
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert!(
+                status.message().contains(expected_message),
+                "{} should contain {expected_message}",
+                status.message()
+            );
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one test covers the order of every hashed list and the episode page URLs"
+    )]
     fn compute_save_record_hash_list_order_and_episode_page_urls_keep_hash() {
         use crate::service::shared_proto::v1::{
             EntityType, EpisodeListEntry, PageKey, PageSource as ProtoPageSource,
@@ -541,7 +667,10 @@ mod tests {
             title: "Monster".to_owned(),
             r#type: AnimeType::Tv as i32,
             status: AnimeStatus::Finished as i32,
-            genres: vec!["Thriller".to_owned(), "Drama".to_owned()],
+            genres: vec![
+                build_defined_term("thriller", "Thriller", 1),
+                build_defined_term("drama", "Drama", 1),
+            ],
             ..Anime::default()
         };
         let mut second_anime = first_anime.clone();
@@ -810,6 +939,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one test maps every enum, date, score and detail list of a full work"
+    )]
     fn build_save_anime_input_maps_all_enums_dates_and_scores() {
         use std::collections::BTreeMap;
 
@@ -835,10 +968,13 @@ mod tests {
             country_of_origin: Some("JP".to_owned()),
             titles,
             synonyms: vec!["MONSTER".to_owned()],
-            genres: vec!["Drama".to_owned(), "Mystery".to_owned()],
-            tags: vec!["Crime".to_owned()],
-            demographics: vec!["Seinen".to_owned()],
-            content_warnings: vec!["Violence".to_owned()],
+            genres: vec![
+                build_defined_term("drama", "Drama", 1),
+                build_defined_term("mystery", "Mystery", 2),
+            ],
+            tags: vec![build_defined_term("crime", "Crime", 103)],
+            demographics: vec![build_defined_term("seinen", "Seinen", 1)],
+            content_warnings: vec![build_defined_term("violence", "Violence", 7)],
             themes: vec![ThemeEntry {
                 name: "Psychological".to_owned(),
                 description: Some("Mind games".to_owned()),
@@ -889,10 +1025,28 @@ mod tests {
         assert_eq!(input.details.titles.len(), 1);
         assert_eq!(input.details.titles[0].language, "de");
         assert_eq!(input.details.synonyms, vec!["MONSTER"]);
-        assert_eq!(input.details.genres, vec!["Drama", "Mystery"]);
-        assert_eq!(input.details.tags, vec!["Crime"]);
-        assert_eq!(input.details.demographics, vec!["Seinen"]);
-        assert_eq!(input.details.content_warnings, vec!["Violence"]);
+        let term_keys = |terms: &[DefinedTermInput]| -> Vec<(String, i16)> {
+            terms
+                .iter()
+                .map(|term| (term.key.clone(), term.provider_rank))
+                .collect()
+        };
+        assert_eq!(
+            term_keys(&input.details.genres),
+            vec![("drama".to_owned(), 1), ("mystery".to_owned(), 2)]
+        );
+        assert_eq!(
+            term_keys(&input.details.tags),
+            vec![("crime".to_owned(), 103)]
+        );
+        assert_eq!(
+            term_keys(&input.details.demographics),
+            vec![("seinen".to_owned(), 1)]
+        );
+        assert_eq!(
+            term_keys(&input.details.content_warnings),
+            vec![("violence".to_owned(), 7)]
+        );
         assert_eq!(input.details.themes[0].name, "Psychological");
         assert_eq!(input.details.images.len(), 3);
         assert_eq!(input.details.images[0].image_type, "cover");

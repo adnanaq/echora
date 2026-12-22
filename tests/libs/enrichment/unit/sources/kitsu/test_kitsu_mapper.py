@@ -270,7 +270,11 @@ def test_anime_from_kitsu_full():
     assert result["year"] == 1999
     assert result["episode_count"] == 1000
     assert result["duration_seconds"] == 24 * 60
-    assert result["genres"] == ["Action", "Adventure", "Comedy"]
+    assert [term["name"] for term in result["genres"]] == [
+        "Action",
+        "Adventure",
+        "Comedy",
+    ]
     assert result["themes"][0]["name"] == "Pirate"
     assert result["synonyms"] == ["OP"]
     assert result["sources"] == ["https://kitsu.app/anime/12"]
@@ -569,7 +573,10 @@ def test_anime_from_kitsu_empty_titles_left_out() -> None:
 def test_anime_from_kitsu_us_english_title_fills_missing_english_title() -> None:
     result = anime_from_kitsu(
         _validated_anime(
-            titles={"en_jp": "Poputepipikku Specials", "en_us": "Pop Team Epic Specials"}
+            titles={
+                "en_jp": "Poputepipikku Specials",
+                "en_us": "Pop Team Epic Specials",
+            }
         )
     )
 
@@ -689,7 +696,7 @@ def test_map_kitsu_anime_and_episode_responses() -> None:
     ]
     anime = map_kitsu_anime_responses(responses)
     assert anime["title"] == "One Piece"
-    assert anime["genres"] == ["Action"]
+    assert [term["name"] for term in anime["genres"]] == ["Action"]
     assert anime["themes"][0]["name"] == "Pirates"
     listed_episodes = map_kitsu_anime_episode_responses(responses)
     assert [kitsu_episode_id for kitsu_episode_id, _ in listed_episodes] == ["101"]

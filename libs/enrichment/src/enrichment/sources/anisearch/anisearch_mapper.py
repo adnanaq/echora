@@ -39,6 +39,7 @@ from common.models.anime import (
     SourceMaterialType,
     Statistics,
     VoiceActor,
+    build_defined_terms,
 )
 from common.utils.datetime_utils import (
     determine_anime_season,
@@ -265,8 +266,8 @@ def anime_from_anisearch(anime: AniSearchAnime) -> dict[str, Any]:
         month=anime.start_month,
         season=season,
         synopsis=anime.synopsis,
-        genres=anime.genres,
-        tags=anime.tags,
+        genres=build_defined_terms(anime.genres),
+        tags=build_defined_terms(anime.tags),
         companies=companies_from_roles(
             studios=studios,
         ),

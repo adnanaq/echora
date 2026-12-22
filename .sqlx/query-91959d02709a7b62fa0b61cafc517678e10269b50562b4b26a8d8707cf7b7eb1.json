@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT anime_id FROM anime_content_warning WHERE content_warning = 'Violence' AND anime_id = $1",
+  "query": "SELECT anime_id FROM anime_demographic WHERE demographic_key = 'seinen' AND anime_id = $1",
   "describe": {
     "columns": [
       {
@@ -18,5 +18,5 @@
       false
     ]
   },
-  "hash": "bf374682883d50e351f3ee6190aece88cfc0f6d27eb76da70ffbcc22ed8fa555"
+  "hash": "91959d02709a7b62fa0b61cafc517678e10269b50562b4b26a8d8707cf7b7eb1"
 }

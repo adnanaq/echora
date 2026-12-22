@@ -288,15 +288,18 @@ def test_anime_from_anilist_without_mal_id_gives_anilist_source_only() -> None:
 
 def test_anime_from_anilist_genres_and_synonyms_kept() -> None:
     result = anime_from_anilist(_anime())
-    assert (result["genres"], result["synonyms"]) == (["Action", "Adventure"], ["OP"])
+    assert ([term["name"] for term in result["genres"]], result["synonyms"]) == (
+        ["Action", "Adventure"],
+        ["OP"],
+    )
 
 
 def test_anime_from_anilist_demographic_tag_becomes_demographic() -> None:
     result = anime_from_anilist(
         _anime(tags=[{"name": "Shounen", "category": "Demographic", "isAdult": False}])
     )
-    assert "Shounen" in result["demographics"]
-    assert "Shounen" not in result.get("tags", [])
+    assert {"name": "Shounen"} in result["demographics"]
+    assert {"name": "Shounen"} not in result.get("tags", [])
 
 
 def test_anime_from_anilist_theme_tag_becomes_theme() -> None:
@@ -321,15 +324,15 @@ def test_anime_from_anilist_other_tag_becomes_plain_tag() -> None:
             tags=[{"name": "Pirates", "category": "Cast-Main Cast", "isAdult": False}]
         )
     )
-    assert "Pirates" in result["tags"]
+    assert {"name": "Pirates"} in result["tags"]
 
 
 def test_anime_from_anilist_adult_tag_becomes_content_warning_only() -> None:
     result = anime_from_anilist(
         _anime(tags=[{"name": "Nudity", "category": "Theme-Ecchi", "isAdult": True}])
     )
-    assert "Nudity" in result["content_warnings"]
-    assert "Nudity" not in result.get("tags", [])
+    assert {"name": "Nudity"} in result["content_warnings"]
+    assert {"name": "Nudity"} not in result.get("tags", [])
     assert not result.get("themes")
 
 

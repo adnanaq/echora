@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::{CharacterAnime, Error, begin_read_snapshot};
+use crate::{CharacterAnime, DefinedTermInput, Error, begin_read_snapshot};
 
 /// One work, manga or novel in a character's animeography or mangaography.
 ///
@@ -46,8 +46,8 @@ pub struct VisibleCharacterRecord {
     pub name_variations: Vec<String>,
     /// Nicknames.
     pub nicknames: Vec<String>,
-    /// Traits.
-    pub traits: Vec<String>,
+    /// Traits, each with its one label.
+    pub traits: Vec<DefinedTermInput>,
     /// Images.
     pub images: Vec<String>,
     /// Typed attributes map.
@@ -146,7 +146,7 @@ pub async fn read_visible_character(
 struct CharacterProfile {
     name_variations: Vec<String>,
     nicknames: Vec<String>,
-    traits: Vec<String>,
+    traits: Vec<DefinedTermInput>,
     images: Vec<String>,
     attributes: BTreeMap<String, String>,
     spoiler_attributes: BTreeMap<String, String>,
@@ -170,8 +170,11 @@ async fn read_character_profile(
     )
     .fetch_all(&mut **tx)
     .await?;
-    let traits = sqlx::query_scalar!(
-        "SELECT trait FROM character_trait WHERE character_id = $1 ORDER BY trait",
+    let traits = sqlx::query_as!(
+        DefinedTermInput,
+        "SELECT trait.key, trait.name, trait.provider_rank
+         FROM character_trait JOIN trait ON trait.key = character_trait.trait_key
+         WHERE character_trait.character_id = $1 ORDER BY trait.key",
         character_id
     )
     .fetch_all(&mut **tx)

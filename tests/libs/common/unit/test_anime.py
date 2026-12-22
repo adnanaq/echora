@@ -23,6 +23,7 @@ from common.models.anime import (
     StaffMember,
     Statistics,
     StreamingEntry,
+    DefinedTerm,
 )
 from pydantic import ValidationError
 
@@ -472,3 +473,30 @@ def test_provider_value_found_in_live_data_maps_to_member(
         assert enum(provider_value) is expected
 
     assert caplog.text == ""
+
+
+def test_anime_plain_word_becomes_term_holding_only_name() -> None:
+    anime = _anime(
+        genres=["Action", {"name": "Sci-Fi", "key": "scifi", "provider_rank": 1}]
+    )
+
+    assert anime.genres == [
+        DefinedTerm(name="Action"),
+        DefinedTerm(name="Sci-Fi", key="scifi", provider_rank=1),
+    ]
+
+
+@pytest.mark.parametrize(
+    "term",
+    [
+        {"name": "Action", "provider_rank": 0},
+        {"name": "Action", "weight": 3},
+        {"key": "action"},
+        7,
+    ],
+)
+def test_anime_term_with_rank_below_one_unknown_field_or_no_name_fails(
+    term: object,
+) -> None:
+    with pytest.raises(ValidationError):
+        _anime(tags=[term])

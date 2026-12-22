@@ -61,7 +61,11 @@ def test_anime_from_anisearch_titles_synopsis_genres_and_tags_mapped() -> None:
         "ワンピース",
         ["OP"],
     )
-    assert (mapped["synopsis"], mapped["genres"], mapped["tags"]) == (
+    assert (
+        mapped["synopsis"],
+        [term["name"] for term in mapped["genres"]],
+        [term["name"] for term in mapped["tags"]],
+    ) == (
         "Pirates.",
         ["Adventure"],
         ["Pirates"],
@@ -410,7 +414,10 @@ def test_character_from_anisearch_profile_fields_map_to_character_fields() -> No
         "Captain.",
         1200,
     )
-    assert (mapped["traits"], mapped["attributes"]) == (["Rubber"], {"gender": "Male"})
+    assert ([term["name"] for term in mapped["traits"]], mapped["attributes"]) == (
+        ["Rubber"],
+        {"gender": "Male"},
+    )
 
 
 def test_character_from_anisearch_images_join_portrait_screenshots_and_pictures() -> (

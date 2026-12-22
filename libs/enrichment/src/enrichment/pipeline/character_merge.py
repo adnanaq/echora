@@ -6,7 +6,9 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 from enrichment.pipeline.anime_field_corrections import apply_field_corrections
+from enrichment.pipeline.anime_proto_mapper import build_defined_term_entries
 from enrichment.pipeline.cast_proto_mapper import collect_voice_actors
+from enrichment.pipeline.metadata_rules import merge_defined_terms
 from enrichment.pipeline.page_sources import (
     build_page_sources,
     collect_live_page_keys,
@@ -459,7 +461,9 @@ def _build_character_proto(
         id=request.character_id,
         entity_type=anime_pb2.ENTITY_TYPE_CHARACTER,
         name=str(character_name) if character_name is not None else "",
-        traits=_collect_unique_strings(ranked_records, "traits"),
+        traits=build_defined_term_entries(
+            merge_defined_terms(ranked_records, "traits")
+        ),
         images=_collect_unique_strings(ranked_records, "images"),
         name_variations=_collect_unique_strings(ranked_records, "name_variations"),
         nicknames=_collect_unique_strings(ranked_records, "nicknames"),
@@ -496,8 +500,9 @@ def merge_character_pages(request: MergeCharacterRequest) -> MergeCharacterRespo
     page_sources = _build_character_page_sources(request, ranked_records)
     character_proto = _build_character_proto(request, ranked_records, page_sources)
     apply_field_corrections(character_proto, request.corrections)
-    for field_name in ("traits", "images", "name_variations", "nicknames", "sources"):
+    for field_name in ("images", "name_variations", "nicknames", "sources"):
         sorted_values = sorted(getattr(character_proto, field_name))
         del getattr(character_proto, field_name)[:]
         getattr(character_proto, field_name).extend(sorted_values)
+    character_proto.traits.sort(key=lambda trait: (trait.key, trait.name))
     return MergeCharacterResponse(character=character_proto, page_sources=page_sources)

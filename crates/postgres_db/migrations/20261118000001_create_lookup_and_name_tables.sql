@@ -102,12 +102,40 @@ INSERT INTO graph_edge_shape VALUES
   ('UNKNOWN', 'anime', 'company'), ('UNKNOWN', 'company', 'anime'),
   ('ADAPTED_FROM', 'anime', 'source_material'), ('WAS_ADAPTED_TO', 'source_material', 'anime');
 
--- Shared names, one row per distinct name
-CREATE TABLE genre (name text PRIMARY KEY);
-CREATE TABLE tag (name text PRIMARY KEY);
-CREATE TABLE demographic (name text PRIMARY KEY);
-CREATE TABLE content_warning (name text PRIMARY KEY);
-CREATE TABLE trait (name text PRIMARY KEY);
+-- Genres, tags, demographics, content warnings and traits: one row per word. The
+-- Enrichment Service gives every spelling of a word one key and ranks the spelling it kept
+-- (the most trusted provider first, a lowercase spelling after every capitalized one). A
+-- save adds a word the first time it appears and replaces its label only with a spelling
+-- of a lower rank, so every entity shows one spelling. Entities link to the key.
+CREATE TABLE genre (
+  key            text PRIMARY KEY CHECK (key <> ''),
+  name           text NOT NULL CHECK (name <> ''),
+  provider_rank  smallint NOT NULL CHECK (provider_rank > 0)
+);
+
+CREATE TABLE tag (
+  key            text PRIMARY KEY CHECK (key <> ''),
+  name           text NOT NULL CHECK (name <> ''),
+  provider_rank  smallint NOT NULL CHECK (provider_rank > 0)
+);
+
+CREATE TABLE demographic (
+  key            text PRIMARY KEY CHECK (key <> ''),
+  name           text NOT NULL CHECK (name <> ''),
+  provider_rank  smallint NOT NULL CHECK (provider_rank > 0)
+);
+
+CREATE TABLE content_warning (
+  key            text PRIMARY KEY CHECK (key <> ''),
+  name           text NOT NULL CHECK (name <> ''),
+  provider_rank  smallint NOT NULL CHECK (provider_rank > 0)
+);
+
+CREATE TABLE trait (
+  key            text PRIMARY KEY CHECK (key <> ''),
+  name           text NOT NULL CHECK (name <> ''),
+  provider_rank  smallint NOT NULL CHECK (provider_rank > 0)
+);
 
 -- Feel term lists for atmosphere and mood. Unlike the names above, a row is never added by a save.
 -- Terms come from an approved proposed_atmosphere or proposed_mood item, or from the exported list.

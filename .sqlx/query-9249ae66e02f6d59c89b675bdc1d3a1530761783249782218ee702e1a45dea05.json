@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT genre.key, genre.name, genre.provider_rank\n         FROM anime_genre JOIN genre ON genre.key = anime_genre.genre_key\n         WHERE anime_genre.anime_id = $1 ORDER BY genre.key",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "key",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "provider_rank",
+        "type_info": "Int2"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "9249ae66e02f6d59c89b675bdc1d3a1530761783249782218ee702e1a45dea05"
+}

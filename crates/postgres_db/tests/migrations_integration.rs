@@ -1,5 +1,7 @@
 //! Integration tests verifying `postgres_db` migrations, page observations, and saves.
 
+mod support;
+
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
@@ -19,6 +21,8 @@ use prost::Message as _;
 use sqlx::PgPool;
 use url::Url;
 use uuid::Uuid;
+
+use crate::support::build_defined_term;
 
 #[sqlx::test(migrations = false)]
 async fn lookup_and_name_tables_migrate_and_seed_expected_rows(pool: PgPool) -> Result<(), Error> {
@@ -906,13 +910,13 @@ async fn save_anime_replaces_names_classification_themes_and_images(
             ],
             synonyms: vec!["MONSTER".to_owned(), "MONSTER".to_owned()],
             genres: vec![
-                "Thriller".to_owned(),
-                "Drama".to_owned(),
-                "Drama".to_owned(),
+                build_defined_term("thriller", "Thriller", 1),
+                build_defined_term("drama", "Drama", 1),
+                build_defined_term("drama", "drama", 103),
             ],
-            tags: vec!["Crime".to_owned()],
-            demographics: vec!["Seinen".to_owned()],
-            content_warnings: vec!["Violence".to_owned()],
+            tags: vec![build_defined_term("crime", "Crime", 2)],
+            demographics: vec![build_defined_term("seinen", "Seinen", 1)],
+            content_warnings: vec![build_defined_term("violence", "Violence", 2)],
             themes: vec![AnimeThemeInput {
                 name: "Psychological".to_owned(),
                 description: Some("Cat and mouse".to_owned()),
@@ -938,7 +942,7 @@ async fn save_anime_replaces_names_classification_themes_and_images(
     assert_eq!(first_save.version, 2);
 
     let genre_matches: Vec<Uuid> = sqlx::query_scalar!(
-        "SELECT anime_id FROM anime_genre WHERE genre = 'Drama' AND anime_id = $1",
+        "SELECT anime_id FROM anime_genre WHERE genre_key = 'drama' AND anime_id = $1",
         anime_id
     )
     .fetch_all(&pool)
@@ -946,7 +950,7 @@ async fn save_anime_replaces_names_classification_themes_and_images(
     assert_eq!(genre_matches, vec![anime_id]);
 
     let tag_matches: Vec<Uuid> = sqlx::query_scalar!(
-        "SELECT anime_id FROM anime_tag WHERE tag = 'Crime' AND anime_id = $1",
+        "SELECT anime_id FROM anime_tag WHERE tag_key = 'crime' AND anime_id = $1",
         anime_id
     )
     .fetch_all(&pool)
@@ -954,7 +958,7 @@ async fn save_anime_replaces_names_classification_themes_and_images(
     assert_eq!(tag_matches, vec![anime_id]);
 
     let demographic_matches: Vec<Uuid> = sqlx::query_scalar!(
-        "SELECT anime_id FROM anime_demographic WHERE demographic = 'Seinen' AND anime_id = $1",
+        "SELECT anime_id FROM anime_demographic WHERE demographic_key = 'seinen' AND anime_id = $1",
         anime_id
     )
     .fetch_all(&pool)
@@ -962,7 +966,7 @@ async fn save_anime_replaces_names_classification_themes_and_images(
     assert_eq!(demographic_matches, vec![anime_id]);
 
     let warning_matches: Vec<Uuid> = sqlx::query_scalar!(
-        "SELECT anime_id FROM anime_content_warning WHERE content_warning = 'Violence' AND anime_id = $1",
+        "SELECT anime_id FROM anime_content_warning WHERE content_warning_key = 'violence' AND anime_id = $1",
         anime_id
     )
     .fetch_all(&pool)
@@ -979,8 +983,8 @@ async fn save_anime_replaces_names_classification_themes_and_images(
                 title: "Monster ES".to_owned(),
             }],
             synonyms: vec!["Dr. Tenma".to_owned()],
-            genres: vec!["Mystery".to_owned()],
-            tags: vec!["Police".to_owned()],
+            genres: vec![build_defined_term("mystery", "Mystery", 1)],
+            tags: vec![build_defined_term("police", "Police", 2)],
             demographics: Vec::new(),
             content_warnings: Vec::new(),
             themes: vec![AnimeThemeInput {
@@ -1016,20 +1020,20 @@ async fn save_anime_replaces_names_classification_themes_and_images(
     assert_eq!(synonyms, vec!["Dr. Tenma"]);
 
     let genres: Vec<String> = sqlx::query_scalar!(
-        "SELECT genre FROM anime_genre WHERE anime_id = $1 ORDER BY genre",
+        "SELECT genre_key FROM anime_genre WHERE anime_id = $1 ORDER BY genre_key",
         anime_id
     )
     .fetch_all(&pool)
     .await?;
-    assert_eq!(genres, vec!["Mystery"]);
+    assert_eq!(genres, vec!["mystery"]);
 
     let tags: Vec<String> = sqlx::query_scalar!(
-        "SELECT tag FROM anime_tag WHERE anime_id = $1 ORDER BY tag",
+        "SELECT tag_key FROM anime_tag WHERE anime_id = $1 ORDER BY tag_key",
         anime_id
     )
     .fetch_all(&pool)
     .await?;
-    assert_eq!(tags, vec!["Police"]);
+    assert_eq!(tags, vec!["police"]);
 
     let demographics_count: i64 = sqlx::query_scalar!(
         "SELECT COUNT(*) FROM anime_demographic WHERE anime_id = $1",

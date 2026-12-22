@@ -8,7 +8,11 @@ settled by measurement rather than by what reads well.
 """
 
 import pytest
-from enrichment.pipeline.metadata_rules import merge_companies, merge_score
+from enrichment.pipeline.metadata_rules import (
+    merge_companies,
+    merge_score,
+    merge_defined_terms,
+)
 
 _BASELINE = {"baseline_score": 6.2, "baseline_votes": 1000}
 
@@ -195,3 +199,25 @@ def test_a_company_without_a_name_is_dropped() -> None:
 
 def test_no_companies_anywhere_returns_nothing() -> None:
     assert merge_companies([("mal", {}), ("kitsu", _record())]) == []
+
+
+def test_merge_terms_spellings_of_one_trait_become_one_entry() -> None:
+    merged = merge_defined_terms(
+        [
+            ("anidb", {"traits": ["vampire", "black  hair", ""]}),
+            ("anime_planet", {"traits": ["Vampires"]}),
+            ("anisearch", {"traits": [{"name": "Vampire"}, None]}),
+        ],
+        "traits",
+    )
+
+    assert merged == [
+        {"name": "Vampires", "key": "vampire", "provider_rank": 4},
+        {"name": "black hair", "key": "blackhair", "provider_rank": 103},
+    ]
+
+
+def test_merge_terms_field_no_provider_filled_gives_no_entry() -> None:
+    assert (
+        merge_defined_terms([("mal", {}), ("kitsu", {"traits": None})], "traits") == []
+    )

@@ -301,7 +301,9 @@ def test_relation_claims_and_sorted_lists() -> None:
         )
     )
 
-    assert list(resp.anime.genres) == sorted(resp.anime.genres)
+    assert [genre.key for genre in resp.anime.genres] == sorted(
+        genre.key for genre in resp.anime.genres
+    )
     assert list(resp.anime.sources) == sorted(resp.anime.sources)
     assert len(resp.relation_claims) == 2
     assert [c.target_page.address for c in resp.relation_claims] == ["100", "999"]

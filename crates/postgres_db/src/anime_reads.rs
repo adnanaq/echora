@@ -16,8 +16,8 @@ use crate::{
     AnimeBroadcastInput, AnimeCompanyInput, AnimeContextualRankInput, AnimeExternalSourceInput,
     AnimeHiatusInput, AnimeImageInput, AnimeSourceMaterialInput, AnimeStatisticsInput,
     AnimeStreamingSourceInput, AnimeThemeInput, AnimeThemeSongInput, AnimeTitleInput,
-    AnimeTrailerInput, CompanyXrefInput, EpisodeRangeInput, Error, SourceMaterialXrefInput,
-    begin_read_snapshot,
+    AnimeTrailerInput, CompanyXrefInput, DefinedTermInput, EpisodeRangeInput, Error,
+    SourceMaterialXrefInput, begin_read_snapshot,
 };
 
 /// A related work that a work's own pages list, with its target page URLs.
@@ -114,20 +114,20 @@ pub struct VisibleAnimeRecord {
     pub titles: Vec<AnimeTitleInput>,
     /// Alternate titles.
     pub synonyms: Vec<String>,
-    /// Genres.
-    pub genres: Vec<String>,
+    /// Genres, each with its one label.
+    pub genres: Vec<DefinedTermInput>,
     /// Atmosphere feel terms.
     pub atmosphere: Vec<String>,
     /// Mood feel terms.
     pub mood: Vec<String>,
     /// Themes.
     pub themes: Vec<AnimeThemeInput>,
-    /// Demographics.
-    pub demographics: Vec<String>,
-    /// Content warnings.
-    pub content_warnings: Vec<String>,
-    /// Descriptive tags.
-    pub tags: Vec<String>,
+    /// Demographics, each with its one label.
+    pub demographics: Vec<DefinedTermInput>,
+    /// Content warnings, each with its one label.
+    pub content_warnings: Vec<DefinedTermInput>,
+    /// Descriptive tags, each with its one label.
+    pub tags: Vec<DefinedTermInput>,
     /// URLs of the pages merged into this work, where a merge chose one.
     pub sources: Vec<String>,
     /// URLs of the partial-source pages, where the merge of each page's owner chose one.
@@ -274,11 +274,11 @@ pub async fn read_visible_anime(
 struct AnimeClassification {
     titles: Vec<AnimeTitleInput>,
     synonyms: Vec<String>,
-    genres: Vec<String>,
+    genres: Vec<DefinedTermInput>,
     themes: Vec<AnimeThemeInput>,
-    demographics: Vec<String>,
-    content_warnings: Vec<String>,
-    tags: Vec<String>,
+    demographics: Vec<DefinedTermInput>,
+    content_warnings: Vec<DefinedTermInput>,
+    tags: Vec<DefinedTermInput>,
     images: Vec<AnimeImageInput>,
 }
 
@@ -307,8 +307,11 @@ async fn read_anime_classification(
     )
     .fetch_all(&mut **tx)
     .await?;
-    let genres = sqlx::query_scalar!(
-        "SELECT genre FROM anime_genre WHERE anime_id = $1 ORDER BY genre",
+    let genres = sqlx::query_as!(
+        DefinedTermInput,
+        "SELECT genre.key, genre.name, genre.provider_rank
+         FROM anime_genre JOIN genre ON genre.key = anime_genre.genre_key
+         WHERE anime_genre.anime_id = $1 ORDER BY genre.key",
         anime_id
     )
     .fetch_all(&mut **tx)
@@ -326,21 +329,29 @@ async fn read_anime_classification(
     )
     .fetch_all(&mut **tx)
     .await?;
-    let demographics = sqlx::query_scalar!(
-        "SELECT demographic FROM anime_demographic WHERE anime_id = $1 ORDER BY demographic",
+    let demographics = sqlx::query_as!(
+        DefinedTermInput,
+        "SELECT demographic.key, demographic.name, demographic.provider_rank
+         FROM anime_demographic JOIN demographic ON demographic.key = anime_demographic.demographic_key
+         WHERE anime_demographic.anime_id = $1 ORDER BY demographic.key",
         anime_id
     )
     .fetch_all(&mut **tx)
     .await?;
-    let content_warnings = sqlx::query_scalar!(
-        "SELECT content_warning FROM anime_content_warning
-         WHERE anime_id = $1 ORDER BY content_warning",
+    let content_warnings = sqlx::query_as!(
+        DefinedTermInput,
+        "SELECT content_warning.key, content_warning.name, content_warning.provider_rank
+         FROM anime_content_warning JOIN content_warning ON content_warning.key = anime_content_warning.content_warning_key
+         WHERE anime_content_warning.anime_id = $1 ORDER BY content_warning.key",
         anime_id
     )
     .fetch_all(&mut **tx)
     .await?;
-    let tags = sqlx::query_scalar!(
-        "SELECT tag FROM anime_tag WHERE anime_id = $1 ORDER BY tag",
+    let tags = sqlx::query_as!(
+        DefinedTermInput,
+        "SELECT tag.key, tag.name, tag.provider_rank
+         FROM anime_tag JOIN tag ON tag.key = anime_tag.tag_key
+         WHERE anime_tag.anime_id = $1 ORDER BY tag.key",
         anime_id
     )
     .fetch_all(&mut **tx)

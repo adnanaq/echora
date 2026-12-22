@@ -5,6 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::defined_term::{
+    DefinedTermColumns, DefinedTermInput, build_defined_term_columns, validate_defined_terms,
+};
 use crate::error::Error;
 
 /// Localized title entry stored in `anime_title`.
@@ -41,14 +44,14 @@ pub struct AnimeDetailsInput {
     pub titles: Vec<AnimeTitleInput>,
     /// Alternative titles and synonyms.
     pub synonyms: Vec<String>,
-    /// Genre names linked via `genre`.
-    pub genres: Vec<String>,
-    /// Tag names linked via `tag`.
-    pub tags: Vec<String>,
-    /// Target demographic names linked via `demographic`.
-    pub demographics: Vec<String>,
-    /// Content warning names linked via `content_warning`.
-    pub content_warnings: Vec<String>,
+    /// Genres, each linked by key to its row in `genre`.
+    pub genres: Vec<DefinedTermInput>,
+    /// Tags, each linked by key to its row in `tag`.
+    pub tags: Vec<DefinedTermInput>,
+    /// Target demographics, each linked by key to its row in `demographic`.
+    pub demographics: Vec<DefinedTermInput>,
+    /// Content warnings, each linked by key to its row in `content_warning`.
+    pub content_warnings: Vec<DefinedTermInput>,
     /// Work themes with optional descriptions.
     pub themes: Vec<AnimeThemeInput>,
     /// Cover, poster, and banner image URLs.
@@ -71,10 +74,10 @@ pub(crate) fn validate_anime_details(details: &AnimeDetailsInput) -> Result<(), 
     }
 
     validate_non_empty_names(&details.synonyms, "synonym")?;
-    validate_non_empty_names(&details.genres, "genre")?;
-    validate_non_empty_names(&details.tags, "tag")?;
-    validate_non_empty_names(&details.demographics, "demographic")?;
-    validate_non_empty_names(&details.content_warnings, "content_warning")?;
+    validate_defined_terms(&details.genres, "genre")?;
+    validate_defined_terms(&details.tags, "tag")?;
+    validate_defined_terms(&details.demographics, "demographic")?;
+    validate_defined_terms(&details.content_warnings, "content_warning")?;
 
     for theme_entry in &details.themes {
         if theme_entry.name.trim().is_empty() {
@@ -118,10 +121,12 @@ fn validate_non_empty_names(names: &[String], field_name: &str) -> Result<(), Er
     Ok(())
 }
 
-/// Adds the shared names a work's details use: genres, tags, demographics, content warnings and themes.
+/// Adds or relabels the shared words a work's details use: genres, tags, demographics, content warnings and themes.
 ///
-/// Each table is written in sorted key order, and the save calls this before it locks the
-/// work's row, so two saves at once take every lock in the same order and cannot deadlock.
+/// A word new to its table is added with the spelling the merge kept; a stored word takes
+/// the new spelling only when its rank is lower. Each table is written in sorted key order,
+/// and the save calls this before it locks the work's row, so two saves at once take every
+/// lock in the same order and cannot deadlock.
 ///
 /// # Errors
 ///
@@ -130,10 +135,10 @@ pub(crate) async fn upsert_shared_detail_rows(
     tx: &mut Transaction<'_, Postgres>,
     details: &AnimeDetailsInput,
 ) -> Result<(), Error> {
-    upsert_shared_genres(tx, &sort_unique_strings(&details.genres)).await?;
-    upsert_shared_tags(tx, &sort_unique_strings(&details.tags)).await?;
-    upsert_shared_demographics(tx, &sort_unique_strings(&details.demographics)).await?;
-    upsert_shared_content_warnings(tx, &sort_unique_strings(&details.content_warnings)).await?;
+    upsert_genres(tx, &build_defined_term_columns(&details.genres)).await?;
+    upsert_tags(tx, &build_defined_term_columns(&details.tags)).await?;
+    upsert_demographics(tx, &build_defined_term_columns(&details.demographics)).await?;
+    upsert_content_warnings(tx, &build_defined_term_columns(&details.content_warnings)).await?;
     upsert_shared_themes(tx, &details.themes).await
 }
 
@@ -152,17 +157,32 @@ pub(crate) async fn sync_anime_details(
     anime_id: Uuid,
     details: &AnimeDetailsInput,
 ) -> Result<(), Error> {
-    let sorted_genres = sort_unique_strings(&details.genres);
-    let sorted_tags = sort_unique_strings(&details.tags);
-    let sorted_demographics = sort_unique_strings(&details.demographics);
-    let sorted_content_warnings = sort_unique_strings(&details.content_warnings);
-
     sync_anime_titles(tx, anime_id, &details.titles).await?;
     sync_anime_synonyms(tx, anime_id, &sort_unique_strings(&details.synonyms)).await?;
-    sync_anime_genres(tx, anime_id, &sorted_genres).await?;
-    sync_anime_tags(tx, anime_id, &sorted_tags).await?;
-    sync_anime_demographics(tx, anime_id, &sorted_demographics).await?;
-    sync_anime_content_warnings(tx, anime_id, &sorted_content_warnings).await?;
+    sync_anime_genres(
+        tx,
+        anime_id,
+        &build_defined_term_columns(&details.genres).keys,
+    )
+    .await?;
+    sync_anime_tags(
+        tx,
+        anime_id,
+        &build_defined_term_columns(&details.tags).keys,
+    )
+    .await?;
+    sync_anime_demographics(
+        tx,
+        anime_id,
+        &build_defined_term_columns(&details.demographics).keys,
+    )
+    .await?;
+    sync_anime_content_warnings(
+        tx,
+        anime_id,
+        &build_defined_term_columns(&details.content_warnings).keys,
+    )
+    .await?;
     sync_anime_themes(tx, anime_id, &details.themes).await?;
     sync_anime_images(tx, anime_id, &details.images).await?;
 
@@ -180,84 +200,176 @@ fn sort_unique_strings(values: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Adds missing names to the shared `genre` table.
+/// Adds new words to `genre` and relabels stored ones a lower-ranked spelling beats.
+///
+/// Rows to relabel are locked in key order, so two saves relabeling the same words cannot
+/// deadlock. A word a concurrent save adds after this statement starts keeps that save's
+/// spelling until a later save brings a lower-ranked one.
 ///
 /// # Errors
 ///
-/// Returns a database error when a query fails.
-async fn upsert_shared_genres(
+/// Returns a database error when the statement fails.
+async fn upsert_genres(
     tx: &mut Transaction<'_, Postgres>,
-    names: &[String],
+    terms: &DefinedTermColumns,
 ) -> Result<(), Error> {
-    if names.is_empty() {
+    if terms.is_empty() {
         return Ok(());
     }
     sqlx::query!(
-        "INSERT INTO genre (name) SELECT * FROM UNNEST($1::text[]) ON CONFLICT DO NOTHING",
-        names
+        "WITH proposed AS (
+             SELECT * FROM UNNEST($1::text[], $2::text[], $3::int2[])
+                 AS entry(key, name, provider_rank)
+         ),
+         inserted AS (
+             INSERT INTO genre (key, name, provider_rank)
+             SELECT key, name, provider_rank FROM proposed ORDER BY key
+             ON CONFLICT (key) DO NOTHING
+         ),
+         outranked AS (
+             SELECT genre.key FROM genre JOIN proposed ON proposed.key = genre.key
+             WHERE proposed.provider_rank < genre.provider_rank
+             ORDER BY genre.key
+             FOR NO KEY UPDATE OF genre
+         )
+         UPDATE genre SET name = proposed.name, provider_rank = proposed.provider_rank
+         FROM proposed JOIN outranked ON outranked.key = proposed.key
+         WHERE genre.key = proposed.key AND proposed.provider_rank < genre.provider_rank",
+        &terms.keys,
+        &terms.names,
+        &terms.provider_ranks,
     )
     .execute(&mut **tx)
     .await?;
     Ok(())
 }
 
-/// Adds missing names to the shared `tag` table.
+/// Adds new words to `tag` and relabels stored ones a lower-ranked spelling beats.
+///
+/// Rows to relabel are locked in key order, so two saves relabeling the same words cannot
+/// deadlock. A word a concurrent save adds after this statement starts keeps that save's
+/// spelling until a later save brings a lower-ranked one.
 ///
 /// # Errors
 ///
-/// Returns a database error when a query fails.
-async fn upsert_shared_tags(
+/// Returns a database error when the statement fails.
+async fn upsert_tags(
     tx: &mut Transaction<'_, Postgres>,
-    names: &[String],
+    terms: &DefinedTermColumns,
 ) -> Result<(), Error> {
-    if names.is_empty() {
+    if terms.is_empty() {
         return Ok(());
     }
     sqlx::query!(
-        "INSERT INTO tag (name) SELECT * FROM UNNEST($1::text[]) ON CONFLICT DO NOTHING",
-        names
+        "WITH proposed AS (
+             SELECT * FROM UNNEST($1::text[], $2::text[], $3::int2[])
+                 AS entry(key, name, provider_rank)
+         ),
+         inserted AS (
+             INSERT INTO tag (key, name, provider_rank)
+             SELECT key, name, provider_rank FROM proposed ORDER BY key
+             ON CONFLICT (key) DO NOTHING
+         ),
+         outranked AS (
+             SELECT tag.key FROM tag JOIN proposed ON proposed.key = tag.key
+             WHERE proposed.provider_rank < tag.provider_rank
+             ORDER BY tag.key
+             FOR NO KEY UPDATE OF tag
+         )
+         UPDATE tag SET name = proposed.name, provider_rank = proposed.provider_rank
+         FROM proposed JOIN outranked ON outranked.key = proposed.key
+         WHERE tag.key = proposed.key AND proposed.provider_rank < tag.provider_rank",
+        &terms.keys,
+        &terms.names,
+        &terms.provider_ranks,
     )
     .execute(&mut **tx)
     .await?;
     Ok(())
 }
 
-/// Adds missing names to the shared `demographic` table.
+/// Adds new words to `demographic` and relabels stored ones a lower-ranked spelling beats.
+///
+/// Rows to relabel are locked in key order, so two saves relabeling the same words cannot
+/// deadlock. A word a concurrent save adds after this statement starts keeps that save's
+/// spelling until a later save brings a lower-ranked one.
 ///
 /// # Errors
 ///
-/// Returns a database error when a query fails.
-async fn upsert_shared_demographics(
+/// Returns a database error when the statement fails.
+async fn upsert_demographics(
     tx: &mut Transaction<'_, Postgres>,
-    names: &[String],
+    terms: &DefinedTermColumns,
 ) -> Result<(), Error> {
-    if names.is_empty() {
+    if terms.is_empty() {
         return Ok(());
     }
     sqlx::query!(
-        "INSERT INTO demographic (name) SELECT * FROM UNNEST($1::text[]) ON CONFLICT DO NOTHING",
-        names
+        "WITH proposed AS (
+             SELECT * FROM UNNEST($1::text[], $2::text[], $3::int2[])
+                 AS entry(key, name, provider_rank)
+         ),
+         inserted AS (
+             INSERT INTO demographic (key, name, provider_rank)
+             SELECT key, name, provider_rank FROM proposed ORDER BY key
+             ON CONFLICT (key) DO NOTHING
+         ),
+         outranked AS (
+             SELECT demographic.key FROM demographic JOIN proposed ON proposed.key = demographic.key
+             WHERE proposed.provider_rank < demographic.provider_rank
+             ORDER BY demographic.key
+             FOR NO KEY UPDATE OF demographic
+         )
+         UPDATE demographic SET name = proposed.name, provider_rank = proposed.provider_rank
+         FROM proposed JOIN outranked ON outranked.key = proposed.key
+         WHERE demographic.key = proposed.key AND proposed.provider_rank < demographic.provider_rank",
+        &terms.keys,
+        &terms.names,
+        &terms.provider_ranks,
     )
     .execute(&mut **tx)
     .await?;
     Ok(())
 }
 
-/// Adds missing names to the shared `content_warning` table.
+/// Adds new words to `content_warning` and relabels stored ones a lower-ranked spelling beats.
+///
+/// Rows to relabel are locked in key order, so two saves relabeling the same words cannot
+/// deadlock. A word a concurrent save adds after this statement starts keeps that save's
+/// spelling until a later save brings a lower-ranked one.
 ///
 /// # Errors
 ///
-/// Returns a database error when a query fails.
-async fn upsert_shared_content_warnings(
+/// Returns a database error when the statement fails.
+async fn upsert_content_warnings(
     tx: &mut Transaction<'_, Postgres>,
-    names: &[String],
+    terms: &DefinedTermColumns,
 ) -> Result<(), Error> {
-    if names.is_empty() {
+    if terms.is_empty() {
         return Ok(());
     }
     sqlx::query!(
-        "INSERT INTO content_warning (name) SELECT * FROM UNNEST($1::text[]) ON CONFLICT DO NOTHING",
-        names
+        "WITH proposed AS (
+             SELECT * FROM UNNEST($1::text[], $2::text[], $3::int2[])
+                 AS entry(key, name, provider_rank)
+         ),
+         inserted AS (
+             INSERT INTO content_warning (key, name, provider_rank)
+             SELECT key, name, provider_rank FROM proposed ORDER BY key
+             ON CONFLICT (key) DO NOTHING
+         ),
+         outranked AS (
+             SELECT content_warning.key FROM content_warning JOIN proposed ON proposed.key = content_warning.key
+             WHERE proposed.provider_rank < content_warning.provider_rank
+             ORDER BY content_warning.key
+             FOR NO KEY UPDATE OF content_warning
+         )
+         UPDATE content_warning SET name = proposed.name, provider_rank = proposed.provider_rank
+         FROM proposed JOIN outranked ON outranked.key = proposed.key
+         WHERE content_warning.key = proposed.key AND proposed.provider_rank < content_warning.provider_rank",
+        &terms.keys,
+        &terms.names,
+        &terms.provider_ranks,
     )
     .execute(&mut **tx)
     .await?;
@@ -340,10 +452,10 @@ async fn sync_anime_genres(
 ) -> Result<(), Error> {
     sqlx::query!(
         "WITH removed AS (
-             DELETE FROM anime_genre WHERE anime_id = $1 AND genre <> ALL($2::text[])
+             DELETE FROM anime_genre WHERE anime_id = $1 AND genre_key <> ALL($2::text[])
          )
-         INSERT INTO anime_genre (anime_id, genre)
-         SELECT $1, genre FROM UNNEST($2::text[]) AS entry(genre)
+         INSERT INTO anime_genre (anime_id, genre_key)
+         SELECT $1, key FROM UNNEST($2::text[]) AS entry(key)
          ON CONFLICT DO NOTHING",
         anime_id,
         genres,
@@ -365,10 +477,10 @@ async fn sync_anime_tags(
 ) -> Result<(), Error> {
     sqlx::query!(
         "WITH removed AS (
-             DELETE FROM anime_tag WHERE anime_id = $1 AND tag <> ALL($2::text[])
+             DELETE FROM anime_tag WHERE anime_id = $1 AND tag_key <> ALL($2::text[])
          )
-         INSERT INTO anime_tag (anime_id, tag)
-         SELECT $1, tag FROM UNNEST($2::text[]) AS entry(tag)
+         INSERT INTO anime_tag (anime_id, tag_key)
+         SELECT $1, key FROM UNNEST($2::text[]) AS entry(key)
          ON CONFLICT DO NOTHING",
         anime_id,
         tags,
@@ -391,10 +503,10 @@ async fn sync_anime_demographics(
     sqlx::query!(
         "WITH removed AS (
              DELETE FROM anime_demographic
-             WHERE anime_id = $1 AND demographic <> ALL($2::text[])
+             WHERE anime_id = $1 AND demographic_key <> ALL($2::text[])
          )
-         INSERT INTO anime_demographic (anime_id, demographic)
-         SELECT $1, demographic FROM UNNEST($2::text[]) AS entry(demographic)
+         INSERT INTO anime_demographic (anime_id, demographic_key)
+         SELECT $1, key FROM UNNEST($2::text[]) AS entry(key)
          ON CONFLICT DO NOTHING",
         anime_id,
         demographics,
@@ -417,10 +529,10 @@ async fn sync_anime_content_warnings(
     sqlx::query!(
         "WITH removed AS (
              DELETE FROM anime_content_warning
-             WHERE anime_id = $1 AND content_warning <> ALL($2::text[])
+             WHERE anime_id = $1 AND content_warning_key <> ALL($2::text[])
          )
-         INSERT INTO anime_content_warning (anime_id, content_warning)
-         SELECT $1, content_warning FROM UNNEST($2::text[]) AS entry(content_warning)
+         INSERT INTO anime_content_warning (anime_id, content_warning_key)
+         SELECT $1, key FROM UNNEST($2::text[]) AS entry(key)
          ON CONFLICT DO NOTHING",
         anime_id,
         content_warnings,
@@ -553,6 +665,7 @@ async fn sync_anime_images(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::defined_term::build_test_defined_term;
     use sqlx::PgPool;
 
     #[test]
@@ -569,10 +682,13 @@ mod tests {
                 },
             ],
             synonyms: vec!["Bebop".to_owned()],
-            genres: vec!["Action".to_owned(), "Sci-Fi".to_owned()],
-            tags: vec!["Space".to_owned()],
-            demographics: vec!["Seinen".to_owned()],
-            content_warnings: vec!["Violence".to_owned()],
+            genres: vec![
+                build_test_defined_term("action", "Action", 1),
+                build_test_defined_term("scifi", "Sci-Fi", 1),
+            ],
+            tags: vec![build_test_defined_term("space", "Space", 2)],
+            demographics: vec![build_test_defined_term("seinen", "Seinen", 1)],
+            content_warnings: vec![build_test_defined_term("violence", "Violence", 2)],
             themes: vec![AnimeThemeInput {
                 name: "Space Western".to_owned(),
                 description: Some("Jazz and bounty hunting.".to_owned()),
@@ -604,10 +720,18 @@ mod tests {
 
         for mutate in [
             |details: &mut AnimeDetailsInput| details.synonyms = vec![" ".to_owned()],
-            |details: &mut AnimeDetailsInput| details.genres = vec![String::new()],
-            |details: &mut AnimeDetailsInput| details.tags = vec!["\t".to_owned()],
-            |details: &mut AnimeDetailsInput| details.demographics = vec![String::new()],
-            |details: &mut AnimeDetailsInput| details.content_warnings = vec![" ".to_owned()],
+            |details: &mut AnimeDetailsInput| {
+                details.genres = vec![build_test_defined_term("", "Action", 1)];
+            },
+            |details: &mut AnimeDetailsInput| {
+                details.tags = vec![build_test_defined_term("space", "\t", 2)];
+            },
+            |details: &mut AnimeDetailsInput| {
+                details.demographics = vec![build_test_defined_term("seinen", "Seinen", 0)];
+            },
+            |details: &mut AnimeDetailsInput| {
+                details.content_warnings = vec![build_test_defined_term(" ", "Violence", 2)];
+            },
         ] {
             let mut bad = valid.clone();
             mutate(&mut bad);
@@ -671,10 +795,14 @@ mod tests {
                 },
             ],
             synonyms: vec!["Bebop".to_owned(), "Bebop".to_owned()],
-            genres: vec!["Sci-Fi".to_owned(), "Action".to_owned()],
-            tags: vec!["Space".to_owned()],
-            demographics: vec!["Seinen".to_owned()],
-            content_warnings: vec!["Violence".to_owned()],
+            genres: vec![
+                build_test_defined_term("scifi", "Sci-Fi", 1),
+                build_test_defined_term("action", "Action", 1),
+                build_test_defined_term("scifi", "Sci Fi", 4),
+            ],
+            tags: vec![build_test_defined_term("space", "Space", 2)],
+            demographics: vec![build_test_defined_term("seinen", "Seinen", 1)],
+            content_warnings: vec![build_test_defined_term("violence", "Violence", 2)],
             themes: vec![AnimeThemeInput {
                 name: "Bounty Hunters".to_owned(),
                 description: Some("2071 solar system.".to_owned()),
@@ -709,14 +837,25 @@ mod tests {
         .unwrap();
         assert_eq!(title_count, Some(2));
 
-        let genres: Vec<String> = sqlx::query_scalar!(
-            "SELECT genre FROM anime_genre WHERE anime_id = $1 ORDER BY genre",
+        let genres = sqlx::query!(
+            "SELECT genre.key, genre.name, genre.provider_rank
+             FROM anime_genre JOIN genre ON genre.key = anime_genre.genre_key
+             WHERE anime_genre.anime_id = $1 ORDER BY genre.key",
             anime_id
         )
         .fetch_all(&pool)
         .await
-        .unwrap();
-        assert_eq!(genres, vec!["Action".to_owned(), "Sci-Fi".to_owned()]);
+        .unwrap()
+        .into_iter()
+        .map(|row| (row.key, row.name, row.provider_rank))
+        .collect::<Vec<_>>();
+        assert_eq!(
+            genres,
+            vec![
+                ("action".to_owned(), "Action".to_owned(), 1),
+                ("scifi".to_owned(), "Sci-Fi".to_owned(), 1),
+            ]
+        );
 
         let image_count = sqlx::query_scalar!(
             "SELECT COUNT(*) FROM anime_image WHERE anime_id = $1",
@@ -741,5 +880,60 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(remaining_genres, Some(0));
+    }
+
+    async fn read_word_labels(pool: &PgPool) -> Vec<(String, String, i16)> {
+        let mut labels = Vec::new();
+        for table in ["genre", "tag", "demographic", "content_warning"] {
+            let rows: Vec<(String, String, i16)> = sqlx::query_as(&format!(
+                "SELECT key, name, provider_rank FROM {table} ORDER BY key"
+            ))
+            .fetch_all(pool)
+            .await
+            .unwrap();
+            labels.extend(rows);
+        }
+        labels
+    }
+
+    #[sqlx::test]
+    async fn upsert_shared_detail_rows_word_relabeled_only_by_lower_rank(pool: PgPool) {
+        let details_with = |name: &str, provider_rank: i16| {
+            let term = build_test_defined_term("superpower", name, provider_rank);
+            AnimeDetailsInput {
+                genres: vec![term.clone()],
+                tags: vec![term.clone()],
+                demographics: vec![term.clone()],
+                content_warnings: vec![term],
+                ..AnimeDetailsInput::default()
+            }
+        };
+
+        for (name, provider_rank, expected_label, expected_rank) in [
+            ("Superpower", 6, "Superpower", 6),
+            ("Superpowers", 2, "Superpowers", 2),
+            ("super power", 103, "Superpowers", 2),
+            ("Super Power", 2, "Superpowers", 2),
+            ("Super Power", 1, "Super Power", 1),
+        ] {
+            let mut tx = pool.begin().await.unwrap();
+            upsert_shared_detail_rows(&mut tx, &details_with(name, provider_rank))
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+
+            assert_eq!(
+                read_word_labels(&pool).await,
+                vec![
+                    (
+                        "superpower".to_owned(),
+                        expected_label.to_owned(),
+                        expected_rank
+                    );
+                    4
+                ],
+                "after saving {name:?} with rank {provider_rank}"
+            );
+        }
     }
 }

@@ -335,6 +335,28 @@ def _populate_related_source_material(
             target_list.items.append(item)
 
 
+def build_defined_term_entries(items: Sequence[Any]) -> list[anime_pb2.DefinedTerm]:
+    """Build the defined terms of one list field, each with its key and rank when the merge set them.
+
+    Args:
+        items: ``{"name", "key", "provider_rank"}`` entries from the merge.
+
+    Returns:
+        One ``DefinedTerm`` per entry that has a name.
+    """
+    entries: list[anime_pb2.DefinedTerm] = []
+    for item in items:
+        if not item.get("name"):
+            continue
+        entry = anime_pb2.DefinedTerm(name=str(item["name"]))
+        if item.get("key"):
+            entry.key = str(item["key"])
+        if item.get("provider_rank") is not None:
+            entry.provider_rank = int(item["provider_rank"])
+        entries.append(entry)
+    return entries
+
+
 def _populate_media_and_links(msg: anime_pb2.Anime, record: dict[str, Any]) -> None:
     """Populate themes, trailers, external links, streaming, and companies.
 
@@ -465,17 +487,17 @@ def _populate_scalar_and_list_fields(
         )
     for list_field in (
         "atmosphere",
-        "content_warnings",
-        "demographics",
-        "genres",
         "mood",
         "sources",
         "partial_sources",
         "synonyms",
-        "tags",
     ):
         getattr(msg, list_field).extend(
             str(item) for item in (record.get(list_field) or []) if item
+        )
+    for term_field in ("content_warnings", "demographics", "genres", "tags"):
+        getattr(msg, term_field).extend(
+            build_defined_term_entries(record.get(term_field) or [])
         )
 
 
@@ -600,18 +622,21 @@ def sort_anime_proto_lists(anime: anime_pb2.Anime) -> None:
     """
     for scalar_list in (
         "atmosphere",
-        "content_warnings",
-        "demographics",
-        "genres",
         "mood",
         "sources",
         "partial_sources",
         "synonyms",
-        "tags",
     ):
         items = sorted(getattr(anime, scalar_list))
         del getattr(anime, scalar_list)[:]
         getattr(anime, scalar_list).extend(items)
+    for term_list in (
+        anime.content_warnings,
+        anime.demographics,
+        anime.genres,
+        anime.tags,
+    ):
+        term_list.sort(key=lambda term: (term.key, term.name))
     anime.images.covers[:] = sorted(anime.images.covers)
     anime.images.posters[:] = sorted(anime.images.posters)
     anime.images.banners[:] = sorted(anime.images.banners)

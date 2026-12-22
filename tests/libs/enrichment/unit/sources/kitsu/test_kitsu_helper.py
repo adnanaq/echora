@@ -413,7 +413,10 @@ async def test_fetch_anime_maps_anime_with_genres_themes_companies_and_links(
 
     anime = await KitsuHelper(get_cache()).fetch_anime(12, output_path=str(output))
 
-    assert (anime["title"], anime["genres"]) == ("One Piece", ["Action"])
+    assert (anime["title"], [term["name"] for term in anime["genres"]]) == (
+        "One Piece",
+        ["Action"],
+    )
     assert [(theme["name"], theme.get("description")) for theme in anime["themes"]] == [
         ("Pirates", "At sea")
     ]

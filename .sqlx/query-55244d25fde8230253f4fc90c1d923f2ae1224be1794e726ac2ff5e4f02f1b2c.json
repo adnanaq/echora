@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT demographic.key, demographic.name, demographic.provider_rank\n         FROM anime_demographic JOIN demographic ON demographic.key = anime_demographic.demographic_key\n         WHERE anime_demographic.anime_id = $1 ORDER BY demographic.key",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "key",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "provider_rank",
+        "type_info": "Int2"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "55244d25fde8230253f4fc90c1d923f2ae1224be1794e726ac2ff5e4f02f1b2c"
+}

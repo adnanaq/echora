@@ -14,12 +14,13 @@ CREATE TABLE anime_synonym (
 );
 
 CREATE TABLE anime_genre (
-  anime_id  uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
-  genre     text NOT NULL REFERENCES genre(name),
-  PRIMARY KEY (anime_id, genre)
+  anime_id   uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+  genre_key  text NOT NULL REFERENCES genre(key),
+  PRIMARY KEY (anime_id, genre_key)
 );
 
-CREATE INDEX anime_genre_genre_idx ON anime_genre(genre, anime_id);
+-- Works by genre
+CREATE INDEX anime_genre_genre_key_idx ON anime_genre(genre_key, anime_id);
 
 -- Anime.atmosphere and Anime.mood, feel terms.
 CREATE TABLE anime_atmosphere (
@@ -66,28 +67,32 @@ CREATE INDEX feel_proposed_term_review_approval_idx
 
 CREATE TABLE anime_tag (
   anime_id  uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
-  tag       text NOT NULL REFERENCES tag(name),
-  PRIMARY KEY (anime_id, tag)
+  tag_key   text NOT NULL REFERENCES tag(key),
+  PRIMARY KEY (anime_id, tag_key)
 );
 
-CREATE INDEX anime_tag_tag_idx ON anime_tag(tag, anime_id);
+-- Works by tag
+CREATE INDEX anime_tag_tag_key_idx ON anime_tag(tag_key, anime_id);
 
 CREATE TABLE anime_demographic (
-  anime_id     uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
-  demographic  text NOT NULL REFERENCES demographic(name),
-  PRIMARY KEY (anime_id, demographic)
+  anime_id         uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+  demographic_key  text NOT NULL REFERENCES demographic(key),
+  PRIMARY KEY (anime_id, demographic_key)
 );
 
-CREATE INDEX anime_demographic_demographic_idx ON anime_demographic(demographic, anime_id);
+-- Works by demographic
+CREATE INDEX anime_demographic_demographic_key_idx
+  ON anime_demographic(demographic_key, anime_id);
 
 CREATE TABLE anime_content_warning (
-  anime_id         uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
-  content_warning  text NOT NULL REFERENCES content_warning(name),
-  PRIMARY KEY (anime_id, content_warning)
+  anime_id             uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+  content_warning_key  text NOT NULL REFERENCES content_warning(key),
+  PRIMARY KEY (anime_id, content_warning_key)
 );
 
-CREATE INDEX anime_content_warning_content_warning_idx
-  ON anime_content_warning(content_warning, anime_id);
+-- Works by content warning
+CREATE INDEX anime_content_warning_content_warning_key_idx
+  ON anime_content_warning(content_warning_key, anime_id);
 
 -- One row per theme, shared by every work that has it, like genre. The description
 -- describes the theme, not the work.

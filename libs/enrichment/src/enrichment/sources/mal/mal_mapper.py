@@ -42,6 +42,7 @@ from common.models.anime import (
     ThemeSong,
     TrailerEntry,
     VoiceActor,
+    build_defined_terms,
 )
 from common.utils.datetime_utils import (
     normalize_to_utc,
@@ -237,9 +238,9 @@ def anime_from_mal(anime: MalAnime) -> dict[str, Any]:
         title_japanese=title_japanese,
         type=anime_type,
         year=year,
-        demographics=demographics,
+        demographics=build_defined_terms(demographics),
         ending_themes=ending_themes,
-        genres=genres,
+        genres=build_defined_terms(genres),
         opening_themes=opening_themes,
         related_anime=related_anime,
         related_source_material=related_source_material,

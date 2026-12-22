@@ -81,12 +81,12 @@ CREATE TABLE character_nickname (
 
 CREATE TABLE character_trait (
   character_id  uuid NOT NULL REFERENCES character(id) ON DELETE CASCADE,
-  trait         text NOT NULL REFERENCES trait(name),
-  PRIMARY KEY (character_id, trait)
+  trait_key     text NOT NULL REFERENCES trait(key),
+  PRIMARY KEY (character_id, trait_key)
 );
 
 -- Characters by trait.
-CREATE INDEX character_trait_trait_idx ON character_trait(trait, character_id);
+CREATE INDEX character_trait_trait_key_idx ON character_trait(trait_key, character_id);
 
 CREATE TABLE character_image (
   character_id  uuid NOT NULL REFERENCES character(id) ON DELETE CASCADE,

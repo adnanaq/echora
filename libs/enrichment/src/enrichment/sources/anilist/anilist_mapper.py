@@ -35,6 +35,7 @@ from common.models.anime import (
     ThemeEntry,
     TrailerEntry,
     VoiceActor,
+    build_defined_terms,
 )
 from common.utils.datetime_utils import normalize_to_utc
 from enrichment.sources.anilist.anilist_anime_models import (
@@ -331,12 +332,12 @@ def anime_from_anilist(anime: AniListAnime) -> dict[str, Any]:
         season=season,
         aired_dates=aired_dates,
         sources=sources,
-        genres=genres,
+        genres=build_defined_terms(genres),
         synonyms=synonyms,
-        demographics=demographics,
+        demographics=build_defined_terms(demographics),
         themes=themes,
-        tags=tags,
-        content_warnings=content_warnings,
+        tags=build_defined_terms(tags),
+        content_warnings=build_defined_terms(content_warnings),
         companies=companies_from_roles(
             studios=studios,
             producers=producers,

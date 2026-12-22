@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH proposed AS (\n             SELECT * FROM UNNEST($1::text[], $2::text[], $3::int2[])\n                 AS entry(key, name, provider_rank)\n         ),\n         inserted AS (\n             INSERT INTO trait (key, name, provider_rank)\n             SELECT key, name, provider_rank FROM proposed ORDER BY key\n             ON CONFLICT (key) DO NOTHING\n         ),\n         outranked AS (\n             SELECT trait.key FROM trait JOIN proposed ON proposed.key = trait.key\n             WHERE proposed.provider_rank < trait.provider_rank\n             ORDER BY trait.key\n             FOR NO KEY UPDATE OF trait\n         )\n         UPDATE trait SET name = proposed.name, provider_rank = proposed.provider_rank\n         FROM proposed JOIN outranked ON outranked.key = proposed.key\n         WHERE trait.key = proposed.key AND proposed.provider_rank < trait.provider_rank",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "TextArray",
+        "Int2Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "912634c00e98fdd5236be6847d6a48682d488b9f1803ae2b611415b545da24a4"
+}

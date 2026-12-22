@@ -21,16 +21,21 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from statistics import mean, median
 from typing import Any
 
 from common.models.anime import Statistics
 from common.utils.datetime_utils import to_japan_time
-from enrichment.pipeline.relationship_merger import is_signal
+from enrichment.pipeline.relationship_merger import PROVIDER_PRIORITY, is_signal
 from enrichment.pipeline.same_company import company_keys
-from enrichment.pipeline.same_word import word_key
+from enrichment.pipeline.same_word import (
+    LOWERCASE_RANK_PENALTY,
+    rank_spelling,
+    spaced_word_key,
+    word_key,
+)
 from enrichment.sources.base.external_links import normalize_link_url
 from enrichment.utils.text_utils import (
     fold_for_comparison,
@@ -223,81 +228,187 @@ def merge_title_japanese(ranked: Ranked) -> str | None:
 
 
 def merge_categories(ranked: Ranked) -> dict[str, list[Any]]:
-    """Put every genre, theme, demographic and tag in exactly one field.
+    """Put every genre, theme, demographic, tag and content warning in exactly one field.
 
-    The four fields overlap because providers disagree about where a word goes,
-    not about the word: ``Shounen`` arrives as a demographic from MAL and
-    AniList, a genre from AnimeSchedule, a theme from Kitsu and a tag from
-    AniDB. Keeping all four would store one word four times.
+    The fields overlap because providers disagree about where a word goes, not
+    about the word: ``Shounen`` arrives as a demographic from MAL and AniList, a
+    genre from AnimeSchedule, a theme from Kitsu and a tag from AniDB. Keeping all
+    of them would store one word four times. Spellings of one word share a key
+    (``word_key``), so ``Aliens``, ``alien`` and ``Alien`` are one word.
 
-    The most trusted provider that actually classified the word decides where
-    it goes. A ``tags`` entry is not a classification - it means the provider
-    had nothing to say, and AniDB has no genre, theme or demographic field at
-    all, so everything it knows arrives as a tag. Letting those count would
-    demote ``Swordplay`` out of themes on AniDB's say-so alone.
+    - **Field.** The most trusted provider that actually classified the word
+      decides where it goes. A ``tags`` entry is not a classification: it means the
+      provider had nothing to say, and AniDB has no genre, theme or demographic
+      field at all, so everything it knows arrives as a tag. ``content_warnings``
+      is the exception: any provider flagging a word as adult content wins
+      outright. ``genres > demographics > themes > tags`` then settles a single
+      provider that used two of its own fields. A word nobody classified stays a
+      tag. There is no vocabulary of our own; the providers decide.
+    - **Spelling.** The spelling with the best rank survives (``rank_spelling``):
+      the most trusted provider's, a capitalized spelling before AniDB's lowercase.
+      The PostgreSQL Service keeps each word's label by the same rank, so every
+      work shows one spelling.
+    - **Adult words.** Ignoring spaces must not join an adult content warning with
+      another word, such as AniList's ``Watersports`` and aniSearch's
+      ``Water Sports``, so a word matching a content warning only once spaces are
+      ignored stays apart.
 
-    ``content_warnings`` is the exception: any provider flagging a word as
-    adult content wins outright, whoever else disagrees.
-
-    ``genres > demographics > themes > tags`` then settles a single provider
-    that used two of its own fields - Kitsu files ``Super Power`` under both
-    its genres and its themes. A word nobody classified stays a tag.
-
-    There is no vocabulary of our own. The providers decide.
-
-    The surviving spelling is the one most providers used, since AniDB writes
-    everything lowercase and would otherwise decide the storage form on its
-    own. Provider priority breaks a tie.
-
-    Themes carry a description, so they are objects while the other three hold
-    plain strings; a word changing field changes shape with it.
+    Themes carry a description and are stored by name, so they are
+    ``{"name", "description"}``; the other fields are ``{"name", "key",
+    "provider_rank"}``.
 
     Args:
         ranked: Provider records in priority order.
 
     Returns:
-        ``genres``, ``demographics``, ``themes`` and ``tags``, each word in
-        exactly one of them.
+        ``content_warnings``, ``genres``, ``demographics``, ``themes`` and
+        ``tags``, each word in exactly one of them.
     """
-    # word -> field -> spelling -> [rank of each provider that wrote it that way]
-    claims: dict[str, dict[str, dict[str, list[int]]]] = {}
-    descriptions: dict[str, str] = {}
+    warning_spellings = _collect_warning_spellings(ranked)
+    # grouping key -> field -> spelling -> best rank of the providers that wrote it
+    claims: dict[tuple[str, str], dict[str, dict[str, int]]] = {}
+    descriptions: dict[tuple[str, str], str] = {}
 
-    for rank, (_, record) in enumerate(ranked):
+    for provider, record in ranked:
+        position = _priority_position(provider)
         for field in _CATEGORY_ORDER:
             for raw in record.get(field) or []:
-                name = raw.get("name") if isinstance(raw, dict) else raw
+                name = _read_category_name(raw)
                 if not name:
                     continue
-                key = word_key(name)
-                claims.setdefault(key, {}).setdefault(field, {}).setdefault(
-                    name, []
-                ).append(rank)
+                group = _group_word(name, field, warning_spellings)
+                spellings = claims.setdefault(group, {}).setdefault(field, {})
+                rank = rank_spelling(name, position)
+                spellings[name] = min(rank, spellings.get(name, rank))
                 if isinstance(raw, dict) and raw.get("description"):
-                    descriptions.setdefault(key, raw["description"])
+                    descriptions.setdefault(group, raw["description"])
 
     merged: dict[str, list[Any]] = {field: [] for field in _CATEGORY_ORDER}
-    for key, by_field in claims.items():
+    for group, by_field in claims.items():
         field = _chosen_field(by_field)
-        name = _agreed_spelling(by_field[field])
+        name, rank = min(by_field[field].items(), key=lambda item: (item[1], item[0]))
         if field == "themes":
-            description = descriptions.get(key)
+            description = descriptions.get(group)
             merged[field].append(
                 {"name": name, "description": description}
                 if description
                 else {"name": name}
             )
         else:
-            merged[field].append(name)
+            merged[field].append({"name": name, "key": group[0], "provider_rank": rank})
     return merged
 
 
-def _chosen_field(by_field: dict[str, dict[str, list[int]]]) -> str:
+def merge_defined_terms(
+    ranked: Sequence[tuple[str, Mapping[str, Any]]], field: str
+) -> list[dict[str, Any]]:
+    """Merge one list field's words, such as a character's traits, into one entry per word.
+
+    Spellings of one word share a key (``word_key``), and the spelling with the
+    best rank survives, as in ``merge_categories``, so ``Vampire`` from aniSearch
+    and ``vampire`` from AniDB are one trait.
+
+    Args:
+        ranked: Provider records in priority order.
+        field: The list field to merge, such as ``traits``.
+
+    Returns:
+        ``{"name", "key", "provider_rank"}`` entries, one per word.
+    """
+    best: dict[str, tuple[int, str]] = {}
+    for provider, record in ranked:
+        position = _priority_position(provider)
+        for raw in record.get(field) or []:
+            name = _read_category_name(raw)
+            if not name:
+                continue
+            key = word_key(name)
+            candidate = (rank_spelling(name, position), name)
+            if key not in best or candidate < best[key]:
+                best[key] = candidate
+    return [
+        {"name": name, "key": key, "provider_rank": rank}
+        for key, (rank, name) in best.items()
+    ]
+
+
+def _priority_position(provider: str) -> int:
+    """Return a provider's position in the merge's priority order, counted from 0.
+
+    The position is the same for every work, so a spelling's rank means the same
+    wherever it is stored. A provider missing from the order ranks last.
+
+    Args:
+        provider: A provider name such as ``mal``.
+
+    Returns:
+        The provider's position.
+    """
+    return (
+        PROVIDER_PRIORITY.index(provider)
+        if provider in PROVIDER_PRIORITY
+        else len(PROVIDER_PRIORITY)
+    )
+
+
+def _read_category_name(raw: Any) -> str | None:
+    """Read a category word with its runs of whitespace collapsed to single spaces.
+
+    Args:
+        raw: A word as a string, or an entry holding it under ``name``.
+
+    Returns:
+        The word, or None when there is none.
+    """
+    name = raw.get("name") if isinstance(raw, dict) else raw
+    return " ".join(name.split()) if isinstance(name, str) else None
+
+
+def _collect_warning_spellings(ranked: Ranked) -> dict[str, set[str]]:
+    """Collect the spaced keys of the content warnings, under their word keys.
+
+    Args:
+        ranked: Provider records in priority order.
+
+    Returns:
+        Each content warning's word key, holding the spaced keys written for it.
+    """
+    spellings: dict[str, set[str]] = defaultdict(set)
+    for _, record in ranked:
+        for raw in record.get("content_warnings") or []:
+            if name := _read_category_name(raw):
+                spellings[word_key(name)].add(spaced_word_key(name))
+    return spellings
+
+
+def _group_word(
+    name: str, field: str, warning_spellings: dict[str, set[str]]
+) -> tuple[str, str]:
+    """Return the group a word joins: its key, kept apart from a warning it only resembles.
+
+    Args:
+        name: The word as a provider wrote it.
+        field: The field the provider filed it under.
+        warning_spellings: The content warnings' spaced keys, by word key.
+
+    Returns:
+        ``(key, "")`` for a word that joins every spelling of its key, or
+        ``(key, spaced key)`` for a word that matches a content warning only once
+        spaces are ignored.
+    """
+    key = word_key(name)
+    if field == "content_warnings" or key not in warning_spellings:
+        return key, ""
+    spaced = spaced_word_key(name)
+    return (key, "") if spaced in warning_spellings[key] else (key, spaced)
+
+
+def _chosen_field(by_field: dict[str, dict[str, int]]) -> str:
     """Decide which field a word belongs in.
 
     Args:
-        by_field: Each field the word was filed under, holding the spellings
-            used and the priority rank of every provider that used them.
+        by_field: Each field the word was filed under, holding the spellings used
+            and the best rank of the providers that used them.
 
     Returns:
         The field the most trusted provider that classified the word used.
@@ -313,41 +424,28 @@ def _chosen_field(by_field: dict[str, dict[str, list[int]]]) -> str:
     if not classified:
         return "tags"
     best = min(
-        min(ranks) for spellings in classified.values() for ranks in spellings.values()
+        _provider_of(rank)
+        for spellings in classified.values()
+        for rank in spellings.values()
     )
     contenders = {
         field
         for field, spellings in classified.items()
-        if any(min(ranks) == best for ranks in spellings.values())
+        if any(_provider_of(rank) == best for rank in spellings.values())
     }
     return next(f for f in _CATEGORY_ORDER if f in contenders)
 
 
-def _agreed_spelling(by_spelling: dict[str, list[int]]) -> str:
-    """Choose how a word is written, from how the providers wrote it.
-
-    Most providers win. AniDB publishes everything in lowercase, so letting the
-    most trusted provider decide alone would store ``action`` wherever AniDB
-    happened to be the only one filing it in the winning field. Counting
-    instead lets six providers outvote it.
-
-    An even split prefers a spelling that is not entirely lowercase, because
-    AniDB's lowercase is a house style rather than how the word is written -
-    it alone turns ``Ocean`` into ``ocean``. A word every provider writes in
-    lowercase is unaffected, and the most trusted provider settles what is
-    left.
+def _provider_of(rank: int) -> int:
+    """Return the provider position a spelling's rank came from, ignoring its case.
 
     Args:
-        by_spelling: Each spelling seen, with the priority rank of every
-            provider that used it.
+        rank: A rank from ``rank_spelling``.
 
     Returns:
-        The spelling the providers most agree on.
+        The provider's position, so two spellings from one provider compare equal.
     """
-    return max(
-        by_spelling,
-        key=lambda s: (len(by_spelling[s]), not s.islower(), -min(by_spelling[s])),
-    )
+    return (rank - 1) % LOWERCASE_RANK_PENALTY
 
 
 def merge_synonyms(ranked: Ranked, titles: Iterable[str | None]) -> list[str]:

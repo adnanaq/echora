@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH removed AS (\n             DELETE FROM character_trait\n             WHERE character_id = $1 AND trait_key <> ALL($2::text[])\n         )\n         INSERT INTO character_trait (character_id, trait_key)\n         SELECT $1, key FROM UNNEST($2::text[]) AS entry(key)\n         ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "638b3cd9b59a75a8145a69516c8d5b4e966dd9ce00dad70b65207ec6a3bff168"
+}
