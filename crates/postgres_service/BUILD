@@ -16,6 +16,8 @@ docker_image(
         "//crates/echora_protos:sources",
         "//crates/event_bus:sources",
         "//crates/postgres_db:sources",
+        "//crates/temporal_workflows:sources",
+        "//crates/update_service:sources",
         ":sources",
     ],
 )
