@@ -38,12 +38,8 @@ CREATE INDEX anime_trailer_source_idx ON anime_trailer(source, anime_id);
 CREATE TABLE external_source (
   source    text PRIMARY KEY,
   platform  text NOT NULL,
-  language  text REFERENCES language(code)
+  language  language_code
 );
-
-CREATE INDEX external_source_language_idx
-  ON external_source(language)
-  WHERE language IS NOT NULL;
 
 -- Anime.external_sources; the label is the provider's own name for the link, per work.
 CREATE TABLE anime_external_source (
@@ -73,16 +69,11 @@ CREATE INDEX anime_streaming_source_source_idx ON anime_streaming_source(source)
 -- names pass PostgreSQL's 63-byte limit.
 CREATE TABLE anime_streaming_source_subtitle_language (
   streaming_source_id  bigint CONSTRAINT anime_streaming_subtitle_source_not_null NOT NULL,
-  language             text NOT NULL,
+  language             language_code NOT NULL,
   CONSTRAINT anime_streaming_subtitle_pkey PRIMARY KEY (streaming_source_id, language),
   CONSTRAINT anime_streaming_subtitle_source_fkey FOREIGN KEY (streaming_source_id)
-    REFERENCES anime_streaming_source(id) ON DELETE CASCADE,
-  CONSTRAINT anime_streaming_subtitle_language_fkey FOREIGN KEY (language)
-    REFERENCES language(code)
+    REFERENCES anime_streaming_source(id) ON DELETE CASCADE
 );
-
-CREATE INDEX anime_streaming_subtitle_language_idx
-  ON anime_streaming_source_subtitle_language(language);
 
 CREATE TABLE anime_statistics (
   anime_id    uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,

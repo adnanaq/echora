@@ -118,13 +118,17 @@ CREATE TABLE mood (name text PRIMARY KEY);
 CREATE TABLE feel_type (value text PRIMARY KEY);
 INSERT INTO feel_type VALUES ('atmosphere'), ('mood');
 
--- Language and country codes, one row per code in use, added by the save that first
--- uses one. The canonical model has already standardized every code, so a row holds
--- only the key, and a display name is read from the code, never stored.
-CREATE TABLE language (
-  code text PRIMARY KEY CHECK (code <> '')
+-- Language and country codes. The canonical model standardizes every code before it
+-- is saved, so a column only checks the code's shape; a display name is read from the
+-- code, never stored. NOT NULL belongs on each column, not on the domain.
+--
+-- A BCP 47 language tag in canonical form (RFC 5646 sections 2.1 and 4.5): a language,
+-- then an optional script, region, variants, extensions and private use, in canonical
+-- case and without extended language subtags, or a private-use tag alone.
+-- Examples: ja, zh-Hant, pt-BR, es-419, ja-Latn, und, x-jat.
+CREATE DOMAIN language_code AS text CHECK (
+  VALUE ~ '^(?:[a-z]{2,3}(?:-[A-Z][a-z]{3})?(?:-(?:[A-Z]{2}|[0-9]{3}))?(?:-(?:[a-z0-9]{5,8}|[0-9][a-z0-9]{3}))*(?:-[0-9a-wy-z](?:-[a-z0-9]{2,8})+)*(?:-x(?:-[a-z0-9]{1,8})+)?|x(?:-[a-z0-9]{1,8})+)$'
 );
 
-CREATE TABLE country (
-  code text PRIMARY KEY CHECK (code ~ '^[A-Z]{2}$')
-);
+-- An ISO 3166-1 alpha-2 country code in upper case, such as JP.
+CREATE DOMAIN country_code AS text CHECK (VALUE ~ '^[A-Z]{2}$');

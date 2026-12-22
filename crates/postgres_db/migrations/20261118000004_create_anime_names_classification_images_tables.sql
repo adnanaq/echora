@@ -2,12 +2,10 @@
 
 CREATE TABLE anime_title (
   anime_id  uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
-  language  text NOT NULL REFERENCES language(code),
+  language  language_code NOT NULL,
   title     text NOT NULL,
   PRIMARY KEY (anime_id, language)
 );
-
-CREATE INDEX anime_title_language_idx ON anime_title(language);
 
 CREATE TABLE anime_synonym (
   anime_id  uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,

@@ -550,8 +550,9 @@ async fn read_anime_links(
         r#"
         SELECT streaming.id, external_source.platform, streaming.source, streaming.region,
                streaming.is_free, streaming.is_premium_required, streaming.has_dub,
+               -- sqlx maps no array of a domain, so the codes are read as text
                coalesce(
-                   array_agg(subtitle.language ORDER BY subtitle.language COLLATE "C")
+                   array_agg(subtitle.language::text ORDER BY subtitle.language COLLATE "C")
                        FILTER (WHERE subtitle.language IS NOT NULL),
                    '{}'
                ) AS "subtitle_languages!"

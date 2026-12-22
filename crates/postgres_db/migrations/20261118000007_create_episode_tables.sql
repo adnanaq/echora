@@ -78,12 +78,10 @@ CREATE TABLE episode_list_entry (
 
 CREATE TABLE episode_title (
   episode_id  uuid NOT NULL REFERENCES episode(id) ON DELETE CASCADE,
-  language    text NOT NULL REFERENCES language(code),
+  language    language_code NOT NULL,
   title       text NOT NULL,
   PRIMARY KEY (episode_id, language)
 );
-
-CREATE INDEX episode_title_language_idx ON episode_title(language);
 
 CREATE TABLE episode_image (
   episode_id  uuid NOT NULL REFERENCES episode(id) ON DELETE CASCADE,

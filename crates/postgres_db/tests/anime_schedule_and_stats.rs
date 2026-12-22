@@ -172,13 +172,19 @@ async fn save_anime_details_shared_by_two_anime_stored_once_with_labels_per_anim
     );
     assert_eq!(count_rows(&pool, "anime_theme").await, 2);
     assert_eq!(
-        read_text_rows(&pool, "SELECT code FROM language ORDER BY code")
-            .await
-            .expect("read the rows"),
+        read_text_rows(
+            &pool,
+            "SELECT language FROM anime_title
+             UNION SELECT language FROM external_source WHERE language IS NOT NULL
+             UNION SELECT language FROM anime_streaming_source_subtitle_language
+             ORDER BY 1"
+        )
+        .await
+        .expect("read the rows"),
         vec!["de", "en", "ja", "pt-BR"]
     );
     assert_eq!(
-        read_text_rows(&pool, "SELECT code FROM country")
+        read_text_rows(&pool, "SELECT DISTINCT country_of_origin FROM anime")
             .await
             .expect("read the rows"),
         vec!["JP"]
@@ -481,4 +487,52 @@ async fn save_anime_changed_added_and_removed_songs_write_only_their_rows(pool: 
             "opening|Tank! (TV edit)|{[1,4)}",
         ]
     );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_language_code_not_in_canonical_form_is_refused_and_writes_nothing(
+    pool: PgPool,
+) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    let valid_save = build_shared_details_save(anime_id, 1, "work-v1", "Official");
+    let mut bad_title = valid_save.clone();
+    bad_title.details.titles[0].language = "de_DE".to_owned();
+    let mut bad_link = valid_save.clone();
+    bad_link.schedule_and_stats.external_sources[0].language = Some("Japanese".to_owned());
+    let mut bad_subtitle = valid_save.clone();
+    bad_subtitle.schedule_and_stats.streaming_sources[0].subtitle_languages =
+        vec!["en".to_owned(), "pt-br".to_owned()];
+
+    for (column, anime_save) in [
+        ("anime_title.language", bad_title),
+        ("external_source.language", bad_link),
+        ("subtitle language", bad_subtitle),
+    ] {
+        let error = save_anime(&pool, &anime_save)
+            .await
+            .expect_err(&format!("a non-canonical {column} must be refused"));
+
+        assert!(error.is_invalid_argument(), "{column}: {error}");
+        assert!(
+            error.to_string().contains("language_code"),
+            "{column}: {error}"
+        );
+        for table in [
+            "anime_title",
+            "anime_external_source",
+            "anime_streaming_source",
+            "external_source",
+        ] {
+            assert_eq!(
+                count_rows(&pool, table).await,
+                0,
+                "{column} left rows in {table}"
+            );
+        }
+    }
+
+    save_anime(&pool, &valid_save)
+        .await
+        .expect("the same save with canonical codes is stored");
+    assert_eq!(count_rows(&pool, "anime_title").await, 1);
 }

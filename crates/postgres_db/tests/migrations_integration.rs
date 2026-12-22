@@ -73,6 +73,14 @@ async fn lookup_and_name_tables_migrate_and_seed_expected_rows(pool: PgPool) -> 
     .await?;
     assert_eq!(shared_name_table_count, Some(7));
 
+    let code_table_count = sqlx::query_scalar!(
+        "SELECT COUNT(*) FROM information_schema.tables
+         WHERE table_schema = 'public' AND table_name IN ('language', 'country')"
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(code_table_count, Some(0));
+
     let feel_types = sqlx::query_scalar!("SELECT value FROM feel_type ORDER BY value")
         .fetch_all(&pool)
         .await?;
@@ -110,6 +118,135 @@ async fn lookup_and_name_tables_migrate_and_seed_expected_rows(pool: PgPool) -> 
     assert!(duplicate_err.is_unique_violation());
 
     Ok(())
+}
+
+/// Every language code the canonical model produced from the providers' cached pages,
+/// plus the tag shapes BCP 47 allows beyond them: variants, extensions and private use.
+const STANDARDIZED_LANGUAGE_CODES: [&str; 72] = [
+    "af",
+    "ar",
+    "bg",
+    "bn",
+    "ca",
+    "cs",
+    "da",
+    "de",
+    "de-1996",
+    "el",
+    "en",
+    "en-u-ca-gregory",
+    "eo",
+    "es",
+    "es-419",
+    "et",
+    "fa",
+    "fi",
+    "fil",
+    "fr",
+    "gl",
+    "he",
+    "he-Latn",
+    "hi",
+    "hr",
+    "hu",
+    "id",
+    "is",
+    "it",
+    "ja",
+    "ja-JP-u-ca-japanese",
+    "ja-Latn",
+    "ko",
+    "ko-Latn",
+    "kr",
+    "lt",
+    "lv",
+    "mis",
+    "mn",
+    "ms",
+    "nan",
+    "nl",
+    "no",
+    "pl",
+    "pt",
+    "pt-BR",
+    "ro",
+    "ru",
+    "sk",
+    "sl",
+    "sl-biske-rozaj",
+    "sq",
+    "sr",
+    "sv",
+    "ta",
+    "te",
+    "th",
+    "th-Latn",
+    "tr",
+    "tt",
+    "uk",
+    "und",
+    "ur",
+    "vi",
+    "x-jat",
+    "x-klingon",
+    "xh",
+    "zh",
+    "zh-Hans",
+    "zh-Hant",
+    "zh-Hant-TW",
+    "zh-Latn",
+];
+
+/// Language codes no canonical tag takes: provider spellings, wrong case, extended
+/// language subtags and broken separators.
+const NON_CANONICAL_LANGUAGE_CODES: [&str; 13] = [
+    "", "Japanese", "JP", "ja_JP", "ja-jp", "zh-hant", "EN", "zh-nan", "en-", "en--US", "x", " ja",
+    "ja ",
+];
+
+async fn cast_to_domain(pool: &PgPool, domain: &str, code: &str) -> Result<String, Error> {
+    let cast_statement = format!("SELECT $1::text::{domain}::text");
+    Ok(sqlx::query_scalar(&cast_statement)
+        .bind(code)
+        .fetch_one(pool)
+        .await?)
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn language_and_country_domains_accept_standard_codes_and_refuse_others(pool: PgPool) {
+    for code in STANDARDIZED_LANGUAGE_CODES {
+        assert_eq!(
+            cast_to_domain(&pool, "language_code", code)
+                .await
+                .unwrap_or_else(|error| panic!("{code:?} should be a language_code: {error}")),
+            code
+        );
+    }
+    for code in NON_CANONICAL_LANGUAGE_CODES {
+        let error = cast_to_domain(&pool, "language_code", code)
+            .await
+            .expect_err(&format!("{code:?} should not be a language_code"));
+        assert!(error.is_invalid_argument(), "{code:?}: {error}");
+        assert!(
+            error.to_string().contains("language_code"),
+            "{code:?}: {error}"
+        );
+    }
+
+    for code in ["JP", "CN", "KR", "TW", "GB"] {
+        assert_eq!(
+            cast_to_domain(&pool, "country_code", code)
+                .await
+                .expect("an upper-case ISO 3166-1 alpha-2 code is a country_code"),
+            code
+        );
+    }
+    for code in ["", "jp", "Jp", "JPN", "J1", "419", " JP"] {
+        let error = cast_to_domain(&pool, "country_code", code)
+            .await
+            .expect_err(&format!("{code:?} should not be a country_code"));
+        assert!(error.is_invalid_argument(), "{code:?}: {error}");
+    }
 }
 
 #[tokio::test]

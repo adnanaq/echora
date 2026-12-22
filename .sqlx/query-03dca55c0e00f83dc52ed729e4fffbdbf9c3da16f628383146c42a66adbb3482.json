@@ -1,0 +1,20 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT COUNT(*) FROM information_schema.tables\n         WHERE table_schema = 'public' AND table_name IN ('language', 'country')",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "count",
+        "type_info": "Int8"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "03dca55c0e00f83dc52ed729e4fffbdbf9c3da16f628383146c42a66adbb3482"
+}

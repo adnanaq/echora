@@ -142,7 +142,7 @@ pub(crate) async fn upsert_shared_detail_rows(
 /// Each table writes only the rows that differ from what the merge lists.
 ///
 /// The save has already added every shared row these reference, with
-/// [`upsert_shared_detail_rows`] and the language codes.
+/// [`upsert_shared_detail_rows`].
 ///
 /// # Errors
 ///
@@ -692,12 +692,6 @@ mod tests {
         };
 
         let mut tx = pool.begin().await.unwrap();
-        crate::language_code::insert_language_codes(
-            &mut tx,
-            populated.titles.iter().map(|entry| entry.language.as_str()),
-        )
-        .await
-        .unwrap();
         upsert_shared_detail_rows(&mut tx, &populated)
             .await
             .unwrap();
