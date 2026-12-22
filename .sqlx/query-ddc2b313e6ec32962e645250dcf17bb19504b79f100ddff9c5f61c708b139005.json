@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT COUNT(*) FROM graph_edge_type",
+  "query": "SELECT COUNT(*) FROM graph_edge_shape",
   "describe": {
     "columns": [
       {
@@ -16,5 +16,5 @@
       null
     ]
   },
-  "hash": "425d255d457ed1542c8901a918ec7586a553a16bea630077e2d7c9b0c6c2bcba"
+  "hash": "ddc2b313e6ec32962e645250dcf17bb19504b79f100ddff9c5f61c708b139005"
 }

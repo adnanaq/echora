@@ -155,6 +155,7 @@ A timeout or out-of-memory failure during a heavily loaded local run (especially
 - **Framework tests only:** Put tests in `pytest` modules under `tests/` or Rust `#[cfg(test)]` / `crates/*/tests/*.rs`. Never write ad-hoc standalone scripts with custom runners as substitutes for tests.
 - **No silent skips:** Do not silently skip tests when an environment variable or service is absent. Either provide the dependency, mark the test `-m integration` / `#[ignore]`, or keep it out of default runs.
 - **No unauthorized live or paid calls:** Never run live external provider crawls or paid LLM API calls unless explicitly asked, even if credentials are present in the environment.
+- **Database tests live in Rust:** Only the PostgreSQL Service owns a database. Python tests never connect to one or call the PostgreSQL Service; every database test is a Rust `#[sqlx::test]`.
 - **Independent fixtures:** Use minimal synthetic fixtures rather than asserting against brittle production dataset counts.
 - **Python test conventions (`docs/CODING_STYLE.md`):** Follow the naming format (`test_<unit>_<scenario>_<expected_result>`), one-file-per-module layout, autospec mocking (`create_autospec` / `autospec=True`), saved crawler regression page workflow, and shared `tests/conftest.py` OpenTelemetry/settings rules in `docs/CODING_STYLE.md`.
 

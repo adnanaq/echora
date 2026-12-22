@@ -35,7 +35,7 @@ docker compose -f docker/docker-compose.dev.yml up -d postgres
 set -a; source .env; set +a
 ```
 
-`DATABASE_URL` has the form `postgres://<user>:<password>@127.0.0.1:5432/<db>`. Each `#[sqlx::test]` creates its own database on that server, with every migration applied, so tests never see each other's rows. The database is dropped when the test passes and kept for inspection when it fails.
+`DATABASE_URL` has the form `postgres://<user>:<password>@127.0.0.1:5432/<db>`. Every test that touches the database is a `#[sqlx::test]`, which creates its own database on that server, with every migration applied, so tests never see each other's rows. The database is dropped when the test passes and kept for inspection when it fails.
 
 ## Upgrading PostgreSQL to a New Major Version
 

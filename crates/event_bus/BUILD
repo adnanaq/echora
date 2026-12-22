@@ -2,5 +2,5 @@
 
 files(
     name="sources",
-    sources=["Cargo.toml", "src/**/*.rs"],
+    sources=["Cargo.toml", "src/**/*.rs", "tests/**/*.rs"],
 )

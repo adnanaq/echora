@@ -526,4 +526,53 @@ mod tests {
         );
         assert!(invert_anime_relation_type("INVALID").is_err());
     }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn graph_edge_shape_lists_relations_inverses_company_roles_and_fixed_links_both_ways(
+        pool: sqlx::PgPool,
+    ) {
+        let edge_shapes: BTreeSet<(String, String, String)> =
+            sqlx::query_as("SELECT edge_type, from_node_type, to_node_type FROM graph_edge_shape")
+                .fetch_all(&pool)
+                .await
+                .expect("read the edge shapes")
+                .into_iter()
+                .collect();
+        let relation_types: Vec<String> =
+            sqlx::query_scalar("SELECT value FROM anime_relation_type")
+                .fetch_all(&pool)
+                .await
+                .expect("read the relation types");
+        let company_roles: Vec<String> = sqlx::query_scalar("SELECT value FROM company_role")
+            .fetch_all(&pool)
+            .await
+            .expect("read the company roles");
+
+        let shape = |edge_type: &str, from_node_type: &str, to_node_type: &str| {
+            (
+                edge_type.to_owned(),
+                from_node_type.to_owned(),
+                to_node_type.to_owned(),
+            )
+        };
+        let mut expected_shapes = BTreeSet::new();
+        for relation_type in &relation_types {
+            let inverse = invert_anime_relation_type(relation_type)
+                .expect("every stored relation type has an inversion rule");
+            expected_shapes.insert(shape(relation_type, "anime", "anime"));
+            expected_shapes.extend(inverse.map(|inverse| shape(inverse, "anime", "anime")));
+        }
+        for role in &company_roles {
+            expected_shapes.insert(shape(role, "anime", "company"));
+            expected_shapes.insert(shape(role, "company", "anime"));
+        }
+        expected_shapes.extend([
+            shape("FEATURES", "anime", "character"),
+            shape("APPEARS_IN", "character", "anime"),
+            shape("ADAPTED_FROM", "anime", "source_material"),
+            shape("WAS_ADAPTED_TO", "source_material", "anime"),
+        ]);
+
+        assert_eq!(edge_shapes, expected_shapes);
+    }
 }

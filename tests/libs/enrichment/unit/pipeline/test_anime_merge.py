@@ -13,8 +13,9 @@ from enrichment.pipeline.episode_reference_merger import (
     _pick_episode_title,
 )
 from enrichment_proto.v1.enrichment_service_pb2 import MergeAnimeRequest
-from google.protobuf import wrappers_pb2
+from google.protobuf import text_format, wrappers_pb2
 from google.protobuf.any_pb2 import Any as AnyProto
+from pytest_regressions.file_regression import FileRegressionFixture
 from shared_proto.v1 import anime_pb2
 from shared_proto.v1.merge_pb2 import (
     EpisodeListEntry,
@@ -418,6 +419,71 @@ def test_merge_anime_pages_not_found_with_stored_responses_still_merges_and_list
     assert "https://anidb.net/anime/69" in resp.anime.sources
 
 
+def test_merge_anime_pages_real_mal_and_anisearch_one_piece_matches_recorded_merge(
+    file_regression: FileRegressionFixture,
+) -> None:
+    mal_pages = Path("tests/libs/enrichment/unit/sources/mal/fixtures")
+    anisearch_pages = Path("tests/libs/enrichment/unit/sources/anisearch")
+    pages_by_provider = {
+        ("mal", "21"): [
+            ("main", mal_pages / "mal_anime_21.html"),
+            ("pics", mal_pages / "mal_anime_21_pics.html"),
+        ],
+        ("anisearch", "2227"): [
+            (
+                "main",
+                anisearch_pages / "test_anisearch_anime_crawler/one_piece_main.html",
+            ),
+            (
+                "relations",
+                anisearch_pages
+                / "test_anisearch_anime_crawler/one_piece_relations.html",
+            ),
+            (
+                "episodes",
+                anisearch_pages
+                / "test_anisearch_episode_crawler/one_piece_episodes.html",
+            ),
+        ],
+    }
+    response = merge_anime_pages(
+        MergeAnimeRequest(
+            anime_id="0195b42a-0000-7000-8000-000000000192",
+            source_pages=[
+                StoredPage(
+                    page_key=PageKey(
+                        provider=provider,
+                        entity_type=anime_pb2.ENTITY_TYPE_ANIME,
+                        address=address,
+                    ),
+                    responses=[
+                        PageResponse(
+                            request_name=request_name,
+                            content_type="text/html",
+                            body=page_path.read_bytes(),
+                        )
+                        for request_name, page_path in responses
+                    ],
+                )
+                for (provider, address), responses in pages_by_provider.items()
+            ],
+        )
+    )
+    for episode in response.episodes:
+        episode.episode_id = ""
+
+    recording = Path("crates/postgres_service/tests/fixtures/merged_one_piece")
+    file_regression.check(
+        response.SerializeToString(deterministic=True),
+        binary=True,
+        fullpath=recording.with_suffix(".binpb"),
+    )
+    file_regression.check(
+        text_format.MessageToString(response),
+        fullpath=recording.with_suffix(".txtpb"),
+    )
+
+
 def test_merge_anime_pages_real_mal_one_piece_preserves_pg13_rating() -> None:
     mal_html = Path(
         "tests/libs/enrichment/unit/sources/mal/fixtures/mal_anime_21.html"
@@ -558,20 +624,27 @@ def test_anidb_and_anisearch_episode_extraction_and_page_key_matching() -> None:
     anisearch_main = b"""<html><head>
 <link rel="canonical" href="https://www.anisearch.com/anime/2227,one-piece"/>
 </head><body><h1>One Piece</h1></body></html>"""
-    anisearch_eps = b"""<html><body>
-<table class="episodes">
-  <tr data-episode="true">
-    <th itemprop="episodeNumber">1</th>
-    <td data-title="Runtime"><div lang="ja">24 min</div></td>
-    <td data-title="Date of Original Release"><div lang="ja">20.10.1999</div></td>
-    <td data-title="Title"><div lang="en"><span itemprop="name">I'm Luffy!</span></div></td>
-  </tr>
-  <tr data-episode="true">
-    <th itemprop="episodeNumber"></th>
-    <td data-title="Title"><div lang="en"><span itemprop="name">Missing number</span></div></td>
-  </tr>
-</table>
-</body></html>"""
+    anisearch_eps = b"""<html><body><div class="episodes-list">
+<article class="episode-card">
+  <div class="episode-side"><span class="episode-index-number" itemprop="episodeNumber">1</span></div>
+  <div class="episode-body">
+    <div class="episode-translation" lang="en">
+      <span class="episode-title" itemprop="name">I'm Luffy!</span>
+    </div>
+    <div class="episode-translation" lang="ja">
+      <div class="episode-meta"><span>24 min</span><span class="episode-meta-separator">&#183;</span><span>20.10.1999</span></div>
+    </div>
+  </div>
+</article>
+<article class="episode-card">
+  <div class="episode-side"><span class="episode-index-number" itemprop="episodeNumber"></span></div>
+  <div class="episode-body">
+    <div class="episode-translation" lang="en">
+      <span class="episode-title" itemprop="name">Missing number</span>
+    </div>
+  </div>
+</article>
+</div></body></html>"""
 
     known_id = "0195b42a-0000-7000-8000-000000000555"
     req = MergeAnimeRequest(

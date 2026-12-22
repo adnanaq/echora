@@ -793,7 +793,7 @@ The workflow computes `refresh_after` and passes it with the call: `REFRESH_AFTE
   - ~~Something to merge. Once refreshed, a work or character is due this way only while it has a fetched, live source page, since its refresh cannot merge without one. A work whose only source page belongs to a budgeted provider follows its `next_refresh_at` instead of being refreshed daily. An episode always merges.~~ (~~ECHO-117~~)
 - Their refresh merges them from stored pages without fetching, so they cannot use up any provider's rate. They run at priority 4 with the fairness key `remerge`, below the sweep's priority 3, so the weekly refreshes go first. (~~ECHO-111~~)
 
-**A save writes only what changed.** A changed entity's save syncs each detail table in place instead of deleting and inserting the entity's rows again. Each table is one statement keyed by its natural key: a `WITH` deletes the rows the merge no longer lists, and an `INSERT … ON CONFLICT` adds new rows and, with `DO UPDATE … WHERE … IS DISTINCT FROM`, changes a row only when one of its values differs. An unchanged row keeps its row version, so it writes no WAL, adds no index entries and leaves nothing for vacuum, and a changed value that touches no indexed column is a heap-only (HOT) update. Shared rows follow the same rule: the `company`, `source_material` and `anime_broadcast` updates skip unchanged rows, `source_material.updated_at` moves only with another column, and `company_xref` returns its company with `ON CONFLICT DO SELECT`. Graph edges are written as a difference too: the edges a work, a work pair or a character should have are computed, the stored edges no longer wanted are deleted and the missing ones inserted. `MERGE … WHEN NOT MATCHED BY SOURCE` is not used, since it reads the whole target table when the source covers one entity. Rows are read in the merge's order by their natural keys, never by a generated ID, so a row kept in place reads back where the merged record lists it. External sources and streaming sources are ordered by platform first, and a URL's platform is stored once in the shared `external_source` row, so when two works' pages disagree on a platform, a work's read can list them in a different order from its own merged record. (~~ECHO-190~~)
+**A save writes only what changed.** A changed entity's save syncs each detail table in place instead of deleting and inserting the entity's rows again. Each table is one statement keyed by its natural key: a `WITH` deletes the rows the merge no longer lists, and an `INSERT … ON CONFLICT` adds new rows and, with `DO UPDATE … WHERE … IS DISTINCT FROM`, changes a row only when one of its values differs. An unchanged row keeps its row version, so it writes no WAL, adds no index entries and leaves nothing for vacuum, and a changed value that touches no indexed column is a heap-only (HOT) update. Shared rows follow the same rule: the `company`, `source_material` and `anime_broadcast` updates skip unchanged rows, `source_material.updated_at` moves only with another column, and `company_xref` returns its company with `ON CONFLICT DO SELECT`. Graph edges are written as a difference too: the edges a work, a work pair or a character should have are computed, the stored edges no longer wanted are deleted and the missing ones inserted. `MERGE … WHEN NOT MATCHED BY SOURCE` is not used, since it reads the whole target table when the source covers one entity. Rows are read in the merge's order by their natural keys, never by a generated ID, so a row kept in place reads back where the merged record lists it. A company's and a source material's page URLs are sorted by code point, as the merge sorts them (~~ECHO-192~~). External sources and streaming sources are ordered by platform first, and a URL's platform is stored once in the shared `external_source` row, so when two works' pages disagree on a platform, a work's read can list them in a different order from its own merged record. (~~ECHO-190~~)
 
 **The change hash.** `merged_record_hash` is computed over a canonical form of everything the save writes: the merged entity and its episode and character lists. Maps are encoded in key order (`prost` is configured to generate `BTreeMap` for map fields, since its default `HashMap` encodes in a different order on every run), and the merge returns every list sorted. The stored value carries its format version as a prefix (such as `"1:<hash>"`), like the Vector Service's embed hashes, so bumping the format is a planned re-save of every entity with no separate `hash_format` column. (~~ECHO-118~~)
 
@@ -805,9 +805,10 @@ The workflow computes `refresh_after` and passes it with the call: `REFRESH_AFTE
 
 - ~~**A work** (`DeleteAnime`, such as when merged into another): its page links are removed, so the surviving work can claim those pages as sources; its own `anime_related_anime` rows are deleted; and every `graph_edge` row from or to it is deleted. Relations other works assert towards it keep their page key and need no change: once the page leaves the deleted work, the join finds no target, or the work that holds the page next. (ECHO-107) (ECHO-133)~~
   - ~~Characters whose `character_animeography` rows reach the work through those pages get a new version and `character.updated`, since their `anime_ids` change. (ECHO-107)~~
-- ~~**An episode**: its page links and every `graph_edge` row from or to it are deleted. (ECHO-103)~~
+- ~~**An episode**: its page links are deleted. (ECHO-103)~~ Episodes are not graph nodes, so no edge names one (~~ECHO-192~~).
 - **A character** (by the character merge or the cleanup job): its page links, its `character_animeography` rows and every `graph_edge` row from or to it are deleted. (P-ECHO-23) (ECHO-116)
 - In every case the version increases once more, and the `deleted` event is written to the outbox, by the method that deletes the entity.
+- Nothing deletes an entity's row. `graph_edge` has no foreign key to its nodes, so a row deleted outside the service would leave its edges behind. Tests therefore run on databases of their own, which they drop afterwards: every database test is a Rust `#[sqlx::test]`. Python tests never touch a database, since only the PostgreSQL Service owns one (~~ECHO-192~~).
 
 ~~Every query that joins an entity filters out deleted rows. (ECHO-108)~~
 
@@ -962,16 +963,30 @@ CREATE TABLE graph_node_type (value text PRIMARY KEY);
 INSERT INTO graph_node_type VALUES
   ('anime'), ('character'), ('source_material'), ('company'), ('person');
 
--- Edge types of graph_edge: the anime relation types, the company roles, and the
--- edges between works, characters and source material. Types for people are added
--- with the people tables.
-CREATE TABLE graph_edge_type (value text PRIMARY KEY);
-INSERT INTO graph_edge_type VALUES
-  ('ADAPTATION'), ('ALTERNATIVE_VERSION'), ('ALTERNATIVE_SETTING'), ('CHARACTER'),
-  ('CROSSOVER'), ('FULL_STORY'), ('OTHER'), ('PARENT_STORY'), ('PREQUEL'),
-  ('SAME_FRANCHISE'), ('SAME_SETTING'), ('SEQUEL'), ('SIDE_STORY'), ('SPIN_OFF'), ('SUMMARY'),
-  ('STUDIO'), ('PRODUCER'), ('LICENSOR'), ('UNKNOWN'),
-  ('FEATURES'), ('APPEARS_IN'), ('ADAPTED_FROM'), ('WAS_ADAPTED_TO');
+-- Every edge graph_edge may hold: an edge type with the node types it joins, one row per
+-- direction (~~ECHO-192~~). Work relations join two works and take their reverse type from
+-- the inversion map; a company's role is the edge type both ways. Shapes for people are
+-- added with the people tables.
+CREATE TABLE graph_edge_shape (
+  edge_type       text NOT NULL,
+  from_node_type  text NOT NULL REFERENCES graph_node_type(value),
+  to_node_type    text NOT NULL REFERENCES graph_node_type(value),
+  PRIMARY KEY (edge_type, from_node_type, to_node_type)
+);
+INSERT INTO graph_edge_shape VALUES
+  ('ADAPTATION', 'anime', 'anime'), ('ALTERNATIVE_SETTING', 'anime', 'anime'),
+  ('ALTERNATIVE_VERSION', 'anime', 'anime'), ('CHARACTER', 'anime', 'anime'),
+  ('CROSSOVER', 'anime', 'anime'), ('FULL_STORY', 'anime', 'anime'), ('OTHER', 'anime', 'anime'),
+  ('PARENT_STORY', 'anime', 'anime'), ('PREQUEL', 'anime', 'anime'),
+  ('SAME_FRANCHISE', 'anime', 'anime'), ('SAME_SETTING', 'anime', 'anime'),
+  ('SEQUEL', 'anime', 'anime'), ('SIDE_STORY', 'anime', 'anime'), ('SPIN_OFF', 'anime', 'anime'),
+  ('SUMMARY', 'anime', 'anime'),
+  ('FEATURES', 'anime', 'character'), ('APPEARS_IN', 'character', 'anime'),
+  ('STUDIO', 'anime', 'company'), ('STUDIO', 'company', 'anime'),
+  ('PRODUCER', 'anime', 'company'), ('PRODUCER', 'company', 'anime'),
+  ('LICENSOR', 'anime', 'company'), ('LICENSOR', 'company', 'anime'),
+  ('UNKNOWN', 'anime', 'company'), ('UNKNOWN', 'company', 'anime'),
+  ('ADAPTED_FROM', 'anime', 'source_material'), ('WAS_ADAPTED_TO', 'source_material', 'anime');
 
 -- Shared names, one row per distinct name
 CREATE TABLE genre (name text PRIMARY KEY);
@@ -1429,14 +1444,23 @@ CREATE INDEX anime_company_company_idx ON anime_company(company_id);  -- (ECHO-1
 -- the junction rows; for anime relations it recomputes each pair from both works' rows.
 -- A reverse edge from a company has the company's role as its type, the same as the
 -- forward edge, so two roles of one company on one work stay two rows.
+-- A node can live in any of four tables, so an edge has no foreign key to its nodes: every
+-- delete of a node removes its edges in the same transaction. The shape key refuses an edge
+-- type between node types it does not join (~~ECHO-192~~).
 CREATE TABLE graph_edge (  -- (ECHO-102)
   from_id         uuid NOT NULL,
-  from_node_type  text NOT NULL REFERENCES graph_node_type(value),
+  from_node_type  text NOT NULL,
   to_id           uuid NOT NULL,
-  to_node_type    text NOT NULL REFERENCES graph_node_type(value),
-  edge_type       text NOT NULL REFERENCES graph_edge_type(value),
-  PRIMARY KEY (from_id, to_id, edge_type)
+  to_node_type    text NOT NULL,
+  edge_type       text NOT NULL,
+  PRIMARY KEY (from_id, to_id, edge_type),
+  FOREIGN KEY (edge_type, from_node_type, to_node_type)
+    REFERENCES graph_edge_shape(edge_type, from_node_type, to_node_type)
 );
+
+-- Two works have at most one edge each way (~~ECHO-192~~).
+CREATE UNIQUE INDEX graph_edge_anime_pair_key ON graph_edge(from_id, to_id)
+  WHERE from_node_type = 'anime' AND to_node_type = 'anime';
 
 CREATE INDEX graph_edge_from_idx ON graph_edge(from_id, from_node_type, edge_type);  -- (ECHO-102)
 CREATE INDEX graph_edge_to_idx   ON graph_edge(to_id,   to_node_type,   edge_type);  -- (ECHO-102)
@@ -2308,7 +2332,7 @@ Genres, tags, themes and demographics are **not** nodes. They are filters on wor
 
 ### Edges
 
-`graph_edge` holds every edge in both directions, and `graph_edge_type` is the one list of edge types. Nothing is derived at query time: a work's studio is a `STUDIO` edge to the company, so "works by the same studio" is two hops (work → company → work), and "works sharing a character" is `FEATURES` then `APPEARS_IN`.
+`graph_edge` holds every edge in both directions, and `graph_edge_shape` is the one list of edges it may hold: each edge type with the node types it joins, one row per direction. The database refuses any other edge. It checks the type against the node types an edge names, not which table holds each node ID, since a node can live in any of four tables (~~ECHO-192~~). Nothing is derived at query time: a work's studio is a `STUDIO` edge to the company, so "works by the same studio" is two hops (work → company → work), and "works sharing a character" is `FEATURES` then `APPEARS_IN`.
 
 | From → to | Edge types | Reverse |
 |---|---|---|
@@ -2334,7 +2358,7 @@ Providers that state both directions confirm the `SPIN_OFF` inverse: AniList and
 
 #### One type per pair
 
-Two works have at most one edge each way, and `GetAnime` shows the same type as the edge. The statements on both works' pages are weighed together, and one of them decides the pair (`resolve_pair_relation_types`):
+Two works have at most one edge each way, and `GetAnime` shows the same type as the edge. A unique index on work pairs refuses a second edge, so a save that changes a pair's type updates the edge in place (~~ECHO-192~~). The statements on both works' pages are weighed together, and one of them decides the pair (`resolve_pair_relation_types`):
 
 1. A specific type beats `SAME_FRANCHISE`, which beats `OTHER`.
 2. Then the provider earlier in `RELATION_PROVIDER_PRIORITY` wins.

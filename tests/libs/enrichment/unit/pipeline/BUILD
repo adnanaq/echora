@@ -17,7 +17,9 @@ python_tests(
     overrides={
         "test_anime_merge.py": {
             "dependencies": [
+                "//crates/postgres_service:merge_fixtures",
                 "//tests/libs/enrichment/unit/sources/anidb:fixtures",
+                "//tests/libs/enrichment/unit/sources/anisearch:fixtures",
                 "//tests/libs/enrichment/unit/sources/mal:fixtures",
             ],
         },

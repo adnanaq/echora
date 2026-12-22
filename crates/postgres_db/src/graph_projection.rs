@@ -131,8 +131,10 @@ async fn recompute_single_anime_pair(
             edge_types.push(edge_type);
         }
     }
-    // The pair's stored edges that differ from the wanted ones are deleted and the missing ones
-    // inserted, so an unchanged edge keeps its row.
+    // A pair holds at most one edge each way, so a direction no longer wanted is deleted and a
+    // wanted one is inserted, or updated in place when only its type changed. The delete never
+    // touches a direction the insert writes: a statement's parts run in no set order, so a
+    // replaced row deleted and inserted again would collide with the pair key.
     sqlx::query!(
         "WITH wanted AS (
              SELECT * FROM UNNEST($3::uuid[], $4::uuid[], $5::text[]) AS edge(from_id, to_id, edge_type)
@@ -145,14 +147,14 @@ async fn recompute_single_anime_pair(
                     OR (stored.from_id = $2 AND stored.to_id = $1))
                AND NOT EXISTS (
                    SELECT 1 FROM wanted
-                   WHERE wanted.from_id = stored.from_id
-                     AND wanted.to_id = stored.to_id
-                     AND wanted.edge_type = stored.edge_type
+                   WHERE wanted.from_id = stored.from_id AND wanted.to_id = stored.to_id
                )
          )
-         INSERT INTO graph_edge (from_id, from_node_type, to_id, to_node_type, edge_type)
+         INSERT INTO graph_edge AS stored (from_id, from_node_type, to_id, to_node_type, edge_type)
          SELECT from_id, 'anime', to_id, 'anime', edge_type FROM wanted
-         ON CONFLICT DO NOTHING",
+         ON CONFLICT (from_id, to_id) WHERE from_node_type = 'anime' AND to_node_type = 'anime'
+         DO UPDATE SET edge_type = excluded.edge_type
+         WHERE stored.edge_type IS DISTINCT FROM excluded.edge_type",
         left_id,
         right_id,
         &from_ids,

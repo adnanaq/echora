@@ -78,15 +78,29 @@ CREATE TABLE graph_node_type (value text PRIMARY KEY);
 INSERT INTO graph_node_type VALUES
   ('anime'), ('character'), ('source_material'), ('company'), ('person');
 
--- Edge types of graph_edge: anime relation types, company roles, and edges between
--- works, characters, and source material.
-CREATE TABLE graph_edge_type (value text PRIMARY KEY);
-INSERT INTO graph_edge_type VALUES
-  ('ADAPTATION'), ('ALTERNATIVE_VERSION'), ('ALTERNATIVE_SETTING'), ('CHARACTER'),
-  ('CROSSOVER'), ('FULL_STORY'), ('OTHER'), ('PARENT_STORY'), ('PREQUEL'),
-  ('SAME_FRANCHISE'), ('SAME_SETTING'), ('SEQUEL'), ('SIDE_STORY'), ('SPIN_OFF'), ('SUMMARY'),
-  ('STUDIO'), ('PRODUCER'), ('LICENSOR'), ('UNKNOWN'),
-  ('FEATURES'), ('APPEARS_IN'), ('ADAPTED_FROM'), ('WAS_ADAPTED_TO');
+-- Every edge graph_edge may hold: an edge type with the node types it joins, one row per
+-- direction. Work relations join two works and take their reverse type from the inversion map
+-- in anime_relation_type.rs; a company's role is the edge type both ways.
+CREATE TABLE graph_edge_shape (
+  edge_type       text NOT NULL,
+  from_node_type  text NOT NULL REFERENCES graph_node_type(value),
+  to_node_type    text NOT NULL REFERENCES graph_node_type(value),
+  PRIMARY KEY (edge_type, from_node_type, to_node_type)
+);
+INSERT INTO graph_edge_shape VALUES
+  ('ADAPTATION', 'anime', 'anime'), ('ALTERNATIVE_SETTING', 'anime', 'anime'),
+  ('ALTERNATIVE_VERSION', 'anime', 'anime'), ('CHARACTER', 'anime', 'anime'),
+  ('CROSSOVER', 'anime', 'anime'), ('FULL_STORY', 'anime', 'anime'), ('OTHER', 'anime', 'anime'),
+  ('PARENT_STORY', 'anime', 'anime'), ('PREQUEL', 'anime', 'anime'),
+  ('SAME_FRANCHISE', 'anime', 'anime'), ('SAME_SETTING', 'anime', 'anime'),
+  ('SEQUEL', 'anime', 'anime'), ('SIDE_STORY', 'anime', 'anime'), ('SPIN_OFF', 'anime', 'anime'),
+  ('SUMMARY', 'anime', 'anime'),
+  ('FEATURES', 'anime', 'character'), ('APPEARS_IN', 'character', 'anime'),
+  ('STUDIO', 'anime', 'company'), ('STUDIO', 'company', 'anime'),
+  ('PRODUCER', 'anime', 'company'), ('PRODUCER', 'company', 'anime'),
+  ('LICENSOR', 'anime', 'company'), ('LICENSOR', 'company', 'anime'),
+  ('UNKNOWN', 'anime', 'company'), ('UNKNOWN', 'company', 'anime'),
+  ('ADAPTED_FROM', 'anime', 'source_material'), ('WAS_ADAPTED_TO', 'source_material', 'anime');
 
 -- Shared names, one row per distinct name
 CREATE TABLE genre (name text PRIMARY KEY);

@@ -12,10 +12,10 @@ use std::sync::Arc;
 use chrono::{Duration, Utc};
 use echora_domain::{EntityType, PageKey, Provider};
 use postgres_db::{
-    AnimeRelationInput, AnimeRelationsAndGraphInput, AnimeSourceMaterialInput,
-    CharacterAppearanceInput, CharacterMangaographyInput, EpisodeCharacterInput, EpisodeReference,
-    FetchOutcome, PageObservation, PageResponse, PageSource, SaveAnimeInput,
-    SourceMaterialXrefInput, record_page_observation, save_anime, save_character, save_episode,
+    AnimeSourceMaterialInput, CharacterAppearanceInput, CharacterMangaographyInput,
+    EpisodeCharacterInput, EpisodeReference, FetchOutcome, PageObservation, PageResponse,
+    PageSource, SaveAnimeInput, SourceMaterialXrefInput, record_page_observation, save_anime,
+    save_character, save_episode,
 };
 use sqlx::{PgPool, Postgres, Transaction};
 use tokio::sync::Barrier;
@@ -26,8 +26,8 @@ use uuid::Uuid;
 
 use crate::support::{
     build_anime_save, build_character_save, build_episode_save, build_mal_page_source,
-    insert_episode_with_mal_page, insert_unmerged_anime, insert_unmerged_character,
-    link_character_page, link_mal_anime_pages,
+    build_mal_relation, build_relations, insert_episode_with_mal_page, insert_unmerged_anime,
+    insert_unmerged_character, link_character_page, link_mal_anime_pages,
 };
 
 fn build_success(body: &[u8]) -> FetchOutcome {
@@ -356,31 +356,6 @@ async fn has_page_row(pool: &PgPool, address: &str) -> bool {
     .expect("check page row")
 }
 
-fn build_relation_to(
-    relation_type: &str,
-    address: &str,
-    source: Option<&str>,
-    title: Option<&str>,
-) -> AnimeRelationInput {
-    AnimeRelationInput {
-        provider: Provider::Mal,
-        relation_type: relation_type.to_owned(),
-        target_page_source: PageSource {
-            page_key: PageKey::new(Provider::Mal, EntityType::Anime, address)
-                .expect("valid page key"),
-            source: source.map(|url| Url::parse(url).expect("valid URL")),
-            title: title.map(str::to_owned),
-        },
-    }
-}
-
-fn build_relations(relations: Vec<AnimeRelationInput>) -> AnimeRelationsAndGraphInput {
-    AnimeRelationsAndGraphInput {
-        relations,
-        ..AnimeRelationsAndGraphInput::default()
-    }
-}
-
 #[sqlx::test(migrations = "./migrations")]
 async fn save_anime_page_sources_refuse_duplicate_and_other_entity_pages(pool: PgPool) {
     let anime_id = insert_unmerged_anime(&pool).await;
@@ -518,19 +493,19 @@ async fn save_anime_relation_url_fills_unheld_page_with_longest_url(pool: PgPool
     link_mal_anime_pages(&pool, anime_id, &["1"]).await;
     let mut save_input = build_anime_save(anime_id, 1, "v1", Vec::new());
     save_input.relations_and_graph = build_relations(vec![
-        build_relation_to(
+        build_mal_relation(
             "SEQUEL",
             "2",
             Some("https://myanimelist.net/anime/2"),
             Some("Sequel"),
         ),
-        build_relation_to(
+        build_mal_relation(
             "SIDE_STORY",
             "2",
             Some("https://myanimelist.net/anime/2/Sequel"),
             Some("Sequel (side story list)"),
         ),
-        build_relation_to("PREQUEL", "3", None, None),
+        build_mal_relation("PREQUEL", "3", None, None),
     ]);
 
     save_anime(&pool, &save_input).await.expect("save work");
@@ -551,7 +526,7 @@ async fn save_anime_relation_url_yields_to_holder_url(pool: PgPool) {
     link_mal_anime_pages(&pool, holding_anime_id, &["2"]).await;
 
     let mut naming_save = build_anime_save(naming_anime_id, 1, "naming-v1", Vec::new());
-    naming_save.relations_and_graph = build_relations(vec![build_relation_to(
+    naming_save.relations_and_graph = build_relations(vec![build_mal_relation(
         "SEQUEL",
         "2",
         Some("https://myanimelist.net/anime/2"),
@@ -592,7 +567,7 @@ async fn save_anime_relation_url_yields_to_holder_url(pool: PgPool) {
         "naming-v2",
         Vec::new(),
     );
-    renaming_save.relations_and_graph = build_relations(vec![build_relation_to(
+    renaming_save.relations_and_graph = build_relations(vec![build_mal_relation(
         "SEQUEL",
         "2",
         Some("https://myanimelist.net/anime/2/Longer_Other_Slug"),
@@ -654,7 +629,7 @@ async fn save_anime_relation_url_skips_page_row_locked_by_other_transaction(pool
     .await
     .expect("lock page row");
     let mut save_input = build_anime_save(anime_id, 1, "v1", Vec::new());
-    save_input.relations_and_graph = build_relations(vec![build_relation_to(
+    save_input.relations_and_graph = build_relations(vec![build_mal_relation(
         "SEQUEL",
         "2",
         Some("https://myanimelist.net/anime/2"),
@@ -693,7 +668,7 @@ async fn build_related_anime_save(
         related_addresses
             .iter()
             .map(|related_address| {
-                build_relation_to(
+                build_mal_relation(
                     "SAME_FRANCHISE",
                     related_address,
                     Some(&format!("https://myanimelist.net/anime/{related_address}")),

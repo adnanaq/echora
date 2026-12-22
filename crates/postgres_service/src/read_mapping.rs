@@ -504,11 +504,7 @@ fn build_related_source_material(
                 &source_material.source_material_type,
                 "related source material type",
             )?,
-            sources: source_material
-                .xrefs
-                .into_iter()
-                .map(|xref| xref.url)
-                .collect(),
+            sources: sort_sources(source_material.xrefs.into_iter().map(|xref| xref.url)),
             status: source_material
                 .status
                 .as_deref()
@@ -530,6 +526,17 @@ fn build_related_source_material(
     Ok(related_source_material)
 }
 
+/// Lists a shared entity's page URLs in the merge's order, by code point.
+///
+/// The merge sorts a source material's and a company's URLs this way, so a read lists them
+/// as the merged record does. A `String` compares by its UTF-8 bytes, which orders by code
+/// point.
+fn sort_sources(urls: impl Iterator<Item = String>) -> Vec<String> {
+    let mut sources: Vec<String> = urls.collect();
+    sources.sort_unstable();
+    sources
+}
+
 /// Converts a work's companies into [`CompanyEntry`] messages, one per company.
 fn build_company_entries(companies: Vec<AnimeCompanyInput>) -> Result<Vec<CompanyEntry>, Status> {
     companies
@@ -538,7 +545,7 @@ fn build_company_entries(companies: Vec<AnimeCompanyInput>) -> Result<Vec<Compan
             Ok(CompanyEntry {
                 name: company.name,
                 description: company.description,
-                sources: company.xrefs.into_iter().map(|xref| xref.url).collect(),
+                sources: sort_sources(company.xrefs.into_iter().map(|xref| xref.url)),
                 roles: company
                     .roles
                     .iter()

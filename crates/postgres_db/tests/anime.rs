@@ -11,15 +11,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use echora_domain::{EntityType, PageKey, Provider};
 use postgres_db::{
-    AnimeRelationInput, AnimeRelationsAndGraphInput, EpisodeListEntry, EpisodeReference,
-    PageSource, SaveAnimeInput, delete_episode, load_anime, read_visible_anime, save_anime,
+    AnimeRelationsAndGraphInput, EpisodeListEntry, EpisodeReference, PageSource, SaveAnimeInput,
+    delete_episode, load_anime, read_visible_anime, save_anime,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::support::{
     build_anime_save, build_full_anime_details, build_full_company, build_full_schedule_and_stats,
-    build_full_source_material, insert_unmerged_anime, link_mal_anime_pages, read_row_versions,
+    build_full_source_material, build_mal_relation, insert_unmerged_anime, link_mal_anime_pages,
+    read_row_versions,
 };
 
 #[sqlx::test(migrations = "./migrations")]
@@ -445,18 +446,6 @@ fn count_row_changes(
     )
 }
 
-fn build_mal_relation(relation_type: &str, address: &str) -> AnimeRelationInput {
-    AnimeRelationInput {
-        provider: Provider::Mal,
-        relation_type: relation_type.to_owned(),
-        target_page_source: PageSource {
-            page_key: PageKey::new(Provider::Mal, EntityType::Anime, address).expect("valid key"),
-            source: None,
-            title: None,
-        },
-    }
-}
-
 async fn save_work_with_every_detail(pool: &PgPool) -> SaveAnimeInput {
     let sequel_id = insert_unmerged_anime(pool).await;
     link_mal_anime_pages(pool, sequel_id, &["2"]).await;
@@ -478,8 +467,8 @@ async fn save_work_with_every_detail(pool: &PgPool) -> SaveAnimeInput {
     anime_save.schedule_and_stats = build_full_schedule_and_stats();
     anime_save.relations_and_graph = AnimeRelationsAndGraphInput {
         relations: vec![
-            build_mal_relation("SEQUEL", "2"),
-            build_mal_relation("SIDE_STORY", "3"),
+            build_mal_relation("SEQUEL", "2", None, None),
+            build_mal_relation("SIDE_STORY", "3", None, None),
         ],
         source_materials: vec![build_full_source_material()],
         companies: vec![build_full_company()],

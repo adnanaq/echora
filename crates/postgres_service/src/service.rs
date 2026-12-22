@@ -1182,6 +1182,12 @@ mod tests {
     use echora_domain::EntityType;
 
     use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use echora_protos::enrichment_service_proto::v1::MergeAnimeResponse;
+
+    use crate::anime_relations_mapping::map_anime_relation_type;
+
     use crate::service::shared_proto::v1::{
         Anime, AnimeStatus, AnimeType, Character, CharacterRole, Episode, EpisodeListEntry,
         EpisodeReference, Ography,
@@ -3664,5 +3670,120 @@ mod tests {
         server_task
             .await
             .expect("gRPC test server shut down cleanly");
+    }
+
+    /// A merge result the Enrichment Service produced from saved MAL and aniSearch pages of
+    /// One Piece, with its new episodes' IDs left empty.
+    ///
+    /// `test_merge_anime_pages_real_mal_and_anisearch_one_piece_matches_recorded_merge` in
+    /// `tests/libs/enrichment/unit/pipeline/test_anime_merge.py` fails when the merge's output
+    /// changes. Record the file again with plain `pytest --regen-all` on that test, not
+    /// Pants, which writes into a copy of the tree. The test also writes
+    /// `merged_one_piece.txtpb`, the same message in protobuf text format, so a pull request
+    /// shows what changed in the recording.
+    const RECORDED_ONE_PIECE_MERGE: &[u8] =
+        include_bytes!("../tests/fixtures/merged_one_piece.binpb");
+
+    #[sqlx::test(migrations = "../postgres_db/migrations")]
+    async fn save_anime_recorded_merge_of_real_pages_reads_back_as_merged(pool: PgPool) {
+        let merged = MergeAnimeResponse::decode(RECORDED_ONE_PIECE_MERGE)
+            .expect("the recorded merge result decodes");
+        let merged_anime = merged.anime.clone().expect("the merge result holds a work");
+        let anime_id = Uuid::parse_str(&merged_anime.id).expect("the recorded work ID is a UUID");
+        sqlx::query("INSERT INTO anime (id) VALUES ($1)")
+            .bind(anime_id)
+            .execute(&pool)
+            .await
+            .expect("insert the work");
+        for page_source in &merged.page_sources {
+            let page_key = parse_page_key(page_source.page_key.clone().expect("a page key"))
+                .expect("a valid page key");
+            postgres_db::link_anime_source_page(&pool, anime_id, &page_key)
+                .await
+                .expect("link the work's source page");
+        }
+        let mut episodes = merged.episodes.clone();
+        for episode in &mut episodes {
+            episode.episode_id = Uuid::now_v7().to_string();
+        }
+        let service = build_service(pool);
+        let loaded = service
+            .load_anime(Request::new(LoadAnimeRequest {
+                anime_id: anime_id.to_string(),
+            }))
+            .await
+            .expect("the work loads")
+            .into_inner();
+
+        let saved = service
+            .save_anime(Request::new(SaveAnimeRequest {
+                anime_id: anime_id.to_string(),
+                expected_version: loaded.version,
+                anime: Some(merged_anime.clone()),
+                merge_version: 1,
+                relation_claims: merged.relation_claims.clone(),
+                episodes: episodes.clone(),
+                page_sources: merged.page_sources.clone(),
+            }))
+            .await
+            .expect("the recorded merge result saves")
+            .into_inner();
+        let visible_anime = service
+            .get_anime(Request::new(GetAnimeRequest {
+                anime_id: anime_id.to_string(),
+            }))
+            .await
+            .expect("the saved work reads back")
+            .into_inner()
+            .visible_anime
+            .and_then(|visible| visible.anime)
+            .expect("the read holds the work");
+
+        let claimed_relations: BTreeSet<(String, String)> = merged
+            .relation_claims
+            .iter()
+            .map(|claim| {
+                let relation_type =
+                    map_anime_relation_type(claim.relation_type).expect("a known relation type");
+                (relation_type.to_owned(), claim.source.clone())
+            })
+            .collect();
+        let read_relations: BTreeSet<(String, String)> = visible_anime
+            .related_anime
+            .iter()
+            .flat_map(|(relation_type, related)| {
+                related.items.iter().flat_map(move |item| {
+                    item.sources
+                        .iter()
+                        .map(move |source| (relation_type.clone(), source.clone()))
+                })
+            })
+            .collect();
+
+        assert!(saved.has_changed);
+        assert_eq!(saved.created_episode_ids.len(), episodes.len());
+        assert_eq!(read_relations, claimed_relations);
+        assert_eq!(visible_anime.companies, merged_anime.companies);
+        assert_eq!(
+            visible_anime.related_source_material,
+            merged_anime.related_source_material
+        );
+        assert_eq!(visible_anime.opening_themes, merged_anime.opening_themes);
+        assert_eq!(visible_anime.ending_themes, merged_anime.ending_themes);
+        assert_eq!(
+            visible_anime.external_sources,
+            merged_anime.external_sources
+        );
+        assert_eq!(
+            visible_anime.streaming_sources,
+            merged_anime.streaming_sources
+        );
+        assert_eq!(
+            Anime {
+                related_anime: BTreeMap::new(),
+                ..visible_anime
+            },
+            merged_anime
+        );
     }
 }

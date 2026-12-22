@@ -1,7 +1,6 @@
 //! Integration tests verifying `postgres_db` migrations, page observations, and saves.
 
 use std::collections::BTreeSet;
-use std::env;
 
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
 use echora_domain::{ApprovalKind, EntityType, PageKey, Provider};
@@ -17,16 +16,12 @@ use postgres_db::{
     save_anime,
 };
 use prost::Message as _;
+use sqlx::PgPool;
 use url::Url;
 use uuid::Uuid;
 
-#[tokio::test]
-async fn lookup_and_name_tables_migrate_and_seed_expected_rows() -> Result<(), Error> {
-    let Ok(database_url) = env::var("DATABASE_URL") else {
-        return Ok(());
-    };
-
-    let pool = connect_pool(&database_url, 2).await?;
+#[sqlx::test(migrations = false)]
+async fn lookup_and_name_tables_migrate_and_seed_expected_rows(pool: PgPool) -> Result<(), Error> {
     run_migrations(&pool).await?;
     run_migrations(&pool).await?;
 
@@ -64,10 +59,10 @@ async fn lookup_and_name_tables_migrate_and_seed_expected_rows() -> Result<(), E
             .collect();
     assert_eq!(stored_approval_kinds, BTreeSet::from(ApprovalKind::ALL));
 
-    let graph_edge_count = sqlx::query_scalar!("SELECT COUNT(*) FROM graph_edge_type")
+    let graph_edge_shape_count = sqlx::query_scalar!("SELECT COUNT(*) FROM graph_edge_shape")
         .fetch_one(&pool)
         .await?;
-    assert_eq!(graph_edge_count, Some(23));
+    assert_eq!(graph_edge_shape_count, Some(27));
 
     let shared_name_table_count = sqlx::query_scalar!(
         "SELECT COUNT(*) FROM information_schema.tables
@@ -124,22 +119,9 @@ async fn connect_pool_rejects_invalid_database_url() {
     assert!(err.is_database());
 }
 
-#[tokio::test]
-async fn store_page_updates_hashes_and_ignores_stale_fetches() -> Result<(), Error> {
-    let Ok(database_url) = env::var("DATABASE_URL") else {
-        return Ok(());
-    };
-
-    let pool = connect_pool(&database_url, 2).await?;
-    run_migrations(&pool).await?;
-
+#[sqlx::test(migrations = "./migrations")]
+async fn store_page_updates_hashes_and_ignores_stale_fetches(pool: PgPool) -> Result<(), Error> {
     let test_address = "999999001";
-    sqlx::query!(
-        "DELETE FROM provider_page WHERE provider = 'mal' AND entity_type = 'anime' AND address = $1",
-        test_address
-    )
-    .execute(&pool)
-    .await?;
 
     // Fetch times may not lie ahead of the database clock, so each timeline starts a week back.
     let t0 = Utc::now() - Duration::days(7);
@@ -195,33 +177,13 @@ async fn store_page_updates_hashes_and_ignores_stale_fetches() -> Result<(), Err
     Ok(())
 }
 
-#[tokio::test]
-async fn store_page_tracks_failures_and_dead_page_reviews() -> Result<(), Error> {
-    let Ok(database_url) = env::var("DATABASE_URL") else {
-        return Ok(());
-    };
-
-    let pool = connect_pool(&database_url, 2).await?;
-    run_migrations(&pool).await?;
-
+#[sqlx::test(migrations = "./migrations")]
+async fn store_page_tracks_failures_and_dead_page_reviews(pool: PgPool) -> Result<(), Error> {
     let test_address = "999999002";
     // Fetch times may not lie ahead of the database clock, so each timeline starts a week back.
     let t0 = Utc::now() - Duration::days(7);
     let page_key = PageKey::new(Provider::Mal, EntityType::Anime, test_address)?;
     let expected_proposal = postgres_db::encode_page_key_proto(&page_key);
-
-    sqlx::query!(
-        "DELETE FROM provider_page WHERE provider = 'mal' AND entity_type = 'anime' AND address = $1",
-        test_address
-    )
-    .execute(&pool)
-    .await?;
-    sqlx::query!(
-        "DELETE FROM approval_request WHERE kind = 'dead_page' AND proposal = $1",
-        expected_proposal.as_slice()
-    )
-    .execute(&pool)
-    .await?;
 
     let failed = record_page_observation(
         &pool,
@@ -308,33 +270,13 @@ async fn store_page_tracks_failures_and_dead_page_reviews() -> Result<(), Error>
     Ok(())
 }
 
-#[tokio::test]
-async fn store_page_closes_open_dead_page_approval_on_recovery() -> Result<(), Error> {
-    let Ok(database_url) = env::var("DATABASE_URL") else {
-        return Ok(());
-    };
-
-    let pool = connect_pool(&database_url, 2).await?;
-    run_migrations(&pool).await?;
-
+#[sqlx::test(migrations = "./migrations")]
+async fn store_page_closes_open_dead_page_approval_on_recovery(pool: PgPool) -> Result<(), Error> {
     let test_address = "999999004";
     // Fetch times may not lie ahead of the database clock, so each timeline starts a week back.
     let t0 = Utc::now() - Duration::days(7);
     let page_key = PageKey::new(Provider::Mal, EntityType::Anime, test_address)?;
     let expected_proposal = postgres_db::encode_page_key_proto(&page_key);
-
-    sqlx::query!(
-        "DELETE FROM provider_page WHERE provider = 'mal' AND entity_type = 'anime' AND address = $1",
-        test_address
-    )
-    .execute(&pool)
-    .await?;
-    sqlx::query!(
-        "DELETE FROM approval_request WHERE kind = 'dead_page' AND proposal = $1",
-        expected_proposal.as_slice()
-    )
-    .execute(&pool)
-    .await?;
 
     record_page_observation(
         &pool,
@@ -387,22 +329,9 @@ async fn store_page_closes_open_dead_page_approval_on_recovery() -> Result<(), E
     Ok(())
 }
 
-#[tokio::test]
-async fn store_page_ignores_stale_success_after_not_found() -> Result<(), Error> {
-    let Ok(database_url) = env::var("DATABASE_URL") else {
-        return Ok(());
-    };
-
-    let pool = connect_pool(&database_url, 2).await?;
-    run_migrations(&pool).await?;
-
+#[sqlx::test(migrations = "./migrations")]
+async fn store_page_ignores_stale_success_after_not_found(pool: PgPool) -> Result<(), Error> {
     let test_address = "999999003";
-    sqlx::query!(
-        "DELETE FROM provider_page WHERE provider = 'mal' AND entity_type = 'anime' AND address = $1",
-        test_address
-    )
-    .execute(&pool)
-    .await?;
 
     // Fetch times may not lie ahead of the database clock, so each timeline starts a week back.
     let t0 = Utc::now() - Duration::days(7);
@@ -472,19 +401,10 @@ async fn store_page_ignores_stale_success_after_not_found() -> Result<(), Error>
     Ok(())
 }
 
-#[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "End-to-end load, save, visibility, conflict, and outbox test"
-)]
-async fn load_and_save_anime_enforce_versions_hashes_visibility_and_outbox() -> Result<(), Error> {
-    let Ok(database_url) = env::var("DATABASE_URL") else {
-        return Ok(());
-    };
-
-    let pool = connect_pool(&database_url, 2).await?;
-    run_migrations(&pool).await?;
-
+#[sqlx::test(migrations = "./migrations")]
+async fn load_and_save_anime_enforce_versions_hashes_visibility_and_outbox(
+    pool: PgPool,
+) -> Result<(), Error> {
     let anime_id = Uuid::now_v7();
     let source_address = "999999010";
     let partial_address = "999999011";
@@ -685,41 +605,13 @@ async fn load_and_save_anime_enforce_versions_hashes_visibility_and_outbox() -> 
         ]
     );
 
-    sqlx::query!("DELETE FROM outbox WHERE entity_id = $1", anime_id)
-        .execute(&pool)
-        .await?;
-    sqlx::query!("DELETE FROM anime WHERE id = $1", anime_id)
-        .execute(&pool)
-        .await?;
-    sqlx::query!(
-        "DELETE FROM provider_page WHERE provider = 'mal' AND entity_type = 'anime' AND address = $1",
-        source_address
-    )
-    .execute(&pool)
-    .await?;
-    sqlx::query!(
-        "DELETE FROM provider_page WHERE provider = 'anilist' AND entity_type = 'anime' AND address = $1",
-        partial_address
-    )
-    .execute(&pool)
-    .await?;
-
     Ok(())
 }
 
-#[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "End-to-end concurrent page observation and stale save test"
-)]
-async fn store_page_bumps_linked_anime_version_and_blocks_stale_save() -> Result<(), Error> {
-    let Ok(database_url) = env::var("DATABASE_URL") else {
-        return Ok(());
-    };
-
-    let pool = connect_pool(&database_url, 2).await?;
-    run_migrations(&pool).await?;
-
+#[sqlx::test(migrations = "./migrations")]
+async fn store_page_bumps_linked_anime_version_and_blocks_stale_save(
+    pool: PgPool,
+) -> Result<(), Error> {
     let anime_id = Uuid::now_v7();
     let page_address = "999999012";
     let page_key = PageKey::new(Provider::Mal, EntityType::Anime, page_address)?;
@@ -821,32 +713,13 @@ async fn store_page_bumps_linked_anime_version_and_blocks_stale_save() -> Result
     .expect_err("stale save after concurrent store_page must fail");
     assert!(stale_err.is_version_conflict());
 
-    sqlx::query!("DELETE FROM anime WHERE id = $1", anime_id)
-        .execute(&pool)
-        .await?;
-    sqlx::query!(
-        "DELETE FROM provider_page WHERE provider = 'mal' AND entity_type = 'anime' AND address = $1",
-        page_address
-    )
-    .execute(&pool)
-    .await?;
-
     Ok(())
 }
 
-#[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "End-to-end ECHO-100 test covering all eight detail tables and replacements"
-)]
-async fn save_anime_replaces_names_classification_themes_and_images() -> Result<(), Error> {
-    let Ok(database_url) = env::var("DATABASE_URL") else {
-        return Ok(());
-    };
-
-    let pool = connect_pool(&database_url, 2).await?;
-    run_migrations(&pool).await?;
-
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_replaces_names_classification_themes_and_images(
+    pool: PgPool,
+) -> Result<(), Error> {
     let anime_id = Uuid::now_v7();
     sqlx::query!(
         "INSERT INTO anime (id, title, type, status, merged_at, merged_record_hash)
@@ -1055,29 +928,13 @@ async fn save_anime_replaces_names_classification_themes_and_images() -> Result<
     .await?;
     assert_eq!(image_types, vec!["banner"]);
 
-    sqlx::query!("DELETE FROM outbox WHERE entity_id = $1", anime_id)
-        .execute(&pool)
-        .await?;
-    sqlx::query!("DELETE FROM anime WHERE id = $1", anime_id)
-        .execute(&pool)
-        .await?;
-
     Ok(())
 }
 
-#[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "End-to-end ECHO-101 test covering songs, links, streaming, stats, broadcast, and hiatus history"
-)]
-async fn save_anime_stores_songs_links_streaming_stats_broadcast_and_hiatus() -> Result<(), Error> {
-    let Ok(database_url) = env::var("DATABASE_URL") else {
-        return Ok(());
-    };
-
-    let pool = connect_pool(&database_url, 2).await?;
-    run_migrations(&pool).await?;
-
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_stores_songs_links_streaming_stats_broadcast_and_hiatus(
+    pool: PgPool,
+) -> Result<(), Error> {
     let anime_id = Uuid::now_v7();
     sqlx::query!("INSERT INTO anime (id) VALUES ($1)", anime_id)
         .execute(&pool)
@@ -1293,29 +1150,13 @@ async fn save_anime_stores_songs_links_streaming_stats_broadcast_and_hiatus() ->
         "second ranking with the same context, format, year and an absent season",
     );
 
-    sqlx::query!("DELETE FROM outbox WHERE entity_id = $1", anime_id)
-        .execute(&pool)
-        .await?;
-    sqlx::query!("DELETE FROM anime WHERE id = $1", anime_id)
-        .execute(&pool)
-        .await?;
-
     Ok(())
 }
 
-#[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "End-to-end ECHO-102 test covering relations, pending resolution, claims, source material, companies, and graph_edge"
-)]
-async fn save_anime_and_link_page_persist_relations_xrefs_and_graph_edges() -> Result<(), Error> {
-    let Ok(database_url) = env::var("DATABASE_URL") else {
-        return Ok(());
-    };
-
-    let pool = connect_pool(&database_url, 2).await?;
-    run_migrations(&pool).await?;
-
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_and_link_page_persist_relations_xrefs_and_graph_edges(
+    pool: PgPool,
+) -> Result<(), Error> {
     let anime_a = Uuid::now_v7();
     let anime_b = Uuid::now_v7();
     let unique_num = anime_a.as_u128() % 1_000_000_000;
@@ -1526,67 +1367,18 @@ async fn save_anime_and_link_page_persist_relations_xrefs_and_graph_edges() -> R
     .await?;
     assert_eq!(first_anime_company_id, second_anime_company_id);
 
-    sqlx::query!(
-        "DELETE FROM graph_edge WHERE from_id IN ($1, $2) OR to_id IN ($1, $2)",
-        anime_a,
-        anime_b
-    )
-    .execute(&pool)
-    .await?;
-    sqlx::query!(
-        "DELETE FROM outbox WHERE entity_id IN ($1, $2)",
-        anime_a,
-        anime_b
-    )
-    .execute(&pool)
-    .await?;
-    sqlx::query!("DELETE FROM anime WHERE id IN ($1, $2)", anime_a, anime_b)
-        .execute(&pool)
-        .await?;
-    sqlx::query!(
-        "DELETE FROM company WHERE id IN (
-             SELECT company_id FROM company_xref WHERE provider = 'mal' AND source = $1
-         )",
-        company_url
-    )
-    .execute(&pool)
-    .await?;
-    sqlx::query!(
-        "DELETE FROM source_material WHERE id IN (
-             SELECT source_material_id FROM source_material_xref WHERE provider = 'mal' AND external_id = $1
-         )",
-        manga_id_ext
-    )
-    .execute(&pool)
-    .await?;
-    sqlx::query!(
-        "DELETE FROM provider_page WHERE provider = 'mal' AND entity_type = 'anime' AND address = $1",
-        target_address
-    )
-    .execute(&pool)
-    .await?;
-
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "End-to-end lifecycle test exercises SaveAnime episode sync, LoadEpisode, SaveEpisode, MarkEpisodeAired, and delete_episode together"
-)]
-#[tokio::test]
-async fn save_anime_and_episode_lifecycle_load_save_mark_aired_and_delete()
--> Result<(), Box<dyn std::error::Error>> {
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_and_episode_lifecycle_load_save_mark_aired_and_delete(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
     use postgres_db::{
         EpisodeCharacterInput, EpisodeListEntry, EpisodeReference, EpisodeStreamingInput,
         EpisodeTitleInput, SaveEpisodeInput, delete_episode, load_episode, mark_episode_aired,
         save_episode,
     };
-
-    let Ok(database_url) = env::var("DATABASE_URL") else {
-        return Ok(());
-    };
-    let pool = connect_pool(&database_url, 2).await?;
-    run_migrations(&pool).await?;
 
     let anime_id = Uuid::now_v7();
     let episode_id = Uuid::now_v7();
@@ -1867,41 +1659,15 @@ async fn save_anime_and_episode_lifecycle_load_save_mark_aired_and_delete()
     .execute(&pool)
     .await?;
 
-    sqlx::query!(
-        "DELETE FROM outbox WHERE entity_id IN ($1, $2)",
-        anime_id,
-        episode_id
-    )
-    .execute(&pool)
-    .await?;
-    sqlx::query!("DELETE FROM anime WHERE id = $1", anime_id)
-        .execute(&pool)
-        .await?;
-    sqlx::query!(
-        "DELETE FROM provider_page WHERE provider = 'mal' AND entity_type = 'episode' AND address = $1",
-        episode_address
-    )
-    .execute(&pool)
-    .await?;
-
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Integration test exercises timestamp precision, page replacement, and ownership conflict together"
-)]
-#[tokio::test]
-async fn sync_anime_episodes_validates_page_ownership_replacement_and_timestamp_precision()
--> Result<(), Box<dyn std::error::Error>> {
+#[sqlx::test(migrations = "./migrations")]
+async fn sync_anime_episodes_validates_page_ownership_replacement_and_timestamp_precision(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
     use chrono::Timelike as _;
     use postgres_db::{EpisodeListEntry, EpisodeReference};
-
-    let Ok(database_url) = env::var("DATABASE_URL") else {
-        return Ok(());
-    };
-    let pool = connect_pool(&database_url, 2).await?;
-    run_migrations(&pool).await?;
 
     let anime_id = Uuid::now_v7();
     let first_episode_id = Uuid::now_v7();
@@ -2029,20 +1795,6 @@ async fn sync_anime_episodes_validates_page_ownership_replacement_and_timestamp_
     };
     let conflict_result = save_anime(&pool, &conflict_save).await;
     assert!(matches!(conflict_result, Err(err) if err.is_invalid_argument()));
-
-    sqlx::query!("DELETE FROM outbox WHERE entity_id = $1", anime_id)
-        .execute(&pool)
-        .await?;
-    sqlx::query!("DELETE FROM anime WHERE id = $1", anime_id)
-        .execute(&pool)
-        .await?;
-    sqlx::query!(
-        "DELETE FROM provider_page WHERE provider = 'mal' AND entity_type = 'episode' AND address IN ($1, $2)",
-        first_address,
-        second_address
-    )
-    .execute(&pool)
-    .await?;
 
     Ok(())
 }
