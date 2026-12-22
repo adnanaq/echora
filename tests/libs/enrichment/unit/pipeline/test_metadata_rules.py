@@ -10,8 +10,8 @@ settled by measurement rather than by what reads well.
 import pytest
 from enrichment.pipeline.metadata_rules import (
     merge_companies,
-    merge_score,
     merge_defined_terms,
+    merge_score,
 )
 
 _BASELINE = {"baseline_score": 6.2, "baseline_votes": 1000}

@@ -14,6 +14,7 @@ from common.models.anime import (
     Broadcast,
     CharacterRole,
     ContextualRank,
+    DefinedTerm,
     Episode,
     EpisodeRange,
     ProductionStaff,
@@ -23,7 +24,6 @@ from common.models.anime import (
     StaffMember,
     Statistics,
     StreamingEntry,
-    DefinedTerm,
 )
 from pydantic import ValidationError
 
