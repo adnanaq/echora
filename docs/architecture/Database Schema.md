@@ -808,7 +808,7 @@ The workflow computes `refresh_after` and passes it with the call: `REFRESH_AFTE
 - ~~**An episode**: its page links are deleted. (ECHO-103)~~ Episodes are not graph nodes, so no edge names one (~~ECHO-192~~).
 - **A character** (by the character merge or the cleanup job): its page links, its `character_animeography` rows and every `graph_edge` row from or to it are deleted. (P-ECHO-23) (ECHO-116)
 - In every case the version increases once more, and the `deleted` event is written to the outbox, by the method that deletes the entity.
-- Nothing deletes an entity's row. `graph_edge` has no foreign key to its nodes, so a row deleted outside the service would leave its edges behind. Tests therefore run on databases of their own, which they drop afterwards: every Rust database test is a `#[sqlx::test]`, and the end-to-end tests start their own PostgreSQL Service (~~ECHO-192~~).
+- Nothing deletes an entity's row. `graph_edge` has no foreign key to its nodes, so a row deleted outside the service would leave its edges behind. Tests therefore run on databases of their own, which they drop afterwards: every database test is a Rust `#[sqlx::test]`. Python tests never touch a database, since only the PostgreSQL Service owns one (~~ECHO-192~~).
 
 ~~Every query that joins an entity filters out deleted rows. (ECHO-108)~~
 
