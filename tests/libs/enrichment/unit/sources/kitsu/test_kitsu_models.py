@@ -51,6 +51,71 @@ def test_kitsu_titles_empty_title_becomes_none(field: str) -> None:
     assert getattr(KitsuTitles.model_validate({field: "  "}), field) is None
 
 
+def test_kitsu_titles_localized_titles_keyed_by_language() -> None:
+    titles = KitsuTitles.model_validate(
+        {
+            "en": "Sword Dynasty",
+            "en_jp": "Jian Wangchao",
+            "ja_jp": "剣王朝",
+            "zh_cn": "赛尔号 第三季",
+            "en_cn": "Seer 3",
+            "zh_tw": "實驗品家庭",
+            "ko_kr": "블루 아카이브",
+            "en_kr": "Byunshin Jadongcha Tobot",
+            "th_th": "รักติดหนึบของฮานาโนอิคุง",
+            "fr_fr": "Détective Conan",
+            "es_la": "Detective Conan",
+            "pt_br": "Detetive Conan",
+            "en_il": "Shea'ltiel Quack",
+            "ar": "المحقق كونان",
+        }
+    )
+
+    assert titles.list_localized_titles() == [
+        ("zh-Hans", "赛尔号 第三季"),
+        ("zh-Latn", "Seer 3"),
+        ("zh-Hant", "實驗品家庭"),
+        ("ko", "블루 아카이브"),
+        ("ko-Latn", "Byunshin Jadongcha Tobot"),
+        ("th", "รักติดหนึบของฮานาโนอิคุง"),
+        ("fr", "Détective Conan"),
+        ("es-419", "Detective Conan"),
+        ("pt-BR", "Detetive Conan"),
+        ("he-Latn", "Shea'ltiel Quack"),
+        ("ar", "المحقق كونان"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "locale", ["en_ar", "en_ch", "en Sankarea", "en_jp:'Koukaku Kidoutai", "en_zz"]
+)
+def test_kitsu_titles_locale_naming_no_language_left_out_with_warning(
+    locale: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    titles = KitsuTitles.model_validate({locale: "Some Title"})
+
+    with caplog.at_level(logging.WARNING):
+        assert titles.list_localized_titles() == []
+    assert repr(locale) in caplog.text
+
+
+def test_kitsu_titles_hyphenated_locale_reads_as_underscored_locale() -> None:
+    titles = KitsuTitles.model_validate(
+        {"zh-cn": "是王者啊? 第二季", "en-us": "Pop Team Epic", "Zh_cn": "赛尔号"}
+    )
+
+    assert titles.list_localized_titles() == [
+        ("zh-Hans", "是王者啊? 第二季"),
+        ("zh-Hans", "赛尔号"),
+    ]
+
+
+def test_kitsu_titles_empty_or_null_localized_title_left_out() -> None:
+    titles = KitsuTitles.model_validate({"ko_kr": "  ", "zh_cn": None, "th_th": 7})
+
+    assert titles.list_localized_titles() == []
+
+
 def test_kitsu_anime_attributes_empty_canonical_title_becomes_none() -> None:
     assert (
         KitsuAnimeAttributes.model_validate({"canonicalTitle": ""}).canonicalTitle
@@ -322,8 +387,12 @@ def test_kitsu_anime_attributes_content_rating_unread_guide_without_code_logs_wa
         ("en_us", "en"),
         ("es_la", "es-419"),
         ("zh_tw", "zh-Hant"),
-        ("pt_br", "pt_br"),
+        ("pt_br", "pt-BR"),
+        ("ko_kr", "ko"),
+        ("Ko_kr", "ko"),
         ("hu", "hu"),
+        ("zh-Hans", "zh-Hans"),
+        ("es-419", "es-419"),
         ("", None),
         (None, None),
     ],

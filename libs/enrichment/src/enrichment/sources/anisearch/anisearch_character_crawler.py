@@ -81,19 +81,6 @@ _SEIYUU_LINK_RE = re.compile(
     re.IGNORECASE,
 )
 
-_LANG_CODE_MAP: dict[str, str] = {
-    "ja": "Japanese",
-    "en": "English",
-    "de": "German",
-    "fr": "French",
-    "es": "Spanish",
-    "it": "Italian",
-    "ko": "Korean",
-    "pt": "Portuguese",
-    "ru": "Russian",
-    "zh": "Chinese",
-}
-
 _DESCRIPTION_PLACEHOLDER_RE = re.compile(
     r"would help many anime and manga fans", re.IGNORECASE
 )
@@ -251,8 +238,7 @@ def _extract_voice_actors(html: str) -> list[AniSearchVoiceActorRef]:
         lang_match = _TITLE_LANG_RE.search(li_html)
         if not lang_match:
             continue
-        lang_code = lang_match.group(1).lower()
-        language = _LANG_CODE_MAP.get(lang_code, lang_code.capitalize())
+        language = lang_match.group(1)
 
         for link_match in _SEIYUU_LINK_RE.finditer(li_html):
             href = link_match.group(1).strip()

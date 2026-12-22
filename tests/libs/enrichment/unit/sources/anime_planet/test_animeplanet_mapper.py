@@ -539,7 +539,7 @@ def test_character_from_animeplanet_voice_actors_named_by_language_without_repea
                                 url="/people/colleen-clinkenbeard",
                             )
                         ],
-                        "pt": [
+                        "qq": [
                             AnimePlanetVoiceActor(name="Some Actor", url="/people/a")
                         ],
                     },
@@ -557,7 +557,7 @@ def test_character_from_animeplanet_voice_actors_named_by_language_without_repea
         ("Colleen Clinkenbeard", "en"),
         ("Some Actor", "und"),
     ]
-    assert "Anime-Planet flag 'pt' names no known language; using und" in caplog.text
+    assert "No language code matches 'qq'; using und" in caplog.text
     assert mapped["voice_actors"][0]["sources"] == [
         "https://www.anime-planet.com/people/mayumi-tanaka"
     ]

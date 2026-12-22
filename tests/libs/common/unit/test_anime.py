@@ -280,7 +280,7 @@ def test_anime_language_and_country_fields_hold_standard_codes() -> None:
 
 
 def test_anime_unknown_country_of_origin_becomes_none() -> None:
-    assert _anime(country_of_origin="UK").country_of_origin is None
+    assert _anime(country_of_origin="ZZ").country_of_origin is None
 
 
 def test_streaming_entry_unknown_key_fails() -> None:

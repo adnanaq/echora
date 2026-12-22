@@ -87,12 +87,12 @@ def test_anime_from_anisearch_english_title_and_titles_copied() -> None:
         AniSearchAnime(
             title="Mo Dao Zu Shi: Qianchen Pian",
             title_english="The Founder of Diabolism",
-            titles={"zh": "魔道祖师 前尘篇", "x-jat": "Madou Soshi: Zenjin Hen"},
+            titles={"zh": "魔道祖师 前尘篇", "ja-Latn": "Madou Soshi: Zenjin Hen"},
         )
     )
     assert (mapped["title_english"], mapped["titles"]) == (
         "The Founder of Diabolism",
-        {"zh": "魔道祖师 前尘篇", "x-jat": "Madou Soshi: Zenjin Hen"},
+        {"zh": "魔道祖师 前尘篇", "ja-Latn": "Madou Soshi: Zenjin Hen"},
     )
 
 
@@ -559,11 +559,12 @@ def test_character_from_anisearch_named_voice_actors_mapped_with_language() -> N
             voice_actors=[
                 AniSearchVoiceActorRef(
                     name="Mayumi Tanaka",
-                    language="Japanese",
+                    language="ja",
                     url="https://www.anisearch.com/person/1,mayumi-tanaka",
                 ),
-                AniSearchVoiceActorRef(name="Unlinked Actor", language="German"),
-                AniSearchVoiceActorRef(name="", language="English"),
+                AniSearchVoiceActorRef(name="Unlinked Actor", language="de"),
+                AniSearchVoiceActorRef(name="Korean Actor", language="kr"),
+                AniSearchVoiceActorRef(name="", language="en"),
             ]
         )
     )
@@ -577,6 +578,7 @@ def test_character_from_anisearch_named_voice_actors_mapped_with_language() -> N
             ["https://www.anisearch.com/person/1,mayumi-tanaka"],
         ),
         ("Unlinked Actor", "de", []),
+        ("Korean Actor", "ko", []),
     ]
 
 

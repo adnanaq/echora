@@ -566,6 +566,32 @@ def test_anime_from_kitsu_empty_titles_left_out() -> None:
     assert "title_japanese" not in result
 
 
+def test_anime_from_kitsu_us_english_title_fills_missing_english_title() -> None:
+    result = anime_from_kitsu(
+        _validated_anime(
+            titles={"en_jp": "Poputepipikku Specials", "en_us": "Pop Team Epic Specials"}
+        )
+    )
+
+    assert result["title_english"] == "Pop Team Epic Specials"
+
+
+def test_anime_from_kitsu_localized_titles_leave_out_repeats_of_own_titles() -> None:
+    result = anime_from_kitsu(
+        _validated_anime(
+            titles={
+                "en": "Pyramid Game",
+                "en_jp": "Piramideu Geim",
+                "en_kr": "Pyramid Game",
+                "ko_kr": "피라미드 게임",
+                "ko_kn": "피라미드 게임",
+            }
+        )
+    )
+
+    assert result["titles"] == {"ko": "피라미드 게임"}
+
+
 def test_anime_from_kitsu_empty_abbreviated_title_left_out() -> None:
     result = anime_from_kitsu(_validated_anime(abbreviatedTitles=["OP", ""]))
 

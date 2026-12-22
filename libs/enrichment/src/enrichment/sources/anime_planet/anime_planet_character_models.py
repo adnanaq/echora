@@ -6,49 +6,13 @@ actor's flag into a language code, and the mapper (animeplanet_mapper.py) copies
 them into the canonical Character model.
 """
 
-import logging
-
-from common.models.language_codes import UNDETERMINED_LANGUAGE
+from common.models.language_codes import standardize_flag_language
 from enrichment.sources.base.field_types import (
     NumberFromText,
     StrippedText,
     StrippedTextList,
 )
 from pydantic import BaseModel, Field, field_validator
-
-logger = logging.getLogger(__name__)
-
-# Anime-Planet labels each voice actor with a flag named by a country code ("jp",
-# "us"), which is no language code. Each known flag becomes the BCP 47 code of
-# that country's dub.
-_FLAG_LANGUAGES: dict[str, str] = {
-    "jp": "ja",
-    "us": "en",
-    "es": "es",
-    "fr": "fr",
-    "de": "de",
-    "ko": "ko",
-}
-
-
-def resolve_flag_language(flag: str) -> str:
-    """Resolve the language code of a dub from its Anime-Planet flag.
-
-    A flag missing from the known flags becomes ``und`` with a warning, so its
-    voice actors are kept and the warning names the flag to add.
-
-    Args:
-        flag: The country code of the flag, in lower case, such as ``jp``.
-
-    Returns:
-        The BCP 47 language code of the dub, or ``und`` for an unknown flag.
-    """
-    if language := _FLAG_LANGUAGES.get(flag):
-        return language
-    logger.warning(
-        f"Anime-Planet flag {flag!r} names no known language; using {UNDETERMINED_LANGUAGE}"
-    )
-    return UNDETERMINED_LANGUAGE
 
 
 class AnimePlanetVoiceActor(BaseModel):
@@ -72,8 +36,10 @@ class AnimePlanetCharacterAnimeRole(BaseModel):
     def group_voice_actors_by_language(cls, actors_by_flag: object) -> object:
         """Group the voice actors under the language code of their flag.
 
-        Two flags may resolve to one language, such as two unknown flags both
-        becoming ``und``, so their voice actors are joined rather than replaced.
+        Anime-Planet names each flag by a country code (``jp``, ``us``, ``br``),
+        which becomes that country's main language. Two flags may resolve to one
+        language, such as ``us`` and ``gb`` both becoming ``en``, so their voice
+        actors are joined rather than replaced.
 
         Args:
             actors_by_flag: The voice actors keyed by flag, as the crawler read them.
@@ -86,7 +52,7 @@ class AnimePlanetCharacterAnimeRole(BaseModel):
             return actors_by_flag
         actors_by_language: dict[str, list[object]] = {}
         for flag, actors in actors_by_flag.items():
-            language = resolve_flag_language(str(flag).lower())
+            language = str(standardize_flag_language(str(flag)))
             actors_by_language.setdefault(language, []).extend(actors)
         return actors_by_language
 

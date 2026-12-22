@@ -9,6 +9,7 @@ to the canonical model.
 import re
 from typing import Annotated, Any, Self
 
+from common.models.language_codes import standardize_flag_language
 from enrichment.sources.base.field_types import (
     NumberFromText,
     StrippedText,
@@ -17,12 +18,12 @@ from enrichment.sources.base.field_types import (
     strip_text_or_none,
 )
 from enrichment.sources.base.utils import (
+    collect_localized_titles,
     parse_broadcast_string,
     parse_iso_date,
     parse_partial_date,
     split_date_range,
 )
-from enrichment.utils.text_utils import fold_for_comparison
 from pydantic import BaseModel, BeforeValidator, ConfigDict, model_validator
 
 _ANISEARCH_BASE_URL = "https://www.anisearch.com"
@@ -31,10 +32,8 @@ _LABEL = re.compile(r"^\s*[^:]+:\s*")
 _DECIMAL = re.compile(r"(\d+\.\d+)")
 # The type at the start of a relation's details, e.g. "TV-Series" in "TV-Series, 12 (2025)".
 _DETAILS_TYPE = re.compile(r"^([^,]+)")
-# AniSearch's language codes that differ from the BCP 47 codes AniDB uses.
-_LANGUAGE_CODES = {"kr": "ko", "hk": "zh-HK"}
-# AniDB's code for Japanese written in Latin letters.
-_JAPANESE_ROMAJI = "x-jat"
+# BCP 47 code for Japanese written in Latin letters, the code AniDB's x-jat becomes.
+_JAPANESE_ROMAJI = "ja-Latn"
 
 
 def _without_label(value: object) -> object:
@@ -224,21 +223,14 @@ def _broadcast_parts(broadcast: object) -> dict[str, str | None]:
 LabelledText = Annotated[str | None, BeforeValidator(_without_label)]
 
 
-def _standard_language_code(code: object) -> object:
-    """Replace AniSearch's own language codes with the standard ones.
-
-    >>> _standard_language_code("kr")
-    'ko'
-    >>> _standard_language_code("de")
-    'de'
-    """
-    return _LANGUAGE_CODES.get(code, code) if isinstance(code, str) else code
-
-
 class AniSearchTitleBlock(BaseModel):
-    """One language's titles from the page's title section."""
+    """One language's titles from the page's title section.
 
-    language: Annotated[str, BeforeValidator(_standard_language_code)]
+    AniSearch labels each block with a country flag (``tw``, ``kr``, ``my``),
+    which becomes the canonical code of that country's main language.
+    """
+
+    language: Annotated[str, BeforeValidator(standardize_flag_language)]
     title: StrippedText = None
     native_titles: list[str] = []
 
@@ -254,7 +246,7 @@ def _title_fields(raw_blocks: list[Any]) -> dict[str, Any]:
     The first block is the work's own title, in its original language; its
     native script goes into ``titles`` unless the language has a field of its
     own. English and Japanese have their own fields, and a Japanese block that
-    is not the first is a Japanese release, whose romaji goes under ``x-jat``.
+    is not the first is a Japanese release, whose romaji goes under ``ja-Latn``.
     A title repeating one already kept is left out.
     """
     blocks = [AniSearchTitleBlock.model_validate(block) for block in raw_blocks]
@@ -272,18 +264,9 @@ def _title_fields(raw_blocks: list[Any]) -> dict[str, Any]:
         else:
             title = block.title if position else block.native_title
             candidates.append((block.language, title))
-    kept = {
-        fold_for_comparison(title)
-        for title in (fields["title"], fields.get("title_english"))
-        if title
-    }
-    titles: dict[str, str] = {}
-    for language, title in candidates:
-        key = fold_for_comparison(title) if title else ""
-        if title and key and key not in kept and language not in titles:
-            titles[language] = title
-            kept.add(key)
-    fields["titles"] = titles
+    fields["titles"] = collect_localized_titles(
+        candidates, (fields["title"], fields.get("title_english"))
+    )
     return fields
 
 
@@ -459,7 +442,8 @@ class AniSearchEpisodesPage(BaseModel):
 
 class AniSearchVoiceActorRef(BaseModel):
     name: str
-    language: str
+    # The page labels each dub with a country flag, as it labels title blocks
+    language: Annotated[str, BeforeValidator(standardize_flag_language)]
     url: str | None = None
 
 

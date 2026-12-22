@@ -4,10 +4,16 @@ All models use extra="allow" so unknown API fields are preserved without crashin
 Fields use camelCase to match the Kitsu API attribute names directly.
 """
 
+import logging
 import re
 from typing import Annotated
 
 from common.models.anime import AnimeRating, ThemeEntry
+from common.models.language_codes import (
+    UNDETERMINED_LANGUAGE,
+    find_romanized_country_language,
+    standardize_language_code,
+)
 from enrichment.sources.base.field_types import (
     PlainText,
     StrippedText,
@@ -15,6 +21,8 @@ from enrichment.sources.base.field_types import (
     strip_texts,
 )
 from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field
+
+logger = logging.getLogger(__name__)
 
 _PREAMBLE_START = re.compile(r"^[A-Za-z][A-Za-z /]+:\s*")
 # A line break in the raw description: HTML <br> or paragraph tags, or a newline.
@@ -105,45 +113,77 @@ def _strip_preamble(value: object) -> object:
     return " ".join(narrative_parts).strip() or None
 
 
-# Kitsu locales whose region the standard reading of the code gets wrong: Kitsu's
-# "ja_jp" and "en_us" mean the language itself, and "es_la" means Latin American
-# Spanish, not Spanish of Laos.
+# Kitsu locales that mean more than their language: "es_la" is Latin American
+# Spanish (not Spanish of Laos), "pt_br" Brazilian Portuguese, and "zh_cn" and
+# "zh_tw" the simplified and traditional scripts. Every other locale means its
+# language alone, the country only telling where Kitsu's editors found it.
 _LOCALE_LANGUAGES: dict[str, str] = {
-    "ja_jp": "ja",
-    "en_us": "en",
-    "pt_pt": "pt",
     "es_la": "es-419",
+    "pt_br": "pt-BR",
     "zh_cn": "zh-Hans",
     "zh_tw": "zh-Hant",
 }
+# Title locales that have a field of their own: English, romaji and Japanese.
+_OWN_TITLE_LOCALES = frozenset({"en", "en_us", "en_jp", "ja_jp"})
 
 
 def _resolve_locale_language(value: object) -> object:
     """Resolve the language code a Kitsu locale stands for.
 
-    Kitsu's own locales become their BCP 47 code. Every other locale is passed on
-    as Kitsu wrote it, and the canonical model standardizes it (``pt_br`` becomes
-    ``pt-BR``). A code that is already resolved stays the same, so validating a
-    voice twice changes nothing.
+    - A locale listed above becomes its code: ``es_la`` becomes ``es-419``.
+    - Any other locale, written language and country with an underscore,
+      becomes its language: ``ja_jp`` becomes ``ja`` and ``ko_kr`` becomes ``ko``.
+    - A code written with a hyphen is already resolved and stays the same, so
+      validating a voice twice changes nothing.
+
+    The canonical model then puts the code in canonical form.
 
     Args:
         value: The locale as the Kitsu API sends it, such as ``ja_jp``.
 
     Returns:
-        The language code for one of Kitsu's own locales, None for an empty
-        locale, or ``value`` unchanged.
+        The language code, None for an empty locale, or ``value`` when it is not
+        a string.
 
     >>> _resolve_locale_language("es_la")
     'es-419'
-    >>> _resolve_locale_language("pt_br")
-    'pt_br'
+    >>> _resolve_locale_language("ko_kr")
+    'ko'
+    >>> _resolve_locale_language("zh-Hans")
+    'zh-Hans'
     >>> _resolve_locale_language("") is None
     True
     """
     if not isinstance(value, str):
         return value
-    locale = value.strip()
-    return _LOCALE_LANGUAGES.get(locale, locale) or None
+    locale = value.strip().lower() if "_" in value else value.strip()
+    if locale in _LOCALE_LANGUAGES:
+        return _LOCALE_LANGUAGES[locale]
+    return locale.partition("_")[0] or None
+
+
+def _resolve_title_locale_language(locale: str) -> str | None:
+    """Resolve the language of one of a Kitsu work's title locales.
+
+    Kitsu writes a title in Latin letters under ``en`` and a country, as it
+    writes romaji under ``en_jp``: ``en_cn`` holds romanized Chinese and
+    ``en_kr`` romanized Korean. Such a title gets the country's language in the
+    ``Latn`` script. A Latin-letter locale for a country whose language already
+    uses Latin letters names no romanization, so it gives None.
+
+    Args:
+        locale: The title locale, such as ``zh_cn`` or ``en_kr``.
+
+    Returns:
+        The canonical language code, or None when the locale names no language
+        (``und`` included).
+    """
+    language, _, country = locale.strip().lower().partition("_")
+    if language == "en" and country:
+        return find_romanized_country_language(country)
+    resolved = _resolve_locale_language(locale)
+    language = standardize_language_code(resolved) if resolved else None
+    return None if language in {None, UNDETERMINED_LANGUAGE} else str(language)
 
 
 KitsuLocale = Annotated[str | None, BeforeValidator(_resolve_locale_language)]
@@ -171,8 +211,30 @@ class KitsuTitles(BaseModel):
 
     en: StrippedText = None  # English title
     en_jp: StrippedText = None  # Romanized title
-    en_us: StrippedText = None  # US English — present on episodes, not anime
+    en_us: StrippedText = None  # US English title, the only English title of some works
     ja_jp: StrippedText = None  # Japanese title
+
+    def list_localized_titles(self) -> list[tuple[str, str]]:
+        """List the titles in every other locale, each with its language code.
+
+        A locale that names no language is left out with a warning, so new
+        Kitsu locales show up instead of being stored under a wrong code.
+
+        Returns:
+            Language code and title pairs, in the order Kitsu sent them.
+        """
+        localized: list[tuple[str, str]] = []
+        for locale, title in (self.model_extra or {}).items():
+            text = strip_text_or_none(title)
+            # Kitsu writes a few keys with a hyphen ("zh-cn"); they mean the same locale
+            normalized = locale.strip().lower().replace("-", "_")
+            if not isinstance(text, str) or normalized in _OWN_TITLE_LOCALES:
+                continue
+            if language := _resolve_title_locale_language(normalized):
+                localized.append((language, text))
+            else:
+                logger.warning(f"Kitsu title locale {locale!r} names no language; leaving out {text!r}")
+        return localized
 
 
 class KitsuAnimeAttributes(BaseModel):
