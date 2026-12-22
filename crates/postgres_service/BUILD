@@ -5,6 +5,13 @@ files(
     sources=["Cargo.toml", "src/**/*.rs"],
 )
 
+# A merge result the Enrichment Service records from saved provider pages, which the
+# service's tests save and read back.
+resources(
+    name="merge_fixtures",
+    sources=["tests/fixtures/*.binpb"],
+)
+
 docker_image(
     name="postgres-service-image",
     source="Dockerfile.prd",

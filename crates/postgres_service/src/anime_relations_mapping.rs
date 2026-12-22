@@ -248,7 +248,7 @@ fn normalize_source_material_relation_type(raw_text: &str) -> Result<&'static st
 /// # Errors
 ///
 /// Returns `INVALID_ARGUMENT` for an unspecified or unknown value.
-fn map_anime_relation_type(enum_number: i32) -> Result<&'static str, Status> {
+pub(crate) fn map_anime_relation_type(enum_number: i32) -> Result<&'static str, Status> {
     let Ok(relation_type) = AnimeRelationType::try_from(enum_number) else {
         return Err(Status::invalid_argument(format!(
             "unknown AnimeRelationType number {enum_number}"

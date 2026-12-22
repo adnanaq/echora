@@ -15,6 +15,7 @@ from enrichment.pipeline.episode_reference_merger import (
 from enrichment_proto.v1.enrichment_service_pb2 import MergeAnimeRequest
 from google.protobuf import wrappers_pb2
 from google.protobuf.any_pb2 import Any as AnyProto
+from pytest_regressions.file_regression import FileRegressionFixture
 from shared_proto.v1 import anime_pb2
 from shared_proto.v1.merge_pb2 import (
     EpisodeListEntry,
@@ -416,6 +417,66 @@ def test_merge_anime_pages_not_found_with_stored_responses_still_merges_and_list
     assert resp.anime.title == "One Piece"
     assert len(resp.episodes) > 1000
     assert "https://anidb.net/anime/69" in resp.anime.sources
+
+
+def test_merge_anime_pages_real_mal_and_anisearch_one_piece_matches_recorded_merge(
+    file_regression: FileRegressionFixture,
+) -> None:
+    mal_pages = Path("tests/libs/enrichment/unit/sources/mal/fixtures")
+    anisearch_pages = Path("tests/libs/enrichment/unit/sources/anisearch")
+    pages_by_provider = {
+        ("mal", "21"): [
+            ("main", mal_pages / "mal_anime_21.html"),
+            ("pics", mal_pages / "mal_anime_21_pics.html"),
+        ],
+        ("anisearch", "2227"): [
+            (
+                "main",
+                anisearch_pages / "test_anisearch_anime_crawler/one_piece_main.html",
+            ),
+            (
+                "relations",
+                anisearch_pages
+                / "test_anisearch_anime_crawler/one_piece_relations.html",
+            ),
+            (
+                "episodes",
+                anisearch_pages
+                / "test_anisearch_episode_crawler/one_piece_episodes.html",
+            ),
+        ],
+    }
+    response = merge_anime_pages(
+        MergeAnimeRequest(
+            anime_id="0195b42a-0000-7000-8000-000000000192",
+            source_pages=[
+                StoredPage(
+                    page_key=PageKey(
+                        provider=provider,
+                        entity_type=anime_pb2.ENTITY_TYPE_ANIME,
+                        address=address,
+                    ),
+                    responses=[
+                        PageResponse(
+                            request_name=request_name,
+                            content_type="text/html",
+                            body=page_path.read_bytes(),
+                        )
+                        for request_name, page_path in responses
+                    ],
+                )
+                for (provider, address), responses in pages_by_provider.items()
+            ],
+        )
+    )
+    for episode in response.episodes:
+        episode.episode_id = ""
+
+    file_regression.check(
+        response.SerializeToString(deterministic=True),
+        binary=True,
+        fullpath=Path("crates/postgres_service/tests/fixtures/merged_one_piece.binpb"),
+    )
 
 
 def test_merge_anime_pages_real_mal_one_piece_preserves_pg13_rating() -> None:
