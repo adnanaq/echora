@@ -1,4 +1,7 @@
 //! Integration tests that run the `postgres_service` binary against PostgreSQL.
+//!
+//! Each test hands the binary its own throwaway database, which `sqlx::test` creates
+//! and drops, so the binary's startup migrations never touch a shared database.
 
 #![expect(
     clippy::expect_used,
@@ -11,6 +14,8 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use event_bus::{EventBus, EventStream, delete_streams, read_nats_test_url};
+use sqlx::ConnectOptions as _;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 
 /// Longest wait for the server to start or stop before the test fails.
 ///
@@ -25,6 +30,11 @@ fn find_free_port() -> u16 {
         .and_then(|listener| listener.local_addr())
         .expect("reserve a local port")
         .port()
+}
+
+/// Builds the URL of the test's own throwaway database, credentials included.
+fn build_database_url(connect_options: &PgConnectOptions) -> String {
+    connect_options.to_url_lossy().to_string()
 }
 
 fn start_server(port: u16, database_url: Option<&str>, host: &str) -> Child {
@@ -79,38 +89,34 @@ fn wait_for_exit(server: &mut Child) -> ExitStatus {
     }
 }
 
-fn delete_event_streams(runtime: &tokio::runtime::Runtime, nats_url: &str) {
-    runtime.block_on(async {
-        let event_bus = EventBus::connect(nats_url, "postgres-service-tests")
-            .await
-            .expect("connect to the test NATS");
-        delete_streams(event_bus.jetstream())
-            .await
-            .expect("delete the streams left by an earlier test");
-    });
+async fn delete_event_streams(nats_url: &str) {
+    let event_bus = EventBus::connect(nats_url, "postgres-service-tests")
+        .await
+        .expect("connect to the test NATS");
+    delete_streams(event_bus.jetstream())
+        .await
+        .expect("delete the streams left by an earlier test");
 }
 
-fn wait_for_event_streams(runtime: &tokio::runtime::Runtime, nats_url: &str) {
-    runtime.block_on(async {
-        let event_bus = EventBus::connect(nats_url, "postgres-service-tests")
+async fn wait_for_event_streams(nats_url: &str) {
+    let event_bus = EventBus::connect(nats_url, "postgres-service-tests")
+        .await
+        .expect("connect to the test NATS");
+    let deadline = Instant::now() + SERVER_WAIT;
+    for event_stream in EventStream::ALL {
+        while event_bus
+            .jetstream()
+            .get_stream(event_stream.name())
             .await
-            .expect("connect to the test NATS");
-        let deadline = Instant::now() + SERVER_WAIT;
-        for event_stream in EventStream::ALL {
-            while event_bus
-                .jetstream()
-                .get_stream(event_stream.name())
-                .await
-                .is_err()
-            {
-                assert!(
-                    Instant::now() < deadline,
-                    "postgres_service did not create {event_stream}"
-                );
-                tokio::time::sleep(POLL_INTERVAL).await;
-            }
+            .is_err()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "postgres_service did not create {event_stream}"
+            );
+            tokio::time::sleep(POLL_INTERVAL).await;
         }
-    });
+    }
 }
 
 fn send_signal(server: &Child, signal_name: &str) {
@@ -121,9 +127,12 @@ fn send_signal(server: &Child, signal_name: &str) {
     assert!(kill_status.success(), "kill -s {signal_name} failed");
 }
 
-#[test]
-fn postgres_service_shutdown_signal_stops_server_cleanly() {
-    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL is set for tests");
+#[sqlx::test(migrations = false)]
+async fn postgres_service_shutdown_signal_stops_server_cleanly(
+    _pool_options: PgPoolOptions,
+    connect_options: PgConnectOptions,
+) {
+    let database_url = build_database_url(&connect_options);
     for signal_name in ["TERM", "INT"] {
         let port = find_free_port();
         let mut server = start_server(port, Some(&database_url), "127.0.0.1");
@@ -139,9 +148,12 @@ fn postgres_service_shutdown_signal_stops_server_cleanly() {
     }
 }
 
-#[test]
-fn postgres_service_invalid_startup_settings_exit_with_error() {
-    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL is set for tests");
+#[sqlx::test(migrations = false)]
+async fn postgres_service_invalid_startup_settings_exit_with_error(
+    _pool_options: PgPoolOptions,
+    connect_options: PgConnectOptions,
+) {
+    let database_url = build_database_url(&connect_options);
     let mut missing_database = start_server(find_free_port(), None, "127.0.0.1");
     let mut invalid_host = start_server(find_free_port(), Some(&database_url), "not-an-ip");
 
@@ -152,25 +164,30 @@ fn postgres_service_invalid_startup_settings_exit_with_error() {
     assert!(!invalid_host_status.success());
 }
 
-#[test]
-fn postgres_service_startup_creates_streams_on_nats() {
-    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL is set for tests");
+#[sqlx::test(migrations = false)]
+async fn postgres_service_startup_creates_streams_on_nats(
+    _pool_options: PgPoolOptions,
+    connect_options: PgConnectOptions,
+) {
+    let database_url = build_database_url(&connect_options);
     let nats_url = read_nats_test_url();
-    let runtime = tokio::runtime::Runtime::new().expect("start a runtime for the NATS checks");
-    delete_event_streams(&runtime, &nats_url);
+    delete_event_streams(&nats_url).await;
     let port = find_free_port();
     let mut server = start_server(port, Some(&database_url), "127.0.0.1");
     wait_until_listening(&mut server, port);
 
-    wait_for_event_streams(&runtime, &nats_url);
+    wait_for_event_streams(&nats_url).await;
 
     send_signal(&server, "TERM");
     assert!(wait_for_exit(&mut server).success());
 }
 
-#[test]
-fn postgres_service_unreachable_nats_still_serves() {
-    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL is set for tests");
+#[sqlx::test(migrations = false)]
+async fn postgres_service_unreachable_nats_still_serves(
+    _pool_options: PgPoolOptions,
+    connect_options: PgConnectOptions,
+) {
+    let database_url = build_database_url(&connect_options);
     let port = find_free_port();
     let mut server = start_server_with_settings(
         port,
@@ -185,9 +202,12 @@ fn postgres_service_unreachable_nats_still_serves() {
     assert!(wait_for_exit(&mut server).success());
 }
 
-#[test]
-fn postgres_service_invalid_nats_settings_exit_with_error() {
-    let database_url = std::env::var("DATABASE_URL").expect("DATABASE_URL is set for tests");
+#[sqlx::test(migrations = false)]
+async fn postgres_service_invalid_nats_settings_exit_with_error(
+    _pool_options: PgPoolOptions,
+    connect_options: PgConnectOptions,
+) {
+    let database_url = build_database_url(&connect_options);
     let nats_test_url = read_nats_test_url();
     for invalid_settings in [
         [
