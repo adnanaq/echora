@@ -1102,9 +1102,8 @@ pub async fn delete_episode(
 ///
 /// Every episode gets `deleted_at` and a new version and loses its page links, so another
 /// episode can claim its pages. Episodes are not graph nodes, so no edge names one. The row
-/// stays with its
-/// corrections, list entries and AI values, so the episode comes back with them when its
-/// work's merge lists its number again. The result holds each deleted
+/// stays with its corrections, list entries and AI values, so the episode comes back with
+/// them when its work's merge lists its number again. The result holds each deleted
 /// episode's ID and new version, in ID order. The caller locks `episode_ids` first.
 ///
 /// # Errors

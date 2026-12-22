@@ -245,14 +245,15 @@ async fn save_anime_relation_to_stored_anime_resolves_retypes_then_clears_graph_
 
 #[sqlx::test(migrations = "./migrations")]
 async fn graph_edge_wrong_shape_or_second_work_pair_edge_is_refused(pool: PgPool) {
-    let (first_work, second_work, company) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+    let (first_work, second_work) = (Uuid::now_v7(), Uuid::now_v7());
+    let (company, episode) = (Uuid::now_v7(), Uuid::now_v7());
 
     for (from, to, edge_type) in [
         ((first_work, "anime"), (second_work, "anime"), "STUDIO"),
         ((first_work, "anime"), (company, "company"), "SEQUEL"),
         ((company, "company"), (first_work, "anime"), "ADAPTED_FROM"),
         ((first_work, "anime"), (company, "person"), "STUDIO"),
-        ((company, "episode"), (first_work, "anime"), "APPEARS_IN"),
+        ((episode, "episode"), (first_work, "anime"), "APPEARS_IN"),
     ] {
         let shape_error = insert_graph_edge(&pool, from, to, edge_type)
             .await
