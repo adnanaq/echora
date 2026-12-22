@@ -74,14 +74,14 @@ Echora enforces **one owner per datastore**, **Temporal-orchestrated writes**, *
 |---|---|---|---|---|
 | **PostgreSQL Service** | Rust (`crates/postgres_service`, `:8004`) | **Built (core)** — storage, merges, outbox relay, basic reads (`GetAnime`, `GetEpisode`, `ListEpisodes`, `GetCharacter`, `ListEntityVersions`) | Primary read store (read-only mTLS ACL for Backend); returns `version` + `next_refresh_at` | Missing Phase 1 read/batch/browse RPCs (`ListAnimeByIds`, `ListCharactersByIds`, `ListCompaniesByIds`, `BrowseAnime`, `ListAiringSchedule`, `ListAnimeCharacters`, `ListCharacterAnime`, `GetCompany`, `ListCompanyAnime`, paginated `ListEpisodes`, `GetAnimeRedirect`) and Phase 2 Knowledge Graph RPCs (`FindNeighbors`, `FindReachable`, `FindPath`, `CompareEntities`) |
 | **Vector Service** | Python (`apps/vector_service`, `:8001`) | **Built (search)** — `VectorSearchService.Search` (BGE-M3 dense+sparse, OpenCLIP image, payload filters, `with_payload=false`) | Direct hybrid text & visual search (returns IDs + scores) | NATS catalogue event consumers (`vector-anime`, `vector-episode`, `vector-character`) planned; `similar_to_entity_id` (Phase 2) and multi-dimensional named vectors / weighted RRF (Phase 4) planned; `vector_search.proto` not yet in `crates/echora_protos` |
-| **Update Service / Temporal** | Rust (`crates/update_service` + `crates/temporal_workflows`, `:7233`) | **Built (core)** — refresh workflows, sweep, requested merges, episode tracking, seed load | Backend triggers priority-1 `Refresh*Workflow` (`USE_EXISTING`) on page open when `next_refresh_at` is due (non-bot, rate-capped) | Backend-side bot detection, rate cap, and budgeted-provider (`page_requested` signal) interaction must be specified |
+| **Update Service / Temporal** | Rust (`crates/update_service` + `crates/temporal_workflows`, `:8006` / `:7233`) | **Built (core)** — refresh workflows, sweep, requested merges, episode tracking, seed load | Backend calls `UpdateService.RequestRefresh` (`:8006`) on post-load browser hint when `next_refresh_at` is due (non-bot, rate-capped); **zero direct Temporal client in Backend (`R-16`)** | `RequestRefresh` gRPC endpoint + `UPDATE_MAX_USER_REFRESHES_PER_MINUTE=3` cap & `15 min` dedupe to be added |
 | **Agent Service** | Python (`apps/agent_service`, `:8005`) | **Built (Jev review suggestions only)** — `SuggestPageAnswers`, `JudgeOpenCases` | Milestone 3 unified synchronous gRPC natural-language search (`Discover` across Anime/Character/Episode) + Milestone 5 TypeSafe **Jev** calibrated recommendation re-ranking | Temporal AI-field worker (synopsis/plot/setting/feel terms) and `Discover` / Jev recommendation RPCs not built yet; `agent_service.proto` not in `crates/echora_protos` |
 | **Enrichment Service** | Python (`apps/enrichment_service`, `:8002`) | **Built** — `FetchPage`, `Merge*`, `StartSeedCleaning` | **No direct Backend call** (called only via Temporal workflows / operator tools) | `RunPipeline` removal tracked separately |
 | **Users Service** | Undecided (Planned, Phase 5) | **Not built** | Phase 5 accounts, MAL/AniList OAuth, watchlists, ratings, taste profiles over gRPC | Entire service, proto, and DB are future work |
 | **Notification Service** | Undecided (Planned) | **Not built** | **No direct Backend call** (consumes `NOTIFICATION_EVENTS` from NATS) | Future work |
 | **Review Page** | Python (`apps/review_page`, `127.0.0.1:8003`) | **Built (local HTTP)** | Separate internal operator UI; **not** routed through public Backend | Moves to PostgreSQL approval queue later |
-| **Redis** | `redis:8.10.2` (`:6379`, 32 DBs) | **Running in dev** (DB 0 enrichment, DB 1 vector, DB 2 agent, DB 16–31 tests) | Backend entity/query cache (candidate DB 3, or dedicated instance in prod) | Key schema, serialization, TTL, and stampede protection to be designed |
-| **NATS JetStream** | `nats:2.15.3-alpine` (`:4222`) | **Running in dev** (`ANIME_EVENTS`, `ANIME_DLQ`, `NOTIFICATION_EVENTS`) | Backend subscribes to `ANIME_EVENTS` for cache invalidation (subscribe-only NATS account) | Durable vs. ephemeral per-replica consumer semantics to be decided |
+| **Redis / Valkey** | `redis:8.10.2` (`:6379`, 32 DBs in dev) | **Running in dev** (DB 0 enrichment, DB 1 vector, DB 2 agent, DB 16–31 tests) | **No Redis/Valkey in `crates/backend` for Milestone 1** (`moka`-only; narrow `CacheStore` trait kept for Growth L2 Valkey; M5 `auth_valkey` owned strictly by `UsersService`) | Growth L2 Valkey & M5 `auth_valkey` deferred to their triggers |
+| **NATS JetStream** | `nats:2.15.3-alpine` (`:4222`) | **Running in dev** (`ANIME_EVENTS`, `ANIME_DLQ`, `NOTIFICATION_EVENTS`) | **No NATS consumer in `crates/backend` for Milestone 1** (used for `PostgresService` → `VectorService` sync; Backend uses `<= 60 s` time-based `moka` expiry) | `VectorService` catalogue consumers (`ECHO-114`) |
 | **Frontend** | Undecided (Planned) | **Not built** | Sole external consumer of Backend (Phases 1–5 in `frontend_plan.md`) | Framework (SSR vs. SPA), client types, and launch scope to be confirmed |
 
 ### 0.2 Repository, Rust & Observability Guardrails (Inherited)
@@ -89,10 +89,10 @@ Echora enforces **one owner per datastore**, **Temporal-orchestrated writes**, *
 All design decisions for `crates/backend` must respect existing repository contracts:
 
 - **Rust Toolchain & Workspace (`Cargo.toml`, `crates/AGENTS.md`):** Edition `2024`, MSRV `1.92`, workspace resolver `3`, centralized `[workspace.dependencies]` and `[workspace.lints]` (`unsafe_code = "forbid"`, `missing_docs = "warn"`, `clippy::all + pedantic` under `-D warnings`, `wildcard_enum_match_arm = "deny"`, `unwrap_used = "warn"`, `expect_used = "warn"`).
-- **Crate Layering (`crates/AGENTS.md`):** Thin binary entry point over library crate(s); production binaries use `mimalloc` and compile with `target-cpu=x86-64-v3`. Existing reusable crates: `common`, `echora_domain`, `echora_protos`, `event_bus`, `temporal_workflows`.
+- **Crate Layering (`crates/AGENTS.md`):** Thin binary entry point over library crate(s); production binaries use `mimalloc` and compile with `target-cpu=x86-64-v3`. Existing reusable crates for `crates/backend`: `common`, `echora_domain`, `echora_protos` (zero `event_bus` or `temporal_workflows` dependency in M1 BFF).
 - **Coding Style (`docs/CODING_STYLE.md`, `docs/rust-guidelines.txt`, `ms-rust` skill):** Verb-first 2+ word function names (`get_`, `find_`, `resolve_`, `build_`, `read_`/`load_`/`fetch_`, `is_`/`has_`), domain-aligned nouns, no bare adjectives, **500 LOC/file** (models exempt), **50 LOC/function** (tests exempt), zero legacy aliases or shims, M-CANONICAL-DOCS format.
 - **Contracts (`docs/architecture/echora_contracts.md`):** `anime.py` → `anime.proto` is the single catalogue schema source of truth; Backend is strictly a schema consumer via `crates/echora_protos` (exhaustive destructuring/matching so proto changes fail at compile time).
-- **Security (`docs/architecture/postgres_integration_architecture_decision.md`):** Unauthenticated in local dev; before shared deployment: mTLS between internal gRPC services with per-method ACLs (Backend gets read-only `PostgresService` RPCs) and per-service NATS accounts (subscribe-only).
+- **Security (`docs/architecture/postgres_integration_architecture_decision.md`):** Unauthenticated in local dev; before shared deployment: mTLS between internal gRPC services with per-method ACLs (Backend gets read-only `PostgresService` RPCs and zero Postgres/NATS/Redis/Temporal credentials).
 - **Observability (`docs/observability.md`):** OTLP gRPC (`:4317`) via `common::init_telemetry`, W3C `traceparent` propagation, JSON logs with `trace_id`/`span_id`; launch availability target is **`99.5%`** (graduating to `99.9%` per §12.3 — note `docs/observability.md` §3 needs a follow-up sync from `99.9%`), P99 < 500 ms search / < 2 s other RPCs.
 
 ### 0.3 Entry-Point Pattern Decision (`[Decided]`)
@@ -103,7 +103,7 @@ All design decisions for `crates/backend` must respect existing repository contr
 |---|---|---|---|
 | **Edge L4/L7 Defense (TLS, WAF, DDoS, Static CDN)** | Strong | Weak — mixes infra defense into app binary | Handled cleanly by Reverse Proxy / Ingress / CDN |
 | **Multi-Service Read Aggregation & Hydration** | Poor — risks "Bloated Gateway" anti-pattern | Strong | Strong — `crates/backend` owns Vector→Postgres hydration, Graph→Entity hydration, `DataLoader` batching, view shaping |
-| **Protocol Translation (GraphQL/HTTP ↔ gRPC/Temporal/NATS)** | Partial (generic transcoding only) | Strong | Strong — typed Tonic clients, Temporal refresh-on-open, Redis + NATS cache invalidation |
+| **Protocol Translation (GraphQL/HTTP ↔ Internal gRPC)** | Partial (generic transcoding only) | Strong | Strong — typed Tonic clients (`PostgresService`, `VectorService`, `UpdateService.RequestRefresh`, `AgentService`, `UsersService`), in-process L1 `moka` cache, and `imgproxy` HMAC signing |
 | **Domain / Business Logic Isolation** | High | Moderate (requires discipline) | High — explicit ownership matrix keeps merging, ranking, persistence, and auth stores in downstream services |
 | **Operational Overhead** | Low (if off-the-shelf) | Low (1 service) | Low — single Rust service (`crates/backend`) behind standard deployment ingress; responsive web only (no mobile BFF split needed) |
 
@@ -113,10 +113,10 @@ All design decisions for `crates/backend` must respect existing repository contr
 
 1. **Phase 1 — Scope, Service Boundaries & Functional Requirements:** Lock down the exact ownership matrix, end-to-end top-down flows across Milestones 1–5 of `frontend_plan.md`, read-only vs. side-effecting flows (refresh-on-open), downstream contract gaps, and isolation/stubbing strategy for unfinished services.
 2. **Phase 2 — Non-Functional Requirements (NFRs) & Operational Constraints:** Define latency/throughput/payload budgets, availability/degradation goals, caching/CDN expectations, security/auth/rate-limiting posture, and observability targets *before* locking transport/caching details.
-3. **Phase 3 — High-Level Architecture & Communication Patterns:** Design GraphQL execution + minimal companion HTTP routes (health, binary image upload if chosen), downstream transports (Tonic mTLS gRPC, Temporal client, NATS cache invalidation, Redis cache), request lifecycle, middleware pipeline, and fan-out/hydration patterns.
+3. **Phase 3 — High-Level Architecture & Communication Patterns:** Design GraphQL execution (`POST /graphql` Trusted Documents) + minimal companion HTTP routes (health, visual search, post-load refresh hint), downstream Tonic mTLS gRPC transports, in-process L1 `moka` caching (with `CacheStore` Growth seam), request lifecycle, middleware pipeline, and fan-out/hydration patterns.
 4. **Phase 4 — Entity, Domain & Contract Models:** Design anti-corruption View Models / DTOs (`AnimeCard`, `AnimeDetail`, `SearchResult`, `AnimeLookupResult` redirect union), canonical error model (bridging `tonic::Status` and `ErrorDetails`), cursor pagination/filtering conventions, and schema evolution rules.
 5. **Phase 5 — API Surface & Contract Specification:** Define the concrete GraphQL SDL & companion HTTP route inventory, status codes, idempotency & cache headers, exact downstream gRPC contract delta (`PostgresService`, `VectorService`, `AgentService`), and frontend TypeScript codegen workflow (framework-agnostic for SSR or SPA).
-6. **Phase 6 — Rust Implementation Blueprint & Resilience Design:** Define workspace crate layout (`crates/backend` + library split), exact crate choices (`axum`, `tower`/`tower-http`, `async-graphql`, `tonic`, `echora_protos`, `common`, `event_bus`, `temporal_workflows`, `mimalloc`), resilience mechanics (deadlines, retries, circuit breakers, load shedding, graceful shutdown), and layered test strategy.
+6. **Phase 6 — Rust Implementation Blueprint & Resilience Design:** Define workspace crate layout (`crates/backend` + library split), exact crate choices (`axum`, `tower`/`tower-http`, `async-graphql`, `moka`, `tonic`, `echora_protos`, `common`, `mimalloc`), resilience mechanics (deadlines, retries, circuit breakers, load shedding, graceful shutdown), and layered test strategy.
 
 ### 0.5 Phase 0 Decisions Log (`[Decided]`)
 
@@ -140,32 +140,28 @@ All design decisions for `crates/backend` must respect existing repository contr
 
 ```mermaid
 flowchart LR
-    Web["Responsive Web App<br/>(SSR or SPA, TBD)"]
-    Edge["Reverse Proxy /<br/>Ingress / CDN<br/>(TLS, WAF, Bot Score)"]
-    BFF["crates/backend<br/>(Rust GraphQL BFF)"]
-    Redis[("Redis<br/>Entity & Lock Cache")]
-    NATS[("NATS JetStream<br/>ANIME_EVENTS")]
+    Web["Responsive Web App<br/>(Hybrid SSR + Client)"]
+    Edge["Cloudflare Edge +<br/>Envoy Gateway<br/>(TLS, WAF, AOP mTLS)"]
+    BFF["crates/backend<br/>(Rust GraphQL BFF + L1 moka)"]
     PG["PostgresService<br/>(gRPC :8004, Read-Only ACL)"]
     VS["VectorService<br/>(gRPC :8001)"]
+    UP["UpdateService<br/>(gRPC :8006, RequestRefresh)"]
     AS["AgentService<br/>(gRPC :8005, Milestone 3)"]
-    US["UsersService<br/>(gRPC, Milestone 5)"]
-    TP["Temporal<br/>(:7233, RefreshTrigger::User)"]
+    US["UsersService<br/>(gRPC :8008, Milestone 5)"]
 
-    Web <-->|"HTTPS / GraphQL"| Edge
+    Web <-->|"HTTPS / POST /graphql"| Edge
     Edge <-->|"HTTP / GraphQL"| BFF
-    BFF <-->|"Entity cache + dedupe lock"| Redis
-    NATS -->|"Cache invalidation"| BFF
     BFF -->|"Batch hydration, browse, detail, graph"| PG
     BFF -->|"Hybrid text/image & similarity IDs"| VS
+    BFF -->|"Post-load /api/v1/refresh-hint (non-bot, capped)"| UP
     BFF -.->|"Milestone 3: NL search"| AS
     BFF -.->|"Milestone 5: Auth, watchlist, ratings"| US
-    BFF -.->|"Async Priority-1 refresh-on-open (non-bot, capped)"| TP
 ```
 
 | Product Milestone | User-Facing Flow | Traversal Path | Read / Side Effect |
 |---|---|---|---|
 | **Milestone 1 (MVP)** | **Catalogue Browse & Structured Filters** (`/anime`) | Web → BFF (`browseAnime`) → `PostgresService.BrowseAnime` (cursor-paged `AnimeCard`) | Pure read |
-| **Milestone 1 (MVP)** | **Filter Facets & Studio Lookup** (filter sidebar) | Web → BFF (`animeFilterFacets`, `searchCompanies`) → `PostgresService` (cached in Redis) | Pure read *(gap identified)* |
+| **Milestone 1 (MVP)** | **Filter Facets & Studio Lookup** (filter sidebar) | Web → BFF (`animeFilterFacets`, `searchCompanies`) → `PostgresService` (cached in L1 `moka`, `15 min` facets / `60 s` typeahead) | Pure read *(gap identified)* |
 | **Milestone 1 (MVP)** | **Quick Title Autocomplete** (header search bar) | Web → BFF (`suggestAnimeTitles`) → `PostgresService` prefix/trigram lookup (bypasses BGE-M3 inference) | Pure read *(gap identified)* |
 | **Milestone 1 (MVP)** | **Airing Schedule** (`/schedule`) | Web → BFF (`airingSchedule(fromUtc, toUtc)`) → `PostgresService.ListAiringSchedule` | Pure read (UTC window; client groups local weekday) |
 | **Milestone 1 (MVP — Anime First)** | **Anime Detail Page** (`/anime/:id`) | Web → BFF → L1 `moka` cache → miss → `PostgresService.GetAnimeDetail` (+ `AnimeCardLoader` for relation/partial-source cards; studios, cast, and episode rows shown inline; standalone Episode/Character/Company pages follow once their pipelines & AI text are ready) | **Pure side-effect-free read.** Refresh-on-open triggers from a separate uncached post-load browser call → `UpdateService.RequestRefresh`. *Known launch limits:* finished works' inline casts refresh only via character discovery passes until standalone character pages ship, and inline episode rows show number/title/air date only (no AI synopses yet). |
@@ -175,7 +171,7 @@ flowchart LR
 | **Milestone 2** | **Similar Anime** (Overall / Content / Visual) | Web → BFF (`similarAnime`) → `VectorService.Search(similar_to_entity_id)` → `PostgresService.ListAnimeByIds` | Pure read |
 | **Milestone 2** | **Knowledge Graph Explorer & Connection Paths** | Web → BFF (`connections`, `connectionPath`) → `PostgresService.FindNeighbors`/`FindReachable`/`FindPath` (default walk: work→work relation types `SEQUEL`/`PREQUEL`/`SIDE_STORY`/`PARENT_STORY`/`SUMMARY`/`FULL_STORY`/`SAME_FRANCHISE`/`SAME_SETTING`/`ALTERNATIVE_VERSION`/`ALTERNATIVE_SETTING`/`SPIN_OFF`/`CROSSOVER`/`CHARACTER`/`ADAPTATION`/`OTHER` + `STUDIO`; `PRODUCER`, `LICENSOR`, `FEATURES`/`APPEARS_IN`, `ADAPTED_FROM`/`WAS_ADAPTED_TO` opt-in on request; surfaces provider-agreement counts) → `DataLoader` batch hydration | Pure read |
 | **Milestone 2** | **Structural Compare** (2 anime) | Web → BFF (`compareAnime(firstId, secondId)`) → `PostgresService.CompareEntities` + `ListAnimeByIds` | Pure read |
-| **Milestone 2** | **Discovery Dashboard** (`/`) | Web → BFF fans out independent section resolvers (`RecentlyAdded`, `HiddenGems`, `ExploreStudio`, `ConnectedFranchises`) | Pure read (partial-response resilient) |
+| **Milestone 2** | **Discovery Dashboard** (`/`) | Web → BFF fans out independent section resolvers (`CurrentlyAiring`, `TopRated`, `NewestReleases` with `aired_from <= now()`, `HiddenGems`, optional `Upcoming` with `aired_from > now()`) | Pure read (partial-response resilient) |
 | **Milestone 3** | **Unified Natural-Language AI Search** (`aiSearch`) | Web → BFF → `AgentService.Discover` (owns 100% of intent parsing; returns ranked mixed Anime/Character/Episode IDs) → parallel `DataLoader`s (`ListAnimeByIds`/`ListCharactersByIds`/`ListEpisodesByIds`); chip tweaks re-run deterministic `search` directly | Pure read |
 | **Milestone 3** | **Character Semantic Search** | Web → BFF (`searchCharacters`, `similarCharacters`) → `VectorService` → `PostgresService.ListCharactersByIds` | Pure read |
 | **Milestone 4** | **Multi-Dim Weight & Direction Sliders** | Single `similarAnime(animeId, modality, weights?, directions?, first)` → `VectorService` (Weighted RRF + direction vector/boost math over full index) → `ListAnimeByIds` *(client debounces ~150ms on drag — zero duplicated JS scoring math)* | Pure read |
@@ -198,7 +194,7 @@ To prevent domain logic, ranking algorithms, or persistence rules from leaking i
 | **TLS termination, HTTP/2–3, WAF, DDoS, IP throttling, edge bot scoring headers, static/image CDN** | **Infra Edge** (Reverse Proxy / Ingress / CDN) | `crates/backend` never terminates public TLS or serves static media |
 | **GraphQL schema, query depth/complexity caps, input bounds, request-scoped `DataLoader` batching, view-model shaping (ACL), partial-failure isolation** | **`crates/backend` (BFF)** | Downstream services never format UI-specific GraphQL view shapes |
 | **Cross-service read fan-out & hydration** (Vector IDs → Postgres cards; Graph node IDs → typed entities; Phase 5 `UsersService` library overlay) | **`crates/backend` (BFF)** | `PostgresService` never calls other services; `VectorService` never hydrates full catalogue pages |
-| **Entity & facet read caching (Redis) + NATS `ANIME_EVENTS` cache invalidation** | **`crates/backend` (BFF)** | `PostgresService` owns DB + outbox publishing, never BFF response caches |
+| **Entity & facet read caching (in-process L1 `moka`, `<= 60 s` TTL; optional Growth L2 Valkey behind `CacheStore` trait) + `imgproxy` HMAC preset URL signing** | **`crates/backend` (BFF)** | `PostgresService` owns DB + outbox publishing + pure `MirroredImageRef` metadata, never BFF response caches or CDN signing keys |
 | **Refresh-on-open trigger gating** (browser post-load call, per-visitor `1 / 5 min` IP cap, `next_refresh_at <= now` due check, stale-on-error skip, fire-and-forget call to `UpdateService.RequestRefresh`) | **`crates/backend` (BFF)** | `crates/backend` **never** connects to Temporal (`:7233`) or imports `temporalio-client` (`R-16`); detail reads have zero side effects |
 | **Canonical catalogue persistence, SQL filtering/sorting/cursor pagination, `*_visible` visibility filtering, redirect resolution (`merged_into_anime_id`), Knowledge Graph SQL walks (`graph_edge`)** | **`PostgresService`** | `crates/backend` never connects to PostgreSQL or sorts/filters unpaginated tables in memory |
 | **Embeddings (BGE-M3, OpenCLIP), vector/sparse search, RRF/Weighted RRF fusion, Qdrant payload filters, similarity-by-ID** | **`VectorService`** | `crates/backend` never queries Qdrant, runs ML models, or computes vector re-ranking |
@@ -211,22 +207,24 @@ To prevent domain logic, ranking algorithms, or persistence rules from leaking i
 
 Because opening a detail page may trigger an asynchronous background write workflow, refresh-on-open is strictly isolated behind **`UpdateService.RequestRefresh(entity_type, entity_id)`** (internal gRPC on `:8006`, allow-listed strictly to `crates/backend`) so **`crates/backend` has zero Temporal client and zero network path to Temporal `:7233`**:
 
-1. **Zero side effects on detail reads (post-load browser call):** `GetAnimeDetail` reads are 100% pure. Refresh-on-open is triggered by a small uncached browser call sent *after* the page loads (`Cache-Control: no-store`, carrying `CF-Connecting-IP`; exact REST route vs. GraphQL mutation, CSRF, and bot rules finalized in Topic 6 / `R-22`).
-2. **BFF pre-gates (before calling `UpdateService.RequestRefresh`):**
-   - **Per-visitor cap:** Max **`1` refresh trigger per visitor IP per `5 minutes`** (`CF-Connecting-IP`, per-replica in-memory GCRA) + bot filtering.
-   - **Due check (`next_refresh_at <= now`):** Checked against the cached `GetAnimeDetail` entry (`next_refresh_at` + `version` stored in `moka`) so fresh pages emit **zero** gRPC calls to `UpdateService`.
-   - **Stale-on-error skip:** **Never** trigger a refresh while serving stale-on-error (PostgreSQL is unreachable, so the refresh would fail anyway).
+1. **Zero side effects on detail reads + stateless signed `refreshHintToken` (`F-06`):** `GetAnimeDetail`, `GetEpisode`, and `GetCharacter` reads are 100% pure. When resolving `Anime`, `Episode`, or `Character`, a field resolver checks the entity's cached `next_refresh_at` and stale-on-error flag **per request** (never storing tokens inside `moka` entries!):
+   - **If fresh (`next_refresh_at > now`) or served via stale-on-error:** `refreshHintToken` is `null`, so the browser sends **zero** refresh-hint requests (eliminating >95% of CORS preflights and HTTP chatter).
+   - **If due (`next_refresh_at <= now`) and not stale-on-error:** emits a short-lived signed token `v1:<ENTITY_TYPE>:<uuid>:<exp_unix>` + `.` + `HMAC-SHA256(BACKEND_REFRESH_HINT_SECRET, payload)` (`60 s` TTL; `SOPS + age` secret with comma-separated `new,old` rotation).
+2. **BFF pre-gates on `POST /api/v1/refresh-hint` (before calling `UpdateService.RequestRefresh`):**
+   - **Stateless HMAC + expiry verification (`< 5 µs` in RAM):** Accepts `{ "token": "..." }` (`Cache-Control: no-store`, `Content-Type: application/json`, `X-Echora-Client`, CORS allowlist `https://echora.app`). Any replica (Pod A or Pod B) verifies signature and `60 s` expiry without touching `moka` or `PostgresService`, rejecting arbitrary-UUID probing immediately.
+   - **Per-visitor cap:** Max **`1` refresh trigger per visitor IP per `5 minutes`** (`CF-Connecting-IP`, per-replica in-memory GCRA) to bound replay within the 60-second token window.
    - **Non-blocking & fail-open:** Fire-and-forget inside a bounded `Semaphore(32)` with a `500 ms` timeout; errors increment `echora_backend_refresh_triggers_total` and never affect reads.
-3. **Centralized admission & Temporal dispatch in `UpdateService` (`R-05` Option A start):**
+3. **Centralized admission & Temporal dispatch in `UpdateService` (`R-05` Option A start, `F-06`):**
    - **Global cap (`UPDATE_MAX_USER_REFRESHES_PER_MINUTE = 3`, env-configurable):** Kept strictly below the slowest shared provider queues (`MAL_QUEUE_RPS_LIMIT = 0.08` and `ANISEARCH_QUEUE_RPS_LIMIT = 0.08` = `4.8` pages/min), leaving ~37% headroom for Priority 2 episode tracking and Priority 3 sweeps. Runs on **1 `update_service` pod** at launch.
    - **Per-entity coalescing (`UPDATE_USER_REFRESH_DEDUPE_SECS = 900` = `15 min`):** Bounded in-memory dedupe map in `UpdateService` so re-opening an already queued page never re-spends the `3/min` cap; Temporal's `USE_EXISTING` + `RefreshAnimeWorkflow::user_opened` signal-with-start (`ECHO-119`) remains the durable idempotency backstop across restarts.
+   - **Clean `:8006` shutdown separation during Worker Versioning rollouts (`F-06`):** On `SIGTERM`, `update_service` immediately flips its `:8006` readiness probe to `503` (removing the draining pod from K8s endpoints so only the new pod serves `RequestRefresh`) and closes the `:8006` gRPC listener after `preStop.sleep: 10s`, while the Temporal worker loop keeps draining in-flight pinned refreshes up to `WORKER_GRACEFUL_SHUTDOWN_SECONDS`.
    - **Temporal security (`R-16`, refined in Topic 9):** Kubernetes `NetworkPolicy` (enforced via Calico on OVHcloud MKS Free) allow-lists Temporal `:7233` strictly to `update-service`, `agent-service` workers, and optional private `temporal-ui`. Temporal enforces **frontend & internode mTLS (`requireClientAuth: true` + `clientCaFiles`)** trusting a **dedicated `cert-manager` CA (`echora-temporal-ca`)** separate from `echora-internal-ca` (certificates issued strictly to `update-service`, `agent-service`, and private `temporal-ui`, so `crates/backend`'s `echora-internal-ca` cert can never authenticate to Temporal `:7233`), alongside `USE_INTERNAL_FRONTEND=true`. Namespace JWT roles (`ClaimMapper`) are deferred until a token issuer or second trust boundary exists.
    - **Measured escalation & multi-pod gate:**
      - **Before adding a 2nd `update_service` pod:** Run a dev Temporal (1.32.3, `matching.enableFairness=true`) spike validating `--fairness-key-rps-limit-default` + per-key weights on `provider-mal` and `provider-anisearch` (cross-worker enforcement + backlog weight behavior). Once verified, Temporal enforces the slow-queue cap server-side and the in-memory cap becomes a crawler guard only.
      - **Episode-tracking escalation:** Monitor `provider-mal` / `provider-anisearch` `schedule_to_start_latency` and refused refreshes. Episode tracking stays Priority 2 at launch; move to Option B (Priority 1 + separate Temporal Fairness Key) if episode alerts arrive late, or Option D (queue-depth admission inside `UpdateService`) if legitimate visitors are refused while queues are idle.
 4. **Budgeted-provider boundary (`AniDB`, `ECHO-119`):**
    - `UpdateService.RequestRefresh` sends `RefreshAnimeWorkflow::user_opened` (`RefreshTrigger::User`, Priority 1, signal-with-start), and `RefreshAnimeWorkflow` calls `request_budgeted_pages` to bump due AniDB pages.
-   - **Documented limit:** Because `next_refresh_at` excludes budgeted pages, a work refreshed recently by the sweep whose AniDB page is overdue waits up to **7 days** until the work is next due (`Decision 1.3` Option A). *(Cross-doc follow-up: `update_service.md` cites AniDB's cycle as 110 days on line 146 vs. 82 days on line 267.)*
+   - **Documented limit:** Because `next_refresh_at` excludes budgeted pages, a work refreshed recently by the sweep whose AniDB page is overdue waits up to **7 days** until the work is next due (`Decision 1.3` Option A).
 
 ### 1.4 Downstream Contract Gap Register (Caught Top-Down)
 
@@ -243,7 +241,7 @@ These gaps belong to **downstream services** (not Backend business logic), recor
 | **GAP-7** | `PostgresService` | Knowledge Graph RPCs (`FindNeighbors`, `FindReachable`, `FindPath`, `CompareEntities`) returning provenance/claim counts | Milestone 2 | Specified in `Database Schema.md` (`P-ECHO-22`), not yet in `postgres_service.proto` |
 | **GAP-8** | `AgentService` & `crates/echora_protos` | Unified `Discover` RPC (handles intent parsing + mixed Anime/Character/Episode retrieval) + `agent_service.proto` in `crates/echora_protos`; AI-written synopsis/fields | Milestone 3–4 | Intent parsing lives strictly in `AgentService`; returns ranked mixed `(entity_type, id)` hits that BFF hydrates in parallel via `DataLoader`s; degrades cleanly when `synopsis` is `None` |
 | **GAP-9** | `UsersService` *(+ `AgentService` Jev / Temporal)* | Native accounts, multi-provider OAuth linking (MAL PKCE, AniList, etc.), unlinked XML/JSON list import & dry-run diff (canonical mapping via `PostgresService.FindEntitiesByPages`), watchlist CRUD + `BulkUpsertEntries`, `ListUserAnimeEntries`, negative feedback, and pre-computed multi-interest + TypeSafe Jev personalized recommendation shelves | Milestone 5 | Isolated behind `UserLibraryPort` + capability toggle; BFF never stores tokens, parses XML, or runs recommendation scoring |
-| **GAP-11** | `UpdateService`, `PostgresService`, `Enrichment`, `VectorService` | **Image Mirroring Pipeline & Pre-Launch Anime Backfill (`R-13`, `Q-06`):** Add `provider` + `position` to `AnimeImages` (`anime.proto`) and `anime_image` (replace alphabetical sort in `anime_proto_mapper.py` with `(provider_order, position)` aligned via `check_postgres_schema.py`); add `mirrored_image` + `mirrored_image_status` lookup table + `RecordMirroredImage` RPC (bumping referring works' versions & emitting `anime.updated`); add `mirror_entity_images` Temporal activity in `crates/update_service` on dedicated `image-fetch` queue(s); switch `VectorService` from `ImageDownloader` provider fetches to read-only `echora-media` S3 reads (follow-up: redefine `image_embed_hash` over mirrored keys in `event_driven_architecture.md`); complete pre-launch anime cover/poster/banner backfill (`~80k–120k` masters, zero placeholders at launch) | Milestone 1 (anime first; episodes/characters follow same pipeline post-M1) | Permanent key format `masters/<sha256[0..2]>/<sha256>.<ext>` (extension from magic bytes); masters never deleted at launch |
+| **GAP-11** | `UpdateService`, `PostgresService`, `Enrichment`, `VectorService` | **Image Mirroring Pipeline & Pre-Launch Anime Backfill (`R-13`, `Q-06`, Pass 2 `F-01`/`F-07`):** Leave `anime.proto`, `merge.proto`, and `postgres_service.proto` **untouched** for image candidates — remove the 3 alphabetical `sorted(anime.images.*)` lines in `libs/enrichment/src/enrichment/pipeline/anime_proto_mapper.py:635–637` (`merge_images(ranked)` in `link_rules.py:96–115` already produces deterministic provider-priority + page order); add **only** `position smallint NOT NULL` (no `provider` column) to `anime_image` (PK remains `(anime_id, image_type, source)`, `position` updates in place on reorder, reads use `ORDER BY image_type, position`); add `mirrored_image` + `mirrored_image_status` lookup table + `RecordMirroredImage` RPC (returning pure `MirroredImageRef { sha256, ext, width, height }` on read RPCs and bumping referring works' versions + emitting `anime.updated`); add `mirror_entity_images` Temporal activity in `crates/update_service` on dedicated `image-fetch` queue(s) selecting the first `1–2` non-failed URLs by `position` paced by URL hostname; switch `VectorService` from `ImageDownloader` provider fetches to read-only `echora-media` S3 reads (follow-up: redefine `image_embed_hash` over mirrored keys in `event_driven_architecture.md`); complete pre-launch anime cover/poster/banner backfill (`~80k–120k` masters, zero placeholders at launch) | Milestone 1 (anime first; episodes/characters follow same pipeline post-M1) | Permanent key format `masters/<sha256[0..2]>/<sha256>.<ext>` (extension from magic bytes); masters never deleted at launch |
 
 ### 1.5 Isolating `crates/backend` from Unfinished Microservices
 
@@ -253,11 +251,11 @@ To let `crates/backend` build, test, and ship Phase 1 independently while downst
 2. **Contract-First Protos + In-Memory Fakes:** Once Phase 1 RPCs are added to `protos/postgres_service/v1/postgres_service.proto`, `crates/echora_protos` generates compile-checked Rust types immediately. Backend can implement and test its entire GraphQL schema, `DataLoader` batching, redirect handling, and caching against synthetic in-memory fakes before `postgres_service` finishes every SQL query.
 3. **Explicit Capability Flags (Temporary Rollout Gates):** Runtime config toggles (`ENABLE_REFRESH_ON_OPEN`, `ENABLE_GRAPH_QUERIES`, `ENABLE_AI_SEARCH`, `ENABLE_USER_LIBRARY`) allow cleanly disabling unbuilt downstream features without crashing startup, returning a well-defined `FEATURE_UNAVAILABLE` error or omitting optional sections. Per Echora's Zero Legacy policy, each toggle is deleted once its downstream service ships permanently.
 4. **GraphQL Partial-Response Nullability (`R-02`):** Every GraphQL field resolved by its own remote RPC call (including root query fields and separately fetched tabs/loaders like `Anime.episodes`, `Anime.characters`, `ResolvedAnimeRelation.anime`, `PartialSource.sharedWithAnime`, `similarAnime`, `connections`, `viewerEntry`) is **nullable** so any single downstream failure degrades only that section without null-bubbling the parent or sibling homepage shelves. Only fields arriving atomically inside the parent payload (or list items returned together from one batch call, such as `[AnimeCard!]`) stay non-null.
-5. **Non-Critical Dependency Fail-Open:** Redis cache errors fall back to `PostgresService` (with metrics/circuit breaker); Temporal refresh errors never fail a read; NATS disconnects fall back to short Redis TTL expiry until NATS reconnects.
+5. **Non-Critical Dependency Fail-Open:** `UpdateService.RequestRefresh` errors never delay or fail a read; when optional Growth L2 Valkey is later plugged behind `CacheStore`, cache errors fail open directly to `PostgresService` (with metrics/circuit breaker).
 
 ### 1.6 Phase 1 Trade-Off Analysis & Decisions (`[Decided]`)
 
-> **Timezone & Airing Schedule Note (Baseline):** Per `docs/timezone_analysis.md`, all stored air times are normalized to **UTC** (after converting JST from MAL/Kitsu). `PostgresService.ListAiringSchedule(from_utc, to_utc)` operates on UTC windows so Backend can cache the active 7-day schedule under a single shared Redis key rather than fragmenting cache keys across ~400 IANA timezones; the responsive web UI groups timestamps into the visitor's local weekday.
+> **Timezone & Airing Schedule Note (Baseline):** Per `docs/timezone_analysis.md`, all stored air times are normalized to **UTC** (after converting JST from MAL/Kitsu). `PostgresService.ListAiringSchedule(from_utc, to_utc)` operates on UTC windows so Backend can cache the active 7-day schedule under a single L1 `moka` cache key (and later L2 Valkey key) rather than fragmenting cache keys across ~400 IANA timezones; the responsive web UI groups timestamps into the visitor's local weekday.
 
 #### `Decision 1.1` — Header Autocomplete & Dynamic Filter Facets (`GAP-4`) — `[Decided]`
 
@@ -275,7 +273,7 @@ To let `crates/backend` build, test, and ship Phase 1 independently while downst
 
 ##### Sub-Decision 1.1A — Instant Typeahead / Autocomplete Engine (`[Decided]` → Option 1)
 
-> **Decision (`[Decided]`):** Adopt **Option 1** — new PostgreSQL unified `anime_search_name` projection table (cross-doc follow-up: design and document this projection beside `graph_edge` in `Database Schema.md`, maintained transactionally on save, delete, and first merge) indexed with `lower(...) text_pattern_ops` B-tree + `gin_trgm_ops` GIN (plus `company.name` autocomplete) behind `PostgresService`, paired with a BFF hot-prefix cache in `crates/backend`. Rejected Options 2–4 (dedicated search engine adds a 5th datastore for ~40k rows; BGE-M3 wastes ML compute on partial keystrokes; deferring degrades day-one UX). Exact DTOs and GraphQL/gRPC contracts will be specified in Phases 4 and 5.
+> **Decision (`[Decided]`):** Adopt **Option 1** — new PostgreSQL unified `anime_search_name` projection table (cross-doc follow-up: design and document this projection beside `graph_edge` in `Database Schema.md`, maintained transactionally on save, delete, and first merge) with `is_nsfw boolean NOT NULL` stored directly on the table (partial indexes `WHERE NOT is_nsfw` for the 95%+ safe-mode default), indexed with `lower(name) text_pattern_ops` B-tree (for 1–2 char prefixes) + `gin_trgm_ops` GIN **`WITH (fastupdate = off)`** (for 3+ char infix/typos without pending-list flush spikes; plus `company.name` autocomplete) under a verified UTF-8/ICU locale (`SHOW lc_ctype` checked at OVHcloud provisioning; `#[sqlx::test]` covering `"進撃"`, `"フリーレン"`, `"86"`, `"aot"`), paired with a BFF hot-prefix cache in `crates/backend`. *Documented limit (`F-09`):* 2-character CJK queries match title starts only (`similarity('進撃の巨人','進撃') = 0.29 < 0.30` on dev PG 19; `pg_bigm` availability on OVHcloud Managed PostgreSQL is unverified). Rejected Options 2–4 (dedicated search engine adds a 5th datastore for ~40k rows; BGE-M3 wastes ML compute on partial keystrokes; deferring degrades day-one UX). Exact DTOs and GraphQL/gRPC contracts will be specified in Phases 4 and 5.
 
 | Option | Algorithmic & Infra Cost | System-Wide Trade-Offs & Ripple Effects |
 |---|---|---|
@@ -288,7 +286,9 @@ To let `crates/backend` build, test, and ship Phase 1 independently while downst
 
 > **Decision (`[Decided]`):** Adopt **Option A** — Global `PostgresService.ListFilterFacets` for dynamic open tables (`genre`, `tag`, `theme` + description, `demographic`, `content_warning`, approved `atmosphere`/`mood`, plus `min_year`/`max_year`), scoped to `anime_visible` with global visible-work counts. Fixed canonical enums (`anime_type`, `anime_status`, `anime_rating`, `anime_season`, `source_material_type`) come directly from GraphQL/TypeScript codegen. Rejected Option B (per-click cross-filtered counts) and Option C (hardcoded frontend lists). Exact caching layers, TTLs, and invalidation mechanics will be finalized in Phases 2–3.
 
-Fixed enums (`anime_type`, `anime_status`, `anime_rating`, `anime_season`, `source_material_type`) are **already compiled into GraphQL enums** via `anime.py` → `anime.proto` → TypeScript codegen—no facet RPC is needed for them. Open data-driven tables (`genre`, `tag`, `theme` + description, `demographic`, `content_warning`, and later approved `atmosphere`/`mood` feel terms + `min_year`/`max_year`) cannot be static enums. All 7 junction tables already have covering indexes (`anime_genre_genre_idx`, `anime_tag_tag_idx`, `anime_theme_theme_idx`, `anime_demographic_demographic_idx`, `anime_content_warning_content_warning_idx`, `anime_atmosphere_atmosphere_idx`, `anime_mood_mood_idx`) in migration `0004`.
+> `genre`, `tag`, `demographic` and `content_warning` hold one row per word: the key every spelling shares, the word's one label and the rank of the spelling it came from. Works link to the key. So a facet groups by key and shows the label, a filter sends keys, and the same word never appears as two facets (`Aliens`/`alien`) (~~ECHO-191~~).
+
+Fixed enums (`anime_type`, `anime_status`, `anime_rating`, `anime_season`, `source_material_type`) are **already compiled into GraphQL enums** via `anime.py` → `anime.proto` → TypeScript codegen—no facet RPC is needed for them. Open data-driven tables (`genre`, `tag`, `theme` + description, `demographic`, `content_warning`, and later approved `atmosphere`/`mood` feel terms + `min_year`/`max_year`) cannot be static enums. All 7 junction tables already have covering indexes (`anime_genre_genre_key_idx`, `anime_tag_tag_key_idx`, `anime_theme_theme_idx`, `anime_demographic_demographic_key_idx`, `anime_content_warning_content_warning_key_idx`, `anime_atmosphere_atmosphere_idx`, `anime_mood_mood_idx`) in migration `0004`.
 
 | Option | Freshness & Load | System-Wide Trade-Offs & Ripple Effects |
 |---|---|---|
@@ -328,7 +328,7 @@ Fixed enums (`anime_type`, `anime_status`, `anime_rating`, `anime_season`, `sour
 #### `Decision 1.4` — Search vs. Browse Filter Inputs & Qdrant Parity (`GAP-5`) — `[Decided]`
 
 *Verified against:*
-- **Live code (`libs/common/src/common/config/qdrant_config.py` lines 316–361):** Actually indexes `type`, `status`, `rating`, `source_material`, **`is_nsfw`** *(note: `docs/qdrant_payload_filters.md` stalely says `nsfw`)*, `genres`, `tags`, `demographics`, `content_warnings`, `year`, `season`, **`duration_seconds`** *(doc stalely says `duration`)*, `sources`, `score.mean`, `score.weighted`, and per-provider `statistics.*`.
+- **Live code (`libs/common/src/common/config/qdrant_config.py` lines 316–361):** Actually indexes `type`, `status`, `rating`, `source_material`, **`is_nsfw`** *(note: `docs/qdrant_payload_filters.md` stalely says `nsfw`)*, `genres[].key`, `tags[].key`, `demographics[].key`, `content_warnings[].key` *(the key every spelling of a word shares, ECHO-191)*, `year`, `season`, **`duration_seconds`** *(doc stalely says `duration`)*, `sources`, `score.mean`, `score.weighted`, and per-provider `statistics.*`.
 - **PostgreSQL-only today (not yet indexed in Qdrant):** `company_ids` (studios/producers), `themes`, `atmosphere`, `mood`, `episode_count`, `streaming_platforms`, `country_of_origin`.
 - **External best practices:** Apollo & The Guild GraphQL schema design guidelines (operation-specific filter input types composing shared scalar/range operator inputs).
 
@@ -371,8 +371,8 @@ Our goal is **hardware-agnostic efficiency** so optimizations carry over to any 
 | Flow Class | Entities Covered | Target P50 | Target P99 (SLO) | BFF Overhead Budget | Primary Bottleneck / Guard |
 |---|---|---|---|---|---|
 | **Typeahead / Autocomplete** | `suggestAnimeTitles`, `searchCompanies` *(M1)*; `suggestCharacters` *(M3)* | `< 10 ms` (`< 2 ms` cache hit) | `< 50 ms` | `< 3 ms` | Postgres single-index prefix/trigram lookup + BFF hot-prefix cache |
-| **Filter Facets** | `animeFilterFacets` *(M1)* | `< 2 ms` (cache hit) | `< 30 ms` | `< 2 ms` | Single global Redis cache entry + single-flight miss coalescing |
-| **Detail Page Read (Cached)** | `anime`, `episode`, `character`, `company` *(M1)* | `< 5 ms` | `< 30 ms` | `< 3 ms` | Redis entity cache (evicted in `< 1 s` by NATS `ANIME_EVENTS`) |
+| **Filter Facets** | `animeFilterFacets` *(M1)* | `< 2 ms` (cache hit) | `< 30 ms` | `< 2 ms` | Single L1 `moka` cache entry (`15 min` TTL) + per-key single-flight refresh guard |
+| **Detail Page Read (Cached)** | `anime`, `episode`, `character`, `company` *(M1)* | `< 5 ms` | `< 30 ms` | `< 3 ms` | In-process L1 `moka` entity cache (`<= 60 s` fresh TTL + `1 h` bounded stale-on-error) |
 | **Detail Page Read (Uncached) & Browse** | `anime`, `episode`, `character`, `company`, `browseAnime`, `airingSchedule` *(M1)* | `< 25 ms` | `< 150 ms` | `< 10 ms` | `PostgresService` indexed read + `DataLoader` batching |
 | **Traditional Hybrid Text Search** | `search` anime *(M1)*; `searchCharacters` / `similarCharacters` *(M3)*; `searchEpisodes` *(M4)* | `< 80 ms` | `< 500 ms` *(matches `observability.md`)* | `< 10 ms` | `VectorService` BGE-M3 + Qdrant + batch Postgres hydration |
 | **Visual / Image Search** | `search(image)` *(M1)* | `< 200 ms` | `< 1,000 ms` | `< 15 ms` | Multipart validation + OpenCLIP ViT-L-14 + `ListAnimeByIds` |
@@ -395,7 +395,8 @@ Our goal is **hardware-agnostic efficiency** so optimizations carry over to any 
 | **Max query complexity (`R-15`)** | `100 – 500` | **`500`** (`limit_complexity(500)`) with **remote-call / list-level weights** (never naive scalar multiplication that rejects a 20-card browse page) + **CI validation of every document in `persisted-documents.json`** | Acts as a CI guardrail & defense-in-depth behind production Trusted Documents allowlisting (`R-11`) |
 | **Max directives per node** | `<= 5 – 10` | **`5`** (`limit_directives(5)`) | Blocks Directive Overload parser/validator DoS |
 | **GraphQL query batching** | Disabled or capped | **Disabled** (1 operation per HTTP request) | Prevents batch brute-force/rate-limit bypass; UI fetches multiple dashboard sections via fields in one complexity-budgeted query |
-| **Cursor pagination & batch caps** | `<= 50 – 100` | **`first <= 50`** (Relay cursor pagination `first`/`after`), `connections limit <= 50`, `connectionPath maxPaths <= 10`, `compareAnime` `2` works, `bulkUpsertWatchlistEntries <= 100` | Bounds `DataLoader` batch sizes, memory per request, and response size, matching `Database Schema.md` hard caps |
+| **Cursor pagination & batch caps** | `<= 50 – 100` | **`first <= 50`** (Relay cursor pagination `first`/`after`), `connections limit <= 50`, `connectionPath maxPaths <= 10`, `compareAnime` `2` works, `bulkUpsertWatchlistEntries <= 100` | Bounds `DataLoader` batch sizes (`max_batch_size(100)`), memory per request, and response size, matching `Database Schema.md` hard caps |
+| **Runtime variable & string caps (`F-11`)** | Bounded per argument | **`query <= 256` chars** (`search`, `searchCharacters`, `searchEpisodes`, `suggestAnimeTitles`, `searchCompanies`); **`<= 500` chars** (`aiSearch`); **`<= 25` items per filter array** & **`<= 50` total active filter terms**; `Anime.images(limitPerCategory)` clamped **`0..=10`** (`BAD_USER_INPUT` on violation) | Trusted Documents lock the AST, not runtime variables — caps stop giant tokenization/trigram strings and 500-join filter queries |
 | **Catalogue Freshness & Stale-on-Error TTL (`Q-07`, `R-07`)** | Bounded TTL + stale-on-error | **`<= 60 s` end-to-end fresh TTL** for detail pages, cards, and `airingSchedule` (Cloudflare zone set to *"Respect Existing Headers"*; `30 s` BFF + `s-maxage=30` + `max-age=0` if edge caching is enabled, or `60 s` BFF if edge caching is off); `1 h` hard stale-on-error ceiling only when `PostgresService` fails. *Author-confirmed exceptions:* `animeFilterFacets` (`15 min`), `Company.animeCount` (`5 min`), permanent merge redirects (`24 h`). **Zero NATS consumer in `crates/backend` for Milestone 1** | Removes an entire consumer/reconnect subsystem from M1 while meeting `<= 60 s` public freshness; M5 user data stays uncached & RYOW |
 
 ### 2.2 Availability & Graceful Degradation Matrix
@@ -404,9 +405,9 @@ Our goal is **hardware-agnostic efficiency** so optimizations carry over to any 
 
 | Downstream Dependency | When Degraded / Unavailable | Required `crates/backend` Behavior | User-Visible Impact |
 |---|---|---|---|
-| **Redis (Cache & Dedupe Locks)** | Timeout / connection error | **Fail-open:** bypass cache directly to `PostgresService` (with circuit breaker / single-flight so DB isn't hammered); skip refresh-on-open dedupe (fall back to local in-memory per-replica dedupe + stricter local cap) | Slightly higher latency; **zero** page failures |
+| **Valkey L2 Cache *(Growth-only behind `CacheStore`)*** | Timeout / connection error | Not a `crates/backend` dependency in Milestone 1 (`moka`-only); once enabled at Growth (`> 4` replicas or PG CPU trigger), **fail-open** directly to `PostgresService` behind a circuit breaker & single-flight guard | Slightly higher latency; **zero** page failures |
 | **NATS JetStream (`ANIME_EVENTS`)** | Disconnected / lag | Not a `crates/backend` dependency in Milestone 1 (only `PostgresService` → `VectorService` sync uses NATS) | Zero impact on `crates/backend` reads |
-| **Temporal (`:7233`)** | Timeout / unavailable | **Fail-open:** log structured event + increment `backend_refresh_trigger_errors_total`; **never** delay or fail the read response | Stored entity renders normally; on-demand refresh resumes once Temporal recovers |
+| **`UpdateService.RequestRefresh` (`:8006`)** | Timeout / unavailable | **Fail-open:** log structured event + increment `echora_backend_refresh_triggers_total`; **never** delay or fail page reads | Stored entity renders normally; on-demand refresh resumes once `update_service` / Temporal recovers |
 | **`VectorService` (`:8001`)** | Timeout / `UNAVAILABLE` | **Partial degradation:** `/anime` Browse, Detail pages, Schedule, Autocomplete, and Graph Explorer keep working 100%; nullable `similarAnime` / dashboard similarity widgets return `null` + GraphQL error entry; `/search` returns typed `SERVICE_UNAVAILABLE` (with retry hint) | Catalogue & detail pages stay up; only vector search/similarity sections degrade |
 | **`AgentService` (`:8005`, Milestone 3)** | Timeout / `UNAVAILABLE` | **Partial degradation:** `aiSearch` returns typed `SERVICE_UNAVAILABLE`; UI can offer 1-click fallback to Traditional `search` | Deterministic search and catalogue remain 100% unaffected |
 | **`UsersService` (Milestone 5)** | Timeout / `UNAVAILABLE` | **Partial degradation:** public catalogue/search/detail pages keep rendering (nullable `userEntry` degrades cleanly); user watchlist mutations & `/library` return typed `SERVICE_UNAVAILABLE` | Site stays browsable anonymously; personal library actions temporarily unavailable |
@@ -419,12 +420,12 @@ Our goal is **hardware-agnostic efficiency** so optimizations carry over to any 
   - **GraphQL hardening:** `limit_depth`, `limit_complexity`, `disable_introspection()` in `production` (enabled in `development` for local DX/tooling), batch requests disabled, strict input bounds.
   - **CORS:** Explicit origin allowlist via `tower-http::cors::CorsLayer` (never wildcard `*` with credentials).
   - **Upload & SSRF defense:** Image search validates magic bytes, file size, and decoded dimensions; `crates/backend` **never** fetches user-supplied URLs (zero SSRF surface).
-  - **Internal service security:** Unauthenticated in local dev; before any shared deployment, **mTLS** to all gRPC services with `PostgresService`'s per-method caller ACL restricting `crates/backend` to **read-only RPCs**, plus a subscribe-only NATS account.
+  - **Internal service security:** Unauthenticated in local dev; before any shared deployment, **mTLS** to all gRPC services with `PostgresService`'s per-method caller ACL restricting `crates/backend` to **read-only RPCs** (zero Postgres, NATS, Redis, or Temporal credentials in M1 `crates/backend`).
 - **Milestone 5 Readiness (Authenticated Responsive Web App — Framework-Agnostic for SSR or SPA):**
   - **BFF Token Isolation (IETF OAuth 2.0 for Browser-Based Applications):** Browser JavaScript **never** sees OAuth access/refresh tokens (no `localStorage` tokens, protecting against XSS). `UsersService` owns MAL/AniList OAuth tokens; `crates/backend` sets an **`HttpOnly`, `Secure`, `SameSite=Lax`** session cookie (works for both SPA fetch and SSR initial page loads!).
   - **CSRF Defense-in-Depth (for GraphQL Mutations & Refresh Hint):** Require `Content-Type: application/json` + strict `Origin`/`Referer` verification (`https://echora.app` allowlist in `CorsLayer`) + custom non-simple request header **`X-Echora-Client`** (forces CORS preflight and cannot be forged by plain HTML forms; `X-Requested-With` removed).
   - **Per-Resolver Authorization:** Never rely solely on root-level auth; every user-scoped field/mutation enforces verified `UserContext` ownership to prevent IDOR.
-  - **Cache-Isolation Invariant:** Any GraphQL response touching authenticated user fields (`viewer`, `userEntry`) **must** set `Cache-Control: private, no-store` and `Vary: Cookie`, and **never** enter shared Redis catalogue cache keys.
+  - **Cache-Isolation Invariant:** Any GraphQL response touching authenticated user fields (`viewer`, `userEntry`) **must** set `Cache-Control: private, no-store` and `Vary: Cookie`, and **never** enter shared L1 `moka` (or future L2 Valkey) catalogue cache keys.
 
 ### 2.4 Observability Requirements (Aligned with `docs/observability.md`)
 
@@ -434,7 +435,7 @@ Our goal is **hardware-agnostic efficiency** so optimizations carry over to any 
   1. Incoming HTTP (`axum` middleware): extract `traceparent` via `opentelemetry-http::HeaderExtractor` and attach to root HTTP span.
   2. GraphQL execution: attach `async-graphql`'s **`tracing` extension** (bridges into workspace `tracing-opentelemetry = 0.33` without `opentelemetry` crate version skew; scalar field tracing disabled to prevent span explosion).
   3. Outgoing gRPC (`tonic` client interceptor): inject current span context into `tonic::metadata::MetadataMap` so `PostgresService`, `VectorService`, and `AgentService` nest cleanly under the BFF span.
-  4. Outgoing Temporal refresh start: propagate trace context header (per `docs/observability.md` Phase D).
+  4. Outgoing `UpdateService.RequestRefresh` gRPC call: propagate trace context header (which `update_service` forwards into Temporal per `docs/observability.md` Phase D).
 - **Metrics (extending `docs/observability.md` registry):**
   - `echora_backend_http_requests_total` / `echora_backend_http_duration_seconds` (with `TraceBasedExemplarFilter`)
   - `echora_backend_graphql_operations_total` & `echora_backend_graphql_errors_total` (labeled by `operation_name`, `error_code` — critical because GraphQL errors return HTTP `200`!)
@@ -462,8 +463,8 @@ Our goal is **hardware-agnostic efficiency** so optimizations carry over to any 
 
 | Option | Latency & Complexity | System-Wide Trade-Offs |
 |---|---|---|
-| **Option A *(Selected)*: 3-Tier Hybrid — (1) Infra Edge (coarse IP/WAF + bot score), (2) `tower_governor` in-memory GCRA in `crates/backend` for cheap reads/GraphQL routes, (3) Distributed Redis quotas ONLY for expensive/global budgets (refresh-on-open global cap + dedupe lock, visual image search, Milestone 3 `aiSearch`, Milestone 5 auth mutations)** | **~0 ms** overhead on normal reads (lock-free atomic GCRA); Redis only hit on expensive GPU/Temporal/auth paths where ~1 ms is negligible. | **Best balance of speed, resilience, and exactness.** Cheap catalogue reads stay blazing fast and survive a Redis outage; expensive GPU/Temporal/auth paths enforce strict global limits across all BFF replicas. If Redis briefly blips, Tier 3 falls back safely (stricter local `governor` cap for GPU routes; pause/tight local cap for background refresh-on-open while reads keep succeeding). Memory-bounded GCRA map prevents random-IP heap bloat. |
-| **Option B *(Benchmark Option)*: Distributed Redis rate limiting on every incoming HTTP/GraphQL request** | Adds **1–3 ms** Redis round-trip + Lua script execution to *every* request. | Globally exact even for cheap reads across autoscaled pods, but turns Redis into a hot-path dependency on every request and adds unnecessary latency when Infra Edge already handles coarse IP throttling. Can be benchmarked in k6 via clean rate-limiter middleware seam if ever needed. |
+| **Option A *(Selected)*: Tiered Hybrid (No Redis in M1 `crates/backend`) — (1) Infra Edge (coarse IP/WAF + AI Crawl Control), (2) `tower_governor` in-memory GCRA in `crates/backend` for GraphQL reads, visual search, and per-visitor refresh hints (`1 / 5 min`), (3) Centralized global refresh cap (`3/min` + `15 min` dedupe) inside `UpdateService`; distributed Valkey quotas added only when M5 `auth_valkey` or `> 4` BFF replicas warrant them** | **~0 ms** overhead on all reads (lock-free atomic GCRA); zero Redis dependency in Milestone 1. | **Best balance of speed, resilience, and Launch simplicity.** Cheap catalogue reads stay blazing fast with zero network hop; global refresh budgets are enforced centrally by `UpdateService` (`1` pod at Launch, graduating to Temporal Fairness Keys before adding a 2nd `update_service` pod). Memory-bounded GCRA map prevents random-IP heap bloat. |
+| **Option B *(Deferred to Growth / M5)*: Distributed Valkey rate limiting on every incoming HTTP/GraphQL request** | Adds **1–3 ms** Valkey round-trip + Lua script execution to *every* request. | Globally exact across many autoscaled pods, but unnecessary at 2 Launch replicas when Infra Edge handles coarse IP throttling and `UpdateService` caps global refreshes. |
 | **Option C *(Rejected)*: Infra Edge rate limiting only (zero rate limiting in `crates/backend`)** | Zero code in `crates/backend`. | Infra Edge only sees `POST /graphql`—cannot enforce operation-specific budgets (`aiSearch` vs. `browseAnime` vs. refresh-on-open) and leaves local/internal environments unprotected. |
 
 #### `Decision 2.3` — Security Posture & Milestone 5 Auth/CSRF Readiness — `[Decided]`
@@ -490,9 +491,9 @@ Our goal is **hardware-agnostic efficiency** so optimizations carry over to any 
 
 *Verification notes (Phase 3 research):*
 - Verified GraphQL.org & Apollo guidance on **GraphQL Multipart Request Spec** (`multipart/form-data` is a CORS "simple request" bypassing preflight and widening `/graphql`'s body cap & CSRF surface) vs. a **dedicated companion Axum multipart endpoint**.
-- Verified `async-graphql` v7 built-in **`ApolloPersistedQueries`** (`apollo_persisted_queries` feature) enabling **`GET /graphql`** + CDN caching for public anonymous reads, plus `@defer` / SSE streaming support if Milestone 3 `aiSearch` ever requires incremental delivery.
-- Verified **NATS JetStream Ephemeral Consumers** (`DeliverPolicy::New`, `InactiveThreshold = 60s`) vs. Core NATS pub/sub vs. shared durable pull consumers for multi-replica **L1 (`moka`) + L2 (Redis)** cache invalidation (including L1 full-flush safety on long reconnects and version guards).
-- Verified **Axum / `tower::ServiceBuilder`** onion layer execution order (`TraceLayer` → `CorsLayer` → Rate Limit → `TimeoutLayer` → route `DefaultBodyLimit` → `CompressionLayer` → Handler).
+- Verified `async-graphql` v7 built-in **`ApolloPersistedQueries`** (`apollo_persisted_queries` feature) repurposed with a read-only build-time `CacheStorage` + production raw-`query` rejection for **Trusted Documents (`R-11`)**, plus `@defer` / SSE streaming support if Milestone 3 `aiSearch` ever requires incremental delivery.
+- Verified in-process **`moka` byte-budgeted L1 caching** (`<= 60 s` time-based expiry + explicit per-key single-flight stale-refresh guard + `1 h` bounded stale-on-error) keeping Milestone 1 free of Redis and NATS consumers while retaining the `CacheStore` trait for Growth L2 Valkey.
+- Verified **Axum / `tower::ServiceBuilder`** onion layer execution order (`TraceLayer` → `CorsLayer` → Rate Limit → `TimeoutLayer` → route `DefaultBodyLimit` → Handler; origin compression omitted per `F-10` so Cloudflare Free serves Zstandard cleanly).
 
 ### 3.1 Frontend-Facing Protocol & Companion HTTP Routes
 
@@ -500,8 +501,9 @@ Our goal is **hardware-agnostic efficiency** so optimizations carry over to any 
   - `POST /graphql` (`Content-Type: application/json`, `128 KiB` body cap) — all queries (strictly **Trusted Documents** allowlist in production; raw queries allowed in `development`) and Milestone 5 mutations. **No `GET /graphql` or GraphQL CDN caching at Launch (`R-11`).**
 - **Minimal Companion HTTP Routes (kept strictly focused):**
   - `GET /health/live` — liveness probe (local process up, zero downstream checks).
-  - `GET /health/ready` — **local-only readiness probe (`R-01`)** (returns `200 OK` when started, config valid, and not draining; flips to `503` immediately on `SIGTERM`/`SIGINT` drain; **never** probes `PostgresService`, `VectorService`, or any remote dependency so stale-on-error stays live during DB outages; `startupProbe` is local-only too).
-  - `POST /api/v1/refresh-hint` *(`R-22`, Topic 5–6)* — fire-and-forget post-load browser beacon (`{ "entityType": "ANIME", "id": "<uuid>" }` → `204 No Content`, `Cache-Control: no-store`, `Content-Type: application/json` + `X-Echora-Client` forcing CORS preflight allow-listed strictly to `https://echora.app`, `1 / 5 min` per visitor IP on `CF-Connecting-IP`). Keeps Milestone 1 GraphQL strictly read-only.
+  - `GET /health/ready` — **local-only Kubernetes readiness probe (`R-01`)** (returns `200 OK` when started, config valid, and not draining; flips to `503` immediately on `SIGTERM`/`SIGINT` drain; **never** probes `PostgresService`, `VectorService`, or any remote dependency so stale-on-error stays live during DB outages; `startupProbe` is local-only too).
+  - `GET /health/upstream` *(`F-03`, internal Envoy active health check **only** — NOT on public `HTTPRoute`)* — returns `503` purely from local in-process state (zero probe RPCs!) when the pod's `PostgresService` circuit breaker is `Open` OR at least `5` `PostgresService` calls in the last `30 s` had `> 50%` transport/system failures; steers Envoy away from a single sick pod while Envoy's `50%` panic mode routes to all pods during a global outage so stale-on-error keeps serving.
+  - `POST /api/v1/refresh-hint` *(`R-22`, `F-06`)* — fire-and-forget post-load browser beacon (`{ "token": "<signed refreshHintToken>" }` → `204 No Content`, `Cache-Control: no-store`, `Content-Type: application/json` + `X-Echora-Client` forcing CORS preflight allow-listed strictly to `https://echora.app`, `1 / 5 min` per visitor IP on `CF-Connecting-IP`). Fired **only** when `Anime`/`Episode`/`Character.refreshHintToken` is non-null (~5% of views). Keeps Milestone 1 GraphQL strictly read-only.
   - `POST /api/v1/search/visual` *(`Decision 3.1A`, `[Decided]`)* — dedicated `multipart/form-data` endpoint for image-only and multimodal (text + image) search (`5 MiB` body cap, magic-byte + `4096×4096` header check, GPU quota) returning hydrated `AnimeCardConnection` JSON.
   - `POST /api/v1/library/import` & `/api/v1/auth/oauth/*` *(Milestone 5)* — unlinked MAL XML/JSON list import upload and external OAuth linking callbacks delegated to `UsersService`.
 
@@ -517,26 +519,25 @@ flowchart TD
     L3["3. Trusted-Proxy IP / Bot-Flag Extractor +<br/>Tier 2 tower_governor In-Memory GCRA"]
     L4["4. Global TimeoutLayer (safety ceiling, e.g. 15s)"]
     L5["5. Route DefaultBodyLimit<br/>(/graphql: 128 KiB | /api/v1/search/visual: 5 MiB)"]
-    L6["6. CompressionLayer (gzip / brotli responses)"]
-    H["7. Axum Handler<br/>Builds request-scoped GraphQLContext<br/>(UserContext, BotFlag, fresh DataLoaders)"]
-    GQL["8. async-graphql Execution<br/>(depth/complexity/directive checks → Resolvers → DataLoaders)"]
+    H["6. Axum Handler (uncompressed origin; Cloudflare handles Zstd/Brotli)<br/>Builds request-scoped GraphQLContext<br/>(UserContext, BotFlag, fresh DataLoaders)"]
+    GQL["7. async-graphql Execution<br/>(depth/complexity/directive checks → Resolvers → DataLoaders)"]
     Res["Outgoing HTTP Response + Cache-Control / Vary"]
 
-    Req --> L1 --> L2 --> L3 --> L4 --> L5 --> L6 --> H --> GQL --> Res
+    Req --> L1 --> L2 --> L3 --> L4 --> L5 --> H --> GQL --> Res
 ```
 
-**Critical State Invariant:** Global Axum `State` (`Arc<AppState>`) holds **only** thread-safe shared handles (compiled `Schema`, Tonic `Channel`s, `Temporal` client, Redis client, L1 `moka` cache, rate limiters, config). **Request-scoped `DataLoader`s and `UserContext` are created fresh per HTTP request** and injected into `async_graphql::Request::data(...)` so one user's batch cache or identity can never leak into another request.
+**Critical State Invariant:** Global Axum `State` (`Arc<AppState>`) holds **only** thread-safe shared handles (compiled `Schema`, Tonic `Channel`s for `PostgresService`/`VectorService`/`UpdateService` and later `AgentService`/`UsersService`, `CacheStore` backed by L1 `moka`, `imgproxy` HMAC signer, rate limiters, config — **zero Redis, NATS, or Temporal handles in Milestone 1**). **Request-scoped `DataLoader`s and `UserContext` are created fresh per HTTP request** and injected into `async_graphql::Request::data(...)` so one user's batch cache or identity can never leak into another request.
 
 ### 3.3 Cross-Service Fan-Out, `DataLoader` Hydration & Downstream Transports
 
 ```mermaid
 sequenceDiagram
-    participant Web as Web App
+    participant Web as Web App (SSR / Browser)
     participant BFF as crates/backend (GraphQL + DataLoader)
     participant VS as VectorService (gRPC :8001)
     participant PG as PostgresService (gRPC :8004)
-    participant Cache as L1 Moka / L2 Redis
-    participant TP as Temporal (:7233)
+    participant Cache as L1 moka (In-Process)
+    participant UP as UpdateService (gRPC :8006)
 
     Note over Web,PG: Flow A — Traditional Hybrid Search (Fan-Out & Batch Hydration)
     Web->>BFF: POST /graphql { search(text, filters, first: 20) }
@@ -546,17 +547,20 @@ sequenceDiagram
     PG-->>BFF: Visible AnimeCards (omits any tombstoned/deleted IDs)
     BFF-->>Web: Ordered AnimeCardConnection (top 20 visible hits)
 
-    Note over Web,TP: Flow B — Detail Page Read + Async Refresh-on-Open
+    Note over Web,UP: Flow B — Pure Detail Read + Post-Load Refresh Hint
     Web->>BFF: POST /graphql { anime(id) { ... } }
     BFF->>Cache: GET anime:<id>
-    alt Cache Miss
-        BFF->>PG: GetAnime(id)
-        PG-->>BFF: VisibleAnime (version, next_refresh_at)
-        BFF->>Cache: SET anime:<id> (fresh_until=10m, TTL=1h)
+    alt Cache Miss or Past fresh_until (Single-Flight Guarded)
+        BFF->>PG: GetAnimeDetail(id)
+        PG-->>BFF: AnimeDetail (version, next_refresh_at, MirroredImageRef)
+        BFF->>Cache: SET anime:<id> (fresh_until=60s, hard=1h)
     end
-    BFF-->>Web: AnimeLookupResult::Anime (returned immediately)
-    opt Not Bot AND next_refresh_at due AND Redis dedupe lock AND under cap
-        BFF--)TP: Async StartWorkflow(RefreshAnimeWorkflow, RefreshTrigger::User, Priority 1, USE_EXISTING)
+    BFF-->>Web: AnimeLookupResult::Anime (+ refreshHintToken ONLY if due & not stale-on-error)
+    opt refreshHintToken != null (browser post-load beacon, ~5% of views)
+        Web->>BFF: POST /api/v1/refresh-hint { token }
+        Note over BFF: Stateless HMAC + 60s expiry verify in RAM + 1/5min visitor IP cap
+        BFF--)UP: Async RequestRefresh(entity_type, id) [500ms timeout, Semaphore(32)]
+        BFF-->>Web: 204 No Content (Cache-Control: no-store)
     end
 ```
 
@@ -564,10 +568,9 @@ sequenceDiagram
 
 | Downstream | Protocol & Crate | Connection & Execution Pattern |
 |---|---|---|
-| **`PostgresService`**, **`VectorService`**, **`AgentService`**, **`UsersService`** | **Tonic gRPC (`tonic 0.14`)** via `crates/echora_protos` | Persistent HTTP/2 multiplexed `Channel`s (`http2_keep_alive_interval`, `tcp_nodelay`, `CompressionEncoding::Gzip`, mTLS `ClientTlsConfig` in shared envs, W3C `traceparent` client interceptor, per-RPC timeouts). Cheap `.clone()` per call. |
+| **`PostgresService`**, **`VectorService`**, **`AgentService`**, **`UsersService`** | **Tonic gRPC (`tonic 0.14`)** via `crates/echora_protos` | **Headless K8s Services (`clusterIP: None`)** to avoid L4 HTTP/2 pinning (`F-05`): Rust callers use a shared `crates/common` helper around `Channel::balance_channel` (15–30 s DNS `lookup_host` refresh + `ClientTlsConfig::domain_name` set to the Service DNS name because connections target pod IPs); Python callers (`vector_service`, `agent_service`, `enrichment_service`) use gRPC's built-in `dns:///<service>:<port>` with a `round_robin` service config. All servers enforce `max_connection_age = 300 s` + `15 s` grace (`grpc.max_connection_age_ms` / `grpc.max_connection_age_grace_ms` in Python). Calls carry `http2_keep_alive_interval`, `tcp_nodelay`, `CompressionEncoding::Gzip`, W3C `traceparent`, and one cumulative per-operation deadline propagated as `grpc-timeout` via `request.set_timeout(remaining)`. |
 | **`UpdateService.RequestRefresh` (`:8006`)** | **Tonic gRPC (`tonic 0.14`)** via `crates/echora_protos` | Internal fire-and-forget gRPC client behind bounded `Semaphore(32)` + `500 ms` timeout (`R-16`). `crates/backend` holds **zero** Temporal SDK/address; `UpdateService` owns the global `3/min` cap, `15 min` dedupe, and Temporal dispatch. |
-| **Redis (DB 3)** | Multiplexed async client (`redis::aio::ConnectionManager` or `fred`, chosen in Phase 6) | Non-blocking L2 entity/facet/redirect cache + Tier 3 global quotas + 60s refresh dedupe locks (`SET NX EX`). |
-| **NATS JetStream (`ANIME_EVENTS`)** | **`async-nats 0.53`** via `crates/event_bus` | Background task consuming `anime.*`, `episode.*`, `character.*` thin notices to evict stale cache keys in `< 1 s` (updates `backend_nats_connected` health metric). |
+| **In-Process L1 Cache (`CacheStore`)** | **`moka 0.12` (`future`)** | Byte-budgeted in-process TinyLFU cache (`fresh_until <= 60 s`, `1 h` hard stale-on-error) + per-key single-flight stale-refresh guard. **Zero Redis and zero NATS in Milestone 1** (`CacheStore` trait reserves the clean seam for Growth L2 Valkey). |
 
 ### 3.4 Phase 3 Trade-Off Analysis & Decisions (`[Decided]`)
 
@@ -587,16 +590,16 @@ sequenceDiagram
 
 ##### Sub-Decision 3.1B — First-Party Trusted Documents Allowlist (`R-11`) & Milestone 3 `aiSearch` Delivery — `[Decided]` → Option A *(Streaming `[Deferred]` for Milestone 3 Benchmark)*
 
-> **Decision (`[Decided]`):** Because `/graphql` serves **only Echora's first-party frontend (`Q-10`)**, replace open APQ and `GET /graphql` CDN caching with a **build-time Trusted Documents allowlist (`R-11` Option A)**: `@graphql-codegen/cli` (`client-preset`, `persistedDocuments: true`) emits `persisted-documents.json` (SHA-256 hash → query), loaded into a read-only `CacheStorage` (`set` is a no-op) behind `async-graphql`'s `ApolloPersistedQueries` extension. **Closing the `async-graphql` bypass:** in `production`, the HTTP handler rejects any request containing a non-empty `query` string with `BAD_USER_INPUT` *before* it reaches the schema (only hash-only requests execute; raw queries stay allowed in `development`; covered by a mandatory unit test sending an unlisted query with its valid SHA-256 hash). Bake the merged manifest (current documents + all hashes first seen in the last 14 days; `linguist-generated=true` if committed) directly into the `crates/backend` image and roll out `crates/backend` before `web`. Leave **both** `/graphql` (`POST` only) and SSR HTML uncached at Cloudflare at Launch (giving BFF `moka` the full `60 s` end-to-end fresh TTL). Start Milestone 3 `aiSearch` with **Option A (standard Request/Response)** while keeping `AiDiscoveryResponse` `@defer`-ready (`[Deferred]` for Milestone 3 benchmark).
+> **Decision (`[Decided]`):** Because `/graphql` serves **only Echora's first-party frontend (`Q-10`)**, replace open APQ and `GET /graphql` CDN caching with a **build-time Trusted Documents allowlist (`R-11` Option A, refined in `Q-01`/`F-11`)**: `@graphql-codegen/cli` (`client-preset`, `persistedDocuments: true`) emits `persisted-documents.json` (SHA-256 hash → query), loaded into a read-only `CacheStorage` (`set` is a no-op) behind `async-graphql`'s `ApolloPersistedQueries` extension. **Wire format & bypass closure:** clients send `{ "extensions": { "persistedQuery": { "version": 1, "sha256Hash": "<hex>" } }, "variables": {...} }` and show a soft-reload prompt on `PersistedQueryNotFound` (>14-day tabs); in `production`, the HTTP handler rejects any request containing a non-empty `query` string with `BAD_USER_INPUT` *before* it reaches the schema (only hash-only requests execute; raw queries stay allowed in `development`; covered by a mandatory unit test sending an unlisted query with its valid SHA-256 hash). **Decoupled ConfigMap delivery (`Q-01`/`F-11`):** mount the merged 14-day additive manifest (`linguist-generated=true`, CI fails above **`900 KiB`** under K8s's `1 MiB` ConfigMap ceiling) as a **Kubernetes ConfigMap mounted as a whole volume (never `subPath`)** at `BACKEND_PERSISTED_DOCUMENTS_PATH`; `backend`'s pod template carries a Helm checksum annotation of the manifest so `helm upgrade` rolls `backend` without rebuilding the Rust image and finishes before `web` deploys (keeping Reloader strictly for certificates; identical workflow today in-monorepo and after `web/` splits to its own repo). Leave **both** `/graphql` (`POST` only) and SSR HTML uncached at Cloudflare at Launch (giving BFF `moka` the full `60 s` end-to-end fresh TTL). Start Milestone 3 `aiSearch` with **Option A (standard Request/Response)** while keeping `AiDiscoveryResponse` `@defer`-ready (`[Deferred]` for Milestone 3 benchmark).
 
 | Topic | Proposed Approach | Trade-Off |
 |---|---|---|
-| **APQ + `GET /graphql` for Public Reads** | **Option A *(Selected)*:** Enable `async-graphql`'s built-in **`ApolloPersistedQueries` + `GET /graphql`** (read-only queries only; mutations strictly `POST`). Public anonymous queries (`animeFilterFacets`, `airingSchedule`, `browseAnime`, `anime(id)`) can emit `Cache-Control: public, max-age=..., s-maxage=...` for CDN edge caching; any personalized Milestone 5 query forces `Cache-Control: private, no-store` + `Vary: Cookie`.<br/>**Option B *(Rejected)*:** `POST /graphql` only (no CDN edge caching for GraphQL; rely purely on BFF Redis/L1 cache). | Option A gives free CDN offloading and smaller request URLs with built-in `async-graphql` support (only requires frontend GraphQL client to enable APQ link); Option B is slightly simpler initially but sacrifices CDN edge caching for public catalogue pages. |
+| **Trusted Documents (`POST /graphql` Only) vs. Open APQ + `GET /graphql`** | **Option A *(Selected)*:** Strictly `POST /graphql` with build-time **Trusted Documents allowlist** (`R-11`: `persisted-documents.json` loaded into a read-only `CacheStorage`, rejecting any non-empty `query` string in production before schema execution). Leave both `/graphql` and SSR HTML uncached at Cloudflare at Launch so BFF `moka` gets the full `60 s` fresh budget.<br/>**Option B *(Rejected for Launch)*:** Open APQ + `GET /graphql` with CDN caching (widens query surface and requires CDN cookie-bypass coordination before traffic justifies edge GraphQL caching). | Option A eliminates arbitrary third-party GraphQL queries in production, avoids URL-length/CDN-cache-key complexity, and stays cleanly compatible with Milestone 5 authenticated queries without cache-leak risk. |
 | **Milestone 3 `aiSearch` Delivery** | **Option A *(Selected for initial Milestone 3)*:** Start with standard **synchronous GraphQL request/response** (`< 5 s` P99 with skeleton loading UI) and `@defer`-ready field separation (`interpretedQuery`, `hits`, `explanation`).<br/>**Option B *(`[Deferred]` — planned upgrade & benchmark in Milestone 3)*:** Progressive streaming (`@defer` / SSE + server-streaming `AgentService.Discover`) once vLLM explanations are live and measured. | Avoids premature SSE/proxy-buffering complexity during Milestone 1 while keeping a clean ~1–2 day non-breaking upgrade path to streaming in Milestone 3. |
 
 #### `Decision 3.2` — Launch Caching Topology (In-Process `moka` Only, Time-Based `<= 60 s` Expiry, Zero Redis & Zero NATS in M1) — `[Decided]`
 
-> **Decision (`[Decided]`):** Launch `crates/backend` with **in-process `moka::future::Cache` ONLY** — **zero Redis/Valkey AND zero NATS consumer** in `crates/backend` during Milestone 1 (per Echora's Zero Legacy rule; keep only the `CacheStore` trait in `crates/backend_core` so shared L2 Valkey can plug in at `> 4` replicas or §13.3 PG CPU trigger). Size `moka` by a **byte budget (`~512 MiB` default via `weigher`, pod memory limit `~768 MiB`)**. Because public catalogue pages allow **`<= 60 s` end-to-end staleness (`Q-07`)**, expiry is purely time-based (`fresh_until` `<= 60 s` — `30 s` BFF + `s-maxage=30` + `max-age=0` when edge caching is on, or `60 s` BFF when edge caching is off; Cloudflare zone set to **"Respect Existing Headers"**; `1 h` hard TTL for Bounded Stale-on-Error only when `PostgresService` fails). Because `moka::try_get_with` only coalesces missing keys (not present entries past `fresh_until`), wrap the stale refresh path in an explicit **per-key single-flight in-flight guard** (verified by concurrency unit test). *Supersedes Topic 1's version-checked-fill requirement (version-checked atomic stores become required only if NATS event invalidation is ever re-enabled later); Topic 2's per-ID `AnimeCard` cache stands on reuse + bounded `<= 60 s` freshness; Milestone 5 user data is never cached and stays strictly RYOW.*
+> **Decision (`[Decided]`):** Launch `crates/backend` with **in-process `moka::future::Cache` ONLY** — **zero Redis/Valkey AND zero NATS consumer** in `crates/backend` during Milestone 1 (per Echora's Zero Legacy rule; keep only the `CacheStore` trait in `crates/backend_core` so shared L2 Valkey can plug in at `> 4` replicas or §13.3 PG CPU trigger). Size `moka` by a **byte budget (`384 MiB` default via `weigher` covering the measured `~320 MB` hot catalogue inside a `1 GiB` pod memory limit**, calibrated in staging from `container_memory_working_set_bytes` with no guessed per-entry overhead constant; `F-10`). Because public catalogue pages allow **`<= 60 s` end-to-end staleness (`Q-07`)**, expiry uses **true background Stale-While-Revalidate (`45 s` soft / `60 s` hard fresh ceiling / `1 h` stale-on-error)**: between `45 s` and `60 s`, requests return immediately (`< 2 ms`) and trigger ONE single-flight background refresh so hot pages avoid 60-second P99 stalls; past `60 s`, requests refresh synchronously behind the single-flight guard and fall back to stale-on-error if `PostgresService` fails or the breaker is open (with `DEADLINE_EXCEEDED` counted as a breaker failure — no duplicate per-entry `retry_after` timer). Pair with a separate **negative `moka` cache (`10,000` entries, `60 s` TTL)** strictly to absorb repeated 404s on the same dead UUID (old links, retrying crawlers). *Supersedes Topic 1's version-checked-fill requirement (version-checked atomic stores become required only if NATS event invalidation is ever re-enabled later); Topic 2's per-ID `AnimeCard` cache stands on reuse + bounded `<= 60 s` freshness; Milestone 5 user data is never cached and stays strictly RYOW.*
 
 ##### Cache Lookup Waterfall & Placement Matrix (Exact Routing Rule)
 
@@ -614,7 +617,7 @@ Every read checks layers strictly **fastest-first** and stops on the first valid
 
 #### `Decision 3.3` — Request Lifecycle, Middleware Onion & `DataLoader` Hydration Sign-Off — `[Decided]`
 
-> **Decision (`[Decided]`):** Approved Section 3.2 Tower middleware ordering (`TraceLayer` → `CorsLayer` → Trusted-Proxy IP/Bot + Tier 2 `tower_governor` → Global `TimeoutLayer` → Route `DefaultBodyLimit` → `CompressionLayer` → Request-scoped `GraphQLContext` + `DataLoader`s), the fastest-first cache lookup waterfall & placement matrix, persistent HTTP/2 Tonic channels, and the vector-search over-fetch buffer (`min(limit + 5, 100)`) before `ListAnimeByIds` hydration. Phase 3 is complete.
+> **Decision (`[Decided]`):** Approved Section 3.2 Tower middleware ordering (`TraceLayer` → `CorsLayer` → Trusted-Proxy IP/Bot + Tier 2 `tower_governor` → Global `TimeoutLayer` → Route `DefaultBodyLimit` → Request-scoped `GraphQLContext` + `DataLoader`s; origin `CompressionLayer` removed per `F-10` so Cloudflare Free serves Zstandard), the fastest-first cache lookup waterfall & placement matrix, persistent HTTP/2 Tonic channels, and the vector-search over-fetch buffer (`min(limit + 5, 100)`) before `ListAnimeByIds` hydration. Phase 3 is complete.
 
 ---
 
@@ -637,7 +640,7 @@ Every read checks layers strictly **fastest-first** and stops on the first valid
 | **Proto `map<string, T>` Fields** | `Anime.titles`, `Anime.statistics`, `Character.attributes`, `Character.spoiler_attributes`, `Episode.streaming` | Typed GraphQL lists (`[LocalizedTitle!]!`, `[ProviderStatistics!]!`, `[CharacterAttribute!]!`, `[EpisodeStreamingLink!]!`) | GraphQL has no native `Map` type; explicit key/value objects stay strongly typed and deterministic (sorted by key). |
 | **AI-Only & Spoiler Fields** | `Anime.synopsis`/`plot`/`setting`/`spoilers`/`atmosphere`/`mood`; `Episode.synopsis`/`spoilers`; `Character.description`/`spoilers`/`spoiler_attributes` | Nullable scalars (`String`) / empty lists (`[String!]!`), with **spoilers isolated in separate explicit fields** | Never falls back to provider synopses; frontend renders gracefully when null/empty and only fetches/reveals `spoilers` / `spoilerAttributes` behind an explicit user spoiler toggle. |
 | **Retrieval & Search Wrappers** | `VectorService.SearchData` + hydrated `AnimeCard` / `CharacterCard` / `EpisodeCard`; `AgentService.Discover` (mixed entity hits) | Milestone 1 `search` → `AnimeCardConnection` directly (no synthetic signals); `searchCharacters` / `searchEpisodes` → `CharacterCardConnection` / `EpisodeCardConnection`; Milestone 2/4 `similarAnime` → `SimilarAnimeResult`; Milestone 3–4 unified `aiSearch` → `AiDiscoveryResponse` wrapping union `AiDiscoveryEntity` (`AnimeCard \| CharacterCard \| EpisodeCard`) + `signals`, `explanation`, and `relationshipEvidence` (reusing `GraphPath`) | Keeps canonical cards (`AnimeCard`, `CharacterCard`, `EpisodeCard`, etc.) pure and reusable everywhere; avoids fake Milestone 1 signals; lets `AgentService` return any single type or mixed combination in one ranked response; keeps `interpretedQuery`, `hits`, and `explanation` cleanly separated for Milestone 3 `@defer` streaming. |
-| **Typeahead Suggestions** | `PostgresService.SuggestAnimeTitles` / `SearchCompanies` | `AnimeSuggestion { id, title, titleEnglish, type, year, coverUrl }`, `CompanySuggestion { id, name, animeCount }` | Ultra-slim (~150 bytes/item) for `< 20 ms` dropdown rendering. |
+| **Typeahead Suggestions** | `PostgresService.SuggestAnimeTitles` / `SearchCompanies` | `AnimeSuggestion { id, title, titleRomaji, titleJapanese, type, year, cover }`, `CompanySuggestion { id, name, animeCount }` | Ultra-slim (~150 bytes/item) for `< 20 ms` dropdown rendering. |
 | **Knowledge Graph (Milestone 2)** | `PostgresService` `FindNeighbors`/`FindReachable`/`FindPath`/`CompareEntities` + `DataLoader` hydrators | `GraphNode` (`interface` or `union`: `AnimeCard | CharacterCard | CompanySummary | SourceMaterialSummary`), `GraphEdge { edgeType, direction, providerAgreementCount }`, `GraphPath`, `AnimeComparison` | Preserves edge type, direction, and provenance counts so a *Shared Studio* edge is never conflated with a *Sequel*. |
 
 ### 4.2 Canonical Error Model (Two-Tier GraphQL Standard + Transport Layer)
@@ -665,7 +668,7 @@ flowchart LR
 | Layer | HTTP Status | Examples | Response Format |
 |---|---|---|---|
 | **1. Pre-GraphQL Axum / Tower Middleware** *(rejected before GraphQL parses/runs)* | **`400`**, **`413`**, **`415`**, **`429`** (+ `Retry-After`), **`504`** | Malformed JSON body (`400`), JSON `> 128 KiB` (`413`), wrong `Content-Type` on `/graphql` (`415`), Tier 2 `tower_governor` IP burst limit (`429`), global Tower request timeout (`504`) | Canonical JSON `{ "error": { "code", "message", "retryable", "requestId" } }` |
-| **2. GraphQL Execution (`POST`/`GET /graphql`)** *(covers BOTH BFF pre-checks AND downstream gRPC failures)* | **Always HTTP `200 OK`** *(GraphQL convention; enables partial responses where unaffected fields still resolve in `data`)* | **BFF pre-checks (never hit downstream):** invalid bounds (`first: 500`), bad/mismatched cursor, depth/complexity exceeded, missing M5 session cookie, disabled feature flag, Tier 3 Redis quota.<br/>**Downstream failures:** `PostgresService`/`VectorService`/`AgentService` timeout, unavailable, internal error. | `{ "data": ..., "errors": [{ "message", "path", "extensions": { "code", "retryable", "field?", "requestId" } }] }` |
+| **2. GraphQL Execution (`POST /graphql`)** *(covers BOTH BFF pre-checks AND downstream gRPC failures)* | **Always HTTP `200 OK`** *(GraphQL convention; enables partial responses where unaffected fields still resolve in `data`)* | **BFF pre-checks (never hit downstream):** invalid bounds (`first: 500`), bad/mismatched cursor, depth/complexity exceeded, unlisted raw `query` in prod, missing M5 session cookie, disabled feature flag, per-IP/route rate limits.<br/>**Downstream failures:** `PostgresService`/`VectorService`/`AgentService` timeout, unavailable, internal error. | `{ "data": ..., "errors": [{ "message", "path", "extensions": { "code", "retryable", "field?", "requestId" } }] }` |
 | **3. Companion REST Route (`POST /api/v1/search/visual`)** | Standard HTTP **`400`**, **`413`**, **`415`**, **`429`**, **`503`**, **`504`**, **`500`** | Image `> 5 MiB` (`413`), invalid magic bytes / `> 4096×4096` (`415`/`400`), GPU quota (`429`), `VectorService` unavailable (`503`) / timeout (`504`) | Exact same canonical JSON `{ "error": { "code", "message", "retryable", "field?", "requestId" } }` sharing identical `code` values |
 
 #### Downstream gRPC & BFF Pre-Check → Canonical BFF `ErrorCode` Mapping (Single Mapping Function)
@@ -715,7 +718,7 @@ flowchart LR
 
 > **Decision (`[Decided]`):** Adopt the Section 4.2 three-layer error boundary:
 > 1. **Pre-GraphQL Axum/Tower rejections** → real HTTP `400`/`413`/`415`/`429`/`504` before GraphQL parses the query.
-> 2. **GraphQL execution** → always HTTP `200 OK` with `{ data, errors: [{ message, path, extensions: { code, retryable, field?, requestId } }] }`, covering **both** BFF pre-checks (validation, cursor, depth/complexity, auth, feature flag, Tier 3 quota) **and** mapped downstream gRPC failures (enabling partial responses).
+> 2. **GraphQL execution** → always HTTP `200 OK` with `{ data, errors: [{ message, path, extensions: { code, retryable, field?, requestId } }] }`, covering **both** BFF pre-checks (validation, cursor, depth/complexity, Trusted Documents, auth, feature flag, rate limits) **and** mapped downstream gRPC failures (enabling partial responses).
 > 3. **Companion REST (`POST /api/v1/search/visual`)** → standard HTTP status codes carrying the identical `{ error: { code, message, retryable, field?, requestId } }` JSON envelope.
 > *(Exact HTTP status/header/payload contract elaborated in Phase 5; Rust `AppError` / `ErrorExtensions` implementation elaborated in Phase 6.)*
 
@@ -745,20 +748,21 @@ flowchart LR
 | Route | Method | Content-Type / Auth | Purpose |
 |---|---|---|---|
 | `/graphql` | `POST` | `application/json` (`128 KiB` cap); production accepts hash-only **Trusted Documents** (`R-11`; raw `query` rejected with `BAD_USER_INPUT`); anonymous (M1–M4) / optional cookie + `X-Echora-Client` + `Origin` (M5 mutations) | Primary GraphQL endpoint (all queries & Milestone 5 mutations; no `GET /graphql` at launch) |
-| `/api/v1/refresh-hint` | `POST` | `application/json` + `X-Echora-Client` (CORS preflight allow-listed strictly to `https://echora.app`) → `204 No Content`, `no-store` | Post-load browser beacon triggering `UpdateService.RequestRefresh` (`1 / 5 min` per visitor IP via `CF-Connecting-IP`; keeps M1 GraphQL read-only) |
+| `/api/v1/refresh-hint` | `POST` | `application/json` `{ "token": "..." }` + `X-Echora-Client` (CORS preflight allow-listed strictly to `https://echora.app`) → `204 No Content`, `no-store` | Post-load browser beacon fired **only** when `Anime`/`Episode`/`Character.refreshHintToken` is non-null; verifies HMAC + `60 s` expiry in RAM, enforces `1 / 5 min` IP cap (`CF-Connecting-IP`), forwards to `UpdateService.RequestRefresh` |
 | `/api/v1/search/visual` | `POST` | `multipart/form-data` (`image` <= `5 MiB` + JSON `payload`, `X-Echora-Client` header) | Image-only & multimodal (text + image) search sharing internal search/hydration logic |
 | `/api/v1/library/import` *(M5)* | `POST` | `multipart/form-data` (MAL `.xml`/`.xml.gz` or JSON list export) + session cookie + `X-Echora-Client` | Unlinked list import dry-run preview & async Temporal sync delegated to `UsersService` |
 | `/api/v1/auth/oauth/*` *(M5)* | `GET`/`POST` | Browser OAuth redirect/callback (MAL PKCE, AniList, etc.) | External provider account linking (multiple providers → one Echora user); tokens stay strictly in `UsersService` |
 | `/health/live` | `GET` | Plain JSON `{ "status": "ok" }` (internal/probe network only) | Process liveness probe — local state only |
-| `/health/ready` | `GET` | Plain JSON `{ "status": "ready" \| "draining" }` (internal/probe network only) | **Local-only readiness probe (`R-01`)** — `200 OK` when started/valid/not draining, `503` on shutdown drain; **never** fails on downstream outages (`startupProbe` is local-only too) |
+| `/health/ready` | `GET` | Plain JSON `{ "status": "ready" \| "draining" }` (internal/probe network only) | **Local-only Kubernetes readiness probe (`R-01`)** — `200 OK` when started/valid/not draining, `503` on shutdown drain; **never** fails on downstream outages (`startupProbe` is local-only too) |
+| `/health/upstream` | `GET` | Plain JSON `{ "status": "healthy" \| "degraded" }` (internal Envoy active health check **only** — NOT on public `HTTPRoute`) | **Envoy-only active health check (`F-03`)** — returns `503` purely from in-process state (zero probe RPCs) when `PostgresService` breaker is `Open` or `>= 5` calls in `30 s` had `> 50%` transport/system failures; steers Envoy off a sick pod while panic mode keeps all pods serving stale-on-error during a global DB outage |
 
 #### GraphQL Root Operations (Milestone 1 Core + Additive Milestone 2–5 Seams)
 
 | Product Milestone | Root Operation | Signature | Downstream Owner(s) |
 |---|---|---|---|
-| **Milestone 1 (MVP)** | **Anime Detail** | `anime(id: ID!): AnimeLookupResult` *(nullable per `R-02`)* | L1 Cache → `PostgresService.GetAnimeDetail` (+ `GetAnimeRedirect` on `NOT_FOUND`) + `AnimeCardLoader` for relation/sibling cards + async Temporal refresh-on-open |
-| **Post-M1** | **Episode Detail** | `episode(id: ID!): Episode` · `episodeByNumber(animeId: ID!, episodeNumber: Int!): Episode` | L1 Cache → `PostgresService.GetEpisode` / `GetEpisodeByNumber` + async Temporal refresh-on-open |
-| **Post-M1** | **Character Detail** | `character(id: ID!): CharacterLookupResult` *(nullable per `R-02`)* | L1 Cache → `PostgresService.GetCharacter` (+ future `GetCharacterRedirect`) + async Temporal refresh-on-open |
+| **Milestone 1 (MVP)** | **Anime Detail** | `anime(id: ID!): AnimeLookupResult` *(nullable per `R-02`)* | L1 `moka` → `PostgresService.GetAnimeDetail` (+ `GetAnimeRedirect` on `NOT_FOUND`) + `AnimeCardLoader` for relation/sibling cards *(pure read; browser calls `POST /api/v1/refresh-hint` post-load)* |
+| **Post-M1** | **Episode Detail** | `episode(id: ID!): Episode` · `episodeByNumber(animeId: ID!, episodeNumber: Int!): Episode` | L1 `moka` → `PostgresService.GetEpisode` / `GetEpisodeByNumber` *(pure read; browser calls `POST /api/v1/refresh-hint` post-load)* |
+| **Post-M1** | **Character Detail** | `character(id: ID!): CharacterLookupResult` *(nullable per `R-02`)* | L1 `moka` → `PostgresService.GetCharacter` (+ future `GetCharacterRedirect`) *(pure read; browser calls `POST /api/v1/refresh-hint` post-load)* |
 | **Post-M1** | **Company Detail** | `company(id: ID!): CompanyLookupResult` *(nullable union per `R-02` & `R-17`; `CompanyMoved` unused until `ECHO-134`)* | L1 Cache → `PostgresService.GetCompany` (+ future redirect lookup on `ECHO-134`) |
 | **Milestone 1 (MVP)** | **Catalogue Browse** | `browseAnime(filter: AnimeBrowseFilterInput, sort: AnimeSort = POPULARITY_DESC, first: Int = 20, after: String): AnimeCardConnection` *(nullable per `R-02`; default sort `POPULARITY_DESC` on `popularity_members DESC NULLS LAST, id DESC`; `HIDDEN_GEMS` is a tunable filtered query over `(score_weighted, popularity_members, total_scored_by)` ordered by `(score_weighted DESC NULLS LAST, id DESC)`)* | `PostgresService.BrowseAnime` |
 | **Milestone 1 (MVP)** | **Traditional Hybrid Search** | `search(query: String!, filter: AnimeSearchFilterInput, first: Int = 20, after: String): AnimeCardConnection` *(nullable per `R-02`; "Load More" cursor paging via `VectorSearchService.Search(offset)` capped at `offset + limit <= 100`, cursor hashed on `query + filter + includeNsfw` & advancing by vector hits consumed)* | `VectorService.Search(with_payload=false, offset)` → `AnimeCardLoader` (`ListAnimeByIds`) |
@@ -789,10 +793,15 @@ To preserve full architectural context across milestones (and clarify exact serv
 
 ##### 5.1.1A Catalogue Definitions: Popularity, Hidden Gems, Adult Content, Search Paging & Weekly Stats History (`R-14`, `R-18`, `R-19`, §3.2)
 
-- **Canonical Popularity & Hidden Gems (`R-14`):**
-  - **Computed in `MergeAnime` (Python, beside `merge_score`):** Computes `popularity_members` as **`MAX(members)`** across providers reporting `members` (MAL, AniList, Kitsu, AnimeSchedule — honestly documented as MAL-led, with `NULL` when no provider reports `members` and **no `scored_by` fallback** so units are never mixed) plus **`total_scored_by`** (`sum(scored_by)`). Both are added to `anime.proto` and stored as columns on `anime` inside `SaveAnime` on each weekly sweep/refresh, backed by composite keyset B-tree indexes covering `(popularity_members DESC NULLS LAST, id DESC)`, `(score_weighted DESC NULLS LAST, id DESC)`, and `(aired_from DESC NULLS LAST, id DESC)`.
-  - **Default sort:** **`POPULARITY_DESC`** (renamed from `POPULARITY_ASC`).
-  - **Hidden Gems (no baked-in column):** Implemented as a tunable filtered query over `(score_weighted, popularity_members, total_scored_by)` on `anime` — `score_weighted >= :min_score AND total_scored_by >= :min_votes AND popularity_members <= :max_members` ordered by `(score_weighted DESC NULLS LAST, id DESC)` — reusing the `(score_weighted, id)` keyset cursor cleanly while keeping thresholds tunable without backfills.
+- **Canonical Popularity, NULL-Safe Keyset Indexes & Hidden Gems (`R-14`, `F-09`):**
+  - **Computed in `MergeAnime` (Python, beside `merge_score`):** Computes `popularity_members` as **`MAX(members)`** across providers reporting `members` (MAL, AniList, Kitsu, AnimeSchedule — honestly documented as MAL-led, with `NULL` when no provider reports `members` and **no `scored_by` fallback** so units are never mixed) plus **`total_scored_by`** (`sum(scored_by)`). Both are added to `anime.proto` and stored as columns on `anime` inside `SaveAnime` on each weekly sweep/refresh.
+  - **NULL-safe `BrowseAnime` keyset partial indexes (`WHERE merged_at IS NOT NULL AND deleted_at IS NULL`, matching `anime_visible` and `anime_refresh_order_idx`):**
+    - `POPULARITY_DESC` (default): `(coalesce(popularity_members, -1) DESC, id DESC)`
+    - `SCORE_DESC` & `HIDDEN_GEMS`: `(coalesce(score_weighted, -1.0) DESC, id DESC)`
+    - `RELEASE_DATE_DESC` ("Newest Releases" adds `aired_from <= now()`): `(coalesce(aired_from, '-infinity'::timestamptz) DESC, id DESC)`
+    - `RELEASE_DATE_ASC` ("Upcoming" adds `aired_from > now()`): `(coalesce(aired_from, 'infinity'::timestamptz) ASC, id ASC)` *(same sort direction on both tuple columns so single row-value keyset predicates `(coalesce(col, sentinel), id) > ($1, $2)` match index order cleanly with undated works last)*
+    - Every sort uses exact index expressions in `ORDER BY` and single row-value keyset predicates, guarded by a `#[sqlx::test]` covering the `NULL` boundary plus an **`EXPLAIN` index-usage assertion per sort**.
+  - **Hidden Gems (no baked-in column):** Implemented as a tunable filtered query over `(score_weighted, popularity_members, total_scored_by)` on `anime` — `score_weighted >= :min_score AND total_scored_by >= :min_votes AND popularity_members <= :max_members` ordered by `(coalesce(score_weighted, -1.0) DESC, id DESC)` — reusing the `SCORE_DESC` keyset cursor cleanly while keeping thresholds tunable without backfills.
 - **Adult Content (`is_nsfw`, `R-19`):**
   - **Schema guarantee:** `Anime.isNsfw` and `AnimeCard.isNsfw` remain **`Boolean!`**, backed by PostgreSQL constraint **`CHECK (merged_at IS NULL OR is_nsfw IS NOT NULL)`** (every row in `anime_visible` is merged and `merge_is_nsfw` always produces a `bool`). *(Merge-owner follow-up: decide whether MAL `Rx` / Hentai genre should also feed `is_nsfw`, and update `merge_is_nsfw`'s docstring to mention AniDB alongside AniList and Kitsu.)*
   - **Discovery vs. Structural lists:** Every discovery query (`browseAnime`, `search`, `suggestAnimeTitles`, `airingSchedule`, `similarAnime`, `connections`, `connectionPath`, `compareAnime`, `Company.anime`, `Character.appearances`, `aiSearch`) accepts **`includeNsfw: Boolean = false`** (anonymous visitors can toggle it on). Structural detail lists (`Anime.relations`, `Anime.partialSources`) always return adult entries so franchise reading order never breaks — the UI blurs their covers in safe mode, direct `/anime/:id` links render with an age gate, and **SSR never puts an adult cover in `og:image`** (persistent toggle cookie + CDN cache-key behavior finalized in Phase 8/Frontend SSR).
@@ -800,20 +809,22 @@ To preserve full architectural context across milestones (and clarify exact serv
 - **Semantic Search "Load More" Paging (`R-18`):**
   - `search`, `searchCharacters`, and `searchEpisodes` accept `first` (`1..=50`, default `20`) and `after: String` (opaque Base64URL cursor hashing `query + filter + includeNsfw` and advancing by **vector hits consumed** so deleted IDs skipped during hydration never repeat or skip items on subsequent pages).
   - `VectorSearchService.SearchRequest` adds **`optional int32 offset`** (`offset + limit <= 100`; BFF asks for `limit = first + 1` to compute honest `hasNextPage`). **`qdrant_db` must size RRF `prefetch` depth from `offset + limit`** (never `limit` alone — guarded by a required unit test in `qdrant_db`). Short pages after deletions are allowed per AIP-158; re-embedding the query per page is an accepted launch cost.
-- **Weekly Score & Popularity History (§3.2):**
-  - Recorded from the seed load onwards in plain PostgreSQL table **`provider_page_statistics_history`** keyed by **`(provider, entity_type, address, fetched_at)`** (following pages cleanly across work merges/moves) storing `score`, `scored_by`, `members`, `favorites`, `rank`, and `popularity`. Written in the same transaction as `anime_statistics` **only when a value changed** (`IS DISTINCT FROM`), dated by the page's `fetched_at`, with no partitioning at launch and charts deferred past Milestone 1.
+- **Weekly Score & Popularity History (§3.2, `Q-11`):**
+  - Recorded from the seed load onwards in plain PostgreSQL table **`provider_page_statistics_history`** keyed by **`(provider, entity_type, address, fetched_at)`** (following pages cleanly across work merges/moves) storing `score`, `scored_by`, `members`, `favorites`, `rank`, and `popularity`.
+  - **Zero-extra-lookup `SaveAnime` write path:** Inside `SaveAnime`, read each provider's `fetched_at` from `provider_page` via `anime_source` (never via `MergeAnime`), compare incoming stats against the **existing `anime_statistics` rows before updating `anime_statistics`** (eliminating lookups into the history table!), and insert changed rows with **`ON CONFLICT (provider, entity_type, address, fetched_at) DO NOTHING`** so re-merges reusing the same `fetched_at` are idempotent. *Relink edge case:* when a page moves to another work, the new work has no prior row for that provider and may insert one harmless duplicate point; charts dedupe consecutive identical `(page, values)`.
+  - **Retention & partitioning trigger:** Retain raw weekly snapshots (no premature downsampling; charts deferred past Milestone 1); trigger declarative yearly range partitioning on `fetched_at` once table + index reaches **`~20M` rows** (`~3.6 GB` at the Round 1 measured `178 B/row`: `93 B` data + `85 B` PK index).
   - **Gap contract:** Missing weeks remain explicit gaps and are **never** interpolated (older works refresh only on open, failing pages back off, and AniDB runs on an ~82-day budget).
 
 ##### 5.1.1 Milestone 1–2: Landing Page, Paginated Detail Tabs, `PartialSource` Navigation & Knowledge Graph Hub Limits
-- **Landing Page (`/`) vs. Catalogue (`/anime`):** In Milestone 1, `browseAnime(filter, sort, first, after)` powers both `/anime` (with optional sidebar filters; `filter = null` renders the full paginated catalogue) and Milestone 1 curated homepage shelves via GraphQL aliases (*Currently Airing*, *Top Rated*, *Recently Added*, and *Hidden Gems* via `AnimeSort.HIDDEN_GEMS`). In Milestone 2, `/` upgrades to `discoveryFeed` adding Knowledge Graph shelves.
-- **Paginated Detail Tabs (`Anime.episodes`, `Anime.characters`, `Character.appearances`, `Company.anime`):** Detail pages never fetch unbounded sub-lists up front (protecting 1,100+ episode works like *One Piece* and 800+ work studios like *Toei Animation*). Initial `/anime/:id` queries select only Overview fields (`Anime` + small `relations` list); clicking **Episodes** or **Characters** issues a targeted paginated query (`first: 25, after`) hitting the warm L1/L2 cache for the parent entity and running a single keyset-paginated `PostgresService` RPC for the tab.
+- **Landing Page (`/`) vs. Catalogue (`/anime`):** In Milestone 1, `browseAnime(filter, sort, first, after)` powers both `/anime` (with optional sidebar filters; `filter = null` renders the full paginated catalogue) and Milestone 1 curated homepage shelves via GraphQL aliases (*Currently Airing*, *Top Rated*, *Newest Releases* via `RELEASE_DATE_DESC` + `aired_from <= now()`, optional *Upcoming* via `RELEASE_DATE_ASC` + `aired_from > now()`, and *Hidden Gems* via `AnimeSort.HIDDEN_GEMS`). In Milestone 2, `/` upgrades to `discoveryFeed` adding Knowledge Graph shelves.
+- **Paginated Detail Tabs (`Anime.episodes`, `Anime.characters`, `Character.appearances`, `Company.anime`):** Detail pages never fetch unbounded sub-lists up front (protecting 1,100+ episode works like *One Piece* and 800+ work studios like *Toei Animation*). Initial `/anime/:id` queries select only Overview fields (`Anime` + small `relations` list); clicking **Episodes** or **Characters** issues a targeted paginated query (`first: 25, after`) hitting the warm L1 `moka` cache for the parent entity and running a single keyset-paginated `PostgresService` RPC for the tab.
 - **Canonical + External `PartialSource` Navigation:** Per `Database Schema.md` (`anime_source` + `anime_partial_source`), works that share a provider page (e.g., AniDB bundling Season 3 Part 1 and Part 2 into one page) are partial sources of each other both ways via join. `Anime` exposes two clean fields with zero redundant boolean flags:
   - `sources: [ExternalSource!]!` — canonical 1:1 provider pages (`{ provider, url }`).
   - `partialSources: [PartialSource!]!` — `{ provider, url, sharedWithAnime: [AnimeCard!]! }` (named `sharedWithAnime` to avoid colliding with canonical franchise `Anime.relations`), letting users click straight to Echora's own sibling `/anime/:id` pages as well as the external provider page.
 - **Knowledge Graph Explorer (`connections`, `connectionPath`, `compareAnime`):** Loaded on demand only when the user opens the **Connections** tab on `/anime/:id`, `/character/:id`, or `/company/:id` *(no standalone source-material page query yet — when manga/novel/source-material pages are designed later, they will adopt `SourceMaterialLookupResult` for `ECHO-134` merges)*. Uses Echora's bidirectional `graph_edge` types (`SEQUEL`, `PREQUEL`, `SIDE_STORY`, `SPIN_OFF`, `SUMMARY`, `CROSSOVER`, `SAME_FRANCHISE`, `STUDIO`, `PRODUCER`, `LICENSOR`, `FEATURES`/`APPEARS_IN`, `ADAPTED_FROM`/`WAS_ADAPTED_TO`) with provider agreement provenance. `connections` enforces **`limit: Int = 50` (hard cap `<= 50`)**, `connectionPath` returns up to **`10` paths (default `3`)**, and `compareAnime` compares **`2` works** — matching `Database Schema.md` hard caps exactly.
 
 ##### 5.1.2 Milestone 3: Unified `aiSearch` & Strict Intent Ownership in `AgentService`
-- **Intent lives 100% in `AgentService` (single `AgentService.Discover(query, scope)` method):** Neither the frontend nor `crates/backend` parses natural-language intent or forces users to pick an entity tab before typing an AI query (e.g., *"dark anime like Monster, a manipulative villain, and the best confrontation episode"*). *(Cross-doc follow-up: align `agent_service.md` "Natural-Language Search" from per-kind methods to single `Discover` before Milestone 3 `agent_service.proto` work.)*
+- **Intent lives 100% in `AgentService` (single `AgentService.Discover(query, scope)` method):** Neither the frontend nor `crates/backend` parses natural-language intent or forces users to pick an entity tab before typing an AI query (e.g., *"dark anime like Monster, a manipulative villain, and the best confrontation episode"*).
 - **Single Mixed-Entity Retrieval Flow:**
   1. Frontend sends `aiSearch(query, scope = ALL, filter?, first = 20)` to `crates/backend`.
   2. `crates/backend` enforces bounds + Tier 3 AI quota and forwards to **`AgentService.Discover`**.
@@ -924,27 +935,48 @@ flowchart LR
 
 #### Complete Milestone 1 GraphQL Data Model (SDL Specification — Plus M5 Seams Preview)
 
+> **Single Placeholder-to-`null` Rule (`Q-06`, Pass 2 Block 1):** Storage missing-data placeholders never reach GraphQL clients — they map to `null` on output, are omitted from GraphQL enums, and are excluded from equality/range filters (`episode_count = 0`, `NULL`/`""` on nullable titles such as `Episode.title`, and every `*_UNKNOWN` enum value across `AnimeType`, `AnimeStatus`, `AnimeRating`, `SourceMaterialType`, `CharacterRole`, `CompanyRole`). Explicit `OTHER` enum values stay in GraphQL enums where they represent a real category (`AnimeType`, `SourceMaterialType`, `RelationType`, `SourceMaterialRelationType`); the frontend labels relation `OTHER` neutrally (`"Related"`, not `"Other"`), since unmapped provider relation strings fall back to `OTHER` with a warning per `AGENTS.md`.
+>
+> **Sort & Tie-Breaker Rule (`Q-05`):** Internal `merged_at` (`RECENTLY_ADDED`) is never exposed as an end-user sort. `RELEASE_DATE_DESC` orders by `(aired_from DESC NULLS LAST, id DESC)`, and the Launch "Newest Releases" shelf filters `aired_from <= now()` (excluding `UPCOMING` works); an optional "Upcoming" shelf uses `RELEASE_DATE_ASC` with `aired_from > now()`. `id DESC` is strictly a hidden unique pagination tie-breaker (never UI UUID sorting). `RECENTLY_AIRED_EPISODE` follows post-launch once episode airing timestamps are populated.
+>
+> **Entity ID Validation Rule (`F-10`):** GraphQL retains standard **`ID!`** across all 40+ SDL types (preserving Relay `Node` compatibility and uniform input/output types). Every entity lookup resolver validates input IDs through one shared `parse_entity_uuid(&ID)` helper wrapping `uuid::Uuid::try_parse` (`uuid 1.16`, already in workspace), returning `BAD_USER_INPUT` naming the refused value and expected UUID form before touching `moka` or `PostgresService`. On `web`, SSR entity routes (`/anime/:id`, etc.) validate the UUID shape *before* calling `/graphql` and return HTTP `404` directly on malformed paths (so malformed URLs never map to SSR `5xx`).
+
 ```graphql
 scalar DateTime  # RFC 3339 UTC timestamp (ISO-8601)
 scalar Date      # Calendar date YYYY-MM-DD (no time/tz)
 
-# --- Canonical Enums (exact parity with protos/shared_proto/v1/anime.proto) ---
-enum AnimeType { TV MOVIE OVA ONA SPECIAL TV_SPECIAL TV_SHORT MUSIC PV CM OTHER UNKNOWN }
-enum AnimeStatus { ONGOING FINISHED UPCOMING CANCELLED UNKNOWN }
-enum AnimeRating { G PG PG13 R RPLUS RX UNKNOWN }
+# --- Canonical Enums (parity with protos/shared_proto/v1/anime.proto; *_UNKNOWN mapped to null) ---
+enum AnimeType { TV MOVIE OVA ONA SPECIAL TV_SPECIAL TV_SHORT MUSIC PV CM OTHER }
+enum AnimeStatus { ONGOING FINISHED UPCOMING CANCELLED }
+enum AnimeRating { G PG PG13 R RPLUS RX }
 enum AnimeSeason { WINTER SPRING SUMMER FALL }
-enum AnimeSort { POPULARITY_DESC SCORE_DESC RELEASE_DATE_DESC RECENTLY_ADDED HIDDEN_GEMS }
-enum CharacterRole { MAIN SUPPORTING BACKGROUND UNKNOWN }
-enum CompanyRole { STUDIO PRODUCER LICENSOR UNKNOWN }
+enum AnimeSort { POPULARITY_DESC SCORE_DESC RELEASE_DATE_DESC RELEASE_DATE_ASC HIDDEN_GEMS }
+enum CharacterRole { MAIN SUPPORTING BACKGROUND }
+enum CompanyRole { STUDIO PRODUCER LICENSOR }
 enum SourceMaterialType {
+  # All 27 non-UNKNOWN values from protos/shared_proto/v1/anime.proto (UNKNOWN -> null)
   ORIGINAL MANGA LIGHT_NOVEL VISUAL_NOVEL GAME WEB_MANGA WEB_NOVEL NOVEL
   ONE_SHOT DOUJINSHI KOMA_4 MIXED_MEDIA MUSIC RADIO BOOK PICTURE_BOOK
-  CARD_GAME OTHER UNKNOWN MANHWA MANHUA COMIC LIVE_ACTION ILLUSTRATION
+  CARD_GAME OTHER MANHWA MANHUA COMIC LIVE_ACTION ILLUSTRATION
+  WESTERN_MEDIA WEBTOON FAIRY_TALE SHORT_STORY
 }
 enum RelationType {
   ADAPTATION ALTERNATIVE_SETTING ALTERNATIVE_VERSION CHARACTER CROSSOVER
   FULL_STORY OTHER PARENT_STORY PREQUEL SAME_FRANCHISE SAME_SETTING
   SEQUEL SIDE_STORY SPIN_OFF SUMMARY
+}
+enum SourceMaterialRelationType {
+  ADAPTATION SOURCE SPIN_OFF ALTERNATIVE OTHER CHARACTER SEQUEL PREQUEL
+  PARENT_STORY SIDE_STORY
+}
+
+# --- Structured Media Delivery (F-07: Postgres MirroredImageRef -> BFF HMAC-signed imgproxy URL) ---
+enum ImagePreset { CARD_COVER CARD_COVER_2X DETAIL_POSTER BANNER AVATAR }
+
+type MediaImage {
+  width: Int!
+  height: Int!
+  url(preset: ImagePreset!): String!
 }
 
 # --- Lookup Unions (Decision 4.2.1, R-17) ---
@@ -974,7 +1006,7 @@ type EntityNotFound {
 
 # --- Shared Typed Helper Objects (Proto map<string, T> -> sorted typed lists) ---
 type LocalizedTitle {
-  language: String!     # BCP 47 tag or title kind ("romaji", "english", "native", "ja", ...)
+  language: String!     # Canonical BCP 47 tag (e.g. "ja-Latn", "en", "ja")
   value: String!
 }
 
@@ -1017,22 +1049,21 @@ type EpisodeStreamingLink {
   url: String!
 }
 
-# --- Slim Card & Summary Projections (Decision 4.1 & Chunk 1 Review) ---
+# --- Slim Card & Summary Projections (Decision 4.1 & Pass 2 Block 1) ---
 type AnimeCard {
   id: ID!
   title: String!
-  titleRomaji: String            # Skip redundant titleEnglish on cards; show Romaji + Japanese
+  titleRomaji: String            # Strictly anime_title WHERE language = 'ja-Latn' (null if absent; no fallback to anime.title)
   titleJapanese: String
-  type: AnimeType!
-  status: AnimeStatus!
-  isOnHiatus: Boolean!           # Active hiatus badge for ONGOING works
-  nextEpisodeAt: DateTime        # UTC timestamp for airing badge (no nextEpisodeNumber on cards)
+  type: AnimeType                # Nullable: *_UNKNOWN maps to null
+  status: AnimeStatus            # Nullable: *_UNKNOWN maps to null
+  nextEpisodeAt: DateTime        # UTC timestamp for airing badge (no isOnHiatus on cards until airing agent closes hiatuses)
   season: AnimeSeason
   year: Int
-  episodeCount: Int
+  episodeCount: Int              # Nullable: storage placeholder 0 maps to null
   score: Float                   # score_weighted
-  coverUrl: String               # Primary cover image
-  genres: [String!]!
+  cover: MediaImage              # Primary mirrored cover with intrinsic dimensions & signed imgproxy presets
+  genres: [DefinedTerm!]!
   isNsfw: Boolean!
   viewerEntry: ViewerAnimeEntry  # M5 additive: null when logged out or not on user's list
   # Note: "Similar" / "Connections" card quick actions pass `card.id` to `similarAnime(animeId)`
@@ -1045,8 +1076,8 @@ type EpisodeCard {
   animeTitle: String!
   episodeNumber: Int!
   seasonNumber: Int
-  title: String
-  thumbnailUrl: String
+  title: String                  # Nullable: NULL and "" map to null (UI renders "Episode N")
+  thumbnail: MediaImage
   airedAt: DateTime
   durationSeconds: Int
   score: Float
@@ -1058,7 +1089,7 @@ type CharacterCard {
   id: ID!
   name: String!
   nameNative: String
-  imageUrl: String
+  image: MediaImage
   favoritesCount: Int
 }
 
@@ -1071,7 +1102,7 @@ type CompanySummary {
 type SourceMaterialSummary {
   id: ID!
   title: String!
-  medium: String!
+  type: SourceMaterialType!
 }
 
 # --- Rich Supporting Detail Types (exact parity with anime.proto) ---
@@ -1082,10 +1113,10 @@ type ScoreSummary {
 }
 
 type AnimeImages {
-  # Capped to 1-2 curated URLs per category by default to keep detail payloads lean
-  covers: [String!]!
-  posters: [String!]!
-  banners: [String!]!
+  # Capped to 1-2 curated mirrored images per category by default to keep detail payloads lean
+  covers: [MediaImage!]!
+  posters: [MediaImage!]!
+  banners: [MediaImage!]!
 }
 
 type TrailerEntry {
@@ -1154,7 +1185,7 @@ type AnimeCompanyEntry {
 }
 
 type SourceMaterialRelation {
-  relationType: String!
+  relationType: SourceMaterialRelationType!
   sourceMaterial: SourceMaterialSummary!
   status: AnimeStatus
   chapters: Int
@@ -1165,13 +1196,13 @@ type VoiceActorSummary {
   name: String!
   nativeName: String
   language: String               # BCP 47
-  image: String
+  image: MediaImage
 }
 
 type EpisodeCharacterCredit {
   characterId: ID                # Present when resolved to a canonical Character row
   name: String!
-  role: CharacterRole!
+  role: CharacterRole            # Nullable: *_UNKNOWN maps to null
   voiceActors: [VoiceActorSummary!]!
 }
 
@@ -1184,27 +1215,27 @@ type EpisodeStaffCredit {
 type Anime {
   id: ID!
   title: String!
+  titleRomaji: String            # Strictly anime_title WHERE language = 'ja-Latn' (null if absent)
   titleEnglish: String
   titleJapanese: String
   titles: [LocalizedTitle!]!
   synonyms: [String!]!
-  type: AnimeType!
-  status: AnimeStatus!
-  isOnHiatus: Boolean!
-  rating: AnimeRating!
+  type: AnimeType                # Nullable: *_UNKNOWN maps to null
+  status: AnimeStatus            # Nullable: *_UNKNOWN maps to null
+  rating: AnimeRating            # Nullable: *_UNKNOWN maps to null
   season: AnimeSeason
   year: Int
   month: Int
   countryOfOrigin: String        # ISO 3166-1 alpha-2
-  sourceMaterial: String
-  episodeCount: Int
+  sourceMaterial: SourceMaterialType  # Nullable: *_UNKNOWN maps to null
+  episodeCount: Int              # Nullable: storage placeholder 0 maps to null
   durationSeconds: Int
   isNsfw: Boolean!
   airedDates: AiredDates
   broadcast: BroadcastInfo
-  hiatus: AnimeHiatus
+  hiatus: AnimeHiatus            # Detail page only (omitted from AnimeCard until airing agent closes hiatuses)
   score: ScoreSummary
-  images(limitPerCategory: Int = 2): AnimeImages!
+  images(limitPerCategory: Int = 2): AnimeImages!  # Validated 0..=10 (BAD_USER_INPUT outside range)
   trailers: [TrailerEntry!]!
   # AI-only text fields (nullable until AgentService populates; zero provider fallback)
   synopsis: String
@@ -1214,11 +1245,11 @@ type Anime {
   mood: [String!]!
   spoilers: String               # Isolated behind explicit spoiler toggle in UI
   # Structured taxonomy, music & companies
-  genres: [String!]!
-  tags: [String!]!
+  genres: [DefinedTerm!]!
+  tags: [DefinedTerm!]!
   themes: [ThemeEntry!]!
-  demographics: [String!]!
-  contentWarnings: [String!]!
+  demographics: [DefinedTerm!]!
+  contentWarnings: [DefinedTerm!]!
   openingThemes: [ThemeSong!]!
   endingThemes: [ThemeSong!]!
   companies: [AnimeCompanyEntry!]!
@@ -1233,6 +1264,7 @@ type Anime {
   episodes(first: Int = 25, after: String): EpisodeCardConnection
   characters(role: CharacterRole, first: Int = 20, after: String): AnimeCharacterConnection
   viewerEntry: ViewerAnimeEntry  # M5 additive
+  refreshHintToken: String       # Generated per request in resolver ONLY when next_refresh_at <= now & not stale-on-error (never stored in moka)
 }
 
 type Episode {
@@ -1241,7 +1273,7 @@ type Episode {
   animeTitle: String!
   episodeNumber: Int!
   seasonNumber: Int
-  title: String
+  title: String                  # Nullable: NULL and "" map to null (UI renders "Episode N"; anime.proto uses optional string title = 12)
   titleRomaji: String
   titleJapanese: String
   titles: [LocalizedTitle!]!
@@ -1250,13 +1282,14 @@ type Episode {
   score: Float
   isFiller: Boolean!
   isRecap: Boolean!
-  images: [String!]!             # Capped to 1-2 by default
+  images: [MediaImage!]!         # Capped to 1-2 curated mirrored images by default
   synopsis: String               # AI-only, nullable
   spoilers: String               # Isolated behind spoiler toggle
   streamingLinks: [EpisodeStreamingLink!]!
   sources: [ExternalSource!]!
   characters: [EpisodeCharacterCredit!]!
   staff: [EpisodeStaffCredit!]!
+  refreshHintToken: String       # Generated per request in resolver ONLY when next_refresh_at <= now & not stale-on-error (never stored in moka)
 }
 
 type Character {
@@ -1265,10 +1298,10 @@ type Character {
   nameNative: String
   nameVariations: [String!]!
   nicknames: [String!]!
-  images: [String!]!             # Capped to 1-2 by default
+  images: [MediaImage!]!         # Capped to 1-2 curated mirrored images by default
   favoritesCount: Int
   description: String            # AI-only, nullable
-  traits: [String!]!
+  traits: [DefinedTerm!]!
   attributes: [CharacterAttribute!]!
   spoilers: String               # Isolated behind spoiler toggle
   spoilerAttributes: [CharacterAttribute!]!
@@ -1276,11 +1309,12 @@ type Character {
   sources: [ExternalSource!]!
   appearances(includeNsfw: Boolean = false, first: Int = 20, after: String): CharacterAppearanceConnection
   mangaography: [SourceAppearance!]!
+  refreshHintToken: String       # Generated per request in resolver ONLY when next_refresh_at <= now & not stale-on-error (never stored in moka)
 }
 
 type SourceAppearance {
   title: String!
-  role: CharacterRole!
+  role: CharacterRole            # Nullable: *_UNKNOWN maps to null
 }
 
 type Company {
@@ -1316,29 +1350,30 @@ type UnresolvedAnimeRelation {
 type DiscoveryFeed {
   currentlyAiring: [AnimeCard!]
   topRated: [AnimeCard!]
-  recentlyAdded: [AnimeCard!]
+  newestReleases: [AnimeCard!]               # RELEASE_DATE_DESC filtered by aired_from <= now() (excludes UPCOMING)
+  upcoming: [AnimeCard!]                     # Optional shelf: RELEASE_DATE_ASC filtered by aired_from > now()
   hiddenGems: [AnimeCard!]
-  recommendedForYou: [PersonalizedShelf!]  # M5 additive (null when logged out)
+  recommendedForYou: [PersonalizedShelf!]    # M5 additive (null when logged out)
 }
 
 type AnimeCharacterEntry {
-  role: CharacterRole!
+  role: CharacterRole                        # Nullable: *_UNKNOWN maps to null
   character: CharacterCard!
 }
 
 type CharacterAppearance {
-  role: CharacterRole!
+  role: CharacterRole                        # Nullable: *_UNKNOWN maps to null
   anime: AnimeCard!
 }
 
 type AnimeSuggestion {
   id: ID!
   title: String!
-  titleRomaji: String            # Consistent with AnimeCard
+  titleRomaji: String            # Strictly anime_title WHERE language = 'ja-Latn' (null if absent)
   titleJapanese: String
-  type: AnimeType!
+  type: AnimeType                # Nullable: *_UNKNOWN maps to null
   year: Int
-  coverUrl: String
+  cover: MediaImage
 }
 
 type CompanySuggestion {
@@ -1352,6 +1387,19 @@ type FacetCount {
   count: Int!
 }
 
+# A genre, tag, demographic, content warning, or character trait: the key every spelling
+# shares and the word's one label. Filters take the key.
+type DefinedTerm {
+  key: String!
+  name: String!
+}
+
+type DefinedTermFacet {
+  key: String!
+  name: String!
+  count: Int!
+}
+
 type ThemeFacet {
   name: String!
   description: String
@@ -1359,11 +1407,11 @@ type ThemeFacet {
 }
 
 type AnimeFilterFacets {
-  genres: [FacetCount!]!
-  tags: [FacetCount!]!
+  genres: [DefinedTermFacet!]!
+  tags: [DefinedTermFacet!]!
   themes: [ThemeFacet!]!
-  demographics: [FacetCount!]!
-  contentWarnings: [FacetCount!]!
+  demographics: [DefinedTermFacet!]!
+  contentWarnings: [DefinedTermFacet!]!
   countries: [FacetCount!]!           # ISO 3166-1 alpha-2 codes present in catalogue
   streamingPlatforms: [FacetCount!]!  # Active platforms present in catalogue
   atmosphere: [FacetCount!]!          # M3/M4 approved feel terms
@@ -1386,6 +1434,8 @@ type AiringSlot {
 #     demographics, companyIds, countryOfOrigin, streamingPlatforms): OR (match any selected).
 #   - Multi-value taxonomies (genres, tags, themes): AND (must match all selected).
 #   - Exclusions (excludeGenres, excludeTags, excludeContentWarnings): NONE (MUST_NOT).
+#   - Missing-data storage placeholders (`episode_count = 0`, `*_UNKNOWN`) are ALWAYS excluded
+#     from equality and range filters (`episodeCount`, `types`, `statuses`, `ratings`, `sourceMaterials`).
 input IntRangeInput { min: Int max: Int }
 input FloatRangeInput { min: Float max: Float }
 
@@ -1399,7 +1449,7 @@ input AnimeBrowseFilterInput {
   score: FloatRangeInput
   episodeCount: IntRangeInput
   durationSeconds: IntRangeInput
-  genres: [String!]
+  genres: [String!]              # DefinedTerm keys, as are the tag, demographic and warning fields
   excludeGenres: [String!]
   tags: [String!]
   excludeTags: [String!]
@@ -1423,7 +1473,7 @@ input AnimeSearchFilterInput {
   score: FloatRangeInput
   episodeCount: IntRangeInput    # Add integer payload index in Qdrant alongside company_ids/themes
   durationSeconds: IntRangeInput
-  genres: [String!]
+  genres: [String!]              # DefinedTerm keys, as are the tag, demographic and warning fields
   excludeGenres: [String!]
   tags: [String!]
   excludeTags: [String!]
@@ -1524,9 +1574,9 @@ type GraphPath {
 }
 
 type AnimeComparison {
-  anime: [AnimeCard!]!           # 2 to 3 compared works
-  sharedGenres: [String!]!
-  sharedTags: [String!]!
+  anime: [AnimeCard!]!           # 2 compared works
+  sharedGenres: [DefinedTerm!]!
+  sharedTags: [DefinedTerm!]!
   sharedThemes: [String!]!
   sharedCompanies: [CompanySummary!]!
   sharedCharacters: [CharacterCard!]!
@@ -1564,7 +1614,7 @@ type ExtractedSearchFilter {
   score: FloatRange
   episodeCount: IntRange
   durationSeconds: IntRange
-  genres: [String!]!
+  genres: [String!]!             # DefinedTerm keys, as are the tag, demographic and warning fields
   excludeGenres: [String!]!
   tags: [String!]!
   excludeTags: [String!]!
@@ -1617,23 +1667,23 @@ type ViewerPreferences {
   showNsfw: Boolean!
   preferredTitleLanguage: String!         # "ROMAJI" | "ENGLISH" | "JAPANESE"
   allowAiTasteProfile: Boolean!           # Default false; explicit opt-in consent before AI writes Viewer.tasteSummary
-  avoidGenres: [String!]!
-  avoidTags: [String!]!
-  avoidContentWarnings: [String!]!
+  avoidGenres: [String!]!                 # DefinedTerm keys
+  avoidTags: [String!]!                   # DefinedTerm keys
+  avoidContentWarnings: [String!]!        # DefinedTerm keys
 }
 
 type Viewer {
   id: ID!
   username: String!
   displayName: String
-  avatarUrl: String
+  avatar: MediaImage
   tasteSummary: String                    # Private AI-generated & user-editable summary; null unless allowAiTasteProfile=true (purged on revoke)
   linkedAccounts: [LinkedAccount!]!       # Multiple external providers linked to one Echora user
   preferences: ViewerPreferences!
   # Reuses AnimeCardConnection directly (nullable — separate RPC per R-02)
   watchlist(
     status: WatchStatus
-    sort: AnimeSort = RECENTLY_ADDED
+    sort: AnimeSort = POPULARITY_DESC
     first: Int = 20
     after: String
   ): AnimeCardConnection
@@ -1734,12 +1784,15 @@ type PersonalizedShelf {
 | `GET /health/live` / `/health/ready` | `200 OK` / `503 Service Unavailable` | `application/json` | `no-store` | — | Never cached |
 
 - **Idempotency Rules:**
-  - **All Read Queries (`POST`/`GET /graphql` queries, `POST /api/v1/search/visual`):** Strictly idempotent and safe to retry automatically on `retryable: true` (`UPSTREAM_TIMEOUT`, `SERVICE_UNAVAILABLE`). Refresh-on-open side effects are coalesced via Redis `SET NX EX 60s` + Temporal `WORKFLOW_ID_REUSE_POLICY_USE_EXISTING`.
+  - **All Read Queries (`POST /graphql` queries, `POST /api/v1/search/visual`):** Strictly idempotent and safe to retry automatically on `retryable: true` (`UPSTREAM_TIMEOUT`, `SERVICE_UNAVAILABLE`). Post-load `POST /api/v1/refresh-hint` beacons are coalesced by `UpdateService`'s `15 min` in-memory dedupe map + Temporal `WORKFLOW_ID_REUSE_POLICY_USE_EXISTING`.
   - **Milestone 5 Mutations (`POST /graphql`):** State mutations are naturally idempotent by composite key (`upsertWatchlistEntry(animeId, status, score, progress)` → upsert by `(user_id, anime_id)`) or require an explicit client-generated `idempotencyKey: UUID!` forwarded to `UsersService` for non-idempotent actions (e.g., triggering a MAL/AniList import job).
 
 ### 5.3 Downstream gRPC Contract Delta (`protos/` & `crates/echora_protos`)
 
-#### A. `protos/postgres_service/v1/postgres_service.proto` Additions
+#### A. `protos/postgres_service/v1/postgres_service.proto` & `protos/shared_proto/v1/anime.proto` Additions
+
+- **Shared `MirroredImageRef` message (`postgres_service.proto`, `F-07`):** Every public card/detail projection (`AnimeCard`, `AnimeDetail`, `EpisodeCard`, `CharacterCard`, `AnimeSuggestion`, etc.) returns pure mirrored metadata **`MirroredImageRef { string sha256 = 1; string ext = 2; int32 width = 3; int32 height = 4; }`** (zero CDN hostnames, pixel presets, or HMAC keys in `PostgresService`; `crates/backend` signs `imgproxy` URLs).
+- **Pre-production `anime.proto` cleanup (`F-01`, `Q-06`):** Change `Episode.title` to **`optional string title = 12`** before production (proto3 wire-compatible) so database `NULL` episode titles survive the wire instead of arriving as `""`. Leave `AnimeImages` in `anime.proto`, `merge.proto`, and `postgres_service.proto` **100% untouched** (`GAP-11`).
 
 | Milestone | New RPC | Request → Response Summary | Why Needed / Compatibility Note |
 |---|---|---|---|
@@ -1778,7 +1831,7 @@ flowchart LR
 ```
 
 - **Code-first Rust as single source of truth:** `async-graphql`'s built-in `Schema::sdl()` exports deterministic SDL without running a live server or enabling production introspection. `utoipa` exports the OpenAPI 3.1 spec for `POST /api/v1/search/visual` (`multipart/form-data` + error schema).
-- **Frontend consumption (framework-agnostic):** Whether the frontend lives in this monorepo (`web/`) or a separate repo, `@graphql-codegen/cli` reads `schema.graphql` directly (with explicit scalar mappings `DateTime: string`, `Date: string`, `ID: string`) and `openapi-typescript` reads `visual-search.json`.
+- **Frontend consumption (framework-agnostic, `Q-01`):** `web/` starts inside this monorepo treated strictly as an independent project so it can split into its own repo later without changing CI/deploy mechanics. `@graphql-codegen/cli` reads `schema.graphql` directly (explicit scalar mappings `DateTime`/`Date`/`ID` → `string`), emits `persisted-documents.json` (mounted to `crates/backend` via a Helm ConfigMap with a `900 KiB` CI guard), and `openapi-typescript` reads `visual-search.json`.
 
 ### 5.5 Phase 5 Trade-Off Analysis & Decisions (`[Decided]`)
 
@@ -1788,7 +1841,7 @@ flowchart LR
 
 #### `Decision 5.2` — HTTP Caching Headers, `ETag` (`304`) & Idempotency Rules — `[Decided]` → Option A
 
-> **Decision (`[Decided]`):** Adopt **Option A** — lock Section 5.2 HTTP status codes, `Cache-Control` + `Vary` headers, and read/mutation idempotency rules, starting **without** custom BFF `ETag` hashing on `GET /graphql` APQ responses (relying on short CDN/browser TTLs, NATS `< 1 s` L1/L2 invalidation, Brotli/Gzip compression, and optional edge CDN auto-ETags). Rejected Option B (BFF-side JSON hashing adds CPU/buffering overhead for minimal bandwidth gain on compressed GraphQL payloads; remains additive later if profiling ever warrants it).
+> **Decision (`[Decided]`):** Adopt **Option A** — lock Section 5.2 HTTP status codes, `Cache-Control: no-store` + `Vary` headers on `POST /graphql` Trusted Documents (zero `GET /graphql` edge caching at Launch per `Decision 3.1B`), and read/mutation idempotency rules, starting **without** custom BFF `ETag` hashing (relying on Brotli/Gzip compression and in-process L1 `moka` `<= 60 s` TTL caching). Rejected Option B (BFF-side JSON hashing adds CPU/buffering overhead for minimal bandwidth gain on compressed GraphQL payloads; remains additive later if profiling ever warrants it).
 
 #### `Decision 5.3` — Downstream gRPC Proto Delta (`ListAnimeEpisodes` vs. Modifying `ListEpisodes`) — `[Decided]` → Option A
 
@@ -1808,7 +1861,7 @@ flowchart LR
 
 *Verification notes (Phase 6 research & repo workspace audit):*
 - **Workspace audit:** Inspected root `Cargo.toml` (Rust Edition `2024`, MSRV `1.92`, resolver `3`, `unsafe_code = "forbid"`, `missing_docs = "warn"`, `clippy::all + pedantic` under `-D warnings`, `wildcard_enum_match_arm = "deny"`, `unwrap_used`/`expect_used` warnings; existing pinned versions `tokio 1.45`, `tonic 0.14`, `prost 0.14`, `async-nats 0.53`, `temporalio-client 1.3`, `opentelemetry 0.32`, `tracing-opentelemetry 0.33`, `mimalloc 0.1`, `uuid 1.16`), `crates/AGENTS.md` (thin binary over library crate pattern: `postgres_db` + `postgres_service`, `temporal_workflows` + `update_service`; `target-cpu=x86-64-v3`; 500 LOC/file & 50 LOC/function caps), and `crates/common/src/config.rs` (`CommonSettings` env → `.env` → validated defaults).
-- **External Rust ecosystem verification (2025–2026):** Verified `axum 0.8` (`axum::serve(...).with_graceful_shutdown(...)`, `/{id}` path syntax, `http 1.0`), `async-graphql 7` + `async-graphql-axum 7` (`dataloader`, `tracing`, `apollo_persisted_queries`), `tower 0.5` + `tower-http 0.6`, `tower_governor 0.8` (Axum 0.8 / Tower 0.5 compatible GCRA), `moka 0.12` (`future` single-flight), `fred` vs. `redis-rs` (`ConnectionManager`) for Tokio + Cluster + built-in tracing/metrics, `imagesize` (zero-allocation header-only width/height parsing to prevent decompression bombs), `tokio_util::sync::CancellationToken` + `TaskTracker`, and Tonic 0.14 resilience watchouts (including wrapping `.ready().await` inside explicit timeouts and retrying idempotent reads cleanly inside typed gRPC adapters since `http::Request` is not `Clone`).
+- **External Rust ecosystem verification (2025–2026):** Verified `axum 0.8` (`axum::serve(...).with_graceful_shutdown(...)`, `/{id}` path syntax, `http 1.0`), `async-graphql 7` + `async-graphql-axum 7` (`dataloader`, `tracing`, `apollo_persisted_queries` for read-only Trusted Documents), `tower 0.5` + `tower-http 0.6`, `tower_governor 0.8` (Axum 0.8 / Tower 0.5 compatible GCRA), `moka 0.12` (`future` byte-budgeted L1 cache), `hmac` + `sha2` (HMAC-SHA256 `imgproxy` URL signing), `imagesize` (zero-allocation header-only width/height parsing to prevent decompression bombs), `tokio_util::sync::CancellationToken` + `TaskTracker`, and Tonic 0.14 resilience watchouts (including wrapping `.ready().await` inside explicit timeouts and retrying idempotent reads cleanly inside typed gRPC adapters since `http::Request` is not `Clone`).
 
 ### 6.1 Cargo Workspace & Module Architecture
 
@@ -1823,37 +1876,37 @@ crates/
 │   │   ├── error.rs                   # Canonical AppError, ErrorCode, tonic::Status -> ErrorExtensions
 │   │   ├── ports/                     # Narrow async traits (Hexagonal Architecture, Section 1.5)
 │   │   │   ├── mod.rs
-│   │   │   ├── catalogue.rs           # CatalogueReadPort (Get*, Browse*, List*ByIds, Redirect, Facets, Typeahead)
+│   │   │   ├── catalogue.rs           # CatalogueReadPort (GetAnimeDetail, Browse*, List*ByIds, Redirect, Facets, Typeahead)
 │   │   │   ├── search.rs              # VectorSearchPort (and later AgentDiscoveryPort)
-│   │   │   ├── cache.rs               # EntityCachePort (L1 moka + L2 Redis + stale-on-error envelope)
-│   │   │   └── refresh.rs             # RefreshTriggerPort (Temporal user-refresh dispatch)
+│   │   │   ├── cache.rs               # CacheStore trait (L1 moka at Launch; Growth L2 Valkey seam + stale-on-error envelope)
+│   │   │   └── refresh.rs             # RefreshTriggerPort (UpdateService.RequestRefresh over Tonic gRPC; zero Temporal SDK)
 │   │   ├── use_cases/                 # Shared orchestration (reused by GraphQL & companion HTTP routes!)
 │   │   │   ├── mod.rs
-│   │   │   ├── anime_detail.rs        # Cache waterfall + GetAnime/GetAnimeRedirect + 4-stage refresh gate
+│   │   │   ├── anime_detail.rs        # Pure L1 moka waterfall + single-flight refresh + GetAnimeDetail/GetAnimeRedirect
 │   │   │   ├── anime_search.rs        # Shared text/visual/multimodal Vector -> AnimeCardLoader hydration
 │   │   │   ├── visual_validation.rs   # 5 MiB cap + magic bytes + imagesize (<= 4096x4096) check
-│   │   │   └── refresh_gate.rs        # Bot skip -> due check -> Redis 60s lock -> per-min cap -> semaphore
+│   │   │   ├── refresh_gate.rs        # Stateless HMAC refreshHintToken sign/verify (60s TTL) + 1/5min IP cap -> semaphore
+│   │   │   └── media_signer.rs        # HMAC-SHA256 imgproxy preset URL signer (IMGPROXY_KEY/IMGPROXY_SALT)
 │   │   ├── models/                    # Public View Models (exempt from 500 LOC cap per CODING_STYLE.md)
-│   │   │   ├── mod.rs                 # Anime, AnimeCard, Episode, EpisodeCard, Character, PartialSource, ...
+│   │   │   ├── mod.rs                 # Anime, AnimeCard, MediaImage, Episode, EpisodeCard, Character, PartialSource, ...
 │   │   │   ├── filters.rs             # AnimeBrowseFilterInput, AnimeSearchFilterInput, IntRangeInput, ...
-│   │   │   └── mappers/               # Exhaustive prost -> View Model pure ACL mapping functions
+│   │   │   └── mappers/               # Exhaustive prost -> View Model pure ACL mapping functions (placeholder -> null)
 │   │   ├── graphql/                   # async-graphql Schema, QueryRoot, DataLoaders, complexity weights
-│   │   │   ├── mod.rs                 # build_graphql_schema(...) + Schema::sdl() helper
+│   │   │   ├── mod.rs                 # build_graphql_schema(...) + Schema::sdl() + Trusted Documents allowlist
 │   │   │   ├── context.rs             # Per-request RequestContext (fresh DataLoaders, BotFlag, UserContext)
-│   │   │   ├── loaders.rs             # AnimeCardLoader, CharacterCardLoader, EpisodeCardLoader, CompanyLoader, ...
+│   │   │   ├── loaders.rs             # Cache-aware loaders (Value = Result<Card, LoadError>, max_batch_size(100))
 │   │   │   └── resolvers/             # Split by domain: anime.rs, browse.rs, search.rs, schedule.rs, facets.rs
 │   │   └── adapters/                  # Concrete infrastructure implementations of ports/
 │   │       ├── mod.rs
-│   │       ├── grpc/                  # Tonic channels, W3C traceparent interceptor, timeout/retry/circuit breaker
-│   │       ├── cache/                 # L1 moka + L2 Redis (DB 3) + NATS ephemeral JetStream invalidator
-│   │       └── temporal.rs            # Bounded semaphore background Refresh*Workflow starter
-│   └── tests/                         # GraphQL execution + DataLoader batching + fake-port tests
+│   │       ├── grpc/                  # Headless DNS balance_channel (crates/common) + ClientTlsConfig::domain_name, grpc-timeout, breaker
+│   │       └── cache/                 # In-process byte-budgeted L1 moka + per-key single-flight stale-refresh guard
+│   └── tests/                         # GraphQL execution + DataLoader batching + fake-port + mocked-Tonic tests
 └── backend/                           # Thin binary crate (wiring, Axum router, Tower onion, lifecycle)
     └── src/
-        ├── main.rs                    # MiMalloc global allocator, CommonSettings + BackendSettings, OTel, serve
-        ├── router.rs                  # Axum Router (/graphql POST+GET, /api/v1/search/visual, /health/*)
-        ├── middleware.rs              # Tower onion (Trace -> CORS -> TrustedIP/Bot + Governor -> Timeout -> Limits -> Compress)
-        ├── handlers/                  # Thin HTTP handlers (graphql.rs, visual_search.rs, health.rs)
+        ├── main.rs                    # MiMalloc global allocator, CommonSettings + BackendSettings, OTel, dual-port serve (:8000 / :8007)
+        ├── router.rs                  # Axum Router (POST /graphql, /api/v1/refresh-hint, /api/v1/search/visual, /health/live|ready|upstream)
+        ├── middleware.rs              # Tower onion (Trace -> CORS -> TrustedIP/Bot + Governor -> Timeout -> Limits; no origin CompressionLayer)
+        ├── handlers/                  # Thin HTTP handlers (graphql.rs, refresh_hint.rs, visual_search.rs, health.rs)
         └── bin/
             └── export_schema.rs       # Deterministic offline exporter -> contracts/graphql/ & contracts/openapi/
 ```
@@ -1865,10 +1918,11 @@ Every workspace dependency is pinned in root `[workspace.dependencies]` (`defaul
 | Capability | Crate & Version | Already in Workspace? | Rationale / Features |
 |---|---|---|---|
 | **Async Runtime & Allocator** | `tokio 1.45`, `mimalloc 0.1`, `tokio-util 0.7` | `tokio`, `mimalloc` Yes (`tokio-util` new) | Matches `postgres_service`/`update_service`; `CancellationToken` + `TaskTracker` for unified shutdown |
-| **HTTP Server & Middleware** | `axum 0.8` (`multipart`), `tower 0.5`, `tower-http 0.6` (`trace`, `cors`, `timeout`, `compression-gzip`, `compression-br`, `limit`) | New | Hyper 1 / `http 1.0`, native `axum::serve(...).with_graceful_shutdown(...)`, zero-copy streaming multipart |
-| **GraphQL Engine & APQ** | `async-graphql 7` (`chrono`, `uuid`, `dataloader`, `tracing`, `apollo_persisted_queries`), `async-graphql-axum 7` | New | Built-in `DataLoader`, depth/complexity/directive guards, `Schema::sdl()`, APQ `GET`, and `tracing` feature (zero OTel crate skew) |
+| **HTTP Server & Middleware** | `axum 0.8` (`multipart`), `tower 0.5`, `tower-http 0.6` (`trace`, `cors`, `timeout`, `limit`) | New | Hyper 1 / `http 1.0`, native `axum::serve(...).with_graceful_shutdown(...)`, zero-copy streaming multipart; `compression-gzip`/`compression-br` removed (`F-10` — Cloudflare Free handles Zstandard compression) |
+| **GraphQL Engine & Trusted Docs** | `async-graphql 7` (`chrono`, `uuid`, `dataloader`, `tracing`, `apollo_persisted_queries`), `async-graphql-axum 7` | New | Built-in `DataLoader`, depth/complexity/directive guards, `Schema::sdl()`, read-only build-time Trusted Documents on `POST /graphql` (raw `query` rejected in prod), and `tracing` feature (zero OTel crate skew) |
 | **Tier 2 Rate Limiting** | `tower_governor 0.8` | New | Lock-free in-memory GCRA compatible with Axum 0.8 / Tower 0.5; custom trusted-proxy IP key extractor |
-| **L1 In-Process Cache** | `moka 0.12` (`future`) | New | Bounded TinyLFU async cache with built-in single-flight (`try_get_with`) preventing stampedes |
+| **L1 In-Process Cache** | `moka 0.12` (`future`) | New | Bounded TinyLFU async cache (`weigher` byte budget) + per-key single-flight stale-refresh guard |
+| **Media URL Signing (`imgproxy`)** | `hmac`, `sha2`, `base64` | `base64` / `sha2` Check workspace | Computes HMAC-SHA256 URL signatures over semantic `imgproxy` presets (`IMGPROXY_KEY` + `IMGPROXY_SALT`) |
 | **L2 Shared Valkey Cache (Deferred at Launch)** | **`redis 1.0+` (`redis-rs` + `ConnectionManager`)** *(deferred behind `CacheStore` trait; not in M1 `crates/backend`)* | Deferred | Added only at Growth when replicas pass `~4` or PG CPU hits §13.3 (`backend:` key prefix; refresh deduplication lives in `update_service`, not BFF Redis) |
 | **Image Header Validation** | `imagesize 0.13` *(or `infer` + `imagesize`)* | New | Reads magic bytes + width×height from header bytes only (`<= 4096×4096`) in microseconds with **zero** bitmap decompression |
 | **Companion OpenAPI Spec** | `utoipa 5` | New | Compile-time OpenAPI 3.1 JSON export for `POST /api/v1/search/visual` (and future M5 `/api/v1/library/import`) |
@@ -1881,31 +1935,35 @@ flowchart LR
     subgraph ClientCall["Typed gRPC Adapter (per downstream service)"]
         CB["Circuit Breaker<br/>(Closed / Open / Half-Open)<br/>Fails fast in < 1 ms when open"]
         Retry["Idempotent Read Retry<br/>(Max 1 retry + 20-50 ms jitter<br/>ONLY on UNAVAILABLE / GOAWAY)"]
-        TO["Hard tokio::time::timeout<br/>(Wraps .ready().await + RPC;<br/>prevents Tonic .ready() hang)"]
+        TO["Cumulative Operation Deadline<br/>(Wraps .ready().await + retries;<br/>propagates grpc-timeout via set_timeout;<br/>skips retry if remaining < 50 ms)"]
         Trace["W3C traceparent<br/>Client Interceptor"]
-        Chan["Tonic HTTP/2 Channel<br/>(connect_lazy, tcp_nodelay,<br/>keepalive 30s, gzip, mTLS)"]
+        Chan["Tonic Balance Channel<br/>(Headless DNS 15-30s refresh,<br/>ClientTlsConfig::domain_name,<br/>keepalive 30s, gzip, mTLS)"]
         CB --> Retry --> TO --> Trace --> Chan
     end
 ```
 
 #### Per-Downstream Timeout, Retry & Circuit Breaker Budgets
 
-| Downstream Call | Hard Timeout (incl. `.ready()`) | Safe Retry Policy | Circuit Breaker Trigger & Recovery |
+> **Cumulative Deadline & Server Aging Rule (`F-05`):** Each row's timeout is **one overall per-operation deadline** covering attempt 1 + jitter + any retry (so retries never double the budget), propagated on the wire via `request.set_timeout(remaining)` (`grpc-timeout`), skipping retries whenever `remaining < 50 ms`. All Rust Tonic servers set `max_connection_age(300s)` + `max_connection_age_grace(15s)` (Python `grpc.aio` servers set `grpc.max_connection_age_ms = 300_000` and `grpc.max_connection_age_grace_ms = 15_000`).
+>
+> **Cache-Aware Card `DataLoader` Rule (`F-11`):** `AnimeCardLoader`, `CharacterCardLoader`, and `EpisodeCardLoader` check `moka` per ID first, batch only cache misses to `PostgresService.List*ByIds` (`max_batch_size(100)`, default `1 ms` delay), and return per-key **`Value = Result<Card, LoadError>`** so genuinely absent IDs omit the key (`null` without error) while failed uncached IDs resolve to `null` + `errors[]` without discarding cached hits. Single-batch root resolvers (`search`) call the cache+port helper directly to skip the `1 ms` loader delay.
+
+| Downstream Call | Overall Operation Deadline (incl. `.ready()` + retry, sent as `grpc-timeout`) | Safe Retry Policy | Circuit Breaker Trigger & Recovery |
 |---|---|---|---|
-| **`PostgresService` — Detail / Redirect / Typeahead** | `250 ms` | **1 retry** (+ 20–40 ms jitter) on `UNAVAILABLE` / H2 reset only | Open 10 s after 5 consecutive transport failures (or >50% over 20 calls); half-open probes 1 call; cached reads serve L2 stale-on-error |
+| **`PostgresService` — Detail / Redirect / Typeahead** | `250 ms` | **1 retry** (+ 20–40 ms jitter) on `UNAVAILABLE` / H2 reset only | Open 10 s after 5 consecutive transport OR **`DEADLINE_EXCEEDED`** failures (or >50% over 20 calls); half-open probes 1 call; cached reads serve L1 `moka` stale-on-error (`F-10` — no duplicate per-entry `retry_after`) |
 | **`PostgresService` — Browse / List / Facets** | `500 ms` | **1 retry** (+ 20–50 ms jitter) on `UNAVAILABLE` only | Same channel breaker |
 | **`PostgresService` — Knowledge Graph (M2)** | `2,200 ms` *(above Postgres 2 s statement timeout)* | **0 retries** *(avoid doubling expensive graph walks)* | Same channel breaker |
 | **`VectorService` — Text / Similarity** | `600 ms` | **1 retry** on `UNAVAILABLE` only (never on `DEADLINE_EXCEEDED`) | Dedicated `VectorService` breaker (open 15 s → fails fast so `/anime/:id` doesn't stall waiting for `similarAnime`) |
 | **`VectorService` — Visual / Image** | `1,200 ms` | **0 retries** *(avoid re-sending 5 MiB multipart image)* | Shares `VectorService` breaker |
 | **`AgentService` — `aiSearch` (M3)** | `5,000 ms` | **0 retries** *(LLM latency too high)* | Dedicated `AgentService` breaker (open 20 s) |
-| **Redis (L2 Cache & Tier 3 Locks/Quotas)** | `50 ms` | **0 retries** *(fail-open immediately!)* | Dedicated Redis breaker (open 10 s → bypasses to Postgres/local caps cleanly) |
+| **Valkey L2 Cache *(Growth-only behind `CacheStore`)*** | `50 ms` | **0 retries** *(fail-open immediately!)* | Dedicated Valkey breaker once enabled at Growth (not deployed in M1) |
 | **`UpdateService` — `RequestRefresh` (`:8006`)** | `500 ms` inside **bounded `Semaphore(32)`** background task | **0 retries** *(best-effort SWR)* | Drops silently with metric if semaphore saturated or `update_service` unreachable |
 
 #### Unified Graceful Shutdown Sequence (`SIGINT` / `SIGTERM`)
 1. **Signal received** (`tokio::signal::ctrl_c()` or Unix `SIGTERM`).
 2. **Flip readiness flag (`AtomicBool`) to `false`** → `GET /health/ready` immediately returns `503` so Ingress/load balancer drains traffic off this replica (optional configurable `BACKEND_SHUTDOWN_DRAIN_DELAY_MS` for K8s endpoint propagation).
 3. **HTTP Server Drain:** `axum::serve(listener, app).with_graceful_shutdown(...)` stops accepting new connections and waits up to `BACKEND_SHUTDOWN_TIMEOUT_SECS` (default `15 s`) for in-flight HTTP requests to finish.
-4. **Background Task Drain:** Cancel master `CancellationToken` → stops the NATS JetStream cache-invalidation consumer cleanly and awaits in-flight bounded Temporal refresh tasks via `TaskTracker::close()` + `wait()` (with timeout cap).
+4. **Background Task Drain:** Cancel master `CancellationToken` → awaits in-flight bounded `UpdateService.RequestRefresh` background tasks via `TaskTracker::close()` + `wait()` (with timeout cap).
 5. **Telemetry Flush:** Call `telemetry.shutdown()` to flush final OpenTelemetry traces/metrics before exit.
 
 ### 6.4 Configuration Schema (`BackendSettings`)
@@ -1914,51 +1972,53 @@ Follows `crates/common/src/config.rs` (`CommonSettings` env → `.env` → valid
 
 | Setting Group | Environment Variables (Defaults) | Notes |
 |---|---|---|
-| **Server** | `BACKEND_HOST` (`0.0.0.0`), `BACKEND_PORT` (`8000`), `BACKEND_GLOBAL_TIMEOUT_MS` (`15000`), `BACKEND_SHUTDOWN_TIMEOUT_SECS` (`15`) | Port `8000` avoids dev collisions (`8001` vector, `8002` enrichment, `8003` review_page, `8004` postgres, `8005` agent) |
+| **Server** | `BACKEND_HOST` (`0.0.0.0`), `BACKEND_PORT` (`8000`), `BACKEND_SSR_PORT` (`8007`), `BACKEND_GLOBAL_TIMEOUT_MS` (`15000`), `BACKEND_SHUTDOWN_TIMEOUT_SECS` (`15`) | Port `8000` (public) + `8007` (internal SSR) avoid dev collisions (`8001` vector, `8002` enrichment, `8003` review_page, `8004` postgres, `8005` agent, `8006` update) |
 | **Downstream Endpoints** | `POSTGRES_SERVICE_URL` (`http://localhost:8004`), `VECTOR_SERVICE_URL` (`http://localhost:8001`), `UPDATE_SERVICE_URL` (`http://localhost:8006`), `AGENT_SERVICE_URL` (`http://localhost:8005`), `USERS_SERVICE_URL` (optional) | Validated URLs; optional TLS cert paths (`GRPC_TLS_CA_PATH`, `GRPC_TLS_CERT_PATH`, `GRPC_TLS_KEY_PATH`) for shared envs. **Zero `REDIS_URL`, zero `NATS_URL`, and zero `TEMPORAL_ADDRESS` in Milestone 1** (`R-16`). |
-| **Caching** | `BACKEND_L1_MAX_BYTES` (`536870912` = `512 MiB`), `BACKEND_ENTITY_FRESH_TTL_SECS` (`30` if edge cached / `60` if edge off), `BACKEND_ENTITY_STALE_TTL_SECS` (`3600`), `BACKEND_FACETS_TTL_SECS` (`900`) | Byte-budgeted in-process `moka` cache (`weigher`) + per-key single-flight stale-refresh guard + `1 h` bounded stale-on-error |
-| **Rate Limits & Refresh** | `BACKEND_RATE_LIMIT_RPS` (`30`), `BACKEND_RATE_LIMIT_BURST` (`60`), `BACKEND_REFRESH_CONCURRENCY` (`32`), `BACKEND_REFRESH_PER_VISITOR_COOLDOWN_SECS` (`300` = `1 / 5 min`), `BACKEND_VISUAL_SEARCH_RPM_PER_IP` (`15`) | Per-replica in-memory GCRA + bounded refresh semaphore; global `UPDATE_MAX_USER_REFRESHES_PER_MINUTE=3` & `UPDATE_USER_REFRESH_DEDUPE_SECS=900` live in **`crates/update_service`** (`R-05`, `R-16`) |
-| **Security & Edge** | `BACKEND_CORS_ALLOWED_ORIGINS` (explicit CSV), `BACKEND_TRUSTED_PROXY_CIDRS`, `BACKEND_BOT_HEADER_NAME`, `BACKEND_DISABLE_INTROSPECTION` (auto `true` when `ENVIRONMENT=production`) | Never accepts wildcard `*` with credentials |
+| **Media / `imgproxy` Signing (`F-07`)** | `IMGPROXY_BASE_URL` (`https://cdn.echora.app`), `IMGPROXY_KEY` (hex secret), `IMGPROXY_SALT` (hex secret) | BFF owns HMAC-SHA256 signing of semantic `ImagePreset` URLs over `PostgresService`'s `MirroredImageRef { sha256, ext, width, height }`; fail-fast at startup outside `development` if key/salt missing |
+| **Caching** | `BACKEND_L1_MAX_BYTES` (`402653184` = `384 MiB` in `1 GiB` pod, calibrated in staging), `BACKEND_ENTITY_SOFT_TTL_SECS` (`45`), `BACKEND_ENTITY_FRESH_TTL_SECS` (`60`), `BACKEND_ENTITY_STALE_TTL_SECS` (`3600`), `BACKEND_FACETS_TTL_SECS` (`900`), `BACKEND_NEGATIVE_CACHE_MAX_ENTRIES` (`10000`), `BACKEND_NEGATIVE_CACHE_TTL_SECS` (`60`) | Byte-budgeted in-process `moka` cache (`weigher`) + background SWR (`45 s` soft / `60 s` hard) + `1 h` bounded stale-on-error + separate `10k`-entry negative cache for repeat 404s on the same dead UUID (`F-10`) |
+| **Rate Limits & Refresh** | `BACKEND_RATE_LIMIT_RPS` (`30`), `BACKEND_RATE_LIMIT_BURST` (`60`), `BACKEND_VISUAL_SEARCH_MAX_INFLIGHT` *(set from staging OpenCLIP concurrency ÷ backend replicas)*, `BACKEND_REFRESH_CONCURRENCY` (`32`), `BACKEND_REFRESH_PER_VISITOR_COOLDOWN_SECS` (`300` = `1 / 5 min`), `BACKEND_REFRESH_HINT_SECRET` (hex secret, comma-separated rotation), `BACKEND_VISUAL_SEARCH_RPM_PER_IP` (`15`) | Per-replica in-memory GCRA + staging-calibrated visual sub-bulkhead (acquired before Tier 2 permit, `F-12`) + stateless HMAC `refreshHintToken` (`60 s` TTL) + bounded refresh semaphore; global `UPDATE_MAX_USER_REFRESHES_PER_MINUTE=3` & `UPDATE_USER_REFRESH_DEDUPE_SECS=900` live in **`crates/update_service`** (`R-05`, `R-16`, `F-06`) |
+| **Security & Edge** | `BACKEND_CORS_ALLOWED_ORIGINS` (explicit CSV), `BACKEND_TRUSTED_PROXY_CIDRS`, `BACKEND_BOT_HEADER_NAME`, `BACKEND_DISABLE_INTROSPECTION` (auto `true` when `ENVIRONMENT=production`), `BACKEND_PERSISTED_DOCUMENTS_PATH` (`/etc/echora/persisted-documents.json`) | Never accepts wildcard `*` with credentials; ConfigMap mounted as a whole volume (never `subPath`), rolled via Helm pod checksum annotation (`F-11`) |
 | **Temporary Rollout Toggles** | `BACKEND_ENABLE_REFRESH_ON_OPEN` (`true`), `BACKEND_ENABLE_GRAPH_QUERIES` (`false`), `BACKEND_ENABLE_AI_SEARCH` (`false`), `BACKEND_ENABLE_USER_LIBRARY` (`false`) | Deleted per Zero Legacy policy once each downstream milestone ships permanently |
 
 ### 6.5 Four-Layer Testing Strategy (Aligned with `AGENTS.md` & `crates/AGENTS.md`)
 
 1. **Layer 1 — Pure Unit Tests (`#[cfg(test)]` in `backend_core`, zero infra):**
-   - Exhaustive `echora_protos` → View Model ACL mappers (verifying proto maps sort deterministically, operational fields stay hidden, AI-only fields stay nullable, spoilers stay isolated).
+   - Exhaustive `echora_protos` → View Model ACL mappers (verifying proto maps sort deterministically, placeholder `0`/`""`/`*_UNKNOWN` → `null` mapping, operational fields stay hidden, AI-only fields stay nullable, spoilers stay isolated).
    - `tonic::Status` / `ErrorDetails` → `AppError` → `ErrorExtensions` mapping (verifying zero raw SQL/host/stack leakage on `INTERNAL_ERROR`).
    - Visual upload validator (`5 MiB` cap, JPEG/PNG/WebP magic bytes, spoofed extension rejection, decompression bomb `> 4096×4096` rejection via `imagesize`).
-   - 4-stage refresh-on-open gate (bot skip, fresh skip, dedupe hit skip, rate-cap skip, due trigger) & `BackendSettings` parsing.
+   - `imgproxy` HMAC-SHA256 preset URL signer (deterministic signature vectors matching `imgproxy` spec) & `BackendSettings` parsing.
+   - Stateless HMAC `refreshHintToken` sign/verify (`60 s` TTL, comma-separated secret rotation, per-request field-resolver generation never stored in `moka`), variable bounds (`256`/`500` chars, `<= 25`/`<= 50` filter terms, `limitPerCategory` `0..=10`), and `BackendSettings` parsing.
 2. **Layer 2 — GraphQL, `DataLoader` & HTTP Router Tests (`crates/backend_core/tests/` & `crates/backend/tests/`, synthetic in-memory port fakes):**
    - **`crates/backend_core/tests/`:** Execute real GraphQL operations against the built `async-graphql::Schema` with synthetic in-memory port fakes:
-     - **N+1 regression test:** Assert `search` / `connections` returning 20 items triggers **exactly 1** `ListAnimeByIds` batch call.
-     - **Redirect union test:** `anime(old_id)` returns `AnimeMoved { targetAnimeId }` without triggering refresh-on-open.
+     - **N+1 & partial-batch loader regression test (`F-11`):** Assert `connections` / relations batch uncached IDs into **exactly 1** `ListAnimeByIds` call (`max_batch_size(100)`), and assert that when `ListAnimeByIds` fails for misses, cached cards still resolve while failed uncached IDs return `null` + `errors[]` (distinct from absent/deleted IDs returning `null` with no error).
+     - **Redirect union test:** `anime(old_id)` returns `AnimeMoved { targetAnimeId }` without emitting `refreshHintToken`.
      - **Partial-failure isolation test (`R-02`):** Assert **every** separately loaded field (`anime`, `browseAnime` aliased shelves, `search`, `airingSchedule`, `Anime.episodes`, `Anime.characters`, `ResolvedAnimeRelation.anime`, `PartialSource.sharedWithAnime`, `similarAnime`) degrades independently to `null` + typed `errors[].extensions.code` + `Cache-Control: no-store` without null-bubbling its parent or sibling shelves.
-     - **Security & Trusted Document guard tests:** Depth `> 8`, complexity `> 500`, directives `> 5`, `first > 50`, batch array requests, **sending an unlisted raw `query` alongside its valid SHA-256 hash in production (`R-11` bypass test)**, and CI validation of every real query in `persisted-documents.json` (`R-15`) all pass cleanly.
-   - **`crates/backend/tests/`:** HTTP router integration tests (`tower::ServiceExt::oneshot`) exercising `POST /graphql` (Trusted Documents), `POST /api/v1/refresh-hint` (CORS + per-visitor cap), `POST /api/v1/search/visual`, `GET /health/live`, `GET /health/ready`, internal SSR port `:8007` vs. public `:8000` header-trust isolation (`R-22`), `Cache-Control`/`Vary` headers, and pre-GraphQL `413`/`415`/`429`.
+     - **Security & Trusted Document guard tests:** Depth `> 8`, complexity `> 500`, directives `> 5`, `first > 50`, variable-cap rejections (`> 256` query chars, `> 25` filter array items, `> 50` total filter terms, `limitPerCategory > 10`), batch array requests, **sending an unlisted raw `query` alongside its valid SHA-256 hash in production (`R-11` bypass test)**, and CI validation of every real query + **`< 900 KiB`** size cap on `persisted-documents.json` (`R-15`, `F-11`).
+   - **`crates/backend/tests/`:** HTTP router integration tests (`tower::ServiceExt::oneshot`) exercising `POST /graphql` (Trusted Documents, always HTTP `200` on execution), `POST /api/v1/refresh-hint` (signed token verify + CORS + `1/5min` IP cap), `POST /api/v1/search/visual`, `GET /health/live`, `GET /health/ready`, `GET /health/upstream` (`503` on open breaker or `>= 5` calls with `> 50%` failure in `30 s`), internal SSR port `:8007` vs. public `:8000` header-trust isolation (`R-22`), `Cache-Control`/`Vary` headers, and pre-GraphQL `413`/`415`/`429`.
 3. **Layer 3 — Contract & CI Drift Tests:**
    - `cargo run -p backend --bin export_schema -- --check` ensures `contracts/graphql/schema.graphql` and `contracts/openapi/visual-search.json` match code identically.
    - `graphql-inspector diff` and `buf breaking` in CI prevent accidental breaking changes; `SQLX_OFFLINE=true cargo clippy --workspace --all-targets -- -D warnings` enforces zero lint/doc warnings.
-4. **Layer 4 — Mocked gRPC + Real Redis/NATS Integration Tests (`crates/backend_core/tests/`, `#[ignore]` / dedicated infra):**
+4. **Layer 4 — Mocked gRPC & Cache Concurrency Integration Tests (`crates/backend_core/tests/`):**
    - In-process Tonic mock servers (`127.0.0.1:0`) verify real HTTP/2 timeouts, `.ready()` hang protection, 1-retry with jitter on `UNAVAILABLE`, circuit breaker open/half-open transitions, and W3C `traceparent` header propagation (`GAP-10`).
-   - Dedicated Redis test DB (`16–31`) + dedicated test NATS (`NATS_TEST_URL=nats://127.0.0.1:4223`, never dev broker!) verify L1/L2 `< 1 s` cache invalidation, `anime.deleted` hard eviction, bounded stale-on-error fallback, and L1 flush on NATS reconnect.
+   - Concurrency tests over `moka` verify the per-key single-flight stale-refresh guard (asserting `N` concurrent stale hits issue exactly `1` `PostgresService` call) and Bounded Stale-on-Error fallback when the mock `PostgresService` returns `UNAVAILABLE`.
 
 ### 6.6 Phase 6 Trade-Off Analysis & Decisions (`[Decided]`)
 
 #### `Decision 6.1` — Workspace Crate Split (`crates/backend_core` + `crates/backend`) — `[Decided]` → Option A
 
-> **Decision (`[Decided]`):** Adopt **Option A** — split into **`crates/backend_core`** (pure library crate: ports, ACL mappers, View Models, GraphQL schema/`DataLoader`s, shared search/detail use cases, cache/NATS invalidator, Tonic/Redis/Temporal adapters — zero `std::env` reads) and **`crates/backend`** (thin HTTP binary: `MiMalloc`, env loading, `common::init_telemetry`, Axum `Router` + Tower middleware onion, graceful shutdown, and `export_schema` bin). Mirrors `postgres_db` + `postgres_service` and `temporal_workflows` + `update_service` (`crates/AGENTS.md`) and keeps files well under the 500 LOC limit. Rejected Option B (single crate blends binary/CLI startup concerns with core testable library code).
+> **Decision (`[Decided]`):** Adopt **Option A** — split into **`crates/backend_core`** (pure library crate: ports, ACL mappers, View Models, GraphQL schema/`DataLoader`s, shared search/detail/media-signing use cases, in-process `moka` `CacheStore`, Tonic gRPC adapters — zero `std::env` reads and zero Redis/NATS/Temporal SDK dependencies in M1) and **`crates/backend`** (thin HTTP binary: `MiMalloc`, env loading, `common::init_telemetry`, dual-port Axum `Router` `:8000`/`:8007` + Tower middleware onion, graceful shutdown, and `export_schema` bin). Mirrors `postgres_db` + `postgres_service` and `temporal_workflows` + `update_service` (`crates/AGENTS.md`) and keeps files well under the 500 LOC limit. Rejected Option B (single crate blends binary/CLI startup concerns with core testable library code).
 
-#### `Decision 6.2` — Crate Stack & Redis Client (`redis 1.0+` vs. `fred`) — `[Decided]` → Option A
+#### `Decision 6.2` — Crate Stack & Deferred Growth Valkey Client (`redis 1.0+` vs. `fred`) — `[Decided]` → Option A
 
-> **Decision (`[Decided]`):** Approved Section 6.2 crate stack (`axum 0.8`, `async-graphql 7` + `async-graphql-axum 7`, `tower 0.5`, `tower-http 0.6`, `tower_governor 0.8`, `moka 0.12`, `imagesize`, `utoipa 5`, `tokio-util 0.7`, official first-party lockstep `opentelemetry-http 0.32`, plus all existing pinned workspace deps) with **Option A: `redis 1.0+` (`redis-rs` with `tokio-comp`, `connection-manager`)** wrapped behind `EntityCachePort` with our own `#[tracing::instrument]` spans and cache metrics. Rejected Option B (`fred 10.1.0` — last updated Feb 2025, ~1.5+ years of single-maintainer inactivity).
+> **Decision (`[Decided]`):** Approved Section 6.2 crate stack (`axum 0.8`, `async-graphql 7` + `async-graphql-axum 7`, `tower 0.5`, `tower-http 0.6`, `tower_governor 0.8`, `moka 0.12`, `hmac`/`sha2`, `imagesize`, `utoipa 5`, `tokio-util 0.7`, official first-party lockstep `opentelemetry-http 0.32`, plus existing pinned workspace deps — zero Redis, NATS, or Temporal SDK in Milestone 1). When shared Growth L2 Valkey is later plugged behind `CacheStore`, standardize on **Option A: `redis 1.0+` (`redis-rs` with `tokio-comp`, `connection-manager`)** with our own `#[tracing::instrument]` spans and cache metrics. Rejected Option B (`fred 10.1.0` — ~1.5+ years of single-maintainer inactivity).
 
 #### `Decision 6.3` — Resilience Stack (Deadlines, 1-Retry Policy, Circuit Breakers & Graceful Shutdown) — `[Decided]`
 
-> **Decision (`[Decided]`):** Approved Section 6.3 resilience blueprint — hard `tokio::time::timeout` wrapping `.ready().await` + RPC per downstream budget, max-1-retry with 20–50 ms jitter strictly for idempotent reads on transient `UNAVAILABLE`/HTTP2 reset (never on timeouts or mutations), independent per-service circuit breakers (`PostgresService`, `VectorService`, `AgentService`, `Redis`) failing fast in `< 1 ms` with automatic fallback, bounded `Semaphore(32)` for background Temporal refresh starts, HTTP/2 keepalive/gzip/mTLS channel hygiene, and the 5-step `CancellationToken` + `TaskTracker` graceful shutdown sequence. Expandable as downstream services come online.
+> **Decision (`[Decided]`):** Approved Section 6.3 resilience blueprint — hard `tokio::time::timeout` wrapping `.ready().await` + RPC per downstream budget, max-1-retry with 20–50 ms jitter strictly for idempotent reads on transient `UNAVAILABLE`/HTTP2 reset (never on timeouts or mutations), independent per-service circuit breakers (`PostgresService`, `VectorService`, `AgentService`, plus Growth L2 Valkey when enabled) failing fast in `< 1 ms` with automatic fallback, bounded `Semaphore(32)` for background `UpdateService.RequestRefresh` calls, HTTP/2 keepalive/gzip/mTLS channel hygiene, and the 5-step `CancellationToken` + `TaskTracker` graceful shutdown sequence. Expandable as downstream services come online.
 
 #### `Decision 6.4` — `BackendSettings` Configuration & 4-Layer Testing Strategy — `[Decided]`
 
-> **Decision (`[Decided]`):** Approved Section 6.4 `BackendSettings` (default port `8000`, Redis DB `3`, configurable Tier 2 `tower_governor` RPS/burst & Tier 3 Redis visual/refresh quotas as tunable starting baselines, explicit CORS/proxy/bot settings, and temporary rollout feature flags deleted per Zero Legacy policy once downstream services ship) and Section 6.5 four-layer testing strategy following standard Cargo & Echora workspace conventions (`#[cfg(test)]` inline unit tests in `backend_core/src/`, library/GraphQL/mocked-gRPC/Redis/NATS integration tests in `crates/backend_core/tests/`, and Axum router `oneshot` tests in `crates/backend/tests/`). Phase 6 and the full Backend Service architectural specification are complete.
+> **Decision (`[Decided]`):** Approved Section 6.4 `BackendSettings` (ports `8000` public / `8007` internal SSR, `IMGPROXY_BASE_URL`/`IMGPROXY_KEY`/`IMGPROXY_SALT`, zero `REDIS_URL`/`NATS_URL`/`TEMPORAL_ADDRESS` in M1, configurable `tower_governor` RPS/burst & per-visitor refresh cooldown, explicit CORS/proxy/bot settings, and temporary rollout feature flags deleted per Zero Legacy policy once downstream services ship) and Section 6.5 four-layer testing strategy following standard Cargo & Echora workspace conventions (`#[cfg(test)]` inline unit tests in `backend_core/src/`, library/GraphQL/mocked-gRPC/`moka`-concurrency tests in `crates/backend_core/tests/`, and Axum router `oneshot` tests in `crates/backend/tests/`). Phase 6 and the full Backend Service architectural specification are complete.
 
 ---
 
@@ -1977,7 +2037,7 @@ Follows `crates/common/src/config.rs` (`CommonSettings` env → `.env` → valid
 **Assumptions (explicit & tunable):**
 - **Session volume:** `20 API requests / DAU / day` (45% detail/browse/schedule/facets, 25% typeahead keystrokes, 15% traditional hybrid/similar search, 5% Knowledge Graph, 5% AI/visual search, 5% M5 watchlist reads/writes → **~95:5 Read:Write ratio**).
 - **Peak multipliers:** **5×** daily evening peak; **10×** seasonal premiere / Sunday simulcast episode-drop burst.
-- **Cache absorption:** CDN + L1 `moka` + L2 Redis absorb **~75–85%** of detail/browse/facet/schedule reads and **~60–70%** of hot-prefix typeahead reads before reaching `PostgresService`.
+- **Cache absorption:** L1 `moka` (and Growth L2 Valkey / optional edge CDN later) absorb **~75–85%** of detail/browse/facet/schedule reads and **~60–70%** of hot-prefix typeahead reads before reaching `PostgresService`.
 
 | Metric | Launch (`1k–10k DAU`, modeled at `10k`) | Growth (`100k DAU`) | Scale Horizon (`1M DAU`, modular check) |
 |---|---|---|---|
@@ -2021,7 +2081,7 @@ Follows `crates/common/src/config.rs` (`CommonSettings` env → `.env` → valid
 | **Catalogue PostgreSQL *(19 if OVHcloud offers it at launch; else 18)*** | **Launch (`40k` anime):** `~10 GB` avg → **`~25 GB` max** *(only `~4.6–11 GB` hot!)*<br/>**5-Year (`55k` anime):** `~15 GB` avg → **`~36 GB` max**<br/>**Provisioned NVMe:** `80–160 GB` (Launch) → `160–320 GB` (Growth) *(see 7.3C below!)* | **Launch:** `7–8 GB` (`db1-7` — entire hot catalogue fits in RAM!)<br/>**Growth:** `15–16 GB` (`db1-15`) | **PgBouncer (`pool_mode = transaction`, `max_prepared_statements > 0`)**:<br/>• 4 vCPU → `default_pool_size = 12–16` (`max_connections = 40`)<br/>• 8 vCPU → `default_pool_size = 24–32` (`max_connections = 60`)<br/>• Per `postgres_service` replica: `sqlx max_connections(15–20)` |
 | **Users PostgreSQL (M5)** | `10k` users: `0.6 → 2.5 GB` · `100k`: `6 → 25 GB` · `1M`: `60 → 250 GB` *(starts as separate logical `users_db` on same PG cluster at Launch; splits physically at Growth!)* | Shared on same PG cluster at Launch (`CA$0` extra!) → dedicated `7–15 GB` cluster at Growth | Separate locked-down DB role + separate PgBouncer pool so user writes never contend with catalogue reads |
 | **Valkey L2 Cache (Deferred at Launch)** | Not deployed for `crates/backend` in Milestone 1 *(added only when replicas pass `~4` or Postgres CPU crosses §13.3)* | When added: `~2 GB` (`maxmemory-policy allkeys-lru`); note `enrichment`/`vector`/`agent` keep their own separate Redis/Valkey instance | Multiplexed `redis 1.0+ ConnectionManager` when enabled |
-| **`crates/backend` (Rust + L1 `moka`)** | Stateless (`0` disk) | Byte-budgeted L1 `moka` (`512 MiB` cap covering the `~320 MB` hot catalogue + headroom) + Rust RSS (`mimalloc`) → **pod memory limit `768 MiB` / replica** | Launch: `2` replicas (HA, `1–2 vCPU` each); Growth: `2–4` replicas (`2 vCPU` each) |
+| **`crates/backend` (Rust + L1 `moka`)** | Stateless (`0` disk) | Byte-budgeted L1 `moka` (**`384 MiB` budget** covering the `~320 MB` hot catalogue, calibrated in staging) + negative cache (`10k` entries) + Rust RSS (`mimalloc`) → **pod memory limit `1 GiB` / replica** (`requests == limits`, `F-08`/`F-10`) | Launch: `2` replicas (HA, `1–2 vCPU` each); Growth: `2–4` replicas (`2 vCPU` each) |
 | **NATS JetStream (`ANIME_EVENTS`)** | Thin notices, `7–14 day` retention → `< 1 GB` | `512 MB – 1 GB` | Launch: `1` server with persistent volume (`NATS_STREAM_REPLICAS=1`); upgrade to 3-node `R3` once `>= 3` independent CPU nodes exist |
 | **Temporal History & Visibility DB** | 7-day closed-workflow retention → `~5–15 GB` (`40–50 GiB` PVC) | `2–4 GB` RAM (dedicated **in-cluster PostgreSQL 16** StatefulSet; `numHistoryShards = 512` locked at init; tuned aggressive autovacuum) | Strictly isolated from Catalogue PG; `UpdateService.RequestRefresh` (`:8006`) owns refresh admission (`R-16`) |
 
@@ -2063,13 +2123,15 @@ Follows `crates/common/src/config.rs` (`CommonSettings` env → `.env` → valid
 
 > **Decision (`[Decided]`):** Adopt **Option A** — deploy **`PgBouncer`** (`pool_mode = transaction`, `max_prepared_statements > 0`, verified against `sqlx` in staging) in front of PostgreSQL from Day 1 in production, keeping PostgreSQL `max_connections` tight (`40–60`, `default_pool_size = 2–4× CPU cores`) so `postgres_service` can scale horizontally without exhausting PostgreSQL backend processes and freed RAM goes to `shared_buffers`. Rejected Option B (deferring PgBouncer creates a migration seam under live Growth traffic).
 
-#### `Decision 7.3` — GPU Compute Strategy, Zero GPU Sharing & `llm-d` Inference Routing — `[Decided]` → Option A (No Sharing + Weekly Batch `l40s-1-gpu` in M1–M2)
+#### `Decision 7.3` — GPU Compute Strategy, Zero GPU Sharing, Two-Mode AI Writing & `llm-d` Inference Routing — `[Decided]` → Option A (Zero GPUs at Launch When CPU Benchmark Passes + EU Hosted AI Trickle)
 
-> **Decision (`[Decided]`):** Adopt **strict GPU isolation (never share a physical GPU between `vLLM` and `VectorService`)**: NVIDIA L4 and L40S lack hardware MIG, so CUDA MPS / Time-Slicing offers zero memory or fault isolation (`R-10`), and `agent_service.md`'s writer candidate (`Qwen4-35B-A3B` FP8, `~40 GB` VRAM) cannot fit on a `24 GB` L4.
-> - **Pre-launch AI fill (`Q-03`):** Executed locally on the author's machine before launch (anime first, later episodes/characters as they ship); exact writer/judge models and quality gating remain owned by `agent_service.md`.
-> - **Launch (Milestones 1–2) `VectorService`:** Decide whether search needs a dedicated `l4-1-gpu` via a **mandatory 3-part pre-launch staging benchmark on target OVHcloud nodes** (never a dev laptop): (1) `BGE-M3` text search vs. `80 ms` median, (2) `OpenCLIP` image search vs. `200 ms` median (split outcome allowed, e.g., text on CPU + image on GPU or deferred), and (3) full `40,000`-work bulk re-embed wall time on CPU. Size Launch CPU nodes independently (never borrowing `l4-1-gpu` host RAM).
-> - **Launch (Milestones 1–2) post-launch AI writing:** Run a **weekly batch** on a dedicated `l40s-1-gpu` pool resized `0 → 1 → 0` explicitly via OVHcloud's node-pool API (not Cluster Autoscaler, whose `15 min` default fails OVHcloud's `> 1 h` GPU readiness), guarded by `activeDeadlineSeconds`, an **independent hourly CPU reaper CronJob**, and a `> 6 h` active-GPU alert. Keep `agent-model` workers scaled to `0` outside the batch window.
-> - **Milestone 3 (`Discover` / `aiSearch`) & `llm-d`:** Decide the permanent online LLM runtime (dedicated `l40s-1-gpu`, smaller measured online model GPU, or EU serverless LLM API) when Milestone 3 ships; activate **`llm-d` + Kubernetes Gateway API Inference Extension (`InferencePool` + Envoy `EPP`)** strictly once `vLLM` scales to `>= 2` dedicated GPU replicas. Phase 7 is complete.
+> **Decision (`[Decided]`):** Adopt **strict GPU isolation (never share a physical GPU between `vLLM` and `VectorService`)**: NVIDIA L4 (`l4-90`) and L40S (`l40s-90`) lack hardware MIG, so CUDA MPS / Time-Slicing offers zero memory or fault isolation (`R-10`).
+> - **Launch (Milestones 1–2) `VectorService` (`Q-02`):** Optimize the CPU serving path first and decide whether search needs a dedicated **`l4-90`** (`CA$1.20/hr` / `CA$864/mo`) strictly via a **mandatory 3-part pre-launch staging benchmark on real OVHcloud CPU nodes** (never a dev laptop): (1) `BGE-M3` text search accepting up to **`~250–300 ms` P50** on CPU at Launch to run zero always-on GPUs, (2) `OpenCLIP` image search (`200 ms` target; split outcome allowed), and (3) full `40,000`-work bulk re-embed wall time on CPU. Launch CPU nodes are sized independently without relying on GPU-node host RAM.
+> - **Two-mode AI writing (`Q-03`, `F-13` — zero LLM GPU nodes & zero weekly resize/reaper automation at Launch!):**
+>   - **Initial bulk fills** (40k anime, later episodes/characters): self-hosted (local or temporarily rented cloud GPU; **Scaleway Batches** `-50%` at `~€500–€550` for the works phase is also a documented option owned by `agent_service.md`). Exact model & quality/VRAM selection stays owned by `agent_service.md`.
+>   - **Ongoing post-launch writes** (new anime, newly airing episodes, new characters): **EU pay-per-token open-weight API** (`qwen3.6-35b-a3b` on **OVHcloud AI Endpoints** [`fp4`, `CA$0.27/M` in / `CA$1.85/M` out, `400 RPM` limit + billing alert — no hard spend cap] OR **Scaleway Generative APIs** Paris [`€0.25/M` in / `€1.50/M` out, `-50%` Batches, `user_monthly_budget` in tokens per API key via Consumption Limits API] — `~CA$15–$25/mo` at dev prompt lengths, measured in staging, naming the chosen provider and its guardrail at deploy).
+>   - **Model & quantization parity + switching rule:** Initial fill and post-launch trickle MUST use the **same model and quantization**, with judge agreement measured on the post-launch endpoint. Switching later between hosted inference and self-hosted `vLLM` requires a **provider config + model profile** (e.g., Scaleway `reasoning_effort: none` vs. `vLLM` `chat_template_kwargs: {"enable_thinking": false}`, verifying strict-tool checks with Pydantic re-validating every result) measured once on the target endpoint.
+> - **Milestone 3 (`Discover` / `aiSearch`) & `llm-d`:** Decide the permanent online LLM runtime (dedicated `l40s-90`, smaller measured GPU, or EU serverless LLM API) when Milestone 3 ships or monthly hosted spend approaches dedicated GPU cost; activate **`llm-d` + Kubernetes Gateway API Inference Extension (`InferencePool` + Envoy `EPP`)** strictly once `vLLM` scales to `>= 2` dedicated GPU replicas. Phase 7 is complete.
 
 ### Study & Reference Links
 - System Design Primer — [Back-of-the-envelope calculations](https://github.com/donnemartin/system-design-primer#use-back-of-the-envelope-calculations) · [Latency numbers every programmer should know](https://github.com/donnemartin/system-design-primer#latency-numbers-every-programmer-should-know) · [Cache](https://github.com/donnemartin/system-design-primer#cache)
@@ -2084,8 +2146,8 @@ Follows `crates/common/src/config.rs` (`CommonSettings` env → `.env` → valid
 **Status:** `[Decided]`
 
 *Verification notes (Phase 8 research & repo audit):*
-- **Internal repo audit:** Verified `Cargo.toml` already pins `object_store = 0.14` (enable `features = ["fs", "aws"]` for S3-compatible URLs across OVHcloud Object Storage, Cloudflare R2, and local SeaweedFS; archived MinIO is removed everywhere).
-- **External 2025–2026 verification:** Verified zero-egress image CDN pipelines (`Cloudflare R2` private master bucket + self-hosted `imgproxy` (`libvips`, HMAC-signed preset URLs, `IMGPROXY_AUTO_AVIF`, `IMGPROXY_AUTO_WEBP`) + `BunnyCDN` edge with `Vary: Accept`), **Cloudflare CDN Service-Specific Terms** (**critical ToS catch:** Cloudflare restricts serving a disproportionate volume of images over its free CDN when originating from an *external* server like self-hosted `imgproxy` on Hetzner — the safe harbor applies only to Cloudflare-hosted origins like direct R2 Custom Domains, whereas **BunnyCDN** explicitly welcomes external image origins at `$0.01/GB` EU/NA!), **Cloudflare Free Cache Rules** (up to 10 rules included free, supporting `http.cookie` bypass so `echora_session` never leaks cached `GET /graphql` responses), **Bunny Shield WAF & Edge Rules** (EU-headquartered, Basic tier `$0/mo` for 25M clean reqs/mo with DDoS/bad bots excluded, Advanced `$9.50/mo` for 50M clean reqs/mo, full cookie/header cache bypass via Edge Rules), **Envoy Gateway API `BackendTrafficPolicy`** (`LeastRequest`/P2C, Peak EWMA + passive Outlier Detection preventing the fast-fail `500` trap), HTTP/3 QUIC termination at edge, and the upstream keepalive golden rule (`proxy keepalive_timeout < Axum idle timeout`) preventing random `502 Bad Gateway` errors.
+- **Internal repo audit:** Verified `Cargo.toml` already pins `object_store = 0.14` (enable `features = ["fs", "aws"]` for S3-compatible URLs across OVHcloud Object Storage, Cloudflare R2, and the local-dev S3-compatible store selected by `ECHO-180`; every service accesses object storage strictly through the S3 API; archived MinIO is removed everywhere).
+- **External 2025–2026 verification:** Verified zero-egress image CDN pipelines (`OVHcloud Object Storage` private master bucket + self-hosted `imgproxy` (`libvips`, `IMGPROXY_ONLY_PRESETS=true`, `IMGPROXY_ALLOWED_SOURCES=s3://echora-media/masters/`, HMAC-signed semantic presets, comma-separated `IMGPROXY_KEY`/`IMGPROXY_SALT` rotation, `IMGPROXY_AUTO_AVIF`, `IMGPROXY_AUTO_WEBP`) + `BunnyCDN` edge with `Vary: Accept`), **Cloudflare CDN Service-Specific Terms** (**critical ToS catch:** Cloudflare restricts serving a disproportionate volume of images over its free CDN when originating from an *external* server like self-hosted `imgproxy` — the safe harbor applies only to Cloudflare-hosted origins like direct R2 Custom Domains, whereas **BunnyCDN** explicitly welcomes external image origins at `$0.01/GB` EU/NA!), **Cloudflare Free Cache Rules** (keeping `/graphql` and SSR HTML uncached at Launch, with `http.cookie contains "echora_session"` defense-in-depth bypass if edge caching ever activates), **Bunny Shield WAF & Edge Rules** (EU-headquartered, Basic tier `$0/mo` for 25M clean reqs/mo with DDoS/bad bots excluded, Advanced `$9.50/mo` for 50M clean reqs/mo), **Envoy Gateway API `BackendTrafficPolicy`** (`loadBalancer.type: LeastRequest`, `healthCheck.active` on internal `/health/upstream`, `healthCheck.passive` with `consecutive5XxErrors` / `consecutiveGatewayErrors` / `consecutiveLocalOriginFailures` / `maxEjectionPercent: 50`, and Envoy `50%` panic mode), HTTP/3 QUIC termination at edge, and the upstream keepalive golden rule (`proxy keepalive_timeout < Axum idle timeout`) preventing random `502 Bad Gateway` errors.
 
 ### 8.1 End-to-End Edge, API & Media Delivery Topology
 
@@ -2099,7 +2161,7 @@ flowchart LR
     end
 
     subgraph Origin["Origin Compute (European Cloud)"]
-        Ingress["L7 Origin Ingress (Envoy Gateway)<br/>• Verifies Cloudflare AOP client cert<br/>• Strips X-Echora-Client-IP & X-Is-Verified-Bot<br/>• LeastRequest / Peak EWMA + Outlier Detection<br/>• Upstream keepalive 50s (< Axum 65s)"]
+        Ingress["L7 Origin Ingress (Envoy Gateway)<br/>• Verifies Cloudflare AOP client cert<br/>• Strips X-Echora-Client-IP & X-Is-Verified-Bot<br/>• LeastRequest + Active (/health/upstream) & Passive Checks<br/>• Upstream keepalive 50s (< Axum 65s)"]
         WebSSR["web (Hybrid SSR Server, 2 pods)<br/>• SSR: /anime/:id, /schedule, /anime p1<br/>• Calls BFF internal SSR port :8007"]
         BFF["crates/backend Replicas<br/>• :8000 Public (CF-Connecting-IP only)<br/>• :8007 Internal SSR (web pods only)"]
         ImgProxy["imgproxy (libvips)<br/>• Verifies HMAC signature<br/>• Resizes to preset (300x450, 600x900, ...)<br/>• Auto AVIF / WebP"]
@@ -2122,23 +2184,25 @@ Phase 7 proved images are **~20× more egress bandwidth** (`~600 GB/mo` Launch �
 1. **Unified Object Store Contract (`Q-06` — Zero Archived MinIO):**
    - **Production primary:** **OVHcloud Object Storage** (`echora-seed`, `echora-models`, `echora-media`, `echora-tfstate` — verified **$0 API call, inbound, and outbound traffic fees**). *(Open region check: choose 1-AZ in the MKS cluster's region at `99.9%` SLA vs. 3-AZ in Paris at `99.99%` SLA once the MKS region is selected.)*
    - **Production off-provider DR:** **Cloudflare R2** holds strictly the off-provider 3-2-1 backups (`pg_dump` + `data/seed_cleaning/`).
-   - **Local dev & cloud-fetch testing:** **SeaweedFS (`:8333`)** for local dev (author decision; archived MinIO removed everywhere), with `MEDIA_STORE_URL`, `SEED_STORE_URL`, and `IMGPROXY_S3_ENDPOINT` switchable via env vars to a dev Cloudflare R2 or OVHcloud bucket anytime with zero code changes.
-2. **Mirroring Pipeline (`crates/update_service` + `PostgresService` + `VectorService` — `GAP-11`):**
-   - **Candidate ordering:** Add `provider` (existing provider lookup enum) and `position` to `AnimeImages` (`anime.proto`) and `anime_image`; replace the alphabetical sort in `anime_proto_mapper.py` with deterministic `(provider_order, position)` aligned via `check_postgres_schema.py`. Select up to **2 candidates per category (`cover`, `poster`, `banner`)** skipping `failed_permanent` rows.
+   - **Local dev & cloud-fetch testing:** Development uses the S3-compatible store selected by **`ECHO-180`** (still open between SeaweedFS and Garage; archived MinIO removed everywhere; every service accesses object storage strictly through the S3 API), with `MEDIA_STORE_URL`, `SEED_STORE_URL`, and `IMGPROXY_S3_ENDPOINT` switchable via env vars to a dev Cloudflare R2 or OVHcloud bucket anytime with zero code changes.
+2. **Mirroring Pipeline (`crates/update_service` + `PostgresService` + `VectorService` — `GAP-11`, Pass 2 `F-01`):**
+   - **Zero-proto-change candidate ordering:** Leave `anime.proto`, `merge.proto`, and `postgres_service.proto` **100% untouched** for image candidates — remove the 3 alphabetical `sorted(anime.images.*)` lines in `libs/enrichment/src/enrichment/pipeline/anime_proto_mapper.py:635–637`, since `merge_images(ranked)` (`link_rules.py:96–115`) already emits `covers`, `posters`, and `banners` in exact deterministic provider-priority + page order. Add **only** `position smallint NOT NULL` (no `provider` column!) to `anime_image` in PostgreSQL; the table remains keyed by `(anime_id, image_type, source)` so reorders update `position` in place rather than delete+insert, and reads use `ORDER BY image_type, position`. Select the first **`1–2` non-failed URLs per category (`cover`, `poster`, `banner`) by `position`**, skipping `failed_permanent` rows and pacing downloads by URL hostname.
    - **Downloader activity (`crates/update_service`):** `mirror_entity_images` runs after `SaveAnime` commits (and later after episode/character saves) on dedicated **`image-fetch` Temporal task queue(s)** with polite per-host limits (never competing with provider metadata queues). Streams download → validates magic bytes + `imagesize` (`<= 25 MB`, `<= 8192×8192`) → computes SHA-256 → uploads via `object_store` (`aws` feature) to **`masters/<sha256[0..2]>/<sha256>.<ext>`** (extension strictly from magic bytes; immutable forever; **masters are never deleted at launch**, `~20–35 GB` across `40k` anime).
    - **Retries & lookup status:** `404`, `410`, non-image body, or over-limit images return a Temporal non-retryable failure → recorded as `failed_permanent` in `mirrored_image` (backed by lookup table `mirrored_image_status` covered by `check_postgres_schema.py`) and try the next candidate (unit-tested so wrapping never drops non-retryable). `5xx`, timeouts, and `429` retry via Temporal backoff; if retries exhaust, record **nothing permanent** so the next refresh retries cleanly. *(Open pre-launch check: test whether MAL, AniList, or Kitsu replace artwork at the same URL; only add conditional `ETag`/`Last-Modified` checks if one does.)*
-   - **Storage, events & `VectorService` unification:** `PostgresService` owns **`mirrored_image(source_url PK, sha256, ext, byte_size, width, height, status, mirrored_at)`** and `RecordMirroredImage`, which bumps referring works' versions and writes `anime.updated` in the same transaction. `VectorService` drops `ImageDownloader` provider fetches and reads mirrored objects with **read-only** `echora-media` S3 credentials (`update_service` holds **read-write**; both in the secrets plan; cross-doc follow-up: redefine `image_embed_hash` over mirrored keys in `event_driven_architecture.md`).
-   - **Launch readiness gate (no placeholders at launch):** All Milestone 1 anime with available cover URLs complete mirroring before launch (`AnimeCard.coverUrl` stays nullable in GraphQL for ongoing edge cases; provider URLs never reach browsers).
-3. **Self-Hosted `imgproxy` + Media CDN (`cdn.echora.app` — BunnyCDN):**
-   - `imgproxy` pulls `s3://echora-media/masters/<aa>/<sha256>.<ext>` via `IMGPROXY_USE_S3` + `IMGPROXY_S3_ENDPOINT`, verifies mandatory HMAC signatures (`IMGPROXY_KEY` + `IMGPROXY_SALT`) over bounded presets (`card_cover` `300×450`, `detail_poster` `600×900`, `banner` `1440×400`, `avatar` `200×200`), and emits `AVIF`/`WebP` (`IMGPROXY_AUTO_AVIF`, `IMGPROXY_AUTO_WEBP`).
+   - **Storage, metadata boundary & `VectorService` unification (`F-07`):** `PostgresService` owns **`mirrored_image(source_url PK, sha256, ext, byte_size, width, height, status, mirrored_at)`** and `RecordMirroredImage` (bumping referring works' versions and writing `anime.updated` in the same transaction), and returns pure metadata **`MirroredImageRef { sha256, ext, width, height }`** on read RPCs (zero CDN hostnames, layout presets, or signing keys in `PostgresService`). `VectorService` drops `ImageDownloader` provider fetches and reads mirrored objects with **read-only** `echora-media` S3 credentials (`update_service` holds **read-write**; both in the secrets plan; cross-doc follow-up: redefine `image_embed_hash` over mirrored keys in `event_driven_architecture.md`).
+   - **Launch readiness gate (no placeholders at launch):** All Milestone 1 anime with available cover URLs complete mirroring before launch (`AnimeCard.cover: MediaImage` stays nullable in GraphQL for ongoing edge cases; provider URLs never reach browsers).
+3. **Self-Hosted `imgproxy` + Media CDN (`cdn.echora.app` — BunnyCDN, `F-07`):**
+   - `crates/backend` owns URL construction & HMAC-SHA256 signing (`IMGPROXY_BASE_URL`, `IMGPROXY_KEY`, `IMGPROXY_SALT` in §6.4 `BackendSettings` and §10.3 secrets), resolving GraphQL `MediaImage { width, height, url(preset: ImagePreset!) }` cleanly for responsive `1x`/`2x` `srcset` and zero CLS.
+   - `imgproxy` pulls `s3://echora-media/masters/<aa>/<sha256>.<ext>` via `IMGPROXY_USE_S3` + `IMGPROXY_S3_ENDPOINT`, hardened with **`IMGPROXY_ONLY_PRESETS=true`**, **`IMGPROXY_ALLOWED_SOURCES=s3://echora-media/masters/`** (trailing slash mandatory to prevent prefix bypass), explicit **`IMGPROXY_KEY` + `IMGPROXY_SALT`** (signing enabled, verified in §12.4 staging test rejecting `/unsafe/...` or bad signatures with `403`), semantic **`IMGPROXY_PRESETS`** (`card_cover_1x`, `card_cover_2x`, `detail_poster`, `banner`, `avatar` — freely tunable when frontend design lands without DB or master changes), and `IMGPROXY_AUTO_AVIF` / `IMGPROXY_AUTO_WEBP`.
+   - **Zero-downtime key rotation:** Uses `imgproxy`'s native comma-separated `IMGPROXY_KEY=new,old` and `IMGPROXY_SALT=new,old` (deploy `imgproxy` with `new,old` → deploy `crates/backend` signing with `new` → remove `old` from `imgproxy` after CDN/client cache window).
    - BunnyCDN caches immutable 1-year `Vary: Accept` variants at `>95%` hit rate (`$0.01/GB`).
 
 ### 8.3 Hybrid SSR Rendering, Visitor Identity (`R-22`), Trusted Documents & Edge Hygiene
 
-- **Hybrid SSR Rendering (`Q-02`, §3.1):** Public pages (`/anime/:id`, `/schedule`, first page of `/anime`; later episode/character/company pages) are server-rendered on demand by a stateless `web` Deployment (`2` pods, Golden Helm Chart) emitting real HTTP `301`/`308` (`AnimeMoved`), `404` (`EntityNotFound`), and `503` + `Retry-After` (backend errors) — always in **safe mode** (never varying by cookie, never placing an adult cover in `og:image`, and marking thin post-M1 Episode/Character pages without AI text `noindex`). Interactive tools (search, graph, compare, visual search, M4 sliders, M5 library, `viewerEntry` overlays) and the anonymous `localStorage` NSFW toggle run client-side.
-- **Zero Edge Caching at Launch (`R-11`):** Leave both `POST /graphql` and SSR HTML uncached at Cloudflare at Launch (Cloudflare's default; Cloudflare Browser Cache TTL set to **"Respect Existing Headers"**), letting `crates/backend`'s `60 s` `moka` cache satisfy the `<= 60 s` end-to-end bar cleanly. SSR HTML emits `Cache-Control: private, no-cache` (or `no-store` on error pages); any authenticated or `viewer*` response emits `Cache-Control: private, no-store` + `Vary: Cookie`.
-- **Visitor Identity & Anti-Spoofing Chain (`R-22`):**
-  1. **Cloudflare Authenticated Origin Pulls (mTLS, available on Free)** verified at Envoy's TLS listener so external callers cannot bypass Cloudflare or forge `CF-Connecting-IP`.
+- **Hybrid SSR Rendering (`Q-02`, §3.1, `F-10`):** Public pages (`/anime/:id`, `/schedule`, first page of `/anime`; later episode/character/company pages) are server-rendered on demand by a stateless `web` Deployment (`2` pods, Golden Helm Chart) emitting real HTTP `301`/`308` (`AnimeMoved`), `404` (`EntityNotFound` — **and validating UUID path shape before calling `/graphql` so malformed URLs return `404` directly rather than `5xx`**), and `503` + `Retry-After` (backend errors) — always in **safe mode** (never varying by cookie, never placing an adult cover in `og:image`, and marking thin post-M1 Episode/Character pages without AI text `noindex`). Interactive tools (search, graph, compare, visual search, M4 sliders, M5 library, `viewerEntry` overlays) and the anonymous `localStorage` NSFW toggle run client-side.
+- **Zero Edge Caching & Edge Zstandard Compression (`R-11`, `F-10`):** Leave both `POST /graphql` and SSR HTML uncached at Cloudflare at Launch (Cloudflare's default; Cloudflare Browser Cache TTL set to **"Respect Existing Headers"**), letting `crates/backend`'s `45 s` soft / `60 s` hard `moka` cache satisfy the `<= 60 s` end-to-end bar cleanly. `crates/backend` sends uncompressed responses (no `CompressionLayer` on `:8007` or `:8000`; OVHcloud→Cloudflare egress is included) so **Cloudflare Free compresses visitor traffic with Zstandard** automatically, paired with **1 Cloudflare Free Compression Rule** covering `application/graphql-response+json`. SSR HTML emits `Cache-Control: private, no-cache` (or `no-store` on error pages); any authenticated or `viewer*` response emits `Cache-Control: private, no-store` + `Vary: Cookie`.
+- **Visitor Identity & Anti-Spoofing Chain (`R-22`, `F-04`):**
+  1. **Cloudflare Zone-Level Custom Authenticated Origin Pulls (available on all plans including Free)** verified on Envoy's dedicated Cloudflare listener (`echora.app`, `api.echora.app`), pinned strictly to our own private **`echora-edge-aop-ca`** (never Cloudflare's shared Global CA, closing cross-tenant bypass!) with strict `HTTPRoute` `hostnames` matching so external callers cannot bypass Cloudflare or forge `CF-Connecting-IP`. *(Free staging fallback only: Global AOP + rotating `X-Origin-Verify` header accepting `new,old`.)* BunnyCDN (`cdn.echora.app`) uses a **separate Envoy listener** requiring no client cert and enforcing BunnyCDN's IP allowlist + rotating `X-Echora-CDN-Secret` (`new,old`).
   2. **Envoy strips `X-Echora-Client-IP` and `X-Is-Verified-Bot`** on every external request.
   3. **`crates/backend` exposes two distinct HTTP listeners:** public **`:8000`** (trusts **only** `CF-Connecting-IP` from Envoy) and internal SSR **`:8007`** (allow-listed strictly to `web` pods via Calico `NetworkPolicy`; trusts `X-Echora-Client-IP` and optional `X-Is-Verified-Bot` forwarded by `web`).
 - **Bot Control & AI Crawler Blocking:** Block AI crawlers strictly via `robots.txt` + **Cloudflare AI Crawl Control** (available on all plans including Free), while explicitly keeping search engines (`Googlebot`/`Bingbot`) and **link-preview fetchers (Discord, Slack, X, etc.)** allowed (verified in staging!). *(Open staging check: verify whether `to_string(cf.client.bot)` works in a Cloudflare Free Request Header Transform Rule for `X-Is-Verified-Bot`; nothing depends on it because refreshes require JS via `POST /api/v1/refresh-hint` and Free AI Crawl Control / Bot Fight Mode require no Transform Rule.)*
@@ -2155,21 +2219,23 @@ Phase 7 proved images are **~20× more egress bandwidth** (`~600 GB/mo` Launch �
 | **4. Downstream Tonic Per-RPC Timeout** | `250 ms – 5,000 ms` | HTTP/2 keepalive `30 s` | Cuts off slow services cleanly before Axum's global ceiling |
 | **5. PostgreSQL `SET LOCAL statement_timeout`** | `450 ms` (browse) / `2,000 ms` (graph) | Managed by PgBouncer | Kills runaway SQL inside Postgres before Tonic gives up (zero orphan queries!) |
 
-- **Load-Balancing Algorithm:** Use **`Envoy Gateway` (`BackendTrafficPolicy` `LeastRequest` / Peak EWMA + passive outlier detection)** from Day 1 — never blind Round Robin, because `/graphql` mixes `2 ms` typeahead queries with `2,000 ms` Knowledge Graph and `5,000 ms` `aiSearch` queries. Pairing EWMA with outlier detection prevents the fast-fail trap (where a broken pod returning instant `500`s looks "fastest").
+- **Load-Balancing & Sick-Pod Ejection (`F-03`, `Q-12`):** Use **`Envoy Gateway` `BackendTrafficPolicy`** from Day 1 with **`loadBalancer.type: LeastRequest`** (never blind Round Robin — `/graphql` mixes `2 ms` typeahead queries with `2,000 ms` Knowledge Graph and `5,000 ms` `aiSearch` queries; note Envoy Gateway has no `PeakEWMA` load-balancer type). Because GraphQL execution always returns **`HTTP 200 OK`** per the GraphQL-over-HTTP spec (nullable root fields still emit a non-null `data` object), Envoy steers traffic around a single sick `crates/backend` pod using:
+  1. **Active Health Check (`healthCheck.active`):** Probes internal **`GET /health/upstream`** (NOT exposed on the public `HTTPRoute`; K8s `readinessProbe` stays strictly local-only on `GET /health/ready` per `R-01`), which returns `503` purely from in-process counters/state when the pod's `PostgresService` breaker is `Open` or `>= 5` calls in `30 s` had `> 50%` transport/system failures. During a *global* PostgreSQL outage (`0/2` healthy `< 50%`), Envoy's **`50%` panic mode** (confirm `healthCheck.panicThreshold` exists in the pinned Envoy Gateway version; Envoy's built-in default is `50%`) disregards health status and routes across all pods so `moka` stale-on-error stays live — proven directly in the §12.4 staging test.
+  2. **Passive Health Check (`healthCheck.passive`):** Exact Envoy Gateway fields `consecutive5XxErrors`, `consecutiveGatewayErrors`, `consecutiveLocalOriginFailures`, `interval`, `baseEjectionTime`, and **`maxEjectionPercent: 50`** (explicitly overriding Envoy's `10%` default) to catch connection-level and pre-GraphQL `5xx` faults.
 
 ### 8.5 Phase 8 Trade-Off Analysis & Decisions (`[Decided]`)
 
 #### `Decision 8.1` — Media & Anime Image Delivery Pipeline — `[Decided]` → Option A
 
-> **Decision (`[Decided]`):** Adopt **Option A** — mirror up to 2 curated master images per category (`cover`, `poster`, `banner`) in deterministic `(provider_order, position)` order via `crates/update_service`'s `mirror_entity_images` Temporal activity (`GAP-11`, dedicated `image-fetch` queue) into private **OVHcloud Object Storage (`echora-media`**, `$0` API/traffic fees; SeaweedFS `:8333` in local dev with env-switchable R2/OVH endpoints for cloud testing; archived MinIO removed; Cloudflare R2 strictly for off-provider 3-2-1 backups) under immutable keys **`masters/<sha256[0..2]>/<sha256>.<ext>`** (never deleted at launch), recorded in `PostgresService`'s `mirrored_image` + `mirrored_image_status` table (`RecordMirroredImage` bumps work versions & emits `anime.updated`, feeding read-only `VectorService` OpenCLIP reads). Fronted by self-hosted **`imgproxy`** (HMAC-signed bounded presets, `AVIF`/`WebP`) and **BunnyCDN (`cdn.echora.app`)**. Milestone 1 launches with all available anime images mirrored (zero placeholders at launch; episodes/characters follow the same pipeline post-M1). Rejected Option B (hotlinking provider URLs) and Option C (managed image SaaS).
+> **Decision (`[Decided]`):** Adopt **Option A** — leave `anime.proto`, `merge.proto`, and `postgres_service.proto` untouched for image candidates (`F-01`); remove the 3 alphabetical `sorted()` lines in `anime_proto_mapper.py:635–637` (since `merge_images` already outputs provider-priority + page order) and store only `position smallint NOT NULL` on `anime_image` (PK `(anime_id, image_type, source)`, updated in place on reorder, read via `ORDER BY image_type, position`). Mirror the first `1–2` non-failed master images per category (`cover`, `poster`, `banner`) by `position` (paced by URL hostname) via `crates/update_service`'s `mirror_entity_images` Temporal activity (`GAP-11`, dedicated `image-fetch` queue) into private **OVHcloud Object Storage (`echora-media`**, `$0` API/traffic fees — final for production; local dev uses the S3-compatible store selected by `ECHO-180` via the S3 API only, with env-switchable R2/OVH endpoints for cloud testing and archived MinIO removed; Cloudflare R2 strictly for off-provider 3-2-1 backups) under immutable keys **`masters/<sha256[0..2]>/<sha256>.<ext>`** (never deleted at launch), recorded in `PostgresService`'s `mirrored_image` + `mirrored_image_status` table (`RecordMirroredImage` bumps work versions & emits `anime.updated`, feeding read-only `VectorService` OpenCLIP reads). `PostgresService` returns pure `MirroredImageRef { sha256, ext, width, height }`; `crates/backend` signs semantic `MediaImage { width, height, url(preset: ImagePreset!) }` URLs (`F-07`) fronted by self-hosted **`imgproxy`** (`IMGPROXY_ONLY_PRESETS=true`, `IMGPROXY_ALLOWED_SOURCES=s3://echora-media/masters/`, explicit `IMGPROXY_KEY`/`IMGPROXY_SALT` with comma-separated zero-downtime rotation, semantic presets `card_cover_1x`/`card_cover_2x`/`detail_poster`/`banner`/`avatar`, `AVIF`/`WebP`) and **BunnyCDN (`cdn.echora.app`)**. Milestone 1 launches with all available anime images mirrored (zero placeholders at launch; episodes/characters follow the same pipeline post-M1). Rejected Option B (hotlinking provider URLs) and Option C (managed image SaaS).
 
-#### `Decision 8.2` — Edge CDN + Origin Ingress Stack & GraphQL APQ Cookie-Bypass Rule — `[Decided]` → Option A (Hybrid)
+#### `Decision 8.2` — Edge CDN + Origin Ingress Stack (`echora.app` / `api.echora.app` / `cdn.echora.app`) — `[Decided]` → Option A (Hybrid)
 
-> **Decision (`[Decided]`):** Adopt **Option A (Hybrid — Best-of-Both & Strictly ToS-Safe)**: **Cloudflare Free** for DNS + Web/API (`echora.app`, `api.echora.app` — WAF, DDoS, HTTP/3 QUIC termination at edge, and a Free-tier Cache Rule with explicit `http.cookie contains "echora_session"` / `Authorization` bypass), paired with **BunnyCDN** (EU-headquartered, Slovenia, `$0.01/GB` EU/NA → `~$6/mo` Launch, `~$60/mo` Growth) for `cdn.echora.app` fronting self-hosted `imgproxy` (staying 100% compliant with Cloudflare's CDN Service-Specific Terms, which restrict high-volume images from external origins). At the Origin L7 Ingress, run **`Envoy Gateway`** (Kubernetes Gateway API with `BackendTrafficPolicy` `LeastRequest`/Peak EWMA + passive Outlier Detection) from Day 1 — chosen for native gRPC support, request-aware load balancing (`Decision 8.3`), and because community `ingress-nginx` was retired in March 2026 with no further security fixes *(Cloudflare already terminates HTTP/3 at the edge; Caddy is removed)*. Rejected Option B (all-Bunny.net edge; remains a clean fallback if full EU-only edge consolidation is ever required).
+> **Decision (`[Decided]`):** Adopt **Option A (Hybrid — Best-of-Both & Strictly ToS-Safe)**: **Cloudflare Free** for DNS + Web/API (`echora.app`, `api.echora.app` — WAF, DDoS, HTTP/3 QUIC termination at edge, AI Crawl Control, Authenticated Origin Pulls, keeping both `POST /graphql` and SSR HTML uncached at Launch with Cloudflare Browser Cache TTL on *"Respect Existing Headers"* and `http.cookie contains "echora_session"` defense-in-depth bypass for M5), paired with **BunnyCDN** (EU-headquartered, Slovenia, `$0.01/GB` EU/NA → `~$6/mo` Launch, `~$60/mo` Growth) for `cdn.echora.app` fronting self-hosted `imgproxy` (staying 100% compliant with Cloudflare's CDN Service-Specific Terms, which restrict high-volume images from external origins). At the Origin L7 Ingress, run **`Envoy Gateway`** (Kubernetes Gateway API with `BackendTrafficPolicy` `loadBalancer.type: LeastRequest`, active check on internal `/health/upstream`, and passive outlier detection) from Day 1 — chosen for native gRPC support, request-aware load balancing (`Decision 8.3`), and because community `ingress-nginx` was retired in March 2026 with no further security fixes *(Cloudflare already terminates HTTP/3 at the edge; Caddy is removed)*. Rejected Option B (all-Bunny.net edge; remains a clean fallback if full EU-only edge consolidation is ever required).
 
 #### `Decision 8.3` — End-to-End Timeout Chain, Keepalive Hygiene & Origin Load Balancing — `[Decided]`
 
-> **Decision (`[Decided]`):** Locked the Section 8.4 end-to-end nested timeout chain (`Cloudflare Edge 30 s > Origin Ingress 20 s > Axum 15 s > Tonic 250 ms–5 s > Postgres statement_timeout 450 ms–2 s`), the keepalive golden rule (`Origin Ingress 50 s < Axum 65 s` preventing race-condition `502 Bad Gateway` errors), and request/latency-aware origin load balancing via **`Envoy Gateway` `BackendTrafficPolicy` (`LeastRequest` P2C / Peak EWMA + Passive Outlier Detection)** on Day-1 Kubernetes (`Decision 11.1`) — **never blind Round Robin** and **never Sticky Sessions**! Specifically for Milestone 5 **`UsersService`**, because user login sessions (`echora_session`) live in **shared OVHcloud Managed Valkey (`noeviction` + HA)** rather than pod RAM, every `crates/backend` and `users_service` replica is **100% stateless**: Alice's consecutive clicks can land safely on any healthy replica (zero logouts on pod restarts/deploys, zero power-user hotspotting), while `LeastRequest`/Peak EWMA balances `3 ms` watchlist checks against multi-second MAL XML imports, AI taste summaries, and Jev recommendations cleanly without needing Consistent Hashing. Phase 8 is complete.
+> **Decision (`[Decided]`):** Locked the Section 8.4 end-to-end nested timeout chain (`Cloudflare Edge 30 s > Origin Ingress 20 s > Axum 15 s > Tonic 250 ms–5 s > Postgres statement_timeout 450 ms–2 s`), the keepalive golden rule (`Origin Ingress 50 s < Axum 65 s` preventing race-condition `502 Bad Gateway` errors), and request-aware origin load balancing via **`Envoy Gateway` `BackendTrafficPolicy` (`loadBalancer.type: LeastRequest` + active check on internal `GET /health/upstream` + `50%` panic mode + passive `consecutive5XxErrors`/`consecutiveGatewayErrors`/`consecutiveLocalOriginFailures` with `maxEjectionPercent: 50`)** on Day-1 Kubernetes (`Decision 11.1`) — **never blind Round Robin** and **never Sticky Sessions**! Specifically for Milestone 5 **`UsersService`**, because user login sessions (`echora_session`) live in **shared OVHcloud Managed Valkey (`noeviction` + HA)** rather than pod RAM, every `crates/backend` and `users_service` replica is **100% stateless**: Alice's consecutive clicks can land safely on any healthy replica (zero logouts on pod restarts/deploys, zero power-user hotspotting), while `LeastRequest` balances `3 ms` watchlist checks against multi-second MAL XML imports, AI taste summaries, and Jev recommendations cleanly without needing Consistent Hashing. Phase 8 is complete.
 
 ### Study & Reference Links
 - System Design Primer — [Domain Name System (DNS)](https://github.com/donnemartin/system-design-primer#domain-name-system) · [Content Delivery Network (CDN)](https://github.com/donnemartin/system-design-primer#content-delivery-network) · [Load Balancer](https://github.com/donnemartin/system-design-primer#load-balancer) · [Reverse Proxy (Web Server)](https://github.com/donnemartin/system-design-primer#reverse-proxy-web-server) · [CDN Caching](https://github.com/donnemartin/system-design-primer#cdn-caching)
@@ -2205,24 +2271,24 @@ Instead of treating the whole system as "strongly consistent" or "eventually con
 
 | Component | Failure Mode | Blast Radius | Detection Signal | Automated Mitigation / Degraded UX |
 |---|---|---|---|---|
-| **Catalogue PostgreSQL** | Down or slow (`> 2 s` lock/I/O) | Cache-miss catalogue reads, Graph, Browse | Tonic `DEADLINE_EXCEEDED`, PgBouncer queue depth, PG `statement_timeout` | Circuit breaker opens; L1/L2 serves **Bounded Stale-on-Error** (up to `1 h` with `stale: true` log/metric); uncached requests fail fast (`503` / GraphQL `SERVICE_UNAVAILABLE`) without exhausting Axum sockets. |
-| **Redis (L2 Cache & Quotas)** | Crash, OOM eviction storm, or network blip | L2 cache misses, cross-pod rate quotas, M5 sessions | `redis 1.0+` `50 ms` timeout, `evicted_keys` spike | **Catalogue cache & quotas:** fail-open to L1 `moka` + per-pod `tower_governor` (zero outage!). **M5 Auth Sessions:** isolate M5 session Redis (`noeviction` + AOF/replica in Phase 11) so cache evictions **never** randomly log users out! |
+| **Catalogue PostgreSQL** | Down or slow (`> 2 s` lock/I/O) | Cache-miss catalogue reads, Graph, Browse | Tonic `DEADLINE_EXCEEDED`, PgBouncer queue depth, PG `statement_timeout` | Circuit breaker opens; L1 `moka` serves **Bounded Stale-on-Error** (up to `1 h` with `stale: true` log/metric); uncached requests fail fast (`503` / GraphQL `SERVICE_UNAVAILABLE`) without exhausting Axum sockets. |
+| **Valkey L2 Cache *(Growth-only)* & M5 `auth_valkey`** | Crash, OOM eviction storm, or network blip | Growth L2 misses (not deployed in M1); M5 sessions | `redis 1.0+` `50 ms` timeout, `evicted_keys` spike | **Growth L2 catalogue cache (when enabled behind `CacheStore`):** fail-open to L1 `moka` + `PostgresService` (zero outage!). **M5 Auth Sessions (`users_service`):** isolated OVHcloud Managed Valkey (`noeviction` + HA) so cache evictions **never** randomly log users out; public reads continue as anonymous on outage (`R-02`). |
 | **Qdrant (`VectorService`)** | Down, slow, or OOM | `search`, `similarAnime`, visual search, M5 vector candidates | Tonic `600 ms` (text/similarity) / `1,200 ms` (visual) timeouts, Qdrant circuit breaker | Core `/anime/:id`, `browseAnime`, `connections`, and watchlists stay **100% online**! `search` can optionally degrade to Postgres trigram `anime_search_name` typeahead; `similarAnime`/visual return clean `SERVICE_UNAVAILABLE`. |
 | **`AgentService` / `vLLM` GPU** | Saturated queue, GPU OOM, or `vLLM` restart | `aiSearch`, M5 Jev rerank, M5 taste summary | `5,000 ms` timeout, `vLLM` queue depth, **Tier-3** bulkhead full | **Tier-3** load shedding sheds `aiSearch` cleanly first (`503` + `Retry-After`) while core site and Tier-2 vector search stay fast; M5 recommendations fall back to deterministic Qdrant RRF + user stats without Jev rerank. |
 | **NATS JetStream** | Broker down or high consumer lag during bulk seed re-merge | Delayed Qdrant vector sync (zero impact on M1 `crates/backend`, which uses time-based TTL) | JetStream `num_pending` lag alert | BFF is unaffected; Qdrant pull consumers batch-drain once NATS recovers; two-way `ListEntityVersions` reconciler heals any missed events. |
 | **Temporal (`update_service`)** | Queue backlog or server unavailable | On-demand `Refresh*Workflow` & M5 background MAL sync | `Semaphore(32)` wait / Tonic error | Background refresh triggers drop silently (non-blocking); user still receives current catalogue data immediately. |
 | **`imgproxy` / S3-R2 Origin** | `imgproxy` crash or R2 transient `5xx` | Uncached thumbnail sizes (~2–5% miss rate) | `5xx` on `cdn.echora.app` origin pulls | BunnyCDN serves `95%+` cached covers unaffected + `stale-if-error`; frontend renders crisp fallback placeholder until `imgproxy` restarts. |
-| **Single `crates/backend` Pod** | Grey failure (slow memory leak, hung thread, or fast-failing `500`s) | 1 of N replicas | Envoy Passive Outlier Detection (`consecutive_5xx`, readiness probe fail) | Envoy immediately ejects the sick pod out of the pool before Peak EWMA routes traffic into it; K8s restarts the container. |
+| **Single `crates/backend` Pod** | Grey failure (broken mTLS cert, poisoned Tonic channel, hung thread, or fast-failing errors) | 1 of N replicas | Envoy `healthCheck.active` (`GET /health/upstream` returning `503`), `healthCheck.passive` (`consecutive5XxErrors`/`consecutiveGatewayErrors`/`consecutiveLocalOriginFailures`, `maxEjectionPercent: 50`), and §12.3 single-replica divergence alert | Envoy immediately steers traffic off the sick pod onto healthy replicas without affecting Kubernetes local-only `/health/ready`; in a global DB outage, Envoy's `50%` panic mode routes to all pods so `moka` stale-on-error stays live. |
 | **Users PostgreSQL (M5)** | Primary down or saturated | Login, watchlist reads/writes, imports | `UsersService` circuit breaker | Public browsing, search, and Knowledge Graph remain **100% online** (zero shared fate with Catalogue Postgres!). Watchlist UI degrades cleanly to read-only notice. |
 
 ### 9.3 Cross-Replica Cache Stampede Prevention, 10% Retry Budget & Priority Load Shedding
 
-#### 1. Cross-Replica Cache Stampede (Thundering Herd)
-When a viral page (e.g., a newly aired episode or `animeFilterFacets`) expires while 500 concurrent requests hit 4 `crates/backend` pods:
-- **Layer 1 (In-Pod — already built):** `moka` coalesces concurrent misses inside 1 pod into 1 upstream call, and every TTL applies **`±15%` random jitter** so keys loaded during a bulk warm never expire in a synchronized wave.
-- **Layer 2 (Cross-Pod — `Decision 9.2`):** Combine **Stale-While-Revalidate (SWR)** (store `soft_ttl` inside the cached envelope while giving Redis a longer `hard_ttl = 3× soft_ttl`) with a **Redis Short Lease Lock (`SET lock:<key> <uuid> NX PX 3000`)**:
-  - When `soft_ttl` passes, **only the 1 pod** that acquires the Redis lease refreshes from `PostgresService` in the background; all other pods immediately return the still-valid soft-stale value (`~1 ms`, zero blocking, zero DB spike!).
-  - On a **cold cache** (nothing in Redis yet), the lease holder fetches while up to a small bounded waiter window retries Redis after `50 ms` — preventing 4–20 pods from slamming Postgres simultaneously after a cache flush.
+#### 1. Cache Stampede Prevention (Launch In-Pod → Growth Cross-Pod)
+When a viral page (e.g., a newly aired episode or `animeFilterFacets`) expires while 500 concurrent requests hit `crates/backend` pods:
+- **Layer 1 (Launch — In-Pod `moka` + Single-Flight Guard):** `moka` coalesces cold misses inside each pod, an explicit **per-key single-flight in-flight guard** coalesces concurrent refreshes past `fresh_until` (`Decision 3.2`), and every TTL applies **`±15%` random jitter** so keys loaded during a bulk warm never expire in a synchronized wave.
+- **Layer 2 (Growth-Only — Once Shared L2 Valkey Is Plugged Behind `CacheStore` at `> 4` Replicas):** Combine **Stale-While-Revalidate (SWR)** (store `soft_ttl` inside the cached envelope while giving Valkey a longer `hard_ttl = 3× soft_ttl`) with a **Valkey Short Lease Lock (`SET lock:<key> <uuid> NX PX 3000`)**:
+  - When `soft_ttl` passes, **only the 1 pod** that acquires the lease refreshes from `PostgresService` in the background; all other pods immediately return the still-valid soft-stale value (`~1 ms`, zero blocking, zero DB spike!).
+  - On a **cold cache** (nothing in Valkey yet), the lease holder fetches while up to a small bounded waiter window retries Valkey after `50 ms` — preventing 4–20 pods from slamming Postgres simultaneously after a cache flush.
 
 #### 2. Global 10% Retry Budget (Google SRE Standard)
 - **Why jittered retries alone aren't enough:** If `PostgresService` hits 100% CPU and starts failing requests, even "max 1 retry" across every user doubles traffic (`2×` load) — turning a 10-second hiccup into a 30-minute outage (**retry storm**).
@@ -2236,7 +2302,7 @@ Static RPS limits alone cannot stop overload when a downstream service slows dow
 | Priority Tier | Infrastructure Layer | Operations | Behavior Under Overload |
 |---|---|---|---|
 | **Tier 1 — Core (Shed LAST)** | Postgres / Auth *(no Vector, no AI)* | `/health/live`, `/health/ready`, Auth/Session, M5 Watchlist Writes, `anime(id)`, `browseAnime`, `animeFilterFacets`, `airingSchedule`, `character(id)`, `episode(id)`, `company(id)` | Protected core concurrency slots; stays online even if Vector/Graph and LLM GPUs are completely slammed. |
-| **Tier 2 — Vector & Deep Graph (Shed SECOND)** | Qdrant / OpenCLIP / Heavy Graph *(no LLM GPU)* | Text `search`, `similarAnime`, `POST /api/v1/search/visual`, Knowledge Graph `connections` | Shed if Qdrant or deep graph queues saturate without affecting Tier 1 core browsing or watchlists. |
+| **Tier 2 — Vector & Deep Graph (Shed SECOND)** | Qdrant / OpenCLIP / Heavy Graph *(no LLM GPU)* | Text `search`, `similarAnime`, `POST /api/v1/search/visual` *(guarded by a dedicated inner sub-bulkhead `BACKEND_VISUAL_SEARCH_MAX_INFLIGHT` calibrated from staging `pod_concurrency / backend_replicas`, acquired **before** the Tier 2 permit so shed visual requests never occupy a Tier 2 slot per `F-12`)*, Knowledge Graph `connections` | Shed if Qdrant or deep graph queues saturate without affecting Tier 1 core browsing or watchlists; OpenCLIP visual bursts shed cleanly before starving text search. |
 | **Tier 3 — AI / LLM & Bulk Jobs (Shed FIRST)** | `AgentService` / `vLLM` GPU / Bulk XML | `aiSearch`, M5 `generateTasteSummary`, `POST /api/v1/library/import`, background `Refresh*Workflow` | First to shed fast with HTTP `503 Service Unavailable` + `Retry-After` (or GraphQL `SERVICE_UNAVAILABLE`) so slow LLM/GPU/Import bursts **never** starve Vector Search (Tier 2) or Core Browsing (Tier 1). |
 
 ### 9.4 Cross-Store Drift Reconciliation (Aligned 1:1 with `event_driven_architecture.md`)
@@ -2307,15 +2373,16 @@ Echora **already** solves Postgres↔Qdrant sync cleanly (see [event_driven_arch
 3. **Anti-Scraping Without Hurting SEO (`Googlebot` / `Bingbot`):**
    - **SEO Pages via SSR/ISR HTML:** Serve public anime/character pages as rendered HTML so legitimate search engines index Echora cleanly without hammering `/graphql`.
    - **Verified Bots Only:** Cloudflare WAF allowlists **verified** crawlers (`cf.client.bot` — reverse+forward DNS verified), never trusting raw `User-Agent: Googlebot` headers.
-   - **GraphQL Extraction Friction:** Introspection disabled in prod, opaque cursor pagination capped at `first <= 50` (no `OFFSET` scraping!), query depth/complexity caps, and optional **Persisted-Query Allowlisting** (`allow_only_persisted_queries`) ready to flip on if aggressive scraper farms target curated AI synopses or Knowledge Graph edges at Growth.
+   - **GraphQL Extraction Friction:** Introspection disabled in prod, opaque cursor pagination capped at `first <= 50` (no `OFFSET` scraping!), query depth/complexity caps, and **build-time Trusted Documents allowlisting enforced from Day 1 in production** (`Decision 3.1B` — rejecting any raw `query` string before execution).
 
 ### 10.3 Five-Layer Day-1 Security Architecture (Secrets, Origin Lockout, Datastore Auth, Containers & True mTLS)
 
 Echora enforces **defense-in-depth from Day 1** across five layers (zero "add security later" shortcuts):
 
-1. **Layer 1 — Edge → Origin Lockout (Prevents Direct-IP Bypass):**
+1. **Layer 1 — Edge → Origin Lockout (`F-04`, Prevents Direct-IP & Cross-Tenant Bypass):**
    - EU cloud firewall drops **100%** of public internet traffic to origin port `443` except **Cloudflare & BunnyCDN official IP ranges**.
-   - **Cloudflare Authenticated Origin Pulls (mTLS)** verifies Cloudflare's client certificate at the Origin Ingress so nobody can bypass Cloudflare WAF even if they discover the origin IP.
+   - **Cloudflare Zone-Level Custom Authenticated Origin Pulls (mTLS, available on Free):** Envoy's Cloudflare listener (`echora.app`, `api.echora.app`) verifies client certs strictly against our private **`echora-edge-aop-ca`** (never Cloudflare's shared Global CA) with strict `HTTPRoute` `hostnames` matching. *(Free staging fallback only: Global AOP + rotating `X-Origin-Verify` header accepting `new,old`.)*
+   - **BunnyCDN Media Origin (`cdn.echora.app`):** Separate Envoy listener (no client cert) enforcing BunnyCDN's IP allowlist + rotating `X-Echora-CDN-Secret` (`new,old`).
 2. **Layer 2 — Private Network & Default-Deny Firewalling:**
    - Zero public IPs for all internal services (`postgres_service`, `vector_service`, `agent_service`, `enrichment_service`, `update_service`, `users_service`, Postgres, Qdrant, Redis, NATS, Temporal).
    - **Default-Deny Kubernetes `NetworkPolicy`:** All pod-to-pod traffic is blocked by default; only exact required edges are allowlisted (e.g., `crates/backend` → `postgres_service:8004`, never Postgres `:5432` directly).
@@ -2327,11 +2394,11 @@ Echora enforces **defense-in-depth from Day 1** across five layers (zero "add se
      - **Internal Cache Redis (`:6379`):** Scoped ACLs for `enrichment_service` (DB 0), `vector_service` (DB 1), and `agent_service` (DB 2) only; `crates/backend` has zero Redis credentials in M1.
      - **Temporal (`:7233`) & Temporal PG 16 (`:5432`):** Dedicated `echora-temporal-ca` frontend/internode mTLS (`requireClientAuth: true`, certs issued strictly to `update-service`, `agent-service`, and private `temporal-ui`) + isolated `scram-sha-256` role & TLS on Temporal PG 16.
 4. **Layer 4 — Secrets Management, Container Hardening & Encryption at Rest:**
-   - **Secrets & Workload RBAC Isolation (`R-06`):** **`SOPS + age`** encrypted files in Git (upgradable to `Infisical`/`OpenBao` + ESO later). **Every service runs under its own dedicated Kubernetes `ServiceAccount` matching its certificate SPIFFE URI SAN; zero workload `ServiceAccount`s in `echora-prod` hold `get`, `list`, or `watch` RBAC permissions on `Secret`s (only `cert-manager` and the reloader controller may read Secrets); each Deployment mounts only its own certificate Secret read-only — enforced by a CI Helm-manifest check!**
+   - **Secrets & Workload RBAC Isolation (`R-06`, `F-07`, `F-06`):** **`SOPS + age`** encrypted files in Git (upgradable to `Infisical`/`OpenBao` + ESO later), including the shared **`IMGPROXY_KEY` + `IMGPROXY_SALT`** signing pair (mounted strictly into `crates/backend` and `imgproxy`, comma-separated `new,old` rotation) and **`BACKEND_REFRESH_HINT_SECRET`** (mounted strictly into `crates/backend` for stateless `refreshHintToken` HMAC-SHA256 signing/verification, comma-separated `new,old` rotation). **Every service runs under its own dedicated Kubernetes `ServiceAccount` matching its certificate SPIFFE URI SAN; zero workload `ServiceAccount`s in `echora-prod` hold `get`, `list`, or `watch` RBAC permissions on `Secret`s (only `cert-manager` and the reloader controller may read Secrets); each Deployment mounts only its own certificate Secret read-only — enforced by a CI Helm-manifest check!**
    - **Containers & Supply Chain:** Non-root (`USER 65532`), read-only root filesystem (`readOnlyRootFilesystem: true`), drop `ALL` Linux capabilities, minimal `distroless`/scratch images for Rust (no `bash`/`curl`), pinned lockfiles (`Cargo.lock`, `uv.lock`), and `Trivy` CVE scanning in CI.
    - **Encryption at Rest:** Encrypted EU cloud block volumes/backups (AES-256) + application-level AES-256-GCM encryption **strictly for M5 `user_oauth_links` access/refresh tokens** (one rotated application KEK — watchlists and scores stay plain queryable SQL per `Decision 10.3`).
-5. **Layer 5 — App-Native Per-Service mTLS (`cert-manager` Internal CA) & Per-Method gRPC Authorization (`R-06`, No Istio at Launch):**
-   - **Internal PKI & Single Rotation Path:** `cert-manager` (already deployed in Wave-0 for Origin TLS) runs a private internal CA (`echora-internal-ca`) issuing one `Certificate` Secret per service (`duration: 720h` / 30 days, `renewBeforePercentage: 33` ≈ 10-day overlap, canary alert `< 14 d`) carrying URI SAN **`spiffe://echora.internal/ns/echora-prod/sa/<service>`** and DNS SANs. Shared TLS loaders live once in **`crates/common`** (Rust `tonic`) and once in **`libs/common`** (Python `grpc.aio`). Local dev (`ENVIRONMENT=development`) may run plaintext when TLS paths are unset; every non-development environment **fails fast at startup** if TLS certs/CA are missing. Because Python `grpcio` client channels (`ssl_channel_credentials`) and Tonic channels hold fixed certs for their lifetime, **one single rotation mechanism** covers all servers and clients in both languages: **automatic zero-downtime rolling restart on Secret update via Reloader** (`maxUnavailable: 0` + `preStop.sleep: 10s`), validated by a staging renewal test (§12.4).
+5. **Layer 5 — App-Native Per-Service mTLS (`cert-manager` + `trust-manager` Internal CA) & Per-Method gRPC Authorization (`R-06`, `F-04`, No Istio at Launch):**
+   - **Internal PKI, Staggered Leaf Renewal & Zero-Downtime CA Rotation:** `cert-manager` (deployed in Wave-0 alongside **`trust-manager`**) runs private internal root CAs (**`echora-internal-ca`** and **`echora-temporal-ca`**, `5–10 year` root lifetimes; CA Secrets live in `trust-manager`'s trust namespace and distribute combined `ca.crt` ConfigMap `Bundle`s into `echora-prod`). Leaf `Certificate` Secrets carry URI SAN **`spiffe://echora.internal/ns/echora-prod/sa/<service>`** and DNS SANs with **staggered per-service `duration` values (`672h` to `960h` in `48h` steps**, `renewBeforePercentage: 33`, canary alert `< 14 d`) so `Reloader` never rolling-restarts two heavy services in the same renewal window. Shared TLS loaders live once in **`crates/common`** (Rust `tonic`, setting `ClientTlsConfig::domain_name` for pod-IP headless connections) and once in **`libs/common`** (Python `grpc.aio`). Local dev (`ENVIRONMENT=development`) may run plaintext when TLS paths are unset; every non-development environment **fails fast at startup** if TLS certs/CA are missing. Because Python `grpcio` client channels (`ssl_channel_credentials`) and Tonic channels hold fixed certs for their lifetime, **one single rotation mechanism** covers leaf renewal across both languages: **automatic zero-downtime rolling restart on Secret update via Reloader** (`maxUnavailable: 0` + `preStop.sleep: 10s`), validated by a staging renewal test (§12.4). **Zero-downtime root CA rotation (`trust-manager` `Bundle`):** (1) **Trust** — add the incoming CA Secret alongside the current CA Secret in `Bundle.spec.sources` and roll workloads to trust both; (2) **Swap** — reissue leaf certs under the new CA **one service at a time (`cmctl renew`)** or in a quiet window so it never recreates a synchronized restart herd; (3) **Cleanup** — remove the old CA from `Bundle.spec.sources`.
    - **Per-Method Authorization on `PostgresService` (`postgres_integration_architecture_decision.md`):** A Tonic/Tower interceptor extracts the caller's DER cert via `request.peer_certs()`, parses the SPIFFE URI SAN (`x509-parser`), and checks `(caller, full_grpc_method_path)` against one static Rust allowlist (`Status::unauthenticated` on missing/invalid cert; `Status::permission_denied` + structured audit log on unlisted pair). **Bidirectional CI contract test** against the compiled `FileDescriptorSet` asserts: (a) every RPC method on `PostgresService` appears in the allowlist, (b) every allowlist entry names an existing RPC method (catching stale grants after renames), and (c) `backend` holds zero write/delete/admin RPCs (`backend` = read-only; `update-service` = refresh/writes/merges/deletes/`RecordMirroredImage`; `vector-service` = `GetAnime`/`GetEpisode`/`GetCharacter`/`ListEntityVersions`; `agent-service` = agent field/judgment RPCs + reads; `review-page` = review/approval/correction/feel-pass RPCs).
    - **All Other Internal gRPC Servers:** `vector_service:8001`, `enrichment_service:8002` (prerequisite: remove `RunPipeline` per `ECHO-123` before any shared deployment), `agent_service:8005`, `update_service:8006` (`sa/backend` only), and M5 `users_service:8008` (`sa/backend` only) require `echora-internal-ca` client certs and verify caller SPIFFE URI SANs against their allowed-caller lists. Defer a service mesh until service/language count makes shared TLS helpers harder to operate than a mesh control plane.
 
@@ -2344,10 +2411,10 @@ Echora enforces **defense-in-depth from Day 1** across five layers (zero "add se
 - **Account Deletion (`UserErasureWorkflow` via Temporal — Durable & Idempotent, Run by `users_service`):**
   1. **Immediate Auth Kill:** `users_service` revokes & unlinks all `auth_valkey` keys (`user:<id>:*`, `session:*`) so the user is logged out across every replica in `< 1 s`.
   2. **Cancel Active User Jobs:** Cancel any running MAL import, provider sync, or taste-summary Temporal workflows for `user_id`.
-  3. **Hard-Delete Live Data:** Application-orchestrated cascade deleting all live `users_db` PostgreSQL rows (`users`, `user_oauth_links`, `user_watchlist_entry`, `user_taste_profile`, `custom_lists`, activity logs).
-  4. **Historical Backups ("Beyond Use" + Store-Enforced Expiry + Automated Replay Ledger — `Decision 10.3`):**
+  3. **Write-Ahead Erasure Replay Ledger (`F-12` — Written BEFORE Live Delete!):** Write the minimal, purpose-limited **erasure replay ledger** record (`erasure_id`, `user_id`, `erased_at`, `expires_at = erased_at + 35 days`) to an isolated encrypted store outside the `users_db` backup, auto-deleted by lifecycle at `expires_at`. Writing the ledger *before* live deletion closes the crash window where live deletion commits without a durable replay record (if the workflow crashes between Step 3 and Step 4, Temporal retries the delete, and any restore replay cleanly deletes the user anyway). **Alert if `UserErasureWorkflow` has not finished within `24 h`** so a stalled workflow never eats into the 35-day margin over 30-day backups! Under **GDPR Recital 26**, because `user_id` links to rows inside 30-day backups, this ledger is **minimal pseudonymized personal data** (never labeled "non-PII") — strictly purpose-limited to preventing account resurrection on restore and disclosed in the privacy notice and record of processing.
+  4. **Hard-Delete Live Data:** Application-orchestrated cascade deleting all live `users_db` PostgreSQL rows (`users`, `user_oauth_links`, `user_watchlist_entry`, `user_taste_profile`, `custom_lists`, activity logs).
+  5. **Historical Backups ("Beyond Use" + Store-Enforced Expiry + Mandatory Restore Order — `Decision 10.3`):**
      - Rolling backups (`14-day` OVHcloud Business PITR + `30-day` nightly `age`-encrypted `pg_dump` in Cloudflare R2) are locked strictly for disaster recovery ("beyond use") and expire deterministically via **R2 Object Lifecycle rules** (`30 days`). **Hard rule:** never apply a bucket lock / WORM retention longer than the erasure window on the `users_db` backup prefix or erasure-ledger bucket (WORM locks in §12.2 apply strictly to public catalogue seed releases in `echora-seed`).
-     - Write a minimal, purpose-limited **erasure replay ledger** record (`erasure_id`, `user_id`, `erased_at`, `expires_at = erased_at + 35 days`) to an isolated encrypted store outside the `users_db` backup, auto-deleted by lifecycle at `expires_at`. Under **GDPR Recital 26**, because `user_id` links to rows inside 30-day backups, this ledger is **minimal pseudonymized personal data** (never labeled "non-PII") — strictly purpose-limited to preventing account resurrection on restore and disclosed in the privacy notice and record of processing.
      - **Mandatory Restore Order (Asserted in Quarterly Drills):** Restore `users_db` with `users_service` and all user-touching workers **stopped** (preventing restored accounts from emitting outbox events or starting jobs) → run `replay_erasure_ledger` → assert `0` resurrected rows for every active ledger ID → only then start `users_service` and enable traffic.
 - **Per-Store User-Data Erasure & Retention Ceiling (Basis for Privacy Notice):**
 
@@ -2388,11 +2455,11 @@ Following OWASP 2025–2026 Authentication & Session Management guidance, authen
 
 #### `Decision 10.2` — Day-1 Five-Layer Security, Secrets Management & App-Native mTLS (`R-06`) — `[Decided]` → Option A (`cert-manager` Per-Service mTLS + Rust Per-Method Interceptor + Calico `NetworkPolicy`, No Istio at Launch)
 
-> **Decision (`[Decided]`):** Adopt **Option A** — full **5-layer Day-1 Zero-Trust security** with zero service-mesh overhead at launch, aligned with `postgres_integration_architecture_decision.md`: (1) EU cloud firewall allowing only Cloudflare/BunnyCDN IPs + **Cloudflare Authenticated Origin Pulls (mTLS)**, (2) zero public IPs + default-deny Calico **`NetworkPolicy`**, (3) mandatory per-service auth + TLS on every datastore (OVHcloud Managed PostgreSQL & M5 Valkey on private vRack with **`sslmode=verify-full`** + pinned OVHcloud CA; isolated `scram-sha-256` roles, NATS NKey/JWT, Qdrant RO/RW API keys, and dedicated **`echora-temporal-ca`** mTLS on Temporal `:7233` replacing Topic 5's unbacked JWT mapper), (4) **`SOPS + age`** encrypted GitOps secrets + strict workload RBAC isolation (**1 ServiceAccount per service, zero workload `Secret` `get`/`list`/`watch` RBAC, own cert Secret mounted only — CI-checked on Helm manifests**) + hardened non-root/read-only `distroless` containers + `Trivy` CI scanning, and (5) **app-native per-service mTLS via `cert-manager` (`echora-internal-ca`, `spiffe://echora.internal/ns/echora-prod/sa/<service>`, `duration: 720h`, `renewBeforePercentage: 33`, single Reloader rolling-restart rotation across Rust `crates/common` and Python `libs/common`, fail-closed outside `development`)** feeding `postgres_service`'s **bidirectional CI-tested per-method Rust interceptor** (and caller-SAN checks on all other gRPC servers; `RunPipeline` removed per `ECHO-123` before shared deploy). Rejected Option B (Istio Ambient + Waypoint L7 proxy adds mesh/waypoint ops & double-hop latency for ~7 services in 2 languages) and Option C (split read/write ports cannot cleanly isolate `agent_service`'s narrow write subset). Defer any service mesh until service/language count justifies it.
+> **Decision (`[Decided]`):** Adopt **Option A** — full **5-layer Day-1 Zero-Trust security** with zero service-mesh overhead at launch, aligned with `postgres_integration_architecture_decision.md`: (1) EU cloud firewall allowing only Cloudflare/BunnyCDN IPs + **Cloudflare Zone-Level Custom AOP (`echora-edge-aop-ca`, Free-tier supported; Free staging fallback: Global AOP + rotating `X-Origin-Verify`)** on the Cloudflare Envoy listener and a **separate BunnyCDN listener** (IP allowlist + rotating `X-Echora-CDN-Secret`), (2) zero public IPs + default-deny Calico **`NetworkPolicy`**, (3) mandatory per-service auth + TLS on every datastore (OVHcloud Managed PostgreSQL & M5 Valkey on private vRack with **`sslmode=verify-full`** + pinned OVHcloud CA; isolated `scram-sha-256` roles, NATS NKey/JWT, Qdrant RO/RW API keys, and dedicated **`echora-temporal-ca`** mTLS on Temporal `:7233` replacing Topic 5's unbacked JWT mapper), (4) **`SOPS + age`** encrypted GitOps secrets + strict workload RBAC isolation (**1 ServiceAccount per service, zero workload `Secret` `get`/`list`/`watch` RBAC, own cert Secret mounted only — CI-checked on Helm manifests**) + hardened non-root/read-only `distroless` containers + `Trivy` CI scanning, and (5) **app-native per-service mTLS via `cert-manager` + `trust-manager` (`echora-internal-ca` 5–10 yr root, `spiffe://echora.internal/ns/echora-prod/sa/<service>`, staggered leaf durations `672h`–`960h` in `48h` steps, `renewBeforePercentage: 33`, single Reloader rolling-restart rotation across Rust `crates/common` and Python `libs/common`, zero-downtime 3-phase `trust-manager` CA rotation using one-at-a-time `cmctl renew`, fail-closed outside `development`)** feeding `postgres_service`'s **bidirectional CI-tested per-method Rust interceptor** (and caller-SAN checks on all other gRPC servers; `RunPipeline` removed per `ECHO-123` before shared deploy). Rejected Option B (Istio Ambient + Waypoint L7 proxy adds mesh/waypoint ops & double-hop latency for ~7 services in 2 languages) and Option C (split read/write ports cannot cleanly isolate `agent_service`'s narrow write subset). Defer any service mesh until service/language count justifies it.
 
 #### `Decision 10.3` — Milestone 5 GDPR Right-to-Erasure, Backup Handling & Session Ownership (`Q-13`, `R-21`) — `[Decided]` → Option A (Live Delete + "Beyond Use" Backups + Automated Replay Ledger)
 
-> **Decision (`[Decided]`):** Adopt **Option A** — orchestrate GDPR Article 17 deletions via a durable, idempotent Temporal **`UserErasureWorkflow`** owned by `users_service` (immediate `< 1 s` `auth_valkey` session kill → cancel active user workflows → hard-delete all live `users_db` rows), keep rolling backups strictly DR-only ("beyond use") with store-enforced deterministic expiry (`14 d` OVHcloud PITR; `30 d` R2 Object Lifecycle rule with no bucket lock outlasting the erasure window), and maintain an isolated **erasure replay ledger** (classified accurately under GDPR Recital 26 as minimal, purpose-limited pseudonymized personal data, auto-deleted at `35 days` and disclosed in the privacy notice) automatically replayed during every restore **with `users_service` and user workers stopped** and verified in quarterly restore drills. Encrypt **only OAuth access/refresh tokens** (`user_oauth_links`, AES-256-GCM with one rotated application KEK) so watchlists and scores remain plain queryable SQL. Enforce sole `auth_valkey` ownership in `users_service` (`crates/backend` validates sessions via `UsersService.ValidateSession` over mTLS, degrading gracefully to anonymous on outage per `R-02`). Rejected Option B (per-user DEK crypto-shredding introduces key-backup expiry traps, key-store fragility, and prevents SQL watchlist stats).
+> **Decision (`[Decided]`):** Adopt **Option A** — orchestrate GDPR Article 17 deletions via a durable, idempotent Temporal **`UserErasureWorkflow`** owned by `users_service` (immediate `< 1 s` `auth_valkey` session kill → cancel active user workflows → **write-ahead erasure replay ledger BEFORE live delete**, alerting if `UserErasureWorkflow` has not finished within `24 h` per `F-12` → hard-delete all live `users_db` rows), keep rolling backups strictly DR-only ("beyond use") with store-enforced deterministic expiry (`14 d` OVHcloud PITR; `30 d` R2 Object Lifecycle rule with no bucket lock outlasting the erasure window), and maintain the isolated **erasure replay ledger** (classified accurately under GDPR Recital 26 as minimal, purpose-limited pseudonymized personal data, auto-deleted at `35 days` and disclosed in the privacy notice) automatically replayed during every restore **with `users_service` and user workers stopped** and verified in quarterly restore drills. Encrypt **only OAuth access/refresh tokens** (`user_oauth_links`, AES-256-GCM with one rotated application KEK) so watchlists and scores remain plain queryable SQL. Enforce sole `auth_valkey` ownership in `users_service` (`crates/backend` validates sessions via `UsersService.ValidateSession` over mTLS, degrading gracefully to anonymous on outage per `R-02`). Rejected Option B (per-user DEK crypto-shredding introduces key-backup expiry traps, key-store fragility, and prevents SQL watchlist stats).
 
 #### `Decision 10.4` — Authentication & Session Architecture — `[Decided]` → Option A (Built-In Rust Auth in `users_service`)
 
@@ -2422,36 +2489,42 @@ Following OWASP 2025–2026 Authentication & Session Management guidance, authen
 
 ### 11.1 Lean European Kubernetes Topology (Launch Right-Sized)
 
-Running **one lean Managed Kubernetes cluster (`OVHcloud MKS` Free 1-AZ control plane, `€0/mo`, `99.5%` control-plane SLA)** from Day 1 fits Echora's multi-node launch footprint (2 independently sized CPU nodes, optional dedicated search GPU, weekly batch LLM GPU pool, cross-host rolling deploys, managed LB, and SSR web server) without Docker Compose's single-host ceiling, while pruning Day-1 complexity (no permanent second staging cluster, no Istio mesh at launch per `Decision 10.2`, no KEDA, no Chaos Mesh, no BFF L2 Valkey, and 1 NATS server). *(Cross-doc follow-up: `agent_service.md` "Production" still cites Compose and should be synced by its owner.)*
+Running **one lean Managed Kubernetes cluster (`OVHcloud MKS` Free 1-AZ control plane, `€0/mo`, `99.5%` control-plane SLO — not SLA)** from Day 1 fits Echora's multi-node launch footprint (`2 × b3-32` CPU nodes with `PriorityClass` tiers, zero GPUs when CPU search clears staging, cross-host rolling deploys, managed LB, and SSR web server) without Docker Compose's single-host ceiling, while pruning Day-1 complexity (no permanent second staging cluster, no Istio mesh at launch per `Decision 10.2`, no KEDA, no Chaos Mesh, no BFF L2 Valkey, no weekly GPU node-pool resize automation, and 1 NATS server). All network isolation uses **standard Kubernetes `NetworkPolicy` only** (zero Calico CRDs) so manifests run unchanged on either MKS Free (`Canal`: Flannel + Calico) or MKS Standard (`Cilium` eBPF).
 
-- **Documented Launch Platform Risks:**
-  1. **Control-plane `99.5%` SLA:** Running pods continue serving traffic during an MKS control-plane blip; only scheduling, scaling, and deploys pause.
-  2. **Stateful single-attach PVC failover (~5–6 min):** Qdrant, NATS, and single-node monitoring use single-attach block volumes; on an ungraceful node death, Kubernetes waits ~5–6 minutes before detaching/rescheduling unless an operator marks the node out of service (included in the runbook; verify OVHcloud CSI behavior during pre-launch staging).
-  3. **Kubernetes version upgrades:** Even on managed MKS, minor Kubernetes upgrades happen several times a year and must be budgeted in solo-ops time.
+- **OVHcloud MKS Plan & Region Choice (`Q-07`, `F-08` — Region TBD, START Credits Pending):**
+  - **Free plan (`€0/mo`, `99.5%` SLO, Canal/Calico):** Available in `GRA`, `SBG`, `DE1`, `UK1`, `WAW1`. Both minor upgrades and security patches use **in-place node reinstalls** (defaulting to `"Maximum security"` which reinstalls nodes whenever OVHcloud ships patches — configure the security update policy intentionally!).
+  - **Standard plan (`CA$0.15/hr ≈ CA$110/mo`, `99.9%` SLA on 1-AZ, Cilium eBPF):** Available in `EU-WEST-RBX` (1-AZ), `EU-WEST-PAR` (3-AZ), and `EU-SOUTH-MIL` (3-AZ). Adds a temporary rolling **surge node during upgrades** (cheaper than a permanent 3rd `b3-32` at `CA$239/mo`, though an outright node crash still leaves 1 node). Recorded cleanly for when the region is picked.
+- **`2 × b3-32` `PriorityClass` Upgrade Behavior & Documented Launch Risks (`F-08`):**
+  1. **Control-plane `99.5%` SLO (Free):** Running pods continue serving traffic during an MKS control-plane blip; only scheduling, scaling, and deploys pause.
+  2. **Explicit `PriorityClass` tiers (`requests == limits` on serving memory):** **`echora-serving-critical`** (`Envoy`, `web`, `backend`, `postgres_service`, `imgproxy`, `Qdrant`, `vector_service [search]` ≈ `~17–22 GB`, fitting cleanly on 1 surviving `b3-32` node's `~28–29 GB` allocatable) preempts **`echora-background-normal`** (`enrichment`, `update_service`, `vector_service [indexing]`, `agent_service`, `Temporal` + in-cluster PG 16, `NATS`, `review_page`, and full `VictoriaMetrics + Loki + Tempo + Grafana + OTel Collector` observability under strict limits) during a 5–10 min in-place upgrade or node failure.
+  3. **Honest upgrade availability:** **Browsing and detail pages stay up** (`2` replicas each of `web`, `backend`, `postgres_service`, `imgproxy` + external Managed PG). **Search and similar-anime go down briefly once per upgrade** while single-replica `Qdrant` + `vector_service [search]` move, detach/reattach PVC (~5–6 min on ungraceful node death), pull images on a freshly reinstalled node, and load `Float16` vectors into RAM (measured in staging; covered by the Tier 2 search SLO).
+  4. **Kubernetes version upgrades:** Even on managed MKS, minor Kubernetes upgrades happen several times a year and must be budgeted in solo-ops time.
 
 ```mermaid
 flowchart TB
-    Edge["Cloudflare (Web/API) + BunnyCDN (Media)<br/>+ Authenticated Origin Pulls (mTLS)"]
+    Edge["Cloudflare (Web/API, Zstd + Zone Custom AOP) + BunnyCDN (Media)"]
 
-    subgraph Cluster["EU Kubernetes Cluster (App-Native cert-manager mTLS + Calico NetworkPolicy)"]
-        GW["Envoy Gateway (Kubernetes Gateway API)<br/>LeastRequest / Peak EWMA + Outlier Detection"]
+    subgraph Cluster["EU Kubernetes Cluster (App-Native cert-manager + trust-manager mTLS + Standard NetworkPolicy)"]
+        GW["Envoy Gateway (Kubernetes Gateway API)<br/>LeastRequest + Active (/health/upstream) & Passive Checks"]
 
-        subgraph Stateless["CPU Worker Pool (2 Nodes Launch — Independently Sized)"]
-            Web["web SSR Server (2→N pods)<br/>Golden Helm Chart"]
-            BFF["crates/backend (2→N pods)<br/>:8000 public, :8007 SSR, distroless"]
-            PGSvc["postgres_service (2→N pods)"]
-            VecSearch["vector_service [search role]<br/>(CPU if benchmark passes)"]
-            VecIdx["vector_service [indexing role]<br/>(1 pod CPU trickle, no KEDA)"]
-            Agent["agent_service (2→N pods;<br/>agent-model scaled to 0 outside batch)"]
-            ImgP["imgproxy (2→N pods)"]
-            Update["update_service (1 pod launch, :8006)"]
-            Temporal["Temporal Server (1 pod, :7233)"]
+        subgraph Stateless["CPU Worker Pool (2× b3-32 Launch w/ PriorityClass → 3× b3-32 Growth)"]
+            Web["web SSR Server (2→N pods, serving-critical)<br/>Golden Helm Chart"]
+            BFF["crates/backend (2→N pods, 1 GiB / 384 MiB moka, serving-critical)<br/>:8000 public, :8007 SSR, distroless"]
+            PGSvc["postgres_service (2→N pods, serving-critical)"]
+            VecSearch["vector_service [search role] (serving-critical)<br/>(CPU if OVH staging benchmark <= 250-300 ms P50)"]
+            VecIdx["vector_service [indexing role] (background-normal)<br/>(1 pod CPU trickle, no KEDA)"]
+            Agent["agent_service (background-normal)<br/>(M1-M2 EU pay-per-token open-weight API)"]
+            Enrich["enrichment_service (replicas: 1, strategy: Recreate)<br/>(background-normal; split fetch/merge later)"]
+            Review["review_page (ClusterIP-only, mTLS, M1 prereq)<br/>(background-normal)"]
+            ImgP["imgproxy (2→N pods, serving-critical)"]
+            Update["update_service (1 pod launch, :8006, background-normal)"]
+            Temporal["Temporal Server (1 pod, :7233, background-normal)"]
             Users["users_service (M5, isolated)"]
         end
 
-        subgraph GPU["Isolated GPU Pools (Never Shared — Zero MPS/Time-Slicing)"]
-            SearchGPU["Optional Search GPU (l4-1-gpu)<br/>vector_service [search] ONLY if CPU benchmark misses"]
-            BatchGPU["Weekly Batch / M3 LLM Pool (l40s-1-gpu)<br/>0→1 via OVH API in M1–M2; 1→2+ behind llm-d in M3+"]
+        subgraph GPU["Optional / Future Isolated GPU Pools (Zero GPUs at Launch When CPU Clears Benchmark)"]
+            SearchGPU["Optional Search GPU (l4-90)<br/>vector_service [search] ONLY if CPU benchmark misses"]
+            OnlineLLM["Milestone 3+ Online LLM Pool (l40s-90)<br/>1→2+ behind llm-d when hosted spend or M3 volume warrants"]
         end
 
         subgraph Stateful["Stateful Data Tier (Isolated PVCs / Managed)"]
@@ -2471,7 +2544,7 @@ flowchart TB
     BFF --> PGSvc & VecSearch & Update & Agent & Users
     Update & Agent --> Temporal
     Temporal --> PGTemporal
-    Agent --> BatchGPU
+    Agent -.->|"M3+ if self-hosted"| OnlineLLM
     PGSvc --> PGCat & NATS
     Users --> PGUsers & RedisAuth
     VecSearch & VecIdx --> Qdrant
@@ -2497,7 +2570,7 @@ flowchart TB
 | **`qdrant`** | `:6334` | `vector_service` **only** | RO/RW API keys + internal TLS |
 | **`nats`** | `:4222` | `postgres_service`, `vector_service` **only** | NKey/JWT accounts + internal TLS (zero access from `crates/backend` in M1) |
 | **`internal cache redis`** | `:6379` | `enrichment_service` (DB 0), `vector_service` (DB 1), `agent_service` (DB 2) **only** | Scoped Redis ACLs (zero access from `crates/backend` in M1) |
-| **`searxng` / `vllm`** | `:8080` / `:8000` | `agent_service` **only** | `vllm` active only during weekly batch / M3+ |
+| **`searxng` / `vllm`** | `:8080` / `:8000` | `agent_service` **only** | `vllm` optional in M3+ if self-hosted; EU pay-per-token API at Launch |
 | **`review_page` / `Grafana` / `Temporal UI`** | `ClusterIP` | `kubectl port-forward` / VPN **only** | Zero Envoy public route |
 
 ### 11.2 Stateless vs. Stateful Scaling Architecture (Launch → Growth → Scale)
@@ -2505,13 +2578,13 @@ flowchart TB
 | Component | Launch (`1k–10k DAU`) | Growth (`100k DAU`) | Scale (`1M DAU`) |
 |---|---|---|---|
 | **`crates/backend`, `postgres_service`, `imgproxy`** | `2` pods each (HA, `PodDisruptionBudget: minAvailable: 1`) | **HPA** (`2→8` pods) scaling on CPU (`65%`) + in-flight request count | Multi-AZ HPA (`6→25` pods) |
-| **Catalogue PostgreSQL *(19 if OVHcloud offers it at launch; else 18)*** | **1 Primary + 1 Hot Standby** (`PgBouncer` transaction mode, `sslmode=verify-full` + OVH CA); L1 `moka` absorbs hot reads. *(Pre-launch version gate: OVHcloud currently lists PG 15–18; if 19 is not listed at launch, rewrite the single PG 19 `ON CONFLICT ... DO SELECT` at `crates/postgres_db/src/anime_relations.rs:1284` and run the `postgres_db` CI suite on PG 18 too!)* | **Read-Replica Rule (`R-08` — written into `postgres_service.proto` now):** `GetAnime`, `GetAnimeDetail`, `GetEpisode`, `GetEpisodeByNumber`, `GetCharacter`, `GetAnimeRedirect`, `ListEntityVersions`, and all writes/outbox stay **primary-only (`-rw`)** forever; browse, list (`ListAnimeByIds`, etc.), facet, typeahead, and graph reads may route to streaming `-ro` read replicas **with automatic fallback to primary whenever replay lag exceeds `10 s`**! | Vertical primary NVMe + `2–3` streaming read replicas (same `10 s` lag fallback) |
+| **Catalogue PostgreSQL *(19 if OVHcloud offers it at launch; else 18)*** | **1 Primary + 1 Hot Standby** (`PgBouncer` transaction mode, `sslmode=verify-full` + OVH CA; confirm `SHOW lc_ctype` is UTF-8/ICU at provisioning); L1 `moka` absorbs hot reads. *(Pre-launch version contingency `Q-08`: development stays on PG 19; OVHcloud currently lists PG 15–18 [PG 14 EOL Nov 2026]; if PG 19 is still not offered at launch, rewrite `ON CONFLICT ... DO SELECT` at `crates/postgres_db/src/anime_relations.rs:1281–1292` as `ON CONFLICT DO NOTHING` + `SELECT` along with any other PG 19-only syntax, and add a CI gate running `#[sqlx::test]` on PG 18!)* | **Read-Replica Rule (`R-08` — written into `postgres_service.proto` now):** `GetAnime`, `GetAnimeDetail`, `GetEpisode`, `GetEpisodeByNumber`, `GetCharacter`, `GetAnimeRedirect`, `ListEntityVersions`, and all writes/outbox stay **primary-only (`-rw`)** forever; browse, list (`ListAnimeByIds`, etc.), facet, typeahead, and graph reads may route to streaming `-ro` read replicas **with automatic fallback to primary whenever replay lag exceeds `10 s`**! | Vertical primary NVMe + `2–3` streaming read replicas (same `10 s` lag fallback) |
 | **Users PostgreSQL (M5)** | Separate logical **`users_db`** on the same OVHcloud Managed PG cluster (isolated role, migrations & PgBouncer pool, `sslmode=verify-full`, `CA$0` extra!) | Graduate `users_db` to its own dedicated physical OVHcloud PG cluster once shared CPU `> 50%` (primary-direct writes + RYOW reads) | Declarative hash partitioning on `user_watchlist_entry(user_id)` + read replicas |
 | **Qdrant (`Float16` in RAM)** | `1` node (`~8–10 GB` RAM, Collection Aliases active from Day 1) | **2-node HA** (`replication_factor: 2`, `16 GB` RAM/node) — zero downtime on node upgrades! | Horizontal sharding (`2–4` shards × RF 2) |
-| **Valkey (Redis-Compatible)** | **BFF L2 Cache:** **None at Launch** (`crates/backend` uses byte-budgeted `512 MiB` L1 `moka` only; zero Redis config in M1)<br/>**M5 Auth/Sessions:** OVHcloud Managed Valkey **HA (Primary + Replica, `noeviction`)** when M5 launches | **BFF L2 Cache:** Add in-cluster Valkey Sentinel HA (`1P + 1–2R`) only when replicas pass `~4` or PG CPU hits §13.3 trigger<br/>**M5 Auth:** OVHcloud Managed Valkey HA | **L2 Cache:** Valkey Cluster (`3P + 3R`)<br/>**M5 Auth:** Managed Valkey Cluster |
+| **Valkey (Redis-Compatible)** | **BFF L2 Cache:** **None at Launch** (`crates/backend` uses byte-budgeted `384 MiB` L1 `moka` in a `1 GiB` pod only; zero Redis config in M1)<br/>**M5 Auth/Sessions:** OVHcloud Managed Valkey **HA (Primary + Replica, `noeviction`)** when M5 launches | **BFF L2 Cache:** Add in-cluster Valkey Sentinel HA (`1P + 1–2R`) only when replicas pass `~4` or PG CPU hits §13.3 trigger<br/>**M5 Auth:** OVHcloud Managed Valkey HA | **L2 Cache:** Valkey Cluster (`3P + 3R`)<br/>**M5 Auth:** Managed Valkey Cluster |
 | **NATS JetStream (`ANIME_EVENTS`)** | **`1` NATS JetStream pod with persistent volume (`NATS_STREAM_REPLICAS=1`)** *(honest for 2 CPU nodes — putting 3 Raft voters on 2 nodes breaks quorum on 1 node loss; zero data loss on restart because Postgres `outbox` holds unsent rows!)* | **3-node JetStream cluster (`R3` file storage)** once `>= 3` independent CPU nodes exist across AZs | 3–5 node R3 cluster |
 | **Temporal Server & Temporal PostgreSQL 16 (`R-20`)** | **`1` Temporal Server pod (`:7233`) + `1` dedicated in-cluster PostgreSQL 16 StatefulSet** (`temporal` + `temporal_visibility`, `40–50 GiB` PVC, `2–4 GB` RAM, **`numHistoryShards = 512`** fixed at init, `7-day` retention, tuned aggressive autovacuum; strictly separate from Catalogue PG). Runs **PostgreSQL 16** (newest version actively tested by Temporal: `13.18–16.6`); upgrade major PG version only when Temporal lists it as tested. Size Temporal Server RAM limit from the §12.4 staging run. | Migrate to **OVHcloud Managed PostgreSQL Essential `db1-4` (PG 16, `~CA$87/mo`)** if in-cluster DB upkeep becomes noisy, or Business HA if lossless timers become required | Split Frontend/History/Matching services + Managed HA PG (or OpenSearch visibility if list volume demands it) |
-| **GPU Pools & `VectorService` (`R-10`, Zero Sharing)** | **Zero GPU sharing (L4/L40S lack MIG; CUDA MPS/Time-Slicing & `Recreate` coupling deleted!).**<br/>• **Pre-launch AI fill (`Q-03`):** Runs **locally** on the author's machine before launch (anime first, later ep/char).<br/>• **`VectorService` (`search` + `indexing`):** Mandatory **3-part pre-launch benchmark** on target OVHcloud CPU nodes vs. `1× l4-1-gpu` (never dev laptop): `BGE-M3` text (`80 ms` median), `OpenCLIP` image (`200 ms` median; split outcome allowed), and full `40k`-work bulk re-embed on CPU. Launch CPU pool (`2` nodes) is sized independently without relying on GPU-node host RAM. If CPU passes: `0` always-on GPUs; if search needs GPU: `1× dedicated l4-1-gpu` (`min: 1`, `VectorService` alone). **`vector_service [indexing]`** runs as `1` lightweight CPU pod for daily trickle updates (**no KEDA at launch**), with a temporary hourly GPU job for full bulk re-embeds if CPU re-embed proves too slow.<br/>• **M1–M2 Post-Launch AI Writing (`vLLM`):** **Weekly batch** on a dedicated `l40s-1-gpu` (`48 GB`) pool resized `0 → 1 → 0` explicitly via **OVHcloud's node-pool API** (NOT Cluster Autoscaler, whose `15 min` default fails OVHcloud's `> 1 h` GPU readiness; staging confirms `desiredNodes: 0` with create/delete fallback). Guarded by `activeDeadlineSeconds`, an **independent hourly CPU reaper CronJob** (resizes pool to `0` + alerts if no batch Job is active), and a `> 6 h` active-GPU alert. Scale `agent-model` worker to `0` outside the weekly window (`agent_service.md` follow-up: `schedule_to_close >= 1 wk + margin`). | **Milestone 3+ (`Discover` / `aiSearch`):** Decide permanent online LLM runtime (**dedicated `1–2× l40s-1-gpu`** behind **`llm-d` + GAIE** once `>= 2` vLLM GPUs, or EU serverless LLM API), kept 100% separate from `vector_service [search]` compute! | Autoscale dedicated `vLLM` GPU pool behind `llm-d` + isolated `VectorService` pool |
+| **GPU Pools, `VectorService` & AI Writing (`R-10`, `Q-02`, `Q-03`, `F-13`, Zero Sharing)** | **Zero GPU sharing (`l4-90`/`l40s-90` lack MIG) & zero GPUs at Launch when CPU search passes:**<br/>• **`VectorService` (`search` + `indexing`, `Q-02`):** Optimize CPU serving first and run the **3-part pre-launch staging benchmark** strictly on real OVHcloud CPU nodes vs. `1× l4-90` (`CA$1.20/hr`, `CA$864/mo`): `BGE-M3` text (accepting up to **`~250–300 ms` P50** on CPU at Launch), `OpenCLIP` image (`200 ms` target; split outcome allowed), and full `40k`-work bulk re-embed on CPU. Launch CPU pool (`2 × b3-32`) is sized independently. **`vector_service [indexing]`** runs as `1` lightweight CPU pod (**no KEDA at launch**).<br/>• **Two-Mode AI Writing (`Q-03`, `F-13`):** Initial bulk fills (40k anime, later episodes/characters) run self-hosted (local or temporarily rented cloud GPU; **Scaleway Batches** `-50%` at `~€500–€550` for works is also a documented option owned by `agent_service.md`). Ongoing post-launch writes (new anime, newly airing episodes, new characters) use an **EU pay-per-token open-weight API** (`qwen3.6-35b-a3b` on OVHcloud AI Endpoints [`fp4`, `CA$0.27/M` in / `CA$1.85/M` out, `400 RPM` + billing alert] OR Scaleway Paris [`€0.25/M` in / `€1.50/M` out, token `user_monthly_budget`]; `~CA$15–$25/mo`, zero weekly GPU resize/reaper automation!). Initial fill and ongoing trickle MUST use the **same model & quantization** with judge agreement measured on the post-launch endpoint. Switching to self-hosted `vLLM` later is a **provider setting + model profile** measured once.<br/>• **`enrichment_service` (`Q-09`) & `review_page` (`Q-10`):** `enrichment_service` runs strictly at **`replicas: 1` with `strategy: Recreate`** (never HPA'd; split `ENRICHMENT_FETCH_SERVICE_ADDRESS` vs. scaled `ENRICHMENT_MERGE_SERVICE_ADDRESS` only when merge load warrants it). `review_page` (`P-ECHO-15` PostgreSQL `approval_request` + `DecideApproval`) is a **Milestone 1 launch prerequisite**, running both pre-production for the initial fill and in production (`ClusterIP`-only behind mTLS) from day one for post-launch trickle review. | **Milestone 3+ (`Discover` / `aiSearch`):** Decide permanent online LLM runtime (**dedicated `1–2× l40s-90`** behind **`llm-d` + GAIE** once `>= 2` vLLM GPUs, or EU serverless LLM API), kept 100% separate from `vector_service [search]` compute! | Autoscale dedicated `vLLM` GPU pool behind `llm-d` + isolated `VectorService` pool |
 
 #### Sharding Policy (Strict 4-Step Escalation — Sharding Is Always the Last Resort)
 Because distributed sharding breaks cross-shard joins, global sorts, and simple migrations, Echora strictly follows the modern PostgreSQL scaling ladder:
@@ -2526,12 +2599,14 @@ Because distributed sharding breaks cross-shard joins, global sorts, and simple 
 ### 11.3 Zero-Downtime Rollouts, Expand-Contract Migrations & Rollback Playbooks
 
 #### 1. Zero-Downtime Pod Rollouts (Compatible with Shell-Less `distroless` Containers!)
-- Deployment strategy: `RollingUpdate` with **`maxSurge: 1`**, **`maxUnavailable: 0`**, and `PodDisruptionBudget` (`minAvailable: 1`) so node upgrades never drop all replicas simultaneously.
+- Deployment strategy: `RollingUpdate` with **`maxSurge: 1`**, **`maxUnavailable: 0`**, and `PodDisruptionBudget` (`minAvailable: 1`) **strictly on multi-replica Deployments** (`web`, `backend`, `postgres_service`, `imgproxy`, etc.).
+  - **Single-replica PDB rule (`F-08`):** Single-replica workloads (`Qdrant`, `NATS`, Temporal PG 16, `enrichment_service`, `update_service`) get **no PDB (or `maxUnavailable: 1`)** so OVHcloud in-place upgrades drain them immediately and gracefully instead of stalling 10 minutes before force-draining.
+  - **Single `Recreate` exception (`Q-09`):** **`enrichment_service` (`replicas: 1`)** is the one explicit exception to `RollingUpdate` — it uses **`strategy: Recreate`** so deploys never overlap two pods fetching from the same provider simultaneously (protecting `polite_http.py` in-process rate pacing).
 - **Drain Sequence (`distroless`-safe):**
   1. K8s marks pod `Terminating` and removes it from Envoy Gateway / Kubernetes Service endpoints.
   2. **Native Kubernetes `lifecycle.preStop.sleep: { seconds: 10 }`** (GA since K8s 1.30 — requires **no `sh`/`sleep` binary** inside our hardened `distroless` Rust image!) waits `10 s` while in-flight routes finish propagating out of Envoy Gateway / kube-proxy.
   3. `SIGTERM` hits `crates/backend` → our Phase 6 `CancellationToken` + `TaskTracker` finishes active HTTP/gRPC requests and exits cleanly well inside `terminationGracePeriodSeconds: 30`.
-- **Temporal Worker Versioning:** `update_service` uses Temporal Build IDs / Worker Versioning so in-flight refreshes finish cleanly on their original workflow code without non-determinism errors during deploys. Episode trackers wake on the new build, and sweeps and seed loads move to it when they continue as new (see `temporal_infrastructure.md`).
+- **Temporal Worker Versioning & `:8006` Drain Separation (`F-06`):** `update_service` uses Temporal Build IDs / Worker Versioning so in-flight refreshes finish cleanly on their original workflow code without non-determinism errors during deploys. On `SIGTERM`, `update_service` flips its `:8006` readiness probe to `503` immediately and closes the `:8006` gRPC listener after `preStop.sleep: 10s` (so only the new pod receives `RequestRefresh`), while the Temporal worker loop keeps draining in-flight pinned refreshes up to `WORKER_GRACEFUL_SHUTDOWN_SECONDS`. Episode trackers wake on the new build, and sweeps and seed loads move to it when they continue as new (see `temporal_infrastructure.md`).
 
 #### 2. Backward-Compatible Migrations (Expand-Contract & Qdrant Aliases)
 - **PostgreSQL (Expand → Backfill → Cutover → Contract):**
@@ -2543,10 +2618,10 @@ Because distributed sharding breaks cross-shard joins, global sorts, and simple 
 
 #### 3. Concrete Rollback Playbooks
 - **Bad `crates/backend` or service deploy:** Instant GitOps revert / `kubectl rollout undo deployment/backend` (`< 30 s`); `PodDisruptionBudget` keeps healthy pods up.
-- **Bad GraphQL manifest / frontend mismatch:** `crates/backend` always rolls out first with a **14-day additive `persisted-documents.json` manifest** baked into the image, so reverting `web` (`< 30 s`) keeps all open browser tabs working seamlessly.
+- **Bad GraphQL manifest / frontend mismatch (`F-11`):** `persisted-documents.json` (14-day additive window, CI size cap `900 KiB`) is mounted as a whole Kubernetes ConfigMap volume (never `subPath`), rolling `crates/backend` via a Helm pod-template checksum annotation before `web` deploys (zero Rust image rebuild). Reverting `web` (`< 30 s`) keeps all open browser tabs working seamlessly, and >14-day stale tabs show a soft-reload prompt on `PersistedQueryNotFound`.
 - **Bad PostgreSQL migration:** Because we enforce Expand-Contract, rolling back app pods works cleanly against the expanded schema (old binary simply ignores new nullable columns — zero panic `DROP` needed!).
 - **Bad Qdrant re-index / model regression:** Single atomic Qdrant alias POST swapping `anime_alias` right back to `anime_v1` (`< 1 s`!).
-- **Corrupted Redis L2 cache:** Flush **only** the L2 cache Redis instance (`FLUSHDB` — never the isolated M5 Auth/Session Redis!); `Decision 9.2`'s Redis lease lock prevents a cold-start DB stampede while warm keys repopulate.
+- **Corrupted Growth L2 Valkey cache *(Growth-only, when enabled behind `CacheStore`)*:** Flush **only** the L2 cache Valkey instance (`FLUSHDB` — never the isolated M5 `auth_valkey`!); `Decision 9.2`'s Valkey lease lock prevents a cold-start DB stampede while warm keys repopulate. (At Launch, `crates/backend` uses in-process `moka` only; rolling restart clears L1 cleanly if ever needed.)
 
 ### 11.4 Helm Chart Layout & Launch Delivery (`GitHub Actions + Helm 4` → `Argo CD` Later)
 
@@ -2555,12 +2630,13 @@ To avoid copy-pasted YAML across microservices without running an extra GitOps c
 ```text
 deploy/
 ├── infra/                            # Official upstream Helm charts (pinned versions)
-│   ├── wave-0-platform/              # cert-manager (Origin TLS + echora-internal-ca + echora-temporal-ca), reloader, envoy-gateway
+│   ├── wave-0-platform/              # cert-manager + trust-manager (Origin TLS + echora-internal-ca + echora-temporal-ca), reloader, envoy-gateway
 │   └── wave-1-data-obs/              # qdrant, nats (1-node launch), temporal, single-node victoriametrics/loki/tempo/grafana/otel
 └── apps/
     ├── charts/echora-service/        # ONE reusable "Golden Helm Chart" for all Echora services
     │                                 # Bakes in: non-root, readOnlyRootFilesystem, drop ALL caps,
-    │                                 # preStop.sleep 10s, maxUnavailable: 0, PDB, NetworkPolicy, OTel env
+    │                                 # preStop.sleep 10s, maxUnavailable: 0, PDB, NetworkPolicy, OTel env,
+    │                                 # Headless Services (clusterIP: None) for multi-replica gRPC services (F-05)
     └── values/
         ├── backend/                  # values.yaml, values-prod.yaml, secrets.enc.yaml
         ├── postgres-service/
@@ -2589,7 +2665,7 @@ IaC (`infra/`) is strictly limited to **provisioning cloud infrastructure** — 
 infra/  (OpenTofu 1.10+ — Pure Cloud Resources Only)
 ├── modules/
 │   ├── ovh-network/       # vRack private network, Gateway/NAT, firewall (Cloudflare & BunnyCDN IPs only)
-│   ├── ovh-mks/           # OVHcloud MKS cluster + independent CPU worker pool + optional l4-1-gpu search pool + weekly batch l40s-1-gpu pool (0→1 via OVH API)
+│   ├── ovh-mks/           # OVHcloud MKS cluster + 2× b3-32 CPU pool (→ 3× b3-32 Growth) + optional l4-90 search pool + future M3 l40s-90 pool
 │   ├── ovh-databases/     # OVHcloud Managed PG (19 if listed; else 18 — catalogue_db + optional users_db/PgBouncer) + optional auth_valkey (+ optional Essential PG 16 if Temporal graduates)
 │   ├── ovh-storage/       # OVHcloud Object Storage buckets (echora-seed, echora-models, echora-media, echora-tfstate) + Private Registry
 │   └── edge-cloudflare/   # DNS, WAF, Authenticated Origin Pulls, AI Crawl Control
@@ -2611,14 +2687,14 @@ infra/  (OpenTofu 1.10+ — Pure Cloud Resources Only)
 - **State Security & Locking:** Remote state lives in a versioned **OVHcloud 3-AZ Object Storage** bucket using **OpenTofu's built-in client-side state encryption** (no plaintext DB passwords in `.tfstate`!) and **S3 native state locking (`use_lockfile = true`)** (verified supported by OVHcloud S3 conditional writes — zero DynamoDB needed!), with `prevent_destroy = true` on databases and buckets.
 - **Safe CI/CD Gate:** Every PR touching `infra/` runs `tofu fmt -check`, `tofu validate`, and posts the full `tofu plan` diff as a PR comment; `tofu apply` runs only after explicit human review and approval.
 - **Clean Domain Naming:** Optional account infrastructure (`users_db`, `auth_valkey`) uses clean domain names gated by a boolean toggle (`enable_user_accounts = false` → `true` when user accounts launch), never milestone numbers.
-- **Pre-Launch OVHcloud Quota Request (Critical Gate):** New OVHcloud Public Cloud accounts start at anti-fraud sandbox caps (as low as `3` instances / `6` vCPUs / `24 GB` RAM and **`0` GPU quota**; OVHcloud's automatic quota scaling only triggers after 30 consecutive days above 60%). Request quota **2–3 weeks before launch and ahead of the first batch window** via *Quota & Regions* during OVHcloud Startup Program onboarding: **`>= 32–64 vCPUs`, `128–256 GB RAM`, `10–15` instances, `1–2× l40s-1-gpu` (weekly batch / Milestone 3), and `1–2× l4-1-gpu` (if the staging search benchmark requires a search GPU)** — confirming regional GPU stock at the same time!
+- **Pre-Launch OVHcloud Quota Request (Critical Gate):** New OVHcloud Public Cloud accounts start at anti-fraud sandbox caps (as low as `3` instances / `6` vCPUs / `24 GB` RAM and **`0` GPU quota**; OVHcloud's automatic quota scaling only triggers after 30 consecutive days above 60%). Request quota **2–3 weeks before launch** via *Quota & Regions* (once region is finalized): **`>= 32–64 vCPUs`, `128–256 GB RAM`, `10–15` instances, plus `1–2× l4-90` / `l40s-90` only if the staging search benchmark or self-hosted bulk fill/M3 needs cloud GPUs** — confirming regional flavor stock at the same time!
 - **Disaster Rebuild (`RTO < 4 h`):** Two clean steps in a new OVHcloud region: (1) `tofu apply` (provisions vRack, MKS, forked cross-region PG, buckets, DNS), then (2) run the Helm 4 bootstrap workflow (`deploy/infra/` + `deploy/apps/charts/echora-service/` via GitHub Actions).
 
 ### 11.6 Phase 11 Trade-Off Analysis & Decisions (`[Decided]`)
 
 #### `Decision 11.1` — Day-1 Single-Cloud Kubernetes Compute Topology — `[Decided]` → `OVHcloud MKS` (Portable CNCF K8s, Zero GPU Sharing)
 
-> **Decision (`[Decided]`):** Run all compute, databases, queues, vectors, and GPUs inside **ONE single cloud & private VPC** on **Managed Kubernetes** (`~1–2.5 hrs/mo` ops vs. `6–12+ hrs/mo` on self-managed Hetzner), **targeting `OVHcloud MKS`** (Free 1-AZ control plane at Launch; upgrade to Multi-AZ Standard at `99.9%` graduation) with independently sized CPU nodes (`2` nodes at Launch — never relying on GPU-node host RAM). **Strict zero-GPU-sharing rule (`R-10`):** `vLLM` and `VectorService` never share a physical GPU (L4/L40S lack MIG). Initial AI prose fill runs locally before launch; in Milestones 1–2, post-launch AI prose runs in a **weekly batch** on an API-resized `l40s-1-gpu` pool (`0 → 1 → 0`, guarded by `activeDeadlineSeconds` + independent hourly CPU reaper + `> 6 h` alert); `VectorService` runs on CPU or a dedicated `l4-1-gpu` strictly based on the §12.4 3-part staging benchmark; permanent online LLM compute is decided at Milestone 3 (with `llm-d` deferred until `>= 2` vLLM GPU replicas). Temporal Server runs on its own **dedicated in-cluster PostgreSQL 16 StatefulSet** (`numHistoryShards = 512`, `7-day` retention, isolated from Catalogue PG). All manifests stay 100% portable CNCF Kubernetes (`Envoy Gateway API` + `cert-manager` + `SOPS + age` + `object_store` S3) so migrating post-credit to any CNCF K8s cloud requires zero app code changes. *(Full planning TCO captured in Phase 13.)*
+> **Decision (`[Decided]`):** Run all compute, databases, queues, vectors, and optional GPUs inside **ONE single cloud & private VPC** on **Managed Kubernetes** (`~1–2.5 hrs/mo` MKS control-plane ops vs. `6–12+ hrs/mo` on self-managed Hetzner), **targeting `OVHcloud MKS`** (Free 1-AZ `99.5%` SLO at Launch in `GRA`/`SBG`/`DE1`/`UK1`/`WAW1` with intentional security-update policy, or Standard `~CA$110/mo` in `RBX`/`PAR`/`MIL` if surge-node upgrades are chosen at region selection) with **`2 × b3-32`** (`~CA$478/mo`) + `PriorityClass` tiers (`echora-serving-critical` memory `requests == limits` keeps browsing/detail pages up during in-place upgrades; upgrade `2 → 3 × b3-32` once credits or growth hit). **Strict zero-GPU-sharing rule (`R-10`):** `vLLM` and `VectorService` never share a physical GPU (`l4-90`/`l40s-90` lack MIG). **Zero GPUs at Launch when CPU clears staging (`Q-02`, `Q-03`, `F-13`):** `VectorService` runs on CPU if OVHcloud staging hits `<= 250–300 ms` P50 (else dedicated `l4-90`); initial bulk AI fills run self-hosted (or optional Scaleway Batches) while ongoing post-launch writes use an EU pay-per-token open-weight API (`qwen3.6-35b-a3b`, same model & quantization as the fill — zero weekly GPU resize/reaper automation!); permanent online LLM compute is decided at Milestone 3 (with `llm-d` deferred until `>= 2` vLLM GPU replicas). `enrichment_service` stays pinned at `replicas: 1` (`strategy: Recreate`); `review_page` (`P-ECHO-15`) runs both pre-production for the fill and in production (`ClusterIP`-only behind mTLS) from Launch. Temporal Server runs on its own **dedicated in-cluster PostgreSQL 16 StatefulSet** (`numHistoryShards = 512`, `7-day` retention, isolated from Catalogue PG). All manifests stay 100% portable CNCF Kubernetes (`Envoy Gateway API` + `cert-manager` + `trust-manager` + standard `NetworkPolicy` + `SOPS + age` + `object_store` S3). *(Full planning TCO captured in Phase 13.)*
 
 #### `Decision 11.2` — Stateful Database Operations & Read-Replica Timing — `[Decided]` → Option C (Hybrid)
 
@@ -2626,7 +2702,7 @@ infra/  (OpenTofu 1.10+ — Pure Cloud Resources Only)
 
 #### `Decision 11.3` — Zero-Downtime Rollout, Expand-Contract Migrations & Rollback Standard — `[Decided]`
 
-> **Decision (`[Decided]`):** Locked the Section 11.3 zero-downtime rollout & migration standards: `RollingUpdate` (`maxSurge: 1`, `maxUnavailable: 0`) + `PodDisruptionBudget` (`minAvailable: 1`), Kubernetes native `lifecycle.preStop.sleep: { seconds: 10 }` (compatible with shell-less `distroless` Rust containers) feeding Rust `CancellationToken` + `TaskTracker`, Temporal Worker Versioning for `update_service`, strict PostgreSQL **Expand → Backfill → Cutover → Contract** (`SET lock_timeout = '5s'`, `CREATE INDEX CONCURRENTLY`), mandatory **Qdrant Collection Aliases** from Day 1 (`anime_alias → anime_v1` with `< 1 s` atomic blue/green swap & rollback), and isolated L2 Cache (`allkeys-lru`) vs. `auth_valkey` (`noeviction`) Valkey instances (backed by our full caching stack: Cache-Aside, Event-Driven Active Invalidation via NATS, 3-Tier Hierarchy, In-Pod Singleflight + W-TinyLFU, Cross-Pod SWR + Lease Lock, `±15%` TTL Jitter, Negative Caching against Cache Penetration, and Bounded Stale-on-Error).
+> **Decision (`[Decided]`):** Locked the Section 11.3 zero-downtime rollout & migration standards: `RollingUpdate` (`maxSurge: 1`, `maxUnavailable: 0`) + `PodDisruptionBudget` (`minAvailable: 1`), Kubernetes native `lifecycle.preStop.sleep: { seconds: 10 }` (compatible with shell-less `distroless` Rust containers) feeding Rust `CancellationToken` + `TaskTracker`, Temporal Worker Versioning for `update_service`, strict PostgreSQL **Expand → Backfill → Cutover → Contract** (`SET lock_timeout = '5s'`, `CREATE INDEX CONCURRENTLY`), mandatory **Qdrant Collection Aliases** from Day 1 (`anime_alias → anime_v1` with `< 1 s` atomic blue/green swap & rollback), and clean caching isolation (Launch: in-process L1 `moka` `<= 60 s` TTL + per-key single-flight guard + `±15%` jitter + Bounded Stale-on-Error; Growth: isolated L2 Cache `allkeys-lru` behind `CacheStore` with SWR lease lock; M5: separate `auth_valkey` `noeviction` + HA owned solely by `users_service`).
 
 #### `Decision 11.4` — Golden Helm Chart & Launch Delivery (`GitHub Actions + Helm 4` → `Argo CD` Later) — `[Decided]`
 
@@ -2634,7 +2710,7 @@ infra/  (OpenTofu 1.10+ — Pure Cloud Resources Only)
 
 #### `Decision 11.5` — Infrastructure as Code (`OpenTofu` 1.10+ Pure Cloud Provisioning) — `[Decided]`
 
-> **Decision (`[Decided]`):** Adopt **`OpenTofu` (v1.10+, MPL 2.0)** strictly for **cloud infrastructure provisioning** (`infra/`: OVHcloud vRack/firewall, MKS + independent CPU / optional `l4-1-gpu` search / weekly batch `l40s-1-gpu` node pools, OVHcloud Managed PG `catalogue_db`/`users_db` + optional `auth_valkey`, OVHcloud Object Storage buckets + Private Registry, and Cloudflare edge/WAF/AI Crawl Control) with **zero Kubernetes or Helm providers inside OpenTofu**. Store isolated `staging` (ephemeral on-demand) and `prod` state files in a versioned OVHcloud Object Storage bucket with **client-side state encryption** and **S3 native state locking (`use_lockfile = true`)** plus `prevent_destroy = true` on databases/buckets, gated by PR `tofu plan` diffs. After `tofu apply`, GitHub Actions + Helm 4 deploys all in-cluster infrastructure and Golden Helm Chart services (adding Argo CD only when a second cluster or deployer triggers `Decision 11.4`), keeping IaC and cluster delivery cleanly decoupled. Phase 11 is complete.
+> **Decision (`[Decided]`):** Adopt **`OpenTofu` (v1.10+, MPL 2.0)** strictly for **cloud infrastructure provisioning** (`infra/`: OVHcloud vRack/firewall, MKS + `2 × b3-32` CPU pool [`→ 3 × b3-32` Growth] / optional `l4-90` search pool / future M3 `l40s-90` pool, OVHcloud Managed PG `catalogue_db`/`users_db` + optional `auth_valkey`, OVHcloud Object Storage buckets + Private Registry, and Cloudflare edge/WAF/Zone-Level Custom AOP/AI Crawl Control/Compression Rule) with **zero Kubernetes or Helm providers inside OpenTofu**. Store isolated `staging` (ephemeral on-demand) and `prod` state files in a versioned OVHcloud Object Storage bucket with **client-side state encryption** and **S3 native state locking (`use_lockfile = true`)** plus `prevent_destroy = true` on databases/buckets, gated by PR `tofu plan` diffs. After `tofu apply`, GitHub Actions + Helm 4 deploys all in-cluster infrastructure and Golden Helm Chart services (adding Argo CD only when a second cluster or deployer triggers `Decision 11.4`), keeping IaC and cluster delivery cleanly decoupled. Phase 11 is complete.
 
 ### Study & Reference Links
 - System Design Primer — [Database](https://github.com/donnemartin/system-design-primer#database) · [RDBMS](https://github.com/donnemartin/system-design-primer#relational-database-management-system-rdbms) · [Master-Slave Replication](https://github.com/donnemartin/system-design-primer#master-slave-replication) · [Federation](https://github.com/donnemartin/system-design-primer#federation) · [Sharding](https://github.com/donnemartin/system-design-primer#sharding)
@@ -2694,7 +2770,7 @@ Not every datastore deserves the same backup spend — Echora separates **Irrepl
 - **Why one narrow night page is required:** `99.5%` allows `216 min/mo`; an unaddressed 7-hour overnight outage (`420 min`) burns nearly two months of budget in one night.
 - **The ONLY night-time wake-up page at Launch:** External synthetic check running an **uncached request through the BFF** (e.g., a lightweight `POST /graphql` read — never an edge-cached homepage!) observing a **site-wide outage lasting `>= 15 minutes`**.
 - **Alerting Dead Man's Switch:** Alertmanager continuously fires a `Watchdog` alert to an external heartbeat service so a dead monitoring pod cannot silently disable alerting.
-- **Single-Replica Divergence Alert (`R-09`):** Because GraphQL failures return HTTP `200` (invisible to Envoy `consecutive_5xx`), alert whenever **any single `crates/backend` pod's `failed` share exceeds `5%` AND is `>= 5×` the combined failed share of all other replicas for `5 minutes`** (works accurately for `N = 2` and `N > 2` replicas).
+- **Single-Replica Divergence Alert (`R-09`, `F-03`):** Human backstop alongside Envoy's `/health/upstream` active health check (especially for partial-only degradation): alert whenever **any single `crates/backend` pod's `failed` share exceeds `5%` AND is `>= 5×` the combined failed share of all other replicas for `5 minutes`** (works accurately for `N = 2` and `N > 2` replicas).
 - **Everything else → morning email / async notification:** Multi-window burn-rate alerts, partial failures (search degraded, refresh backlog), and canary warnings wait for waking hours; container restarts, local-only readiness (`R-01`), and L1 stale-on-error prevent transient single-component faults from becoming site-wide outages.
 
 #### Explicit Graduation Policy (`99.5%` → `99.9%`)
@@ -2721,21 +2797,23 @@ An alert fires **only when BOTH the long window AND short window breach**, givin
 
 #### Open-Model Load & Manual Failure Validation (Staging Gate Before Production Launch)
 - **Open-Model `k6` (`constant-arrival-rate`):** Drives steady target RPS (`150–200%` expected peak) regardless of server slowdowns — eliminating **Coordinated Omission** and proving exact saturation thresholds to calibrate `Decision 9.3` Tier 1/2/3 bulkheads on real OVHcloud hardware!
-- **7-Item Manual Pre-Launch Staging Checklist (Run Once in Ephemeral Staging — Permanent `Chaos Mesh` Deferred Until an On-Call Rotation Exists):**
-  1. **Stop `PostgresService` briefly:** Verify L1 `moka` serves hot cached pages cleanly via Bounded Stale-on-Error without readiness killing replicas (`R-01`).
+- **9-Item Manual Pre-Launch Staging Checklist (Run Once in Ephemeral Staging — Permanent `Chaos Mesh` Deferred Until an On-Call Rotation Exists):**
+  1. **Single-pod vs. global `PostgresService` fault (`R-01`, `F-03`):** First break `PostgresService` connectivity on **1 of 2** `crates/backend` pods and verify Envoy's active check on `GET /health/upstream` ejects only the broken pod while the healthy pod serves 100% of traffic (`GET /health/upstream` also verified unreachable from public `api.echora.app`). Then stop `PostgresService` **globally** and verify Envoy's `50%` panic mode keeps routing to **both** pods while L1 `moka` serves hot cached pages cleanly via Bounded Stale-on-Error without Kubernetes readiness killing replicas.
   2. **Block/delay `VectorService` (`2,000 ms`):** Verify Tier 2 bulkhead sheds search cleanly while Tier 1 `/anime/:id` stays `< 50 ms`!
   3. **Restart the single NATS JetStream pod:** Verify `crates/backend` keeps serving normally on TTLs and `outbox_relay` drains cleanly with zero duplicates.
   4. **Kill a `crates/backend` Pod Mid-Request (`kubectl delete pod`):** Verify `preStop.sleep: 10s` + Rust `CancellationToken` achieves **`0` dropped HTTP requests (`0` `502`s)** during rollout, and measure OVHcloud CSI single-attach PVC reattach timing on node termination!
   5. **Temporal on PostgreSQL 16 + `echora-temporal-ca` mTLS (`R-20`, `R-06`):** Initialize Temporal Server against in-cluster PostgreSQL 16 (`numHistoryShards = 512`) with frontend + internode mTLS (`echora-temporal-ca`), run a real seed-load slice + daily sweep, verify `crates/backend`'s `echora-internal-ca` cert is rejected by `:7233`, and measure Temporal Server pod RAM (setting its K8s memory limit from measurement), disk growth, and autovacuum behavior.
-  6. **`VectorService` 3-Part Benchmark + Weekly Batch GPU Check (`R-10`):** Benchmark on target OVHcloud CPU nodes vs. `1× l4-1-gpu` (never the dev laptop): (a) `BGE-M3` text search vs. `80 ms` median, (b) `OpenCLIP` image search vs. `200 ms` median (split outcome allowed), and (c) full `40,000`-work bulk re-embed wall time on CPU. Confirm whether OVHcloud MKS accepts `desiredNodes: 0` on the `l40s-1-gpu` batch pool (validating API create/delete fallback if not), and measure real first-window GPU boot + weight-load + run cost.
+  6. **`VectorService` 3-Part Benchmark, `Qdrant` Move Time & Hosted AI Trickle Calibration (`R-10`, `Q-02`, `F-08`, `F-12`, `F-13`):** Benchmark on real OVHcloud CPU nodes vs. `1× l4-90` (never the dev laptop): (a) `BGE-M3` text search (`<= 250–300 ms` P50 CPU launch target), (b) `OpenCLIP` image search (`200 ms` target) + sustainable pod concurrency to set `BACKEND_VISUAL_SEARCH_MAX_INFLIGHT = pod_concurrency / backend_replicas`, (c) full `40,000`-work bulk re-embed wall time on CPU, (d) single-replica `Qdrant` + `vector_service [search]` PVC reattach + RAM-reload outage duration during a 1-node drain, and (e) `crates/backend` `container_memory_working_set_bytes` (calibrating `384 MiB` `moka` in `1 GiB` pod) + real prompt-length token cost and judge agreement on the chosen EU hosted `qwen3.6-35b-a3b` endpoint.
   7. **mTLS Certificate Renewal Rollout (`R-06`):** Shorten a staging service's `cert-manager` `Certificate` duration, watch one automatic renewal trigger Reloader's rolling restart across Rust and Python pods, and verify **`0` failed gRPC calls** during rotation.
+  8. **`imgproxy` Preset Signature Enforcement (`F-07`):** With `IMGPROXY_ONLY_PRESETS=true`, `IMGPROXY_ALLOWED_SOURCES=s3://echora-media/masters/`, and `IMGPROXY_KEY`/`IMGPROXY_SALT` set, verify that an unsigned (`/unsafe/...`) or wrongly signed preset URL returns HTTP **`403`** while a BFF-signed `MediaImage` preset URL succeeds and serves `AVIF`/`WebP`.
+  9. **Zone-Level Custom AOP Origin Lockout (`F-04`):** Confirm Envoy's Cloudflare listener (`echora.app`, `api.echora.app`) rejects any request presenting a client certificate not signed by `echora-edge-aop-ca`, and confirm the separate BunnyCDN listener (`cdn.echora.app`) rejects requests missing the active `X-Echora-CDN-Secret`.
 
 #### Top-5 3 AM Operational Runbooks (Actionable 60-Second Triage)
 1. **Catalogue PostgreSQL Slow / Unreachable:** Check OVHcloud PG dashboard & PgBouncer queue → confirm `crates/backend` Bounded Stale-on-Error is serving hot pages → kill runaway SQL (`pg_terminate_backend`) or promote Standby / trigger PITR restore.
-2. **Valkey L2 OOM / Crash:** Verify M5 Auth Valkey is unaffected (isolated!) → restart/flush L2 Valkey pod (`FLUSHDB`) → monitor Postgres CPU while Redis lease lock warms keys safely.
-3. **NATS Invalidation / Qdrant Indexing Lag (`num_pending` spike):** Check `OutboxRowParked` and `ANIME_DLQ` alerts → scale up `vector_service` indexing replicas (or burst batch GPU pool) → inspect & replay parked/DLQ payloads after fixing root cause.
-4. **GPU / `vLLM` Saturation (`aiSearch` 503 spike):** Confirm Tier 3 bulkhead is protecting Tier 1 & Tier 2 → inspect `vLLM` KV-cache utilization & queue depth → scale `l4-1-gpu` node pool `+1` (or temporarily flip `AgentService` fallback to hosted LLM API if single GPU died).
-5. **DDoS / Aggressive Scraper Spike:** Check Cloudflare WAF & `shed_total` metrics → tighten Cloudflare Managed Challenge / rate-limit rule (keeping `cf.client.bot` verified SEO crawlers allowlisted!) → flip `allow_only_persisted_queries` if scraping GraphQL directly.
+2. **BFF L1 Memory / Growth Valkey OOM (`moka` or M5 `auth_valkey`):** At Launch, verify `crates/backend` `moka` weigher cap & RSS (`kubectl top pod`); once Growth L2 Valkey is enabled, verify M5 `auth_valkey` is unaffected (isolated!) → restart/flush L2 Valkey pod (`FLUSHDB`) while Valkey lease lock warms keys safely.
+3. **Qdrant Indexing Lag (`ANIME_EVENTS` `num_pending` spike):** Check `OutboxRowParked` and `ANIME_DLQ` alerts → scale up `vector_service` indexing replicas (or burst batch GPU pool) → inspect & replay parked/DLQ payloads after fixing root cause (`crates/backend` reads stay unaffected on `moka` TTLs).
+4. **GPU / `vLLM` Saturation (`aiSearch` 503 spike):** Confirm Tier 3 bulkhead is protecting Tier 1 & Tier 2 → inspect `vLLM` KV-cache utilization & queue depth → scale `l40s-90` node pool `+1` (or temporarily switch `AgentService` provider config + model profile to the EU hosted LLM API if single GPU died).
+5. **DDoS / Aggressive Scraper Spike:** Check Cloudflare WAF & `shed_total` metrics → tighten Cloudflare Managed Challenge / rate-limit rule (keeping `cf.client.bot` verified SEO crawlers allowlisted; Trusted Documents allowlisting is already active from Day 1 in production!).
 
 ### 12.5 Phase 12 Trade-Off Analysis & Decisions (`[Decided]`)
 
@@ -2749,7 +2827,7 @@ An alert fires **only when BOTH the long window AND short window breach**, givin
 
 #### `Decision 12.3` — Pre-Launch Manual Failure Checklist, Open-Model `k6` & Top-5 Runbooks — `[Decided]`
 
-> **Decision (`[Decided]`):** Locked the Section 12.4 ephemeral-staging pre-launch validation gate — open-model Grafana **`k6` (`constant-arrival-rate`)** stress testing at `150–200%` expected peak to eliminate Coordinated Omission and calibrate `Decision 9.3` Tier 1/2/3 concurrency bulkheads on real OVHcloud hardware, paired with the **7-item manual pre-launch staging checklist** (stop `PostgresService` briefly, delay `VectorService` `2,000 ms`, restart single NATS pod, kill a `crates/backend` pod mid-request confirming `0` `502`s + OVHcloud CSI PVC reattach timing, validate Temporal Server on PostgreSQL 16 with `512` shards + `echora-temporal-ca` mTLS + seed-slice/sweep RAM/autovacuum sizing, run the 3-part `VectorService` CPU-vs-L4 benchmark + weekly `l40s-1-gpu` zero-node API/cost check, and verify zero-error `cert-manager` + Reloader mTLS cert renewal; permanent `Chaos Mesh` deferred until an on-call rotation exists) — plus documented Top-5 operational runbooks. Phase 12 is complete.
+> **Decision (`[Decided]`):** Locked the Section 12.4 ephemeral-staging pre-launch validation gate — open-model Grafana **`k6` (`constant-arrival-rate`)** stress testing at `150–200%` expected peak to eliminate Coordinated Omission and calibrate `Decision 9.3` Tier 1/2/3 concurrency bulkheads on real OVHcloud hardware, paired with the **9-item manual pre-launch staging checklist** (stop `PostgresService` on 1 pod + globally proving Envoy `/health/upstream` + `50%` panic mode, delay `VectorService` `2,000 ms`, restart single NATS pod, kill a `crates/backend` pod mid-request confirming `0` `502`s + OVHcloud CSI PVC reattach timing, validate Temporal Server on PostgreSQL 16 with `512` shards + `echora-temporal-ca` mTLS + seed-slice/sweep RAM/autovacuum sizing, run the 3-part `VectorService` CPU-vs-`l4-90` benchmark + `Qdrant` move-time / `crates/backend` RSS / hosted `qwen3.6-35b-a3b` trickle calibration, verify zero-error `cert-manager` + Reloader mTLS cert renewal, verify unsigned/wrongly signed `imgproxy` preset URLs return `403`, and verify Zone-Level Custom AOP rejects any non-`echora-edge-aop-ca` client cert; permanent `Chaos Mesh` deferred until an on-call rotation exists) — plus documented Top-5 operational runbooks. Phase 12 is complete.
 
 ### Study & Reference Links
 - System Design Primer — [Availability in Numbers](https://github.com/donnemartin/system-design-primer#availability-in-numbers) · [Fail-Over](https://github.com/donnemartin/system-design-primer#fail-over) · [Replication](https://github.com/donnemartin/system-design-primer#replication)
@@ -2764,60 +2842,63 @@ An alert fires **only when BOTH the long window AND short window breach**, givin
 **Status:** `[Decided]`
 
 *Verification notes (Phase 13 research — 2025–2026):*
-- Verified **OVHcloud `en-ca` & EU Public Cloud Pricing**: `l4-1-gpu` (`CA$1.23/hr` / `~CA$897/mo` CAD, `€0.75/hr` / `€540/mo` EU — 24 GiB VRAM, ~20 vCores, 80 GB RAM), `l40s-1-gpu` (`CA$2.29/hr` / `~CA$1,675/mo` CAD), Managed PostgreSQL Business HA (`db1-4` `CA$222/mo`, `db1-7` `CA$444/mo`, `db1-15` `CA$887/mo` — 2 HA nodes), Managed Valkey (`~€47–€55/mo`), Load Balancer + GW (`~€28/mo` / `~CA$42/mo`), and Startup Program (`€10,000` / `~CA$14,000` START credit, 12 mo, 0% equity).
+- Verified **OVHcloud `en-ca` & EU Public Cloud Pricing**: `b3-32` (`8 vCores`, `32 GB` RAM: **`CA$0.3274/hr` / `CA$239/mo`** pay-as-you-go, `CA$203.15/mo` on 12-mo Savings Plan; `€149.36/mo` EU), `b3-64` (`16 vCores`, `64 GB` RAM: `CA$478/mo` / `€298.72/mo`), **`l4-90`** (`CA$1.20/hr` / **`CA$864/mo`**), **`l40s-90`** (`CA$2.20/hr` / `~CA$1,606/mo`), MKS Standard (`CA$0.15/hr` / `~CA$110/mo`), Managed PostgreSQL Business HA (`db1-4` `CA$222/mo`, `db1-7` `CA$444/mo`, `db1-15` `CA$887/mo` — 2 HA nodes), Managed Valkey (`~€47–€55/mo`), Load Balancer + GW (`~€28/mo` / `~CA$42/mo`), **OVHcloud AI Endpoints `qwen3.6-35b-a3b`** (`fp4`, `CA$0.27/M` in / `CA$1.85/M` out, `400 RPM`, no spend cap), **Scaleway Generative APIs `qwen3.6-35b-a3b`** (Paris, `€0.25/M` in / `€1.50/M` out, `-50%` Batches, token `user_monthly_budget`), and Startup Program (`€10,000` / `~CA$14,000` START credit, 12 mo, 0% equity — pending application once working app is ready).
 - Verified **AWS Frankfurt (`eu-central-1`) Equivalent Benchmark**: `g6.xlarge` L4 GPU (`$734/mo`, only 16 GB RAM!), EKS (`$73/mo`), RDS PG Multi-AZ `db.m6i.xlarge` (`$591/mo`), NAT/EBS (`$60/mo`), plus CPU nodes & `€0.09–€0.11/GB` EU egress → **`~$1,860–$2,100+ USD/mo` (`~CA$2,600–$2,950/mo`)** (~1.6–1.8× OVHcloud with 5× less GPU-node RAM!).
 - Verified **Self-Hosted Observability with OTel Collector Tail-Based Sampling**: Self-hosted **VictoriaMetrics + Grafana Tempo + Grafana Loki** inside K8s paired with OpenTelemetry Collector **`tail_sampling`** (100% of error & slow traces + 5% of healthy traces, generating **Span Metrics** *before* sampling so dashboards remain 100% accurate at `$0` external SaaS markup!).
 
 ### 13.1 Bottom-Up Monthly TCO Across 3 Scale Tiers (`OVHcloud MKS` Planning Estimates, Excl. Tax)
 
-> **Pricing Disclaimer:** All OVHcloud hourly/monthly prices and START Program credit figures below are **planning estimates** derived from public pricing and must be re-confirmed against the active OVHcloud account, chosen region, and Startup Program offer at onboarding. Weekly batch GPU cost per window must be measured on the first staging batch (accounting for `~1+ h` GPU node readiness + `~40 GB` model weight sync before writing starts).
+> **Pricing Disclaimer & Launch Philosophy:** All OVHcloud hourly/monthly prices and START Program credit figures below are **planning estimates** derived from public pricing and must be re-confirmed against the active OVHcloud account, chosen region (TBD), and Startup Program offer (not yet applied for). **Guiding principle:** keep initial Launch out-of-pocket costs lean while the user base grows, avoid architectural dead ends, and document the concrete scaling triggers and upgrade steps in §13.3 so moving up requires minimal friction.
 
 | Component | Tier 1 — Launch (`1k–10k DAU`, M1–M2) | Tier 2 — Growth (`100k DAU`, M3+ Online LLM) | Tier 3 — Scale (`1M DAU`) |
 |---|---|---|---|
-| **K8s Control Plane (OVHcloud MKS)** | `CA$0` (`€0` Free 1-AZ) | `~CA$100` (`€66` Multi-AZ Standard) | `~CA$100` (`€66` Multi-AZ Standard) |
-| **CPU Worker Pool (Independently Sized — Stateless + Qdrant `Float16` + 1-Node NATS + Temporal + Obs)** | `2` dedicated CPU nodes (e.g., `b3-32`, never relying on GPU-node host RAM!): **`~CA$220–$350`** (`€150–€240`) | `4–5` dedicated CPU nodes (incl. 2-node HA Qdrant `RF=2` + 3-node NATS `R3` + L2 Valkey): **`~CA$750–$1,000`** (`€500–€680`) | `10–15` CPU nodes (multi-AZ HPA + sharded Qdrant): **`~CA$2,200–$3,200`** |
+| **K8s Control Plane (OVHcloud MKS)** | `CA$0` (`€0` Free 1-AZ `99.5%` SLO; optional Standard `~CA$110/mo` in RBX/PAR/MIL if surge upgrades chosen) | `~CA$110` (`CA$0.15/hr` Multi-AZ Standard `99.9%` SLA) | `~CA$110` (Multi-AZ Standard) |
+| **CPU Worker Pool (Independently Sized — Stateless + Qdrant `Float16` + 1-Node NATS + Temporal + Full Obs w/ Traces)** | **`2 × b3-32`** (`8 vCores`, `32 GB` each, with `PriorityClass` tiers): **`~CA$478`** (`€299`; `~CA$406` on 12-mo Savings Plan). *First scale-up: `3 × b3-32` (`~CA$717`) once credits/growth hit!* | `4–5 × b3-32` (incl. 2-node HA Qdrant `RF=2` + 3-node NATS `R3` + L2 Valkey): **`~CA$956–$1,195`** (`€600–€747`) | `10–15 × b3-32` / `b3-64` (multi-AZ HPA + sharded Qdrant): **`~CA$2,390–$3,585`** |
 | **Load Balancer + Gateway / IP** | **`~CA$42`** (`€28`) | **`~CA$70`** (`€48`) | **`~CA$140`** (`€95`) |
 | **Catalogue PostgreSQL (OVH Managed Business HA, 19 or 18 fallback)** | `Business db1-4` or `db1-7` (2-node HA): **`CA$222–$444`** (`€150–€300`) | `db1-15` Primary + Standby + **1 Streaming Read Replica**: **`~CA$1,330`** (`€900`) | Large Primary + Standby + 2–3 Read Replicas: **`~CA$2,600+`** |
 | **Temporal PostgreSQL 16 (`R-20`)** | **`CA$0` extra** *(dedicated 1-pod in-cluster PG 16 StatefulSet + PVC inside CPU pool)* | **`CA$0`–`CA$87`** *(optional graduation to OVHcloud Managed PG Essential `db1-4`, `~€54/mo`)* | **`~CA$87–$222`** (Managed Essential or Business HA PG 16+) |
 | **Users PG + Auth Valkey (M5 Isolated)** | **`CA$0` extra for PG** *(separate logical `users_db` on same PG cluster)* → `+CA$75` (`€50`) Managed Valkey when M5 ships | **`~CA$520`** *(graduate `users_db` to dedicated physical PG cluster + Managed Valkey HA once CPU/contention trigger fires)* | **`~CA$1,200+`** (scaled physical Users PG + Valkey Cluster) |
-| **Search Compute (`VectorService`, `R-10`)** | **Path 1 (CPU benchmark passes):** **`CA$0`** *(runs on CPU pool)*<br/>**Path 2 (GPU needed):** `1× dedicated l4-1-gpu`: **`~CA$897`** (`€540` EU) | `1× dedicated l4-1-gpu` (`~CA$897`) or dedicated CPU search pool (isolated from `vLLM`) | Dedicated search GPU / CPU pool (`~CA$1,800`) |
-| **LLM Compute (`vLLM`, `Q-03` / `R-10`)** | **Pre-launch fill:** local (`CA$0`)<br/>**M1–M2 weekly batch (`l40s-1-gpu`, `0→1→0` via OVH API):** **`~CA$20–$80+`** *(planning estimate; measure `~1+ h` boot + model-load fixed cost per weekly window in staging!)* | **M3+ Online LLM (`Discover`):** `1–2× dedicated l40s-1-gpu` behind **`llm-d`** (`~CA$1,675–$3,350`, **or** EU serverless LLM API at lower M3 volume) | `4–8× l40s`/`h100` behind **`llm-d`**: **`~CA$6,700–$12,000+`** |
-| **Edge CDN + Images + Object Stores + 3-2-1 Backups** | Cloudflare Free (`$0`) + BunnyCDN `600 GB` (`CA$8`) + OVH S3 (`~CA$1`) + R2 DR (`$0–$3`): **`~CA$11`** | Cloudflare Free/Pro (`$0–$28`) + BunnyCDN `6 TB` (`CA$85`) + OVH S3/R2 (`CA$6`): **`~CA$91–$119`** | Cloudflare Pro/Biz + BunnyCDN `60 TB` (`CA$420–$840`) + OVH S3/R2: **`~CA$500–$900`** |
-| **Observability (VictoriaMetrics + Tempo + Loki + OTel Tail-Sampling)** | **`CA$0`** *(self-hosted single-node in-cluster)* | **`CA$0`** *(self-hosted in-cluster)* | Dedicated small obs node: **`~CA$150`** |
-| **Estimated Monthly Total** | **Path 1 (CPU search):** **`~CA$520–$930/mo`** *(`~€350–€630/mo`)*<br/>**Path 2 (L4 search GPU):** **`~CA$1,420–$1,830/mo`** *(`~€960–€1,240/mo`)*<br/>*Verify exact runway against active START credit offer (planning est. `~CA$14k` / `€10k` covers 8–12 months)!* | **`~CA$5,450–$7,400/mo`** *(with dedicated `l40s-1-gpu` LLM + L4 search; significantly lower if M3 uses EU serverless LLM API!)* | **`~CA$15,400–$22,000+/mo`** *(`~CA$0.015–$0.022 / DAU / mo`)* |
+| **Search Compute (`VectorService`, `R-10`, `Q-02`)** | **Path 1 (CPU clears `<= 250–300 ms` P50 staging bar):** **`CA$0`** *(runs on CPU pool)*<br/>**Path 2 (GPU needed):** `1× dedicated l4-90`: **`~CA$864`** (`CA$1.20/hr`) | `1× dedicated l4-90` (`~CA$864`) or dedicated CPU search pool (isolated from `vLLM`) | Dedicated search GPU / CPU pool (`~CA$1,728`) |
+| **LLM Compute (`Q-03` / `F-13`)** | **Initial bulk fills:** self-hosted (local or rented GPU; Scaleway Batches `~€500–€550` works option)<br/>**M1–M2 ongoing trickle (EU pay-per-token `qwen3.6-35b-a3b`, OVHcloud AI Endpoints or Scaleway Paris):** **`~CA$15–$25`** *(measured in staging; zero LLM GPU nodes at Launch!)* | **M3+ Online LLM (`Discover`):** EU serverless LLM API at low volume OR `1–2× dedicated l40s-90` behind **`llm-d`** (`~CA$1,606–$3,212`) | `4–8× l40s-90`/`h100` behind **`llm-d`**: **`~CA$6,424–$12,000+`** |
+| **Edge CDN + Images + Object Stores + 3-2-1 Backups** | Cloudflare Free (`$0`, Zstd + 1 Compression Rule) + BunnyCDN `600 GB` (`CA$8`) + OVH S3 (`~CA$1`) + R2 DR (`$0–$3`): **`~CA$11`** | Cloudflare Free/Pro (`$0–$28`) + BunnyCDN `6 TB` (`CA$85`) + OVH S3/R2 (`CA$6`): **`~CA$91–$119`** | Cloudflare Pro/Biz + BunnyCDN `60 TB` (`CA$420–$840`) + OVH S3/R2: **`~CA$500–$900`** |
+| **Observability (VictoriaMetrics + Tempo + Loki + Grafana + OTel Tail-Sampling)** | **`CA$0`** *(self-hosted single-node in-cluster w/ full traces, `background-normal` priority)* | **`CA$0`** *(self-hosted in-cluster)* | Dedicated small obs node: **`~CA$239`** |
+| **Estimated Monthly Total** | **Path 1 (Zero GPUs, CPU search):** **`~CA$763–$1,005/mo`**<br/>**Path 2 (`+ l4-90` search GPU):** **`~CA$1,627–$1,869/mo`**<br/>*(12-mo Savings Plan trims `~CA$72/mo` on `2 × b3-32`; START credits pending application!)* | **`~CA$5,500–$7,400/mo`** *(with dedicated `l40s-90` LLM + `l4-90` search; significantly lower if M3 stays on EU serverless LLM API!)* | **`~CA$15,400–$22,000+/mo`** *(`~CA$0.015–$0.022 / DAU / mo`)* |
 
 #### Cloud-to-Cloud Launch Sanity Check (Same Footprint: M1–M2 Launch w/ Optional Search GPU + HA PG + K8s + CDN)
 | Cloud Option | Launch Monthly Estimate | Notes |
 |---|---|---|
-| **OVHcloud MKS (With START Credits — Planning Est.)** | **`CA$0/mo` (under credits)** → `~CA$520–$930/mo` (CPU search) or `~CA$1,420–$1,830/mo` (dedicated L4 search) | Best Year-1 runway + unmetered EU traffic + `$0` OVH Object Storage API/egress fees |
-| **Post-Credit Lean Escape Hatch (`Scaleway Kapsule` + `CloudNativePG` + Serverless LLM API)** | **`~CA$450–$550/mo`** (`~€300–€370/mo`) | Rock-bottom out-of-pocket spend after credits expire before revenue catches up |
-| **AWS Frankfurt (`eu-central-1`: EKS + `g6.xlarge` + Multi-AZ RDS + Egress)** | **`~CA$2,600–$2,950/mo`** (`~$1,860–$2,100 USD`) | ~1.6–1.8× pricier (with L4), steep egress & Extended Support fees |
+| **OVHcloud MKS (Before / Under START Credits — Planning Est.)** | **`~CA$763–$1,005/mo`** (Path 1, zero GPUs) or **`~CA$1,627–$1,869/mo`** (Path 2, `+ l4-90`); `CA$0/mo` if START credits are granted | Unmetered EU traffic (incl. Cloudflare egress) + `$0` OVH Object Storage API/egress fees |
+| **Post-Credit Lean Escape Hatch (`Scaleway Kapsule` + `CloudNativePG` + EU Serverless LLM API)** | **`~CA$450–$550/mo`** (`~€300–€370/mo`) | Rock-bottom out-of-pocket spend if minimizing cash burn before revenue catches up |
+| **AWS Frankfurt (`eu-central-1`: EKS + `g6.xlarge` + Multi-AZ RDS + Egress)** | **`~CA$2,600–$2,950/mo`** (`~$1,860–$2,100 USD`) | ~1.5–1.8× pricier (with L4), steep egress & Extended Support fees |
 
 ### 13.2 Top 4 Cost-Optimization Levers (Built Into Our Architecture)
 
-1. **Observability Without the Datadog Tax (`Decision 13.1`):** Self-host **VictoriaMetrics** (much lower RAM than Prometheus) + **Grafana Tempo** + **Grafana Loki** inside K8s, fronted by an **OpenTelemetry Collector** running **`tail_sampling`**:
+1. **Observability Without the Datadog Tax (`Decision 13.1`):** Self-host **VictoriaMetrics** (much lower RAM than Prometheus) + **Grafana Tempo** + **Grafana Loki** inside K8s (under strict resource limits and `echora-background-normal` priority), fronted by an **OpenTelemetry Collector** running **`tail_sampling`**:
    - Generate **Span Metrics** *before* sampling (so request rate, error rate, and P95/P99 SLO dashboards are **100% exact**!).
    - Keep **100% of error traces & slow traces (`> 500 ms`)**, and keep **5% of healthy fast traces** (cutting trace storage & ingest by **~90–95%** with zero loss of debugging signal!).
-2. **GPU & AI Elasticity (`Q-03` / `R-10` — Zero Idle LLM Burn in M1–M2):**
-   - Run the pre-launch AI fill locally (`CA$0` cloud GPU), run post-launch M1–M2 AI writing via a **weekly API-resized `l40s-1-gpu` batch window** (`0 → 1 → 0`, protected by `activeDeadlineSeconds` + independent hourly CPU reaper + `> 6 h` alert), and **benchmark `VectorService` on CPU vs. L4** before paying `~CA$897/mo` for an always-on search GPU!
-   - When Milestone 3 launches interactive `Discover` (`aiSearch`), evaluate pay-per-token EU serverless LLM APIs (`~CA$20–$80/mo` at low volume) before committing to a 24/7 `l40s-1-gpu` (`~CA$1,675/mo`).
+2. **Zero-GPU Launch Elasticity (`Q-02`, `Q-03`, `F-13`):**
+   - Run initial bulk AI fills self-hosted (or optional Scaleway Batches) and ongoing M1–M2 post-launch writes on an **EU pay-per-token open-weight API** (`qwen3.6-35b-a3b`, `~CA$15–$25/mo` — eliminating idle GPU spend and weekly resize/reaper automation!), and optimize + **benchmark `VectorService` on real OVHcloud CPU nodes** (`<= 250–300 ms` P50 launch bar) before paying `~CA$864/mo` for an always-on `l4-90` search GPU!
+   - When Milestone 3 launches interactive `Discover` (`aiSearch`), keep measuring pay-per-token EU API spend vs. dedicated `l40s-90` (`~CA$1,606/mo`) before committing to 24/7 LLM GPU hardware.
 3. **Zero-Egress-Shock Image Pipeline (`Decision 8.1` & `8.2`):** Private OVHcloud Object Storage (`$0` API/egress) + self-hosted `imgproxy` (AVIF/WebP 70% smaller!) + BunnyCDN (`$0.01/GB`, dropping to `$0.005/GB` Volume Network at Scale) keeps `6 TB/mo` Growth media under **`CA$95/mo`** (vs. `CA$750+/mo` on AWS S3 + CloudFront!).
 4. **TypeSafe Jev & M5 AI Taste Summary Guardrails:**
-   - Cache Jev rerank results per user taste-profile hash (`15–30 min`), make M5 `generateTasteSummary` strictly **user-triggered** (rate-limited to `1/day`), and enforce hard monthly API spend caps!
+   - Cache Jev rerank results per user taste-profile hash (`15–30 min`), make M5 `generateTasteSummary` strictly **user-triggered** (rate-limited to `1/day`), and enforce billing alerts / token budgets!
 
-### 13.3 Measurable Tier Graduation Triggers (Upgrade ONLY When Metrics Prove It!)
+### 13.3 Measurable Tier Graduation Triggers & Scale-Up Playbook (Upgrade ONLY When Metrics Prove It!)
 
-Never guess when to scale up — only pay for the next tier when a concrete metric crosses its trigger for **3+ consecutive days**:
+Never guess when to scale up — only pay for the next tier when a concrete metric crosses its trigger for **3+ consecutive days** (each step below documents both the expected scaling complication and the exact playbook):
 
-| Upgrade Action | Concrete Metric Trigger | What You Turn On |
+| Upgrade Action | Concrete Metric Trigger / Scaling Friction | Concrete Playbook (What You Turn On) |
 |---|---|---|
-| **Add `crates/backend` replicas** | Pod CPU `> 65%` OR Tier 1 in-flight `> 70%` | K8s HPA adds pods automatically (`2 → 4 → 8`) |
-| **Add Catalogue Postgres Streaming Read Replica (`-ro`)** | Primary CPU `> 50%` sustained OR P95 read query `> 80 ms` | Provision 1 OVHcloud Read Replica + enable `postgres_service` `-ro` pool |
-| **Add Shared L2 Valkey for `crates/backend`** | `crates/backend` replicas `> 4` OR Postgres CPU `> 50%` sustained | Plug `ValkeyCacheStore` behind `CacheStore` trait |
-| **Upgrade to `99.9%` HA Tier (Qdrant `RF=2`, 3-Node NATS, Multi-AZ MKS)** | Paid availability commitment OR sustained `>= 25k DAU` *(requires `>= 2` responders)* | Upgrade to Standard Multi-AZ MKS, `>= 3` CPU nodes across AZs, 2-node Qdrant (`RF=2`), 3-node NATS (`R3`) |
+| **Expand CPU pool (`2 → 3 × b3-32`)** | START credits land, upgrade-window search pause becomes unacceptable, OR cluster memory requests `> 75%` of `2 × b3-32` | Bump `desired_nodes = 3` in `infra/modules/ovh-mks` (`+CA$239/mo` → `~CA$717/mo`); gives true N+1 headroom (no background pod preemption during upgrades) and unlocks 3-node NATS JetStream (`R3`) |
+| **Add `crates/backend` replicas** | Pod CPU `> 65%` OR Tier 1 in-flight `> 70%` | K8s HPA adds pods automatically (`2 → 4 → 8`); headless DNS `balance_channel` picks up new downstream replicas within `15–30 s` |
+| **Split `enrichment_service` fetch vs. merge (`Q-09`)** | Merge queue latency rises while `enrichment_service` stays pinned at `replicas: 1` (`strategy: Recreate`) for polite provider pacing | Deploy 1-replica `enrichment-fetch` (`strategy: Recreate`, `ENRICHMENT_FETCH_SERVICE_ADDRESS`) + horizontally scaled `enrichment-merge` (`ENRICHMENT_MERGE_SERVICE_ADDRESS`) — already supported by `update_service` |
+| **Move `VectorService` search from CPU to `l4-90` (`Q-02`)** | Staging misses `<= 250–300 ms` P50, OR live search P50 `> 300 ms` / CPU search pod saturates | Provision `1× dedicated l4-90` (`~CA$864/mo`) isolated for `vector_service [search]` alone; recalibrate `BACKEND_VISUAL_SEARCH_MAX_INFLIGHT` |
+| **Add Catalogue Postgres Streaming Read Replica (`-ro`)** | Primary CPU `> 50%` sustained OR P95 read query `> 80 ms` | Provision 1 OVHcloud Read Replica + enable `postgres_service` `-ro` pool (respecting `R-08` primary-only `Get*` + `10 s` lag fallback) |
+| **Add Shared L2 Valkey for `crates/backend`** | `crates/backend` replicas `> 4` OR Postgres CPU `> 50%` sustained | Plug `ValkeyCacheStore` behind `CacheStore` trait (`redis 1.0+` + SWR lease lock) |
+| **Upgrade to `99.9%` HA Tier (Qdrant `RF=2`, 3-Node NATS, Multi-AZ MKS)** | Paid availability commitment OR sustained `>= 25k DAU` *(requires `>= 2` responders)* | Upgrade to Standard Multi-AZ MKS (`~CA$110/mo`, Cilium + surge upgrades), `>= 3` CPU nodes across AZs, 2-node Qdrant (`RF=2`), 3-node NATS (`R3`) |
 | **Add Argo CD GitOps Controller** | Second permanent cluster OR second active deployer | Install Argo CD over the existing Golden Helm Chart + `values-*.yaml` |
 | **Move Temporal PostgreSQL 16 to Managed DB (`R-20`)** | In-cluster PG 16 disk/autovacuum/upgrade maintenance becomes noisy (or lossless timers become an SLA requirement) | Migrate Temporal DB to **OVHcloud Managed PostgreSQL Essential `db1-4` (PG 16, `~CA$87/mo`)** (or Business HA for lossless timers) |
-| **Activate Permanent Online LLM & Scale to `llm-d` (`R-10`)** | Milestone 3 `Discover` launches (1st online LLM runtime); then `vLLM` KV-cache `> 80%` OR Tier 3 `aiSearch` shed rate `> 1%` OR P95 `> 3.5 s` | Provision dedicated `l40s-1-gpu` (or EU serverless LLM API) at M3; add 2nd dedicated `l40s-1-gpu` + activate **`llm-d` `InferencePool` + Envoy EPP** (`Decision 7.3`) when trigger fires |
+| **Graduate AI Inference from EU Hosted API → Self-Hosted `vLLM` + `llm-d` (`R-10`, `F-13`)** | Monthly hosted token bill approaches dedicated GPU cost (`> ~CA$1,200/mo`) OR Milestone 3 `Discover` P95/quota triggers; then `vLLM` KV-cache `> 80%` OR Tier 3 shed `> 1%` | Switch `agent_service` provider config + model profile (measured once!) to `1× dedicated l40s-90` (`~CA$1,606/mo`); add 2nd dedicated `l40s-90` + activate **`llm-d` `InferencePool` + Envoy EPP** (`Decision 7.3`) when trigger fires |
 | **Move M5 Auth/Sessions to Managed Valkey HA** | Milestone 5 user accounts launch | Provision isolated OVHcloud Managed Valkey (`noeviction` + HA); host `users_db` as a separate logical DB on the existing OVHcloud PG cluster (`CA$0` extra PG cost!) |
 | **Split `users_db` onto Dedicated Physical PG Cluster** | Shared PG cluster CPU `> 50%` sustained OR noisy-neighbor contention (`~50k+ DAU`) | Move `users_db` onto its own physical OVHcloud PG cluster (`< 1 h`, zero code changes — already isolated logical DB + role!) |
 | **Activate Post-Credit Lean Mode (If Needed)** | Month 10 of OVHcloud START credits AND monthly revenue `< CA$2k` | Migrate PG → `CloudNativePG` (`< 1 day`) &/or keep `AgentService` on EU serverless LLM API until revenue scales! |
@@ -2826,11 +2907,11 @@ Never guess when to scale up — only pay for the next tier when a concrete metr
 
 #### `Decision 13.1` — Observability Cost Model (Self-Hosted OTel Tail-Sampling vs. Managed SaaS) — `[Decided]` → Option A
 
-> **Decision (`[Decided]`):** Adopt **Option A (Small Self-Hosted Launch Stack)** — run a single-node in-cluster **VictoriaMetrics + Grafana Loki + Grafana + Grafana Tempo (strictly with OTel Collector `tail_sampling`: exact Span Metrics computed before sampling, keeping 100% of error & slow `> 500 ms` traces and 5% of healthy fast traces)** under explicit Kubernetes CPU/RAM limits so monitoring cannot starve app pods on 2 CPU nodes, paired with an external **uncached BFF synthetic check (`POST /graphql` read)** and an Alertmanager continuous `Watchdog` heartbeat. Measure actual active series in staging before ever evaluating Grafana Cloud Free's `10k`-series cap as a later way to remove stateful monitoring pods. Rejected Option B (assuming Grafana Cloud Free fits unproven cluster series counts).
+> **Decision (`[Decided]`):** Adopt **Option A (Self-Hosted Full-Traces Launch Stack)** — run a single-node in-cluster **VictoriaMetrics + Grafana Loki + Grafana + Grafana Tempo (full traces from Launch, strictly with OTel Collector `tail_sampling`: exact Span Metrics computed before sampling, keeping 100% of error & slow `> 500 ms` traces and 5% of healthy fast traces)** under explicit Kubernetes CPU/RAM limits and **`echora-background-normal` `PriorityClass`** so monitoring cannot starve `echora-serving-critical` pods during 1-node upgrades, paired with an external **uncached BFF synthetic check (`POST /graphql` read)** and an Alertmanager continuous `Watchdog` heartbeat. Measure actual active series in staging before ever evaluating Grafana Cloud Free's `10k`-series cap. Rejected Option B (assuming Grafana Cloud Free fits unproven cluster series counts).
 
 #### `Decision 13.2` — Full TCO Model, Post-Credit Escape Hatch & Measurable Graduation Triggers — `[Decided]`
 
-> **Decision (`[Decided]`):** Locked the Section 13.1–13.3 planning TCO roadmap — running on **OVHcloud MKS** (all OVHcloud prices and START credit figures marked as planning estimates to re-confirm at onboarding), eliminating idle M1–M2 LLM GPU spend via local pre-launch fill + weekly API-resized `l40s-1-gpu` batch windows (`0 → 1 → 0` + hourly CPU reaper + `> 6 h` alert), gating any always-on `l4-1-gpu` search GPU behind the §12.4 3-part CPU-vs-L4 staging benchmark (`~CA$520–$930/mo` CPU-search launch vs. `~CA$1,420–$1,830/mo` dedicated L4-search launch), hosting Temporal on a dedicated in-cluster PostgreSQL 16 StatefulSet (`CA$0` extra until Managed Essential graduation triggers), hosting `catalogue_db` and Milestone 5 `users_db` as separate logical databases with isolated roles & PgBouncer pools on **one** OVHcloud Managed PostgreSQL cluster (19 if listed at launch; else 18 fallback) until Growth triggers justify a second physical cluster, maintaining the documented Month-10 post-credit lean escape hatch (`CloudNativePG` + EU serverless LLM API / portable `Scaleway Kapsule` at `~CA$450–$550/mo`), enforcing TypeSafe Jev / M5 AI taste-summary spend guardrails, and gating all tier upgrades behind measurable 3-day metric triggers. Phase 13 is complete.
+> **Decision (`[Decided]`):** Locked the Section 13.1–13.3 planning TCO roadmap — running on **OVHcloud MKS** (region TBD, START credits pending application, all prices re-confirmed at onboarding), launching lean on **`2 × b3-32` (`~CA$478/mo`)** with `PriorityClass` tiers (`requests == limits` on serving pods; PDBs strictly on multi-replica Deployments; `enrichment_service` pinned to `replicas: 1` with `strategy: Recreate`; `review_page` `P-ECHO-15` in pre-prod and prod from Launch), running **zero GPUs at Launch** when OVHcloud CPU staging clears `<= 250–300 ms` P50 (`~CA$763–$1,005/mo` Path 1 vs. `~CA$1,627–$1,869/mo` Path 2 with `l4-90` at `CA$864/mo`), using a two-mode AI writing split (self-hosted or Scaleway Batches bulk fill + EU pay-per-token `qwen3.6-35b-a3b` trickle at `~CA$15–$25/mo`, same model & quantization across both — zero weekly GPU resize/reaper automation!), hosting Temporal on a dedicated in-cluster PostgreSQL 16 StatefulSet (`CA$0` extra until Managed Essential graduation triggers), hosting `catalogue_db` and Milestone 5 `users_db` as separate logical databases with isolated roles & PgBouncer pools on **one** OVHcloud Managed PostgreSQL cluster (19 if listed at launch; else 18 fallback), maintaining the lean post-credit escape hatch (`CloudNativePG` + EU serverless LLM API / portable `Scaleway Kapsule` at `~CA$450–$550/mo`), and documenting every measurable 3-day scaling trigger and step-by-step playbook in §13.3. Phase 13 is complete.
 
 ### Study & Reference Links
 - System Design Primer — [Performance vs. Scalability](https://github.com/donnemartin/system-design-primer#performance-vs-scalability) · [Latency vs. Throughput](https://github.com/donnemartin/system-design-primer#latency-vs-throughput)
@@ -2839,7 +2920,7 @@ Never guess when to scale up — only pay for the next tier when a concrete metr
 
 ---
 
-## Appendix — Verified References & Official Documentation
+## Appendix A — Verified References & Official Documentation
 
 Every architectural decision in this document was verified against Echora's internal specifications and the following official external standards and crate/library documentation:
 
@@ -2860,8 +2941,34 @@ Every architectural decision in this document was verified against Echora's inte
 - **NATS JetStream Ephemeral Pull Consumers:** `https://docs.nats.io/nats-concepts/jetstream/consumers`
 
 ### Rust Backend Crates (Verified for Edition 2024 / MSRV 1.92)
-- `axum` (`https://docs.rs/axum`) · `async-graphql` (`https://async-graphql.github.io/async-graphql/en/`) · `tower` & `tower-http` (`https://docs.rs/tower-http`) · `tower_governor` (`https://docs.rs/tower_governor`) · `moka` (`https://docs.rs/moka`) · `fred` (`https://docs.rs/fred`) · `redis` (`https://docs.rs/redis`) · `tonic` (`https://docs.rs/tonic`) · `utoipa` (`https://docs.rs/utoipa`) · `imagesize` (`https://docs.rs/imagesize`) · `tokio-util` (`https://docs.rs/tokio-util`) · `opentelemetry-http` (`https://docs.rs/opentelemetry-http`)
+- `axum` (`https://docs.rs/axum`) · `async-graphql` (`https://async-graphql.github.io/async-graphql/en/`) · `tower` & `tower-http` (`https://docs.rs/tower-http`) · `tower_governor` (`https://docs.rs/tower_governor`) · `moka` (`https://docs.rs/moka`) · `hmac` / `sha2` (`https://docs.rs/hmac`) · `redis` *(Growth L2 / M5 `users_service`)* (`https://docs.rs/redis`) · `tonic` (`https://docs.rs/tonic`) · `utoipa` (`https://docs.rs/utoipa`) · `imagesize` (`https://docs.rs/imagesize`) · `tokio-util` (`https://docs.rs/tokio-util`) · `opentelemetry-http` (`https://docs.rs/opentelemetry-http`)
 
 ---
 
-**Status**: Draft *(Phases 0–6 `[Decided]`; Phases 7–13 `[Open]`)* | **Last Updated**: 2026-12-17
+## Appendix B — Cross-Doc Sync Ledger (`X-01`–`X-12`)
+
+> **Lifecycle Rule:** Delete each row in the PR that updates its target sibling doc(s) or code, and delete this appendix once empty so `backend_service.md` stays a pure architecture specification rather than a historical to-do list.
+
+### B.1 Pre-Milestone 1 Sync Gates (Before M1 Implementation / Launch)
+| Conflict ID | Target Sibling Doc(s) / File(s) | Exact Sync Required | Owning PR / Milestone |
+|---|---|---|---|
+| **X-01** | `Architecture Index.md`, `Architecture Overview.canvas`, `update_service.md`, `frontend_plan.md`, `AGENTS.md` | Replace direct BFF → Temporal `:7233` calls with stateless `refreshHintToken` + `POST /api/v1/refresh-hint` → `UpdateService.RequestRefresh` (`:8006`, with `:8006` readiness drain separation during Worker Versioning); in `update_service.md`, set AniDB cycle from `110` to `82` days under section `"Refresh cadence"` and document `enrichment_service` `replicas: 1` + `strategy: Recreate` under section `"One fetch process per provider"`. Add `crates/backend` (`:8000`/`:8007`) and `update_service` (`:8006`) to `AGENTS.md` **in the code PRs that create them** (not ahead of code). | Docs sync PR (arch docs) + `crates/backend` & `RequestRefresh` code PRs (`AGENTS.md`) |
+| **X-02** | `Architecture Index.md`, `Architecture Overview.canvas` | Remove Redis DB 3 L2 cache and NATS `ANIME_EVENTS` invalidation from M1 `crates/backend` (`moka`-only `384 MiB` in `1 GiB` pod, `45 s`/`60 s` SWR). | Pre-M1 architecture docs sync PR |
+| **X-04** | `agent_service.md`, `Architecture Overview.canvas` | Replace Compose + shared-GPU `vLLM` + `"no hosted model"` with OVHcloud MKS K8s, strict zero GPU sharing, two-mode AI writing (self-hosted or Scaleway Batches bulk fill + EU pay-per-token `qwen3.6-35b-a3b` trickle using the same model/quantization & judge measurement on the post-launch endpoint), and `review_page` (`P-ECHO-15`) running in both pre-prod and prod from M1. **`F-13` 7-day `agent-model` `schedule_to_close` timeout item is closed** (removed the weekly pause; do **not** add a 1-week timeout). | Pre-M1 (before initial AI fill / M1 deploy) |
+| **X-07** | `Database Schema.md`, `echora_contracts.md` | Document `anime_search_name` (`is_nsfw`, `fastupdate = off`, UTF-8/ICU `SHOW lc_ctype`, 2-char CJK start-only limit), `mirrored_image` + `mirrored_image_status`, `provider_page_statistics_history` (`anime_statistics` pre-update diff + `ON CONFLICT DO NOTHING` + `20M`-row yearly partition trigger), `anime.popularity_members` + `total_scored_by`, `COALESCE` sentinel partial browse indexes (including `'infinity' ASC, id ASC`), `anime_image.position` **only** (no `provider` column; `anime.proto` untouched for images), `optional string title = 12` on `Episode` in `anime.proto` (**passes `buf breaking` (`WIRE`); no skip**), and the PG 19 dev / PG 18 pre-launch contingency. | M1 migrations & proto PRs |
+| **X-08** | `event_driven_architecture.md`, `postgres_integration_architecture_decision.md`, `docs/qdrant_payload_filters.md` | Align launch NATS (`1` pod `R=1` → `3`-node `R=3` on `>= 3` CPU nodes), daily Qdrant snapshots (`< 15 min` RTO), and `VectorService` reading mirrored S3 keys (`image_embed_hash` over mirrored SHA-256 keys). In `docs/qdrant_payload_filters.md`: rename `nsfw` → `is_nsfw` and `duration` → `duration_seconds` now to match `qdrant_config.py`; add `company_ids`, `themes`, and `episode_count` in the `GAP-5` PR that creates their indexes. | Pre-M1 docs sync PR + `GAP-5` / `GAP-11` code PRs |
+| **X-09** | `Architecture Index.md`, `temporal_infrastructure.md` | Document Temporal running on its own dedicated in-cluster **PostgreSQL 16** StatefulSet (`numHistoryShards = 512`, `7-day` retention, `echora-temporal-ca` mTLS) instead of sharing Catalogue PG 19. | Pre-M1 infra / Temporal docs PR |
+| **X-10** | `ingestion_pipeline.md` | Sync production object storage to **OVHcloud Object Storage** with **Cloudflare R2** for off-provider 3-2-1 backups (final); development uses the S3-compatible store selected by `ECHO-180`, and every service accesses object storage strictly through the S3 API (archived MinIO removed). | Pre-M1 infra / ingestion docs PR (and `ECHO-180` closure) |
+| **X-11** | `docs/observability.md`, `libs/observability` (`AioServerInterceptor`) | Align `99.5%` launch SLO (`99.9%` graduation triggers), switch metrics backend from Prometheus/Alertmanager to **VictoriaMetrics**, replace `10%` probabilistic sampling with OTel `5% / > 500 ms` tail sampling (Tempo + Loki), add a production row to the §5 retention table matching §12, and update `AioServerInterceptor` from `response.error` to real gRPC status codes + `google.rpc.ErrorInfo` in lockstep with `R-03`. | Pre-M1 docs sync PR + `R-03` `VectorService` PR |
+| **X-12** | `frontend_plan.md`, `echora_contracts.md`, `postgres_integration_architecture_decision.md` | Update `frontend_plan.md` Phase 1 from "paginate `ListEpisodes`" to the new `ListAnimeEpisodes` RPC; sync `echora_contracts.md` and `postgres_integration_architecture_decision.md` to centralized `crates/echora_protos`. | Pre-M1 architecture docs sync PR |
+
+### B.2 Post-Milestone 1 Sync Gates (Before Their Target Milestone)
+| Conflict ID | Target Sibling Doc(s) | Exact Sync Required | Owning Milestone |
+|---|---|---|---|
+| **X-06** | `frontend_plan.md` | Align `compareAnime` to `2` works (`compareAnime(firstId, secondId)` matching `Database Schema.md` `CompareEntities`). | Before Milestone 2 |
+| **X-03** | `agent_service.md`, `frontend_plan.md` | Reconcile unified `AgentService.Discover(query, scope)` (typed `enum SearchScope` with strict server-side prompt routing) vs. separate `DiscoverAnime` / `DiscoverCharacters` RPCs before drafting Milestone 3 `agent_service.proto`. | Before Milestone 3 |
+| **X-05** | `frontend_plan.md` | Align Milestone 4 sliders (§Phase 4: How Each Kind Runs) to server-side `VectorService` `similarAnime(..., weights?, directions?)` (debounced ~150 ms over the full 40k index, zero duplicated JS scoring math). | Before Milestone 4 |
+
+---
+
+**Status**: Approved — Launch Blueprint *(Phases 0–13 `[Decided]`)* | **Last Updated**: 2026-12-22
