@@ -252,10 +252,8 @@ erDiagram
 ```mermaid
 erDiagram
   direction LR
-  anime ||--o{ anime_opening_theme : "opens with"
-  anime ||--o{ anime_ending_theme : "ends with"
-  anime_opening_theme ||--o{ anime_opening_theme_episode : "plays in"
-  anime_ending_theme ||--o{ anime_ending_theme_episode : "plays in"
+  anime ||--o{ anime_theme_song : "opens and ends with"
+  theme_song_kind ||--o{ anime_theme_song : "lists"
   anime ||--o{ anime_trailer : "has trailer"
   trailer ||--o{ anime_trailer : "trailer of"
   anime ||--o{ anime_external_source : "links to"
@@ -268,27 +266,15 @@ erDiagram
     uuid id PK
     text title
   }
-  anime_opening_theme {
-    bigint id PK
-    uuid anime_id FK
-    int position
-    text title
+  theme_song_kind {
+    text value PK
   }
-  anime_opening_theme_episode {
-    bigint opening_theme_id PK
-    int range_start PK
-    int range_end
-  }
-  anime_ending_theme {
-    bigint id PK
-    uuid anime_id FK
-    int position
-    text title
-  }
-  anime_ending_theme_episode {
-    bigint ending_theme_id PK
-    int range_start PK
-    int range_end
+  anime_theme_song {
+    uuid anime_id UK
+    text song_kind UK
+    text title UK
+    text artist UK
+    int4multirange episodes
   }
   external_source {
     text source PK
@@ -807,6 +793,8 @@ The workflow computes `refresh_after` and passes it with the call: `REFRESH_AFTE
   - ~~Something to merge. Once refreshed, a work or character is due this way only while it has a fetched, live source page, since its refresh cannot merge without one. A work whose only source page belongs to a budgeted provider follows its `next_refresh_at` instead of being refreshed daily. An episode always merges.~~ (~~ECHO-117~~)
 - Their refresh merges them from stored pages without fetching, so they cannot use up any provider's rate. They run at priority 4 with the fairness key `remerge`, below the sweep's priority 3, so the weekly refreshes go first. (~~ECHO-111~~)
 
+**A save writes only what changed.** A changed entity's save syncs each detail table in place instead of deleting and inserting the entity's rows again. Each table is one statement keyed by its natural key: a `WITH` deletes the rows the merge no longer lists, and an `INSERT … ON CONFLICT` adds new rows and, with `DO UPDATE … WHERE … IS DISTINCT FROM`, changes a row only when one of its values differs. An unchanged row keeps its row version, so it writes no WAL, adds no index entries and leaves nothing for vacuum, and a changed value that touches no indexed column is a heap-only (HOT) update. Shared rows follow the same rule: the `company`, `source_material` and `anime_broadcast` updates skip unchanged rows, `source_material.updated_at` moves only with another column, and `company_xref` returns its company with `ON CONFLICT DO SELECT`. Graph edges are written as a difference too: the edges a work, a work pair or a character should have are computed, the stored edges no longer wanted are deleted and the missing ones inserted. `MERGE … WHEN NOT MATCHED BY SOURCE` is not used, since it reads the whole target table when the source covers one entity. Rows are read in the merge's order by their natural keys, never by a generated ID, so a row kept in place reads back where the merged record lists it. (~~ECHO-190~~)
+
 **The change hash.** `merged_record_hash` is computed over a canonical form of everything the save writes: the merged entity and its episode and character lists. Maps are encoded in key order (`prost` is configured to generate `BTreeMap` for map fields, since its default `HashMap` encodes in a different order on every run), and the merge returns every list sorted. The stored value carries its format version as a prefix (such as `"1:<hash>"`), like the Vector Service's embed hashes, so bumping the format is a planned re-save of every entity with no separate `hash_format` column. (~~ECHO-118~~)
 
 ~~**`updated_at`.** The save that changes a row sets `updated_at = now()` in the same statement. There is no trigger. (ECHO-98)~~
@@ -867,7 +855,7 @@ The canonical model in `anime.py` and `anime.proto` is the only vocabulary. Ever
 | List of values | A table `<entity>_<field in singular>`, its value column named the same | `genres` → `anime_genre.genre` |
 | List of objects | A table `<entity>_<field in singular>`, its columns named after the subfields | `streaming_sources` → `anime_streaming_source` |
 | Map | A table `<entity>_<field in singular>`, with key and value columns | `titles` → `anime_title(language, title)` |
-| List inside a stored object | A table `<parent table>_<field in singular>` | `ThemeSong.episodes` → `anime_opening_theme_episode` |
+| List inside a stored object | A table `<parent table>_<field in singular>`, or one column when PostgreSQL has a type for the whole list and it is never searched item by item | `ThemeSong.episodes` → `anime_theme_song.episodes`, an `int4multirange` (~~ECHO-190~~) |
 | Single nested object | Columns `<field>_<subfield>`; a subfield that already names its field keeps its own name; an object with many subfields gets a one-to-one table `<entity>_<field>` | `score.weighted` → `score_weighted`; `aired_dates.aired_from` → `aired_from`; `broadcast` → `anime_broadcast` |
 | Nested object of lists | One table `<entity>_<field in singular>`, with a type column whose values are the subfield names in singular | `images.covers` → `anime_image` with `image_type = 'cover'` |
 | Link between two entities | A table `<entity>_<entity>`; the model fields read from it are listed in [[#Where Each Model Field Is Stored]] | `anime_company` gives `Anime.companies` |
@@ -1187,26 +1175,25 @@ CREATE TABLE anime_theme (  -- (ECHO-100) (ECHO-133)
 
 CREATE INDEX anime_theme_theme_idx ON anime_theme(theme, anime_id);  -- (ECHO-133)
 
--- Anime.opening_themes and Anime.ending_themes, one table each (ECHO-101) (ECHO-133)
-CREATE TABLE anime_opening_theme (
-  id        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-  anime_id  uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
-  position  int NOT NULL,                      -- order within the work's openings
-  title     text NOT NULL,
-  artist    text,
-  CONSTRAINT anime_opening_theme_position_key UNIQUE (anime_id, position)
-);
+-- Which list of a work a song belongs to: Anime.opening_themes or Anime.ending_themes (~~ECHO-190~~)
+CREATE TABLE theme_song_kind (value text PRIMARY KEY);
+INSERT INTO theme_song_kind VALUES ('opening'), ('ending');
 
--- ThemeSong.episodes of an opening (ECHO-101) (ECHO-133)
-CREATE TABLE anime_opening_theme_episode (
-  opening_theme_id  bigint NOT NULL REFERENCES anime_opening_theme(id) ON DELETE CASCADE,
-  range_start       int NOT NULL CHECK (range_start >= 0),
-  range_end         int CHECK (range_end >= range_start),  -- NULL while the song is still in use
-  PRIMARY KEY (opening_theme_id, range_start)
+-- Anime.opening_themes and Anime.ending_themes, one row per song (~~ECHO-190~~). A song is its title
+-- and artist within its list, since the merge sorts each list by them and a list index would
+-- shift every later song when one is added. The merge joins one song's entries into one, and a
+-- save refuses a song listed twice. Its episode ranges are one int4multirange, which keeps them
+-- sorted and apart: 1–12 is stored as [1,13), and a song still in use as [25,). The merge joins
+-- ranges that touch, so the stored ranges read back as the merged record lists them.
+CREATE TABLE anime_theme_song (
+  anime_id   uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+  song_kind  text NOT NULL REFERENCES theme_song_kind(value),
+  title      text NOT NULL,
+  artist     text,
+  episodes   int4multirange NOT NULL DEFAULT '{}',
+  CONSTRAINT anime_theme_song_key UNIQUE NULLS NOT DISTINCT (anime_id, song_kind, title, artist),
+  CHECK (isempty(episodes) OR (NOT lower_inf(episodes) AND lower(episodes) >= 0))
 );
-
--- anime_ending_theme and anime_ending_theme_episode have the same columns, with
--- ending_theme_id in place of opening_theme_id (ECHO-101) (ECHO-133)
 
 -- One row per trailer video, shared by every work that lists it (ECHO-133)
 CREATE TABLE trailer (
@@ -1297,7 +1284,7 @@ CREATE TABLE anime_statistics (  -- (ECHO-101)
 -- year and again for a season of it, such as AniList's "highest rated" for 2011 and for
 -- Fall 2011, so a ranking is the context with its format, year and season. Any of those three
 -- can be absent, which a primary key cannot hold, so the key is a unique constraint with
--- NULLS NOT DISTINCT. A save refuses two rankings that share all four. (ECHO-189)
+-- NULLS NOT DISTINCT. A save refuses two rankings that share all four. (~~ECHO-189~~)
 CREATE TABLE anime_statistics_contextual_rank (
   anime_id     uuid NOT NULL,
   provider     text NOT NULL,
@@ -2616,7 +2603,7 @@ All reads share these rules:
 - Hard caps on the server: at most 5 hops, 50 results and 50 neighbours per hop.
 - A 2-second statement timeout, set with `SET LOCAL statement_timeout = '2s'` inside the read's own transaction, so it never stays on a pooled connection.
 - Reads use `graph_edge`, which holds both directions of every edge, and skip deleted or unmerged entities through the `*_visible` views.
-- Cycles are handled by PostgreSQL itself, never by a hand-written visited list. `k_hop` and `path` both use a recursive `UNION`, which discards rows that repeat an earlier result row, so each node is expanded once per depth ([PostgreSQL 18, Recursive Queries](https://www.postgresql.org/docs/18/queries-with.html#QUERIES-WITH-RECURSIVE)).
+- Cycles are handled by PostgreSQL itself, never by a hand-written visited list. `k_hop` and `path` both use a recursive `UNION`, which discards rows that repeat an earlier result row, so each node is expanded once per depth ([PostgreSQL 19, Recursive Queries](https://www.postgresql.org/docs/19/queries-with.html#QUERIES-WITH-RECURSIVE)).
 - `path` does not use the `CYCLE` clause. `CYCLE` stops a path from returning to a node, but the query still follows every path that repeats no node, and inside a large franchise that number grows too fast to finish.
 
 Named reads serve pages directly and are built on the same edges: a work's franchise with its watch order (story links ordered by air date), a work's cast with roles, a company's works by role, and a work's related works with how many providers state each relation.
@@ -2751,12 +2738,12 @@ Every field of the canonical models in `libs/common/src/common/models/anime.py` 
 - `country_of_origin` → `anime.country_of_origin`, a code in `country`.
 - `genres`, `tags`, `demographics`, `content_warnings` → `anime_genre`, `anime_tag`, `anime_demographic`, `anime_content_warning`, with the shared name tables.
 - `themes` → `anime_theme`, with each theme's description in `theme`.
-- `opening_themes` → `anime_opening_theme` and `anime_opening_theme_episode`. `ending_themes` → `anime_ending_theme` and `anime_ending_theme_episode`.
+- `opening_themes` and `ending_themes` → `anime_theme_song`, with `song_kind` `opening` or `ending`, and each song's ranges in `episodes`. (~~ECHO-190~~)
 - `trailers` → `anime_trailer`, with each video's title and thumbnail in `trailer`.
 - `external_sources` → `anime_external_source`, with each URL's platform and language in `external_source`.
 - `streaming_sources` → `anime_streaming_source` and `anime_streaming_source_subtitle_language`, with each URL's platform in `external_source`.
 - `images` → `anime_image` (types `cover`, `poster`, `banner`).
-- `statistics` → `anime_statistics`, one row per provider, and `anime_statistics_contextual_rank`, one row per ranking that provider gives. (ECHO-189)
+- `statistics` → `anime_statistics`, one row per provider, and `anime_statistics_contextual_rank`, one row per ranking that provider gives. (~~ECHO-189~~)
 - `companies` → `company`, `company_xref`, `anime_company`, one row per role.
 - `broadcast` → `anime_broadcast`. `hiatus` → `anime_hiatus`, a row per change.
 - `related_anime` → `anime_related_anime`, by the target's page; the target work is found by the join.
