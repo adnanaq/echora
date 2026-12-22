@@ -78,7 +78,7 @@ Temporal retries failed activities, and NATS delivers events at least once, so e
 Works, characters, companies and source material, and the typed links between them, form a knowledge graph in `graph_edge`. The service answers graph questions with fixed, parameterized recursive SQL, so callers never send SQL. The graph does not depend on any one caller: the backend reads it for pages, and the Agent Service will read it the same way.
 
 - **Fixed reads.** `neighbors` (one hop), `k_hop` (several hops), `path` (how two nodes connect) and `compare` (what two nodes share), for any node type.
-- **One edge vocabulary.** The `graph_edge_type` list: work relations, `FEATURES` and `APPEARS_IN` for characters, company roles, and `ADAPTED_FROM` for source material. Nothing is derived at query time.
+- **One edge vocabulary.** The `graph_edge_shape` list, which also says which node types each edge joins: work relations, `FEATURES` and `APPEARS_IN` for characters, company roles, and `ADAPTED_FROM` for source material. Nothing is derived at query time.
 - **Node filters.** Work type, year, status, and genre, tag or theme names narrow the results. Genres, tags and themes are filters, not nodes.
 - **Hard limits on the server.** At most 5 hops, 50 results and 50 neighbours per hop, a 2-second statement timeout set with `SET LOCAL` inside each read's own transaction, and PostgreSQL's own cycle handling, a recursive `UNION` or the `CYCLE` clause.
 - **Empty is a valid answer.** No path between two nodes is a result, not an error.

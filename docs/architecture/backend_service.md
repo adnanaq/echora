@@ -1429,7 +1429,7 @@ enum GraphEntityType {
   # PERSON added in M4 when P-ECHO-20 ships
 }
 
-# Exact parity with PostgreSQL `graph_edge_type` table (Database Schema.md L977-L982)
+# Exact parity with the edge types in PostgreSQL's `graph_edge_shape` table (Database Schema.md)
 enum GraphEdgeType {
   ADAPTATION ALTERNATIVE_VERSION ALTERNATIVE_SETTING CHARACTER CROSSOVER
   FULL_STORY OTHER PARENT_STORY PREQUEL SAME_FRANCHISE SAME_SETTING
