@@ -9,7 +9,7 @@ files(
 # service's tests save and read back.
 resources(
     name="merge_fixtures",
-    sources=["tests/fixtures/*.binpb"],
+    sources=["tests/fixtures/merged_one_piece.*"],
 )
 
 docker_image(

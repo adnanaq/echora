@@ -13,7 +13,7 @@ from enrichment.pipeline.episode_reference_merger import (
     _pick_episode_title,
 )
 from enrichment_proto.v1.enrichment_service_pb2 import MergeAnimeRequest
-from google.protobuf import wrappers_pb2
+from google.protobuf import text_format, wrappers_pb2
 from google.protobuf.any_pb2 import Any as AnyProto
 from pytest_regressions.file_regression import FileRegressionFixture
 from shared_proto.v1 import anime_pb2
@@ -472,10 +472,15 @@ def test_merge_anime_pages_real_mal_and_anisearch_one_piece_matches_recorded_mer
     for episode in response.episodes:
         episode.episode_id = ""
 
+    recording = Path("crates/postgres_service/tests/fixtures/merged_one_piece")
     file_regression.check(
         response.SerializeToString(deterministic=True),
         binary=True,
-        fullpath=Path("crates/postgres_service/tests/fixtures/merged_one_piece.binpb"),
+        fullpath=recording.with_suffix(".binpb"),
+    )
+    file_regression.check(
+        text_format.MessageToString(response),
+        fullpath=recording.with_suffix(".txtpb"),
     )
 
 

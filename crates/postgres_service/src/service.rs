@@ -3677,8 +3677,10 @@ mod tests {
     ///
     /// `test_merge_anime_pages_real_mal_and_anisearch_one_piece_matches_recorded_merge` in
     /// `tests/libs/enrichment/unit/pipeline/test_anime_merge.py` fails when the merge's output
-    /// changes. Record the file again with plain `pytest --force-regen` on that test, not
-    /// Pants, which writes into a copy of the tree.
+    /// changes. Record the file again with plain `pytest --regen-all` on that test, not
+    /// Pants, which writes into a copy of the tree. The test also writes
+    /// `merged_one_piece.txtpb`, the same message in protobuf text format, so a pull request
+    /// shows what changed in the recording.
     const RECORDED_ONE_PIECE_MERGE: &[u8] =
         include_bytes!("../tests/fixtures/merged_one_piece.binpb");
 
