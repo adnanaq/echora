@@ -42,7 +42,7 @@ Mapping a page to the canonical model happens in memory during each merge and is
 
 ## Entity Relationship Diagrams
 
-The schema is split into seven diagrams. Lookup tables (`anime_type`, `provider` and the others in [[#Lookup Tables]]) and the shared name tables (`genre`, `tag` and the others) are left out, since each is a single `value` or `name` column. Language and country codes are column types, not tables, so [[#Language and country codes]] lists the columns that hold them instead of a diagram (~~ECHO-191~~).
+The schema is split into seven diagrams. Lookup tables (`anime_type`, `provider` and the others in [[#Lookup Tables]]) and the word tables (`genre`, `tag` and the others, one row per word holding its key, label and rank) are left out. Language and country codes are column types, not tables, so [[#Language and country codes]] lists the columns that hold them instead of a diagram (~~ECHO-191~~).
 
 ### Provider pages and the entities built from them
 
@@ -189,19 +189,19 @@ erDiagram
   }
   anime_genre {
     uuid anime_id PK
-    text genre PK
+    text genre_key PK
   }
   anime_tag {
     uuid anime_id PK
-    text tag PK
+    text tag_key PK
   }
   anime_demographic {
     uuid anime_id PK
-    text demographic PK
+    text demographic_key PK
   }
   anime_content_warning {
     uuid anime_id PK
-    text content_warning PK
+    text content_warning_key PK
   }
   anime_theme {
     uuid anime_id PK
@@ -454,7 +454,7 @@ erDiagram
   }
   character_trait {
     uuid character_id PK
-    text trait PK
+    text trait_key PK
   }
   character_image {
     uuid character_id PK
@@ -796,7 +796,7 @@ Every table is in fifth normal form:
 | **No JSONB** | Every field of the canonical models has a column or a table, so every value is typed, constrained and queryable. |
 | **No denormalized copies of other entities** | A related work's title, type and year are read from its own row through the link. An unresolved link shows only the link until the target is stored. |
 | ~~**Lookup tables instead of CHECK constraints**~~ | ~~Enum-like columns use single-column lookup tables seeded from the enums in `anime.py`, so valid values are visible in SQL and new ones need no DDL change. (ECHO-93)~~ |
-| ~~**Shared name tables**~~ | ~~Genres, tags, demographics, content warnings and character traits are rows in `genre`, `tag`, `demographic`, `content_warning` and `trait`, linked per entity, so each name is stored once. (ECHO-93)~~ |
+| **One label per word** | Genres, tags, demographics, content warnings and character traits are rows in `genre`, `tag`, `demographic`, `content_warning` and `trait`, one per word: the key every spelling shares, the word's label and the rank of the spelling it came from. The Enrichment Service decides which spellings are one word (the key) and ranks each spelling (the most trusted provider first, a lowercase spelling after every capitalized one). A save adds a word the first time it appears and relabels it only with a lower-ranked spelling, so every entity shows one spelling and nothing recounts labels later. Entities link to the key (~~ECHO-191~~). |
 | **`episode_count` is the provider's total** | It is the number of episodes providers report for the work, which can be ahead of the episodes stored. It is not a count of `episode` rows. |
 | **`score_weighted`, `score_mean`, `score_median` are columns** | `ScoreCalculations` has exactly three values, each depending only on the work, so the work's row holds them as three typed columns. A table of three name and value rows would lose the typed columns and their checks, and gains nothing, since the number of values never varies. |
 | **Language and country codes are column types** | The model standardizes each code before it is saved, so each column only checks the code's shape through the `language_code` or `country_code` domain, and no table holds the codes. A save pays no extra upsert or lock for them. Reads need no join, since the code is the value shown; a display name in any language comes from the code when read (~~ECHO-191~~). |
@@ -818,7 +818,7 @@ The canonical model in `anime.py` and `anime.proto` is the only vocabulary. Ever
 | Model shape | Stored as | Example |
 |---|---|---|
 | Scalar field | A column with the same name | `Anime.year` → `anime.year` |
-| List of values | A table `<entity>_<field in singular>`, its value column named the same | `genres` → `anime_genre.genre` |
+| List of values | A table `<entity>_<field in singular>`, its value column named the same | `synonyms` → `anime_synonym.synonym` |
 | List of objects | A table `<entity>_<field in singular>`, its columns named after the subfields | `streaming_sources` → `anime_streaming_source` |
 | Map | A table `<entity>_<field in singular>`, with key and value columns | `titles` → `anime_title(language, title)` |
 | List inside a stored object | A table `<parent table>_<field in singular>`, or one column when PostgreSQL has a type for the whole list and it is never searched item by item | `ThemeSong.episodes` → `anime_theme_song.episodes`, an `int4multirange` (~~ECHO-190~~) |
@@ -953,12 +953,39 @@ INSERT INTO graph_edge_shape VALUES
   ('UNKNOWN', 'anime', 'company'), ('UNKNOWN', 'company', 'anime'),
   ('ADAPTED_FROM', 'anime', 'source_material'), ('WAS_ADAPTED_TO', 'source_material', 'anime');
 
--- Shared names, one row per distinct name
-CREATE TABLE genre (name text PRIMARY KEY);
-CREATE TABLE tag (name text PRIMARY KEY);
-CREATE TABLE demographic (name text PRIMARY KEY);
-CREATE TABLE content_warning (name text PRIMARY KEY);
-CREATE TABLE trait (name text PRIMARY KEY);
+-- Genres, tags, demographics, content warnings and traits: one row per word, keyed by
+-- the key every spelling shares, with the word's label and the rank it came from. A
+-- save adds a word the first time it appears and relabels it only with a lower-ranked
+-- spelling. (ECHO-191)
+CREATE TABLE genre (
+  key            text PRIMARY KEY CHECK (key <> ''),
+  name           text NOT NULL CHECK (name <> ''),
+  provider_rank  smallint NOT NULL CHECK (provider_rank > 0)
+);
+
+CREATE TABLE tag (
+  key            text PRIMARY KEY CHECK (key <> ''),
+  name           text NOT NULL CHECK (name <> ''),
+  provider_rank  smallint NOT NULL CHECK (provider_rank > 0)
+);
+
+CREATE TABLE demographic (
+  key            text PRIMARY KEY CHECK (key <> ''),
+  name           text NOT NULL CHECK (name <> ''),
+  provider_rank  smallint NOT NULL CHECK (provider_rank > 0)
+);
+
+CREATE TABLE content_warning (
+  key            text PRIMARY KEY CHECK (key <> ''),
+  name           text NOT NULL CHECK (name <> ''),
+  provider_rank  smallint NOT NULL CHECK (provider_rank > 0)
+);
+
+CREATE TABLE trait (
+  key            text PRIMARY KEY CHECK (key <> ''),
+  name           text NOT NULL CHECK (name <> ''),
+  provider_rank  smallint NOT NULL CHECK (provider_rank > 0)
+);
 
 -- The feel terms of atmosphere and mood. Unlike the names above, a row is never added by a save.
 -- Terms come from an approved proposed_atmosphere or proposed_mood item, or from the exported list. (ECHO-159)
@@ -1066,14 +1093,14 @@ CREATE TABLE anime_synonym (  -- (ECHO-100)
   PRIMARY KEY (anime_id, synonym)
 );
 
-CREATE TABLE anime_genre (  -- (ECHO-100)
-  anime_id  uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
-  genre     text NOT NULL REFERENCES genre(name),
-  PRIMARY KEY (anime_id, genre)
+CREATE TABLE anime_genre (  -- (ECHO-100) (ECHO-191)
+  anime_id   uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+  genre_key  text NOT NULL REFERENCES genre(key),
+  PRIMARY KEY (anime_id, genre_key)
 );
 
 -- Works by genre
-CREATE INDEX anime_genre_genre_idx ON anime_genre(genre, anime_id);  -- (ECHO-100)
+CREATE INDEX anime_genre_genre_key_idx ON anime_genre(genre_key, anime_id);  -- (ECHO-191)
 
 -- Anime.atmosphere and Anime.mood, feel terms (ECHO-159)
 CREATE TABLE anime_atmosphere (
@@ -1117,32 +1144,32 @@ CREATE TABLE feel_proposed_term_review (
 CREATE INDEX feel_proposed_term_review_approval_idx
   ON feel_proposed_term_review(approval_request_id);  -- (ECHO-159)
 
-CREATE TABLE anime_tag (  -- (ECHO-100)
+CREATE TABLE anime_tag (  -- (ECHO-100) (ECHO-191)
   anime_id  uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
-  tag       text NOT NULL REFERENCES tag(name),
-  PRIMARY KEY (anime_id, tag)
+  tag_key   text NOT NULL REFERENCES tag(key),
+  PRIMARY KEY (anime_id, tag_key)
 );
 
 -- Works by tag
-CREATE INDEX anime_tag_tag_idx ON anime_tag(tag, anime_id);  -- (ECHO-100)
+CREATE INDEX anime_tag_tag_key_idx ON anime_tag(tag_key, anime_id);  -- (ECHO-191)
 
-CREATE TABLE anime_demographic (  -- (ECHO-100)
-  anime_id     uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
-  demographic  text NOT NULL REFERENCES demographic(name),
-  PRIMARY KEY (anime_id, demographic)
+CREATE TABLE anime_demographic (  -- (ECHO-100) (ECHO-191)
+  anime_id         uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+  demographic_key  text NOT NULL REFERENCES demographic(key),
+  PRIMARY KEY (anime_id, demographic_key)
 );
 
 -- Works by demographic
-CREATE INDEX anime_demographic_demographic_idx ON anime_demographic(demographic, anime_id);  -- (ECHO-100)
+CREATE INDEX anime_demographic_demographic_key_idx ON anime_demographic(demographic_key, anime_id);  -- (ECHO-191)
 
-CREATE TABLE anime_content_warning (  -- (ECHO-100)
-  anime_id         uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
-  content_warning  text NOT NULL REFERENCES content_warning(name),
-  PRIMARY KEY (anime_id, content_warning)
+CREATE TABLE anime_content_warning (  -- (ECHO-100) (ECHO-191)
+  anime_id             uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+  content_warning_key  text NOT NULL REFERENCES content_warning(key),
+  PRIMARY KEY (anime_id, content_warning_key)
 );
 
 -- Works by content warning
-CREATE INDEX anime_content_warning_content_warning_idx ON anime_content_warning(content_warning, anime_id);  -- (ECHO-100)
+CREATE INDEX anime_content_warning_content_warning_key_idx ON anime_content_warning(content_warning_key, anime_id);  -- (ECHO-191)
 
 -- One row per theme, shared by every work that has it, like genre (ECHO-133)
 CREATE TABLE theme (
@@ -1502,14 +1529,14 @@ CREATE TABLE character_nickname (
   PRIMARY KEY (character_id, nickname)
 );
 
-CREATE TABLE character_trait (
+CREATE TABLE character_trait (  -- (ECHO-191)
   character_id  uuid NOT NULL REFERENCES character(id) ON DELETE CASCADE,
-  trait         text NOT NULL REFERENCES trait(name),
-  PRIMARY KEY (character_id, trait)
+  trait_key     text NOT NULL REFERENCES trait(key),
+  PRIMARY KEY (character_id, trait_key)
 );
 
 -- Characters by trait
-CREATE INDEX character_trait_trait_idx ON character_trait(trait, character_id);
+CREATE INDEX character_trait_trait_key_idx ON character_trait(trait_key, character_id);
 
 CREATE TABLE character_image (
   character_id  uuid NOT NULL REFERENCES character(id) ON DELETE CASCADE,
@@ -2260,7 +2287,7 @@ GROUP BY coalesce(pair_edge.edge_type, r.relation_type), t.id, t.title, t.type, 
 -- Works by genre
 SELECT a.* FROM anime a
 JOIN anime_genre g ON g.anime_id = a.id
-WHERE g.genre = $1 AND a.deleted_at IS NULL;
+WHERE g.genre_key = $1 AND a.deleted_at IS NULL;
 ```
 
 ---
@@ -2579,7 +2606,7 @@ Graph reads are `PostgresService` methods. Their messages are defined when the k
 | `path` | `FindPath` | How two nodes connect, shortest first |
 | `compare` | `CompareEntities` | What two nodes of the same type share and where they differ |
 
-Each read takes a start node with its type, the edge types to follow (the walk defaults when none are given), and **node filters** applied to the works it returns: work type, year range, status, and genre, tag or theme names, matched through `anime_genre`, `anime_tag` and `anime_theme`. A filter narrows the results; it does not block the walk from passing through a work.
+Each read takes a start node with its type, the edge types to follow (the walk defaults when none are given), and **node filters** applied to the works it returns: work type, year range, status, and genre or tag keys or theme names, matched through `anime_genre`, `anime_tag` and `anime_theme`. A filter narrows the results; it does not block the walk from passing through a work.
 
 All reads share these rules:
 
@@ -2720,7 +2747,7 @@ Every field of the canonical models in `libs/common/src/common/models/anime.py` 
 - `aired_dates` → `aired_from`, `aired_to`.
 - `titles` → `anime_title`, keyed by a `language_code`. `synonyms` → `anime_synonym`.
 - `country_of_origin` → `anime.country_of_origin`, a `country_code`.
-- `genres`, `tags`, `demographics`, `content_warnings` → `anime_genre`, `anime_tag`, `anime_demographic`, `anime_content_warning`, with the shared name tables.
+- `genres`, `tags`, `demographics`, `content_warnings` → `anime_genre`, `anime_tag`, `anime_demographic`, `anime_content_warning`, each holding the key, with the word's label and rank in `genre`, `tag`, `demographic` and `content_warning`.
 - `themes` → `anime_theme`, with each theme's description in `theme`.
 - `opening_themes` and `ending_themes` → `anime_theme_song`, with `song_kind` `opening` or `ending`, and each song's ranges in `episodes`. (~~ECHO-190~~)
 - `trailers` → `anime_trailer`, with each video's title and thumbnail in `trailer`.
@@ -2752,7 +2779,7 @@ Every field of the canonical models in `libs/common/src/common/models/anime.py` 
 - `roles`, `anime_ids` → *read* from `character_animeography`, joined to `anime_source`.
 - `animeography` → `character_animeography`, each work held by its page.
 - `mangaography` → `character_mangaography`, each manga or novel held by its provider identifier.
-- `traits` → `character_trait`. `name_variations` → `character_name_variation`. `nicknames` → `character_nickname`. `images` → `character_image`.
+- `traits` → `character_trait`, holding the key, with the label and rank in `trait`. `name_variations` → `character_name_variation`. `nicknames` → `character_nickname`. `images` → `character_image`.
 - `attributes` → `character_attribute`. `spoiler_attributes` → `character_spoiler_attribute`, structured spoiler facts only. `spoilers` → `character.spoilers`, from a correction or `character_field_ai_value` only; see [[agent_service#Spoilers|Agent Service]]. (ECHO-159)
 - `voice_actors` → people tables, planned last.
 
@@ -2761,6 +2788,7 @@ Every field of the canonical models in `libs/common/src/common/models/anime.py` 
 - ~~**`Broadcast`**: typed fields. `day` becomes an ISO weekday, `time` merges into `jp_time` as a time, `timezone` becomes an IANA zone, and `sub_time` and `dub_time` become times. (ECHO-88)~~
 - ~~**`AnimeHiatus`**: `hiatus_from` and `hiatus_until` become dates. (ECHO-88)~~
 - ~~**Language and country codes**: every language field (`Anime.titles` and `Episode.titles` keys, `ExternalLink.language`, `StreamingEntry.subtitle_languages`, `VoiceActor.language`) holds a BCP 47 code, and `country_of_origin` an ISO 3166-1 alpha-2 code. The shared types `LanguageCode` and `CountryCode` in `libs/common` check and standardize the value with `langcodes`: a provider's `"Japanese"`, `ja_jp` or `jpn` becomes `ja`, and a word no code matches becomes `und` with a warning, as unmapped enum words fall back to `UNKNOWN`. (ECHO-133)~~
+- **Genres, tags, demographics, content warnings and traits**: each is a `DefinedTerm` (`name`, `key`, `provider_rank`). A provider's record holds only the name; the merge adds the key every spelling of the word shares (`word_key`: case and punctuation folded, each part singular with `inflect`, spaces ignored, plus a short hand-checked list for abbreviations and romanizations) and the rank of the spelling it kept. A content warning never joins another word only by ignoring spaces (`Watersports` and `Water Sports`). Reads give the word's one label as the name. Qdrant indexes `genres[].key` and the others, and embeds the names (~~ECHO-191~~).
 - **Codes in canonical form**: `LanguageCode` gives a canonical tag, so an extended form such as `zh-nan` becomes `nan` (RFC 5646 section 4.5), and `CountryCode` keeps only codes the IANA subtag registry assigns, so `ZZ` is refused and `UK` becomes `GB`. A provider that labels languages with country flags converts them in its own model through `standardize_flag_language`, which takes a country's main language from CLDR: aniSearch's `tw` becomes `zh-Hant` and Anime-Planet's `br` becomes `pt`. A Latin-letter title for a country (Kitsu's `en_cn`) becomes the romanized language, `zh-Latn`, as AniDB's `x-zht` does (~~ECHO-191~~).
 - ~~**IDs**: `generate_entity_id` uses `uuid.uuid7()`. (ECHO-88)~~
 - **IDs**: a merge must receive the existing ID and keep it; `merge_provider_records` currently derives `merged["id"]` from `merged_anime_id(merged["sources"])`.
