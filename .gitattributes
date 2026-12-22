@@ -1,0 +1,7 @@
+uv.lock linguist-generated=true
+Cargo.lock linguist-generated=true
+3rdparty/python/default.lock linguist-generated=true
+3rdparty/python/constraints.txt linguist-generated=true
+.sqlx/** linguist-generated=true
+libs/common/src/*_proto/v1/*_pb2*.py* linguist-generated=true
+crates/postgres_service/tests/fixtures/merged_one_piece.* linguist-generated=true
