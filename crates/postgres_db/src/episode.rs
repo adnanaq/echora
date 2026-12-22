@@ -1100,8 +1100,9 @@ pub async fn delete_episode(
 
 /// Soft-deletes locked episodes of `anime_id` and writes `episode.deleted` for each.
 ///
-/// Every episode gets `deleted_at` and a new version, loses its page links, so another
-/// episode can claim its pages, and loses its graph edges. The row stays with its
+/// Every episode gets `deleted_at` and a new version and loses its page links, so another
+/// episode can claim its pages. Episodes are not graph nodes, so no edge names one. The row
+/// stays with its
 /// corrections, list entries and AI values, so the episode comes back with them when its
 /// work's merge lists its number again. The result holds each deleted
 /// episode's ID and new version, in ID order. The caller locks `episode_ids` first.
@@ -1142,12 +1143,6 @@ pub(crate) async fn soft_delete_episodes(
 
     sqlx::query!(
         "DELETE FROM episode_source WHERE episode_id = ANY($1)",
-        episode_ids,
-    )
-    .execute(&mut **tx)
-    .await?;
-    sqlx::query!(
-        "DELETE FROM graph_edge WHERE from_id = ANY($1) OR to_id = ANY($1)",
         episode_ids,
     )
     .execute(&mut **tx)
