@@ -348,9 +348,13 @@ pub fn build_opening_themes() -> Vec<AnimeThemeSongInput> {
     ]
 }
 
-/// Builds songs, a trailer, a link, two streaming sources, statistics with three rankings, a
-/// broadcast slot and a hiatus, with the songs, streaming sources and rankings out of the merge's
+/// Builds songs, three trailers, three links, two streaming sources, statistics with three
+/// rankings, a broadcast slot and a hiatus, with every list but the endings out of the merge's
 /// order.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one value in every schedule and statistics table, listed in full"
+)]
 pub fn build_full_schedule_and_stats() -> AnimeScheduleAndStatsInput {
     AnimeScheduleAndStatsInput {
         opening_themes: build_opening_themes(),
@@ -362,17 +366,43 @@ pub fn build_full_schedule_and_stats() -> AnimeScheduleAndStatsInput {
                 range_end: None,
             }],
         }],
-        trailers: vec![AnimeTrailerInput {
-            source: "https://youtube.com/watch?v=1".to_owned(),
-            title: Some("PV".to_owned()),
-            thumbnail_source: None,
-        }],
-        external_sources: vec![AnimeExternalSourceInput {
-            source: "https://cowboy-bebop.net".to_owned(),
-            platform: "Official".to_owned(),
-            label: Some("Official Site".to_owned()),
-            language: Some("ja".to_owned()),
-        }],
+        trailers: vec![
+            AnimeTrailerInput {
+                source: "https://youtube.com/watch?v=1".to_owned(),
+                title: Some("PV".to_owned()),
+                thumbnail_source: None,
+            },
+            AnimeTrailerInput {
+                source: "https://youtube.com/watch?v=b2".to_owned(),
+                title: None,
+                thumbnail_source: None,
+            },
+            AnimeTrailerInput {
+                source: "https://youtube.com/watch?v=Z9".to_owned(),
+                title: None,
+                thumbnail_source: None,
+            },
+        ],
+        external_sources: vec![
+            AnimeExternalSourceInput {
+                source: "https://cowboy-bebop.net".to_owned(),
+                platform: "Official".to_owned(),
+                label: Some("Official Site".to_owned()),
+                language: Some("ja".to_owned()),
+            },
+            AnimeExternalSourceInput {
+                source: "https://web.archive.org/cowboy-bebop.net".to_owned(),
+                platform: "archive".to_owned(),
+                label: None,
+                language: None,
+            },
+            AnimeExternalSourceInput {
+                source: "https://animenewsnetwork.com/cowboy-bebop".to_owned(),
+                platform: "ANN".to_owned(),
+                label: None,
+                language: Some("en".to_owned()),
+            },
+        ],
         streaming_sources: vec![
             AnimeStreamingSourceInput {
                 platform: "Netflix".to_owned(),

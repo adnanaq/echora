@@ -121,11 +121,15 @@ async fn read_visible_anime_returns_every_saved_field(pool: PgPool) {
     merge_ordered_openings.reverse();
     assert_eq!(visible_anime.opening_themes, merge_ordered_openings);
     assert_eq!(visible_anime.ending_themes, saved_schedule.ending_themes);
-    assert_eq!(visible_anime.trailers, saved_schedule.trailers);
-    assert_eq!(
-        visible_anime.external_sources,
-        saved_schedule.external_sources
-    );
+    let merge_ordered_trailers = vec![
+        saved_schedule.trailers[0].clone(),
+        saved_schedule.trailers[2].clone(),
+        saved_schedule.trailers[1].clone(),
+    ];
+    assert_eq!(visible_anime.trailers, merge_ordered_trailers);
+    let mut merge_ordered_links = saved_schedule.external_sources.clone();
+    merge_ordered_links.rotate_right(1);
+    assert_eq!(visible_anime.external_sources, merge_ordered_links);
     assert_eq!(visible_anime.streaming_sources, merge_ordered_streaming);
     let mut merge_ordered_statistics = saved_schedule.statistics.clone();
     let saved_ranks = &saved_schedule.statistics[0].contextual_ranks;
