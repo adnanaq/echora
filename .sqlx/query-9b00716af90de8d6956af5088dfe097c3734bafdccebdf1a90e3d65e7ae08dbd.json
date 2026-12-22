@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT song_kind, title, artist,\n                  ARRAY(SELECT unnest(episodes)) AS \"episode_ranges!: Vec<PgRange<i32>>\"\n           FROM anime_theme_song\n           WHERE anime_id = $1\n           ORDER BY song_kind, title COLLATE \"C\", artist COLLATE \"C\" NULLS FIRST",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "song_kind",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "title",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "artist",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "episode_ranges!: Vec<PgRange<i32>>",
+        "type_info": "Int4RangeArray"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      null
+    ]
+  },
+  "hash": "9b00716af90de8d6956af5088dfe097c3734bafdccebdf1a90e3d65e7ae08dbd"
+}

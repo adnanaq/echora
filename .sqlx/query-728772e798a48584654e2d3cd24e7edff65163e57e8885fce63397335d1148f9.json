@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH listed AS (\n             SELECT * FROM UNNEST($2::text[], $3::text[], $4::bool[], $5::bool[], $6::bool[])\n               AS entry(source, region, is_free, is_premium_required, has_dub)\n         ),\n         removed AS (\n             DELETE FROM anime_streaming_source stored\n             WHERE stored.anime_id = $1\n               AND NOT EXISTS (\n                   SELECT 1 FROM listed\n                   WHERE listed.source = stored.source\n                     AND listed.region IS NOT DISTINCT FROM stored.region\n               )\n         )\n         INSERT INTO anime_streaming_source AS stored (\n             anime_id, source, region, is_free, is_premium_required, has_dub\n         )\n         SELECT $1, source, region, is_free, is_premium_required, has_dub FROM listed\n         ON CONFLICT (anime_id, source, region) DO UPDATE\n           SET is_free = excluded.is_free,\n               is_premium_required = excluded.is_premium_required,\n               has_dub = excluded.has_dub\n           WHERE (stored.is_free, stored.is_premium_required, stored.has_dub)\n                 IS DISTINCT FROM (excluded.is_free, excluded.is_premium_required, excluded.has_dub)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray",
+        "TextArray",
+        "BoolArray",
+        "BoolArray",
+        "BoolArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "728772e798a48584654e2d3cd24e7edff65163e57e8885fce63397335d1148f9"
+}

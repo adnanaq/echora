@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH listed AS (\n             SELECT * FROM UNNEST($2::text[], $3::text[], $4::int4[], $5::bool[], $6::text[],\n                                  $7::text[], $8::int2[])\n               AS entry(provider, context, rank, is_all_time, format, season, year)\n         ),\n         removed AS (\n             DELETE FROM anime_statistics_contextual_rank stored\n             WHERE stored.anime_id = $1\n               AND NOT EXISTS (\n                   SELECT 1 FROM listed\n                   WHERE listed.provider = stored.provider\n                     AND listed.context = stored.context\n                     AND listed.format IS NOT DISTINCT FROM stored.format\n                     AND listed.year IS NOT DISTINCT FROM stored.year\n                     AND listed.season IS NOT DISTINCT FROM stored.season\n               )\n         )\n         INSERT INTO anime_statistics_contextual_rank AS stored (\n             anime_id, provider, context, rank, is_all_time, format, season, year\n         )\n         SELECT $1, provider, context, rank, is_all_time, format, season, year FROM listed\n         ON CONFLICT (anime_id, provider, context, format, year, season) DO UPDATE\n           SET rank = excluded.rank, is_all_time = excluded.is_all_time\n           WHERE (stored.rank, stored.is_all_time)\n                 IS DISTINCT FROM (excluded.rank, excluded.is_all_time)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray",
+        "TextArray",
+        "Int4Array",
+        "BoolArray",
+        "TextArray",
+        "TextArray",
+        "Int2Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ade0b73b92779cc5227df95d3aecbab68beaade2f17ddd23ce43910fb5d7ce04"
+}

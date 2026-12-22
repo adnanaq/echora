@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH removed AS (\n             DELETE FROM character_spoiler_attribute\n             WHERE character_id = $1 AND spoiler_name <> ALL($2::text[])\n         )\n         INSERT INTO character_spoiler_attribute AS stored (character_id, spoiler_name, spoiler_value)\n         SELECT $1, spoiler_name, spoiler_value\n         FROM UNNEST($2::text[], $3::text[]) AS entry(spoiler_name, spoiler_value)\n         ON CONFLICT (character_id, spoiler_name) DO UPDATE\n           SET spoiler_value = excluded.spoiler_value\n           WHERE stored.spoiler_value IS DISTINCT FROM excluded.spoiler_value",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f665a9be81814e5665f9856c30ca70810a5e9b3cb542d83d4ebf165e32445cdd"
+}

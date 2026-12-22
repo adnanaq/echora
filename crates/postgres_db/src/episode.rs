@@ -562,10 +562,10 @@ pub async fn save_episode(
     let is_first_merge = existing.merged_at.is_none();
 
     update_episode_row(&mut tx, input, next_version, now).await?;
-    replace_episode_titles(&mut tx, input.episode_id, &input.titles).await?;
-    replace_episode_images(&mut tx, input.episode_id, &input.images).await?;
-    replace_episode_streaming(&mut tx, input.episode_id, &input.streaming).await?;
-    replace_episode_characters(&mut tx, input.episode_id, &input.characters).await?;
+    sync_episode_titles(&mut tx, input.episode_id, &input.titles).await?;
+    sync_episode_images(&mut tx, input.episode_id, &input.images).await?;
+    sync_episode_streaming(&mut tx, input.episode_id, &input.streaming).await?;
+    sync_episode_characters(&mut tx, input.episode_id, &input.characters).await?;
 
     let catalogue_change = if is_first_merge {
         CatalogueChange::Created
@@ -750,83 +750,67 @@ async fn update_episode_row(
     Ok(())
 }
 
-/// Replaces an episode's localized titles.
+/// Syncs an episode's localized titles in place.
+///
+/// One statement deletes the languages the merge no longer lists, inserts new ones and updates a
+/// title only when it differs.
 ///
 /// # Errors
 ///
-/// Returns a database error when a query fails.
-async fn replace_episode_titles(
+/// Returns a database error when the statement fails.
+async fn sync_episode_titles(
     tx: &mut Transaction<'_, Postgres>,
     episode_id: Uuid,
     titles: &[EpisodeTitleInput],
 ) -> Result<(), Error> {
-    sqlx::query!(
-        "DELETE FROM episode_title WHERE episode_id = $1",
-        episode_id
-    )
-    .execute(&mut **tx)
-    .await?;
-
-    let deduplicated_titles: BTreeMap<&str, &str> = titles
+    let titles_by_language: BTreeMap<&str, &str> = titles
         .iter()
         .map(|entry| (entry.language.as_str(), entry.title.as_str()))
         .collect();
-    if deduplicated_titles.is_empty() {
-        return Ok(());
-    }
-
-    let languages: Vec<String> = deduplicated_titles
-        .keys()
-        .copied()
-        .map(str::to_owned)
-        .collect();
-    let title_values: Vec<String> = deduplicated_titles
-        .values()
-        .copied()
-        .map(str::to_owned)
-        .collect();
+    let languages: Vec<&str> = titles_by_language.keys().copied().collect();
+    let title_values: Vec<&str> = titles_by_language.values().copied().collect();
     sqlx::query!(
-        "INSERT INTO episode_title (episode_id, language, title)
-         SELECT $1, language, title
-         FROM UNNEST($2::text[], $3::text[]) AS entry(language, title)",
+        "WITH removed AS (
+             DELETE FROM episode_title WHERE episode_id = $1 AND language <> ALL($2::text[])
+         )
+         INSERT INTO episode_title AS stored (episode_id, language, title)
+         SELECT $1, language, title FROM UNNEST($2::text[], $3::text[]) AS entry(language, title)
+         ON CONFLICT (episode_id, language) DO UPDATE SET title = excluded.title
+           WHERE stored.title IS DISTINCT FROM excluded.title",
         episode_id,
-        &languages,
-        &title_values
+        &languages as &[&str],
+        &title_values as &[&str],
     )
     .execute(&mut **tx)
     .await?;
     Ok(())
 }
 
-/// Replaces an episode's images.
+/// Syncs an episode's images in place.
 ///
 /// # Errors
 ///
-/// Returns a database error when a query fails.
-async fn replace_episode_images(
+/// Returns a database error when the statement fails.
+async fn sync_episode_images(
     tx: &mut Transaction<'_, Postgres>,
     episode_id: Uuid,
     images: &[String],
 ) -> Result<(), Error> {
+    let urls: Vec<&str> = images
+        .iter()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
     sqlx::query!(
-        "DELETE FROM episode_image WHERE episode_id = $1",
-        episode_id
-    )
-    .execute(&mut **tx)
-    .await?;
-
-    let deduplicated_images: BTreeSet<&str> = images.iter().map(String::as_str).collect();
-    if deduplicated_images.is_empty() {
-        return Ok(());
-    }
-
-    let urls: Vec<String> = deduplicated_images.into_iter().map(str::to_owned).collect();
-    sqlx::query!(
-        "INSERT INTO episode_image (episode_id, source)
-         SELECT $1, source
-         FROM UNNEST($2::text[]) AS entry(source)",
+        "WITH removed AS (
+             DELETE FROM episode_image WHERE episode_id = $1 AND source <> ALL($2::text[])
+         )
+         INSERT INTO episode_image (episode_id, source)
+         SELECT $1, source FROM UNNEST($2::text[]) AS entry(source)
+         ON CONFLICT DO NOTHING",
         episode_id,
-        &urls
+        &urls as &[&str],
     )
     .execute(&mut **tx)
     .await?;
@@ -859,62 +843,51 @@ async fn upsert_episode_shared_rows(
     crate::anime_schedule_and_stats::upsert_external_sources(tx, url_details).await
 }
 
-/// Replaces an episode's streaming links; the save has already stored each URL's platform.
+/// Syncs an episode's streaming links in place; the save has already stored each URL's platform.
 ///
 /// # Errors
 ///
-/// Returns a database error when a query fails.
-async fn replace_episode_streaming(
+/// Returns a database error when the statement fails.
+async fn sync_episode_streaming(
     tx: &mut Transaction<'_, Postgres>,
     episode_id: Uuid,
     streaming: &[EpisodeStreamingInput],
 ) -> Result<(), Error> {
-    let sources: Vec<String> = streaming
+    let sources: Vec<&str> = streaming
         .iter()
         .map(|entry| entry.source.as_str())
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .map(str::to_owned)
         .collect();
-
     sqlx::query!(
-        "DELETE FROM episode_streaming WHERE episode_id = $1",
-        episode_id
-    )
-    .execute(&mut **tx)
-    .await?;
-    if sources.is_empty() {
-        return Ok(());
-    }
-    sqlx::query!(
-        "INSERT INTO episode_streaming (episode_id, source)
-         SELECT $1, source FROM UNNEST($2::text[]) AS entry(source)",
+        "WITH removed AS (
+             DELETE FROM episode_streaming WHERE episode_id = $1 AND source <> ALL($2::text[])
+         )
+         INSERT INTO episode_streaming (episode_id, source)
+         SELECT $1, source FROM UNNEST($2::text[]) AS entry(source)
+         ON CONFLICT DO NOTHING",
         episode_id,
-        &sources
+        &sources as &[&str],
     )
     .execute(&mut **tx)
     .await?;
     Ok(())
 }
 
-/// Replaces the characters that appear in an episode.
+/// Syncs the characters that appear in an episode in place.
+///
+/// An appearance is keyed by the character's page, so one statement deletes the pages the merge
+/// no longer lists, inserts new ones and updates a role only when it differs.
 ///
 /// # Errors
 ///
-/// Returns a database error when a query fails.
-async fn replace_episode_characters(
+/// Returns a database error when the statement fails.
+async fn sync_episode_characters(
     tx: &mut Transaction<'_, Postgres>,
     episode_id: Uuid,
     characters: &[EpisodeCharacterInput],
 ) -> Result<(), Error> {
-    sqlx::query!(
-        "DELETE FROM episode_character WHERE episode_id = $1",
-        episode_id
-    )
-    .execute(&mut **tx)
-    .await?;
-
-    let deduplicated_characters: BTreeMap<(&str, &str), &str> = characters
+    let roles_by_page: BTreeMap<(&str, &str), &str> = characters
         .iter()
         .map(|entry| {
             let character_page_key = &entry.character_page_source.page_key;
@@ -927,33 +900,36 @@ async fn replace_episode_characters(
             )
         })
         .collect();
-    if deduplicated_characters.is_empty() {
-        return Ok(());
-    }
-
-    let providers: Vec<String> = deduplicated_characters
+    let providers: Vec<&str> = roles_by_page
         .keys()
-        .map(|(provider, _)| (*provider).to_owned())
+        .map(|(provider, _)| *provider)
         .collect();
-    let addresses: Vec<String> = deduplicated_characters
-        .keys()
-        .map(|(_, address)| (*address).to_owned())
-        .collect();
-    let roles: Vec<String> = deduplicated_characters
-        .values()
-        .copied()
-        .map(str::to_owned)
-        .collect();
+    let addresses: Vec<&str> = roles_by_page.keys().map(|(_, address)| *address).collect();
+    let roles: Vec<&str> = roles_by_page.values().copied().collect();
     sqlx::query!(
-        "INSERT INTO episode_character (
+        "WITH listed AS (
+             SELECT * FROM UNNEST($2::text[], $3::text[], $4::text[]) AS entry(provider, address, role)
+         ),
+         removed AS (
+             DELETE FROM episode_character stored
+             WHERE stored.episode_id = $1
+               AND NOT EXISTS (
+                   SELECT 1 FROM listed
+                   WHERE listed.provider = stored.character_page_provider
+                     AND listed.address = stored.character_page_address
+               )
+         )
+         INSERT INTO episode_character AS stored (
              episode_id, character_page_provider, character_page_address, role
          )
-         SELECT $1, provider, address, role
-         FROM UNNEST($2::text[], $3::text[], $4::text[]) AS entry(provider, address, role)",
+         SELECT $1, provider, address, role FROM listed
+         ON CONFLICT (episode_id, character_page_provider, character_page_address) DO UPDATE
+           SET role = excluded.role
+           WHERE stored.role IS DISTINCT FROM excluded.role",
         episode_id,
-        &providers,
-        &addresses,
-        &roles
+        &providers as &[&str],
+        &addresses as &[&str],
+        &roles as &[&str],
     )
     .execute(&mut **tx)
     .await?;

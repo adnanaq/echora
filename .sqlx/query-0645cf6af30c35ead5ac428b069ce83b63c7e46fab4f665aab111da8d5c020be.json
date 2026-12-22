@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE source_material\n             SET title = $2,\n                 title_english = $3,\n                 title_japanese = $4,\n                 type = $5,\n                 status = $6,\n                 score = ROUND($7::float8::numeric, 2),\n                 chapters = $8,\n                 volumes = $9,\n                 updated_at = now()\n             WHERE id = $1\n               AND (title, title_english, title_japanese, type, status, score, chapters, volumes)\n                   IS DISTINCT FROM ($2, $3, $4, $5, $6, ROUND($7::float8::numeric, 2), $8, $9)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Text",
+        "Float8",
+        "Int4",
+        "Int4"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0645cf6af30c35ead5ac428b069ce83b63c7e46fab4f665aab111da8d5c020be"
+}

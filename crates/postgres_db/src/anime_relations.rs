@@ -11,8 +11,7 @@ use uuid::Uuid;
 use crate::anime_relation_type::invert_anime_relation_type;
 use crate::error::Error;
 use crate::graph_projection::{
-    recompute_anime_pair_graph_edges, replace_company_graph_edges,
-    replace_source_material_graph_edges,
+    recompute_anime_pair_graph_edges, sync_company_graph_edges, sync_source_material_graph_edges,
 };
 use crate::provider_page::PageSource;
 
@@ -522,26 +521,26 @@ pub(crate) async fn link_anime_source_page_in_tx(
     Ok(relating_count)
 }
 
-/// Replaces a work's relations, source material and companies, with their graph edges.
+/// Syncs a work's relations, source material and companies in place, with their graph edges.
 ///
 /// # Errors
 ///
 /// Returns an invalid-argument error for an unknown relation type, or a database error
 /// when a query fails.
-pub(crate) async fn replace_relations_and_graph(
+pub(crate) async fn sync_relations_and_graph(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
     input: &AnimeRelationsAndGraphInput,
 ) -> Result<(), Error> {
-    let affected_pairs = replace_anime_relations(tx, anime_id, &input.relations).await?;
+    let affected_pairs = sync_anime_relations(tx, anime_id, &input.relations).await?;
     recompute_anime_pair_graph_edges(tx, affected_pairs).await?;
 
     let linked_source_ids =
-        replace_anime_source_materials(tx, anime_id, &input.source_materials).await?;
-    replace_source_material_graph_edges(tx, anime_id, &linked_source_ids).await?;
+        sync_anime_source_materials(tx, anime_id, &input.source_materials).await?;
+    sync_source_material_graph_edges(tx, anime_id, &linked_source_ids).await?;
 
-    let company_roles = replace_anime_companies(tx, anime_id, &input.companies).await?;
-    replace_company_graph_edges(tx, anime_id, &company_roles).await?;
+    let company_roles = sync_anime_companies(tx, anime_id, &input.companies).await?;
+    sync_company_graph_edges(tx, anime_id, &company_roles).await?;
 
     Ok(())
 }
@@ -647,7 +646,7 @@ pub(crate) async fn lock_anime_pages_shared(
     Ok(())
 }
 
-/// Replaces the relations a work's providers state, each stored by its target page.
+/// Syncs the relations a work's providers state in place, each stored by its target page.
 ///
 /// A statement repeated with the same provider, type and page is stored once. The caller holds
 /// the target pages' locks from [`lock_relation_target_pages`].
@@ -657,7 +656,7 @@ pub(crate) async fn lock_anime_pages_shared(
 /// # Errors
 ///
 /// Returns a database error when a query fails.
-async fn replace_anime_relations(
+async fn sync_anime_relations(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
     relations: &[AnimeRelationInput],
@@ -683,41 +682,46 @@ async fn replace_anime_relations(
         .map(|target_id| (anime_id, target_id))
         .collect();
 
+    let relation_count = deduplicated_relations.len();
+    let mut providers = Vec::with_capacity(relation_count);
+    let mut relation_types = Vec::with_capacity(relation_count);
+    let mut to_page_providers = Vec::with_capacity(relation_count);
+    let mut to_page_addresses = Vec::with_capacity(relation_count);
+    for (provider, relation_type, target_page_key) in deduplicated_relations {
+        providers.push(provider.as_str());
+        relation_types.push(relation_type);
+        to_page_providers.push(target_page_key.provider().as_str());
+        to_page_addresses.push(target_page_key.address().as_str());
+    }
     sqlx::query!(
-        "DELETE FROM anime_related_anime WHERE from_anime_id = $1",
+        "WITH listed AS (
+             SELECT * FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[])
+               AS entry(provider, relation_type, to_page_provider, to_page_address)
+         ),
+         removed AS (
+             DELETE FROM anime_related_anime stored
+             WHERE stored.from_anime_id = $1
+               AND NOT EXISTS (
+                   SELECT 1 FROM listed
+                   WHERE listed.provider = stored.provider
+                     AND listed.relation_type = stored.relation_type
+                     AND listed.to_page_provider = stored.to_page_provider
+                     AND listed.to_page_address = stored.to_page_address
+               )
+         )
+         INSERT INTO anime_related_anime (
+             from_anime_id, provider, relation_type, to_page_provider, to_page_address
+         )
+         SELECT $1, provider, relation_type, to_page_provider, to_page_address FROM listed
+         ON CONFLICT DO NOTHING",
         anime_id,
+        &providers as &[&str],
+        &relation_types as &[&str],
+        &to_page_providers as &[&str],
+        &to_page_addresses as &[&str],
     )
     .execute(&mut **tx)
     .await?;
-
-    if !deduplicated_relations.is_empty() {
-        let relation_count = deduplicated_relations.len();
-        let mut providers = Vec::with_capacity(relation_count);
-        let mut relation_types = Vec::with_capacity(relation_count);
-        let mut to_page_providers = Vec::with_capacity(relation_count);
-        let mut to_page_addresses = Vec::with_capacity(relation_count);
-        for (provider, relation_type, target_page_key) in deduplicated_relations {
-            providers.push(provider.as_str());
-            relation_types.push(relation_type);
-            to_page_providers.push(target_page_key.provider().as_str());
-            to_page_addresses.push(target_page_key.address().as_str());
-        }
-        sqlx::query!(
-            "INSERT INTO anime_related_anime (
-                 from_anime_id, provider, relation_type, to_page_provider, to_page_address
-             )
-             SELECT $1, provider, relation_type, to_page_provider, to_page_address
-             FROM UNNEST($2::text[], $3::text[], $4::text[], $5::text[])
-               AS entry(provider, relation_type, to_page_provider, to_page_address)",
-            anime_id,
-            &providers as &[&str],
-            &relation_types as &[&str],
-            &to_page_providers as &[&str],
-            &to_page_addresses as &[&str],
-        )
-        .execute(&mut **tx)
-        .await?;
-    }
 
     affected_pairs.extend(
         read_relation_target_ids(tx, anime_id)
@@ -831,23 +835,16 @@ pub(crate) async fn lock_source_material_xrefs<'a>(
     Ok(())
 }
 
-/// Replaces a work's source material links, creating or updating the shared rows.
+/// Syncs a work's source material links in place, creating or updating the shared rows only where they differ.
 ///
 /// # Errors
 ///
 /// Returns a database error when a query fails.
-async fn replace_anime_source_materials(
+async fn sync_anime_source_materials(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
     materials: &[AnimeSourceMaterialInput],
 ) -> Result<Vec<Uuid>, Error> {
-    sqlx::query!(
-        "DELETE FROM anime_related_source_material WHERE anime_id = $1",
-        anime_id
-    )
-    .execute(&mut **tx)
-    .await?;
-
     // The pages are locked before their rows are read, so two saves cannot both find a page
     // missing and create its source material twice.
     lock_source_material_xrefs(
@@ -890,8 +887,8 @@ async fn replace_anime_source_materials(
         .await?;
     }
 
-    let mut linked_source_ids = Vec::new();
-    let mut seen_links: BTreeSet<(Uuid, String)> = BTreeSet::new();
+    let mut linked_source_ids = Vec::with_capacity(resolved_materials.len());
+    let mut material_links: BTreeSet<(Uuid, &str)> = BTreeSet::new();
 
     for (existing_id, material) in resolved_materials {
         // A material listed twice in one save finds the row its first entry just created.
@@ -901,20 +898,33 @@ async fn replace_anime_source_materials(
         };
         let source_material_id = upsert_source_material_by_xref(tx, existing_id, material).await?;
         linked_source_ids.push(source_material_id);
-        if seen_links.insert((source_material_id, material.relation_type.clone())) {
-            sqlx::query!(
-                "INSERT INTO anime_related_source_material (
-                     anime_id, source_material_id, relation_type
-                 )
-                 VALUES ($1, $2, $3)",
-                anime_id,
-                source_material_id,
-                material.relation_type,
-            )
-            .execute(&mut **tx)
-            .await?;
-        }
+        material_links.insert((source_material_id, material.relation_type.as_str()));
     }
+
+    let (source_material_ids, relation_types): (Vec<Uuid>, Vec<&str>) =
+        material_links.into_iter().unzip();
+    sqlx::query!(
+        "WITH listed AS (
+             SELECT * FROM UNNEST($2::uuid[], $3::text[]) AS entry(source_material_id, relation_type)
+         ),
+         removed AS (
+             DELETE FROM anime_related_source_material stored
+             WHERE stored.anime_id = $1
+               AND NOT EXISTS (
+                   SELECT 1 FROM listed
+                   WHERE listed.source_material_id = stored.source_material_id
+                     AND listed.relation_type = stored.relation_type
+               )
+         )
+         INSERT INTO anime_related_source_material (anime_id, source_material_id, relation_type)
+         SELECT $1, source_material_id, relation_type FROM listed
+         ON CONFLICT DO NOTHING",
+        anime_id,
+        &source_material_ids,
+        &relation_types as &[&str],
+    )
+    .execute(&mut **tx)
+    .await?;
 
     Ok(linked_source_ids)
 }
@@ -984,7 +994,9 @@ async fn upsert_source_material_by_xref(
                  chapters = $8,
                  volumes = $9,
                  updated_at = now()
-             WHERE id = $1",
+             WHERE id = $1
+               AND (title, title_english, title_japanese, type, status, score, chapters, volumes)
+                   IS DISTINCT FROM ($2, $3, $4, $5, $6, ROUND($7::float8::numeric, 2), $8, $9)",
             found_id,
             material.title,
             material.title_english,
@@ -1020,16 +1032,29 @@ async fn upsert_source_material_by_xref(
 
     let mut canonical_id = source_material_id;
     for xref in sorted_xrefs {
+        // RETURNING skips a row the WHERE leaves unchanged, so the stored row's ID is read then.
+        // The save holds the xref's advisory lock, so no other save can write it in between.
         canonical_id = sqlx::query_scalar!(
-            r#"INSERT INTO source_material_xref (provider, external_id, source_material_id, source)
-               VALUES ($1, $2, $3, $4)
-               ON CONFLICT (provider, external_id) DO UPDATE
-                 SET source = EXCLUDED.source,
-                     source_material_id = coalesce(
-                         source_material_xref.source_material_id,
-                         EXCLUDED.source_material_id
-                     )
-               RETURNING source_material_id AS "source_material_id!""#,
+            r#"WITH upserted AS (
+                   INSERT INTO source_material_xref AS stored
+                       (provider, external_id, source_material_id, source)
+                   VALUES ($1, $2, $3, $4)
+                   ON CONFLICT (provider, external_id) DO UPDATE
+                     SET source = excluded.source,
+                         source_material_id = coalesce(
+                             stored.source_material_id, excluded.source_material_id
+                         )
+                     WHERE (stored.source, stored.source_material_id)
+                           IS DISTINCT FROM (excluded.source, coalesce(
+                               stored.source_material_id, excluded.source_material_id
+                           ))
+                   RETURNING source_material_id
+               )
+               SELECT source_material_id AS "source_material_id!" FROM upserted
+               UNION ALL
+               SELECT source_material_id FROM source_material_xref
+               WHERE provider = $1 AND external_id = $2
+                 AND NOT EXISTS (SELECT 1 FROM upserted)"#,
             xref.provider,
             xref.external_id,
             canonical_id,
@@ -1039,66 +1064,54 @@ async fn upsert_source_material_by_xref(
         .await?;
     }
 
-    replace_source_material_images(tx, canonical_id, &material.images).await?;
+    sync_source_material_images(tx, canonical_id, &material.images).await?;
     Ok(canonical_id)
 }
 
-/// Replaces a source material's images.
+/// Syncs a source material's images in place.
 ///
 /// # Errors
 ///
-/// Returns a database error when a query fails.
-async fn replace_source_material_images(
+/// Returns a database error when the statement fails.
+async fn sync_source_material_images(
     tx: &mut Transaction<'_, Postgres>,
     source_material_id: Uuid,
     images: &[String],
 ) -> Result<(), Error> {
-    sqlx::query!(
-        "DELETE FROM source_material_image WHERE source_material_id = $1",
-        source_material_id,
-    )
-    .execute(&mut **tx)
-    .await?;
-
-    let unique_urls: Vec<String> = images
+    let unique_urls: Vec<&str> = images
         .iter()
         .map(String::as_str)
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .map(str::to_owned)
         .collect();
-    if unique_urls.is_empty() {
-        return Ok(());
-    }
-
     sqlx::query!(
-        "INSERT INTO source_material_image (source_material_id, source)
-         SELECT $1, source
-         FROM UNNEST($2::text[]) AS entry(source)",
+        "WITH removed AS (
+             DELETE FROM source_material_image
+             WHERE source_material_id = $1 AND source <> ALL($2::text[])
+         )
+         INSERT INTO source_material_image (source_material_id, source)
+         SELECT $1, source FROM UNNEST($2::text[]) AS entry(source)
+         ON CONFLICT DO NOTHING",
         source_material_id,
-        &unique_urls,
+        &unique_urls as &[&str],
     )
     .execute(&mut **tx)
     .await?;
     Ok(())
 }
 
-/// Replaces a work's company links, creating or updating the shared company rows.
+/// Syncs a work's company links in place, creating or updating the shared company rows only where they differ.
 ///
 /// The result holds each linked company with its role, for the graph edges.
 ///
 /// # Errors
 ///
 /// Returns a database error when a query fails.
-async fn replace_anime_companies(
+async fn sync_anime_companies(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
     companies: &[AnimeCompanyInput],
 ) -> Result<Vec<(Uuid, String)>, Error> {
-    sqlx::query!("DELETE FROM anime_company WHERE anime_id = $1", anime_id)
-        .execute(&mut **tx)
-        .await?;
-
     // Lock all company xref keys in sorted order before touching shared rows so
     // concurrent saves cannot deadlock or create duplicate company rows.
     let mut xref_locks: BTreeSet<(&str, &str)> = BTreeSet::new();
@@ -1163,20 +1176,29 @@ async fn replace_anime_companies(
     }
 
     let company_roles: Vec<(Uuid, String)> = unique_links.into_iter().collect();
-    if company_roles.is_empty() {
-        return Ok(company_roles);
-    }
-
     let company_ids: Vec<Uuid> = company_roles.iter().map(|(id, _)| *id).collect();
-    let roles: Vec<String> = company_roles.iter().map(|(_, role)| role.clone()).collect();
-
+    let roles: Vec<&str> = company_roles
+        .iter()
+        .map(|(_, role)| role.as_str())
+        .collect();
     sqlx::query!(
-        "INSERT INTO anime_company (anime_id, company_id, role)
-         SELECT $1, company_id, role
-         FROM UNNEST($2::uuid[], $3::text[]) AS entry(company_id, role)",
+        "WITH listed AS (
+             SELECT * FROM UNNEST($2::uuid[], $3::text[]) AS entry(company_id, role)
+         ),
+         removed AS (
+             DELETE FROM anime_company stored
+             WHERE stored.anime_id = $1
+               AND NOT EXISTS (
+                   SELECT 1 FROM listed
+                   WHERE listed.company_id = stored.company_id AND listed.role = stored.role
+               )
+         )
+         INSERT INTO anime_company (anime_id, company_id, role)
+         SELECT $1, company_id, role FROM listed
+         ON CONFLICT DO NOTHING",
         anime_id,
         &company_ids,
-        &roles,
+        &roles as &[&str],
     )
     .execute(&mut **tx)
     .await?;
@@ -1230,7 +1252,8 @@ async fn upsert_company_by_xref(
 
     let company_id = if let Some(found_id) = existing_id {
         sqlx::query!(
-            "UPDATE company SET name = $2, description = $3 WHERE id = $1",
+            "UPDATE company SET name = $2, description = $3
+             WHERE id = $1 AND (name, description) IS DISTINCT FROM ($2, $3)",
             found_id,
             company.name,
             company.description,
@@ -1258,7 +1281,7 @@ async fn upsert_company_by_xref(
         canonical_id = sqlx::query_scalar!(
             "INSERT INTO company_xref (provider, source, company_id)
              VALUES ($1, $2, $3)
-             ON CONFLICT (provider, source) DO UPDATE SET source = EXCLUDED.source
+             ON CONFLICT (provider, source) DO SELECT
              RETURNING company_id",
             provider,
             url,

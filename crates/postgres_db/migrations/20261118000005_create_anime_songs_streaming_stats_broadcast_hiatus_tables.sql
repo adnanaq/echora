@@ -1,38 +1,21 @@
 -- ECHO-101: Opening and ending themes, trailers, external sources, streaming, statistics, broadcast, and hiatus history.
 
--- Anime.opening_themes and Anime.ending_themes, one table each.
-CREATE TABLE anime_opening_theme (
-  id        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-  anime_id  uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
-  position  int NOT NULL,
-  title     text NOT NULL,
-  artist    text,
-  CONSTRAINT anime_opening_theme_position_key UNIQUE (anime_id, position)
-);
+-- Which list of a work a song belongs to: Anime.opening_themes or Anime.ending_themes.
+CREATE TABLE theme_song_kind (value text PRIMARY KEY);
+INSERT INTO theme_song_kind VALUES ('opening'), ('ending');
 
--- ThemeSong.episodes of an opening.
-CREATE TABLE anime_opening_theme_episode (
-  opening_theme_id  bigint NOT NULL REFERENCES anime_opening_theme(id) ON DELETE CASCADE,
-  range_start       int NOT NULL CHECK (range_start >= 0),
-  range_end         int CHECK (range_end >= range_start),
-  PRIMARY KEY (opening_theme_id, range_start)
-);
-
-CREATE TABLE anime_ending_theme (
-  id        bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-  anime_id  uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
-  position  int NOT NULL,
-  title     text NOT NULL,
-  artist    text,
-  CONSTRAINT anime_ending_theme_position_key UNIQUE (anime_id, position)
-);
-
--- ThemeSong.episodes of an ending.
-CREATE TABLE anime_ending_theme_episode (
-  ending_theme_id  bigint NOT NULL REFERENCES anime_ending_theme(id) ON DELETE CASCADE,
-  range_start      int NOT NULL CHECK (range_start >= 0),
-  range_end        int CHECK (range_end >= range_start),
-  PRIMARY KEY (ending_theme_id, range_start)
+-- Anime.opening_themes and Anime.ending_themes, one row per song. A song is its title and
+-- artist within its list, since the merge sorts each list by them and a list index would shift
+-- every later song when one is added. Its episode ranges are one int4multirange value, which
+-- keeps the ranges sorted and apart, and an open end is an unbounded range.
+CREATE TABLE anime_theme_song (
+  anime_id   uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+  song_kind  text NOT NULL REFERENCES theme_song_kind(value),
+  title      text NOT NULL,
+  artist     text,
+  episodes   int4multirange NOT NULL DEFAULT '{}',
+  CONSTRAINT anime_theme_song_key UNIQUE NULLS NOT DISTINCT (anime_id, song_kind, title, artist),
+  CHECK (isempty(episodes) OR (NOT lower_inf(episodes) AND lower(episodes) >= 0))
 );
 
 -- One row per trailer video, shared by every work that lists it.

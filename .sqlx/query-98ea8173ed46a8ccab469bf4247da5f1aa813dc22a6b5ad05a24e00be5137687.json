@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH removed AS (\n             DELETE FROM episode_title WHERE episode_id = $1 AND language <> ALL($2::text[])\n         )\n         INSERT INTO episode_title AS stored (episode_id, language, title)\n         SELECT $1, language, title FROM UNNEST($2::text[], $3::text[]) AS entry(language, title)\n         ON CONFLICT (episode_id, language) DO UPDATE SET title = excluded.title\n           WHERE stored.title IS DISTINCT FROM excluded.title",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "98ea8173ed46a8ccab469bf4247da5f1aa813dc22a6b5ad05a24e00be5137687"
+}

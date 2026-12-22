@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH listed AS (\n             SELECT image_type, source FROM UNNEST($2::text[], $3::text[]) AS entry(image_type, source)\n         ),\n         removed AS (\n             DELETE FROM anime_image stored\n             WHERE stored.anime_id = $1\n               AND NOT EXISTS (\n                   SELECT 1 FROM listed\n                   WHERE listed.image_type = stored.image_type AND listed.source = stored.source\n               )\n         )\n         INSERT INTO anime_image (anime_id, image_type, source)\n         SELECT $1, image_type, source FROM listed\n         ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "138eed4b8dcbaa02bfa927eb33a1b7370067dbd03052808ab688463e71a3e11e"
+}

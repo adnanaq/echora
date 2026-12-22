@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH removed AS (\n             DELETE FROM episode_image WHERE episode_id = $1 AND source <> ALL($2::text[])\n         )\n         INSERT INTO episode_image (episode_id, source)\n         SELECT $1, source FROM UNNEST($2::text[]) AS entry(source)\n         ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "660f6509a125d08e9079ecc26f5335ac2b1890c73244c7082ce84898d8fc1bd2"
+}

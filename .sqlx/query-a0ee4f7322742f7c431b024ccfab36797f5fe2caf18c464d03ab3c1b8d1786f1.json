@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH removed AS (\n             DELETE FROM anime_external_source\n             WHERE anime_id = $1 AND source <> ALL($2::text[])\n         )\n         INSERT INTO anime_external_source AS stored (anime_id, source, label)\n         SELECT $1, source, label FROM UNNEST($2::text[], $3::text[]) AS entry(source, label)\n         ON CONFLICT (anime_id, source) DO UPDATE SET label = excluded.label\n           WHERE stored.label IS DISTINCT FROM excluded.label",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a0ee4f7322742f7c431b024ccfab36797f5fe2caf18c464d03ab3c1b8d1786f1"
+}

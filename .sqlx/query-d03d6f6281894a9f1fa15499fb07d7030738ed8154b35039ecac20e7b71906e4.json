@@ -1,0 +1,25 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH upserted AS (\n                   INSERT INTO source_material_xref AS stored\n                       (provider, external_id, source_material_id, source)\n                   VALUES ($1, $2, $3, $4)\n                   ON CONFLICT (provider, external_id) DO UPDATE\n                     SET source = excluded.source,\n                         source_material_id = coalesce(\n                             stored.source_material_id, excluded.source_material_id\n                         )\n                     WHERE (stored.source, stored.source_material_id)\n                           IS DISTINCT FROM (excluded.source, coalesce(\n                               stored.source_material_id, excluded.source_material_id\n                           ))\n                   RETURNING source_material_id\n               )\n               SELECT source_material_id AS \"source_material_id!\" FROM upserted\n               UNION ALL\n               SELECT source_material_id FROM source_material_xref\n               WHERE provider = $1 AND external_id = $2\n                 AND NOT EXISTS (SELECT 1 FROM upserted)",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "source_material_id!",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Uuid",
+        "Text"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "d03d6f6281894a9f1fa15499fb07d7030738ed8154b35039ecac20e7b71906e4"
+}

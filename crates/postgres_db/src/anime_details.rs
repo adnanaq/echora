@@ -137,15 +137,17 @@ pub(crate) async fn upsert_shared_detail_rows(
     upsert_shared_themes(tx, &details.themes).await
 }
 
-/// Replaces all detail child tables for `anime_id` within an open transaction.
+/// Syncs every detail table of `anime_id` in place within an open transaction.
+///
+/// Each table writes only the rows that differ from what the merge lists.
 ///
 /// The save has already added every shared row these reference, with
 /// [`upsert_shared_detail_rows`] and the language codes.
 ///
 /// # Errors
 ///
-/// Returns a database error when any delete or batch insert fails.
-pub(crate) async fn replace_anime_details(
+/// Returns a database error when a statement fails.
+pub(crate) async fn sync_anime_details(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
     details: &AnimeDetailsInput,
@@ -155,14 +157,14 @@ pub(crate) async fn replace_anime_details(
     let sorted_demographics = sort_unique_strings(&details.demographics);
     let sorted_content_warnings = sort_unique_strings(&details.content_warnings);
 
-    replace_anime_titles(tx, anime_id, &details.titles).await?;
-    replace_anime_synonyms(tx, anime_id, &sort_unique_strings(&details.synonyms)).await?;
-    replace_anime_genres(tx, anime_id, &sorted_genres).await?;
-    replace_anime_tags(tx, anime_id, &sorted_tags).await?;
-    replace_anime_demographics(tx, anime_id, &sorted_demographics).await?;
-    replace_anime_content_warnings(tx, anime_id, &sorted_content_warnings).await?;
-    replace_anime_themes(tx, anime_id, &details.themes).await?;
-    replace_anime_images(tx, anime_id, &details.images).await?;
+    sync_anime_titles(tx, anime_id, &details.titles).await?;
+    sync_anime_synonyms(tx, anime_id, &sort_unique_strings(&details.synonyms)).await?;
+    sync_anime_genres(tx, anime_id, &sorted_genres).await?;
+    sync_anime_tags(tx, anime_id, &sorted_tags).await?;
+    sync_anime_demographics(tx, anime_id, &sorted_demographics).await?;
+    sync_anime_content_warnings(tx, anime_id, &sorted_content_warnings).await?;
+    sync_anime_themes(tx, anime_id, &details.themes).await?;
+    sync_anime_images(tx, anime_id, &details.images).await?;
 
     Ok(())
 }
@@ -262,196 +264,166 @@ async fn upsert_shared_content_warnings(
     Ok(())
 }
 
-/// Replaces a work's localized titles.
+/// Syncs a work's localized titles in place.
+///
+/// One statement deletes the languages the merge no longer lists, inserts new ones and
+/// updates a title only when it differs, so an unchanged title keeps its row.
 ///
 /// # Errors
 ///
-/// Returns a database error when a query fails.
-async fn replace_anime_titles(
+/// Returns a database error when the statement fails.
+async fn sync_anime_titles(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
     titles: &[AnimeTitleInput],
 ) -> Result<(), Error> {
-    sqlx::query!("DELETE FROM anime_title WHERE anime_id = $1", anime_id)
-        .execute(&mut **tx)
-        .await?;
-
-    let deduplicated_titles: BTreeMap<&str, &str> = titles
+    let titles_by_language: BTreeMap<&str, &str> = titles
         .iter()
         .map(|entry| (entry.language.as_str(), entry.title.as_str()))
         .collect();
-    if deduplicated_titles.is_empty() {
-        return Ok(());
-    }
-
-    let languages: Vec<String> = deduplicated_titles
-        .keys()
-        .copied()
-        .map(str::to_owned)
-        .collect();
-    let title_values: Vec<String> = deduplicated_titles
-        .values()
-        .copied()
-        .map(str::to_owned)
-        .collect();
+    let languages: Vec<&str> = titles_by_language.keys().copied().collect();
+    let title_values: Vec<&str> = titles_by_language.values().copied().collect();
     sqlx::query!(
-        "INSERT INTO anime_title (anime_id, language, title)
-         SELECT $1, language, title
-         FROM UNNEST($2::text[], $3::text[]) AS entry(language, title)",
+        "WITH removed AS (
+             DELETE FROM anime_title WHERE anime_id = $1 AND language <> ALL($2::text[])
+         )
+         INSERT INTO anime_title AS stored (anime_id, language, title)
+         SELECT $1, language, title FROM UNNEST($2::text[], $3::text[]) AS entry(language, title)
+         ON CONFLICT (anime_id, language) DO UPDATE SET title = excluded.title
+           WHERE stored.title IS DISTINCT FROM excluded.title",
         anime_id,
-        &languages,
-        &title_values
+        &languages as &[&str],
+        &title_values as &[&str],
     )
     .execute(&mut **tx)
     .await?;
     Ok(())
 }
 
-/// Replaces a work's synonyms.
+/// Syncs a work's synonyms in place.
+///
+/// One statement deletes the synonyms the merge no longer lists and inserts new ones, so an
+/// unchanged synonym keeps its row.
 ///
 /// # Errors
 ///
-/// Returns a database error when a query fails.
-async fn replace_anime_synonyms(
+/// Returns a database error when the statement fails.
+async fn sync_anime_synonyms(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
     synonyms: &[String],
 ) -> Result<(), Error> {
-    sqlx::query!("DELETE FROM anime_synonym WHERE anime_id = $1", anime_id)
-        .execute(&mut **tx)
-        .await?;
-    if synonyms.is_empty() {
-        return Ok(());
-    }
-
     sqlx::query!(
-        "INSERT INTO anime_synonym (anime_id, synonym)
-         SELECT $1, synonym
-         FROM UNNEST($2::text[]) AS entry(synonym)",
+        "WITH removed AS (
+             DELETE FROM anime_synonym WHERE anime_id = $1 AND synonym <> ALL($2::text[])
+         )
+         INSERT INTO anime_synonym (anime_id, synonym)
+         SELECT $1, synonym FROM UNNEST($2::text[]) AS entry(synonym)
+         ON CONFLICT DO NOTHING",
         anime_id,
-        synonyms
+        synonyms,
     )
     .execute(&mut **tx)
     .await?;
     Ok(())
 }
 
-/// Replaces a work's genre links.
+/// Syncs a work's genre links in place.
 ///
 /// # Errors
 ///
-/// Returns a database error when a query fails.
-async fn replace_anime_genres(
+/// Returns a database error when the statement fails.
+async fn sync_anime_genres(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
     genres: &[String],
 ) -> Result<(), Error> {
-    sqlx::query!("DELETE FROM anime_genre WHERE anime_id = $1", anime_id)
-        .execute(&mut **tx)
-        .await?;
-    if genres.is_empty() {
-        return Ok(());
-    }
-
     sqlx::query!(
-        "INSERT INTO anime_genre (anime_id, genre)
-         SELECT $1, genre
-         FROM UNNEST($2::text[]) AS entry(genre)",
+        "WITH removed AS (
+             DELETE FROM anime_genre WHERE anime_id = $1 AND genre <> ALL($2::text[])
+         )
+         INSERT INTO anime_genre (anime_id, genre)
+         SELECT $1, genre FROM UNNEST($2::text[]) AS entry(genre)
+         ON CONFLICT DO NOTHING",
         anime_id,
-        genres
+        genres,
     )
     .execute(&mut **tx)
     .await?;
     Ok(())
 }
 
-/// Replaces a work's tag links.
+/// Syncs a work's tag links in place.
 ///
 /// # Errors
 ///
-/// Returns a database error when a query fails.
-async fn replace_anime_tags(
+/// Returns a database error when the statement fails.
+async fn sync_anime_tags(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
     tags: &[String],
 ) -> Result<(), Error> {
-    sqlx::query!("DELETE FROM anime_tag WHERE anime_id = $1", anime_id)
-        .execute(&mut **tx)
-        .await?;
-    if tags.is_empty() {
-        return Ok(());
-    }
-
     sqlx::query!(
-        "INSERT INTO anime_tag (anime_id, tag)
-         SELECT $1, tag
-         FROM UNNEST($2::text[]) AS entry(tag)",
+        "WITH removed AS (
+             DELETE FROM anime_tag WHERE anime_id = $1 AND tag <> ALL($2::text[])
+         )
+         INSERT INTO anime_tag (anime_id, tag)
+         SELECT $1, tag FROM UNNEST($2::text[]) AS entry(tag)
+         ON CONFLICT DO NOTHING",
         anime_id,
-        tags
+        tags,
     )
     .execute(&mut **tx)
     .await?;
     Ok(())
 }
 
-/// Replaces a work's demographic links.
+/// Syncs a work's demographic links in place.
 ///
 /// # Errors
 ///
-/// Returns a database error when a query fails.
-async fn replace_anime_demographics(
+/// Returns a database error when the statement fails.
+async fn sync_anime_demographics(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
     demographics: &[String],
 ) -> Result<(), Error> {
     sqlx::query!(
-        "DELETE FROM anime_demographic WHERE anime_id = $1",
-        anime_id
-    )
-    .execute(&mut **tx)
-    .await?;
-    if demographics.is_empty() {
-        return Ok(());
-    }
-
-    sqlx::query!(
-        "INSERT INTO anime_demographic (anime_id, demographic)
-         SELECT $1, demographic
-         FROM UNNEST($2::text[]) AS entry(demographic)",
+        "WITH removed AS (
+             DELETE FROM anime_demographic
+             WHERE anime_id = $1 AND demographic <> ALL($2::text[])
+         )
+         INSERT INTO anime_demographic (anime_id, demographic)
+         SELECT $1, demographic FROM UNNEST($2::text[]) AS entry(demographic)
+         ON CONFLICT DO NOTHING",
         anime_id,
-        demographics
+        demographics,
     )
     .execute(&mut **tx)
     .await?;
     Ok(())
 }
 
-/// Replaces a work's content warning links.
+/// Syncs a work's content warning links in place.
 ///
 /// # Errors
 ///
-/// Returns a database error when a query fails.
-async fn replace_anime_content_warnings(
+/// Returns a database error when the statement fails.
+async fn sync_anime_content_warnings(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
     content_warnings: &[String],
 ) -> Result<(), Error> {
     sqlx::query!(
-        "DELETE FROM anime_content_warning WHERE anime_id = $1",
-        anime_id
-    )
-    .execute(&mut **tx)
-    .await?;
-    if content_warnings.is_empty() {
-        return Ok(());
-    }
-
-    sqlx::query!(
-        "INSERT INTO anime_content_warning (anime_id, content_warning)
-         SELECT $1, content_warning
-         FROM UNNEST($2::text[]) AS entry(content_warning)",
+        "WITH removed AS (
+             DELETE FROM anime_content_warning
+             WHERE anime_id = $1 AND content_warning <> ALL($2::text[])
+         )
+         INSERT INTO anime_content_warning (anime_id, content_warning)
+         SELECT $1, content_warning FROM UNNEST($2::text[]) AS entry(content_warning)
+         ON CONFLICT DO NOTHING",
         anime_id,
-        content_warnings
+        content_warnings,
     )
     .execute(&mut **tx)
     .await?;
@@ -504,78 +476,74 @@ async fn upsert_shared_themes(
     Ok(())
 }
 
-/// Replaces the themes a work has.
+/// Syncs the themes a work has in place.
 ///
 /// # Errors
 ///
-/// Returns a database error when a query fails.
-async fn replace_anime_themes(
+/// Returns a database error when the statement fails.
+async fn sync_anime_themes(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
     themes: &[AnimeThemeInput],
 ) -> Result<(), Error> {
-    sqlx::query!("DELETE FROM anime_theme WHERE anime_id = $1", anime_id)
-        .execute(&mut **tx)
-        .await?;
-
-    let theme_names: Vec<String> = themes
+    let theme_names: Vec<&str> = themes
         .iter()
         .map(|entry| entry.name.as_str())
         .collect::<BTreeSet<_>>()
         .into_iter()
-        .map(str::to_owned)
         .collect();
-    if theme_names.is_empty() {
-        return Ok(());
-    }
     sqlx::query!(
-        "INSERT INTO anime_theme (anime_id, theme)
-         SELECT $1, theme FROM UNNEST($2::text[]) AS entry(theme)",
+        "WITH removed AS (
+             DELETE FROM anime_theme WHERE anime_id = $1 AND theme <> ALL($2::text[])
+         )
+         INSERT INTO anime_theme (anime_id, theme)
+         SELECT $1, theme FROM UNNEST($2::text[]) AS entry(theme)
+         ON CONFLICT DO NOTHING",
         anime_id,
-        &theme_names
+        &theme_names as &[&str],
     )
     .execute(&mut **tx)
     .await?;
     Ok(())
 }
 
-/// Replaces a work's cover, poster and banner images.
+/// Syncs a work's cover, poster and banner images in place.
+///
+/// An image is its type and URL together, so one statement deletes the pairs the merge no
+/// longer lists and inserts new ones.
 ///
 /// # Errors
 ///
-/// Returns a database error when a query fails.
-async fn replace_anime_images(
+/// Returns a database error when the statement fails.
+async fn sync_anime_images(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
     images: &[AnimeImageInput],
 ) -> Result<(), Error> {
-    sqlx::query!("DELETE FROM anime_image WHERE anime_id = $1", anime_id)
-        .execute(&mut **tx)
-        .await?;
-
-    let deduplicated_images: BTreeSet<(&str, &str)> = images
+    let (image_types, urls): (Vec<&str>, Vec<&str>) = images
         .iter()
         .map(|entry| (entry.image_type.as_str(), entry.url.as_str()))
-        .collect();
-    if deduplicated_images.is_empty() {
-        return Ok(());
-    }
-
-    let image_types: Vec<String> = deduplicated_images
-        .iter()
-        .map(|(image_type, _)| (*image_type).to_owned())
-        .collect();
-    let urls: Vec<String> = deduplicated_images
-        .iter()
-        .map(|(_, url)| (*url).to_owned())
-        .collect();
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .unzip();
     sqlx::query!(
-        "INSERT INTO anime_image (anime_id, image_type, source)
-         SELECT $1, image_type, source
-         FROM UNNEST($2::text[], $3::text[]) AS entry(image_type, source)",
+        "WITH listed AS (
+             SELECT image_type, source FROM UNNEST($2::text[], $3::text[]) AS entry(image_type, source)
+         ),
+         removed AS (
+             DELETE FROM anime_image stored
+             WHERE stored.anime_id = $1
+               AND NOT EXISTS (
+                   SELECT 1 FROM listed
+                   WHERE listed.image_type = stored.image_type AND listed.source = stored.source
+               )
+         )
+         INSERT INTO anime_image (anime_id, image_type, source)
+         SELECT $1, image_type, source FROM listed
+         ON CONFLICT DO NOTHING",
         anime_id,
-        &image_types,
-        &urls
+        &image_types as &[&str],
+        &urls as &[&str],
     )
     .execute(&mut **tx)
     .await?;
@@ -680,7 +648,7 @@ mod tests {
     }
 
     #[sqlx::test]
-    async fn replace_anime_details_inserts_and_replaces_all_tables(pool: PgPool) {
+    async fn sync_anime_details_inserts_and_replaces_all_tables(pool: PgPool) {
         let anime_id = Uuid::now_v7();
         sqlx::query!(
             "INSERT INTO anime (id, title, type, status, rating)
@@ -733,7 +701,7 @@ mod tests {
         upsert_shared_detail_rows(&mut tx, &populated)
             .await
             .unwrap();
-        replace_anime_details(&mut tx, anime_id, &populated)
+        sync_anime_details(&mut tx, anime_id, &populated)
             .await
             .unwrap();
         tx.commit().await.unwrap();
@@ -766,7 +734,7 @@ mod tests {
         assert_eq!(image_count, Some(1));
 
         let mut tx = pool.begin().await.unwrap();
-        replace_anime_details(&mut tx, anime_id, &AnimeDetailsInput::default())
+        sync_anime_details(&mut tx, anime_id, &AnimeDetailsInput::default())
             .await
             .unwrap();
         tx.commit().await.unwrap();

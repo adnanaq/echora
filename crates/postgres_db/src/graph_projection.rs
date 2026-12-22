@@ -88,17 +88,6 @@ async fn recompute_single_anime_pair(
     left_id: Uuid,
     right_id: Uuid,
 ) -> Result<(), Error> {
-    sqlx::query!(
-        "DELETE FROM graph_edge
-         WHERE from_node_type = 'anime'
-           AND to_node_type = 'anime'
-           AND ((from_id = $1 AND to_id = $2) OR (from_id = $2 AND to_id = $1))",
-        left_id,
-        right_id,
-    )
-    .execute(&mut **tx)
-    .await?;
-
     // A relation reaches the work that holds its target page as a source page.
     let stored_relations = sqlx::query!(
         r#"SELECT relation.from_anime_id, target.anime_id AS to_anime_id,
@@ -142,15 +131,30 @@ async fn recompute_single_anime_pair(
             edge_types.push(edge_type);
         }
     }
-    if edge_types.is_empty() {
-        return Ok(());
-    }
-
+    // The pair's stored edges that differ from the wanted ones are deleted and the missing ones
+    // inserted, so an unchanged edge keeps its row.
     sqlx::query!(
-        "INSERT INTO graph_edge (from_id, from_node_type, to_id, to_node_type, edge_type)
-         SELECT from_id, 'anime', to_id, 'anime', edge_type
-         FROM UNNEST($1::uuid[], $2::uuid[], $3::text[]) AS entry(from_id, to_id, edge_type)
+        "WITH wanted AS (
+             SELECT * FROM UNNEST($3::uuid[], $4::uuid[], $5::text[]) AS edge(from_id, to_id, edge_type)
+         ),
+         removed AS (
+             DELETE FROM graph_edge stored
+             WHERE stored.from_node_type = 'anime'
+               AND stored.to_node_type = 'anime'
+               AND ((stored.from_id = $1 AND stored.to_id = $2)
+                    OR (stored.from_id = $2 AND stored.to_id = $1))
+               AND NOT EXISTS (
+                   SELECT 1 FROM wanted
+                   WHERE wanted.from_id = stored.from_id
+                     AND wanted.to_id = stored.to_id
+                     AND wanted.edge_type = stored.edge_type
+               )
+         )
+         INSERT INTO graph_edge (from_id, from_node_type, to_id, to_node_type, edge_type)
+         SELECT from_id, 'anime', to_id, 'anime', edge_type FROM wanted
          ON CONFLICT DO NOTHING",
+        left_id,
+        right_id,
         &from_ids,
         &to_ids,
         &edge_types,
@@ -161,117 +165,106 @@ async fn recompute_single_anime_pair(
     Ok(())
 }
 
-/// Replaces bidirectional `graph_edge` rows linking `anime_id` to source materials.
+/// Syncs the `ADAPTED_FROM` and `WAS_ADAPTED_TO` edges between `anime_id` and its source materials.
 ///
 /// # Errors
 ///
-/// Returns a database error when any delete or batch insert fails.
-pub(crate) async fn replace_source_material_graph_edges(
+/// Returns a database error when the statement fails.
+pub(crate) async fn sync_source_material_graph_edges(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
     source_material_ids: &[Uuid],
 ) -> Result<(), Error> {
-    sqlx::query!(
-        "DELETE FROM graph_edge
-         WHERE (from_id = $1 AND from_node_type = 'anime' AND to_node_type = 'source_material')
-            OR (to_id = $1 AND to_node_type = 'anime' AND from_node_type = 'source_material')",
-        anime_id,
-    )
-    .execute(&mut **tx)
-    .await?;
-
-    let unique_ids: Vec<Uuid> = source_material_ids
+    let node_links: Vec<(Uuid, &str, &str)> = source_material_ids
         .iter()
         .copied()
         .collect::<BTreeSet<_>>()
         .into_iter()
+        .map(|source_material_id| (source_material_id, "ADAPTED_FROM", "WAS_ADAPTED_TO"))
         .collect();
-    if unique_ids.is_empty() {
-        return Ok(());
-    }
-
-    sqlx::query!(
-        "INSERT INTO graph_edge (from_id, from_node_type, to_id, to_node_type, edge_type)
-         SELECT $1, 'anime', source_id, 'source_material', 'ADAPTED_FROM'
-         FROM UNNEST($2::uuid[]) AS entry(source_id)
-         ON CONFLICT DO NOTHING",
-        anime_id,
-        &unique_ids,
-    )
-    .execute(&mut **tx)
-    .await?;
-
-    sqlx::query!(
-        "INSERT INTO graph_edge (from_id, from_node_type, to_id, to_node_type, edge_type)
-         SELECT source_id, 'source_material', $1, 'anime', 'WAS_ADAPTED_TO'
-         FROM UNNEST($2::uuid[]) AS entry(source_id)
-         ON CONFLICT DO NOTHING",
-        anime_id,
-        &unique_ids,
-    )
-    .execute(&mut **tx)
-    .await?;
-
-    Ok(())
+    sync_anime_node_edges(tx, anime_id, "source_material", &node_links).await
 }
 
-/// Replaces bidirectional `graph_edge` rows linking `anime_id` to companies.
+/// Syncs the role edges between `anime_id` and its companies, one each way per role.
 ///
 /// # Errors
 ///
-/// Returns a database error when any delete or batch insert fails.
-pub(crate) async fn replace_company_graph_edges(
+/// Returns a database error when the statement fails.
+pub(crate) async fn sync_company_graph_edges(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
     company_roles: &[(Uuid, String)],
 ) -> Result<(), Error> {
-    sqlx::query!(
-        "DELETE FROM graph_edge
-         WHERE (from_id = $1 AND from_node_type = 'anime' AND to_node_type = 'company')
-            OR (to_id = $1 AND to_node_type = 'anime' AND from_node_type = 'company')",
-        anime_id,
-    )
-    .execute(&mut **tx)
-    .await?;
-
-    let unique_links: BTreeSet<(Uuid, &str)> = company_roles
+    let node_links: Vec<(Uuid, &str, &str)> = company_roles
         .iter()
-        .map(|(company_id, role)| (*company_id, role.as_str()))
-        .collect();
-    if unique_links.is_empty() {
-        return Ok(());
-    }
-
-    let company_ids: Vec<Uuid> = unique_links.iter().map(|(id, _)| *id).collect();
-    let roles: Vec<String> = unique_links
+        .map(|(company_id, role)| (*company_id, role.as_str(), role.as_str()))
+        .collect::<BTreeSet<_>>()
         .into_iter()
-        .map(|(_, role)| role.to_owned())
         .collect();
+    sync_anime_node_edges(tx, anime_id, "company", &node_links).await
+}
 
+/// Syncs the edges between `anime_id` and its nodes of one type, both ways, in place.
+///
+/// Each `(node_id, edge_type_from_anime, edge_type_to_anime)` link wants an edge from the work to
+/// the node and one back. One statement deletes the work's edges to and from nodes of
+/// `node_type` that no link wants and inserts the missing ones, so an unchanged edge keeps its
+/// row.
+///
+/// # Errors
+///
+/// Returns a database error when the statement fails.
+async fn sync_anime_node_edges(
+    tx: &mut Transaction<'_, Postgres>,
+    anime_id: Uuid,
+    node_type: &str,
+    node_links: &[(Uuid, &str, &str)],
+) -> Result<(), Error> {
+    let node_ids: Vec<Uuid> = node_links.iter().map(|(node_id, _, _)| *node_id).collect();
+    let edge_types_from_anime: Vec<&str> = node_links
+        .iter()
+        .map(|(_, edge_type, _)| *edge_type)
+        .collect();
+    let edge_types_to_anime: Vec<&str> = node_links
+        .iter()
+        .map(|(_, _, edge_type)| *edge_type)
+        .collect();
     sqlx::query!(
-        "INSERT INTO graph_edge (from_id, from_node_type, to_id, to_node_type, edge_type)
-         SELECT $1, 'anime', company_id, 'company', role
-         FROM UNNEST($2::uuid[], $3::text[]) AS entry(company_id, role)
-         ON CONFLICT DO NOTHING",
+        r#"WITH linked AS (
+               SELECT * FROM UNNEST($3::uuid[], $4::text[], $5::text[])
+                 AS link(node_id, edge_type_from_anime, edge_type_to_anime)
+           ),
+           wanted AS (
+               SELECT $1::uuid AS from_id, 'anime' AS from_node_type, node_id AS to_id,
+                      $2::text AS to_node_type, edge_type_from_anime AS edge_type
+               FROM linked
+               UNION ALL
+               SELECT node_id, $2::text, $1::uuid, 'anime', edge_type_to_anime FROM linked
+           ),
+           removed AS (
+               DELETE FROM graph_edge stored
+               WHERE ((stored.from_id = $1 AND stored.from_node_type = 'anime'
+                       AND stored.to_node_type = $2)
+                   OR (stored.to_id = $1 AND stored.to_node_type = 'anime'
+                       AND stored.from_node_type = $2))
+                 AND NOT EXISTS (
+                     SELECT 1 FROM wanted
+                     WHERE wanted.from_id = stored.from_id
+                       AND wanted.to_id = stored.to_id
+                       AND wanted.edge_type = stored.edge_type
+                 )
+           )
+           INSERT INTO graph_edge (from_id, from_node_type, to_id, to_node_type, edge_type)
+           SELECT from_id, from_node_type, to_id, to_node_type, edge_type FROM wanted
+           ON CONFLICT DO NOTHING"#,
         anime_id,
-        &company_ids,
-        &roles,
+        node_type,
+        &node_ids,
+        &edge_types_from_anime as &[&str],
+        &edge_types_to_anime as &[&str],
     )
     .execute(&mut **tx)
     .await?;
-
-    sqlx::query!(
-        "INSERT INTO graph_edge (from_id, from_node_type, to_id, to_node_type, edge_type)
-         SELECT company_id, 'company', $1, 'anime', role
-         FROM UNNEST($2::uuid[], $3::text[]) AS entry(company_id, role)
-         ON CONFLICT DO NOTHING",
-        anime_id,
-        &company_ids,
-        &roles,
-    )
-    .execute(&mut **tx)
-    .await?;
-
     Ok(())
 }
 #[cfg(test)]
@@ -378,7 +371,7 @@ mod tests {
         .unwrap();
 
         let mut tx = pool.begin().await.unwrap();
-        replace_source_material_graph_edges(&mut tx, anime_a, &[source_id, source_id])
+        sync_source_material_graph_edges(&mut tx, anime_a, &[source_id, source_id])
             .await
             .unwrap();
         tx.commit().await.unwrap();
@@ -406,7 +399,7 @@ mod tests {
                 .unwrap();
 
         let mut tx = pool.begin().await.unwrap();
-        replace_company_graph_edges(&mut tx, anime_a, &[(company_id, "STUDIO".to_owned())])
+        sync_company_graph_edges(&mut tx, anime_a, &[(company_id, "STUDIO".to_owned())])
             .await
             .unwrap();
         tx.commit().await.unwrap();

@@ -988,7 +988,6 @@ mod tests {
             url: "https://cdn.example/poster.jpg".to_owned(),
         }];
         record.opening_themes = vec![AnimeThemeSongInput {
-            position: 0,
             title: "Tank!".to_owned(),
             artist: Some("The Seatbelts".to_owned()),
             episode_ranges: vec![postgres_db::EpisodeRangeInput {

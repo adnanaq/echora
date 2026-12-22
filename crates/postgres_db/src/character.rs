@@ -470,11 +470,11 @@ pub async fn save_character(
     let next_version = existing.version + 1;
     let now = crate::read_transaction_time(&mut tx).await?;
     update_character_row(&mut tx, input, next_version, now).await?;
-    replace_character_names(&mut tx, input).await?;
-    replace_character_traits_and_images(&mut tx, input).await?;
-    replace_character_attribute_maps(&mut tx, input).await?;
-    replace_character_animeography(&mut tx, input.character_id, &input.animeography).await?;
-    replace_character_mangaography(&mut tx, input.character_id, &input.mangaography).await?;
+    sync_character_names(&mut tx, input).await?;
+    sync_character_traits_and_images(&mut tx, input).await?;
+    sync_character_attribute_maps(&mut tx, input).await?;
+    sync_character_animeography(&mut tx, input.character_id, &input.animeography).await?;
+    sync_character_mangaography(&mut tx, input.character_id, &input.mangaography).await?;
     recompute_character_graph_edges(&mut tx, input.character_id).await?;
 
     let catalogue_change = if existing.merged_at.is_none() {
@@ -750,147 +750,153 @@ async fn update_character_row(
     Ok(())
 }
 
-/// Replaces a character's name variations and nicknames.
+/// Syncs a character's name variations and nicknames in place.
 ///
 /// # Errors
 ///
-/// Returns a database error when a query fails.
-async fn replace_character_names(
+/// Returns a database error when a statement fails.
+async fn sync_character_names(
     tx: &mut Transaction<'_, Postgres>,
     input: &SaveCharacterInput,
 ) -> Result<(), Error> {
     let name_variations = sort_unique(&input.name_variations);
     let nicknames = sort_unique(&input.nicknames);
     sqlx::query!(
-        "DELETE FROM character_name_variation WHERE character_id = $1",
-        input.character_id
-    )
-    .execute(&mut **tx)
-    .await?;
-    sqlx::query!(
-        "INSERT INTO character_name_variation (character_id, name_variation)
-         SELECT $1, name_variation FROM UNNEST($2::text[]) AS entry(name_variation)",
+        "WITH removed AS (
+             DELETE FROM character_name_variation
+             WHERE character_id = $1 AND name_variation <> ALL($2::text[])
+         )
+         INSERT INTO character_name_variation (character_id, name_variation)
+         SELECT $1, name_variation FROM UNNEST($2::text[]) AS entry(name_variation)
+         ON CONFLICT DO NOTHING",
         input.character_id,
-        &name_variations
+        &name_variations,
     )
     .execute(&mut **tx)
     .await?;
     sqlx::query!(
-        "DELETE FROM character_nickname WHERE character_id = $1",
-        input.character_id
-    )
-    .execute(&mut **tx)
-    .await?;
-    sqlx::query!(
-        "INSERT INTO character_nickname (character_id, nickname)
-         SELECT $1, nickname FROM UNNEST($2::text[]) AS entry(nickname)",
+        "WITH removed AS (
+             DELETE FROM character_nickname WHERE character_id = $1 AND nickname <> ALL($2::text[])
+         )
+         INSERT INTO character_nickname (character_id, nickname)
+         SELECT $1, nickname FROM UNNEST($2::text[]) AS entry(nickname)
+         ON CONFLICT DO NOTHING",
         input.character_id,
-        &nicknames
+        &nicknames,
     )
     .execute(&mut **tx)
     .await?;
     Ok(())
 }
 
-/// Replaces a character's traits and images.
+/// Syncs a character's traits and images in place.
 ///
 /// # Errors
 ///
-/// Returns a database error when a query fails.
-async fn replace_character_traits_and_images(
+/// Returns a database error when a statement fails.
+async fn sync_character_traits_and_images(
     tx: &mut Transaction<'_, Postgres>,
     input: &SaveCharacterInput,
 ) -> Result<(), Error> {
     let traits = sort_unique(&input.traits);
     let images = sort_unique(&input.images);
     sqlx::query!(
-        "DELETE FROM character_trait WHERE character_id = $1",
-        input.character_id
-    )
-    .execute(&mut **tx)
-    .await?;
-    sqlx::query!(
-        "INSERT INTO character_trait (character_id, trait)
-         SELECT $1, trait FROM UNNEST($2::text[]) AS entry(trait)",
+        "WITH removed AS (
+             DELETE FROM character_trait WHERE character_id = $1 AND trait <> ALL($2::text[])
+         )
+         INSERT INTO character_trait (character_id, trait)
+         SELECT $1, trait FROM UNNEST($2::text[]) AS entry(trait)
+         ON CONFLICT DO NOTHING",
         input.character_id,
-        &traits
+        &traits,
     )
     .execute(&mut **tx)
     .await?;
     sqlx::query!(
-        "DELETE FROM character_image WHERE character_id = $1",
-        input.character_id
-    )
-    .execute(&mut **tx)
-    .await?;
-    sqlx::query!(
-        "INSERT INTO character_image (character_id, source)
-         SELECT $1, source FROM UNNEST($2::text[]) AS entry(source)",
+        "WITH removed AS (
+             DELETE FROM character_image WHERE character_id = $1 AND source <> ALL($2::text[])
+         )
+         INSERT INTO character_image (character_id, source)
+         SELECT $1, source FROM UNNEST($2::text[]) AS entry(source)
+         ON CONFLICT DO NOTHING",
         input.character_id,
-        &images
+        &images,
     )
     .execute(&mut **tx)
     .await?;
     Ok(())
 }
 
-/// Replaces a character's attributes and structured spoiler attributes.
+/// Syncs a character's attributes and structured spoiler attributes in place.
+///
+/// Each map is keyed by its attribute name, so a value changes only on the row whose value
+/// differs.
 ///
 /// # Errors
 ///
-/// Returns a database error when a query fails.
-async fn replace_character_attribute_maps(
+/// Returns a database error when a statement fails.
+async fn sync_character_attribute_maps(
     tx: &mut Transaction<'_, Postgres>,
     input: &SaveCharacterInput,
 ) -> Result<(), Error> {
-    let (attribute_names, attribute_values): (Vec<String>, Vec<String>) =
-        input.attributes.clone().into_iter().unzip();
-    let (spoiler_names, spoiler_values): (Vec<String>, Vec<String>) =
-        input.spoiler_attributes.clone().into_iter().unzip();
+    let (attribute_names, attribute_values): (Vec<&str>, Vec<&str>) = input
+        .attributes
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .unzip();
+    let (spoiler_names, spoiler_values): (Vec<&str>, Vec<&str>) = input
+        .spoiler_attributes
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .unzip();
     sqlx::query!(
-        "DELETE FROM character_attribute WHERE character_id = $1",
-        input.character_id
-    )
-    .execute(&mut **tx)
-    .await?;
-    sqlx::query!(
-        "INSERT INTO character_attribute (character_id, attribute_name, attribute_value)
+        "WITH removed AS (
+             DELETE FROM character_attribute
+             WHERE character_id = $1 AND attribute_name <> ALL($2::text[])
+         )
+         INSERT INTO character_attribute AS stored (character_id, attribute_name, attribute_value)
          SELECT $1, attribute_name, attribute_value
-         FROM UNNEST($2::text[], $3::text[]) AS entry(attribute_name, attribute_value)",
+         FROM UNNEST($2::text[], $3::text[]) AS entry(attribute_name, attribute_value)
+         ON CONFLICT (character_id, attribute_name) DO UPDATE
+           SET attribute_value = excluded.attribute_value
+           WHERE stored.attribute_value IS DISTINCT FROM excluded.attribute_value",
         input.character_id,
-        &attribute_names,
-        &attribute_values
+        &attribute_names as &[&str],
+        &attribute_values as &[&str],
     )
     .execute(&mut **tx)
     .await?;
     sqlx::query!(
-        "DELETE FROM character_spoiler_attribute WHERE character_id = $1",
-        input.character_id
-    )
-    .execute(&mut **tx)
-    .await?;
-    sqlx::query!(
-        "INSERT INTO character_spoiler_attribute (character_id, spoiler_name, spoiler_value)
+        "WITH removed AS (
+             DELETE FROM character_spoiler_attribute
+             WHERE character_id = $1 AND spoiler_name <> ALL($2::text[])
+         )
+         INSERT INTO character_spoiler_attribute AS stored (character_id, spoiler_name, spoiler_value)
          SELECT $1, spoiler_name, spoiler_value
-         FROM UNNEST($2::text[], $3::text[]) AS entry(spoiler_name, spoiler_value)",
+         FROM UNNEST($2::text[], $3::text[]) AS entry(spoiler_name, spoiler_value)
+         ON CONFLICT (character_id, spoiler_name) DO UPDATE
+           SET spoiler_value = excluded.spoiler_value
+           WHERE stored.spoiler_value IS DISTINCT FROM excluded.spoiler_value",
         input.character_id,
-        &spoiler_names,
-        &spoiler_values
+        &spoiler_names as &[&str],
+        &spoiler_values as &[&str],
     )
     .execute(&mut **tx)
     .await?;
     Ok(())
 }
 
-/// Replaces the works a character appears in, each held by the work's page.
+/// Syncs the works a character appears in, in place, each held by the work's page.
 ///
-/// A page given twice keeps its strongest role, by the `character_role` rank.
+/// A page given twice keeps its strongest role, by the `character_role` rank. One statement
+/// deletes the pages the merge no longer lists, inserts new ones and updates a role only when
+/// it differs.
 ///
 /// # Errors
 ///
-/// Returns a database error when a query fails, such as a foreign-key error for an
+/// Returns a database error when the statement fails, such as a foreign-key error for an
 /// unknown role.
-async fn replace_character_animeography(
+async fn sync_character_animeography(
     tx: &mut Transaction<'_, Postgres>,
     character_id: Uuid,
     animeography: &[CharacterAppearanceInput],
@@ -907,43 +913,52 @@ async fn replace_character_animeography(
         .iter()
         .map(|appearance| appearance.role.as_str())
         .collect();
-
     sqlx::query!(
-        "DELETE FROM character_animeography WHERE character_id = $1",
-        character_id
-    )
-    .execute(&mut **tx)
-    .await?;
-    sqlx::query!(
-        "INSERT INTO character_animeography (
+        "WITH listed AS (
+             SELECT DISTINCT ON (entry.provider, entry.address)
+                    entry.provider, entry.address, entry.role
+             FROM UNNEST($2::text[], $3::text[], $4::text[]) AS entry(provider, address, role)
+             LEFT JOIN character_role role_order ON role_order.value = entry.role
+             ORDER BY entry.provider, entry.address, role_order.rank
+         ),
+         removed AS (
+             DELETE FROM character_animeography stored
+             WHERE stored.character_id = $1
+               AND NOT EXISTS (
+                   SELECT 1 FROM listed
+                   WHERE listed.provider = stored.anime_page_provider
+                     AND listed.address = stored.anime_page_address
+               )
+         )
+         INSERT INTO character_animeography AS stored (
              character_id, anime_page_provider, anime_page_address, role
          )
-         SELECT DISTINCT ON (entry.provider, entry.address)
-                $1, entry.provider, entry.address, entry.role
-         FROM UNNEST($2::text[], $3::text[], $4::text[]) AS entry(provider, address, role)
-         LEFT JOIN character_role role_order ON role_order.value = entry.role
-         ORDER BY entry.provider, entry.address, role_order.rank",
+         SELECT $1, provider, address, role FROM listed
+         ON CONFLICT (character_id, anime_page_provider, anime_page_address) DO UPDATE
+           SET role = excluded.role
+           WHERE stored.role IS DISTINCT FROM excluded.role",
         character_id,
         &providers as &[&str],
         &addresses as &[&str],
-        &roles as &[&str]
+        &roles as &[&str],
     )
     .execute(&mut **tx)
     .await?;
     Ok(())
 }
 
-/// Replaces the manga and novels a character appears in, each held by its provider identifier.
+/// Syncs the manga and novels a character appears in, in place, each held by its provider identifier.
 ///
 /// The source material is found by joining the identifier to `source_material_xref`, so
 /// source material stored after the character still reaches it. An identifier given twice
-/// keeps its strongest role, by the `character_role` rank.
+/// keeps its strongest role, by the `character_role` rank, and a role changes only when it
+/// differs.
 ///
 /// # Errors
 ///
-/// Returns a database error when a query fails, such as a foreign-key error for an
+/// Returns a database error when the statement fails, such as a foreign-key error for an
 /// unknown role.
-async fn replace_character_mangaography(
+async fn sync_character_mangaography(
     tx: &mut Transaction<'_, Postgres>,
     character_id: Uuid,
     mangaography: &[CharacterMangaographyInput],
@@ -959,26 +974,34 @@ async fn replace_character_mangaography(
             roles.push(&entry.role);
         }
     }
-
     sqlx::query!(
-        "DELETE FROM character_mangaography WHERE character_id = $1",
-        character_id
-    )
-    .execute(&mut **tx)
-    .await?;
-    sqlx::query!(
-        "INSERT INTO character_mangaography (
+        "WITH listed AS (
+             SELECT DISTINCT ON (entry.provider, entry.external_id)
+                    entry.provider, entry.external_id, entry.role
+             FROM UNNEST($2::text[], $3::text[], $4::text[]) AS entry(provider, external_id, role)
+             LEFT JOIN character_role role_order ON role_order.value = entry.role
+             ORDER BY entry.provider, entry.external_id, role_order.rank
+         ),
+         removed AS (
+             DELETE FROM character_mangaography stored
+             WHERE stored.character_id = $1
+               AND NOT EXISTS (
+                   SELECT 1 FROM listed
+                   WHERE listed.provider = stored.source_material_provider
+                     AND listed.external_id = stored.source_material_external_id
+               )
+         )
+         INSERT INTO character_mangaography AS stored (
              character_id, source_material_provider, source_material_external_id, role
          )
-         SELECT DISTINCT ON (entry.provider, entry.external_id)
-                $1, entry.provider, entry.external_id, entry.role
-         FROM UNNEST($2::text[], $3::text[], $4::text[]) AS entry(provider, external_id, role)
-         LEFT JOIN character_role role_order ON role_order.value = entry.role
-         ORDER BY entry.provider, entry.external_id, role_order.rank",
+         SELECT $1, provider, external_id, role FROM listed
+         ON CONFLICT (character_id, source_material_provider, source_material_external_id)
+           DO UPDATE SET role = excluded.role
+           WHERE stored.role IS DISTINCT FROM excluded.role",
         character_id,
         &providers as &[&str],
         &external_ids as &[&str],
-        &roles as &[&str]
+        &roles as &[&str],
     )
     .execute(&mut **tx)
     .await?;
@@ -1000,16 +1023,6 @@ pub(crate) async fn recompute_characters_graph_edges(
 ) -> Result<(), Error> {
     sqlx::query!(
         r#"
-        DELETE FROM graph_edge
-        WHERE (from_id = ANY($1) AND from_node_type = 'character' AND edge_type = 'APPEARS_IN')
-           OR (to_id = ANY($1) AND to_node_type = 'character' AND edge_type = 'FEATURES')
-        "#,
-        character_ids
-    )
-    .execute(&mut **tx)
-    .await?;
-    sqlx::query!(
-        r#"
         -- reached_anime holds every (character, anime) pair the characters reach, once each.
         WITH reached_anime AS (
             SELECT DISTINCT appearance.character_id, anime_page.anime_id
@@ -1019,11 +1032,31 @@ pub(crate) async fn recompute_characters_graph_edges(
              AND anime_page.address = appearance.anime_page_address
             JOIN anime ON anime.id = anime_page.anime_id AND anime.deleted_at IS NULL
             WHERE appearance.character_id = ANY($1)
+        ),
+        wanted AS (
+            SELECT anime_id AS from_id, 'anime' AS from_node_type, character_id AS to_id,
+                   'character' AS to_node_type, 'FEATURES' AS edge_type
+            FROM reached_anime
+            UNION ALL
+            SELECT character_id, 'character', anime_id, 'anime', 'APPEARS_IN' FROM reached_anime
+        ),
+        -- Only the edges no reached pair wants are deleted, so an unchanged edge keeps its row.
+        removed AS (
+            DELETE FROM graph_edge stored
+            WHERE ((stored.from_id = ANY($1) AND stored.from_node_type = 'character'
+                    AND stored.edge_type = 'APPEARS_IN')
+                OR (stored.to_id = ANY($1) AND stored.to_node_type = 'character'
+                    AND stored.edge_type = 'FEATURES'))
+              AND NOT EXISTS (
+                  SELECT 1 FROM wanted
+                  WHERE wanted.from_id = stored.from_id
+                    AND wanted.to_id = stored.to_id
+                    AND wanted.edge_type = stored.edge_type
+              )
         )
         INSERT INTO graph_edge (from_id, from_node_type, to_id, to_node_type, edge_type)
-        SELECT anime_id, 'anime', character_id, 'character', 'FEATURES' FROM reached_anime
-        UNION ALL
-        SELECT character_id, 'character', anime_id, 'anime', 'APPEARS_IN' FROM reached_anime
+        SELECT from_id, from_node_type, to_id, to_node_type, edge_type FROM wanted
+        ON CONFLICT DO NOTHING
         "#,
         character_ids
     )

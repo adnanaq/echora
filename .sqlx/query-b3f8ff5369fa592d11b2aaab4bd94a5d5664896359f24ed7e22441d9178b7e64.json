@@ -1,0 +1,15 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH removed AS (\n             DELETE FROM anime_synonym WHERE anime_id = $1 AND synonym <> ALL($2::text[])\n         )\n         INSERT INTO anime_synonym (anime_id, synonym)\n         SELECT $1, synonym FROM UNNEST($2::text[]) AS entry(synonym)\n         ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "b3f8ff5369fa592d11b2aaab4bd94a5d5664896359f24ed7e22441d9178b7e64"
+}
