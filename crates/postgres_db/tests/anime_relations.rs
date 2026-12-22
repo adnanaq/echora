@@ -10,7 +10,8 @@ mod support;
 use echora_domain::{EntityType, PageKey, Provider};
 use postgres_db::{
     AnimeCompanyInput, AnimeRelationInput, AnimeRelationsAndGraphInput, AnimeSourceMaterialInput,
-    CompanyXrefInput, PageSource, SourceMaterialXrefInput, link_anime_source_page, save_anime,
+    CompanyXrefInput, Error, PageSource, SourceMaterialXrefInput, link_anime_source_page,
+    save_anime,
 };
 use sqlx::PgPool;
 use url::Url;
@@ -82,6 +83,62 @@ async fn count_anime_edges(pool: &PgPool, first_id: Uuid, second_id: Uuid) -> i6
     .unwrap_or(-1)
 }
 
+async fn read_anime_pair_edges(
+    pool: &PgPool,
+    first_id: Uuid,
+    second_id: Uuid,
+) -> Vec<(Uuid, Uuid, String)> {
+    sqlx::query_as(
+        "SELECT from_id, to_id, edge_type FROM graph_edge
+         WHERE (from_id = $1 AND to_id = $2) OR (from_id = $2 AND to_id = $1)
+         ORDER BY from_id = $1 DESC",
+    )
+    .bind(first_id)
+    .bind(second_id)
+    .fetch_all(pool)
+    .await
+    .expect("read the pair's edges")
+}
+
+fn build_relation_to_page(relation_type: &str, address: &str) -> AnimeRelationsAndGraphInput {
+    AnimeRelationsAndGraphInput {
+        relations: vec![AnimeRelationInput {
+            provider: Provider::Mal,
+            relation_type: relation_type.to_owned(),
+            target_page_source: PageSource {
+                page_key: PageKey::new(Provider::Mal, EntityType::Anime, address)
+                    .expect("valid page key"),
+                source: Some(
+                    Url::parse(&format!("https://myanimelist.net/anime/{address}"))
+                        .expect("valid URL"),
+                ),
+                title: None,
+            },
+        }],
+        ..AnimeRelationsAndGraphInput::default()
+    }
+}
+
+async fn insert_graph_edge(
+    pool: &PgPool,
+    from: (Uuid, &str),
+    to: (Uuid, &str),
+    edge_type: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO graph_edge (from_id, from_node_type, to_id, to_node_type, edge_type)
+         VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(from.0)
+    .bind(from.1)
+    .bind(to.0)
+    .bind(to.1)
+    .bind(edge_type)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
 #[sqlx::test(migrations = "./migrations")]
 async fn link_anime_source_page_invalid_link_returns_error(pool: PgPool) {
     let owning_anime_id = insert_unmerged_anime(&pool).await;
@@ -130,7 +187,9 @@ async fn link_anime_source_page_repeated_link_resolves_nothing(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn save_anime_relation_to_stored_anime_resolves_then_clears_graph_edges(pool: PgPool) {
+async fn save_anime_relation_to_stored_anime_resolves_retypes_then_clears_graph_edges(
+    pool: PgPool,
+) {
     let sequel_anime_id = insert_unmerged_anime(&pool).await;
     let prequel_anime_id = insert_unmerged_anime(&pool).await;
     link_anime_source_page(
@@ -140,37 +199,116 @@ async fn save_anime_relation_to_stored_anime_resolves_then_clears_graph_edges(po
     )
     .await
     .expect("link the sequel's page");
-    let sequel_relation = AnimeRelationsAndGraphInput {
-        relations: vec![AnimeRelationInput {
-            provider: Provider::Mal,
-            relation_type: "SEQUEL".to_owned(),
-            target_page_source: PageSource {
-                page_key: PageKey::new(Provider::Mal, EntityType::Anime, "2")
-                    .expect("valid page key"),
-                source: Some(Url::parse("https://myanimelist.net/anime/2").expect("valid URL")),
-                title: None,
-            },
-        }],
-        ..AnimeRelationsAndGraphInput::default()
+    let expected_edges = |types: &[(bool, &str)]| -> Vec<(Uuid, Uuid, String)> {
+        types
+            .iter()
+            .map(|(is_forward, edge_type)| {
+                let (from_id, to_id) = if *is_forward {
+                    (prequel_anime_id, sequel_anime_id)
+                } else {
+                    (sequel_anime_id, prequel_anime_id)
+                };
+                (from_id, to_id, (*edge_type).to_owned())
+            })
+            .collect()
     };
 
-    save_anime_with_relations(&pool, prequel_anime_id, 1, "work-v1", sequel_relation)
+    let saves = [
+        (
+            "SEQUEL",
+            expected_edges(&[(true, "SEQUEL"), (false, "PREQUEL")]),
+        ),
+        (
+            "CROSSOVER",
+            expected_edges(&[(true, "CROSSOVER"), (false, "CROSSOVER")]),
+        ),
+        ("ADAPTATION", expected_edges(&[(true, "ADAPTATION")])),
+    ];
+    for (version, (relation_type, edges)) in (1..).zip(saves) {
+        save_anime_with_relations(
+            &pool,
+            prequel_anime_id,
+            version,
+            &format!("work-v{version}"),
+            build_relation_to_page(relation_type, "2"),
+        )
         .await
         .expect("save the relation");
-    let edges_after_relation = count_anime_edges(&pool, prequel_anime_id, sequel_anime_id).await;
+
+        assert_eq!(
+            read_anime_pair_edges(&pool, prequel_anime_id, sequel_anime_id).await,
+            edges,
+            "{relation_type}"
+        );
+    }
     save_anime_with_relations(
         &pool,
         prequel_anime_id,
-        2,
-        "work-v2",
+        4,
+        "work-v4",
         AnimeRelationsAndGraphInput::default(),
     )
     .await
     .expect("save without the relation");
-    let edges_after_removal = count_anime_edges(&pool, prequel_anime_id, sequel_anime_id).await;
 
-    assert_eq!(edges_after_relation, 2);
-    assert_eq!(edges_after_removal, 0);
+    assert_eq!(
+        count_anime_edges(&pool, prequel_anime_id, sequel_anime_id).await,
+        0
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn graph_edge_wrong_shape_or_second_work_pair_edge_is_refused(pool: PgPool) {
+    let (first_work, second_work, company) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+
+    for (from, to, edge_type) in [
+        ((first_work, "anime"), (second_work, "anime"), "STUDIO"),
+        ((first_work, "anime"), (company, "company"), "SEQUEL"),
+        ((company, "company"), (first_work, "anime"), "ADAPTED_FROM"),
+        ((first_work, "anime"), (company, "person"), "STUDIO"),
+    ] {
+        let shape_error = insert_graph_edge(&pool, from, to, edge_type)
+            .await
+            .expect_err("an edge type between node types it does not join is refused");
+        assert!(
+            Error::from(shape_error).is_foreign_key_violation(),
+            "{edge_type} {} -> {}",
+            from.1,
+            to.1
+        );
+    }
+
+    insert_graph_edge(
+        &pool,
+        (first_work, "anime"),
+        (second_work, "anime"),
+        "SEQUEL",
+    )
+    .await
+    .expect("a work pair's first edge each way is stored");
+    insert_graph_edge(
+        &pool,
+        (second_work, "anime"),
+        (first_work, "anime"),
+        "PREQUEL",
+    )
+    .await
+    .expect("the reverse edge is stored");
+    let pair_error = insert_graph_edge(
+        &pool,
+        (first_work, "anime"),
+        (second_work, "anime"),
+        "SIDE_STORY",
+    )
+    .await
+    .expect_err("a second edge the same way between two works is refused");
+    assert!(Error::from(pair_error).is_unique_violation());
+
+    for role in ["STUDIO", "PRODUCER"] {
+        insert_graph_edge(&pool, (first_work, "anime"), (company, "company"), role)
+            .await
+            .expect("a company keeps one edge per role with the same work");
+    }
 }
 
 #[sqlx::test(migrations = "./migrations")]

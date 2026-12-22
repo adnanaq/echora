@@ -526,4 +526,51 @@ mod tests {
         );
         assert!(invert_anime_relation_type("INVALID").is_err());
     }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn graph_edge_shape_allows_every_relation_and_inverse_between_works_and_links_both_ways(
+        pool: sqlx::PgPool,
+    ) {
+        let edge_shapes: BTreeSet<(String, String, String)> =
+            sqlx::query_as("SELECT edge_type, from_node_type, to_node_type FROM graph_edge_shape")
+                .fetch_all(&pool)
+                .await
+                .expect("read the edge shapes")
+                .into_iter()
+                .collect();
+        let relation_types: Vec<String> =
+            sqlx::query_scalar("SELECT value FROM anime_relation_type")
+                .fetch_all(&pool)
+                .await
+                .expect("read the relation types");
+
+        let mut expected_pair_types = BTreeSet::new();
+        for relation_type in &relation_types {
+            let inverse = invert_anime_relation_type(relation_type)
+                .expect("every stored relation type has an inversion rule");
+            expected_pair_types.insert(relation_type.as_str());
+            expected_pair_types.extend(inverse);
+        }
+        let pair_types: BTreeSet<&str> = edge_shapes
+            .iter()
+            .filter(|(_, from_node_type, to_node_type)| {
+                from_node_type == "anime" && to_node_type == "anime"
+            })
+            .map(|(edge_type, _, _)| edge_type.as_str())
+            .collect();
+        assert_eq!(pair_types, expected_pair_types);
+
+        let node_type_links: BTreeSet<(&str, &str)> = edge_shapes
+            .iter()
+            .map(|(_, from_node_type, to_node_type)| {
+                (from_node_type.as_str(), to_node_type.as_str())
+            })
+            .collect();
+        for (edge_type, from_node_type, to_node_type) in &edge_shapes {
+            assert!(
+                node_type_links.contains(&(to_node_type.as_str(), from_node_type.as_str())),
+                "{edge_type} from {from_node_type} to {to_node_type} has no shape back"
+            );
+        }
+    }
 }

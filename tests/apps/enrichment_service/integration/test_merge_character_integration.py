@@ -3,8 +3,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import shutil
-import subprocess
 from datetime import UTC, datetime
 from unittest.mock import create_autospec
 
@@ -28,6 +26,8 @@ from postgres_proto.v1.postgres_service_pb2 import (
 from shared_proto.v1 import anime_pb2
 from shared_proto.v1.merge_pb2 import PageKey, PageResponse, StoredPage
 
+from tests.apps.enrichment_service.integration.conftest import CatalogueService
+
 pytestmark = pytest.mark.integration
 
 _FIVE_CHARACTERS_PER_PROVIDER: list[tuple[str, list[str]]] = [
@@ -49,30 +49,10 @@ _FIVE_CHARACTERS_PER_PROVIDER: list[tuple[str, list[str]]] = [
 ]
 
 
-def _run_psql(sql: str, variables: dict[str, str] | None = None) -> str:
-    docker_bin = shutil.which("docker") or "/usr/bin/docker"
-    var_flags = "".join(f" -v {key}={val}" for key, val in (variables or {}).items())
-    proc = subprocess.run(  # noqa: S603
-        [
-            docker_bin,
-            "exec",
-            "-i",
-            "echora-dev-postgres",
-            "sh",
-            "-c",
-            'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1 -At'
-            + var_flags,
-        ],
-        input=sql,
-        text=True,
-        capture_output=True,
-        check=True,
-    )
-    return proc.stdout.strip()
-
-
 @pytest.mark.asyncio
-async def test_merge_character_with_postgres_store_page_end_to_end() -> None:
+async def test_merge_character_with_postgres_store_page_end_to_end(
+    catalogue_service: CatalogueService,
+) -> None:
     server = grpc.aio.server()
     enrichment_service_pb2_grpc.add_EnrichmentServiceServicer_to_server(
         EnrichmentRoutes(runtime=create_autospec(EnrichmentRuntime, instance=True)),
@@ -124,7 +104,7 @@ async def test_merge_character_with_postgres_store_page_end_to_end() -> None:
             )
         ],
     )
-    postgres_target = os.getenv("POSTGRES_SERVICE_ADDR", "localhost:8004")
+    postgres_target = catalogue_service.address
     try:
         async with (
             grpc.aio.insecure_channel(f"127.0.0.1:{port}") as enrichment_channel,
@@ -156,110 +136,99 @@ async def test_merge_character_with_postgres_store_page_end_to_end() -> None:
 
 
 @pytest.mark.asyncio
-async def test_merge_character_five_per_provider_end_to_end() -> None:
+async def test_merge_character_five_per_provider_end_to_end(
+    catalogue_service: CatalogueService,
+) -> None:
     enrichment_target = os.getenv("ENRICHMENT_SERVICE_ADDR", "localhost:8002")
-    postgres_target = os.getenv("POSTGRES_SERVICE_ADDR", "localhost:8004")
+    postgres_target = catalogue_service.address
     created_ids: list[str] = []
 
-    try:
-        async with (
-            grpc.aio.insecure_channel(enrichment_target) as enrichment_channel,
-            grpc.aio.insecure_channel(postgres_target) as postgres_channel,
-        ):
-            enrichment_stub = enrichment_service_pb2_grpc.EnrichmentServiceStub(
-                enrichment_channel
-            )
-            postgres_stub = postgres_service_pb2_grpc.PostgresServiceStub(
-                postgres_channel
-            )
+    async with (
+        grpc.aio.insecure_channel(enrichment_target) as enrichment_channel,
+        grpc.aio.insecure_channel(postgres_target) as postgres_channel,
+    ):
+        enrichment_stub = enrichment_service_pb2_grpc.EnrichmentServiceStub(
+            enrichment_channel
+        )
+        postgres_stub = postgres_service_pb2_grpc.PostgresServiceStub(postgres_channel)
 
-            for provider, addresses in _FIVE_CHARACTERS_PER_PROVIDER:
-                for address in addresses:
-                    fetched = await enrichment_stub.FetchPage(
-                        FetchPageRequest(
-                            page_key=PageKey(
-                                provider=provider,
-                                entity_type=anime_pb2.ENTITY_TYPE_CHARACTER,
-                                address=address,
-                            )
-                        ),
-                        timeout=30,
-                    )
-                    assert not fetched.page.is_not_found, (
-                        f"{provider}:{address} returned not_found"
-                    )
-                    assert not fetched.page.is_dead, f"{provider}:{address} is dead"
-                    await postgres_stub.StorePage(StorePageRequest(page=fetched.page))
-
-                    char_id = generate_entity_id()
-                    created_ids.append(char_id)
-                    await asyncio.to_thread(
-                        _run_psql,
-                        (
-                            "INSERT INTO character (id, name) VALUES (:'char_id', 'Test Char');\n"
-                            "INSERT INTO character_source (character_id, provider, entity_type, address) "
-                            "VALUES (:'char_id', :'provider', 'character', :'address');"
-                        ),
-                        {
-                            "char_id": char_id,
-                            "provider": provider,
-                            "address": address,
-                        },
-                    )
-
-                    loaded = await postgres_stub.LoadCharacter(
-                        LoadCharacterRequest(character_id=char_id)
-                    )
-                    assert len(loaded.source_pages) == 1
-                    merged = await enrichment_stub.MergeCharacter(
-                        MergeCharacterRequest(
-                            character_id=char_id,
-                            source_pages=loaded.source_pages,
-                            corrections=loaded.corrections,
+        for provider, addresses in _FIVE_CHARACTERS_PER_PROVIDER:
+            for address in addresses:
+                fetched = await enrichment_stub.FetchPage(
+                    FetchPageRequest(
+                        page_key=PageKey(
+                            provider=provider,
+                            entity_type=anime_pb2.ENTITY_TYPE_CHARACTER,
+                            address=address,
                         )
-                    )
-                    assert merged.character.id == char_id
-                    assert merged.character.name
-                    assert merged.character.sources
+                    ),
+                    timeout=30,
+                )
+                assert not fetched.page.is_not_found, (
+                    f"{provider}:{address} returned not_found"
+                )
+                assert not fetched.page.is_dead, f"{provider}:{address} is dead"
+                await postgres_stub.StorePage(StorePageRequest(page=fetched.page))
 
-                    saved_first = await postgres_stub.SaveCharacter(
-                        SaveCharacterRequest(
-                            character_id=char_id,
-                            expected_version=loaded.version,
-                            merge_version=1,
-                            character=merged.character,
-                        )
-                    )
-                    assert saved_first.has_changed is True
-                    assert saved_first.version == loaded.version + 1
+                char_id = generate_entity_id()
+                created_ids.append(char_id)
+                await asyncio.to_thread(
+                    catalogue_service.run_sql,
+                    (
+                        "INSERT INTO character (id, name) VALUES (:'char_id', 'Test Char');\n"
+                        "INSERT INTO character_source (character_id, provider, entity_type, address) "
+                        "VALUES (:'char_id', :'provider', 'character', :'address');"
+                    ),
+                    {
+                        "char_id": char_id,
+                        "provider": provider,
+                        "address": address,
+                    },
+                )
 
-                    loaded_again = await postgres_stub.LoadCharacter(
-                        LoadCharacterRequest(character_id=char_id)
+                loaded = await postgres_stub.LoadCharacter(
+                    LoadCharacterRequest(character_id=char_id)
+                )
+                assert len(loaded.source_pages) == 1
+                merged = await enrichment_stub.MergeCharacter(
+                    MergeCharacterRequest(
+                        character_id=char_id,
+                        source_pages=loaded.source_pages,
+                        corrections=loaded.corrections,
                     )
-                    merged_again = await enrichment_stub.MergeCharacter(
-                        MergeCharacterRequest(
-                            character_id=char_id,
-                            source_pages=loaded_again.source_pages,
-                            corrections=loaded_again.corrections,
-                        )
+                )
+                assert merged.character.id == char_id
+                assert merged.character.name
+                assert merged.character.sources
+
+                saved_first = await postgres_stub.SaveCharacter(
+                    SaveCharacterRequest(
+                        character_id=char_id,
+                        expected_version=loaded.version,
+                        merge_version=1,
+                        character=merged.character,
                     )
-                    saved_second = await postgres_stub.SaveCharacter(
-                        SaveCharacterRequest(
-                            character_id=char_id,
-                            expected_version=loaded_again.version,
-                            merge_version=1,
-                            character=merged_again.character,
-                        )
+                )
+                assert saved_first.has_changed is True
+                assert saved_first.version == loaded.version + 1
+
+                loaded_again = await postgres_stub.LoadCharacter(
+                    LoadCharacterRequest(character_id=char_id)
+                )
+                merged_again = await enrichment_stub.MergeCharacter(
+                    MergeCharacterRequest(
+                        character_id=char_id,
+                        source_pages=loaded_again.source_pages,
+                        corrections=loaded_again.corrections,
                     )
-                    assert saved_second.has_changed is False
-                    assert saved_second.version == saved_first.version
-    finally:
-        for cid in created_ids:
-            await asyncio.to_thread(
-                _run_psql,
-                (
-                    "DELETE FROM outbox WHERE entity_id = :'char_id';\n"
-                    "DELETE FROM character WHERE id = :'char_id';"
-                ),
-                {"char_id": cid},
-            )
+                )
+                saved_second = await postgres_stub.SaveCharacter(
+                    SaveCharacterRequest(
+                        character_id=char_id,
+                        expected_version=loaded_again.version,
+                        merge_version=1,
+                        character=merged_again.character,
+                    )
+                )
+                assert saved_second.has_changed is False
+                assert saved_second.version == saved_first.version

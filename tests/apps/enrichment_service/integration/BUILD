@@ -1,7 +1,13 @@
+python_test_utils(
+    name="conftest",
+    sources=["conftest.py"],
+    dependencies=["//:reqs0#pytest"],
+)
+
 python_tests(
     name="integration",
-    # These files share the running dev services and database, so they run in one
-    # pytest process, one after another, instead of racing for the same pages.
+    # These files share the dev Enrichment Service and one throwaway PostgreSQL Service
+    # (conftest.py), so they run in one pytest process, one after another.
     batch_compatibility_tag="enrichment-service-dev-stack",
     dependencies=[
         "//:reqs0#pytest",
