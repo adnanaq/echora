@@ -805,7 +805,7 @@ The workflow computes `refresh_after` and passes it with the call: `REFRESH_AFTE
 
 - ~~**A work** (`DeleteAnime`, such as when merged into another): its page links are removed, so the surviving work can claim those pages as sources; its own `anime_related_anime` rows are deleted; and every `graph_edge` row from or to it is deleted. Relations other works assert towards it keep their page key and need no change: once the page leaves the deleted work, the join finds no target, or the work that holds the page next. (ECHO-107) (ECHO-133)~~
   - ~~Characters whose `character_animeography` rows reach the work through those pages get a new version and `character.updated`, since their `anime_ids` change. (ECHO-107)~~
-- ~~**An episode**: its page links and every `graph_edge` row from or to it are deleted. (ECHO-103)~~
+- ~~**An episode**: its page links are deleted. (ECHO-103)~~ Episodes are not graph nodes, so no edge names one (~~ECHO-192~~).
 - **A character** (by the character merge or the cleanup job): its page links, its `character_animeography` rows and every `graph_edge` row from or to it are deleted. (P-ECHO-23) (ECHO-116)
 - In every case the version increases once more, and the `deleted` event is written to the outbox, by the method that deletes the entity.
 - Nothing deletes an entity's row. `graph_edge` has no foreign key to its nodes, so a row deleted outside the service would leave its edges behind. Tests therefore run on databases of their own, which they drop afterwards: every Rust database test is a `#[sqlx::test]`, and the end-to-end tests start their own PostgreSQL Service (~~ECHO-192~~).
