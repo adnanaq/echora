@@ -42,7 +42,7 @@ Mapping a page to the canonical model happens in memory during each merge and is
 
 ## Entity Relationship Diagrams
 
-The schema is split into eight diagrams. Lookup tables (`anime_type`, `provider` and the others in [[#Lookup Tables]]) and the shared name tables (`genre`, `tag` and the others) are left out, since each is a single `value` or `name` column. `language` and `country` are single-column too, but get a diagram of their own, since columns of several entities reference them.
+The schema is split into seven diagrams. Lookup tables (`anime_type`, `provider` and the others in [[#Lookup Tables]]) and the shared name tables (`genre`, `tag` and the others) are left out, since each is a single `value` or `name` column. Language and country codes are column types, not tables, so [[#Language and country codes]] lists the columns that hold them instead of a diagram (~~ECHO-191~~).
 
 ### Provider pages and the entities built from them
 
@@ -491,47 +491,12 @@ erDiagram
 
 ### Language and country codes
 
-~~Every language column holds a BCP 47 code and every country column an ISO 3166-1 code, each stored once in `language` or `country`. Reads need no join, since the code is the value shown; the references make these two tables the one place every code lives. (ECHO-133)~~
+Every language column holds a BCP 47 tag in canonical form and every country column an ISO 3166-1 alpha-2 code. The Enrichment Service's canonical model standardizes each code before it is saved, so the columns only check a code's shape. Two domains carry the checks, so each rule is written once (~~ECHO-191~~):
 
-```mermaid
-erDiagram
-  direction LR
-  language ||--o{ anime_title : "titles in"
-  language ||--o{ episode_title : "titles in"
-  language ||--o{ external_source : "page in"
-  language ||--o{ anime_streaming_source_subtitle_language : "subtitles in"
-  country ||--o{ anime : "country of origin"
+- **`language_code`** accepts a canonical tag (RFC 5646 sections 2.1 and 4.5): a language, then an optional script, region, variants, extensions and private use, in canonical case and without extended language subtags (`ja`, `zh-Hant`, `pt-BR`, `es-419`, `ja-Latn`, `und`). Used by `anime_title.language`, `episode_title.language`, `external_source.language` and `anime_streaming_source_subtitle_language.language`.
+- **`country_code`** accepts two upper-case letters (`JP`). Used by `anime.country_of_origin`.
 
-  language {
-    text code PK
-  }
-  country {
-    text code PK
-  }
-  anime_title {
-    uuid anime_id PK
-    text language PK
-    text title
-  }
-  episode_title {
-    uuid episode_id PK
-    text language PK
-    text title
-  }
-  external_source {
-    text source PK
-    text platform
-    text language FK
-  }
-  anime_streaming_source_subtitle_language {
-    bigint streaming_source_id PK
-    text language PK
-  }
-  anime {
-    uuid id PK
-    text country_of_origin FK
-  }
-```
+`NOT NULL` is set on each column, not on the domain, as the PostgreSQL documentation advises. A code a domain refuses fails the save as an invalid argument. Reads need no join, since the code is the value shown, and a display name in any language is read from the code, never stored.
 
 ### Relations, source material and companies
 
@@ -708,7 +673,7 @@ WHERE r.from_anime_id = 'uuid-a';
 
 ~~**Write order.** A save upserts rows in shared tables (`genre`, `tag`, `company`, `source_material`, `character`, `graph_edge`) inside one transaction. Each save sorts its keys and writes every table in a fixed order, so two refreshes saving at the same time take their locks in the same order and cannot deadlock. (ECHO-98)~~
 
-~~The shared tables ECHO-133 adds follow the same order: `language` and `country` first, since other shared rows reference them, then `external_source`, `trailer` and `theme`, each upserted with `ON CONFLICT DO NOTHING` in sorted key order before the work's own rows. (ECHO-133)~~
+The shared tables `external_source`, `trailer` and `theme` follow the same order, each upserted with `ON CONFLICT DO NOTHING` in sorted key order before the work's own rows (~~ECHO-133~~). Language and country codes add no step, since their columns check them in place (~~ECHO-191~~).
 
 **Version.** An entity's `version` increases with every change to the entity or to what its merge reads. A merge that loaded before such a change then fails its version check and starts again from a fresh load. Versions only need to grow, so a version without an event of its own is fine.
 
@@ -821,7 +786,7 @@ Every table is in fifth normal form:
 - **1NF.** No column holds a list or group. Titles, genres, streaming links and every other list become rows.
 - **2NF and 3NF.** Every column describes the whole key of its own table and nothing else. A related work's title is not copied onto the relation, a theme song's episodes are not copied onto the song, and nothing that belongs to another entity is stored twice.
   - ~~A fact about a URL or a name is stored once, keyed by it, in a shared table: a URL's platform and language in `external_source`, a trailer's title and thumbnail in `trailer`, a theme's description in `theme`. A work's own tables hold only what depends on the work too, such as a link's `label`. (ECHO-133)~~
-  - ~~Every language is a BCP 47 code and every country an ISO 3166-1 code, each stored once in `language` or `country` and referenced from every column that holds one: titles, external sources, subtitle languages and `country_of_origin`. One convention holds everywhere, and a code the model did not standardize cannot be stored. (ECHO-133)~~
+  - Every language is a canonical BCP 47 tag and every country an ISO 3166-1 alpha-2 code, checked by the `language_code` and `country_code` domains on every column that holds one: titles, external sources, subtitle languages and `country_of_origin`. One convention holds everywhere, and a code not in canonical form cannot be stored (~~ECHO-191~~).
   - ~~A relation's target work and an episode character's character are found by joining their page to its source table, never stored beside the page they follow from. (ECHO-133) (ECHO-104)~~
 - **4NF.** Facts that vary independently get separate tables. A streaming entry's subtitle languages are their own table, apart from its regions and flags.
 - **5NF.** A table with three or more key columns exists only when the fact really involves all of them together. `anime_company (anime_id, company_id, role)` stays three-way, because a company can animate one work and finance another, so the role cannot be rebuilt from two-way tables.
@@ -834,7 +799,7 @@ Every table is in fifth normal form:
 | ~~**Shared name tables**~~ | ~~Genres, tags, demographics, content warnings and character traits are rows in `genre`, `tag`, `demographic`, `content_warning` and `trait`, linked per entity, so each name is stored once. (ECHO-93)~~ |
 | **`episode_count` is the provider's total** | It is the number of episodes providers report for the work, which can be ahead of the episodes stored. It is not a count of `episode` rows. |
 | **`score_weighted`, `score_mean`, `score_median` are columns** | `ScoreCalculations` has exactly three values, each depending only on the work, so the work's row holds them as three typed columns. A table of three name and value rows would lose the typed columns and their checks, and gains nothing, since the number of values never varies. |
-| ~~**`language` and `country` hold only the code**~~ | ~~The model standardizes each code before it is saved, so the table's only job is to be the one place every code column references. Reads need no join, since the code is the value shown; a display name in any language comes from the code when read. (ECHO-133)~~ |
+| **Language and country codes are column types** | The model standardizes each code before it is saved, so each column only checks the code's shape through the `language_code` or `country_code` domain, and no table holds the codes. A save pays no extra upsert or lock for them. Reads need no join, since the code is the value shown; a display name in any language comes from the code when read (~~ECHO-191~~). |
 | **Shared tables keyed by URL or name** | `external_source`, `trailer` and `theme` hold what depends on the URL or name alone, written in sorted key order like `genre`, so concurrent saves cannot deadlock. Rows no work uses any more are removed by the cleanup job. (ECHO-133) (ECHO-116) |
 | ~~**`graph_edge` is the one stored projection**~~ | ~~It exists for the recursive graph reads. Everything else that could be derived, such as a relation's target work, is found by a join when read. (ECHO-133)~~ |
 | ~~**Hiatus history**~~ | ~~Each change of the hiatus snapshot adds a row to `anime_hiatus`, so the frontend can show a work's pauses. The current hiatus is the latest row. (ECHO-101)~~ |
@@ -860,7 +825,7 @@ The canonical model in `anime.py` and `anime.proto` is the only vocabulary. Ever
 | Single nested object | Columns `<field>_<subfield>`; a subfield that already names its field keeps its own name; an object with many subfields gets a one-to-one table `<entity>_<field>` | `score.weighted` → `score_weighted`; `aired_dates.aired_from` → `aired_from`; `broadcast` → `anime_broadcast` |
 | Nested object of lists | One table `<entity>_<field in singular>`, with a type column whose values are the subfield names in singular | `images.covers` → `anime_image` with `image_type = 'cover'` |
 | Link between two entities | A table `<entity>_<entity>`; the model fields read from it are listed in [[#Where Each Model Field Is Stored]] | `anime_company` gives `Anime.companies` |
-| Value shared across entities | A table named after the value, keyed by it | `genre`, `theme`, `trailer`, `external_source`, `language`, `country` |
+| Value shared across entities | A table named after the value, keyed by it | `genre`, `theme`, `trailer`, `external_source` |
 
 - A URL column is named `source`, or `<subject>_source` when a table holds more than one URL, such as `trailer.thumbnail_source`.
 - Booleans start with `is_` or `has_`, and a number with a unit names it, such as `duration_seconds`, in the model and the database alike.
@@ -1004,17 +969,21 @@ CREATE TABLE mood (name text PRIMARY KEY);
 CREATE TABLE feel_type (value text PRIMARY KEY);
 INSERT INTO feel_type VALUES ('atmosphere'), ('mood');
 
--- Language and country codes, one row per code in use, added by the save that first uses
--- one, like the names above. The model has already checked and standardized every code
--- (LanguageCode, CountryCode), so a row holds only the key: the code is the whole fact,
--- and a display name in any language is read from the code, never stored. (ECHO-133)
-CREATE TABLE language (
-  code  text PRIMARY KEY CHECK (code <> '')    -- BCP 47 tag, e.g. 'ja', 'pt-BR', 'zh-Hant'; 'und' when unknown
+-- Language and country codes. The model has already standardized every code
+-- (LanguageCode, CountryCode), so a column only checks the code's shape; a display name
+-- in any language is read from the code, never stored. NOT NULL belongs on each column,
+-- not on the domain. (ECHO-191)
+--
+-- A BCP 47 tag in canonical form (RFC 5646 sections 2.1 and 4.5): a language, then an
+-- optional script, region, variants, extensions and private use, in canonical case and
+-- without extended language subtags, or a private-use tag alone.
+-- e.g. 'ja', 'zh-Hant', 'pt-BR', 'es-419', 'ja-Latn'; 'und' when unknown
+CREATE DOMAIN language_code AS text CHECK (
+  VALUE ~ '^(?:[a-z]{2,3}(?:-[A-Z][a-z]{3})?(?:-(?:[A-Z]{2}|[0-9]{3}))?(?:-(?:[a-z0-9]{5,8}|[0-9][a-z0-9]{3}))*(?:-[0-9a-wy-z](?:-[a-z0-9]{2,8})+)*(?:-x(?:-[a-z0-9]{1,8})+)?|x(?:-[a-z0-9]{1,8})+)$'
 );
 
-CREATE TABLE country (
-  code  text PRIMARY KEY CHECK (code ~ '^[A-Z]{2}$')  -- ISO 3166-1 alpha-2, e.g. 'JP'
-);
+-- ISO 3166-1 alpha-2, e.g. 'JP'
+CREATE DOMAIN country_code AS text CHECK (VALUE ~ '^[A-Z]{2}$');
 ```
 
 ---
@@ -1037,7 +1006,7 @@ CREATE TABLE anime (  -- (ECHO-98)
   episode_count       int NOT NULL DEFAULT 0 CHECK (episode_count >= 0),  -- the providers' total
   duration_seconds    int CHECK (duration_seconds >= 0),
   is_nsfw             boolean,
-  country_of_origin   text REFERENCES country(code),  -- ISO 3166-1 alpha-2 (ECHO-133)
+  country_of_origin   country_code,  -- ISO 3166-1 alpha-2 (ECHO-191)
   synopsis            text,                             -- from a correction or an AI value only
   plot                text,                             -- from a correction or an AI value only (ECHO-159)
   setting             text,                             -- from a correction or an AI value only (ECHO-159)
@@ -1069,7 +1038,7 @@ CREATE TABLE anime (  -- (ECHO-98)
 CREATE INDEX anime_merge_requested_idx ON anime(merge_requested_at) WHERE merge_requested_at IS NOT NULL;  -- (ECHO-98)
 -- Foreign keys are not indexed by PostgreSQL; this one serves redirects and the FK check
 CREATE INDEX anime_merged_into_idx ON anime(merged_into_anime_id) WHERE merged_into_anime_id IS NOT NULL;  -- (ECHO-98)
--- Works by country, and the foreign key check when the cleanup job removes an unused country
+-- Works by country, for the browse filter on country of origin (ECHO-191)
 CREATE INDEX anime_country_of_origin_idx ON anime(country_of_origin) WHERE country_of_origin IS NOT NULL;  -- (ECHO-133)
 
 CREATE INDEX anime_refresh_order_idx  -- (ECHO-98)
@@ -1085,12 +1054,11 @@ CREATE VIEW anime_visible AS  -- (ECHO-98)
 
 CREATE TABLE anime_title (  -- (ECHO-100) (ECHO-133)
   anime_id  uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
-  language  text NOT NULL REFERENCES language(code),  -- BCP 47 code, e.g. 'de', 'zh-Hant'
+  language  language_code NOT NULL,  -- BCP 47 code, e.g. 'de', 'zh-Hant' (ECHO-191)
   title     text NOT NULL,
   PRIMARY KEY (anime_id, language)
 );
 
-CREATE INDEX anime_title_language_idx ON anime_title(language);  -- (ECHO-133)
 
 CREATE TABLE anime_synonym (  -- (ECHO-100)
   anime_id  uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
@@ -1230,10 +1198,9 @@ CREATE INDEX anime_trailer_source_idx ON anime_trailer(source, anime_id);  -- (E
 CREATE TABLE external_source (
   source    text PRIMARY KEY,
   platform  text NOT NULL,                     -- canonical platform name from the host
-  language  text REFERENCES language(code)     -- language of the linked page, when known
+  language  language_code                      -- language of the linked page, when known (ECHO-191)
 );
 
-CREATE INDEX external_source_language_idx ON external_source(language) WHERE language IS NOT NULL;  -- (ECHO-133)
 
 -- Anime.external_sources (ECHO-101) (ECHO-133)
 CREATE TABLE anime_external_source (
@@ -1264,16 +1231,11 @@ CREATE INDEX anime_streaming_source_source_idx ON anime_streaming_source(source)
 -- Constraints are named, since the generated names pass PostgreSQL's 63-byte limit
 CREATE TABLE anime_streaming_source_subtitle_language (
   streaming_source_id  bigint CONSTRAINT anime_streaming_subtitle_source_not_null NOT NULL,
-  language             text NOT NULL,
+  language             language_code NOT NULL,  -- (ECHO-191)
   CONSTRAINT anime_streaming_subtitle_pkey PRIMARY KEY (streaming_source_id, language),
   CONSTRAINT anime_streaming_subtitle_source_fkey FOREIGN KEY (streaming_source_id)
-    REFERENCES anime_streaming_source(id) ON DELETE CASCADE,
-  CONSTRAINT anime_streaming_subtitle_language_fkey FOREIGN KEY (language)
-    REFERENCES language(code)
+    REFERENCES anime_streaming_source(id) ON DELETE CASCADE
 );
-
-CREATE INDEX anime_streaming_subtitle_language_idx  -- (ECHO-133)
-  ON anime_streaming_source_subtitle_language(language);
 
 CREATE TABLE anime_image (  -- (ECHO-100)
   anime_id    uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
@@ -1467,7 +1429,7 @@ CREATE INDEX graph_edge_to_idx   ON graph_edge(to_id,   to_node_type,   edge_typ
 ```
 
 - **Orphans.** `character` and `company` rows are shared, so deleting a work never deletes them (`ON DELETE RESTRICT` on their links). A weekly job deletes characters and companies no work links to any more, and source material no work or character links to. (ECHO-116)
-- **Shared URL, name and code rows.** `external_source`, `trailer`, `theme`, `language` and `country` rows that nothing references any more are deleted by the same job. Each referencing column has its own index, so the foreign key check behind that delete never scans a table. (ECHO-116) (ECHO-133)
+- **Shared URL and name rows.** `external_source`, `trailer` and `theme` rows that nothing references any more are deleted by the same job. Each referencing column has its own index, so the foreign key check behind that delete never scans a table. (ECHO-116) (ECHO-133)
 - **One source work or company stored twice.** When one work names a manga only by its MAL page and another only by its AniList page, the two become two `source_material` rows. A later work naming both pages is then refused with `INVALID_ARGUMENT`, which no retry fixes, so that work can never be saved. Companies behave the same way. Two such rows need merging, through review as characters are, with the older ID kept and `merged_into_source_material_id` or `merged_into_company_id` set on the other. (ECHO-134)
 - **Source material details from several works.** Each save overwrites a source material's title, type, status, score, chapters and volumes with what that work's pages say, so two works whose pages disagree overwrite each other on every refresh. Each provider's details are to be kept in their own row, `source_material_provider_detail (source_material_id, provider, …)`, the way `anime_statistics` keeps each provider's scores, and the shown values chosen when read. (ECHO-134)
 - **`character_relation`** (direct character-to-character relations) is not part of the first migrations. Its design is still open, see [[#Open questions]]. (P-ECHO-22)
@@ -1654,12 +1616,10 @@ CREATE INDEX episode_aired_at_idx ON episode(aired_at) WHERE aired_at IS NOT NUL
 
 CREATE TABLE episode_title (  -- (ECHO-103) (ECHO-133)
   episode_id  uuid NOT NULL REFERENCES episode(id) ON DELETE CASCADE,
-  language    text NOT NULL REFERENCES language(code),
+  language    language_code NOT NULL,  -- (ECHO-191)
   title       text NOT NULL,
   PRIMARY KEY (episode_id, language)
 );
-
-CREATE INDEX episode_title_language_idx ON episode_title(language);  -- (ECHO-133)
 
 CREATE TABLE episode_image (
   episode_id  uuid NOT NULL REFERENCES episode(id) ON DELETE CASCADE,
@@ -2758,8 +2718,8 @@ Every field of the canonical models in `libs/common/src/common/models/anime.py` 
 - `atmosphere`, `mood` → `anime_atmosphere`, `anime_mood`, with the feel terms in `atmosphere` and `mood`. (ECHO-159)
 - `score` → `score_weighted`, `score_mean`, `score_median`.
 - `aired_dates` → `aired_from`, `aired_to`.
-- `titles` → `anime_title`, keyed by a code in `language`. `synonyms` → `anime_synonym`.
-- `country_of_origin` → `anime.country_of_origin`, a code in `country`.
+- `titles` → `anime_title`, keyed by a `language_code`. `synonyms` → `anime_synonym`.
+- `country_of_origin` → `anime.country_of_origin`, a `country_code`.
 - `genres`, `tags`, `demographics`, `content_warnings` → `anime_genre`, `anime_tag`, `anime_demographic`, `anime_content_warning`, with the shared name tables.
 - `themes` → `anime_theme`, with each theme's description in `theme`.
 - `opening_themes` and `ending_themes` → `anime_theme_song`, with `song_kind` `opening` or `ending`, and each song's ranges in `episodes`. (~~ECHO-190~~)
@@ -2779,7 +2739,7 @@ Every field of the canonical models in `libs/common/src/common/models/anime.py` 
 - `id` → `episode.id`, assigned when the episode is first created. `anime_id` → `episode.anime_id`.
 - `entity_type` → *read*, always `episode`.
 - `sources` → `episode_source`. ~~Each URL → `provider_page.source` of the linked page (ECHO-108).~~
-- `titles` → `episode_title`, keyed by a code in `language`. `images` → `episode_image`. `streaming` → `episode_streaming`, with each URL's platform, the map's key, in `external_source`.
+- `titles` → `episode_title`, keyed by a `language_code`. `images` → `episode_image`. `streaming` → `episode_streaming`, with each URL's platform, the map's key, in `external_source`.
 - `synopsis`, `spoilers` → `episode.synopsis` ~~(ECHO-161)~~, `episode.spoilers` (ECHO-159), from a correction or `episode_field_ai_value` only.
 - `characters` → `episode_character`, by the character's page; the character is found by the join. Their voice actors → people tables, planned last.
 - `staff` → people tables, planned last.
@@ -2801,6 +2761,7 @@ Every field of the canonical models in `libs/common/src/common/models/anime.py` 
 - ~~**`Broadcast`**: typed fields. `day` becomes an ISO weekday, `time` merges into `jp_time` as a time, `timezone` becomes an IANA zone, and `sub_time` and `dub_time` become times. (ECHO-88)~~
 - ~~**`AnimeHiatus`**: `hiatus_from` and `hiatus_until` become dates. (ECHO-88)~~
 - ~~**Language and country codes**: every language field (`Anime.titles` and `Episode.titles` keys, `ExternalLink.language`, `StreamingEntry.subtitle_languages`, `VoiceActor.language`) holds a BCP 47 code, and `country_of_origin` an ISO 3166-1 alpha-2 code. The shared types `LanguageCode` and `CountryCode` in `libs/common` check and standardize the value with `langcodes`: a provider's `"Japanese"`, `ja_jp` or `jpn` becomes `ja`, and a word no code matches becomes `und` with a warning, as unmapped enum words fall back to `UNKNOWN`. (ECHO-133)~~
+- **Codes in canonical form**: `LanguageCode` gives a canonical tag, so an extended form such as `zh-nan` becomes `nan` (RFC 5646 section 4.5), and `CountryCode` keeps only codes the IANA subtag registry assigns, so `ZZ` is refused and `UK` becomes `GB`. A provider that labels languages with country flags converts them in its own model through `standardize_flag_language`, which takes a country's main language from CLDR: aniSearch's `tw` becomes `zh-Hant` and Anime-Planet's `br` becomes `pt`. A Latin-letter title for a country (Kitsu's `en_cn`) becomes the romanized language, `zh-Latn`, as AniDB's `x-zht` does (~~ECHO-191~~).
 - ~~**IDs**: `generate_entity_id` uses `uuid.uuid7()`. (ECHO-88)~~
 - **IDs**: a merge must receive the existing ID and keep it; `merge_provider_records` currently derives `merged["id"]` from `merged_anime_id(merged["sources"])`.
 - **Derived IDs**: `merged_anime_id` and the deterministic episode and character IDs are removed. (ECHO-123)
