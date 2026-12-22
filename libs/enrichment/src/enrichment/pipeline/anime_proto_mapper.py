@@ -614,6 +614,23 @@ def _theme_sort_key(theme: anime_pb2.ThemeSong) -> tuple[Any, ...]:
     )
 
 
+def _sort_defined_term_lists(anime: anime_pb2.Anime) -> None:
+    """Sort the genres, tags, demographics and content warnings by key, then name.
+
+    Args:
+        anime: Target ``anime_pb2.Anime`` message mutated in place.
+    """
+    for defined_terms in (
+        anime.content_warnings,
+        anime.demographics,
+        anime.genres,
+        anime.tags,
+    ):
+        defined_terms.sort(
+            key=lambda defined_term: (defined_term.key, defined_term.name)
+        )
+
+
 def sort_anime_proto_lists(anime: anime_pb2.Anime) -> None:
     """Sort every repeated field on ``Anime`` for deterministic change hashing.
 
@@ -630,13 +647,7 @@ def sort_anime_proto_lists(anime: anime_pb2.Anime) -> None:
         items = sorted(getattr(anime, scalar_list))
         del getattr(anime, scalar_list)[:]
         getattr(anime, scalar_list).extend(items)
-    for term_list in (
-        anime.content_warnings,
-        anime.demographics,
-        anime.genres,
-        anime.tags,
-    ):
-        term_list.sort(key=lambda term: (term.key, term.name))
+    _sort_defined_term_lists(anime)
     anime.images.covers[:] = sorted(anime.images.covers)
     anime.images.posters[:] = sorted(anime.images.posters)
     anime.images.banners[:] = sorted(anime.images.banners)
