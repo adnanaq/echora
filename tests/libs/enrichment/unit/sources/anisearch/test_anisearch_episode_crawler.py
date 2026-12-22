@@ -51,8 +51,7 @@ def test_extract_episodes_from_html_saved_page_matches_saved_values(
 
 def test_xpaths_has_episode_rows_key() -> None:
     assert "episode_rows" in _XPATHS
-    assert "episodes" in _XPATHS["episode_rows"]
-    assert "@data-episode='true'" in _XPATHS["episode_rows"]
+    assert "episode-card" in _XPATHS["episode_rows"]
 
 
 def test_xpaths_has_all_field_keys() -> None:
@@ -68,8 +67,9 @@ def test_xpaths_has_all_field_keys() -> None:
     } <= set(_XPATHS)
 
 
-def test_xpaths_episode_number_raw_targets_full_th() -> None:
+def test_xpaths_episode_number_raw_targets_number_and_markers() -> None:
     assert "episodeNumber" in _XPATHS["episode_number_raw"]
+    assert "episode-marker" in _XPATHS["episode_number_raw"]
 
 
 # ---------------------------------------------------------------------------
@@ -271,7 +271,7 @@ async def test_fetch_anisearch_episodes_real_page_returns_parsed_list(
     assert len(result) == 7
     assert result[0]["episode_number"] == 1
     assert (
-        result[0]["title"] == "I'm Luffy! The Man Who's Gonna Be King Of The Pirates!"
+        result[0]["title"] == "I’m Luffy! The Man Who’s Gonna Be King Of The Pirates!"
     )
     assert result[2]["is_filler"] is True
     assert result[2]["is_recap"] is True
