@@ -119,10 +119,8 @@ async fn connect_pool_rejects_invalid_database_url() {
     assert!(err.is_database());
 }
 
-#[sqlx::test(migrations = false)]
+#[sqlx::test(migrations = "./migrations")]
 async fn store_page_updates_hashes_and_ignores_stale_fetches(pool: PgPool) -> Result<(), Error> {
-    run_migrations(&pool).await?;
-
     let test_address = "999999001";
 
     // Fetch times may not lie ahead of the database clock, so each timeline starts a week back.
@@ -179,10 +177,8 @@ async fn store_page_updates_hashes_and_ignores_stale_fetches(pool: PgPool) -> Re
     Ok(())
 }
 
-#[sqlx::test(migrations = false)]
+#[sqlx::test(migrations = "./migrations")]
 async fn store_page_tracks_failures_and_dead_page_reviews(pool: PgPool) -> Result<(), Error> {
-    run_migrations(&pool).await?;
-
     let test_address = "999999002";
     // Fetch times may not lie ahead of the database clock, so each timeline starts a week back.
     let t0 = Utc::now() - Duration::days(7);
@@ -274,10 +270,8 @@ async fn store_page_tracks_failures_and_dead_page_reviews(pool: PgPool) -> Resul
     Ok(())
 }
 
-#[sqlx::test(migrations = false)]
+#[sqlx::test(migrations = "./migrations")]
 async fn store_page_closes_open_dead_page_approval_on_recovery(pool: PgPool) -> Result<(), Error> {
-    run_migrations(&pool).await?;
-
     let test_address = "999999004";
     // Fetch times may not lie ahead of the database clock, so each timeline starts a week back.
     let t0 = Utc::now() - Duration::days(7);
@@ -335,10 +329,8 @@ async fn store_page_closes_open_dead_page_approval_on_recovery(pool: PgPool) -> 
     Ok(())
 }
 
-#[sqlx::test(migrations = false)]
+#[sqlx::test(migrations = "./migrations")]
 async fn store_page_ignores_stale_success_after_not_found(pool: PgPool) -> Result<(), Error> {
-    run_migrations(&pool).await?;
-
     let test_address = "999999003";
 
     // Fetch times may not lie ahead of the database clock, so each timeline starts a week back.
@@ -409,12 +401,10 @@ async fn store_page_ignores_stale_success_after_not_found(pool: PgPool) -> Resul
     Ok(())
 }
 
-#[sqlx::test(migrations = false)]
+#[sqlx::test(migrations = "./migrations")]
 async fn load_and_save_anime_enforce_versions_hashes_visibility_and_outbox(
     pool: PgPool,
 ) -> Result<(), Error> {
-    run_migrations(&pool).await?;
-
     let anime_id = Uuid::now_v7();
     let source_address = "999999010";
     let partial_address = "999999011";
@@ -618,12 +608,10 @@ async fn load_and_save_anime_enforce_versions_hashes_visibility_and_outbox(
     Ok(())
 }
 
-#[sqlx::test(migrations = false)]
+#[sqlx::test(migrations = "./migrations")]
 async fn store_page_bumps_linked_anime_version_and_blocks_stale_save(
     pool: PgPool,
 ) -> Result<(), Error> {
-    run_migrations(&pool).await?;
-
     let anime_id = Uuid::now_v7();
     let page_address = "999999012";
     let page_key = PageKey::new(Provider::Mal, EntityType::Anime, page_address)?;
@@ -728,12 +716,10 @@ async fn store_page_bumps_linked_anime_version_and_blocks_stale_save(
     Ok(())
 }
 
-#[sqlx::test(migrations = false)]
+#[sqlx::test(migrations = "./migrations")]
 async fn save_anime_replaces_names_classification_themes_and_images(
     pool: PgPool,
 ) -> Result<(), Error> {
-    run_migrations(&pool).await?;
-
     let anime_id = Uuid::now_v7();
     sqlx::query!(
         "INSERT INTO anime (id, title, type, status, merged_at, merged_record_hash)
@@ -945,12 +931,10 @@ async fn save_anime_replaces_names_classification_themes_and_images(
     Ok(())
 }
 
-#[sqlx::test(migrations = false)]
+#[sqlx::test(migrations = "./migrations")]
 async fn save_anime_stores_songs_links_streaming_stats_broadcast_and_hiatus(
     pool: PgPool,
 ) -> Result<(), Error> {
-    run_migrations(&pool).await?;
-
     let anime_id = Uuid::now_v7();
     sqlx::query!("INSERT INTO anime (id) VALUES ($1)", anime_id)
         .execute(&pool)
@@ -1169,12 +1153,10 @@ async fn save_anime_stores_songs_links_streaming_stats_broadcast_and_hiatus(
     Ok(())
 }
 
-#[sqlx::test(migrations = false)]
+#[sqlx::test(migrations = "./migrations")]
 async fn save_anime_and_link_page_persist_relations_xrefs_and_graph_edges(
     pool: PgPool,
 ) -> Result<(), Error> {
-    run_migrations(&pool).await?;
-
     let anime_a = Uuid::now_v7();
     let anime_b = Uuid::now_v7();
     let unique_num = anime_a.as_u128() % 1_000_000_000;
@@ -1388,7 +1370,7 @@ async fn save_anime_and_link_page_persist_relations_xrefs_and_graph_edges(
     Ok(())
 }
 
-#[sqlx::test(migrations = false)]
+#[sqlx::test(migrations = "./migrations")]
 async fn save_anime_and_episode_lifecycle_load_save_mark_aired_and_delete(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -1397,8 +1379,6 @@ async fn save_anime_and_episode_lifecycle_load_save_mark_aired_and_delete(
         EpisodeTitleInput, SaveEpisodeInput, delete_episode, load_episode, mark_episode_aired,
         save_episode,
     };
-
-    run_migrations(&pool).await?;
 
     let anime_id = Uuid::now_v7();
     let episode_id = Uuid::now_v7();
@@ -1682,14 +1662,12 @@ async fn save_anime_and_episode_lifecycle_load_save_mark_aired_and_delete(
     Ok(())
 }
 
-#[sqlx::test(migrations = false)]
+#[sqlx::test(migrations = "./migrations")]
 async fn sync_anime_episodes_validates_page_ownership_replacement_and_timestamp_precision(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use chrono::Timelike as _;
     use postgres_db::{EpisodeListEntry, EpisodeReference};
-
-    run_migrations(&pool).await?;
 
     let anime_id = Uuid::now_v7();
     let first_episode_id = Uuid::now_v7();

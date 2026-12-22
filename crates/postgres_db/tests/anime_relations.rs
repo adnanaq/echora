@@ -9,15 +9,15 @@ mod support;
 
 use echora_domain::{EntityType, PageKey, Provider};
 use postgres_db::{
-    AnimeCompanyInput, AnimeRelationInput, AnimeRelationsAndGraphInput, AnimeSourceMaterialInput,
-    CompanyXrefInput, Error, PageSource, SourceMaterialXrefInput, link_anime_source_page,
-    save_anime,
+    AnimeCompanyInput, AnimeRelationsAndGraphInput, AnimeSourceMaterialInput, CompanyXrefInput,
+    Error, SourceMaterialXrefInput, link_anime_source_page, save_anime,
 };
 use sqlx::PgPool;
-use url::Url;
 use uuid::Uuid;
 
-use crate::support::{build_anime_save, insert_unmerged_anime};
+use crate::support::{
+    build_anime_save, build_mal_relation, build_relations, insert_unmerged_anime,
+};
 
 fn build_source_material(title: &str, xrefs: &[(&str, &str)]) -> AnimeSourceMaterialInput {
     AnimeSourceMaterialInput {
@@ -98,25 +98,6 @@ async fn read_anime_pair_edges(
     .fetch_all(pool)
     .await
     .expect("read the pair's edges")
-}
-
-fn build_relation_to_page(relation_type: &str, address: &str) -> AnimeRelationsAndGraphInput {
-    AnimeRelationsAndGraphInput {
-        relations: vec![AnimeRelationInput {
-            provider: Provider::Mal,
-            relation_type: relation_type.to_owned(),
-            target_page_source: PageSource {
-                page_key: PageKey::new(Provider::Mal, EntityType::Anime, address)
-                    .expect("valid page key"),
-                source: Some(
-                    Url::parse(&format!("https://myanimelist.net/anime/{address}"))
-                        .expect("valid URL"),
-                ),
-                title: None,
-            },
-        }],
-        ..AnimeRelationsAndGraphInput::default()
-    }
 }
 
 async fn insert_graph_edge(
@@ -230,7 +211,12 @@ async fn save_anime_relation_to_stored_anime_resolves_retypes_then_clears_graph_
             prequel_anime_id,
             version,
             &format!("work-v{version}"),
-            build_relation_to_page(relation_type, "2"),
+            build_relations(vec![build_mal_relation(
+                relation_type,
+                "2",
+                Some("https://myanimelist.net/anime/2"),
+                None,
+            )]),
         )
         .await
         .expect("save the relation");
@@ -266,6 +252,7 @@ async fn graph_edge_wrong_shape_or_second_work_pair_edge_is_refused(pool: PgPool
         ((first_work, "anime"), (company, "company"), "SEQUEL"),
         ((company, "company"), (first_work, "anime"), "ADAPTED_FROM"),
         ((first_work, "anime"), (company, "person"), "STUDIO"),
+        ((company, "episode"), (first_work, "anime"), "APPEARS_IN"),
     ] {
         let shape_error = insert_graph_edge(&pool, from, to, edge_type)
             .await
@@ -539,22 +526,6 @@ async fn link_anime_source_page_partial_source_links_respect_roles(pool: PgPool)
     assert_eq!(linking_anime_version, 2);
 }
 
-fn build_relation_to(page_address: &str) -> AnimeRelationInput {
-    AnimeRelationInput {
-        provider: Provider::Mal,
-        relation_type: "SEQUEL".to_owned(),
-        target_page_source: PageSource {
-            page_key: PageKey::new(Provider::Mal, EntityType::Anime, page_address)
-                .expect("valid page key"),
-            source: Some(
-                Url::parse(&format!("https://myanimelist.net/anime/{page_address}"))
-                    .expect("valid URL"),
-            ),
-            title: None,
-        },
-    }
-}
-
 async fn read_anime_state(pool: &PgPool, anime_id: Uuid) -> Result<(i64, bool), sqlx::Error> {
     sqlx::query_as("SELECT version, merge_requested_at IS NOT NULL FROM anime WHERE id = $1")
         .bind(anime_id)
@@ -577,7 +548,12 @@ async fn link_anime_source_page_relating_anime_get_version_merge_request_and_eve
     let unmerged_relating_id = insert_unmerged_anime(&pool).await;
     let linked_anime_id = insert_unmerged_anime(&pool).await;
     let relations = AnimeRelationsAndGraphInput {
-        relations: vec![build_relation_to("700")],
+        relations: vec![build_mal_relation(
+            "SEQUEL",
+            "700",
+            Some("https://myanimelist.net/anime/700"),
+            None,
+        )],
         ..AnimeRelationsAndGraphInput::default()
     };
     save_anime_with_relations(
@@ -662,7 +638,12 @@ async fn save_anime_relation_after_target_page_moved_follows_page_and_clears_old
         .await
         .expect("the first owner holds the page");
     let relations = AnimeRelationsAndGraphInput {
-        relations: vec![build_relation_to("701")],
+        relations: vec![build_mal_relation(
+            "SEQUEL",
+            "701",
+            Some("https://myanimelist.net/anime/701"),
+            None,
+        )],
         ..AnimeRelationsAndGraphInput::default()
     };
     save_anime_with_relations(
@@ -723,7 +704,12 @@ async fn save_anime_relation_to_own_source_page_reaches_no_anime(pool: PgPool) {
         .expect("read the work\'s version")
         .0;
     let relations = AnimeRelationsAndGraphInput {
-        relations: vec![build_relation_to("702")],
+        relations: vec![build_mal_relation(
+            "SEQUEL",
+            "702",
+            Some("https://myanimelist.net/anime/702"),
+            None,
+        )],
         ..AnimeRelationsAndGraphInput::default()
     };
 
@@ -741,7 +727,12 @@ async fn link_anime_source_page_while_relating_anime_saves_both_succeed(pool: Pg
         let relating_anime_id = insert_unmerged_anime(&pool).await;
         let linked_anime_id = insert_unmerged_anime(&pool).await;
         let relations = AnimeRelationsAndGraphInput {
-            relations: vec![build_relation_to(&page_address)],
+            relations: vec![build_mal_relation(
+                "SEQUEL",
+                &page_address,
+                Some(&format!("https://myanimelist.net/anime/{page_address}")),
+                None,
+            )],
             ..AnimeRelationsAndGraphInput::default()
         };
         save_anime_with_relations(

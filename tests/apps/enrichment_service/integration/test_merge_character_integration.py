@@ -222,3 +222,4 @@ async def test_merge_character_five_per_provider_end_to_end(
                 )
                 assert saved_second.has_changed is False
                 assert saved_second.version == saved_first.version
+    assert catalogue_service.find_graph_edge_problems() == []

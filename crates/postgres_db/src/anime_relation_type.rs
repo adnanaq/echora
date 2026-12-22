@@ -528,7 +528,7 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn graph_edge_shape_allows_every_relation_and_inverse_between_works_and_links_both_ways(
+    async fn graph_edge_shape_lists_relations_inverses_company_roles_and_fixed_links_both_ways(
         pool: sqlx::PgPool,
     ) {
         let edge_shapes: BTreeSet<(String, String, String)> =
@@ -543,34 +543,36 @@ mod tests {
                 .fetch_all(&pool)
                 .await
                 .expect("read the relation types");
+        let company_roles: Vec<String> = sqlx::query_scalar("SELECT value FROM company_role")
+            .fetch_all(&pool)
+            .await
+            .expect("read the company roles");
 
-        let mut expected_pair_types = BTreeSet::new();
+        let shape = |edge_type: &str, from_node_type: &str, to_node_type: &str| {
+            (
+                edge_type.to_owned(),
+                from_node_type.to_owned(),
+                to_node_type.to_owned(),
+            )
+        };
+        let mut expected_shapes = BTreeSet::new();
         for relation_type in &relation_types {
             let inverse = invert_anime_relation_type(relation_type)
                 .expect("every stored relation type has an inversion rule");
-            expected_pair_types.insert(relation_type.as_str());
-            expected_pair_types.extend(inverse);
+            expected_shapes.insert(shape(relation_type, "anime", "anime"));
+            expected_shapes.extend(inverse.map(|inverse| shape(inverse, "anime", "anime")));
         }
-        let pair_types: BTreeSet<&str> = edge_shapes
-            .iter()
-            .filter(|(_, from_node_type, to_node_type)| {
-                from_node_type == "anime" && to_node_type == "anime"
-            })
-            .map(|(edge_type, _, _)| edge_type.as_str())
-            .collect();
-        assert_eq!(pair_types, expected_pair_types);
+        for role in &company_roles {
+            expected_shapes.insert(shape(role, "anime", "company"));
+            expected_shapes.insert(shape(role, "company", "anime"));
+        }
+        expected_shapes.extend([
+            shape("FEATURES", "anime", "character"),
+            shape("APPEARS_IN", "character", "anime"),
+            shape("ADAPTED_FROM", "anime", "source_material"),
+            shape("WAS_ADAPTED_TO", "source_material", "anime"),
+        ]);
 
-        let node_type_links: BTreeSet<(&str, &str)> = edge_shapes
-            .iter()
-            .map(|(_, from_node_type, to_node_type)| {
-                (from_node_type.as_str(), to_node_type.as_str())
-            })
-            .collect();
-        for (edge_type, from_node_type, to_node_type) in &edge_shapes {
-            assert!(
-                node_type_links.contains(&(to_node_type.as_str(), from_node_type.as_str())),
-                "{edge_type} from {from_node_type} to {to_node_type} has no shape back"
-            );
-        }
+        assert_eq!(edge_shapes, expected_shapes);
     }
 }

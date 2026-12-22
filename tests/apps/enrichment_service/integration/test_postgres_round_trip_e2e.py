@@ -49,33 +49,6 @@ from tests.apps.enrichment_service.integration.conftest import CatalogueService
 
 pytestmark = pytest.mark.integration
 
-# Prefix of the addresses real provider pages are stored under in these tests, as in
-# the other integration tests, so a run never overwrites or collides with real pages.
-TEST_ADDRESS_PREFIX = "999999"
-
-
-async def _store_page_under_test_address(
-    postgres_stub: postgres_service_pb2_grpc.PostgresServiceStub,
-    fetched_page: StoredPage,
-) -> str:
-    """Store a fetched page under its test address and return that address.
-
-    The page keeps the provider's real content, so the merge reads real data, while the
-    stored page and its links use an address no real page has.
-
-    Args:
-        postgres_stub: Client of the PostgreSQL Service.
-        fetched_page: Page as FetchPage returned it, under its real address.
-
-    Returns:
-        The test address the page is stored under.
-    """
-    test_page = StoredPage()
-    test_page.CopyFrom(fetched_page)
-    test_page.page_key.address = f"{TEST_ADDRESS_PREFIX}{fetched_page.page_key.address}"
-    await postgres_stub.StorePage(StorePageRequest(page=test_page))
-    return test_page.page_key.address
-
 
 @pytest.mark.asyncio
 async def test_merge_anime_postgres_full_round_trip_end_to_end(
@@ -85,7 +58,7 @@ async def test_merge_anime_postgres_full_round_trip_end_to_end(
     enrichment_target = os.getenv("ENRICHMENT_SERVICE_ADDR", "localhost:8002")
     postgres_target = catalogue_service.address
     anime_id = generate_entity_id()
-    test_address = f"{TEST_ADDRESS_PREFIX}21"
+    page_address = "21"
 
     async with (
         grpc.aio.insecure_channel(enrichment_target) as enrichment_channel,
@@ -106,10 +79,7 @@ async def test_merge_anime_postgres_full_round_trip_end_to_end(
             ),
             timeout=30,
         )
-        stored_address = await _store_page_under_test_address(
-            postgres_stub, fetched.page
-        )
-        assert stored_address == test_address
+        await postgres_stub.StorePage(StorePageRequest(page=fetched.page))
 
         await asyncio.to_thread(
             catalogue_service.run_sql,
@@ -118,7 +88,7 @@ async def test_merge_anime_postgres_full_round_trip_end_to_end(
                 "INSERT INTO anime_source (anime_id, provider, entity_type, address) "
                 "VALUES (:'anime_id', 'anilist', 'anime', :'address');"
             ),
-            {"anime_id": anime_id, "address": test_address},
+            {"anime_id": anime_id, "address": page_address},
         )
 
         loaded_1 = await postgres_stub.LoadAnime(LoadAnimeRequest(anime_id=anime_id))
@@ -150,7 +120,7 @@ async def test_merge_anime_postgres_full_round_trip_end_to_end(
         assert [
             (page_source.page_key.provider, page_source.page_key.address)
             for page_source in merged_1.page_sources
-        ] == [("anilist", test_address)]
+        ] == [("anilist", page_address)]
 
         got_1 = await postgres_stub.GetAnime(GetAnimeRequest(anime_id=anime_id))
         assert got_1.visible_anime.version == saved_1.version
@@ -287,6 +257,7 @@ async def test_merge_anime_postgres_full_round_trip_end_to_end(
                 )
             )
         assert stale_exc.value.code() == grpc.StatusCode.ABORTED
+    assert catalogue_service.find_graph_edge_problems() == []
 
 
 @pytest.mark.asyncio
@@ -506,6 +477,7 @@ async def test_merge_episode_postgres_full_round_trip_end_to_end(
                 )
             )
         assert stale_exc.value.code() == grpc.StatusCode.ABORTED
+    assert catalogue_service.find_graph_edge_problems() == []
 
 
 @pytest.mark.asyncio
@@ -521,10 +493,6 @@ async def test_merge_character_postgres_full_scenarios_end_to_end(
         ("kitsu", "2"),
         ("mal", "1"),
         ("anime_planet", "spike-spiegel"),
-    ]
-    test_pages = [
-        (provider, f"{TEST_ADDRESS_PREFIX}{address}")
-        for provider, address in provider_pages
     ]
 
     async with (
@@ -547,14 +515,14 @@ async def test_merge_character_postgres_full_scenarios_end_to_end(
                 ),
                 timeout=30,
             )
-            await _store_page_under_test_address(postgres_stub, fetched.page)
+            await postgres_stub.StorePage(StorePageRequest(page=fetched.page))
 
         await asyncio.to_thread(
             catalogue_service.run_sql,
             "INSERT INTO character (id, name) VALUES (:'char_id', 'Spike Temp');",
             {"char_id": char_id},
         )
-        for provider, address in test_pages:
+        for provider, address in provider_pages:
             await asyncio.to_thread(
                 catalogue_service.run_sql,
                 (
@@ -693,6 +661,7 @@ async def test_merge_character_postgres_full_scenarios_end_to_end(
                 MergeCharacterRequest(character_id="", source_pages=loaded.source_pages)
             )
         assert invalid_merge_exc.value.code() == grpc.StatusCode.INVALID_ARGUMENT
+    assert catalogue_service.find_graph_edge_problems() == []
 
 
 @pytest.mark.asyncio
@@ -788,3 +757,4 @@ async def test_enrichment_and_postgres_all_rpc_endpoints_and_errors_e2e(
             with pytest.raises(grpc.aio.AioRpcError) as exc_info:
                 await missing_call
             assert exc_info.value.code() == grpc.StatusCode.NOT_FOUND
+    assert catalogue_service.find_graph_edge_problems() == []

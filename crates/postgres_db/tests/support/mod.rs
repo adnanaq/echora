@@ -14,11 +14,11 @@ use chrono::{NaiveDate, NaiveTime};
 use echora_domain::{EntityType, PageKey, Provider};
 use postgres_db::{
     AnimeBroadcastInput, AnimeCompanyInput, AnimeContextualRankInput, AnimeDetailsInput,
-    AnimeExternalSourceInput, AnimeHiatusInput, AnimeImageInput, AnimeRelationsAndGraphInput,
-    AnimeScheduleAndStatsInput, AnimeSourceMaterialInput, AnimeStatisticsInput,
-    AnimeStreamingSourceInput, AnimeThemeInput, AnimeThemeSongInput, AnimeTitleInput,
-    AnimeTrailerInput, CompanyXrefInput, EpisodeRangeInput, EpisodeReference, PageSource,
-    SaveAnimeInput, SaveCharacterInput, SaveEpisodeInput, SourceMaterialXrefInput,
+    AnimeExternalSourceInput, AnimeHiatusInput, AnimeImageInput, AnimeRelationInput,
+    AnimeRelationsAndGraphInput, AnimeScheduleAndStatsInput, AnimeSourceMaterialInput,
+    AnimeStatisticsInput, AnimeStreamingSourceInput, AnimeThemeInput, AnimeThemeSongInput,
+    AnimeTitleInput, AnimeTrailerInput, CompanyXrefInput, EpisodeRangeInput, EpisodeReference,
+    PageSource, SaveAnimeInput, SaveCharacterInput, SaveEpisodeInput, SourceMaterialXrefInput,
 };
 use sqlx::PgPool;
 use url::Url;
@@ -128,6 +128,34 @@ pub async fn link_mal_anime_pages(pool: &PgPool, anime_id: Uuid, source_addresse
         .execute(pool)
         .await
         .expect("link source page");
+    }
+}
+
+/// Builds MAL's claim that a work relates as `relation_type` to the work page at `address`,
+/// with the URL and title MAL gave for the page, if any.
+pub fn build_mal_relation(
+    relation_type: &str,
+    address: &str,
+    source: Option<&str>,
+    title: Option<&str>,
+) -> AnimeRelationInput {
+    AnimeRelationInput {
+        provider: Provider::Mal,
+        relation_type: relation_type.to_owned(),
+        target_page_source: PageSource {
+            page_key: PageKey::new(Provider::Mal, EntityType::Anime, address)
+                .expect("valid page key"),
+            source: source.map(|url| Url::parse(url).expect("valid URL")),
+            title: title.map(str::to_owned),
+        },
+    }
+}
+
+/// Builds a work's relations from `relations` alone, with no source material or company.
+pub fn build_relations(relations: Vec<AnimeRelationInput>) -> AnimeRelationsAndGraphInput {
+    AnimeRelationsAndGraphInput {
+        relations,
+        ..AnimeRelationsAndGraphInput::default()
     }
 }
 

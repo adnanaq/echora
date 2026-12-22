@@ -2,8 +2,10 @@
 
 The tests save and delete works, episodes and characters directly in the catalogue, so they
 run against a catalogue of their own instead of the dev database: a private Docker network
-with PostgreSQL, NATS and the dev PostgreSQL Service image, all removed when the tests end.
-The Enrichment Service stays the dev one, since it keeps nothing between calls.
+with PostgreSQL, NATS and the PostgreSQL Service, all removed when the tests end. Pants
+builds the service's image from the checkout first (``runtime_package_dependencies`` in
+``BUILD``), so the tests run the code under test. The Enrichment Service stays the dev one,
+since it keeps nothing between calls.
 """
 
 from __future__ import annotations
@@ -18,7 +20,7 @@ from dataclasses import dataclass
 
 import pytest
 
-CATALOGUE_IMAGE = "echora-postgres-service:dev"
+CATALOGUE_IMAGE = "postgres-service-image:latest"
 POSTGRES_IMAGE = "postgres:19-alpine"
 NATS_IMAGE = "nats:2.15.3-alpine"
 CATALOGUE_PORT = 8004
@@ -50,19 +52,19 @@ def _run_docker(
     )
 
 
-def _build_env_flags(environment: dict[str, str]) -> list[str]:
-    """Turn environment variables into ``docker run`` flags.
+def _build_named_value_flags(flag: str, values: dict[str, str]) -> list[str]:
+    """Turn names and values into command-line flags.
 
     Args:
-        environment: Variable names and values.
+        flag: The flag before each pair, such as ``-e`` for ``docker run`` or ``-v`` for
+            ``psql``.
+        values: Names and their values.
 
     Returns:
-        One ``-e NAME=value`` pair per variable.
+        One ``flag name=value`` pair per name.
     """
     return [
-        flag
-        for name, value in environment.items()
-        for flag in ("-e", f"{name}={value}")
+        part for name, value in values.items() for part in (flag, f"{name}={value}")
     ]
 
 
@@ -150,11 +152,7 @@ class CatalogueService:
         Returns:
             ``psql``'s unaligned output, one row per line.
         """
-        variable_flags = [
-            flag
-            for name, value in (variables or {}).items()
-            for flag in ("-v", f"{name}={value}")
-        ]
+        variable_flags = _build_named_value_flags("-v", variables or {})
         psql = [
             "psql",
             "-U",
@@ -170,10 +168,47 @@ class CatalogueService:
         )
         return completed.stdout.strip()
 
+    def find_graph_edge_problems(self) -> list[str]:
+        """List the ways the catalogue's graph edges break the graph's rules.
 
-@pytest.fixture(scope="session")
+        Every edge joins two stored nodes that are not deleted, and every edge between works
+        but ``ADAPTATION`` has its reverse. The database itself refuses a second edge between
+        two works and an edge of the wrong shape, so those need no check here.
+
+        Returns:
+            One ``rule: count`` entry per broken rule, or an empty list.
+        """
+        rule_queries = {
+            "edges without a live node": (
+                "SELECT count(*) FROM graph_edge e WHERE NOT EXISTS ("
+                "SELECT 1 FROM anime WHERE id = e.from_id AND deleted_at IS NULL "
+                "UNION ALL SELECT 1 FROM character WHERE id = e.from_id AND deleted_at IS NULL "
+                "UNION ALL SELECT 1 FROM company WHERE id = e.from_id "
+                "UNION ALL SELECT 1 FROM source_material WHERE id = e.from_id"
+                ") OR NOT EXISTS ("
+                "SELECT 1 FROM anime WHERE id = e.to_id AND deleted_at IS NULL "
+                "UNION ALL SELECT 1 FROM character WHERE id = e.to_id AND deleted_at IS NULL "
+                "UNION ALL SELECT 1 FROM company WHERE id = e.to_id "
+                "UNION ALL SELECT 1 FROM source_material WHERE id = e.to_id)"
+            ),
+            "work edges without their reverse": (
+                "SELECT count(*) FROM graph_edge e WHERE e.from_node_type = 'anime' "
+                "AND e.to_node_type = 'anime' AND e.edge_type <> 'ADAPTATION' AND NOT EXISTS "
+                "(SELECT 1 FROM graph_edge r WHERE r.from_id = e.to_id AND r.to_id = e.from_id)"
+            ),
+        }
+        counts = {
+            rule: int(self.run_sql(query)) for rule, query in rule_queries.items()
+        }
+        return [f"{rule}: {count}" for rule, count in counts.items() if count]
+
+
+@pytest.fixture
 def catalogue_service() -> Generator[CatalogueService]:
-    """Start a PostgreSQL Service on an empty database, and remove it all afterwards.
+    """Start a PostgreSQL Service on an empty database for one test, and remove it afterwards.
+
+    Each test gets its own, as each Rust database test gets its own database, so tests that
+    store the same provider page never meet.
 
     PostgreSQL trusts every connection on the private network, so no password is needed.
 
@@ -191,7 +226,7 @@ def catalogue_service() -> Generator[CatalogueService]:
         postgres_env = {"POSTGRES_DB": "echora", "POSTGRES_HOST_AUTH_METHOD": "trust"}
         _run_docker(
             "run", "-d", "--name", postgres, "--network", network, "--label", run_label,
-            *_build_env_flags(postgres_env), POSTGRES_IMAGE,
+            *_build_named_value_flags("-e", postgres_env), POSTGRES_IMAGE,
         )  # fmt: skip
         _run_docker(
             "run", "-d", "--name", nats, "--network", network, "--label", run_label,
@@ -211,7 +246,7 @@ def catalogue_service() -> Generator[CatalogueService]:
         }
         _run_docker(
             "run", "-d", "--name", catalogue, "--network", network, "--label", run_label,
-            "-p", f"127.0.0.1::{CATALOGUE_PORT}", *_build_env_flags(catalogue_env),
+            "-p", f"127.0.0.1::{CATALOGUE_PORT}", *_build_named_value_flags("-e", catalogue_env),
             CATALOGUE_IMAGE,
         )  # fmt: skip
         _wait_until_ready(
