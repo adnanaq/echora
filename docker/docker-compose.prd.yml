@@ -67,7 +67,7 @@ services:
     restart: unless-stopped
 
   postgres:
-    image: postgres:18-alpine
+    image: postgres:19-alpine
     container_name: echora-postgres
     ports:
       - "127.0.0.1:5432:5432"

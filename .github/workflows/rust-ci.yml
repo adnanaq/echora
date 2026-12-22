@@ -32,7 +32,7 @@ jobs:
       contents: read
     services:
       postgres:
-        image: postgres:18
+        image: postgres:19
         env:
           POSTGRES_DB: echora
           POSTGRES_USER: echora
@@ -88,7 +88,7 @@ jobs:
       # target/, so one cargo test runs the unit, integration and doc tests on a single build.
       # Doc tests run but are not counted, since their coverage needs nightly. Cleaning first
       # keeps coverage data from a cached earlier run out of the report.
-      - name: Run tests against PostgreSQL 18 with coverage
+      - name: Run tests against PostgreSQL 19 with coverage
         env:
           SQLX_OFFLINE: "true"
           DATABASE_URL: postgres://echora:echora_ci_password@localhost:5432/echora
