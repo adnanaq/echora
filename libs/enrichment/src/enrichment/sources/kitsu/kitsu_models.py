@@ -233,7 +233,9 @@ class KitsuTitles(BaseModel):
             if language := _resolve_title_locale_language(normalized):
                 localized.append((language, text))
             else:
-                logger.warning(f"Kitsu title locale {locale!r} names no language; leaving out {text!r}")
+                logger.warning(
+                    f"Kitsu title locale {locale!r} names no language; leaving out {text!r}"
+                )
         return localized
 
 

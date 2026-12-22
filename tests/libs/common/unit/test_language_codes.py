@@ -128,7 +128,9 @@ def test_find_country_language_assigned_country_returns_main_language(
     assert find_country_language(country_code) == language_code
 
 
-@pytest.mark.parametrize("country_code", ["aq", "xx", "zz", "aa", "ja", "en", "", "jpn"])
+@pytest.mark.parametrize(
+    "country_code", ["aq", "xx", "zz", "aa", "ja", "en", "", "jpn"]
+)
 def test_find_country_language_no_country_or_no_language_returns_none(
     country_code: str,
 ) -> None:

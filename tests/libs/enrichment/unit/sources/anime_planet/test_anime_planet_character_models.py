@@ -42,7 +42,9 @@ def test_anime_planet_character_anime_role_known_flags_become_language_codes() -
     }
 
 
-def test_anime_planet_character_anime_role_two_flags_of_one_language_join_actors() -> None:
+def test_anime_planet_character_anime_role_two_flags_of_one_language_join_actors() -> (
+    None
+):
     role = AnimePlanetCharacterAnimeRole(
         title="One Piece",
         url="/anime/one-piece",
