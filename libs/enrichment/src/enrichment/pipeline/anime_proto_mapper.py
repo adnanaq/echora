@@ -182,26 +182,82 @@ def _build_hiatus(raw: dict[str, Any] | None) -> anime_pb2.AnimeHiatus | None:
     return msg
 
 
+def _join_episode_ranges(
+    ranges: Sequence[tuple[int, int | None]],
+) -> list[tuple[int, int | None]]:
+    """Join episode ranges that touch or overlap, in ascending order.
+
+    The database stores a song's ranges as one multirange, which joins such ranges itself,
+    so joining them here keeps the merged record and the stored song the same. A range
+    with no end runs to the last episode and absorbs every range after its start.
+
+    >>> _join_episode_ranges([(13, 24), (1, 12), (30, None), (40, 41)])
+    [(1, 24), (30, None)]
+
+    Args:
+        ranges: ``(range_start, range_end)`` pairs, ``range_end`` None for a range still in
+            use.
+
+    Returns:
+        The joined ranges, sorted by start.
+    """
+    joined: list[tuple[int, int | None]] = []
+    for range_start, range_end in sorted(
+        ranges, key=lambda episode_range: episode_range[0]
+    ):
+        if joined:
+            last_start, last_end = joined[-1]
+            if last_end is None or range_start <= last_end + 1:
+                joined_end = (
+                    None
+                    if last_end is None or range_end is None
+                    else max(last_end, range_end)
+                )
+                joined[-1] = (last_start, joined_end)
+                continue
+        joined.append((range_start, range_end))
+    return joined
+
+
 def _build_theme_songs(items: Sequence[dict[str, Any]]) -> list[anime_pb2.ThemeSong]:
-    """Build sorted ``ThemeSong`` proto messages from canonical theme dicts.
+    """Build one ``ThemeSong`` per title and artist from canonical theme dicts.
+
+    The merge takes the union of every provider's songs, so one song can arrive as several
+    entries, for example with ranges that differ by provider or season. A song is stored once
+    per list under its title and artist, so those entries become one song carrying all their
+    ranges, joined where they touch.
 
     Args:
         items: Sequence of canonical theme song dictionaries.
 
     Returns:
-        Sorted list of ``ThemeSong`` messages.
+        One ``ThemeSong`` message per title and artist.
     """
-    songs: list[anime_pb2.ThemeSong] = []
+    ranges_by_song: dict[tuple[str, str | None], list[tuple[int, int | None]]] = {}
     for entry in items:
-        song = anime_pb2.ThemeSong(title=str(entry.get("title") or ""))
-        if entry.get("artist"):
-            song.artist = str(entry["artist"])
+        song_key = (
+            str(entry.get("title") or ""),
+            str(entry["artist"]) if entry.get("artist") else None,
+        )
+        song_ranges = ranges_by_song.setdefault(song_key, [])
         for ep_range in entry.get("episodes") or []:
-            proto_range = anime_pb2.EpisodeRange(
-                range_start=int(ep_range["range_start"])
+            range_end = ep_range.get("range_end")
+            song_ranges.append(
+                (
+                    int(ep_range["range_start"]),
+                    int(range_end) if range_end is not None else None,
+                )
             )
-            if ep_range.get("range_end") is not None:
-                proto_range.range_end = int(ep_range["range_end"])
+
+    songs: list[anime_pb2.ThemeSong] = []
+    for (title, artist), song_ranges in ranges_by_song.items():
+        song = anime_pb2.ThemeSong(title=title)
+        if artist is not None:
+            song.artist = artist
+        for range_start, range_end in _join_episode_ranges(song_ranges):
+            proto_range = anime_pb2.EpisodeRange(range_start=range_start)
+            if range_end is not None:
+                proto_range.range_end = range_end
             song.episodes.append(proto_range)
         songs.append(song)
     return songs

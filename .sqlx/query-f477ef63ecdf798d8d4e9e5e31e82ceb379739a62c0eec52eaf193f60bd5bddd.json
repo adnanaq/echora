@@ -1,0 +1,14 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        -- reached_anime holds every (character, anime) pair the characters reach, once each.\n        WITH reached_anime AS (\n            SELECT DISTINCT appearance.character_id, anime_page.anime_id\n            FROM character_animeography appearance\n            JOIN anime_source anime_page\n              ON anime_page.provider = appearance.anime_page_provider\n             AND anime_page.address = appearance.anime_page_address\n            JOIN anime ON anime.id = anime_page.anime_id AND anime.deleted_at IS NULL\n            WHERE appearance.character_id = ANY($1)\n        ),\n        wanted AS (\n            SELECT anime_id AS from_id, 'anime' AS from_node_type, character_id AS to_id,\n                   'character' AS to_node_type, 'FEATURES' AS edge_type\n            FROM reached_anime\n            UNION ALL\n            SELECT character_id, 'character', anime_id, 'anime', 'APPEARS_IN' FROM reached_anime\n        ),\n        -- Only the edges no reached pair wants are deleted, so an unchanged edge keeps its row.\n        removed AS (\n            DELETE FROM graph_edge stored\n            WHERE ((stored.from_id = ANY($1) AND stored.from_node_type = 'character'\n                    AND stored.edge_type = 'APPEARS_IN')\n                OR (stored.to_id = ANY($1) AND stored.to_node_type = 'character'\n                    AND stored.edge_type = 'FEATURES'))\n              AND NOT EXISTS (\n                  SELECT 1 FROM wanted\n                  WHERE wanted.from_id = stored.from_id\n                    AND wanted.to_id = stored.to_id\n                    AND wanted.edge_type = stored.edge_type\n              )\n        )\n        INSERT INTO graph_edge (from_id, from_node_type, to_id, to_node_type, edge_type)\n        SELECT from_id, from_node_type, to_id, to_node_type, edge_type FROM wanted\n        ON CONFLICT DO NOTHING\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f477ef63ecdf798d8d4e9e5e31e82ceb379739a62c0eec52eaf193f60bd5bddd"
+}

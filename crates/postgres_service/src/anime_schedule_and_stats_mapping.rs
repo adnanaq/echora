@@ -58,22 +58,18 @@ pub(crate) fn build_schedule_and_stats(
 }
 
 /// Converts opening or ending songs into theme song inputs.
-///
-/// Each song's position is its place in the list, counted from 0.
 fn map_theme_songs(songs: Vec<ThemeSong>) -> Vec<AnimeThemeSongInput> {
     songs
         .into_iter()
-        .zip(0_i32..)
         .map(
-            |(
-                ThemeSong {
-                    title,
-                    artist,
-                    episodes,
-                },
-                position,
-            )| {
-                let episode_ranges = episodes
+            |ThemeSong {
+                 title,
+                 artist,
+                 episodes,
+             }| AnimeThemeSongInput {
+                title,
+                artist,
+                episode_ranges: episodes
                     .into_iter()
                     .map(
                         |EpisodeRange {
@@ -84,13 +80,7 @@ fn map_theme_songs(songs: Vec<ThemeSong>) -> Vec<AnimeThemeSongInput> {
                             range_end,
                         },
                     )
-                    .collect();
-                AnimeThemeSongInput {
-                    position,
-                    title,
-                    artist,
-                    episode_ranges,
-                }
+                    .collect(),
             },
         )
         .collect()

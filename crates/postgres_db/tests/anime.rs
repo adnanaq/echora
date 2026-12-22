@@ -7,14 +7,20 @@
 
 mod support;
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use echora_domain::{EntityType, PageKey, Provider};
 use postgres_db::{
-    EpisodeListEntry, EpisodeReference, PageSource, delete_episode, load_anime, save_anime,
+    AnimeRelationInput, AnimeRelationsAndGraphInput, EpisodeListEntry, EpisodeReference,
+    PageSource, SaveAnimeInput, delete_episode, load_anime, read_visible_anime, save_anime,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::support::{build_anime_save, insert_unmerged_anime};
+use crate::support::{
+    build_anime_save, build_full_anime_details, build_full_company, build_full_schedule_and_stats,
+    build_full_source_material, insert_unmerged_anime, link_mal_anime_pages, read_row_versions,
+};
 
 #[sqlx::test(migrations = "./migrations")]
 async fn load_anime_returns_undeleted_then_deleted_known_episodes(pool: PgPool) {
@@ -386,4 +392,271 @@ async fn load_anime_lists_deleted_episodes_after_undeleted_ones_and_refuses_numb
     .await
     .expect_err("two undeleted episodes cannot share a number");
     assert!(clash_error.is_unique_violation());
+}
+
+/// Every table a work's save writes, including the shared rows, graph edges and episodes it
+/// reaches.
+const WORK_SAVE_TABLES: [&str; 34] = [
+    "anime",
+    "anime_title",
+    "anime_synonym",
+    "anime_genre",
+    "anime_tag",
+    "anime_demographic",
+    "anime_content_warning",
+    "anime_theme",
+    "anime_image",
+    "anime_theme_song",
+    "anime_trailer",
+    "anime_external_source",
+    "anime_streaming_source",
+    "anime_streaming_source_subtitle_language",
+    "anime_statistics",
+    "anime_statistics_contextual_rank",
+    "anime_broadcast",
+    "anime_hiatus",
+    "anime_related_anime",
+    "anime_related_source_material",
+    "anime_company",
+    "source_material",
+    "source_material_xref",
+    "source_material_image",
+    "company",
+    "company_xref",
+    "graph_edge",
+    "theme",
+    "trailer",
+    "external_source",
+    "episode",
+    "episode_source",
+    "episode_list_entry",
+    "outbox",
+];
+
+/// Counts the rows of `table` that a save removed or rewrote, and the rows it added or rewrote.
+fn count_row_changes(
+    before: &BTreeMap<&str, BTreeSet<String>>,
+    after: &BTreeMap<&str, BTreeSet<String>>,
+    table: &str,
+) -> (usize, usize) {
+    (
+        before[table].difference(&after[table]).count(),
+        after[table].difference(&before[table]).count(),
+    )
+}
+
+fn build_mal_relation(relation_type: &str, address: &str) -> AnimeRelationInput {
+    AnimeRelationInput {
+        provider: Provider::Mal,
+        relation_type: relation_type.to_owned(),
+        target_page_source: PageSource {
+            page_key: PageKey::new(Provider::Mal, EntityType::Anime, address).expect("valid key"),
+            source: None,
+            title: None,
+        },
+    }
+}
+
+async fn save_work_with_every_detail(pool: &PgPool) -> SaveAnimeInput {
+    let sequel_id = insert_unmerged_anime(pool).await;
+    link_mal_anime_pages(pool, sequel_id, &["2"]).await;
+    let anime_id = insert_unmerged_anime(pool).await;
+    link_mal_anime_pages(pool, anime_id, &["1"]).await;
+
+    let mut episode = build_mal_episode(1, Some("1:1"));
+    episode.list_entries.push(EpisodeListEntry {
+        provider: Provider::AniList,
+        title: Some("Asteroid Blues".to_owned()),
+        aired_at: None,
+        duration_seconds: Some(1440),
+        is_filler: Some(false),
+        is_recap: Some(false),
+    });
+    let mut anime_save = build_anime_save(anime_id, 1, "every-detail-v1", vec![episode]);
+    anime_save.details = build_full_anime_details();
+    anime_save.details.genres.push("Comedy".to_owned());
+    anime_save.schedule_and_stats = build_full_schedule_and_stats();
+    anime_save.relations_and_graph = AnimeRelationsAndGraphInput {
+        relations: vec![
+            build_mal_relation("SEQUEL", "2"),
+            build_mal_relation("SIDE_STORY", "3"),
+        ],
+        source_materials: vec![build_full_source_material()],
+        companies: vec![build_full_company()],
+    };
+    save_anime(pool, &anime_save).await.expect("the work saves");
+    anime_save.expected_version += 1;
+    anime_save
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_changed_member_count_rewrites_only_its_statistics_row(pool: PgPool) {
+    let mut anime_save = save_work_with_every_detail(&pool).await;
+    let before = read_row_versions(&pool, &WORK_SAVE_TABLES).await;
+    for (table, row_versions) in &before {
+        assert!(
+            !row_versions.is_empty(),
+            "{table} holds a row before the save"
+        );
+    }
+
+    "every-detail-v2".clone_into(&mut anime_save.merged_record_hash);
+    anime_save.schedule_and_stats.statistics[0].members = Some(5001);
+    let outcome = save_anime(&pool, &anime_save)
+        .await
+        .expect("the changed work saves");
+    assert!(outcome.has_changed);
+
+    let after = read_row_versions(&pool, &WORK_SAVE_TABLES).await;
+    for table in WORK_SAVE_TABLES {
+        let expected_changes = match table {
+            "anime" | "anime_statistics" => (1, 1),
+            "outbox" => (0, 1),
+            _ => (0, 0),
+        };
+        assert_eq!(
+            count_row_changes(&before, &after, table),
+            expected_changes,
+            "{table}"
+        );
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_changed_values_rewrite_only_their_rows_and_read_back(pool: PgPool) {
+    let mut anime_save = save_work_with_every_detail(&pool).await;
+    let before = read_row_versions(&pool, &WORK_SAVE_TABLES).await;
+
+    "every-detail-v2".clone_into(&mut anime_save.merged_record_hash);
+    let details = &mut anime_save.details;
+    "Cowboy Bebop (TV)".clone_into(&mut details.titles[0].title);
+    let schedule = &mut anime_save.schedule_and_stats;
+    schedule.external_sources[0].label = Some("Official Website".to_owned());
+    schedule.streaming_sources[1].has_dub = Some(false);
+    schedule.statistics[0].contextual_ranks[0].rank = 3;
+    schedule.statistics[0].contextual_ranks[1].is_all_time = Some(true);
+    let broadcast = schedule
+        .broadcast
+        .as_mut()
+        .expect("the work has a broadcast");
+    broadcast.next_episode_number = Some(2);
+    let relations = &mut anime_save.relations_and_graph;
+    relations.companies[0].description = Some("Animation studio".to_owned());
+    relations.source_materials[0].chapters = Some(21);
+    "https://myanimelist.net/manga/100/Cowboy_Bebop"
+        .clone_into(&mut relations.source_materials[0].xrefs[1].url);
+    anime_save.episodes[0].list_entries[0].duration_seconds = Some(1441);
+    save_anime(&pool, &anime_save)
+        .await
+        .expect("the changed work saves");
+
+    let after = read_row_versions(&pool, &WORK_SAVE_TABLES).await;
+    for table in WORK_SAVE_TABLES {
+        let expected_changes = match table {
+            "anime"
+            | "anime_title"
+            | "anime_external_source"
+            | "anime_streaming_source"
+            | "anime_broadcast"
+            | "company"
+            | "source_material"
+            | "source_material_xref"
+            | "episode"
+            | "episode_list_entry" => (1, 1),
+            "anime_statistics_contextual_rank" => (2, 2),
+            "outbox" => (0, 1),
+            _ => (0, 0),
+        };
+        assert_eq!(
+            count_row_changes(&before, &after, table),
+            expected_changes,
+            "{table}"
+        );
+    }
+
+    let visible_anime = read_visible_anime(&pool, anime_save.anime_id)
+        .await
+        .expect("read the changed work");
+    assert_eq!(visible_anime.titles, anime_save.details.titles);
+    let saved_schedule = &anime_save.schedule_and_stats;
+    assert!(
+        visible_anime
+            .external_sources
+            .contains(&saved_schedule.external_sources[0])
+    );
+    assert!(
+        visible_anime
+            .streaming_sources
+            .contains(&saved_schedule.streaming_sources[1])
+    );
+    for saved_rank in &saved_schedule.statistics[0].contextual_ranks {
+        assert!(
+            visible_anime.statistics[0]
+                .contextual_ranks
+                .contains(saved_rank)
+        );
+    }
+    assert_eq!(visible_anime.broadcast, saved_schedule.broadcast);
+    let saved_relations = &anime_save.relations_and_graph;
+    assert_eq!(visible_anime.companies, saved_relations.companies);
+    assert_eq!(visible_anime.related_source_material[0].chapters, Some(21));
+    assert!(
+        visible_anime.related_source_material[0]
+            .xrefs
+            .contains(&saved_relations.source_materials[0].xrefs[1])
+    );
+    let stored_duration: Option<i32> = sqlx::query_scalar(
+        "SELECT duration_seconds FROM episode_list_entry WHERE episode_id = $1 AND provider = 'mal'",
+    )
+    .bind(anime_save.episodes[0].episode_id)
+    .fetch_one(&pool)
+    .await
+    .expect("read the list entry");
+    assert_eq!(stored_duration, Some(1441));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_removed_entries_delete_only_their_rows(pool: PgPool) {
+    let mut anime_save = save_work_with_every_detail(&pool).await;
+    let before = read_row_versions(&pool, &WORK_SAVE_TABLES).await;
+
+    "every-detail-v2".clone_into(&mut anime_save.merged_record_hash);
+    anime_save.details.genres.retain(|genre| genre != "Comedy");
+    anime_save
+        .relations_and_graph
+        .relations
+        .retain(|relation| relation.relation_type != "SIDE_STORY");
+    anime_save
+        .schedule_and_stats
+        .streaming_sources
+        .retain(|streaming| streaming.platform != "Netflix");
+    anime_save.relations_and_graph.source_materials.clear();
+    anime_save.relations_and_graph.companies.clear();
+    anime_save.episodes[0]
+        .list_entries
+        .retain(|entry| entry.provider != Provider::AniList);
+    save_anime(&pool, &anime_save)
+        .await
+        .expect("the changed work saves");
+
+    let after = read_row_versions(&pool, &WORK_SAVE_TABLES).await;
+    for table in WORK_SAVE_TABLES {
+        let expected_changes = match table {
+            "anime" | "episode" => (1, 1),
+            "anime_genre"
+            | "anime_related_anime"
+            | "anime_streaming_source"
+            | "anime_related_source_material"
+            | "episode_list_entry" => (1, 0),
+            "anime_company" => (2, 0),
+            "graph_edge" => (6, 0),
+            "outbox" => (0, 1),
+            _ => (0, 0),
+        };
+        assert_eq!(
+            count_row_changes(&before, &after, table),
+            expected_changes,
+            "{table}"
+        );
+    }
 }

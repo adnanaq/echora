@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT anime_trailer.source, trailer.title, trailer.thumbnail_source\n        FROM anime_trailer\n        JOIN trailer ON trailer.source = anime_trailer.source\n        WHERE anime_trailer.anime_id = $1\n        -- The merge sorts trailers by URL, comparing text by code point.\n        ORDER BY anime_trailer.source COLLATE \"C\"\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "source",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "title",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "thumbnail_source",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "e079b121edb98295ed84e1fcdf965d8c72a6f1ecfba4feea95746a90bccba3b8"
+}

@@ -2,150 +2,20 @@
 
 mod support;
 
-use chrono::{Duration, NaiveDate, NaiveTime, Utc};
+use chrono::{Duration, Utc};
 use echora_domain::{EntityType, PageKey, Provider};
 use postgres_db::{
-    AnimeBroadcastInput, AnimeCompanyInput, AnimeContextualRankInput, AnimeDetailsInput,
-    AnimeExternalSourceInput, AnimeHiatusInput, AnimeImageInput, AnimeRelationInput,
-    AnimeRelationsAndGraphInput, AnimeScheduleAndStatsInput, AnimeSourceMaterialInput,
-    AnimeStatisticsInput, AnimeStreamingSourceInput, AnimeThemeInput, AnimeThemeSongInput,
-    AnimeTitleInput, AnimeTrailerInput, CompanyXrefInput, EpisodeRangeInput, PageSource,
-    RelatedAnimeSummary, SourceMaterialXrefInput, VisibleAnimeRelation, link_anime_source_page,
-    read_visible_anime, save_anime,
+    AnimeRelationInput, AnimeRelationsAndGraphInput, PageSource, RelatedAnimeSummary,
+    VisibleAnimeRelation, link_anime_source_page, read_visible_anime, save_anime,
 };
 use sqlx::PgPool;
 use url::Url;
 use uuid::Uuid;
 
 use crate::support::{
-    build_anime_save, build_mal_page_source, insert_unmerged_anime, link_mal_anime_pages,
+    build_anime_save, build_full_anime_details, build_full_company, build_full_schedule_and_stats,
+    build_full_source_material, build_mal_page_source, insert_unmerged_anime, link_mal_anime_pages,
 };
-
-fn build_opening_themes() -> Vec<AnimeThemeSongInput> {
-    vec![
-        AnimeThemeSongInput {
-            position: 0,
-            title: "Tank!".to_owned(),
-            artist: Some("The Seatbelts".to_owned()),
-            episode_ranges: vec![
-                EpisodeRangeInput {
-                    range_start: 1,
-                    range_end: Some(12),
-                },
-                EpisodeRangeInput {
-                    range_start: 14,
-                    range_end: Some(26),
-                },
-            ],
-        },
-        AnimeThemeSongInput {
-            position: 1,
-            title: "Tank! (TV edit)".to_owned(),
-            artist: None,
-            episode_ranges: Vec::new(),
-        },
-    ]
-}
-
-fn build_full_schedule_and_stats() -> AnimeScheduleAndStatsInput {
-    AnimeScheduleAndStatsInput {
-        opening_themes: build_opening_themes(),
-        ending_themes: vec![AnimeThemeSongInput {
-            position: 0,
-            title: "The Real Folk Blues".to_owned(),
-            artist: None,
-            episode_ranges: vec![EpisodeRangeInput {
-                range_start: 1,
-                range_end: None,
-            }],
-        }],
-        trailers: vec![AnimeTrailerInput {
-            source: "https://youtube.com/watch?v=1".to_owned(),
-            title: Some("PV".to_owned()),
-            thumbnail_source: None,
-        }],
-        external_sources: vec![AnimeExternalSourceInput {
-            source: "https://cowboy-bebop.net".to_owned(),
-            platform: "Official".to_owned(),
-            label: Some("Official Site".to_owned()),
-            language: Some("ja".to_owned()),
-        }],
-        streaming_sources: vec![
-            AnimeStreamingSourceInput {
-                platform: "Crunchyroll".to_owned(),
-                source: "https://crunchyroll.com/cb".to_owned(),
-                region: Some("US".to_owned()),
-                is_free: Some(false),
-                is_premium_required: Some(true),
-                has_dub: Some(true),
-                subtitle_languages: vec!["de".to_owned(), "en".to_owned()],
-            },
-            AnimeStreamingSourceInput {
-                platform: "Netflix".to_owned(),
-                source: "https://netflix.com/cb".to_owned(),
-                region: None,
-                is_free: None,
-                is_premium_required: None,
-                has_dub: None,
-                subtitle_languages: Vec::new(),
-            },
-        ],
-        statistics: vec![AnimeStatisticsInput {
-            provider: "mal".to_owned(),
-            score: Some(8.75),
-            scored_by: Some(1000),
-            members: Some(5000),
-            favorites: Some(500),
-            rank: Some(40),
-            popularity: Some(45),
-            contextual_ranks: vec![
-                AnimeContextualRankInput {
-                    context: "highest rated".to_owned(),
-                    rank: 4,
-                    is_all_time: Some(false),
-                    format: Some("TV".to_owned()),
-                    season: None,
-                    year: Some(1998),
-                },
-                AnimeContextualRankInput {
-                    context: "highest rated".to_owned(),
-                    rank: 1,
-                    is_all_time: Some(false),
-                    format: Some("TV".to_owned()),
-                    season: Some("SPRING".to_owned()),
-                    year: Some(1998),
-                },
-                AnimeContextualRankInput {
-                    context: "highest rated".to_owned(),
-                    rank: 4,
-                    is_all_time: Some(false),
-                    format: None,
-                    season: None,
-                    year: Some(1998),
-                },
-            ],
-        }],
-        broadcast: Some(AnimeBroadcastInput {
-            weekday: Some(5),
-            timezone: Some("Asia/Tokyo".to_owned()),
-            jp_time: NaiveTime::from_hms_opt(1, 0, 0),
-            sub_time: None,
-            dub_time: None,
-            sub_delay_days: None,
-            dub_delay_days: None,
-            premiere_jp: None,
-            premiere_sub: None,
-            premiere_dub: None,
-            next_episode_at: None,
-            next_episode_number: None,
-        }),
-        hiatus: Some(AnimeHiatusInput {
-            reason: Some("Recap week".to_owned()),
-            hiatus_from: NaiveDate::from_ymd_opt(1998, 6, 1),
-            hiatus_until: NaiveDate::from_ymd_opt(1998, 6, 8),
-        }),
-    }
-}
 
 #[sqlx::test(migrations = "./migrations")]
 async fn read_visible_anime_returns_every_saved_field(pool: PgPool) {
@@ -153,66 +23,9 @@ async fn read_visible_anime_returns_every_saved_field(pool: PgPool) {
     let anime_id = insert_unmerged_anime(&pool).await;
     link_mal_anime_pages(&pool, anime_id, &["1"]).await;
 
-    let details = AnimeDetailsInput {
-        titles: vec![AnimeTitleInput {
-            language: "en".to_owned(),
-            title: "Cowboy Bebop".to_owned(),
-        }],
-        synonyms: vec!["Bebop".to_owned()],
-        genres: vec!["Action".to_owned()],
-        tags: vec!["Space".to_owned()],
-        demographics: vec!["Shounen".to_owned()],
-        content_warnings: vec!["Violence".to_owned()],
-        themes: vec![AnimeThemeInput {
-            name: "Space".to_owned(),
-            description: Some("Outer space setting".to_owned()),
-        }],
-        images: vec![
-            AnimeImageInput {
-                image_type: "banner".to_owned(),
-                url: "https://cdn.example/banner.jpg".to_owned(),
-            },
-            AnimeImageInput {
-                image_type: "cover".to_owned(),
-                url: "https://cdn.example/cover.jpg".to_owned(),
-            },
-        ],
-    };
-    let source_material = AnimeSourceMaterialInput {
-        relation_type: "ADAPTATION".to_owned(),
-        source_material_type: "4-KOMA".to_owned(),
-        title: "Cowboy Bebop Manga".to_owned(),
-        title_english: Some("Cowboy Bebop (Manga)".to_owned()),
-        title_japanese: None,
-        status: Some("FINISHED".to_owned()),
-        score: Some(7.5),
-        chapters: Some(20),
-        volumes: Some(3),
-        images: vec!["https://cdn.example/manga.jpg".to_owned()],
-        xrefs: vec![
-            SourceMaterialXrefInput {
-                provider: "anilist".to_owned(),
-                external_id: "30100".to_owned(),
-                url: "https://anilist.co/manga/30100".to_owned(),
-                title: None,
-            },
-            SourceMaterialXrefInput {
-                provider: "mal".to_owned(),
-                external_id: "100".to_owned(),
-                url: "https://myanimelist.net/manga/100".to_owned(),
-                title: None,
-            },
-        ],
-    };
-    let company = AnimeCompanyInput {
-        name: "Sunrise".to_owned(),
-        description: Some("Studio".to_owned()),
-        roles: vec!["PRODUCER".to_owned(), "STUDIO".to_owned()],
-        xrefs: vec![CompanyXrefInput {
-            provider: "mal".to_owned(),
-            url: "https://myanimelist.net/anime/producer/14".to_owned(),
-        }],
-    };
+    let details = build_full_anime_details();
+    let source_material = build_full_source_material();
+    let company = build_full_company();
     let mut save_input = build_anime_save(anime_id, 1, "cb-v1", Vec::new());
     save_input.title = "Cowboy Bebop".to_owned();
     save_input.title_english = Some("Cowboy Bebop".to_owned());
@@ -302,17 +115,22 @@ async fn read_visible_anime_returns_every_saved_field(pool: PgPool) {
     );
     assert_eq!(visible_anime.partial_sources, Vec::<String>::new());
     let saved_schedule = build_full_schedule_and_stats();
-    assert_eq!(visible_anime.opening_themes, saved_schedule.opening_themes);
+    let mut merge_ordered_streaming = saved_schedule.streaming_sources.clone();
+    merge_ordered_streaming.reverse();
+    let mut merge_ordered_openings = saved_schedule.opening_themes.clone();
+    merge_ordered_openings.reverse();
+    assert_eq!(visible_anime.opening_themes, merge_ordered_openings);
     assert_eq!(visible_anime.ending_themes, saved_schedule.ending_themes);
-    assert_eq!(visible_anime.trailers, saved_schedule.trailers);
-    assert_eq!(
-        visible_anime.external_sources,
-        saved_schedule.external_sources
-    );
-    assert_eq!(
-        visible_anime.streaming_sources,
-        saved_schedule.streaming_sources
-    );
+    let merge_ordered_trailers = vec![
+        saved_schedule.trailers[0].clone(),
+        saved_schedule.trailers[2].clone(),
+        saved_schedule.trailers[1].clone(),
+    ];
+    assert_eq!(visible_anime.trailers, merge_ordered_trailers);
+    let mut merge_ordered_links = saved_schedule.external_sources.clone();
+    merge_ordered_links.rotate_right(1);
+    assert_eq!(visible_anime.external_sources, merge_ordered_links);
+    assert_eq!(visible_anime.streaming_sources, merge_ordered_streaming);
     let mut merge_ordered_statistics = saved_schedule.statistics.clone();
     let saved_ranks = &saved_schedule.statistics[0].contextual_ranks;
     merge_ordered_statistics[0].contextual_ranks = vec![

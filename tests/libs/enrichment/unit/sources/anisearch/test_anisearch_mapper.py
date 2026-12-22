@@ -699,14 +699,21 @@ def test_map_anisearch_anime_episode_responses_valid_html_returns_canonical_epis
 ):
     episodes_html = b"""
     <html><body>
-      <table class="episodes"><tbody>
-        <tr data-episode="true">
-          <th itemprop="episodeNumber">1</th>
-          <td data-title="Title"><div lang="en"><span itemprop="name">A new love</span></div></td>
-          <td data-title="Runtime"><div lang="ja">25 min.</div></td>
-          <td data-title="Date of Original Release"><div lang="ja">21.12.1994</div></td>
-        </tr>
-      </tbody></table>
+      <div class="episodes-list"><article class="episode-card">
+        <div class="episode-side"><div class="episode-index">
+          <span class="episode-index-label">Episode</span>
+          <span class="episode-index-number" itemprop="episodeNumber">1</span>
+        </div></div>
+        <div class="episode-body">
+          <div class="episode-translation" lang="en"><div class="episode-translation-content">
+            <span class="episode-title is-current" itemprop="name">A new love</span>
+          </div></div>
+          <div class="episode-translation" lang="ja"><div class="episode-translation-content">
+            <span class="episode-title" itemprop="name">Atarashii koi</span>
+            <div class="episode-meta"><span>25 min.</span><span class="episode-meta-separator">&#183;</span><span>21.12.1994</span></div>
+          </div></div>
+        </div>
+      </article></div>
     </body></html>
     """
     episodes = map_anisearch_anime_episode_responses(
@@ -734,14 +741,21 @@ def test_map_anisearch_anime_episode_responses_omitted_source_url_uses_canonical
     <html>
       <head><link rel="canonical" href="https://www.anisearch.com/anime/475,tanjou-debut/episodes" /></head>
       <body>
-        <table class="episodes"><tbody>
-          <tr data-episode="true">
-            <th itemprop="episodeNumber">1</th>
-            <td data-title="Title"><div lang="en"><span itemprop="name">A new love</span></div></td>
-            <td data-title="Runtime"><div lang="ja">25 min.</div></td>
-            <td data-title="Date of Original Release"><div lang="ja">21.12.1994</div></td>
-          </tr>
-        </tbody></table>
+        <div class="episodes-list"><article class="episode-card">
+          <div class="episode-side"><div class="episode-index">
+            <span class="episode-index-label">Episode</span>
+            <span class="episode-index-number" itemprop="episodeNumber">1</span>
+          </div></div>
+          <div class="episode-body">
+            <div class="episode-translation" lang="en"><div class="episode-translation-content">
+              <span class="episode-title is-current" itemprop="name">A new love</span>
+            </div></div>
+            <div class="episode-translation" lang="ja"><div class="episode-translation-content">
+              <span class="episode-title" itemprop="name">Atarashii koi</span>
+              <div class="episode-meta"><span>25 min.</span><span class="episode-meta-separator">&#183;</span><span>21.12.1994</span></div>
+            </div></div>
+          </div>
+        </article></div>
       </body>
     </html>
     """

@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH removed AS (\n             DELETE FROM anime_statistics WHERE anime_id = $1 AND provider <> ALL($2::text[])\n         )\n         INSERT INTO anime_statistics AS stored (\n             anime_id, provider, score, scored_by, members, favorites, rank, popularity\n         )\n         SELECT $1, provider, ROUND(score::numeric, 2), scored_by, members, favorites, rank,\n                popularity\n         FROM UNNEST($2::text[], $3::float8[], $4::int4[], $5::int4[], $6::int4[], $7::int4[],\n                     $8::int4[])\n           AS entry(provider, score, scored_by, members, favorites, rank, popularity)\n         ON CONFLICT (anime_id, provider) DO UPDATE\n           SET score = excluded.score,\n               scored_by = excluded.scored_by,\n               members = excluded.members,\n               favorites = excluded.favorites,\n               rank = excluded.rank,\n               popularity = excluded.popularity\n           WHERE (stored.score, stored.scored_by, stored.members, stored.favorites, stored.rank,\n                  stored.popularity)\n                 IS DISTINCT FROM (excluded.score, excluded.scored_by, excluded.members,\n                                   excluded.favorites, excluded.rank, excluded.popularity)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray",
+        "Float8Array",
+        "Int4Array",
+        "Int4Array",
+        "Int4Array",
+        "Int4Array",
+        "Int4Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f6166cbefd2d947f9434b5b2e7a37c60648320917839ab579998c5acdcff4339"
+}

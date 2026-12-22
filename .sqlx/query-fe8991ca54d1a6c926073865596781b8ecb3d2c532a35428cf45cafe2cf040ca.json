@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH listed AS (\n               SELECT song.song_kind, song.title, song.artist, song.song_number\n               FROM UNNEST($2::text[], $3::text[], $4::text[])\n                    WITH ORDINALITY AS song(song_kind, title, artist, song_number)\n           ),\n           listed_episodes AS (\n               SELECT episode.song_number, range_agg(episode.episode_range) AS episodes\n               FROM UNNEST($5::int8[], $6::int4range[]) AS episode(song_number, episode_range)\n               GROUP BY episode.song_number\n           ),\n           removed AS (\n               DELETE FROM anime_theme_song stored\n               WHERE stored.anime_id = $1\n                 AND NOT EXISTS (\n                     SELECT 1 FROM listed\n                     WHERE listed.song_kind = stored.song_kind\n                       AND listed.title = stored.title\n                       AND listed.artist IS NOT DISTINCT FROM stored.artist\n                 )\n           )\n           INSERT INTO anime_theme_song AS stored (anime_id, song_kind, title, artist, episodes)\n           SELECT $1, listed.song_kind, listed.title, listed.artist,\n                  coalesce(listed_episodes.episodes, '{}')\n           FROM listed\n           LEFT JOIN listed_episodes USING (song_number)\n           ON CONFLICT (anime_id, song_kind, title, artist) DO UPDATE\n             SET episodes = excluded.episodes\n             WHERE stored.episodes IS DISTINCT FROM excluded.episodes",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray",
+        "TextArray",
+        "TextArray",
+        "Int8Array",
+        "Int4RangeArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "fe8991ca54d1a6c926073865596781b8ecb3d2c532a35428cf45cafe2cf040ca"
+}

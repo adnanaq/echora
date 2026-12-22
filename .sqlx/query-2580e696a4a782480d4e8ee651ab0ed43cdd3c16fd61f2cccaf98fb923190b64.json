@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH listed AS (\n             SELECT DISTINCT ON (entry.provider, entry.external_id)\n                    entry.provider, entry.external_id, entry.role\n             FROM UNNEST($2::text[], $3::text[], $4::text[]) AS entry(provider, external_id, role)\n             LEFT JOIN character_role role_order ON role_order.value = entry.role\n             ORDER BY entry.provider, entry.external_id, role_order.rank\n         ),\n         removed AS (\n             DELETE FROM character_mangaography stored\n             WHERE stored.character_id = $1\n               AND NOT EXISTS (\n                   SELECT 1 FROM listed\n                   WHERE listed.provider = stored.source_material_provider\n                     AND listed.external_id = stored.source_material_external_id\n               )\n         )\n         INSERT INTO character_mangaography AS stored (\n             character_id, source_material_provider, source_material_external_id, role\n         )\n         SELECT $1, provider, external_id, role FROM listed\n         ON CONFLICT (character_id, source_material_provider, source_material_external_id)\n           DO UPDATE SET role = excluded.role\n           WHERE stored.role IS DISTINCT FROM excluded.role",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "2580e696a4a782480d4e8ee651ab0ed43cdd3c16fd61f2cccaf98fb923190b64"
+}

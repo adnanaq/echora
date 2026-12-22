@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "INSERT INTO company_xref (provider, source, company_id)\n             VALUES ($1, $2, $3)\n             ON CONFLICT (provider, source) DO SELECT\n             RETURNING company_id",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "company_id",
+        "type_info": "Uuid"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "1a2482505c98d00889a5c80053008c195db991c055f0a5281f5a0f618fad1886"
+}

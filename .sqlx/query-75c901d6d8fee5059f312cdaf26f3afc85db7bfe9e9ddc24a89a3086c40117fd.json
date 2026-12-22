@@ -1,0 +1,40 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT link.source, external_source.platform, link.label, external_source.language\n        FROM anime_external_source link\n        JOIN external_source ON external_source.source = link.source\n        WHERE link.anime_id = $1\n        -- The merge sorts links by platform and URL, comparing text by code point. URL is\n        -- unique, so label and language never decide the order.\n        ORDER BY external_source.platform COLLATE \"C\", link.source COLLATE \"C\"\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "source",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "platform",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "label",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "language",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      true,
+      true
+    ]
+  },
+  "hash": "75c901d6d8fee5059f312cdaf26f3afc85db7bfe9e9ddc24a89a3086c40117fd"
+}

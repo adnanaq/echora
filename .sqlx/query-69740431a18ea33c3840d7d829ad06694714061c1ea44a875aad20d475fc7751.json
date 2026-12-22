@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH listed AS (\n             SELECT streaming.id AS streaming_source_id, entry.language\n             FROM UNNEST($2::text[], $3::text[], $4::text[]) AS entry(source, region, language)\n             JOIN anime_streaming_source streaming\n               ON streaming.anime_id = $1\n              AND streaming.source = entry.source\n              AND streaming.region IS NOT DISTINCT FROM entry.region\n         ),\n         removed AS (\n             DELETE FROM anime_streaming_source_subtitle_language stored\n             USING anime_streaming_source streaming\n             WHERE streaming.id = stored.streaming_source_id\n               AND streaming.anime_id = $1\n               AND NOT EXISTS (\n                   SELECT 1 FROM listed\n                   WHERE listed.streaming_source_id = stored.streaming_source_id\n                     AND listed.language = stored.language\n               )\n         )\n         INSERT INTO anime_streaming_source_subtitle_language (streaming_source_id, language)\n         SELECT streaming_source_id, language FROM listed\n         ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "69740431a18ea33c3840d7d829ad06694714061c1ea44a875aad20d475fc7751"
+}

@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH listed AS (\n             SELECT * FROM UNNEST($2::uuid[], $3::text[]) AS entry(company_id, role)\n         ),\n         removed AS (\n             DELETE FROM anime_company stored\n             WHERE stored.anime_id = $1\n               AND NOT EXISTS (\n                   SELECT 1 FROM listed\n                   WHERE listed.company_id = stored.company_id AND listed.role = stored.role\n               )\n         )\n         INSERT INTO anime_company (anime_id, company_id, role)\n         SELECT $1, company_id, role FROM listed\n         ON CONFLICT DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "UuidArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "ae045a999e4549fa1f087d160b26ce084d7ee171e3f451841b4d79773f473db6"
+}

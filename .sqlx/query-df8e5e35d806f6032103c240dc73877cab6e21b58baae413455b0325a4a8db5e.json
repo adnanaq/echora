@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE company SET name = $2, description = $3\n             WHERE id = $1 AND (name, description) IS DISTINCT FROM ($2, $3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "df8e5e35d806f6032103c240dc73877cab6e21b58baae413455b0325a4a8db5e"
+}

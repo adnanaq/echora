@@ -116,7 +116,7 @@ Disagreement on a field expected to be uniform is **logged**, because for those 
 | `nsfw` | **Any provider's `True` wins**, not priority. Only AniList and Kitsu supply it and AniList outranks Kitsu, so priority alone marks a work Kitsu flags as adult "safe". The two errors are not equally bad. Never left empty — `False` when neither supplies it, so the flag is always usable |
 | `type`, `status`, `season`, `year`, `duration`, `source_material`, `entity_type`, `country_of_origin` | Uniform across every provider that supplies them. First signal by priority; disagreement logged |
 | `hiatus`, `titles` | Single-source (animeschedule, anidb). First-signal over one candidate is a passthrough; kept in their own list so a second provider appearing later is noticed rather than silently absorbed |
-| `opening_themes`, `ending_themes` | MAL only, 30 and 27 entries. Union |
+| `opening_themes`, `ending_themes` | MAL only, 30 and 27 entries. Union, then one song per title and artist: entries of the same song become one song carrying all their episode ranges, sorted, and ranges that touch or overlap are joined. The database keeps a song once per list and its ranges as one multirange, which joins such ranges itself, so the merged record and the stored song stay the same |
 | `related_source_material` | See [Relationships](#relationships) |
 | `related_anime` | Passed on as each provider's relation claims; see [Relationships](#relationships) |
 | `id` | Assigned at merge time, deterministic from the work's identity |

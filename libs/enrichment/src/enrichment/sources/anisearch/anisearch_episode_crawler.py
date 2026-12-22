@@ -42,16 +42,26 @@ _ANISEARCH_BASE_URL = "https://www.anisearch.com/anime/"
 # XPath selectors
 # ---------------------------------------------------------------------------
 
+# Each episode is an <article class="episode-card"> with its number and filler or recap
+# markers on one side and one "episode-translation" block per language on the other. The
+# runtime and release date come from the Japanese block, the original broadcast. A title's
+# own text is read, since a streaming badge ("ADN", "Netflix") sits inside the title span.
+_TRANSLATION = ".//div[@class='episode-translation'][@lang='{lang}']"
+_META_VALUE = (
+    _TRANSLATION.format(lang="ja") + "//div[@class='episode-meta']/span[not(@class)]"
+)
 _XPATHS: dict[str, str] = {
-    "episode_rows": "//table[contains(@class,'episodes')]//tr[@data-episode='true']",
-    "episode_number_raw": ".//th[@itemprop='episodeNumber']",
-    "runtime": ".//td[@data-title='Runtime']/div[@lang='ja']",
-    "release_date": ".//td[@data-title='Date of Original Release']/div[@lang='ja']",
-    "title_en": ".//td[@data-title='Title']/div[@lang='en']//span[@itemprop='name']",
-    "title_ja": ".//td[@data-title='Title']/div[@lang='ja']//span[@itemprop='name']",
-    "title_de": ".//td[@data-title='Title']/div[@lang='de']//span[@itemprop='name']",
-    "title_fr": ".//td[@data-title='Title']/div[@lang='fr']//span[@itemprop='name']",
-    "title_it": ".//td[@data-title='Title']/div[@lang='it']//span[@itemprop='name']",
+    "episode_rows": "//article[contains(@class,'episode-card')]",
+    "episode_number_raw": (
+        ".//span[@itemprop='episodeNumber'] | .//span[contains(@class,'episode-marker')]"
+    ),
+    "runtime": _META_VALUE + "[contains(., 'min')]",
+    "release_date": _META_VALUE + "[not(contains(., 'min'))]",
+    "title_en": _TRANSLATION.format(lang="en") + "//span[@itemprop='name']/text()",
+    "title_ja": _TRANSLATION.format(lang="ja") + "//span[@itemprop='name']/text()",
+    "title_de": _TRANSLATION.format(lang="de") + "//span[@itemprop='name']/text()",
+    "title_fr": _TRANSLATION.format(lang="fr") + "//span[@itemprop='name']/text()",
+    "title_it": _TRANSLATION.format(lang="it") + "//span[@itemprop='name']/text()",
 }
 
 # ---------------------------------------------------------------------------
@@ -65,10 +75,10 @@ def _extract_episodes_from_html(html_text: str) -> dict[str, Any] | None:
     Each row dict uses the same field names as expected so that
     _parse_episode_row (and all its unit tests) stay unchanged.
 
-    episode_number_raw is extracted via itertext() over the full <th> — this
-    captures the episode number AND any nested <span>Filler</span>/<span>Recap</span>
-    labels in one string (e.g. "279FillerRecap"), which the regex detection
-    in _parse_episode_row relies on.
+    episode_number_raw joins the episode number with its filler and recap markers in one
+    string (e.g. "279FillerRecap"), which the regex detection in _parse_episode_row
+    relies on. Every other field is the first match: an element's text, or a text node
+    as returned.
     """
 
     try:
@@ -81,15 +91,22 @@ def _extract_episodes_from_html(html_text: str) -> dict[str, Any] | None:
     episodes = []
     for row in rows:
 
+        def _read_text(match: Any) -> str:
+            return str(
+                match if isinstance(match, str) else match.text_content()
+            ).strip()
+
         def _text(xpath: str) -> str | None:
             els = cast(list[Any], row.xpath(xpath))
             if not els:
                 return None
-            return str(els[0].text_content()).strip() or None
+            return _read_text(els[0]) or None
 
+        number_and_markers = cast(list[Any], row.xpath(_XPATHS["episode_number_raw"]))
         episodes.append(
             {
-                "episode_number_raw": _text(_XPATHS["episode_number_raw"]),
+                "episode_number_raw": "".join(map(_read_text, number_and_markers))
+                or None,
                 "runtime": _text(_XPATHS["runtime"]),
                 "release_date": _text(_XPATHS["release_date"]),
                 "title_en": _text(_XPATHS["title_en"]),

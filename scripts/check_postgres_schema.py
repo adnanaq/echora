@@ -202,6 +202,8 @@ FIELD_EXCEPTIONS: dict[str, str] = {
     "anime.companies.sources": "stored in company_xref",
     "anime.companies.roles": "the role key column of anime_company, one row per role",
     "anime.broadcast.day": "typed into weekday by ECHO-88",
+    "anime.opening_themes": "anime_theme_song rows with song_kind opening, episodes as one multirange",
+    "anime.ending_themes": "anime_theme_song rows with song_kind ending, episodes as one multirange",
     "episode.entity_type": "read: always episode",
     "episode.anime_id": "the episode row's foreign key to its work",
     "episode.characters.name": "read from the character",

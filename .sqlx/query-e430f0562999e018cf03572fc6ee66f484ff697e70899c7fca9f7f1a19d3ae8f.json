@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT upper(episodes) - 1 FROM anime_theme_song\n         WHERE anime_id = $1 AND song_kind = 'opening'",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "?column?",
+        "type_info": "Int4"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "e430f0562999e018cf03572fc6ee66f484ff697e70899c7fca9f7f1a19d3ae8f"
+}

@@ -101,7 +101,7 @@ The review page moves to PostgreSQL once the approval queue is built. It then se
 
 | Component | Purpose | Notes |
 |-----------|---------|-------|
-| PostgreSQL 18 | Catalogue and Temporal databases | One cluster with the `echora`, `temporal` and `temporal_visibility` databases; the users service gets its own |
+| PostgreSQL 19 | Catalogue and Temporal databases | One cluster with the `echora`, `temporal` and `temporal_visibility` databases; the users service gets its own |
 | Qdrant | Vector database | `anime_database` collection, owned by the vector service |
 | NATS JetStream 2.15 | Event bus | `ANIME_EVENTS`, `ANIME_DLQ`, `NOTIFICATION_EVENTS` |
 | Temporal 1.32+ | Durable workflows | Refreshes, episode timers, sweeps, seed loads |

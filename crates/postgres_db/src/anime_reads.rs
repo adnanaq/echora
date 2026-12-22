@@ -2,13 +2,16 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 
 use chrono::{DateTime, Utc};
 use echora_domain::Provider;
+use sqlx::postgres::types::PgRange;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::anime_relation_type::rank_provider_relation;
+use crate::anime_schedule_and_stats::ThemeSongKind;
 use crate::{
     AnimeBroadcastInput, AnimeCompanyInput, AnimeContextualRankInput, AnimeExternalSourceInput,
     AnimeHiatusInput, AnimeImageInput, AnimeSourceMaterialInput, AnimeStatisticsInput,
@@ -205,8 +208,7 @@ pub async fn read_visible_anime(
     let classification = read_anime_classification(&mut tx, anime_id).await?;
     let (atmosphere, mood) = read_anime_feel_terms(&mut tx, anime_id).await?;
     let (sources, partial_sources) = read_anime_page_sources(&mut tx, anime_id).await?;
-    let opening_themes = read_opening_themes(&mut tx, anime_id).await?;
-    let ending_themes = read_ending_themes(&mut tx, anime_id).await?;
+    let (opening_themes, ending_themes) = read_theme_songs(&mut tx, anime_id).await?;
     let links = read_anime_links(&mut tx, anime_id).await?;
     let statistics = read_anime_statistics(&mut tx, anime_id).await?;
     let (broadcast, hiatus) = read_anime_broadcast_and_hiatus(&mut tx, anime_id).await?;
@@ -422,97 +424,92 @@ async fn read_anime_page_sources(
     ))
 }
 
-/// One theme song row with its database ID, before its episode ranges are attached.
-struct ThemeSongRow {
-    id: i64,
-    position: i32,
-    title: String,
-    artist: Option<String>,
-}
-
-/// One episode range of a theme song.
-struct ThemeSongRangeRow {
-    theme_song_id: i64,
-    range_start: i32,
-    range_end: Option<i32>,
-}
-
-/// Reads a work's opening themes with their episode ranges.
-async fn read_opening_themes(
+/// Reads a work's opening and ending songs, each list in the order the merge sorts it.
+///
+/// The merge sorts a list by title, then artist, and an unset artist sorts first, so the songs
+/// are read that way, with text compared by code point (`COLLATE "C"`) as Python does. A song's
+/// ranges come back in ascending order, each with its exclusive end turned back into the last
+/// episode, and an unbounded range has no last episode.
+///
+/// # Errors
+///
+/// Returns a database error when the query fails or a stored range cannot be decoded.
+async fn read_theme_songs(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-) -> Result<Vec<AnimeThemeSongInput>, Error> {
-    let songs = sqlx::query_as!(
-        ThemeSongRow,
-        "SELECT id, position, title, artist FROM anime_opening_theme
-         WHERE anime_id = $1 ORDER BY position",
+) -> Result<(Vec<AnimeThemeSongInput>, Vec<AnimeThemeSongInput>), Error> {
+    let song_rows = sqlx::query!(
+        r#"SELECT song_kind, title, artist,
+                  ARRAY(SELECT unnest(episodes)) AS "episode_ranges!: Vec<PgRange<i32>>"
+           FROM anime_theme_song
+           WHERE anime_id = $1
+           ORDER BY song_kind, title COLLATE "C", artist COLLATE "C" NULLS FIRST"#,
         anime_id
     )
     .fetch_all(&mut **tx)
     .await?;
-    let song_ids: Vec<i64> = songs.iter().map(|song| song.id).collect();
-    let ranges = sqlx::query_as!(
-        ThemeSongRangeRow,
-        "SELECT opening_theme_id AS theme_song_id, range_start, range_end
-         FROM anime_opening_theme_episode
-         WHERE opening_theme_id = ANY($1) ORDER BY range_start",
-        &song_ids
-    )
-    .fetch_all(&mut **tx)
-    .await?;
-    Ok(build_theme_songs(songs, ranges))
-}
 
-/// Reads a work's ending themes with their episode ranges.
-async fn read_ending_themes(
-    tx: &mut Transaction<'_, Postgres>,
-    anime_id: Uuid,
-) -> Result<Vec<AnimeThemeSongInput>, Error> {
-    let songs = sqlx::query_as!(
-        ThemeSongRow,
-        "SELECT id, position, title, artist FROM anime_ending_theme
-         WHERE anime_id = $1 ORDER BY position",
-        anime_id
-    )
-    .fetch_all(&mut **tx)
-    .await?;
-    let song_ids: Vec<i64> = songs.iter().map(|song| song.id).collect();
-    let ranges = sqlx::query_as!(
-        ThemeSongRangeRow,
-        "SELECT ending_theme_id AS theme_song_id, range_start, range_end
-         FROM anime_ending_theme_episode
-         WHERE ending_theme_id = ANY($1) ORDER BY range_start",
-        &song_ids
-    )
-    .fetch_all(&mut **tx)
-    .await?;
-    Ok(build_theme_songs(songs, ranges))
-}
-
-/// Attaches each episode range to its theme song, keeping the songs' order.
-fn build_theme_songs(
-    songs: Vec<ThemeSongRow>,
-    ranges: Vec<ThemeSongRangeRow>,
-) -> Vec<AnimeThemeSongInput> {
-    let mut ranges_by_song: BTreeMap<i64, Vec<EpisodeRangeInput>> = BTreeMap::new();
-    for range in ranges {
-        ranges_by_song
-            .entry(range.theme_song_id)
-            .or_default()
-            .push(EpisodeRangeInput {
-                range_start: range.range_start,
-                range_end: range.range_end,
-            });
+    let mut opening_themes = Vec::new();
+    let mut ending_themes = Vec::new();
+    for song_row in song_rows {
+        let song_label = format!(
+            "{} song {:?} of anime {anime_id}",
+            song_row.song_kind, song_row.title
+        );
+        let theme_song = AnimeThemeSongInput {
+            episode_ranges: song_row
+                .episode_ranges
+                .iter()
+                .map(|range| build_episode_range_input(range, &song_label))
+                .collect::<Result<_, _>>()?,
+            title: song_row.title,
+            artist: song_row.artist,
+        };
+        // The theme_song_kind foreign key admits only the opening and ending lists.
+        if song_row.song_kind == ThemeSongKind::Opening.as_lookup_text() {
+            opening_themes.push(theme_song);
+        } else {
+            ending_themes.push(theme_song);
+        }
     }
-    songs
-        .into_iter()
-        .map(|song| AnimeThemeSongInput {
-            position: song.position,
-            title: song.title,
-            artist: song.artist,
-            episode_ranges: ranges_by_song.remove(&song.id).unwrap_or_default(),
-        })
-        .collect()
+    Ok((opening_themes, ending_themes))
+}
+
+/// Converts one stored `int4range` back into an episode range.
+///
+/// PostgreSQL returns a discrete range in its canonical form, an inclusive start and an
+/// exclusive end, so the last episode is the end minus one.
+///
+/// # Errors
+///
+/// Returns a decode error naming `song_label` and the range for a range without an inclusive
+/// start or with an inclusive end, which the column's check and PostgreSQL's canonical form
+/// rule out.
+fn build_episode_range_input(
+    range: &PgRange<i32>,
+    song_label: &str,
+) -> Result<EpisodeRangeInput, Error> {
+    let undecodable_range = || {
+        Error::from(sqlx::Error::Decode(
+            format!(
+                "{song_label} has stored episode range {range:?}; expected an inclusive start \
+                 and an exclusive or no end, as [start,end) or [start,)"
+            )
+            .into(),
+        ))
+    };
+    let Bound::Included(range_start) = range.start else {
+        return Err(undecodable_range());
+    };
+    let range_end = match range.end {
+        Bound::Excluded(exclusive_end) => Some(exclusive_end - 1),
+        Bound::Unbounded => None,
+        Bound::Included(_) => return Err(undecodable_range()),
+    };
+    Ok(EpisodeRangeInput {
+        range_start,
+        range_end,
+    })
 }
 
 /// Reads trailers, external links and streaming sources of a work.
@@ -527,7 +524,8 @@ async fn read_anime_links(
         FROM anime_trailer
         JOIN trailer ON trailer.source = anime_trailer.source
         WHERE anime_trailer.anime_id = $1
-        ORDER BY anime_trailer.source
+        -- The merge sorts trailers by URL, comparing text by code point.
+        ORDER BY anime_trailer.source COLLATE "C"
         "#,
         anime_id
     )
@@ -540,7 +538,9 @@ async fn read_anime_links(
         FROM anime_external_source link
         JOIN external_source ON external_source.source = link.source
         WHERE link.anime_id = $1
-        ORDER BY link.source
+        -- The merge sorts links by platform and URL, comparing text by code point. URL is
+        -- unique, so label and language never decide the order.
+        ORDER BY external_source.platform COLLATE "C", link.source COLLATE "C"
         "#,
         anime_id
     )
@@ -551,7 +551,7 @@ async fn read_anime_links(
         SELECT streaming.id, external_source.platform, streaming.source, streaming.region,
                streaming.is_free, streaming.is_premium_required, streaming.has_dub,
                coalesce(
-                   array_agg(subtitle.language ORDER BY subtitle.language)
+                   array_agg(subtitle.language ORDER BY subtitle.language COLLATE "C")
                        FILTER (WHERE subtitle.language IS NOT NULL),
                    '{}'
                ) AS "subtitle_languages!"
@@ -561,7 +561,10 @@ async fn read_anime_links(
           ON subtitle.streaming_source_id = streaming.id
         WHERE streaming.anime_id = $1
         GROUP BY streaming.id, external_source.platform
-        ORDER BY streaming.source, streaming.id
+        -- The merge sorts streaming sources by platform, URL and region, comparing text by code
+        -- point with an unset region first. URL and region are unique, so they fix the order.
+        ORDER BY external_source.platform COLLATE "C", streaming.source COLLATE "C",
+                 streaming.region COLLATE "C" NULLS FIRST
         "#,
         anime_id
     )
@@ -946,4 +949,67 @@ async fn read_anime_companies(
                 .collect(),
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_episode_range_input_stored_ranges_return_inclusive_episode_numbers() {
+        let closed_range = PgRange {
+            start: Bound::Included(1),
+            end: Bound::Excluded(13),
+        };
+        let open_range = PgRange {
+            start: Bound::Included(14),
+            end: Bound::Unbounded,
+        };
+
+        assert_eq!(
+            build_episode_range_input(&closed_range, "opening song \"Tank!\"")
+                .expect("a canonical range decodes"),
+            EpisodeRangeInput {
+                range_start: 1,
+                range_end: Some(12),
+            }
+        );
+        assert_eq!(
+            build_episode_range_input(&open_range, "opening song \"Tank!\"")
+                .expect("an open range decodes"),
+            EpisodeRangeInput {
+                range_start: 14,
+                range_end: None,
+            }
+        );
+    }
+
+    #[test]
+    fn build_episode_range_input_non_canonical_range_returns_decode_error_naming_song() {
+        let non_canonical_ranges = [
+            PgRange {
+                start: Bound::Unbounded,
+                end: Bound::Excluded(13),
+            },
+            PgRange {
+                start: Bound::Excluded(0),
+                end: Bound::Excluded(13),
+            },
+            PgRange {
+                start: Bound::Included(1),
+                end: Bound::Included(12),
+            },
+        ];
+        for range in non_canonical_ranges {
+            let decode_error = build_episode_range_input(&range, "opening song \"Tank!\"")
+                .expect_err("a non-canonical range must be refused")
+                .to_string();
+
+            assert!(
+                decode_error.contains("opening song \"Tank!\" has stored episode range"),
+                "{decode_error}"
+            );
+            assert!(decode_error.contains("[start,end)"), "{decode_error}");
+        }
+    }
 }

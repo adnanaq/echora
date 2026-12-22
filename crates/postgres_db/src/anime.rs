@@ -17,9 +17,9 @@ use tracing::Level;
 use uuid::Uuid;
 
 use crate::LookupText as _;
-use crate::anime_details::{replace_anime_details, validate_anime_details};
-use crate::anime_relations::{replace_relations_and_graph, validate_relations_and_graph};
-use crate::anime_schedule_and_stats::{replace_schedule_and_stats, validate_schedule_and_stats};
+use crate::anime_details::{sync_anime_details, validate_anime_details};
+use crate::anime_relations::{sync_relations_and_graph, validate_relations_and_graph};
+use crate::anime_schedule_and_stats::{sync_schedule_and_stats, validate_schedule_and_stats};
 use crate::episode_sync::{
     load_known_episodes, sync_anime_episodes, validate_anime_episode_references,
 };
@@ -547,9 +547,9 @@ async fn save_anime_in_tx(
     let is_first_merge = existing_anime.merged_at.is_none();
 
     update_anime_row(tx, input, next_version, now).await?;
-    replace_anime_details(tx, input.anime_id, &input.details).await?;
-    replace_schedule_and_stats(tx, input.anime_id, &input.schedule_and_stats).await?;
-    replace_relations_and_graph(tx, input.anime_id, &input.relations_and_graph).await?;
+    sync_anime_details(tx, input.anime_id, &input.details).await?;
+    sync_schedule_and_stats(tx, input.anime_id, &input.schedule_and_stats).await?;
+    sync_relations_and_graph(tx, input.anime_id, &input.relations_and_graph).await?;
     let synced_episodes = sync_anime_episodes(
         tx,
         input.anime_id,

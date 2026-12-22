@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        WITH listed AS (\n            SELECT *\n            FROM UNNEST(\n                $1::uuid[],\n                $2::text[],\n                $3::text[],\n                $4::timestamptz[],\n                $5::int4[],\n                $6::bool[],\n                $7::bool[]\n            ) AS entry(\n                episode_id, provider, title, aired_at, duration_seconds, is_filler, is_recap\n            )\n        ),\n        removed AS (\n            DELETE FROM episode_list_entry stored\n            WHERE stored.episode_id = ANY($8)\n              AND NOT EXISTS (\n                  SELECT 1\n                  FROM listed\n                  WHERE listed.episode_id = stored.episode_id\n                    AND listed.provider = stored.provider\n              )\n        )\n        INSERT INTO episode_list_entry (\n            episode_id, provider, title, aired_at, duration_seconds, is_filler, is_recap\n        )\n        SELECT episode_id, provider, title, aired_at, duration_seconds, is_filler, is_recap\n        FROM listed\n        ON CONFLICT (episode_id, provider) DO UPDATE\n        SET title = EXCLUDED.title,\n            aired_at = EXCLUDED.aired_at,\n            duration_seconds = EXCLUDED.duration_seconds,\n            is_filler = EXCLUDED.is_filler,\n            is_recap = EXCLUDED.is_recap\n        WHERE (\n            episode_list_entry.title,\n            episode_list_entry.aired_at,\n            episode_list_entry.duration_seconds,\n            episode_list_entry.is_filler,\n            episode_list_entry.is_recap\n        ) IS DISTINCT FROM (\n            EXCLUDED.title,\n            EXCLUDED.aired_at,\n            EXCLUDED.duration_seconds,\n            EXCLUDED.is_filler,\n            EXCLUDED.is_recap\n        )\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "UuidArray",
+        "TextArray",
+        "TextArray",
+        "TimestamptzArray",
+        "Int4Array",
+        "BoolArray",
+        "BoolArray",
+        "UuidArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "0772fb437149fcf9013ba500bfa99c973631443a38fc9706e363b6214667f8ac"
+}
