@@ -7,14 +7,20 @@
 
 mod support;
 
+use std::collections::BTreeSet;
+
 use echora_domain::{EntityType, PageKey, Provider};
 use postgres_db::{
-    EpisodeListEntry, EpisodeReference, PageSource, delete_episode, load_anime, save_anime,
+    AnimeRelationInput, AnimeRelationsAndGraphInput, EpisodeListEntry, EpisodeReference,
+    PageSource, SaveAnimeInput, delete_episode, load_anime, save_anime,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::support::{build_anime_save, insert_unmerged_anime};
+use crate::support::{
+    build_anime_save, build_full_anime_details, build_full_company, build_full_schedule_and_stats,
+    build_full_source_material, insert_unmerged_anime, link_mal_anime_pages, read_row_versions,
+};
 
 #[sqlx::test(migrations = "./migrations")]
 async fn load_anime_returns_undeleted_then_deleted_known_episodes(pool: PgPool) {
@@ -386,4 +392,133 @@ async fn load_anime_lists_deleted_episodes_after_undeleted_ones_and_refuses_numb
     .await
     .expect_err("two undeleted episodes cannot share a number");
     assert!(clash_error.is_unique_violation());
+}
+
+/// Every table a work's save writes, including the shared rows and graph edges it reaches.
+const WORK_SAVE_TABLES: [&str; 28] = [
+    "anime_title",
+    "anime_synonym",
+    "anime_genre",
+    "anime_tag",
+    "anime_demographic",
+    "anime_content_warning",
+    "anime_theme",
+    "anime_image",
+    "anime_theme_song",
+    "anime_trailer",
+    "anime_external_source",
+    "anime_streaming_source",
+    "anime_streaming_source_subtitle_language",
+    "anime_statistics",
+    "anime_statistics_contextual_rank",
+    "anime_broadcast",
+    "anime_related_anime",
+    "anime_related_source_material",
+    "anime_company",
+    "source_material",
+    "source_material_xref",
+    "source_material_image",
+    "company",
+    "company_xref",
+    "graph_edge",
+    "theme",
+    "trailer",
+    "external_source",
+];
+
+fn build_mal_relation(relation_type: &str, address: &str) -> AnimeRelationInput {
+    AnimeRelationInput {
+        provider: Provider::Mal,
+        relation_type: relation_type.to_owned(),
+        target_page_source: PageSource {
+            page_key: PageKey::new(Provider::Mal, EntityType::Anime, address).expect("valid key"),
+            source: None,
+            title: None,
+        },
+    }
+}
+
+async fn save_work_with_every_detail(pool: &PgPool) -> SaveAnimeInput {
+    let sequel_id = insert_unmerged_anime(pool).await;
+    link_mal_anime_pages(pool, sequel_id, &["2"]).await;
+    let anime_id = insert_unmerged_anime(pool).await;
+    link_mal_anime_pages(pool, anime_id, &["1"]).await;
+
+    let mut anime_save = build_anime_save(anime_id, 1, "every-detail-v1", Vec::new());
+    anime_save.details = build_full_anime_details();
+    anime_save.details.genres.push("Comedy".to_owned());
+    anime_save.schedule_and_stats = build_full_schedule_and_stats();
+    anime_save.relations_and_graph = AnimeRelationsAndGraphInput {
+        relations: vec![
+            build_mal_relation("SEQUEL", "2"),
+            build_mal_relation("SIDE_STORY", "3"),
+        ],
+        source_materials: vec![build_full_source_material()],
+        companies: vec![build_full_company()],
+    };
+    save_anime(pool, &anime_save).await.expect("the work saves");
+    anime_save.expected_version += 1;
+    anime_save
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_changed_member_count_rewrites_only_its_statistics_row(pool: PgPool) {
+    let mut anime_save = save_work_with_every_detail(&pool).await;
+    let before = read_row_versions(&pool, &WORK_SAVE_TABLES).await;
+    for (table, row_versions) in &before {
+        assert!(
+            !row_versions.is_empty(),
+            "{table} holds a row before the save"
+        );
+    }
+
+    "every-detail-v2".clone_into(&mut anime_save.merged_record_hash);
+    anime_save.schedule_and_stats.statistics[0].members = Some(5001);
+    let outcome = save_anime(&pool, &anime_save)
+        .await
+        .expect("the changed work saves");
+    assert!(outcome.has_changed);
+
+    let after = read_row_versions(&pool, &WORK_SAVE_TABLES).await;
+    for table in WORK_SAVE_TABLES {
+        let rewritten_rows = before[table].difference(&after[table]).count();
+        let expected_rewrites = usize::from(table == "anime_statistics");
+        assert_eq!(rewritten_rows, expected_rewrites, "{table}");
+        assert_eq!(before[table].len(), after[table].len(), "{table}");
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_removed_entries_delete_only_their_rows(pool: PgPool) {
+    let mut anime_save = save_work_with_every_detail(&pool).await;
+    let before = read_row_versions(&pool, &WORK_SAVE_TABLES).await;
+
+    "every-detail-v2".clone_into(&mut anime_save.merged_record_hash);
+    anime_save.details.genres.retain(|genre| genre != "Comedy");
+    anime_save
+        .relations_and_graph
+        .relations
+        .retain(|relation| relation.relation_type != "SIDE_STORY");
+    anime_save
+        .schedule_and_stats
+        .streaming_sources
+        .retain(|streaming| streaming.platform != "Netflix");
+    save_anime(&pool, &anime_save)
+        .await
+        .expect("the changed work saves");
+
+    let after = read_row_versions(&pool, &WORK_SAVE_TABLES).await;
+    for table in WORK_SAVE_TABLES {
+        let kept_rows: BTreeSet<&String> = after[table].iter().collect();
+        assert!(
+            after[table].is_subset(&before[table]),
+            "{table} rewrote or added a row: {kept_rows:?}"
+        );
+        let removed_rows = before[table].len() - after[table].len();
+        let expected_removals = usize::from(matches!(
+            table,
+            "anime_genre" | "anime_related_anime" | "anime_streaming_source"
+        ));
+        assert_eq!(removed_rows, expected_removals, "{table}");
+    }
 }

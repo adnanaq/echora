@@ -1117,7 +1117,6 @@ async fn save_anime_stores_songs_links_streaming_stats_broadcast_and_hiatus() ->
         details: AnimeDetailsInput::default(),
         schedule_and_stats: AnimeScheduleAndStatsInput {
             opening_themes: vec![AnimeThemeSongInput {
-                position: 0,
                 title: "Grain".to_owned(),
                 artist: Some("Kuniaki Haishima".to_owned()),
                 episode_ranges: vec![EpisodeRangeInput {
@@ -1255,10 +1254,8 @@ async fn save_anime_stores_songs_links_streaming_stats_broadcast_and_hiatus() ->
     assert_eq!(subtitle_langs, vec!["en", "es"]);
 
     let range_end: Option<i32> = sqlx::query_scalar!(
-        "SELECT r.range_end
-         FROM anime_opening_theme_episode r
-         JOIN anime_opening_theme ts ON ts.id = r.opening_theme_id
-         WHERE ts.anime_id = $1",
+        "SELECT upper(episodes) - 1 FROM anime_theme_song
+         WHERE anime_id = $1 AND song_kind = 'opening'",
         anime_id
     )
     .fetch_one(&pool)

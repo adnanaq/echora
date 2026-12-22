@@ -124,7 +124,15 @@ def test_build_anime_proto_populates_all_fields_and_sorts() -> None:
                 "title": "Opening 1",
                 "artist": "Band A",
                 "episodes": [{"range_start": 1, "range_end": 12}],
-            }
+            },
+            {
+                "title": "Opening 1",
+                "artist": "Band A",
+                "episodes": [
+                    {"range_start": 40, "range_end": 45},
+                    {"range_start": 13, "range_end": 20},
+                ],
+            },
         ],
         "ending_themes": [
             {
@@ -245,6 +253,10 @@ def test_build_anime_proto_populates_all_fields_and_sorts() -> None:
     assert proto.rating == anime_pb2.ANIME_RATING_PG13
     assert proto.source_material == anime_pb2.SOURCE_MATERIAL_TYPE_MANGA
     assert list(proto.genres) == ["Action", "Drama"]
+    assert [
+        (song.title, song.artist, [(r.range_start, r.range_end) for r in song.episodes])
+        for song in proto.opening_themes
+    ] == [("Opening 1", "Band A", [(1, 20), (40, 45)])]
     assert list(proto.images.covers) == [
         "https://cdn.example.com/c1.jpg",
         "https://cdn.example.com/c2.jpg",

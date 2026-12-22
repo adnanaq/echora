@@ -24,6 +24,7 @@ use uuid::Uuid;
 
 use crate::support::{
     build_anime_save, insert_unmerged_anime, insert_unmerged_character, link_character_page,
+    link_mal_anime_pages, read_row_versions,
 };
 
 fn build_character_save(
@@ -1170,4 +1171,113 @@ async fn save_character_mangaography_records_pages_a_work_save_attaches(pool: Pg
             ),
         ]
     );
+}
+
+/// Every table a character's save writes, including its graph edges.
+const CHARACTER_SAVE_TABLES: [&str; 9] = [
+    "character_name_variation",
+    "character_nickname",
+    "character_trait",
+    "character_image",
+    "character_attribute",
+    "character_spoiler_attribute",
+    "character_animeography",
+    "character_mangaography",
+    "graph_edge",
+];
+
+async fn save_character_with_every_detail(pool: &PgPool) -> SaveCharacterInput {
+    for address in ["1", "5"] {
+        let anime_id = insert_unmerged_anime(pool).await;
+        link_mal_anime_pages(pool, anime_id, &[address]).await;
+    }
+    let character_id = insert_unmerged_character(pool, "Spike Spiegel").await;
+    let mut character_save = build_character_save(character_id, 1, "1:spike-v1");
+    character_save.name_variations = vec!["Spike".to_owned(), "Spiegel".to_owned()];
+    character_save.nicknames = vec!["Swimming Bird".to_owned(), "Cowboy".to_owned()];
+    character_save.traits = vec!["Bounty Hunter".to_owned(), "Martial Artist".to_owned()];
+    character_save.images = vec![
+        "https://cdn.example/spike-a.jpg".to_owned(),
+        "https://cdn.example/spike-b.jpg".to_owned(),
+    ];
+    character_save.attributes = BTreeMap::from([
+        ("Height".to_owned(), "185 cm".to_owned()),
+        ("Age".to_owned(), "27".to_owned()),
+    ]);
+    character_save.spoiler_attributes = BTreeMap::from([("Fate".to_owned(), "Unknown".to_owned())]);
+    character_save.animeography = vec![
+        build_appearance("mal", "1", "MAIN"),
+        build_appearance("mal", "5", "SUPPORTING"),
+    ];
+    character_save.mangaography = vec![
+        build_mangaography_entry("MAIN", &[("mal", "100")]),
+        build_mangaography_entry("SUPPORTING", &[("mal", "101")]),
+    ];
+    save_character(pool, &character_save)
+        .await
+        .expect("the character saves");
+    character_save.expected_version += 1;
+    "1:spike-v2".clone_into(&mut character_save.merged_record_hash);
+    character_save
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_character_changed_attribute_and_role_rewrite_only_their_rows(pool: PgPool) {
+    let mut character_save = save_character_with_every_detail(&pool).await;
+    let before = read_row_versions(&pool, &CHARACTER_SAVE_TABLES).await;
+    for (table, row_versions) in &before {
+        assert!(
+            !row_versions.is_empty(),
+            "{table} holds a row before the save"
+        );
+    }
+
+    character_save
+        .attributes
+        .insert("Height".to_owned(), "186 cm".to_owned());
+    character_save.animeography[1].role = "MAIN".to_owned();
+    character_save.mangaography[1].role = "MAIN".to_owned();
+    save_character(&pool, &character_save)
+        .await
+        .expect("the changed character saves");
+
+    let after = read_row_versions(&pool, &CHARACTER_SAVE_TABLES).await;
+    for table in CHARACTER_SAVE_TABLES {
+        let rewritten_rows = before[table].difference(&after[table]).count();
+        let expected_rewrites = usize::from(matches!(
+            table,
+            "character_attribute" | "character_animeography" | "character_mangaography"
+        ));
+        assert_eq!(rewritten_rows, expected_rewrites, "{table}");
+        assert_eq!(before[table].len(), after[table].len(), "{table}");
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_character_removed_entries_delete_only_their_rows(pool: PgPool) {
+    let mut character_save = save_character_with_every_detail(&pool).await;
+    let before = read_row_versions(&pool, &CHARACTER_SAVE_TABLES).await;
+
+    character_save.name_variations.pop();
+    character_save.nicknames.pop();
+    character_save.traits.pop();
+    character_save.images.pop();
+    character_save.attributes.remove("Age");
+    character_save.spoiler_attributes.clear();
+    character_save.animeography.pop();
+    character_save.mangaography.pop();
+    save_character(&pool, &character_save)
+        .await
+        .expect("the changed character saves");
+
+    let after = read_row_versions(&pool, &CHARACTER_SAVE_TABLES).await;
+    for table in CHARACTER_SAVE_TABLES {
+        assert!(
+            after[table].is_subset(&before[table]),
+            "{table} rewrote or added a row"
+        );
+        let removed_rows = before[table].len() - after[table].len();
+        let expected_removals = if table == "graph_edge" { 2 } else { 1 };
+        assert_eq!(removed_rows, expected_removals, "{table}");
+    }
 }

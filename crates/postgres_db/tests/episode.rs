@@ -19,7 +19,9 @@ use tracing_test::traced_test;
 use url::Url;
 use uuid::Uuid;
 
-use crate::support::{build_anime_save, insert_unmerged_anime};
+use crate::support::{
+    build_anime_save, insert_episode_with_mal_page, insert_unmerged_anime, read_row_versions,
+};
 
 fn build_episode_reference(episode_id: Uuid, episode_number: i32) -> EpisodeReference {
     EpisodeReference {
@@ -1154,5 +1156,112 @@ async fn save_episode_air_time_corrected_within_day_or_earlier_keeps_notified_ma
             change_air_time_after_notification(&pool, episode_id, next_aired_at).await,
             "{next_aired_at:?} cleared the mark"
         );
+    }
+}
+
+/// Every table an episode's save writes, including the shared streaming URLs.
+const EPISODE_SAVE_TABLES: [&str; 5] = [
+    "episode_title",
+    "episode_image",
+    "episode_streaming",
+    "episode_character",
+    "external_source",
+];
+
+fn build_character_appearance(address: &str, role: &str) -> EpisodeCharacterInput {
+    EpisodeCharacterInput {
+        character_page_source: PageSource {
+            page_key: PageKey::new(Provider::Mal, EntityType::Character, address)
+                .expect("valid page key"),
+            source: None,
+            title: None,
+        },
+        role: role.to_owned(),
+    }
+}
+
+async fn save_episode_with_every_detail(pool: &PgPool) -> SaveEpisodeInput {
+    let (_, episode_id) = insert_episode_with_mal_page(pool, 1, "21:1").await;
+    let mut episode_save = build_episode_save(episode_id, 1, "1:asteroid-blues-v1");
+    episode_save.titles = vec![
+        EpisodeTitleInput {
+            language: "en".to_owned(),
+            title: "Asteroid Blues".to_owned(),
+        },
+        EpisodeTitleInput {
+            language: "ja".to_owned(),
+            title: "アステロイド・ブルース".to_owned(),
+        },
+    ];
+    episode_save.images = vec![
+        "https://cdn.example/episode-1-a.jpg".to_owned(),
+        "https://cdn.example/episode-1-b.jpg".to_owned(),
+    ];
+    episode_save.streaming = vec![
+        EpisodeStreamingInput {
+            platform: "crunchyroll".to_owned(),
+            source: "https://example.com/watch/1".to_owned(),
+        },
+        EpisodeStreamingInput {
+            platform: "netflix".to_owned(),
+            source: "https://example.com/netflix/1".to_owned(),
+        },
+    ];
+    episode_save.characters = vec![
+        build_character_appearance("1", "MAIN"),
+        build_character_appearance("2", "SUPPORTING"),
+    ];
+    save_episode(pool, &episode_save)
+        .await
+        .expect("the episode saves");
+    episode_save.expected_version += 1;
+    "1:asteroid-blues-v2".clone_into(&mut episode_save.merged_record_hash);
+    episode_save
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_episode_changed_title_and_role_rewrite_only_their_rows(pool: PgPool) {
+    let mut episode_save = save_episode_with_every_detail(&pool).await;
+    let before = read_row_versions(&pool, &EPISODE_SAVE_TABLES).await;
+
+    episode_save.titles[0].title = "Asteroid Blues (Remastered)".to_owned();
+    episode_save.characters[1].role = "MAIN".to_owned();
+    save_episode(&pool, &episode_save)
+        .await
+        .expect("the changed episode saves");
+
+    let after = read_row_versions(&pool, &EPISODE_SAVE_TABLES).await;
+    for table in EPISODE_SAVE_TABLES {
+        let rewritten_rows = before[table].difference(&after[table]).count();
+        let expected_rewrites = usize::from(matches!(table, "episode_title" | "episode_character"));
+        assert_eq!(rewritten_rows, expected_rewrites, "{table}");
+        assert_eq!(before[table].len(), after[table].len(), "{table}");
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_episode_removed_entries_delete_only_their_rows(pool: PgPool) {
+    let mut episode_save = save_episode_with_every_detail(&pool).await;
+    let before = read_row_versions(&pool, &EPISODE_SAVE_TABLES).await;
+
+    episode_save.images.pop();
+    episode_save.streaming.pop();
+    episode_save.characters.pop();
+    save_episode(&pool, &episode_save)
+        .await
+        .expect("the changed episode saves");
+
+    let after = read_row_versions(&pool, &EPISODE_SAVE_TABLES).await;
+    for table in EPISODE_SAVE_TABLES {
+        assert!(
+            after[table].is_subset(&before[table]),
+            "{table} rewrote or added a row"
+        );
+        let removed_rows = before[table].len() - after[table].len();
+        let expected_removals = usize::from(matches!(
+            table,
+            "episode_image" | "episode_streaming" | "episode_character"
+        ));
+        assert_eq!(removed_rows, expected_removals, "{table}");
     }
 }

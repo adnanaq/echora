@@ -10,7 +10,9 @@ use postgres_db::{
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::support::{build_anime_save, insert_unmerged_anime};
+use crate::support::{
+    build_anime_save, build_full_schedule_and_stats, insert_unmerged_anime, read_row_versions,
+};
 
 async fn count_rows(pool: &PgPool, table: &str) -> i64 {
     sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
@@ -25,7 +27,6 @@ async fn save_anime_entries_without_child_lists_store_no_child_rows(pool: PgPool
     let mut anime_save = build_anime_save(anime_id, 1, "work-v1", Vec::new());
     anime_save.schedule_and_stats = AnimeScheduleAndStatsInput {
         opening_themes: vec![AnimeThemeSongInput {
-            position: 0,
             title: "Opening".to_owned(),
             artist: None,
             episode_ranges: Vec::new(),
@@ -57,8 +58,7 @@ async fn save_anime_entries_without_child_lists_store_no_child_rows(pool: PgPool
         .expect("the work saves");
 
     for (table, expected_rows) in [
-        ("anime_opening_theme", 1),
-        ("anime_opening_theme_episode", 0),
+        ("anime_theme_song", 1),
         ("anime_streaming_source", 1),
         ("anime_streaming_source_subtitle_language", 0),
         ("anime_statistics", 1),
@@ -284,29 +284,28 @@ async fn save_anime_one_url_given_two_platforms_returns_invalid_argument(pool: P
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn save_anime_openings_and_endings_stored_in_their_own_tables(pool: PgPool) {
+async fn save_anime_songs_stored_as_one_row_per_song_with_their_ranges(pool: PgPool) {
     let anime_id = insert_unmerged_anime(&pool).await;
-    let build_song = |position: i32, title: &str, range_end: Option<i32>| AnimeThemeSongInput {
-        position,
+    let build_song = |title: &str, ranges: &[(i32, Option<i32>)]| AnimeThemeSongInput {
         title: title.to_owned(),
         artist: None,
-        episode_ranges: range_end
-            .map(|last_episode| EpisodeRangeInput {
-                range_start: 1,
-                range_end: Some(last_episode),
+        episode_ranges: ranges
+            .iter()
+            .map(|&(range_start, range_end)| EpisodeRangeInput {
+                range_start,
+                range_end,
             })
-            .into_iter()
             .collect(),
     };
     let mut anime_save = build_anime_save(anime_id, 1, "songs-v1", Vec::new());
     anime_save.schedule_and_stats = AnimeScheduleAndStatsInput {
         opening_themes: vec![
-            build_song(0, "We Are!", Some(115)),
-            build_song(1, "Believe", None),
+            build_song("We Are!", &[(1, Some(115)), (279, None)]),
+            build_song("Believe", &[]),
         ],
         ending_themes: vec![
-            build_song(0, "Memories", Some(30)),
-            build_song(1, "RUN! RUN! RUN!", None),
+            build_song("Memories", &[(1, Some(30))]),
+            build_song("We Are!", &[(116, Some(116))]),
         ],
         ..AnimeScheduleAndStatsInput::default()
     };
@@ -318,32 +317,17 @@ async fn save_anime_openings_and_endings_stored_in_their_own_tables(pool: PgPool
     assert_eq!(
         read_text_rows(
             &pool,
-            "SELECT title FROM anime_opening_theme ORDER BY position"
+            "SELECT song_kind || '|' || title || '|' || episodes::text
+             FROM anime_theme_song ORDER BY song_kind, title"
         )
         .await
         .expect("read the rows"),
-        vec!["We Are!", "Believe"]
-    );
-    assert_eq!(
-        read_text_rows(
-            &pool,
-            "SELECT title FROM anime_ending_theme ORDER BY position"
-        )
-        .await
-        .expect("read the rows"),
-        vec!["Memories", "RUN! RUN! RUN!"]
-    );
-    assert_eq!(
-        read_text_rows(&pool, "SELECT song.title FROM anime_opening_theme_episode episode JOIN anime_opening_theme song ON song.id = episode.opening_theme_id")
-            .await
-            .expect("read the rows"),
-        vec!["We Are!"]
-    );
-    assert_eq!(
-        read_text_rows(&pool, "SELECT song.title FROM anime_ending_theme_episode episode JOIN anime_ending_theme song ON song.id = episode.ending_theme_id")
-            .await
-            .expect("read the rows"),
-        vec!["Memories"]
+        vec![
+            "ending|Memories|{[1,31)}",
+            "ending|We Are!|{[116,117)}",
+            "opening|Believe|{}",
+            "opening|We Are!|{[1,116),[279,)}",
+        ]
     );
 }
 
@@ -444,4 +428,57 @@ async fn save_anime_new_languages_in_crossed_order_saved_at_once_both_succeed(po
         first_outcome.unwrap_or_else(|error| panic!("attempt {attempt}: first save: {error}"));
         second_outcome.unwrap_or_else(|error| panic!("attempt {attempt}: second save: {error}"));
     }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_changed_added_and_removed_songs_write_only_their_rows(pool: PgPool) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    let mut anime_save = build_anime_save(anime_id, 1, "songs-v1", Vec::new());
+    anime_save.schedule_and_stats = build_full_schedule_and_stats();
+    save_anime(&pool, &anime_save)
+        .await
+        .expect("the work saves");
+    let before = read_row_versions(&pool, &["anime_theme_song"]).await["anime_theme_song"].clone();
+
+    anime_save.expected_version = 2;
+    "songs-v2".clone_into(&mut anime_save.merged_record_hash);
+    let opening_themes = &mut anime_save.schedule_and_stats.opening_themes;
+    opening_themes[0].episode_ranges = vec![EpisodeRangeInput {
+        range_start: 1,
+        range_end: Some(3),
+    }];
+    opening_themes.pop();
+    anime_save
+        .schedule_and_stats
+        .ending_themes
+        .push(AnimeThemeSongInput {
+            title: "Blue".to_owned(),
+            artist: Some("The Seatbelts".to_owned()),
+            episode_ranges: vec![EpisodeRangeInput {
+                range_start: 26,
+                range_end: Some(26),
+            }],
+        });
+    save_anime(&pool, &anime_save)
+        .await
+        .expect("the changed work saves");
+
+    let after = read_row_versions(&pool, &["anime_theme_song"]).await["anime_theme_song"].clone();
+    assert_eq!(before.difference(&after).count(), 2);
+    assert_eq!(after.difference(&before).count(), 2);
+    assert_eq!(before.len(), after.len());
+    assert_eq!(
+        read_text_rows(
+            &pool,
+            "SELECT song_kind || '|' || title || '|' || episodes::text
+             FROM anime_theme_song ORDER BY song_kind, title"
+        )
+        .await
+        .expect("read the rows"),
+        vec![
+            "ending|Blue|{[26,27)}",
+            "ending|The Real Folk Blues|{[1,)}",
+            "opening|Tank! (TV edit)|{[1,4)}",
+        ]
+    );
 }

@@ -8,12 +8,17 @@
     reason = "a failed setup step stops the test, as a test's own expect does"
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use chrono::{NaiveDate, NaiveTime};
 use echora_domain::{EntityType, PageKey, Provider};
 use postgres_db::{
-    AnimeDetailsInput, AnimeRelationsAndGraphInput, AnimeScheduleAndStatsInput, EpisodeReference,
-    PageSource, SaveAnimeInput, SaveCharacterInput, SaveEpisodeInput,
+    AnimeBroadcastInput, AnimeCompanyInput, AnimeContextualRankInput, AnimeDetailsInput,
+    AnimeExternalSourceInput, AnimeHiatusInput, AnimeImageInput, AnimeRelationsAndGraphInput,
+    AnimeScheduleAndStatsInput, AnimeSourceMaterialInput, AnimeStatisticsInput,
+    AnimeStreamingSourceInput, AnimeThemeInput, AnimeThemeSongInput, AnimeTitleInput,
+    AnimeTrailerInput, CompanyXrefInput, EpisodeRangeInput, EpisodeReference, PageSource,
+    SaveAnimeInput, SaveCharacterInput, SaveEpisodeInput, SourceMaterialXrefInput,
 };
 use sqlx::PgPool;
 use url::Url;
@@ -222,5 +227,225 @@ pub fn build_anime_save(
         schedule_and_stats: AnimeScheduleAndStatsInput::default(),
         relations_and_graph: AnimeRelationsAndGraphInput::default(),
         episodes,
+    }
+}
+
+/// Reads each row of every table in `tables` as its physical location and last writer.
+///
+/// An update, or a delete and re-insert, gives a row a new `xmin` and usually a new `ctid`, so
+/// two reads around a save show which rows the save wrote and which it left untouched.
+pub async fn read_row_versions<'table>(
+    pool: &PgPool,
+    tables: &[&'table str],
+) -> BTreeMap<&'table str, BTreeSet<String>> {
+    let mut versions_by_table = BTreeMap::new();
+    for table in tables {
+        let row_versions: Vec<String> = sqlx::query_scalar(&format!(
+            "SELECT ctid::text || '@' || xmin::text FROM {table}"
+        ))
+        .fetch_all(pool)
+        .await
+        .expect("read the row versions");
+        versions_by_table.insert(*table, row_versions.into_iter().collect());
+    }
+    versions_by_table
+}
+
+/// Builds work details with a value in every detail table.
+pub fn build_full_anime_details() -> AnimeDetailsInput {
+    AnimeDetailsInput {
+        titles: vec![AnimeTitleInput {
+            language: "en".to_owned(),
+            title: "Cowboy Bebop".to_owned(),
+        }],
+        synonyms: vec!["Bebop".to_owned()],
+        genres: vec!["Action".to_owned()],
+        tags: vec!["Space".to_owned()],
+        demographics: vec!["Shounen".to_owned()],
+        content_warnings: vec!["Violence".to_owned()],
+        themes: vec![AnimeThemeInput {
+            name: "Space".to_owned(),
+            description: Some("Outer space setting".to_owned()),
+        }],
+        images: vec![
+            AnimeImageInput {
+                image_type: "banner".to_owned(),
+                url: "https://cdn.example/banner.jpg".to_owned(),
+            },
+            AnimeImageInput {
+                image_type: "cover".to_owned(),
+                url: "https://cdn.example/cover.jpg".to_owned(),
+            },
+        ],
+    }
+}
+
+/// Builds a manga the work adapts, named by two providers, with an image.
+pub fn build_full_source_material() -> AnimeSourceMaterialInput {
+    AnimeSourceMaterialInput {
+        relation_type: "ADAPTATION".to_owned(),
+        source_material_type: "4-KOMA".to_owned(),
+        title: "Cowboy Bebop Manga".to_owned(),
+        title_english: Some("Cowboy Bebop (Manga)".to_owned()),
+        title_japanese: None,
+        status: Some("FINISHED".to_owned()),
+        score: Some(7.5),
+        chapters: Some(20),
+        volumes: Some(3),
+        images: vec!["https://cdn.example/manga.jpg".to_owned()],
+        xrefs: vec![
+            SourceMaterialXrefInput {
+                provider: "anilist".to_owned(),
+                external_id: "30100".to_owned(),
+                url: "https://anilist.co/manga/30100".to_owned(),
+                title: None,
+            },
+            SourceMaterialXrefInput {
+                provider: "mal".to_owned(),
+                external_id: "100".to_owned(),
+                url: "https://myanimelist.net/manga/100".to_owned(),
+                title: None,
+            },
+        ],
+    }
+}
+
+/// Builds a studio that is also a producer of the work.
+pub fn build_full_company() -> AnimeCompanyInput {
+    AnimeCompanyInput {
+        name: "Sunrise".to_owned(),
+        description: Some("Studio".to_owned()),
+        roles: vec!["PRODUCER".to_owned(), "STUDIO".to_owned()],
+        xrefs: vec![CompanyXrefInput {
+            provider: "mal".to_owned(),
+            url: "https://myanimelist.net/anime/producer/14".to_owned(),
+        }],
+    }
+}
+
+/// Builds two openings, one with two episode ranges and one with none, out of the merge's order.
+pub fn build_opening_themes() -> Vec<AnimeThemeSongInput> {
+    vec![
+        AnimeThemeSongInput {
+            title: "Tank! (TV edit)".to_owned(),
+            artist: None,
+            episode_ranges: Vec::new(),
+        },
+        AnimeThemeSongInput {
+            title: "Tank!".to_owned(),
+            artist: Some("The Seatbelts".to_owned()),
+            episode_ranges: vec![
+                EpisodeRangeInput {
+                    range_start: 1,
+                    range_end: Some(12),
+                },
+                EpisodeRangeInput {
+                    range_start: 14,
+                    range_end: Some(26),
+                },
+            ],
+        },
+    ]
+}
+
+/// Builds songs, a trailer, a link, two streaming sources, statistics with three rankings, a
+/// broadcast slot and a hiatus, with the songs, streaming sources and rankings out of the merge's
+/// order.
+pub fn build_full_schedule_and_stats() -> AnimeScheduleAndStatsInput {
+    AnimeScheduleAndStatsInput {
+        opening_themes: build_opening_themes(),
+        ending_themes: vec![AnimeThemeSongInput {
+            title: "The Real Folk Blues".to_owned(),
+            artist: None,
+            episode_ranges: vec![EpisodeRangeInput {
+                range_start: 1,
+                range_end: None,
+            }],
+        }],
+        trailers: vec![AnimeTrailerInput {
+            source: "https://youtube.com/watch?v=1".to_owned(),
+            title: Some("PV".to_owned()),
+            thumbnail_source: None,
+        }],
+        external_sources: vec![AnimeExternalSourceInput {
+            source: "https://cowboy-bebop.net".to_owned(),
+            platform: "Official".to_owned(),
+            label: Some("Official Site".to_owned()),
+            language: Some("ja".to_owned()),
+        }],
+        streaming_sources: vec![
+            AnimeStreamingSourceInput {
+                platform: "Netflix".to_owned(),
+                source: "https://netflix.com/cb".to_owned(),
+                region: None,
+                is_free: None,
+                is_premium_required: None,
+                has_dub: None,
+                subtitle_languages: Vec::new(),
+            },
+            AnimeStreamingSourceInput {
+                platform: "Crunchyroll".to_owned(),
+                source: "https://crunchyroll.com/cb".to_owned(),
+                region: Some("US".to_owned()),
+                is_free: Some(false),
+                is_premium_required: Some(true),
+                has_dub: Some(true),
+                subtitle_languages: vec!["de".to_owned(), "en".to_owned()],
+            },
+        ],
+        statistics: vec![AnimeStatisticsInput {
+            provider: "mal".to_owned(),
+            score: Some(8.75),
+            scored_by: Some(1000),
+            members: Some(5000),
+            favorites: Some(500),
+            rank: Some(40),
+            popularity: Some(45),
+            contextual_ranks: vec![
+                AnimeContextualRankInput {
+                    context: "highest rated".to_owned(),
+                    rank: 4,
+                    is_all_time: Some(false),
+                    format: Some("TV".to_owned()),
+                    season: None,
+                    year: Some(1998),
+                },
+                AnimeContextualRankInput {
+                    context: "highest rated".to_owned(),
+                    rank: 1,
+                    is_all_time: Some(false),
+                    format: Some("TV".to_owned()),
+                    season: Some("SPRING".to_owned()),
+                    year: Some(1998),
+                },
+                AnimeContextualRankInput {
+                    context: "highest rated".to_owned(),
+                    rank: 4,
+                    is_all_time: Some(false),
+                    format: None,
+                    season: None,
+                    year: Some(1998),
+                },
+            ],
+        }],
+        broadcast: Some(AnimeBroadcastInput {
+            weekday: Some(5),
+            timezone: Some("Asia/Tokyo".to_owned()),
+            jp_time: NaiveTime::from_hms_opt(1, 0, 0),
+            sub_time: None,
+            dub_time: None,
+            sub_delay_days: None,
+            dub_delay_days: None,
+            premiere_jp: None,
+            premiere_sub: None,
+            premiere_dub: None,
+            next_episode_at: None,
+            next_episode_number: None,
+        }),
+        hiatus: Some(AnimeHiatusInput {
+            reason: Some("Recap week".to_owned()),
+            hiatus_from: NaiveDate::from_ymd_opt(1998, 6, 1),
+            hiatus_until: NaiveDate::from_ymd_opt(1998, 6, 8),
+        }),
     }
 }
