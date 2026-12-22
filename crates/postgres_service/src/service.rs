@@ -3673,8 +3673,12 @@ mod tests {
     }
 
     /// A merge result the Enrichment Service produced from saved MAL and aniSearch pages of
-    /// One Piece, with its new episodes' IDs left empty. A Python test fails when the merge's
-    /// output changes until this file is recorded again.
+    /// One Piece, with its new episodes' IDs left empty.
+    ///
+    /// `test_merge_anime_pages_real_mal_and_anisearch_one_piece_matches_recorded_merge` in
+    /// `tests/libs/enrichment/unit/pipeline/test_anime_merge.py` fails when the merge's output
+    /// changes. Record the file again with plain `pytest --force-regen` on that test, not
+    /// Pants, which writes into a copy of the tree.
     const RECORDED_ONE_PIECE_MERGE: &[u8] =
         include_bytes!("../tests/fixtures/merged_one_piece.binpb");
 
@@ -3757,6 +3761,21 @@ mod tests {
         assert!(saved.has_changed);
         assert_eq!(saved.created_episode_ids.len(), episodes.len());
         assert_eq!(read_relations, claimed_relations);
+        assert_eq!(visible_anime.companies, merged_anime.companies);
+        assert_eq!(
+            visible_anime.related_source_material,
+            merged_anime.related_source_material
+        );
+        assert_eq!(visible_anime.opening_themes, merged_anime.opening_themes);
+        assert_eq!(visible_anime.ending_themes, merged_anime.ending_themes);
+        assert_eq!(
+            visible_anime.external_sources,
+            merged_anime.external_sources
+        );
+        assert_eq!(
+            visible_anime.streaming_sources,
+            merged_anime.streaming_sources
+        );
         assert_eq!(
             Anime {
                 related_anime: BTreeMap::new(),
