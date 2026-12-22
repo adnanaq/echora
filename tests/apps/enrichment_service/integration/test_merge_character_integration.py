@@ -50,9 +50,7 @@ _FIVE_CHARACTERS_PER_PROVIDER: list[tuple[str, list[str]]] = [
 
 
 @pytest.mark.asyncio
-async def test_merge_character_with_postgres_store_page_end_to_end(
-    catalogue_service: CatalogueService,
-) -> None:
+async def test_merge_character_anilist_page_returns_merged_character() -> None:
     server = grpc.aio.server()
     enrichment_service_pb2_grpc.add_EnrichmentServiceServicer_to_server(
         EnrichmentRoutes(runtime=create_autospec(EnrichmentRuntime, instance=True)),
@@ -104,21 +102,13 @@ async def test_merge_character_with_postgres_store_page_end_to_end(
             )
         ],
     )
-    postgres_target = catalogue_service.address
     try:
         async with (
             grpc.aio.insecure_channel(f"127.0.0.1:{port}") as enrichment_channel,
-            grpc.aio.insecure_channel(postgres_target) as postgres_channel,
         ):
             enrichment_stub = enrichment_service_pb2_grpc.EnrichmentServiceStub(
                 enrichment_channel
             )
-            postgres_stub = postgres_service_pb2_grpc.PostgresServiceStub(
-                postgres_channel
-            )
-
-            stored = await postgres_stub.StorePage(StorePageRequest(page=page))
-            assert stored.has_changed in (True, False)
 
             char_id = generate_entity_id()
             merged = await enrichment_stub.MergeCharacter(

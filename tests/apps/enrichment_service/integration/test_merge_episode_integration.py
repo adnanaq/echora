@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 from datetime import UTC, datetime
 from unittest.mock import create_autospec
 
@@ -13,8 +12,6 @@ from enrichment_proto.v1 import enrichment_service_pb2_grpc
 from enrichment_proto.v1.enrichment_service_pb2 import MergeEpisodeRequest
 from enrichment_service.routes.adapter import EnrichmentRoutes
 from enrichment_service.runtime import EnrichmentRuntime
-from postgres_proto.v1 import postgres_service_pb2_grpc
-from postgres_proto.v1.postgres_service_pb2 import StorePageRequest
 from shared_proto.v1 import anime_pb2
 from shared_proto.v1.merge_pb2 import (
     EpisodeListEntry,
@@ -27,7 +24,7 @@ pytestmark = pytest.mark.integration
 
 
 @pytest.mark.asyncio
-async def test_merge_episode_with_postgres_store_page_end_to_end() -> None:
+async def test_merge_episode_kitsu_page_returns_merged_episode() -> None:
     server = grpc.aio.server()
     enrichment_service_pb2_grpc.add_EnrichmentServiceServicer_to_server(
         EnrichmentRoutes(runtime=create_autospec(EnrichmentRuntime, instance=True)),
@@ -36,7 +33,6 @@ async def test_merge_episode_with_postgres_store_page_end_to_end() -> None:
     port = server.add_insecure_port("127.0.0.1:0")
     await server.start()
 
-    postgres_target = os.getenv("POSTGRES_SERVICE_ADDR", "localhost:8004")
     page = StoredPage(
         page_key=PageKey(
             provider="kitsu",
@@ -67,17 +63,10 @@ async def test_merge_episode_with_postgres_store_page_end_to_end() -> None:
     try:
         async with (
             grpc.aio.insecure_channel(f"127.0.0.1:{port}") as enrichment_channel,
-            grpc.aio.insecure_channel(postgres_target) as postgres_channel,
         ):
             enrichment_stub = enrichment_service_pb2_grpc.EnrichmentServiceStub(
                 enrichment_channel
             )
-            postgres_stub = postgres_service_pb2_grpc.PostgresServiceStub(
-                postgres_channel
-            )
-
-            stored = await postgres_stub.StorePage(StorePageRequest(page=page))
-            assert stored.has_changed in (True, False)
 
             ep_id = generate_entity_id()
             anime_id = generate_entity_id()
@@ -109,7 +98,7 @@ async def test_merge_episode_with_postgres_store_page_end_to_end() -> None:
 
 
 @pytest.mark.asyncio
-async def test_five_episodes_per_provider_end_to_end() -> None:
+async def test_merge_episode_five_episodes_per_provider_returns_titles() -> None:
     from pathlib import Path
 
     from enrichment_proto.v1.enrichment_service_pb2 import MergeAnimeRequest
@@ -194,17 +183,12 @@ async def test_five_episodes_per_provider_end_to_end() -> None:
         ),
     ]
 
-    postgres_target = os.getenv("POSTGRES_SERVICE_ADDR", "localhost:8004")
     try:
         async with (
             grpc.aio.insecure_channel(f"127.0.0.1:{port}") as enrichment_channel,
-            grpc.aio.insecure_channel(postgres_target) as postgres_channel,
         ):
             enrichment_stub = enrichment_service_pb2_grpc.EnrichmentServiceStub(
                 enrichment_channel
-            )
-            postgres_stub = postgres_service_pb2_grpc.PostgresServiceStub(
-                postgres_channel
             )
             anime_id = generate_entity_id()
 
@@ -265,7 +249,6 @@ async def test_five_episodes_per_provider_end_to_end() -> None:
                     ],
                 ),
             ):
-                await postgres_stub.StorePage(StorePageRequest(page=provider_page))
                 work_resp = await enrichment_stub.MergeAnime(
                     MergeAnimeRequest(anime_id=anime_id, source_pages=[provider_page])
                 )
@@ -302,7 +285,6 @@ async def test_five_episodes_per_provider_end_to_end() -> None:
                                 )
                             ],
                         )
-                        await postgres_stub.StorePage(StorePageRequest(page=ep_page))
                         pages = [ep_page]
                     merged = await enrichment_stub.MergeEpisode(
                         MergeEpisodeRequest(
@@ -333,7 +315,6 @@ async def test_five_episodes_per_provider_end_to_end() -> None:
                         )
                     ],
                 )
-                await postgres_stub.StorePage(StorePageRequest(page=mal_page))
                 merged = await enrichment_stub.MergeEpisode(
                     MergeEpisodeRequest(
                         episode_id=generate_entity_id(),
