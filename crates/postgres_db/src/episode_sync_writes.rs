@@ -52,7 +52,7 @@ pub(crate) async fn apply_episode_sync_plan(
     bump_changed_episodes_batch(tx, plan).await?;
 
     link_episode_pages_batch(tx, anime_id, &page_links).await?;
-    replace_episode_list_entries_batch(tx, plan).await?;
+    sync_episode_list_entries_batch(tx, plan).await?;
 
     let mut created_episode_ids: Vec<Uuid> = plan
         .created_episodes
@@ -553,32 +553,16 @@ async fn verify_batch_page_ownership(
     Ok(())
 }
 
-/// Clears old list entries for restored/changed episodes and inserts updated entries in batches.
-async fn replace_episode_list_entries_batch(
+/// Syncs the list entries of created, restored and changed episodes in one statement.
+///
+/// Entries are keyed by episode and provider. The statement deletes only the entries the merge
+/// no longer lists, inserts new ones and updates only entries whose values differ, so an
+/// unchanged entry keeps its row.
+async fn sync_episode_list_entries_batch(
     tx: &mut Transaction<'_, Postgres>,
     plan: &SyncPlan<'_>,
 ) -> Result<(), Error> {
-    let ids_to_clear: Vec<Uuid> = plan
-        .restored_episodes
-        .iter()
-        .map(|ep| ep.episode_id)
-        .chain(
-            plan.changed_episodes
-                .iter()
-                .filter(|changed| changed.entries_changed)
-                .map(|changed| changed.episode.episode_id),
-        )
-        .collect();
-    if !ids_to_clear.is_empty() {
-        sqlx::query!(
-            "DELETE FROM episode_list_entry WHERE episode_id = ANY($1)",
-            &ids_to_clear,
-        )
-        .execute(&mut **tx)
-        .await?;
-    }
-
-    let episodes_to_insert = plan
+    let episodes_to_sync: Vec<&EpisodeReference> = plan
         .created_episodes
         .iter()
         .copied()
@@ -588,11 +572,88 @@ async fn replace_episode_list_entries_batch(
                 .iter()
                 .filter(|changed| changed.entries_changed)
                 .map(|changed| changed.episode),
-        );
-    insert_episode_list_entries_batch(tx, episodes_to_insert).await
+        )
+        .collect();
+    if episodes_to_sync.is_empty() {
+        return Ok(());
+    }
+    let synced_episode_ids: Vec<Uuid> = episodes_to_sync
+        .iter()
+        .map(|episode| episode.episode_id)
+        .collect();
+    let mut list_entry_columns = ListEntryBatchColumns::default();
+    for episode in episodes_to_sync {
+        for entry in normalize_list_entries(&episode.list_entries) {
+            list_entry_columns.push_list_entry(episode.episode_id, entry);
+        }
+    }
+
+    sqlx::query!(
+        r#"
+        WITH listed AS (
+            SELECT *
+            FROM UNNEST(
+                $1::uuid[],
+                $2::text[],
+                $3::text[],
+                $4::timestamptz[],
+                $5::int4[],
+                $6::bool[],
+                $7::bool[]
+            ) AS entry(
+                episode_id, provider, title, aired_at, duration_seconds, is_filler, is_recap
+            )
+        ),
+        removed AS (
+            DELETE FROM episode_list_entry stored
+            WHERE stored.episode_id = ANY($8)
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM listed
+                  WHERE listed.episode_id = stored.episode_id
+                    AND listed.provider = stored.provider
+              )
+        )
+        INSERT INTO episode_list_entry (
+            episode_id, provider, title, aired_at, duration_seconds, is_filler, is_recap
+        )
+        SELECT episode_id, provider, title, aired_at, duration_seconds, is_filler, is_recap
+        FROM listed
+        ON CONFLICT (episode_id, provider) DO UPDATE
+        SET title = EXCLUDED.title,
+            aired_at = EXCLUDED.aired_at,
+            duration_seconds = EXCLUDED.duration_seconds,
+            is_filler = EXCLUDED.is_filler,
+            is_recap = EXCLUDED.is_recap
+        WHERE (
+            episode_list_entry.title,
+            episode_list_entry.aired_at,
+            episode_list_entry.duration_seconds,
+            episode_list_entry.is_filler,
+            episode_list_entry.is_recap
+        ) IS DISTINCT FROM (
+            EXCLUDED.title,
+            EXCLUDED.aired_at,
+            EXCLUDED.duration_seconds,
+            EXCLUDED.is_filler,
+            EXCLUDED.is_recap
+        )
+        "#,
+        &list_entry_columns.episode_ids,
+        &list_entry_columns.providers,
+        &list_entry_columns.titles as &[Option<String>],
+        &list_entry_columns.aired_ats as &[Option<DateTime<Utc>>],
+        &list_entry_columns.durations as &[Option<i32>],
+        &list_entry_columns.fillers as &[Option<bool>],
+        &list_entry_columns.recaps as &[Option<bool>],
+        &synced_episode_ids,
+    )
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
-/// Column buffers for a batched `episode_list_entry` insert.
+/// Column buffers for a batched `episode_list_entry` sync.
 #[derive(Default)]
 struct ListEntryBatchColumns {
     episode_ids: Vec<Uuid>,
@@ -614,48 +675,4 @@ impl ListEntryBatchColumns {
         self.fillers.push(entry.is_filler);
         self.recaps.push(entry.is_recap);
     }
-}
-
-/// Inserts normalized list entries for all given episodes in one batched statement.
-async fn insert_episode_list_entries_batch<'a>(
-    tx: &mut Transaction<'_, Postgres>,
-    episodes: impl Iterator<Item = &'a EpisodeReference>,
-) -> Result<(), Error> {
-    let mut list_entry_columns = ListEntryBatchColumns::default();
-    for episode in episodes {
-        for entry in normalize_list_entries(&episode.list_entries) {
-            list_entry_columns.push_list_entry(episode.episode_id, entry);
-        }
-    }
-    if list_entry_columns.episode_ids.is_empty() {
-        return Ok(());
-    }
-
-    sqlx::query!(
-        r#"
-        INSERT INTO episode_list_entry (
-            episode_id, provider, title, aired_at, duration_seconds, is_filler, is_recap
-        )
-        SELECT episode_id, provider, title, aired_at, duration_seconds, is_filler, is_recap
-        FROM UNNEST(
-            $1::uuid[],
-            $2::text[],
-            $3::text[],
-            $4::timestamptz[],
-            $5::int4[],
-            $6::bool[],
-            $7::bool[]
-        ) AS entry(episode_id, provider, title, aired_at, duration_seconds, is_filler, is_recap)
-        "#,
-        &list_entry_columns.episode_ids,
-        &list_entry_columns.providers,
-        &list_entry_columns.titles as &[Option<String>],
-        &list_entry_columns.aired_ats as &[Option<DateTime<Utc>>],
-        &list_entry_columns.durations as &[Option<i32>],
-        &list_entry_columns.fillers as &[Option<bool>],
-        &list_entry_columns.recaps as &[Option<bool>],
-    )
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
 }

@@ -213,24 +213,32 @@ fn validate_theme_songs(
     for song in theme_songs {
         if song.title.trim().is_empty() {
             return Err(Error::invalid_argument(format!(
-                "{} song by {:?} has title {:?}; expected a non-empty title",
+                "{} song {} has title {:?}; expected a non-empty title",
                 kind.as_lookup_text(),
-                song.artist,
+                describe_song_artist(song.artist.as_deref()),
                 song.title,
             )));
         }
         if !seen_songs.insert((song.title.as_str(), song.artist.as_deref())) {
             return Err(Error::invalid_argument(format!(
-                "{} song {:?} by {:?} is listed more than once; the merge joins one song's \
-                 entries into one",
+                "{} song {:?} {} is listed more than once; the merge joins one song's entries \
+                 into one",
                 kind.as_lookup_text(),
                 song.title,
-                song.artist,
+                describe_song_artist(song.artist.as_deref()),
             )));
         }
         validate_episode_ranges(kind, song)?;
     }
     Ok(())
+}
+
+/// Names a song's artist for an error message, or says the song has none.
+fn describe_song_artist(artist: Option<&str>) -> String {
+    artist.map_or_else(
+        || "with no artist".to_owned(),
+        |artist| format!("by {artist:?}"),
+    )
 }
 
 /// Checks that a song's episode ranges are in order and apart, as a multirange stores them.
@@ -924,6 +932,58 @@ async fn sync_anime_streaming_sources(
     Ok(())
 }
 
+/// Column buffers for a batched `anime_statistics` sync.
+#[derive(Default)]
+struct StatisticsColumns<'input> {
+    providers: Vec<&'input str>,
+    scores: Vec<Option<f64>>,
+    scored_by_counts: Vec<Option<i32>>,
+    member_counts: Vec<Option<i32>>,
+    favorite_counts: Vec<Option<i32>>,
+    ranks: Vec<Option<i32>>,
+    popularity_ranks: Vec<Option<i32>>,
+}
+
+impl<'input> StatisticsColumns<'input> {
+    fn push_statistics(&mut self, stats: &'input AnimeStatisticsInput) {
+        self.providers.push(&stats.provider);
+        self.scores.push(stats.score);
+        self.scored_by_counts.push(stats.scored_by);
+        self.member_counts.push(stats.members);
+        self.favorite_counts.push(stats.favorites);
+        self.ranks.push(stats.rank);
+        self.popularity_ranks.push(stats.popularity);
+    }
+}
+
+/// Column buffers for a batched `anime_statistics_contextual_rank` sync.
+#[derive(Default)]
+struct ContextualRankColumns<'input> {
+    providers: Vec<&'input str>,
+    contexts: Vec<&'input str>,
+    ranks: Vec<i32>,
+    all_time_flags: Vec<Option<bool>>,
+    formats: Vec<Option<&'input str>>,
+    seasons: Vec<Option<&'input str>>,
+    years: Vec<Option<i16>>,
+}
+
+impl<'input> ContextualRankColumns<'input> {
+    fn push_contextual_rank(
+        &mut self,
+        provider: &'input str,
+        rank: &'input AnimeContextualRankInput,
+    ) {
+        self.providers.push(provider);
+        self.contexts.push(&rank.context);
+        self.ranks.push(rank.rank);
+        self.all_time_flags.push(rank.is_all_time);
+        self.formats.push(rank.format.as_deref());
+        self.seasons.push(rank.season.as_deref());
+        self.years.push(rank.year);
+    }
+}
+
 /// Syncs each provider's statistics for a work in place, with their contextual ranks.
 ///
 /// The first statement deletes the providers the merge no longer lists, whose ranks go with
@@ -942,31 +1002,10 @@ async fn sync_statistics(
         .iter()
         .map(|stats| (stats.provider.as_str(), stats))
         .collect();
-    let providers: Vec<&str> = statistics_by_provider.keys().copied().collect();
-    let scores: Vec<Option<f64>> = statistics_by_provider
-        .values()
-        .map(|stats| stats.score)
-        .collect();
-    let scored_by_counts: Vec<Option<i32>> = statistics_by_provider
-        .values()
-        .map(|stats| stats.scored_by)
-        .collect();
-    let member_counts: Vec<Option<i32>> = statistics_by_provider
-        .values()
-        .map(|stats| stats.members)
-        .collect();
-    let favorite_counts: Vec<Option<i32>> = statistics_by_provider
-        .values()
-        .map(|stats| stats.favorites)
-        .collect();
-    let ranks: Vec<Option<i32>> = statistics_by_provider
-        .values()
-        .map(|stats| stats.rank)
-        .collect();
-    let popularity_ranks: Vec<Option<i32>> = statistics_by_provider
-        .values()
-        .map(|stats| stats.popularity)
-        .collect();
+    let mut columns = StatisticsColumns::default();
+    for stats in statistics_by_provider.values() {
+        columns.push_statistics(stats);
+    }
     sqlx::query!(
         "WITH removed AS (
              DELETE FROM anime_statistics WHERE anime_id = $1 AND provider <> ALL($2::text[])
@@ -991,13 +1030,13 @@ async fn sync_statistics(
                  IS DISTINCT FROM (excluded.score, excluded.scored_by, excluded.members,
                                    excluded.favorites, excluded.rank, excluded.popularity)",
         anime_id,
-        &providers as &[&str],
-        &scores as &[Option<f64>],
-        &scored_by_counts as &[Option<i32>],
-        &member_counts as &[Option<i32>],
-        &favorite_counts as &[Option<i32>],
-        &ranks as &[Option<i32>],
-        &popularity_ranks as &[Option<i32>],
+        &columns.providers as &[&str],
+        &columns.scores as &[Option<f64>],
+        &columns.scored_by_counts as &[Option<i32>],
+        &columns.member_counts as &[Option<i32>],
+        &columns.favorite_counts as &[Option<i32>],
+        &columns.ranks as &[Option<i32>],
+        &columns.popularity_ranks as &[Option<i32>],
     )
     .execute(&mut **tx)
     .await?;
@@ -1020,36 +1059,12 @@ async fn sync_contextual_ranks<'input>(
     anime_id: Uuid,
     statistics: impl Iterator<Item = &'input AnimeStatisticsInput>,
 ) -> Result<(), Error> {
-    let provider_ranks: Vec<(&str, &AnimeContextualRankInput)> = statistics
-        .flat_map(|stats| {
-            stats
-                .contextual_ranks
-                .iter()
-                .map(|rank| (stats.provider.as_str(), rank))
-        })
-        .collect();
-    let providers: Vec<&str> = provider_ranks
-        .iter()
-        .map(|(provider, _)| *provider)
-        .collect();
-    let contexts: Vec<&str> = provider_ranks
-        .iter()
-        .map(|(_, rank)| rank.context.as_str())
-        .collect();
-    let ranks: Vec<i32> = provider_ranks.iter().map(|(_, rank)| rank.rank).collect();
-    let all_time_flags: Vec<Option<bool>> = provider_ranks
-        .iter()
-        .map(|(_, rank)| rank.is_all_time)
-        .collect();
-    let formats: Vec<Option<&str>> = provider_ranks
-        .iter()
-        .map(|(_, rank)| rank.format.as_deref())
-        .collect();
-    let seasons: Vec<Option<&str>> = provider_ranks
-        .iter()
-        .map(|(_, rank)| rank.season.as_deref())
-        .collect();
-    let years: Vec<Option<i16>> = provider_ranks.iter().map(|(_, rank)| rank.year).collect();
+    let mut columns = ContextualRankColumns::default();
+    for stats in statistics {
+        for rank in &stats.contextual_ranks {
+            columns.push_contextual_rank(&stats.provider, rank);
+        }
+    }
     sqlx::query!(
         "WITH listed AS (
              SELECT * FROM UNNEST($2::text[], $3::text[], $4::int4[], $5::bool[], $6::text[],
@@ -1077,13 +1092,13 @@ async fn sync_contextual_ranks<'input>(
            WHERE (stored.rank, stored.is_all_time)
                  IS DISTINCT FROM (excluded.rank, excluded.is_all_time)",
         anime_id,
-        &providers as &[&str],
-        &contexts as &[&str],
-        &ranks,
-        &all_time_flags as &[Option<bool>],
-        &formats as &[Option<&str>],
-        &seasons as &[Option<&str>],
-        &years as &[Option<i16>],
+        &columns.providers as &[&str],
+        &columns.contexts as &[&str],
+        &columns.ranks,
+        &columns.all_time_flags as &[Option<bool>],
+        &columns.formats as &[Option<&str>],
+        &columns.seasons as &[Option<&str>],
+        &columns.years as &[Option<i16>],
     )
     .execute(&mut **tx)
     .await?;
@@ -1421,6 +1436,29 @@ mod tests {
 
             assert!(validation_error.is_invalid_argument());
         }
+
+        let mut repeated_songs = valid_schedule.clone();
+        repeated_songs
+            .opening_themes
+            .push(repeated_songs.opening_themes[0].clone());
+        let mut repeated_artist_song = repeated_songs.opening_themes[0].clone();
+        repeated_artist_song.artist = Some("The Seatbelts".to_owned());
+        repeated_songs.ending_themes = vec![repeated_artist_song.clone(), repeated_artist_song];
+        assert_eq!(
+            validate_schedule_and_stats(&repeated_songs)
+                .expect_err("a repeated song must be refused")
+                .to_string(),
+            "invalid argument: opening song \"Opening\" with no artist is listed more than once; the merge joins \
+             one song's entries into one"
+        );
+        repeated_songs.opening_themes.pop();
+        assert_eq!(
+            validate_schedule_and_stats(&repeated_songs)
+                .expect_err("a repeated song must be refused")
+                .to_string(),
+            "invalid argument: ending song \"Opening\" by \"The Seatbelts\" is listed more than once; the merge \
+             joins one song's entries into one"
+        );
 
         let mut touching_ranges = valid_schedule.clone();
         touching_ranges.opening_themes[0]

@@ -524,7 +524,8 @@ async fn read_anime_links(
         FROM anime_trailer
         JOIN trailer ON trailer.source = anime_trailer.source
         WHERE anime_trailer.anime_id = $1
-        ORDER BY anime_trailer.source
+        -- The merge sorts trailers by URL, comparing text by code point.
+        ORDER BY anime_trailer.source COLLATE "C"
         "#,
         anime_id
     )
@@ -537,7 +538,9 @@ async fn read_anime_links(
         FROM anime_external_source link
         JOIN external_source ON external_source.source = link.source
         WHERE link.anime_id = $1
-        ORDER BY link.source
+        -- The merge sorts links by platform and URL, comparing text by code point. URL is
+        -- unique, so label and language never decide the order.
+        ORDER BY external_source.platform COLLATE "C", link.source COLLATE "C"
         "#,
         anime_id
     )
@@ -946,4 +949,67 @@ async fn read_anime_companies(
                 .collect(),
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_episode_range_input_stored_ranges_return_inclusive_episode_numbers() {
+        let closed_range = PgRange {
+            start: Bound::Included(1),
+            end: Bound::Excluded(13),
+        };
+        let open_range = PgRange {
+            start: Bound::Included(14),
+            end: Bound::Unbounded,
+        };
+
+        assert_eq!(
+            build_episode_range_input(&closed_range, "opening song \"Tank!\"")
+                .expect("a canonical range decodes"),
+            EpisodeRangeInput {
+                range_start: 1,
+                range_end: Some(12),
+            }
+        );
+        assert_eq!(
+            build_episode_range_input(&open_range, "opening song \"Tank!\"")
+                .expect("an open range decodes"),
+            EpisodeRangeInput {
+                range_start: 14,
+                range_end: None,
+            }
+        );
+    }
+
+    #[test]
+    fn build_episode_range_input_non_canonical_range_returns_decode_error_naming_song() {
+        let non_canonical_ranges = [
+            PgRange {
+                start: Bound::Unbounded,
+                end: Bound::Excluded(13),
+            },
+            PgRange {
+                start: Bound::Excluded(0),
+                end: Bound::Excluded(13),
+            },
+            PgRange {
+                start: Bound::Included(1),
+                end: Bound::Included(12),
+            },
+        ];
+        for range in non_canonical_ranges {
+            let decode_error = build_episode_range_input(&range, "opening song \"Tank!\"")
+                .expect_err("a non-canonical range must be refused")
+                .to_string();
+
+            assert!(
+                decode_error.contains("opening song \"Tank!\" has stored episode range"),
+                "{decode_error}"
+            );
+            assert!(decode_error.contains("[start,end)"), "{decode_error}");
+        }
+    }
 }
