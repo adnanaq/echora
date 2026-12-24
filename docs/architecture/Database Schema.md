@@ -137,6 +137,8 @@ erDiagram
     text field_name PK
     timestamptz attempted_at
     text anime_status_at_attempt
+    int last_aired_episode_number_at_attempt
+    int attempt_count
   }
   approval_request {
     bigint id PK
@@ -1894,19 +1896,25 @@ CREATE TABLE confirmed_franchise_link (  -- (P-ECHO-22)
 CREATE INDEX confirmed_franchise_link_approval_idx  -- (P-ECHO-22)
   ON confirmed_franchise_link(approval_request_id) WHERE approval_request_id IS NOT NULL;
 
--- A value the Agent Service wrote for one field, shaped like a correction. Written once: a field
--- holding a value is not written again. (ECHO-160)
+-- A value the Agent Service wrote for one field, shaped like a correction. Written per
+-- lifecycle milestone (with compare-and-swap replacements on episode milestones or opt-in
+-- version upgrades). Before ECHO-162 writes its first value, edit the CREATE TABLE migrations
+-- in place with the traceability and milestone columns below. (ECHO-160)
 CREATE TABLE anime_field_ai_value (  -- (ECHO-160)
-  id                   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-  anime_id             uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
-  field_name           text NOT NULL CHECK (field_name <> ''),          -- 'synopsis', 'plot', 'setting', 'atmosphere', 'mood', 'spoilers'
-  value_message        text NOT NULL CHECK (value_message <> ''),       -- protobuf message name of the value
-  value                bytea NOT NULL,         -- the value as that protobuf message; a StringList for atmosphere and mood
-  model_name           text NOT NULL CHECK (model_name <> ''),          -- repository, revision and quantization
-  prompt_version       text NOT NULL CHECK (prompt_version <> ''),      -- hash of the agent branch's prompt and criteria
-  approval_request_id  bigint,                 -- empty for a direct save
-  approval_kind        text NOT NULL DEFAULT 'ai_draft' CHECK (approval_kind = 'ai_draft'),  -- fixes the FK to ai_draft items only
-  written_at           timestamptz NOT NULL DEFAULT now(),
+  id                                  bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  anime_id                            uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+  field_name                          text NOT NULL CHECK (field_name <> ''),          -- 'synopsis', 'plot', 'setting', 'atmosphere', 'mood', 'spoilers'
+  value_message                       text NOT NULL CHECK (value_message <> ''),       -- protobuf message name of the value
+  value                               bytea NOT NULL,         -- the value as that protobuf message; a StringList for atmosphere and mood
+  model_name                          text NOT NULL CHECK (model_name <> ''),          -- locked canonical writer model name (stored_model_name; includes quantization when self-hosted)
+  judge_model_name                    text NOT NULL CHECK (judge_model_name <> ''),    -- locked canonical judge model name (stored_model_name; includes quantization when self-hosted)
+  prompt_version                      text NOT NULL CHECK (prompt_version <> ''),      -- per-field writer prompt hash (excluding dynamic feel-term enum list)
+  judge_prompt_version                text NOT NULL CHECK (judge_prompt_version <> ''), -- per-field judge prompt hash
+  anime_status_at_write               text NOT NULL REFERENCES anime_status(value),    -- work status when written (for episode-driven rewrites)
+  last_aired_episode_number_at_write  int NOT NULL CHECK (last_aired_episode_number_at_write >= 0),  -- no DEFAULT; episodes and characters pass 0 explicitly
+  approval_request_id                 bigint,                 -- empty for a direct save
+  approval_kind                       text NOT NULL DEFAULT 'ai_draft' CHECK (approval_kind = 'ai_draft'),  -- fixes the FK to ai_draft items only
+  written_at                          timestamptz NOT NULL DEFAULT now(),
   UNIQUE (anime_id, field_name),
   FOREIGN KEY (approval_request_id, approval_kind)
     REFERENCES approval_request(id, kind) ON DELETE SET NULL (approval_request_id)
@@ -1915,21 +1923,24 @@ CREATE TABLE anime_field_ai_value (  -- (ECHO-160)
 CREATE INDEX anime_field_ai_value_approval_idx  -- (ECHO-160)
   ON anime_field_ai_value(approval_request_id) WHERE approval_request_id IS NOT NULL;
 
--- Web pages an AI value was written from
+-- Web pages an AI value was written from (read_at captured when read_page fetched the page)
 CREATE TABLE anime_field_ai_value_source (  -- (ECHO-160)
   ai_value_id  bigint NOT NULL REFERENCES anime_field_ai_value(id) ON DELETE CASCADE,
   url          text NOT NULL CHECK (url <> ''),
+  read_at      timestamptz NOT NULL,
   PRIMARY KEY (ai_value_id, url)
 );
 
 -- Which work and field each ai_draft approval item is about. The item itself holds the drafts,
--- verdicts, sources, status and the reviewer's reason; this row only places it. Every draft is kept,
--- so the rows of one field are its review history. (ECHO-160)
+-- verdicts, sources (with read_at), all 6 run-time metadata values, optional expected_ai_value_id,
+-- status and the reviewer's reason; this row only places it. Every draft is kept, so the rows of
+-- one field are its review history. (ECHO-160)
 CREATE TABLE anime_field_ai_draft (  -- (ECHO-160)
   approval_request_id  bigint PRIMARY KEY,
   approval_kind        text NOT NULL DEFAULT 'ai_draft' CHECK (approval_kind = 'ai_draft'),  -- fixes the FK to ai_draft items only
   anime_id             uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
   field_name           text NOT NULL CHECK (field_name <> ''),
+  is_refused           boolean NOT NULL,  -- no DEFAULT; true when refused after attempts/budget, false when sampled by review policy
   FOREIGN KEY (approval_request_id, approval_kind)
     REFERENCES approval_request(id, kind) ON DELETE CASCADE
 );
@@ -1938,14 +1949,22 @@ CREATE TABLE anime_field_ai_draft (  -- (ECHO-160)
 CREATE INDEX anime_field_ai_draft_field_idx  -- (ECHO-160)
   ON anime_field_ai_draft(anime_id, field_name);
 
--- The last attempt on a field that is still blank, kept even when nothing was written, so the
--- retry rules know when it was tried and whether the work's status changed since. Deleted in the
--- transaction that gives the field a value: an AI value saved directly or approved, or a correction.
+-- The last attempt on a blank field or failed/rejected rewrite (coexists with anime_field_ai_value
+-- during a failed rewrite), kept even when nothing was written, so the retry rules know when it
+-- was tried, how many times on which milestone and 4 versions, and whether status, episode
+-- milestone, or versions changed since. Deleted in the transaction that gives or replaces the
+-- field's value: an AI value saved directly or approved, or a correction.
 CREATE TABLE anime_field_ai_value_attempt (  -- (ECHO-160)
-  anime_id                 uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
-  field_name               text NOT NULL CHECK (field_name <> ''),
-  attempted_at             timestamptz NOT NULL,
-  anime_status_at_attempt  text NOT NULL REFERENCES anime_status(value),
+  anime_id                             uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+  field_name                           text NOT NULL CHECK (field_name <> ''),
+  attempted_at                         timestamptz NOT NULL,
+  anime_status_at_attempt              text NOT NULL REFERENCES anime_status(value),
+  last_aired_episode_number_at_attempt int NOT NULL CHECK (last_aired_episode_number_at_attempt >= 0),  -- no DEFAULT; episodes and characters pass 0 explicitly
+  attempt_count                        int NOT NULL DEFAULT 1 CHECK (attempt_count >= 1),  -- computed and sent by Python
+  model_name                           text NOT NULL CHECK (model_name <> ''),
+  judge_model_name                     text NOT NULL CHECK (judge_model_name <> ''),
+  prompt_version                       text NOT NULL CHECK (prompt_version <> ''),
+  judge_prompt_version                 text NOT NULL CHECK (judge_prompt_version <> ''),
   PRIMARY KEY (anime_id, field_name)
 );
 
@@ -1978,8 +1997,8 @@ CREATE INDEX outbox_unpublished_idx ON outbox(id) WHERE published_at IS NULL AND
 - ~~The merge applies them after merging, so a refresh never overwrites them. (ECHO-105)~~
 - ~~`anime.synopsis` is set only from an approved correction or the latest `anime_generated_text` row, never from a provider. (ECHO-105)~~ In the agent design, `anime_generated_text` is replaced by `anime_field_ai_value`, and every AI-only field follows the same order: a correction, then the AI value, then nothing. See [[agent_service#Who writes an AI-only field|Agent Service]].
 - Provider synopses, episode summaries and character descriptions stay in the stored page responses as input for the copy check and the judge, read by the Enrichment Service's read methods. See [[agent_service#Reading provider text|Agent Service]]. (ECHO-164)
-- **Each table holds one fact.** `anime_field_ai_value` holds a field's accepted value, `anime_field_ai_draft` which field an `ai_draft` item is about, and `anime_field_ai_value_attempt` when a blank field was last tried. The outcome of an attempt is not stored, since a value row or a draft row already shows it. (ECHO-160)
-- **One `ai_draft` per field.** A run that writes two fields makes two items, so a reviewer can approve one and reject the other. Its proposal holds the drafts, the judge's verdicts and the sources, not the work or field, which `anime_field_ai_draft` holds. (ECHO-162)
+- **Each table holds one fact.** `anime_field_ai_value` holds a field's accepted value (with its 4 version columns, `anime_status_at_write`, and `last_aired_episode_number_at_write`), `anime_field_ai_draft` which field an `ai_draft` item is about, and `anime_field_ai_value_attempt` when a blank field or failed rewrite was last tried (with `attempt_count`, `anime_status_at_attempt`, `last_aired_episode_number_at_attempt`, and the 4 version columns). The outcome of an attempt is not stored, since a value row or a draft row already shows it. (ECHO-160)
+- **One `ai_draft` per field.** A run that writes two fields makes two items, so a reviewer can approve one and reject the other. Its proposal holds the drafts, the judge's verdicts, the sources (with `read_at`), all 6 run-time metadata values, and optional `expected_ai_value_id`, not the work or field, which `anime_field_ai_draft` holds. (ECHO-162)
 - **The rejection reason** is the item's `decision_message`. The next run of the field reads the latest rejected item's reason through `anime_field_ai_draft`. (ECHO-162)
 - The protobuf messages of proposals and decisions per approval kind are defined with the multi-user review page. (P-ECHO-15)
 - A correction can be made without review: `approval_request_id` stays empty and `approved_by` names who made it. (P-ECHO-15)

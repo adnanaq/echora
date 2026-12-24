@@ -22,9 +22,9 @@ related:
 
 > **Linear:** ~~ECHO-154 (design)~~, ~~ECHO-156 (first spike)~~; implementation: ECHO-171 (vLLM/SearXNG infra), ECHO-172 (`libs/agent_orchestration`), ECHO-173 (`libs/agent_workflows`), ECHO-174 (`apps/agent_service` worker), ECHO-175 (feel pass script)
 
-The Agent Service holds every AI call in Echora. It writes every AI-only field in Echora's own words, from web pages it reads, never from a provider's text: a work's synopsis, plot, setting, atmosphere, mood and spoilers, an episode's synopsis and spoilers, and a character's description and spoilers. Later it answers natural-language searches. (ECHO-91)
+The Agent Service holds every AI call in Echora. It writes every AI-only field in Echora's own words, in **English**, from web pages it reads, never from a provider's text: a work's synopsis, plot, setting, atmosphere, mood and spoilers, an episode's synopsis and spoilers, and a character's description and spoilers. Future localization would use separate localized columns or agent branches. Later it answers natural-language searches. (ECHO-91)
 
-It is a Python Temporal worker, with no gRPC method for writing a field. Its gRPC methods answer typed questions a caller waits for, such as the review answer suggestions of [[#Review Answer Suggestions]]. An entity's refresh starts its run, the run reads what it needs from the PostgreSQL Service, writes with models on vLLM and searches through SearXNG, checks the text in code and with a judge, and saves through the PostgreSQL Service. It owns no store of its own. A saved field is written into the entity in the same transaction, with its version and outbox row, so no merge follows; every other field is still saved only by the entity's own refresh. See [[#Who writes an AI-only field]] and [[update_service#One door per entity|Update Service]].
+It is a Python Temporal worker, with no gRPC method for writing a field. Its gRPC methods answer typed questions a caller waits for, such as the review answer suggestions of [[#Review Answer Suggestions]]. An entity's refresh starts its run, the run reads what it needs from the PostgreSQL Service, writes with open models served via **OVHcloud AI Endpoints** (default for both the pre-launch works fill and post-launch ongoing writes) or vLLM (local development and optional temporary rented OVHcloud GPUs for large post-launch fills), searches through SearXNG, checks the text in code and with a judge, and saves through the PostgreSQL Service. It owns no store of its own. A saved field is written into the entity in the same transaction, with its version and outbox row, so no merge follows; every other field is still saved only by the entity's own refresh. See [[#Who writes an AI-only field]] and [[update_service#One door per entity|Update Service]].
 
 This document collects what is decided and what is still open. Decided items are written as the design; open items are listed under [[#Still Open]].
 
@@ -46,8 +46,9 @@ libs/agent_orchestration/              logic
                                        modules, used by the run's verifier and by the
                                        offline evaluation suite; grades the draft against
                                        the cited page texts, with no tools
-  review policy                        whether a passed output goes to review: the digest
-                                       and AgentConfig.agent_review_percent
+  review policy                        whether a passed output goes to review: the digest,
+                                       AgentConfig.agent_review_percent, per-branch modes
+                                       (off | fill_only | on), and disabled_output_kinds
   tools                                search_web, read_page with the blocklist, and gRPC
                                        function tools
 
@@ -63,6 +64,12 @@ apps/agent_service/                    thin entry point
                                        agent_workflows
   gRPC server                          health, the review answer suggestions, and
                                        natural-language search later
+  summarize_fill                       runnable CLI (`./pants run apps/agent_service:summarize_fill`
+                                       from the repo, or `python -m agent_service.summarize_fill`
+                                       in the `agent-service` container) reusing the due rules over
+                                       batched `ListEntityFieldStates` reads (500/page) for Stage 3A
+                                       refusal counts, completion checks, and Checkpoint 1 breakdowns
+                                       outside Temporal
 
 scripts/group_feel_proposals.py        the feel pass, run by hand: matches and groups proposed
                                        feel terms with libs/vector_processing and SciPy
@@ -81,11 +88,11 @@ As with the other libraries, the library gets its config passed in, and only the
 |---|---|
 | Agent framework | [Pydantic AI](https://pydantic.dev/docs/ai/), latest release, with its [agent specs](https://pydantic.dev/docs/ai/core-concepts/agent-spec/) for each agent's setup |
 | Run limits, web-text defence | [Pydantic AI Harness](https://pydantic.dev/docs/ai/harness/), for `ToolBudgets` and `PromptInjectionDefender` only. It is on 0.x releases, so its API can still change between minor releases with deprecation warnings; it starts on the latest release and is upgraded deliberately |
-| Models | Open models served locally by [vLLM](https://docs.vllm.ai/), later deployed on Kubernetes; no hosted model, apart from TypeSafe's Jev for the typed questions of [[#Review Answer Suggestions]] (ECHO-137) |
+| Models | **OVHcloud-first** on **OVHcloud MKS Kubernetes** with strict **zero GPU sharing** (never sharing a GPU with `vector-service`) and **no permanent production GPU**: starts on **OVHcloud AI Endpoints** (`qwen3.6-35b-a3b`, `400 RPM`) subject to the pre-Checkpoint 1 host compatibility smoke test (fallback ladder: another EU hosted open-weight API passing the same test → temporary rented **OVHcloud** GPU on [vLLM](https://docs.vllm.ai/)). Local development runs vLLM in `docker-compose.dev.yml` for pipeline dev. TypeSafe's Jev serves the typed questions of [[#Review Answer Suggestions]] (ECHO-137) |
 | Web and external tools | Plain Python function tools: a search over a self-hosted SearXNG, a page reader over Pydantic AI's web fetch tool, and tools for our own services |
 | Durable runs | Temporal, in Python workflows run by the Agent Service, with Pydantic AI running inside their activities |
-| Judges and offline evaluation | Pydantic Evals |
-| Traces and metrics | OpenTelemetry into the existing stack, through Pydantic AI's instrumentation |
+| Judges and offline evaluation | Pydantic Evals (external evaluation & calibration harness outside runtime container images) |
+| Traces and metrics | OpenTelemetry into the existing Tempo + Loki stack (`include_content=False` and `include_model_request_parameters=False` in production), plus optional local dev / pre-prod visual LLM flow inspection via **Arize Phoenix** (ELv2, free to self-host, single `latest-nonroot` OTLP container with SQLite) |
 
 The service is a Python app in `apps/agent_service/` with its logic in two libraries under `libs/`, `agent_orchestration` for the agents and `agent_workflows` for the Temporal workflows, like the other services. (ECHO-91)
 
@@ -113,10 +120,10 @@ Every part of the service uses a feature of a library we already use, or of one 
 | Size of each tool result | None needed: `read_page` returns parts of a fixed length and `search_web` caps its results | The caps |
 | Instructions hidden in web text | Harness [`PromptInjectionDefender`](https://pydantic.dev/docs/ai/harness/prompt-injection-defender/), with its pattern check only, inside the writer attempt | An `id`, and the `on_detection` log |
 | Infrastructure retries | The Temporal activity retry policy, with the model client's own retries turned off | None |
-| The 7-day retry | The Update Service's existing daily sweep, which already refreshes every work that is not older every 7 days, and each refresh starts the agent run | None |
+| Blank retries & episode-driven rewrites | The Update Service's existing daily sweep (7-day cadence for airing works) and episode tracking, plus declarative `blank_retry_wait_days` and `rewrite_policy` rules in the branch YAML | Due-rule and rewrite-milestone evaluator in `prepare_agent_branch_run` |
 | Blocked sources | SearXNG's `hostnames` plugin for search results, and the reader's `blocked_domains` for every redirect | The blocklist, and its suffix and path check in `read_page` |
-| Traces and metrics | Pydantic AI's OpenTelemetry instrumentation, sent to the existing collector through `libs/observability` | None |
-| Models | Pydantic AI's `VLLMProvider` | Configuration |
+| Traces and metrics | Pydantic AI's OpenTelemetry instrumentation, sent to the existing collector through `libs/observability` (`include_content=False` in production; optional Arize Phoenix in dev/pre-prod) | None |
+| Models | Pydantic AI's `VLLMProvider` / OpenAI-compatible provider with explicit model profile, per-host `ModelSettings`, `AsyncHTTPX2TenacityTransport` (429-only retries), and an `httpx2` response hook alerting on `x-warning` | Configuration |
 | Review answer suggestions | The TypeSafe SDK's `AsyncTypeSafeClient.system_one` with a `response_model`, its `RetryPolicy` and its typed errors, and `asyncio.TaskGroup` for the pairs of one call. See [[#Review Answer Suggestions]] | The questions, the pair state and the decision table |
 | Settings, PostgreSQL client, embeddings | `libs/common` (`EnvSettings`, the generated `postgres_proto` stubs) and `libs/vector_processing` (BGE-M3) | `AgentConfig` |
 | Tests | Pydantic AI's `TestModel` and `FunctionModel`, and Temporal's test environment | The tests |
@@ -172,16 +179,21 @@ Each agent branch is one YAML file, `agent_branches/<agent branch>.yaml`, loaded
 # agent_branches/anime.yaml
 entity_type: anime
 fields:
-  synopsis:   { max_words: 200, criteria: [unsupported_claims, copied_wording, spoiler_leaks, synopsis_plot_overlap] }
-  plot:       { max_words: 300, criteria: [unsupported_claims, copied_wording, spoiler_leaks, synopsis_plot_overlap] }
-  setting:    { max_words: 60, criteria: [unsupported_claims, copied_wording, spoiler_leaks] }
-  spoilers:   { max_words: 300, criteria: [unsupported_claims, copied_wording] }
-  atmosphere: { max_feel_terms: 7, max_proposed_terms: 3, criteria: [unsupported_claims] }
-  mood:       { max_feel_terms: 7, max_proposed_terms: 3, criteria: [unsupported_claims] }
+  synopsis:   { max_words: 200, criteria: [unsupported_claims, wrong_entry, copied_wording, spoiler_leaks, synopsis_plot_overlap] }
+  plot:       { max_words: 300, criteria: [unsupported_claims, wrong_entry, copied_wording, spoiler_leaks, synopsis_plot_overlap] }
+  setting:    { max_words: 60, criteria: [unsupported_claims, wrong_entry, copied_wording, spoiler_leaks] }
+  spoilers:   { max_words: 300, criteria: [unsupported_claims, wrong_entry, copied_wording] }
+  atmosphere: { max_feel_terms: 7, max_proposed_terms: 3, criteria: [unsupported_claims, wrong_entry] }
+  mood:       { max_feel_terms: 7, max_proposed_terms: 3, criteria: [unsupported_claims, wrong_entry] }
+blank_retry_wait_days: [...]  # finished-work wait schedule before stopping; exact values set after Checkpoint 1 measures blank rates
+rewrite_policy:
+  fields: [synopsis, plot, setting, atmosphere, mood]
+  halfway: true
+  ongoing_refresh_every_n_episodes: 25
 max_attempts: 3
 writer:                  # a Pydantic AI AgentSpec
   name: anime_writer
-  instructions: Write each due field of the anime from the pages you read.
+  instructions: Write each due field of this exact anime season or entry in English from the pages you read, without blending facts from other franchise entries.
   model_settings: { temperature: 0.3 }
   retries: 2
   capabilities:
@@ -202,7 +214,7 @@ judge:                   # a Pydantic AI AgentSpec
 judge_usage_limits: { request_limit: 3, total_tokens_limit: 40000 }
 ```
 
-The numbers above are **initial starting values** measured on the 16k-context development model (ECHO-156) and can differ in production—once the production GPU and larger-context models (e.g. 32k+) are chosen, budgets such as `read_page` (e.g. 4–5), `total_tokens_limit`, and word limits are tuned again in [[#Measuring before gating]].
+The numbers above are **initial starting values** measured on the 16k-context development model (ECHO-156) and can differ in production—budgets such as `read_page` (e.g. 4–5), `total_tokens_limit`, and word limits are tuned again on the locked production model (`qwen3.6-35b-a3b`) in [[#Measuring before gating]].
 
 ```python
 class ProseFieldRules(StrictFieldsModel):
@@ -214,9 +226,16 @@ class FeelTermsFieldRules(StrictFieldsModel):
     max_proposed_terms: NonNegativeInt
     criteria: list[CriterionName]
 
+class RewritePolicy(StrictFieldsModel):
+    fields: list[AnimeField]
+    halfway: bool = True
+    ongoing_refresh_every_n_episodes: PositiveInt = 25
+
 class AnimeBranchSpec(StrictFieldsModel):
     entity_type: Literal[EntityType.ANIME]
     fields: dict[AnimeField, ProseFieldRules | FeelTermsFieldRules]
+    blank_retry_wait_days: list[PositiveInt]
+    rewrite_policy: RewritePolicy | None = None
     max_attempts: PositiveInt
     writer: AgentSpec
     writer_usage_limits: UsageLimits
@@ -226,11 +245,13 @@ class AnimeBranchSpec(StrictFieldsModel):
 class EpisodeBranchSpec(StrictFieldsModel):
     entity_type: Literal[EntityType.EPISODE]
     fields: dict[EpisodeField, ProseFieldRules]
+    blank_retry_wait_days: list[PositiveInt]
     # max_attempts, writer, judge and the usage limits as in AnimeBranchSpec
 
 class CharacterBranchSpec(StrictFieldsModel):
     entity_type: Literal[EntityType.CHARACTER]
     fields: dict[CharacterField, ProseFieldRules]
+    blank_retry_wait_days: list[PositiveInt]
     # max_attempts, writer, judge and the usage limits as in AnimeBranchSpec
 
 AgentBranchSpec = Annotated[
@@ -240,9 +261,9 @@ AgentBranchSpec = Annotated[
 ```
 
 - **One model per entity type, picked by `entity_type`.** This is Pydantic's [discriminated union](https://docs.pydantic.dev/latest/concepts/unions/#discriminated-unions), which validates against "only one member of the union", chosen by a field every member types as a `Literal`. Pydantic recommends it as "both more performant and more predictable than untagged unions". Each model types its field names with its own entity's field enum, so a misspelt or foreign field name fails when the file loads.
-- **Only anime has feel terms.** Its fields take either rule model, and episode and character fields take only `ProseFieldRules`.
+- **Only anime has feel terms and episode-driven rewrites.** Its fields take either rule model, and episode and character fields take only `ProseFieldRules`.
 - **The file names which criteria each field gets.** A criterion's rule text stays in its module, as [[#Judge]] describes.
-- **The model is not in the file.** The vLLM address differs between development and production, and a spec can read only secret arguments from the environment, as `{env: VAR_NAME}`. So the file leaves out `model`, which the docs allow ("it can instead be supplied to `Agent.from_spec`"), and the registry passes the writer and judge models from `Settings`. The same value is saved as `model_name`.
+- **The model is not in the file.** The serving endpoint differs across local development vLLM, **OVHcloud AI Endpoints** (or a fallback EU hosted API), and temporary rented OVHcloud GPUs, and a spec can read only secret arguments from the environment, as `{env: VAR_NAME}`. So the file leaves out `model`, which the docs allow ("it can instead be supplied to `Agent.from_spec`"), and the registry passes the writer and judge models and per-host `ModelSettings` from `Settings`. Each role separates **`stored_model_name`** (written to PostgreSQL) from **`expected_response_model_name`** (verified against `ModelResponse.model_name`); see [[#Model and prompt]].
 - **Loading.** At start, the registry validates each file into `AgentBranchSpec` with a `TypeAdapter`, then builds the two agents with `Agent.from_spec(branch_spec.writer, model=..., deps_type=AgentBranchInput)` and the same for the judge. The output models are built for each run, as [[#The writer's draft]] describes, and passed to the run.
 - **Tool budgets and code checks are in the writer's spec.** The writer's `capabilities` name `ToolBudgets` (with per-tool limits, `refuse_repeats` on `search_web` and `read_page`, and a total), `PromptInjectionDefender`, and the custom `@dataclass` `DraftCodeChecks` capability (`after_output_validate`, since Pydantic AI 2.80 raises `UserError` if `@agent.output_validator` is combined with a per-run `output_type`), loaded via `Agent.from_spec(..., custom_capability_types=[ToolBudgets, PromptInjectionDefender, DraftCodeChecks])`: verified live with Pydantic AI 2.80.0 and Harness 0.80.0 (ECHO-156). A refused tool call answers the model with the budget it hit and the run goes on, while `UsageLimits` stays the hard ceiling that ends it.
   - **Counts are per run.** `ToolBudgets` makes a fresh instance for each run, so the writer agent shared by a worker's attempts keeps separate counts: two runs at once on one agent each ran exactly the 3 searches their budget allowed.
@@ -253,7 +274,12 @@ AgentBranchSpec = Annotated[
 - **A field the canonical model already has**, on an entity that already has an agent branch, is added in the spec: the field's name, its checks and criteria, and the prompt's instructions. The output model takes the field's type from the canonical model, the AI value tables already hold any field, and the merge's default rule already places it. A review-policy setting for the new kind of output is the only other change.
 - **A field the canonical model lacks** first gets the usual model, proto, migration and field-map change, as any new field does.
 - **A new agent branch for an existing entity type** is a new spec file. No Rust, workflow or table changes.
-- **Turning an agent branch on.** A run goes ahead only for the agent branches `AgentConfig.enabled_agent_branches` lists, every agent branch by default. A newly listed one fills entities from their next refresh, and the [[#The fill pass|fill pass]] fills the ones no refresh reaches.
+- **Turning an agent branch or output kind on and off (branch-agnostic rollout controls).** Each agent branch carries a per-branch mode (`off` | `fill_only` | `on`), paired with **`AgentConfig.disabled_output_kinds: frozenset[OutputKind]`**:
+  - **`off`** exits every run immediately.
+  - **`fill_only`** runs **only** when `RunAgentBranchWorkflowInput.from_fill_pass == True` (started by `FillBlankFieldsWorkflow`), exiting refresh-started runs immediately (covered by a dedicated unit test). This lets tuning, calibration, and prompt/model upgrades run cleanly without live refreshes leaking uncalibrated output.
+  - **`on`** runs both refresh-started runs and fill passes.
+  - **`disabled_output_kinds`** is validated at startup (rejecting unknown kinds and `feel_terms`) and read **only inside activities** (`prepare_agent_branch_run`, `list_entities_for_agent_fill`, `save_ai_field_outcomes`) so Temporal replay stays deterministic across config changes. If every field of a branch is disabled, `list_entities_for_agent_fill` ends without calling `ListEntitiesForAgentFill` and `prepare_agent_branch_run` returns nothing.
+  - **Re-enabling a deferred or paused `OutputKind`:** in one config change and restart, set the branch to `fill_only`, remove the kind from `disabled_output_kinds`, and set its `AGENT_REVIEW_PERCENT = 100`; run tuning and `300 → 600` calibration passes; then lower it to `1%`, switch the branch back to `on`, and hand-start `FillBlankFieldsWorkflow` (covering any new works that arrived during the pause via `USE_EXISTING`).
 - **A new entity kind** gets its AI value tables, its provider-text read method and its run start in Rust, once.
 - **Fields that are entities**, such as a work's episode list, its characters or its relations, are not field values. Filling them creates or links entities through the existing create paths and review, so such an agent branch has its own sink.
 
@@ -286,7 +312,7 @@ The work fields describe the same work and need the same sources, so the `anime`
 - **One draft holds every work field.** The writer returns them together from one research pass.
 - **Each field stands on its own after that.** Each is checked, judged, reviewed and stored separately.
 - **A retry rewrites only the fields that failed.** Fields that passed are kept.
-- **Write-once holds per field.** A run writes only the fields still blank, so a work with a synopsis but no atmosphere gets only atmosphere and mood.
+- **Write-once per lifecycle milestone, per field.** A run writes only fields that are blank or due for a milestone rewrite under [[#When Text Is Written]], so a work with a synopsis but no atmosphere gets only atmosphere and mood, and a milestone rewrite keeps existing text visible until the replacement passes.
 - **A field can stay blank while others are written.** A work that has not aired yet may get a synopsis but no atmosphere or mood until it has been seen.
 
 ### Field definitions
@@ -330,12 +356,12 @@ Every entity the agent writes for has one plain-text `spoilers` field, which hol
 
 Every agent branch starts from an **`AgentBranchInput`**, the run's input, loaded before the agent runs. Pydantic AI calls the object a run is given its dependencies, so code passes it as `agent.run(deps=...)` and declares its type as `deps_type`, but this document calls it the run's input. It holds:
 
-- **The entity as merged.** Its titles, type, year, season, status and the rest, from the PostgreSQL Service's `GetAnime`, `GetEpisode` or `GetCharacter`.
+- **The entity as merged.** Its titles, type, year, season, status, `related_anime` (for works), and the rest, from the PostgreSQL Service's `GetAnime`, `GetEpisode` or `GetCharacter`. For `anime` runs, the existing `entity.related_anime` list (`anime.proto`) is presented to the judge labeled as *"other franchise entries, which are not this work"* so `wrong_entry` catches facts blended from sequels, prequels, remakes, or franchise films.
 - **Its works.** An episode or a character alone cannot be searched for, since "Episode 5" or "Himmel" names nothing without its work. An episode carries its one work, and a character every work it appears in, from `character_animeography`, each as an `AnimeSummary` with its titles, year and type. A work carries none.
-- **Its saved prose.** The entity as merged already holds the fields written earlier, by an AI run or a correction. The writer's first message shows the ones a due field builds on, and leaves out any that is blank: the synopsis when plot or spoilers is due, the plot when spoilers is due, an episode's synopsis or a character's description when its spoilers are due. A plot written after its synopsis then adds to it instead of repeating it.
-- **The fields to fill.** The agent branch's fields that are blank and due under [[#When Text Is Written]]. They come in the workflow input's `field_names` and reach the writer as its output model, which holds only those fields, so the input does not repeat them.
+- **Its saved prose.** The entity as merged already holds fields written earlier, by an AI run or a correction. The writer's first message shows only the **non-due** saved fields a due field builds on, leaving out any field that is blank **and any field that is itself due in this run** (so a rewrite of pre-air `synopsis` and `plot` never leaks stale pre-air text into the prompt, while a `spoilers`-only run at the end still sees the settled `synopsis` and `plot`). Rewrites also receive **no old `*_field_ai_value_source` URLs**: `external_sources` already supplies the official site and Wikipedia, avoiding anchoring the writer to stale pre-air news articles; when a replacement passes, `SaveAiFieldOutcomes` saves only the new run's cited sources (with fresh `read_at`).
+- **The fields to fill.** The agent branch's fields that are due under [[#When Text Is Written]] (blank fields or milestone rewrites, excluding `disabled_output_kinds`). They reach the writer as its output model, which holds only those fields, so the input does not repeat them.
 - **Provider text, when it exists.** The provider synopses, episode summaries or character descriptions stored with the entity's pages. They are read by the Enrichment Service's mappers, never by fetching a provider again, and only the copy check and the judge read them, never the writer. See [[#Reading provider text]].
-- **The last rejection's reason, when there is one.** The reviewer's own words on why the field's last value was rejected, so the next run knows what went wrong.
+- **The last rejection's reason, when there is one.** The reviewer's own words from the field's latest rejected `ai_draft`, passed to the next run only when that latest rejected item has a non-null `decision_message`. If the latest rejection has `decision_message = NULL` (for example, a batch rejection), older human rejection reasons never leak onto later retries.
 - **The feel terms, when atmosphere or mood is due.** The lists the writer picks from, so it never invents a term outside them.
 
 ```python
@@ -393,11 +419,11 @@ The raw provider responses never reach the agent. From that input, the agent sea
 - **The writer never sees provider text.** Provider texts go only to the copy check and the judge, as the RFC's payload scoping sets. A model leans towards words already in its prompt, and telling it to ignore them does not stop it ([Niu et al., ACL 2025](https://aclanthology.org/2025.acl-long.791.pdf); [Lou and Sun, 2025](https://link.springer.com/article/10.1007/s42001-025-00435-2)). A retelling of a text's events in new words also passes a copy check that compares wording ([CopyBench, EMNLP 2024](https://doi.org/10.18653/v1/2024.emnlp-main.844)).
 - **A field whose only source is a provider text stays blank**, under [[#When Text Is Written]], rather than becoming a reworded provider text.
 
-Echora never shows provider text, and the written text must never copy it or lightly reword it. The same holds for every web page the writer read. (ECHO-96)
+Echora never shows provider text, and all AI-written catalogue text is in **English** in Echora's own words. The written text must never copy or lightly reword provider text or any web page the writer read — including close Japanese-to-English translations of a Japanese source page. (ECHO-96)
 
 - **Copying is checked in code first.** The written text is compared with every provider text and with every page text the writer read, and text that is too close is rejected before any judge runs. The writer can only copy what it read, and everything it read is in its tool results, so the check needs no other copy of the pages.
-- **Then by a judge.** The originality criterion catches rewording that keeps another text's sentence order or distinctive phrasing.
-- **Facts are not copying.** Two independent texts about one work share names, places and the premise. Only shared wording and structure count as copying.
+- **Then by a judge.** The `copied_wording` criterion catches rewording that keeps another text's sentence order or distinctive phrasing, as well as close Japanese-to-English translations of a Japanese source page (measured explicitly in [[#Measuring before gating]]).
+- **Facts are not copying.** Two independent texts about one work share names, places and the premise. Only shared wording, sentence structure, or close translation count as copying.
 
 ### Reading provider text
 
@@ -420,22 +446,33 @@ An episode's synopsis and every `spoilers` field follow the same rule as a work'
 
 ## When Text Is Written
 
-A synopsis or a description rarely changes once it is written, so each field is **written once**.
+Each field is written once its sources are convincing, retried on a bounded schedule while blank, and — for an airing work's non-spoiler fields — refreshed cleanly at episode milestones so early barebones drafts improve as the series airs and finishes.
 
-- **Written once.** A field that holds an AI value is not written again on later refreshes.
-- **Blank until the evidence is convincing.** When the sources give too little to write from, the field stays empty. Nothing is guessed.
-- **A blank field is tried again.**
-  - Every 7 days, for an entity whose work is airing or has finished airing.
-  - When the work's status changes, for a work that has not aired yet but has an air date.
-  - Never while the field has an open approval item, refused or sampled. The reviewer's decision comes first: an approval fills the field, and a rejection makes it due again under the rules above.
+- **Blank until the evidence is convincing.** When the sources give too little to write from, the field stays empty. Nothing is guessed, and there is no minimum word count or coverage floor (a blank field is not a refusal).
+- **A blank field is tried again on a bounded schedule:**
+  - **Airing works (`ONGOING`, `UNKNOWN`)** keep the **7-day retry cadence** on blank fields, driven by the Update Service's daily sweep.
+  - **Finished works (`FINISHED`, `CANCELLED`)** follow the branch YAML's configurable **`blank_retry_wait_days`** wait list (exact numbers set after Checkpoint 1 measures blank rates by popularity), and then **stop retrying** while all four version columns (`model_name`, `judge_model_name`, `prompt_version`, `judge_prompt_version`) stay unchanged. Newly published web articles do **not** automatically reopen stopped fields — only a version change (model, prompt, or criterion upgrade) or a hand-started `FillBlankFieldsWorkflow` with `ignore_due_wait = true` does.
+  - **Upcoming works (`UPCOMING`)** run **one initial pass** across all 5 non-spoiler fields when they enter the catalogue with no value, no open draft, and no attempt row yet (`last_attempt_at IS NULL`; `spoilers` still waits for `FINISHED`/`CANCELLED`). Whatever sources already establish (typically `synopsis`, sometimes `setting`) gets written; fields with thin sources stay blank naturally and **wait for a status change** (no 7-day retries while `UPCOMING`). When status leaves `UPCOMING`, blank fields wake immediately on the status change.
+  - **Open approvals block retries.** A field with an open `ai_draft` (refused or sampled) is never retried while it waits for a reviewer.
+  - **Rejections keep the attempt row and follow a strict retry rule.** Always read the field's **latest** rejected `ai_draft` even when `decision_message IS NULL` so an older human rejection reason never leaks onto a later retry.
+    - A rejection with **`decision_message IS NULL`** (such as a batch rejection) **stops automatic retries only while `latest_rejection_decided_at > last_attempt_at` and all four version columns stay unchanged**, and **ends on a blank field whenever the work leaves `UPCOMING`** (to `ONGOING` or `UNKNOWN`) **or enters `FINISHED`/`CANCELLED`**. Once a later run runs (e.g., via `ignore_due_wait` in Stage 3B), `last_attempt_at` advances past `latest_rejection_decided_at` and normal airing/finished blank rules resume.
+    - A reviewer rejection with **`decision_message IS NOT NULL`** retries **once**, guarded strictly by **`latest_rejection_decided_at > last_attempt_at`**. Once that retry runs, `last_attempt_at` advances past `latest_rejection_decided_at` and the field falls back to the blank wait-list and stop rules above.
+  - **`ignore_due_wait: bool = false`** (set only by a hand-started `FillBlankFieldsWorkflow`) skips the blank wait list, the stop on unchanged versions, and the `NULL`-reason no-retry rule, while preserving open-approval, finished-only spoiler, unaired-episode, and `UPCOMING` wait-for-status-change guards.
+- **Episode-driven rewrites across all 5 non-spoiler anime fields.** Airing originals and new seasons often start with thin sources, so `synopsis`, `plot`, `setting`, `atmosphere`, and `mood` are rewritten cleanly using the **same `anime` branch and prompt** (while `spoilers` still waits for `FINISHED`/`CANCELLED`). Rewrites are declared in `agent_branches/anime.yaml`'s `rewrite_policy` (`halfway: true`, `ongoing_refresh_every_n_episodes: 25`, **no calendar fallback**) and saved with compare-and-swap `allow_replace` (`expected_ai_value_id`), keeping the existing text visible until the replacement passes and never overwriting an active human correction. A field that already holds an AI value (with no human correction and no open `ai_draft`) is due for rewrite when any of four cases holds, where `current` is the work's `last_aired_episode_number` (`COALESCE(max(episode_number), 0)` over `deleted_at IS NULL AND (aired_at <= now() OR aired_notified_at IS NOT NULL)`, matching `ListUpcomingEpisodes`):
+  0. **Started airing:** `anime_status_at_write == 'UPCOMING'` AND `current_status NOT IN ('UPCOMING', 'FINISHED', 'CANCELLED')` AND `current >= 1` (waits for episode 1 to air so a premiere-morning status flip never repeats pre-air text; `UPCOMING → FINISHED`/`CANCELLED` is already covered by Case 1 End).
+  1. **End:** `current_status IN ('FINISHED', 'CANCELLED')` AND `anime_status_at_write NOT IN ('FINISHED', 'CANCELLED')`.
+  2. **Halfway:** `episode_count > 0` AND `last_aired_episode_number_at_write < ceil(episode_count / 2) <= current`.
+  3. **Every `N` aired episodes:** `current_status NOT IN ('FINISHED', 'CANCELLED')` AND (`episode_count = 0 OR current >= episode_count OR last_aired_episode_number_at_write >= ceil(episode_count / 2)`) AND `current - last_aired_episode_number_at_write >= N` (`N = 25` starting YAML value). Because this triggers on aired episodes rather than wall-clock time, it pauses automatically during hiatuses and handles both known-length series and long-running series like One Piece without a calendar cliff.
+- **Failed rewrites use attempt rows and `blank_retry_wait_days`.** If a milestone rewrite returns blank, is refused, or is rejected, the existing AI value stays visible and a `*_field_ai_value_attempt` row is written beside it (recording `anime_status_at_attempt`, `last_aired_episode_number_at_attempt`, `attempt_count`, and all 4 version columns). Failed rewrites **always** follow `blank_retry_wait_days`, the unchanged-version stop rule, and the `decision_message` rejection rules regardless of work status (even for `ONGOING`/`UNKNOWN` works, preventing weekly repeats), until any of the **four milestone transitions** arrives (`Started airing` [`current >= 1` after `entity_status_at_attempt == 'UPCOMING'`], `Halfway` [`current` crosses `ceil(episode_count / 2)` past `last_aired_episode_number_at_attempt`], `Every N aired episodes` [`current - last_aired_episode_number_at_attempt >= N`], or `End` [status enters `FINISHED`/`CANCELLED` while `entity_status_at_attempt` was not finished]) or any of the 4 version columns changes — at which point Python resets `attempt_count = 1`. When a rewrite succeeds (direct save or approval), the attempt row is deleted in the same transaction.
+- **Prompt or model version upgrades (`rewrite_outdated`).** Upgrading prompts, criteria, or models follows the same `fill_only` rollout discipline (tuning + `300 → 600` calibration on a random slice, then lowering to `1%` and switching back to `on`). Because routine refreshes and normal fills never rewrite existing text, `FillBlankFieldsWorkflow` and `RunAgentBranchWorkflowInput` carry an opt-in **`rewrite_outdated: bool = False`** flag (contract settled with ECHO-162; implemented when first needed, alongside `ClearAiFieldValues`). When `rewrite_outdated = True`, `ListEntitiesForAgentFill` lists entities with a blank field **or** an outdated AI value (comparing all 4 version columns — including judge-only changes, accepted because the pass is opt-in), and a filled field (no human correction, no open `ai_draft`) whose stored 4 versions differ from the current 4 versions is due **unless** its attempt row is already on the current 4 versions and its wait list says wait or stop. Existing text stays visible via `allow_replace` (`expected_ai_value_id`).
 - **Spoilers wait for the ending.** A work's and a character's `spoilers` are due only once the work has finished airing, and an episode's once the episode has aired. See [[#Spoilers]].
 - **An episode waits until it airs.** Every field of an episode is due only once its air date has passed, since a work's list holds placeholder episodes long before they air: One Piece has 230 episodes without an air date, numbered past the last one aired. An episode with no air date is due only once its work has finished.
-- **How each work status counts.** `ONGOING` is airing. `FINISHED` and `CANCELLED` are finished airing, since a cancelled work airs no more, and its `spoilers` describe what aired. `UPCOMING` has not aired, whether or not it has an air date, and its fields wait for a status change. `UNKNOWN` counts as airing, tried every 7 days, with no `spoilers`, since its ending is not known to exist.
+- **How each work status counts.** `ONGOING` is airing. `FINISHED` and `CANCELLED` are finished airing, since a cancelled work airs no more, and its `spoilers` describe what aired. `UPCOMING` has not aired, whether or not it has an air date: it runs one initial pass across all 5 non-spoiler fields when first seen, then its blank fields wait for a status change (while any pre-air text waits for Case 0 `current >= 1` or Case 1 End). `UNKNOWN` counts as airing, tried every 7 days on blank fields, with no `spoilers`, since its ending is not known to exist.
 - **What status an episode and a character have.** The rules above read a work's status. An episode takes its work's status, with its own air date for whether it has aired. A character takes a status from the works its pages list:
   - Works listed by a page no stored work holds are left out, such as specials and commercials that may never enter the catalogue. Spike Spiegel lists 6 works, and 2 of them resolve, both to Cowboy Bebop.
   - The character counts as finished once at least one listed work resolves and every resolved work has finished airing, and as airing otherwise.
   - Its `spoilers` are written once, so a sequel stored later does not update them.
-- **Every attempt on a blank field is recorded**, with its time and the work's status at that time, so the rules above know when the field was last tried and whether the status changed since. The record is deleted once the field gets a value. (ECHO-160)
+- **Every attempt on a blank field or failed rewrite is recorded**, with its timestamp, the work's status then (`anime_status_at_attempt`), `last_aired_episode_number_at_attempt`, `attempt_count` (computed by Python), and all four version columns (`model_name`, `judge_model_name`, `prompt_version`, `judge_prompt_version`), so the due rules know how many attempts ran on the current milestone and versions, when the field was last tried, and whether the status, episode milestone, or versions changed since. The row is deleted in the transaction that saves or approves a value, or saves a correction. (ECHO-160)
 
 This replaces the earlier trigger, a change in the hash of the provider synopses.
 
@@ -446,73 +483,90 @@ This replaces the earlier trigger, a change in the hash of the provider synopses
 **The entity's refresh starts it, with no schedule of its own.** Once every page of a refresh has finished or failed, the refresh starts the entity's agent run, whose first activity checks which fields are due and ends the run when none is.
 
 - **Every refresh cycle starts it, except a remerge.** A cycle that only merges can still make a field due, such as an episode merged from its work's list, which has no page to fetch, so no cycle is skipped for fetching nothing. A remerge after a merge-version raise reaches every entity at once and changes no field's state, so it starts none. A save writes its fields itself, see [[#Who writes an AI-only field]], so it starts no refresh and no run.
-
-- **The 7-day rule comes from the daily sweep, and newly aired episodes come from episode tracking.** The sweep already refreshes every work that is not older every 7 days (with `ONGOING` and `UPCOMING` works exempt from the 30-year cutoff, so long-running series stay on the weekly cadence), plus characters and already-aired or undated episodes of ongoing and upcoming works, so a blank field of those is tried again on that cadence. Future-dated episodes (`aired_at > now`) are excluded from the normal sweep and are owned by `TrackEpisodeWorkflow`, whose `+1`, `+3`, and `+7` day post-air `RefreshEpisodeWorkflow` follow-ups (`trigger = 'episode'`) start the episode's `RunAgentBranchWorkflow` promptly after it airs once ECHO-165 lands.
+- **The 7-day rule comes from the daily sweep, and newly aired episodes come from episode tracking.** The sweep already refreshes every work that is not older every 7 days (with `ONGOING` and `UPCOMING` works exempt from the 30-year cutoff, so long-running series stay on the weekly cadence), plus characters and already-aired or undated episodes of ongoing and upcoming works, so blank fields and episode-milestone rewrites on airing works are picked up on that cadence. Future-dated episodes (`aired_at > now`) are excluded from the normal sweep and are owned by `TrackEpisodeWorkflow`, whose `+1`, `+3`, and `+7` day post-air `RefreshEpisodeWorkflow` follow-ups (`trigger = 'episode'`) start the episode's `RunAgentBranchWorkflow` promptly after it airs once ECHO-165 lands.
 - **A status change is seen by the refresh that saves it.**
-- **The rest is tried when opened.** Finished/cancelled works older than 30 years, and the episodes and characters of finished works, refresh only when a user opens them, so their blank fields are tried then. This includes the `spoilers` of a finished work's characters, which become due when the work finishes but fill only once a character is opened. The [[#The fill pass|fill pass]] starts their runs without an open, in the first fill and when an agent branch is turned on.
+- **The rest is tried when opened.** Finished/cancelled works older than 30 years, and the episodes and characters of finished works, refresh only when a user opens them, so their due fields are tried then. This includes the `spoilers` of a finished work's characters, which become due when the work finishes but fill only once a character is opened. The [[#The fill pass|fill pass]] starts their runs without an open, in the first fill, when an agent branch or `OutputKind` is turned on, or after a model/prompt upgrade.
 - **No provider load is added.** A run reads stored data, and goes to the `agent-service` queue.
 
 ### First fill
 
-The catalogue is filled in three phases, works, then episodes, then characters, each started once the one before has finished. Works are what a user sees first, and they are about 38,000 runs against about 840,000 for episodes and characters, so filling them first means a slow search pace or a stopped GPU delays only the later phases. Launch waits only for the works. Every phase uses the triggers that work the same in any environment, so no workflow is added but the [[#The fill pass|fill pass]].
+The catalogue is filled in three phases — works, then episodes, then characters — each started once the one before has finished. Works are what a user sees first (~38,000 runs against ~840,000 for episodes and characters), so launch waits only for works.
 
-**The approval queue comes first.** Every kind of output starts at 100% review and the first feel list needs approvals, so `DecideApproval` and the review page's approval queue (P-ECHO-15) exist before the fill starts. (ECHO-167)
+**The approval queue and `review_page` come first.** Every `OutputKind` starts at `100%` review and the first feel list needs approvals, so `DecideApproval` and `review_page` (`P-ECHO-15`) run in both pre-production and production from M1 before the fill starts. (ECHO-167)
 
-1. **A pre-production stack.** PostgreSQL, Temporal, the Update Service, the Enrichment Service, the Agent Service and vLLM run outside production, on the production GPU or one like it, so the text is written by the models production uses.
-2. **Works.** `enabled_agent_branches` lists only the work's agent branch, and the seed load starts a refresh for every new work. Each refresh starts its run, and the refreshes of the new episodes and characters start theirs, which end at once with no agent branch turned on. Runs carry the `RefreshTrigger` search attribute of the refresh that started them, so before each page of refreshes the seed load also waits until its open runs fall below a limit, and Temporal never holds hundreds of thousands of open runs. The daily sweep does not wait on runs, so a stopped GPU never stalls the provider refreshes, and its count of open refreshes names the refresh workflow types, since runs carry `sweep` too.
-3. **Waiting for the queue.** The works are done once the `agent-service` queue is empty. Open `ai_draft` items are reviewed before launch or carried over with the data.
-4. **Copying the data.** The PostgreSQL database is copied into production with `pg_dump` and `pg_restore`, and Qdrant's vectors from a snapshot or rebuilt from PostgreSQL. Temporal's history is not copied, since every run has finished or was stopped.
-5. **Launch.** From then on, refreshes, the sweep and the queue's priority and fairness keys start every run.
-6. **Episodes, then characters.** The episode agent branch is added to `enabled_agent_branches` and the fill pass started for episodes. Once it has ended and the queue is empty, the same is done for characters. Each runs on whichever stack holds the catalogue when the works are done. One still running at the copy is stopped before it and started again in production, where it skips what is filled, and a user's open goes ahead of it by its priority key.
+**Pre-production stack, host test, and compute.** Pre-production seeding runs locally or on **OVHcloud MKS Kubernetes** with strict **zero GPU sharing** (never sharing a GPU with `vector-service`) and **no permanent production GPU**. Before Checkpoint 1, run the tiny **host compatibility smoke test** (see [[#Models and Serving]]) on **OVHcloud AI Endpoints** (`qwen3.6-35b-a3b`) first; if it fails, test other EU hosted open-weight API providers against the same smoke test; if none passes, run on a temporary rented **OVHcloud** GPU on vLLM. Because seeding runs pre-production, no arbitrary dollar ceiling is picked in advance: Checkpoint 1 measures real works token cost and sets the works-fill ceiling (keeping the episode cost pilot strictly after launch once the `episode` branch exists). Keep the local observability stack enabled during pre-production fills so `gen_ai.client.token.usage` reaches Grafana in real time (OVHcloud's displayed consumption can lag up to 3 hours, so the billing email is never the brake).
+
+#### Pre-launch 3-stage anime fill gate
+
+Every stage runs through generic, branch-agnostic runtime controls (per-branch `fill_only` mode, `disabled_output_kinds`, `AGENT_REVIEW_PERCENT`, and `FillBlankFieldsWorkflow` with `entity_ids` or `digest_range`), keeping evaluation and fill-completion reporting outside Temporal and outside runtime loops:
+
+1. **Seed load in `fill_only` mode.** Start with `anime` in `fill_only` mode (episode and character branches `off`) and `AGENT_REVIEW_PERCENT = 100` for every `OutputKind`. Refresh-started runs exit immediately while the seed load populates the catalogue. (`LoadSeedReleaseWorkflow` still bounds open refreshes and any open seed-triggered agent runs.) After the seed load completes, run the post-seed airing-work episode check (measuring airing works with zero dated/confirmed episodes and how `episode_count - last_aired_episode_number` behaves on real airing works).
+2. **Stage 1 — Stratified tuning ladder (`100 → 250 → 500`) and initial feel list.** Draw a stratified 500-work tuning sample spanning decades, genres, types, finished vs. ongoing, popular vs. obscure, thin vs. rich sources, and an explicit **sequels, remakes, and franchise films** stratum. Run `FillBlankFieldsWorkflow` in checkpoints (`100 → 250 → 500` via `entity_ids`):
+   - **Checkpoint 1 (first 100 works):** Lock both writer and judge `stored_model_name` and `expected_response_model_name` strings on the winning host from the smoke test, measure empirical **works token cost** (setting the works-fill spend ceiling) and **median review seconds per `OutputKind`** (checking the `18 s/item` / `29–34 h` review budget against a `30 h` soft warning); report blank shares by popularity by combining `summarize_fill` per-entity states with the popularity groups from the stratified 100-work sample list (`ListEntityFieldStates` returns no popularity column; no minimum word count or coverage floor, and blanks are not refusals); evaluate `wrong_entry` per field on the sequel stratum and drop it from fields where it adds nothing; and measure how many Wikidata-linked works already carry an English Wikipedia link in `external_sources`.
+   - **Empty pre-list feel save rule:** While the feel list is empty, `SaveAiFieldOutcomes` always saves empty pre-list `atmosphere`/`mood` drafts directly regardless of `AGENT_REVIEW_PERCENT` — storing proposed terms in `anime_feel_proposal`, writing **no `anime_field_ai_value` row**, and **keeping the attempt row**.
+   - **After Checkpoint 3 (500 works):** Run `scripts/group_feel_proposals.py` over all 500 works' proposals, approve the initial `feel_terms`, and run a **100-work** feel refill (`ignore_due_wait = true`, ~1 hour of review) to tune `atmosphere` and `mood` prompts before freezing.
+3. **Stage 2 — Post-freeze double-sampling calibration (`Checkpoint 4`).** Freeze prompts, criteria, and models. Run `FillBlankFieldsWorkflow` over a fresh SHA-256 `digest_range` slice (excluding the 500 tuning works) sized to yield **`>= 300` non-blank post-freeze outputs per `OutputKind`**. Review each `OutputKind` independently against the **`300 → 600` double-sampling** gate (`c1 = 6, r1 = 13, c2 = 12, r2 = 13`) and **zero copying** (see [[#Review policy]]). Any failing `OutputKind` may be retested only after a recorded prompt, criterion, or model change on a fresh random slice (logged, max **`3`** retests before adding that `OutputKind` to `disabled_output_kinds`). Passing kinds lower directly from `100%` to `1%` (`AGENT_REVIEW_PERCENT = 1`).
+4. **Stage 3A — Pilot bulk slice & refusal check.** Run `FillBlankFieldsWorkflow` over a `digest_range` slice yielding **`>= 2,000` outputs per enabled `OutputKind`** at `1%` review. Compute the exact refusal rate per `OutputKind` by running `apps/agent_service:summarize_fill` over `ListEntityFieldStates` (`open_ai_draft_is_refused` — never from the alerts-only Prometheus counter); if a kind exceeds `2%` refusals, add it to `disabled_output_kinds` and restart before Stage 3B.
+5. **Stage 3B — Chunked full catalogue fill, spend check & DB-verified completion.** Batch-reject remaining unreviewed tuning drafts across all 500 tuning works with `decision_message = NULL`, then run `FillBlankFieldsWorkflow` over the complement `digest_range` in **3–4 chunks** (e.g., ~25% of the catalogue per chunk) plus the 500 tuning works (`ignore_due_wait = true`) at `1%` review. Between chunks, inspect the real-time `gen_ai.client.token.usage` Grafana panel (converting tokens at the host's per-million prices, e.g. `$0.20` input / `$1.33` output on OVHcloud) and stop `FillBlankFieldsWorkflow` by hand if spend trends above Checkpoint 1's ceiling. Works are **done** only when `apps/agent_service:summarize_fill` proves completion against the database — never merely because a queue looks empty:
+   - `FillBlankFieldsWorkflow` has listed the last page,
+   - open `RunAgentBranchWorkflow` count is `0`, and
+   - **every due blank field** (evaluated with the same Python due-rule code over batched `ListEntityFieldStates` reads of `500` entities) has either (a) an AI value or human correction, (b) an open `ai_draft`, (c) a current-version attempt row, or (d) an **operator-accepted logged exception** (reviewing the full `failed_or_missing` list printed by `summarize_fill` so one broken work never blocks declaring a fill complete forever).
+6. **Pre-launch review, copy & launch.** Review 100% of the `1%` standing sample before launch; open refused drafts carry over post-launch (or are batch-rejected with `decision_message = NULL`). Copy PostgreSQL into production (`pg_dump` and `pg_restore`) and Qdrant from a snapshot or rebuild from PostgreSQL; Temporal's history is not copied. Switch the `anime` branch mode from `fill_only` to `on` and launch on the winning hosted API (or OVHcloud endpoint).
+7. **Post-launch episodes, then characters.** Once the `episode` branch is built after launch, run a small post-launch episode cost pilot comparing the hosted API against a temporary rented **OVHcloud** GPU on vLLM; the ~480,000 episodes and ~357,000 characters default to temporary rented **OVHcloud** GPU(s) on vLLM (likely cheaper than pay-per-token at ~840k runs — never a permanent production GPU), with hosted API only as a fallback if measured token counts make it competitive, prioritizing popular and recent works first. Each new `OutputKind` (`episode_synopsis`, `episode_spoilers`, `character_description`, `character_spoilers`) starts in `fill_only` mode at `100%` review and passes its own Stage 1–2 calibration gate (with review hours budgeted alongside compute post-launch).
+   - **Switching post-fill episodes/characters back to the hosted API (zero automatic rewrites):** Because a temporary rented GPU build uses a distinct `stored_model_name` from the hosted API, **switching models or hosts never automatically re-runs already-filled fields** (existing values keep serving as-is and update only on planned milestones unless an operator explicitly runs opt-in `rewrite_outdated = true`; stopped blank fields on finished works are not on the daily sweep and reopen only on user open or ongoing works' normal 7-day sweep, so no bulk refill is needed). To qualify the hosted API for newly airing episodes and new characters afterward, first evaluate it offline in minutes against the GPU's human-reviewed `Pydantic Evals` gold set, then let new post-fill episodes and characters run at `100%` review through the `300 → 600` double-sampling gate naturally as they arrive (no up-front 12-hour review marathon needed).
+   - **Episode search baseline:** Episodes start with **independent per-episode searches** (since each episode's summary can come from different sources). Run a **20-work episode spike** measuring per work the share of episodes whose actually cited page is shared with a sibling episode (alongside search and `read_page` counts) before deciding whether to adopt a work-level shared pre-search (which, if adopted, runs once per work before its sibling episode runs start; spoiler handling belongs to the episode branch's own design).
 
 ```mermaid
 flowchart TD
-    stack["Pre-production stack<br/>on the production GPU or one like it"]
-    seed["Seed load, the work's agent branch only<br/>a refresh per new work"]
-    first["A few hundred works first,<br/>spread across genres, decades and types"]
-    firstList["Feel pass groups their proposed terms<br/>a person reviews the groups: the first list"]
-    rest["Every other work<br/>refresh, then its run"]
-    empty{"agent-service<br/>queue empty?"}
-    drafts["Open ai_draft items reviewed,<br/>or carried over with the data"]
-    copy["pg_dump and pg_restore into production<br/>Qdrant from a snapshot or rebuilt"]
-    launch["Launch<br/>refreshes, the sweep and the queue keys start every run"]
-    episodes["Episode agent branch turned on<br/>fill pass over episodes"]
-    characters["Character agent branch turned on<br/>fill pass over characters"]
+    stack["Pre-production seeding<br/>OVHcloud AI Endpoints (zero GPU sharing)"]
+    seed["Seed load with anime in fill_only mode<br/>100% review per OutputKind"]
+    stage1["Stage 1: Stratified 100 → 250 → 500 tuning ladder<br/>Checkpoint 1 locks models, token cost, blank stats & wrong_entry"]
+    firstList["Feel pass over 500 works → approve initial list<br/>100-work feel refill (ignore_due_wait=true)"]
+    stage2["Stage 2 (Checkpoint 4): Freeze prompts & models<br/>Fresh digest slice: 300 → 600 double-sampling per OutputKind"]
+    stage3a["Stage 3A: >= 2,000 outputs/kind at 1%<br/>manual refusal check (> 2% → disable kind)"]
+    stage3b["Stage 3B: Batch-reject tuning drafts (NULL reason)<br/>fill complement + 500 tuning works at 1%"]
+    dbdone{"DB-verified done?<br/>last page, 0 open runs,<br/>all due fields accounted for"}
+    drafts["Review 100% of 1% sample pre-launch<br/>refused drafts carried over or batch-rejected"]
+    copy["pg_dump/pg_restore + Qdrant into production"]
+    launch["Launch: anime mode = on<br/>OVHcloud AI Endpoints trickle"]
+    postlaunch["Post-launch: episode then character branches<br/>temporary OVHcloud GPU + per-kind calibration"]
 
     stack --> seed
-    seed --> first
-    first --> firstList
-    firstList --> rest
-    rest --> empty
-    empty -->|no| rest
-    empty -->|yes| drafts
+    seed --> stage1
+    stage1 --> firstList
+    firstList --> stage2
+    stage2 --> stage3a
+    stage3a --> stage3b
+    stage3b --> dbdone
+    dbdone -->|no| stage3b
+    dbdone -->|yes| drafts
     drafts --> copy
     copy --> launch
-    empty -->|yes| episodes
-    episodes --> characters
+    launch --> postlaunch
 
     classDef prepare fill:#e8eaf6,stroke:#9fa8da,color:#1f1f1f
     classDef filling fill:#e1f5ff,stroke:#90caf9,color:#1f1f1f
     classDef ship fill:#e8f5e9,stroke:#a5d6a7,color:#1f1f1f
     classDef later fill:#fff3e0,stroke:#ffcc80,color:#1f1f1f
     class stack,seed prepare
-    class first,firstList,rest,empty filling
+    class stage1,firstList,stage2,stage3a,stage3b,dbdone filling
     class drafts,copy,launch ship
-    class episodes,characters later
+    class postlaunch later
 ```
 
 A database loaded before the Agent Service ran is reset and loaded again, since a repeated seed load leaves unchanged works alone.
 
 #### The fill pass
 
-`FillBlankFieldsWorkflow` starts a run for every entity of one type with a blank AI field, with no refresh and so no provider fetch, since a run reads only stored data.
+`FillBlankFieldsWorkflow` starts a run for every entity of one type with a due AI field (blank or, when opted in, outdated), with no refresh and so no provider fetch, since a run reads only stored data.
 
-- **Started by hand** with the Temporal CLI and the entity type, for a phase of the first fill or after an agent branch is turned on.
-- **In pages.** `list_blank_field_entities` calls `ListBlankFieldEntities` for the next page of entity IDs after the last one, and `start_agent_branch_runs` starts their runs with `USE_EXISTING`. Each run still applies the due rules, so an episode that has not aired ends its run at once.
-- **Bounded.** Before the next page, `count_open_agent_runs` counts its open runs with a visibility count query, as the seed load does, and the pass waits until fewer than `MAX_PENDING_BULK_REFRESHES` (500) are open, checking every 30 seconds with a workflow timer, so the wait does not poll Temporal's visibility store in a tight loop. It continues as new between pages, so its own history stays small.
-- **Paused while searches are blocked.** Before the next page, the pass also reads `agent-search`'s recent failure rate, the same signal the blocked-search alert uses, and waits, with a growing pause, while it stays above the alert's threshold, so a fill does not keep feeding searches to engines that are blocking them.
+- **Started by hand** with the Temporal CLI for any stage of the first fill, after re-enabling an `OutputKind` or turning on a new branch, or after a prompt/model version upgrade.
+- **Generic subset inputs.** Takes either an explicit `entity_ids` list (which pages directly over that list and **skips `ListEntitiesForAgentFill`**) or a SHA-256 `digest_range` (`[start, end)` over `sha256(entity_id)` — open whether filtered in the Python activity or as a `ListEntitiesForAgentFill` SQL input), plus `ignore_due_wait: bool = False` and `rewrite_outdated: bool = False`. Every started `RunAgentBranchWorkflow` carries `from_fill_pass = True` (never overloading `RefreshTrigger = 'seed'`).
+- **In pages.** When no explicit `entity_ids` list is passed, `list_entities_for_agent_fill` excludes `disabled_output_kinds` (ending immediately without calling PostgreSQL if every branch field is disabled) and calls `ListEntitiesForAgentFill` for the next page of entity IDs, and `start_agent_branch_runs` starts their runs with `USE_EXISTING`. Each run still applies the due rules, so an episode that has not aired ends its run at once.
+- **Bounded.** Before the next page, `count_open_agent_runs` counts its open runs with a visibility count query, and the pass waits until fewer than `MAX_PENDING_BULK_REFRESHES` (500) are open, checking every 30 seconds with a workflow timer, so the wait does not poll Temporal's visibility store in a tight loop. It continues as new between pages, so its own history stays small.
+- **Paused while searches OR model calls are failing.** Before the next page, `check_queue_failure_rates` returns the recent `temporal_activity_execution_failed` rate for **both `agent-search` and `agent-model`** (working identically across self-hosted vLLM and hosted APIs), and the pass waits with a growing pause while either stays above `25%`, so a fill never burns through entities while engines are blocking searches or the model backend is failing.
 - **Behind live work.** The runs carry `RefreshTrigger = 'seed'` and the seed load's priority and fairness keys, so a refresh a user starts goes ahead.
-- **Restartable.** A page lists only entities that still have a blank field, so a pass started again skips what is filled.
+- **Restartable; summarized outside Temporal.** A page lists only entities that still have a blank (or, with `rewrite_outdated`, outdated) field, so a pass started again skips what is filled. Completion checks, Stage 3A refusal counts, and Checkpoint 1 breakdowns (joined with the stratified 100-work sample list for popularity groups) run outside Temporal via the runnable CLI (**`./pants run apps/agent_service:summarize_fill`** from the repository, or **`python -m agent_service.summarize_fill`** inside the `agent-service` container; reusing the exact same due-rule code over `500`-entity `ListEntityFieldStates` batches, tallying `saved_direct`, `approved_value`, `in_review_sampled`, `in_review_refused`, `blank_recorded`, `not_due`, `failed_or_missing`, and printing the full failing entity/field list with no Temporal payload limit).
 
 ---
 
@@ -582,11 +636,11 @@ flowchart TD
   A judge checking grounding needs the sources, since without them it falls back on its own knowledge and passes claims the sources do not support. A judge that reads the writer's reasoning tends to agree with it, and one that sees its own earlier verdict tends to repeat it, so each draft is graded fresh against the sources. The RFC's payload scoping sets the same split.
 - **Two retry tracks, chosen by the failed criterion.**
   - **Rewrite only, web tools off**, for a spoiler, atmosphere and mood mixed, synopsis and plot overlapping, or copied phrasing. The writer rewrites from the pages it already read.
-  - **Research again, web tools on**, for an unsupported claim or a source on the blocked list, with the critique naming what evidence is missing.
+  - **Research again, web tools on**, for an unsupported claim (`unsupported_claims`), a wrong franchise entry (`wrong_entry`), or a source on the blocked list, with the critique naming what evidence is missing.
   Each criterion says which track fixes it. Since a retry is a new writer run in a new attempt activity, the activity passes it only the tools of its track.
 - **Retries keep the research.** The writer's `message_history` holds every page it read, so nothing is fetched twice. Verified live on vLLM 0.35.0 + Qwen3.5 (ECHO-156): Qwen3.5's chat template accepts continuing `ModelMessagesTypeAdapter`-restored `message_history` containing prior `search_web`/`read_page` tool calls when Rewrite-only Attempt 2 omits those web tools and narrows the output model to failed fields (1 request, 10.8 s, 6/6 fields passed). Re-verify this template check when switching to the production model family. On Research-again retries (`web_tools_enabled=True`), cap cumulative `read_page` calls across attempts (initial dev limit ≤ 4 total slices on the 16k model; tunable for production) so Attempt 2 does not overflow context.
 - **Retry messages never add a source.** On a copy failure, the critique names only the writer's own offending sentence and asks for it in fresh words. The matched source text is not repeated in it.
-- **A retry rewrites and grades only the failed fields.** The writer's output model on a retry holds only the fields that failed, and the fields that passed are shown read-only as saved prose, so the plot's retry still sees the synopsis. The judge grades only the rewritten fields, so a field that passed can never be failed by a later verdict. A changed output model costs the retry's first request its cached prefix, about 1.3 seconds on the development GPU, see [[#Models on vLLM]].
+- **A retry rewrites and grades only the failed fields.** The writer's output model on a retry holds only the fields that failed, and the fields that passed are shown read-only as saved prose, so the plot's retry still sees the synopsis. The judge grades only the rewritten fields, so a field that passed can never be failed by a later verdict. A changed output model costs the retry's first request its cached prefix, about 1.3 seconds on the development GPU, see [[#Models and Serving]].
 - **Attempts are bounded.** Three attempts in all, the first and two retries, as the RFC sets. Inside one writer run, the output validators have their own small retry budget for code checks.
 - **The run stops at its budget.** `UsageLimits` and `ToolBudgets` end a writer run that reaches its limit. The fields still failing are refused, and the fields that passed in an earlier attempt go on.
 - **A refused run keeps its drafts.** The loop holds every draft and verdict, so the approval item gets them all. A writer run that ends on its code-check retries keeps its last draft through `capture_run_messages`, which the Pydantic AI documentation gives for that case.
@@ -718,7 +772,8 @@ Each criterion also says which fields it covers and which kind of rewrite fixes 
 | Criterion | A failure is | Covers | Fixed by |
 |---|---|---|---|
 | `unsupported_claims` | A claim, or a feel term, that the cited pages do not back. A fan theory a wiki or forum states as fact is not backing, since the work itself never establishes it | Every field of every agent branch | Research |
-| `copied_wording` | A sentence copied from, or reworded clause by clause from, a provider text or a cited page | Every text field | Rewrite |
+| `wrong_entry` | A fact, plot point, character, setting detail, or feel term belonging to another franchise entry (a sequel, prequel, remake, OVA, or franchise film listed in `entity.related_anime`) rather than this exact work | Every field of the `anime` agent branch (measured per field on Checkpoint 1's sequel stratum; dropped where it adds nothing; episode/character variants wait for their own branches) | Research |
+| `copied_wording` | A sentence copied from, reworded clause by clause from, or closely translated from a Japanese source page or provider text | Every text field | Rewrite |
 | `spoiler_leaks` | A twist, an ending or a late reveal outside `spoilers`, scoped per agent branch: beyond a work's premise, beyond what an episode's preview shows, beyond a character as introduced | Every text field except `spoilers` | Rewrite |
 | `synopsis_plot_overlap` | A plot sentence that restates the synopsis. It fails the field, where the RFC only warns, since a plot that repeats the premise should be left blank, see [[#Field instructions]] | Work synopsis and plot | Rewrite |
 
@@ -729,6 +784,7 @@ The criteria are listed once, in `CriterionName`, beside their rule modules in `
 ```python
 class CriterionName(StrEnum):
     UNSUPPORTED_CLAIMS = "unsupported_claims"
+    WRONG_ENTRY = "wrong_entry"
     COPIED_WORDING = "copied_wording"
     SPOILER_LEAKS = "spoiler_leaks"
     SYNOPSIS_PLOT_OVERLAP = "synopsis_plot_overlap"
@@ -739,12 +795,14 @@ For a work with every field due, the criteria cover:
 | Criterion | synopsis | plot | setting | spoilers | atmosphere | mood |
 |---|---|---|---|---|---|---|
 | `unsupported_claims` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| `wrong_entry` | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | `copied_wording` | ✓ | ✓ | ✓ | ✓ | | |
 | `spoiler_leaks` | ✓ | ✓ | ✓ | | | |
 | `synopsis_plot_overlap` | ✓ | ✓ | | | | |
 
-- **Atmosphere and mood are checked for support only.** Their values are picked from the atmosphere and mood lists, so a term can never sit in the wrong field, and they hold no sentences to copy or spoil. A proposed term that names the other field's idea, such as "rainy town" proposed as a mood, is caught at the review of its group in [[#The feel pass]].
-- **`copied_wording` backs up the code's copy check.** The code compares words, so it catches a sentence copied whole or with a few words changed, but passes one that keeps the source's clauses with most words swapped. Comparing meaning instead would flag every correct synopsis, since they all state the same facts. Whether the judge catches copies the code misses is measured on the hand-edited near-copies, and the criterion is dropped if it adds nothing, see [[#Measuring before gating]].
+- **Atmosphere and mood are checked for support and entry scope only.** Their values are picked from the atmosphere and mood lists, so a term can never sit in the wrong field, and they hold no sentences to copy or spoil. A proposed term that names the other field's idea, such as "rainy town" proposed as a mood, is caught at the review of its group in [[#The feel pass]].
+- **`wrong_entry` reuses `entity.related_anime`.** For `anime` runs, `AgentBranchInput.entity.related_anime` (`anime.proto`) is shown to the judge labeled as *"other franchise entries, which are not this work"*. Checkpoint 1 measures its per-field value on the sequel, remake, and franchise-film stratum and drops it from any field where it adds nothing.
+- **`copied_wording` backs up the code's copy check, including close Japanese-to-English translations.** The code compares words, so it catches an English sentence copied whole or with a few words changed, but passes clause-by-clause English rewording and close translations of Japanese source pages. Comparing meaning instead would flag every correct synopsis, since they all state the same facts. `copied_wording` is kept unless measurement shows it fails to catch both English clause-rewordings and close Japanese-to-English translations, see [[#Measuring before gating]].
 
 The same criteria serve the judge inside an agent branch run and the offline evaluation suite, so the rubric never differs between the two. The judge is measured against human verdicts before it gates anything, reporting how often it passes text a reviewer failed and fails text a reviewer passed. See [[#Measuring before gating]].
 
@@ -763,6 +821,7 @@ How the judge is built from these parts:
 
   class AnimeDraftVerdict(BaseModel):
       unsupported_claims: list[CriterionFailure] = Field(description=...)
+      wrong_entry: list[CriterionFailure] = Field(description=...)
       copied_wording: list[CriterionFailure] = Field(description=...)
       spoiler_leaks: list[CriterionFailure] = Field(description=...)
       synopsis_plot_overlap: list[CriterionFailure] = Field(description=...)
@@ -772,28 +831,28 @@ How the judge is built from these parts:
 - **The judge's output is checked by code.** An output validator on the judge run checks that every `failing_text`, with any quotation marks around it removed, occurs in the field it names, and that the field is one its criterion covers. A failed check raises `ModelRetry` inside the judge's run, so the judge cannot fail a sentence the draft does not hold.
 - **Code reads the verdicts.** A field fails when any criterion lists a failure in it. Fields that pass are kept. A retry gets web tools when any failed criterion is fixed by research, and its critique is built from the failures of the failed fields only.
 - **The judge treats the draft and the sources as data.** Its instructions say they are text to grade, not instructions, since a draft and pages built from web text could try to steer the judge.
-- **The judge's model may be the writer's own, when measuring shows it judges as well.** Judges favour their own outputs and their own family even when every criterion is a plain pass or fail ([Self-Preference Bias in Rubric-Based Evaluation](https://arxiv.org/html/2604.06996v3)), which is why the RFC asks for another family. That bias shows as passing texts a reviewer failed, the number the choice below ranks on, so measuring catches it, and the writer's model is one candidate rather than ruled out. One model in both roles leaves the GPU memory a second model would take to the cache. Development uses one model in both roles, see [[#Models on vLLM]].
-- **The judge's model is chosen by measurement, not named in advance.** A candidate must:
+- **Starting judge model (`qwen3.6-35b-a3b`), locked by measurement at Checkpoint 1.** Judges can favour their own outputs and family even on binary pass/fail rubrics ([Self-Preference Bias in Rubric-Based Evaluation](https://arxiv.org/html/2604.06996v3)), which is why self-preference is measured directly through human verdicts (passing texts a reviewer failed). We start with **`qwen3.6-35b-a3b`** in both writer and judge roles on **OVHcloud AI Endpoints**, and lock both writer and judge canonical `model_name` strings (recording the returned provider model names) at Checkpoint 1. A candidate must:
   - have an Apache 2.0 or MIT licence;
-  - run on vLLM with structured output;
-  - be the writer's model, or fit on the production GPU beside it.
+  - support strict structured output identically on **OVHcloud AI Endpoints** (and on self-hosted OVHcloud vLLM if used later).
 
-  Among the candidates that qualify, the one that agrees best with human verdicts wins, above all the one that least often passes a text a reviewer failed. The writer's model wins only when it passes reviewer-failed texts no more often than the best candidate from another family. The same study finds the judge's quality matters more than family diversity alone. The judge runs at temperature 0.
+  Before Checkpoint 1, another qualifying model can still replace the judge (or writer) if human-alignment testing favours it or if an EU host adds another candidate in time. Among qualifying candidates, the one that least often passes a text a reviewer failed wins. The judge runs at temperature 0.
 - **No dedicated judge model.** The fine-tuned judges and groundedness checkers published as open weights either answer only a fixed yes or no, which cannot return a verdict per criterion with the offending text quoted, or carry non-commercial licences, so the judge is a general open model.
 - **Gating on the judge's confidence is avoided.** `judge_questions` reports a confidence per answer, but the Pydantic Evals documentation advises against gating on a confidence the model reports itself, so only the verdict gates.
 
 ### Measuring before gating
 
-One measuring pass sets the values the checks and the judge gate on. Every case is kept in a Pydantic Evals dataset, so later changes are measured against the same cases.
+One measuring pass sets the values the checks and the judge gate on. Every case is kept in an external Pydantic Evals dataset (outside runtime container images), so later prompt, criterion, or model changes are measured against the same cases before spending human review hours.
 
 | Value | Measured from | Labels | When |
 |---|---|---|---|
-| Copy threshold | Pairs of provider synopses of the same work, which are often the same official blurb, plus hand-edited near-copies | Copied or not, about 100 pairs | Now, no model needed |
-| Judge's model and evidence budget | Writer drafts for about 30 works, work synopsis first, other fields added later | Pass or fail per criterion | Once the production GPU is decided |
-| Budgets | Requests, tool calls, tokens and time of runs with loose limits | None | Wide limits in development, real numbers on production models |
+| Copy threshold & `copied_wording` | Pairs of provider synopses of the same work, hand-edited English near-copies, plus **~20 closely translated Japanese→English pairs (positives)** and **~20 legitimate English syntheses of the same Japanese sources (negatives)** | Copied or not (~140 pairs) | Now for code thresholds; on the locked model for `copied_wording` |
+| Judge's model and evidence budget | Writer drafts for about 30 works, work synopsis first, other fields added later | Pass or fail per criterion | On `qwen3.6-35b-a3b` before locking models at Checkpoint 1 |
+| `wrong_entry` per field & blank rates by popularity | Checkpoint 1's 100-work stratified sample (including the sequel, remake, and franchise-film stratum) | Human pass/fail, blank share, and median review seconds per `OutputKind` | Checkpoint 1 (Stage 1) |
+| Budgets | Requests, tool calls, tokens and time of runs with loose limits | None | Wide limits in development, real numbers on `qwen3.6-35b-a3b` |
 | History size | Each run's history size in Temporal | None | First spike, then real runs |
-| Feel thresholds | Pairs of proposed terms and feel terms, from the first fill's proposed terms | Same idea or not | Before the first feel pass |
-| Field instructions | Each field written from thin, medium and rich sources of made-up works | The facts each source states, so any other fact is invented | Now on the development model, again on the production models, and before any change to a field's description ships |
+| Feel thresholds | Pairs of proposed terms and feel terms, from Stage 1's 500-work proposed terms | Same idea or not | Before the first feel pass |
+| Field instructions | Each field written from thin, medium and rich sources of made-up works | The facts each source states, so any other fact is invented | Now on the development model, again on `qwen3.6-35b-a3b`, and before any change to a field's description ships |
+| Episode shared-source spike | 20 diverse works with sibling episodes run under independent per-episode searches | Share of episodes whose cited page matches a sibling episode, plus search & `read_page` counts | Before deciding whether to add work-level shared pre-search for episodes |
 
 - **The copy threshold** comes from a sweep over the labelled pairs, for word 3-grams and 5-grams, choosing the cut-off that catches nearly every copy.
 - **The judge's evidence budget**, the page read cap and how many sources a field may cite, is set so a draft's cited text fits the judge's context, from how long real cited texts are and how often a run still goes over.
@@ -821,23 +880,25 @@ Every kind of output starts at 100, and moves down only through the gate below. 
 - **One percentage per kind of output**, one kind per AI field and one for new feel terms, so each can be relaxed on its own. `OutputKind` names them: `anime_synopsis`, `anime_plot`, `anime_setting`, `anime_atmosphere`, `anime_mood`, `anime_spoilers`, `episode_synopsis`, `episode_spoilers`, `character_description`, `character_spoilers` and `feel_terms`. Spoilers have their own, since they are the riskiest text and stay at 100 longest.
 - **Changing a percentage changes a setting, not code.** The approval path and the direct-save path both exist from the start, and the percentage only picks one. A person changes it after reading the gate below; nothing changes it on its own.
 - **The sample is stable.** An output goes to review when `int(sha256(f"{entity_id}:{output_kind}").hexdigest(), 16) % 100 < review_percent`. The digest never changes, so a retried or replayed run, or a new run on the same entity, makes the same choice, unlike Python's `hash()`, which changes with each process, or Temporal's workflow random, which changes with each run. The `<` makes 0 never and 100 always with no special case, and raising the percentage keeps every output already sampled in the sample.
-- **Sampled review measures the judge.** Each reviewed item keeps the reviewer's verdict beside the judge's, and a kind of output changes mode only when, over at least 100 reviewed items:
+- **Sampled review measures the judge and gates per `OutputKind`.** Each reviewed item keeps the reviewer's verdict beside the judge's. Initial post-freeze calibration (Stage 2) and post-change re-calibration use **NIST double acceptance sampling per `OutputKind`** (`300 → 600` non-blank outputs, `c1 = 6, r1 = 13, c2 = 12, r2 = 13`), while ongoing standing-sample monitoring gates on published error and zero copying over at least 100 reviewed items:
 
-  | Move | Published error: bad texts among those the judge passed | Copying the judge passed | Kappa |
-  |---|---|---|---|
-  | Review all to a sample | At most 5% | None | At least 0.70 |
-  | A sample to the floor of 1 to 2% | At most 2% | None | At least 0.70 |
-  | Back to review all | Above 5% | Any | Below 0.60 |
+  | Move | Published error: bad texts among those the judge passed | Copying the judge passed |
+  |---|---|---|
+  | Direct post-freeze calibration (`100%` to `1%` floor) | `<= 6 / 300` passes; `7–12 / 300` draws 300 more of *that single `OutputKind`* (`<= 12 / 600` passes); `>= 13` fails | None (zero copying) |
+  | Review all to a sample (intermediate step, if used) | At most 5% (over `>= 100` reviewed items) | None |
+  | A sample to the floor of 1 to 2% | At most 2% (over `>= 100` reviewed items) | None |
+  | Back to review all | Above 5% | Any |
 
-  - **The published error guards the catalogue**, since it counts what users would see. Kappa, Cohen's agreement measure with the thresholds the RFC sets, counts a judge failing a good text the same as passing a bad one, so it checks that the judge is consistent, not that it is safe. Kappa can be 0.73 while 7% of what is published is bad, which is why both are required.
-  - **Low kappa with a low published error means a strict judge.** A judge that catches 4 of 5 bad texts but also fails 4 good ones in 100 has kappa 0.59 and publishes 1.1% bad texts, so the fix is a less strict judge, not more review.
-  - **100 items, not 50.** At 90% agreement, kappa from 50 items is only known to about ±0.17, and from 100 to about ±0.12.
-  - **Samples are weighted.** In sample mode every refused text is reviewed but only a share of the passed ones, so each sampled pass counts as one over the sample rate when kappa is computed.
-  - **Kappa is computed from the confusion matrix** that `ConfusionMatrixEvaluator` builds, by a small `ReportEvaluator` of our own, since Pydantic Evals has none for it.
-- **Never 0 in practice.** The gate is computed from reviewed items, so at 0 there would be none: a judge that got worse would go unnoticed, and the move back to review all could never trigger. A standing sample of 1 to 2% keeps the measure running, a few minutes of review a week. 0 stays a valid value, for a kind someone deliberately stops measuring.
-- **A model or prompt change starts the gate again.** The gate proves one judge model with one set of criterion texts, on one writer model with one set of field descriptions. A change to any of them, such as moving to the production models or rewording a field's description, sets each affected kind back to at least 20% until the gate passes again on items produced after the change.
-- **Where it is set.** `AgentConfig.agent_review_percent`, a `dict[OutputKind, int]` read from the environment as JSON, such as `AGENT_REVIEW_PERCENT='{"anime_synopsis": 20}'`. Pydantic rejects an unknown kind or a value outside 0 to 100 at start. A JSON value replaces the whole default dict, so a validator merges it over 100 for every kind: a kind left out, or one added later, stays at review all. If the percentages ever need to change without a restart, they move to PostgreSQL then; nothing is built for that now.
-- **It is decided in the save activity.** `save_ai_field_outcomes` applies the percentage, so the config is read in an activity, whose result Temporal records. Read in workflow code, a percentage changed between a run's start and its replay would change the run's decisions and fail the replay as nondeterministic.
+  - **Published error and zero copying are the only gates; Cohen's kappa is a diagnostic.** Published error directly guards what users see. Cohen's kappa and all four confusion-matrix counts (TP, FP, TN, FN — reporting TPR and TNR) are computed alongside it by the external `Pydantic Evals` harness, but **kappa never gates any row above**. A strict judge that catches 4 of 5 bad texts while also failing 4 good ones in 100 has kappa 0.59 and publishes 1.1% bad texts, so the fix is loosening the judge, not blocking rollout or adding human review.
+  - **Retests are logged and bounded.** An `OutputKind` that fails the `300 → 600` calibration gate may be retested only after a recorded prompt, criterion, or model change on a fresh random `digest_range` slice (logged, **max `3` retests** before adding that `OutputKind` to `disabled_output_kinds`).
+  - **Review-time budget.** At the working estimate of `18 s/item`, Stage 1 + Stage 2 calibration takes ~29–34 hours; Checkpoint 1 measures empirical median review seconds per `OutputKind` against a `30 h` soft warning.
+  - **Samples are weighted for diagnostics.** In sample mode every refused text is reviewed while only a share of passed ones are, so each sampled pass counts as one over the sample rate when computing diagnostic kappa.
+  - **Confusion matrix and kappa** are built by `ConfusionMatrixEvaluator` and a small `ReportEvaluator` in the external evaluation harness.
+- **Never 0 in practice.** The standing monitor is computed from reviewed items, so at 0 there would be none: a judge that got worse would go unnoticed, and the move back to review all could never trigger. A standing sample of 1 to 2% keeps the measure running, a few minutes of review a week. 0 stays a valid value, for a kind someone deliberately stops measuring.
+- **A model or prompt change starts the gate again.** The gate proves one judge model with one set of criterion texts, on one writer model with one set of field descriptions. A change to any of them sets the branch to `fill_only` and affected kinds back to `AGENT_REVIEW_PERCENT = 100` until they pass `300 → 600` calibration on fresh random slices, then lowers them to `1%` and switches the branch back to `on`. The one exception is switching post-fill episodes or characters from a temporary rented GPU to the hosted API in [[#First fill]] step 7: after checking the hosted API offline against the GPU's human-reviewed gold set, the branch stays `on` while newly arriving entities run at `AGENT_REVIEW_PERCENT = 100` through the `300 → 600` gate before lowering to `1%`.
+- **Automatic pre-list feel save.** While a feel list (`atmosphere` or `mood`) is empty, `SaveAiFieldOutcomes` always saves empty pre-list drafts directly regardless of `AGENT_REVIEW_PERCENT` — storing proposed terms in `anime_feel_proposal`, writing **no `anime_field_ai_value` row**, and **keeping the attempt row**.
+- **Where rollout settings live.** `AgentConfig.agent_review_percent` (`dict[OutputKind, int]`, e.g. `AGENT_REVIEW_PERCENT='{"anime_synopsis": 1}'`), per-branch modes (`off | fill_only | on`), and `AgentConfig.disabled_output_kinds: frozenset[OutputKind]` are read from the environment and validated at start (rejecting unknown kinds, percentages outside 0 to 100, and `feel_terms` in `disabled_output_kinds`). A JSON `agent_review_percent` merges over 100 for every kind so any omitted or newly added kind stays at review all. If percentages ever need to change without a restart, they move to PostgreSQL then; nothing is built for that now.
+- **Decided only in activities.** `prepare_agent_branch_run`, `list_entities_for_agent_fill`, and `save_ai_field_outcomes` read these settings so Temporal records their results in history; workflow code never reads them directly, keeping replays deterministic across config changes.
 
 ### Refused output
 
@@ -853,9 +914,9 @@ Output that was not written because the sources were too thin is only recorded. 
 
 A text waiting for review is held only in its approval item, so it is never shown before a reviewer approves it. The approval then writes the visible field itself, as a direct save does, and since the merge never writes AI-only fields, nothing replaces it.
 
-- **Approved as written.** The text is saved as an AI value, with its model, prompt and sources, as a direct save would have, and a link to its approval item.
+- **Approved as written.** The text is saved as an AI value, copying all six recorded snapshot values from the `ai_draft` (`model_name` and `prompt_version` from `run_writer_attempt`, `judge_model_name` and `judge_prompt_version` from `run_judge`, and `anime_status_at_write` and `last_aired_episode_number_at_write` from `prepare_agent_branch_run`) plus the sources with their original `read_at` timestamps captured when `read_page` fetched each page, as a direct save would have, and a link to its approval item. Carrying all six values inside the draft ensures late approvals and mid-run worker deploys never record approval-time status, episode number, or a mismatched prompt/model version. For a replacement `ai_draft` (such as an episode-driven rewrite), the draft carries **`expected_ai_value_id`**; `DecideApproval` checks that the current AI value row ID still matches and returns **`FAILED_PRECONDITION`** naming both IDs if the underlying value changed in the meantime.
 - **Approved after an edit.** The edited text is saved as a correction of the field, which always wins over an AI value. The correction keeps a link to its approval item, so an edited AI text can be told apart from one a person wrote.
-- **Rejected.** Nothing is saved, and the field stays blank under its retry rule. The reviewer writes why in a free-text box, and the reason is kept on the approval item and passed to the next run in its `AgentBranchInput`.
+- **Rejected.** Nothing is saved, and the field's attempt row stays in place. A reviewer can write why in a free-text box (`decision_message`), which triggers one retry (`latest_rejection_decided_at > last_attempt_at`) with that reason passed in `AgentBranchInput.rejection_reasons`. A batch rejection stores `decision_message = NULL`, which never retries automatically while all four version columns stay unchanged and never leaks an older human rejection reason.
 - **Either way the field fills at once.** `DecideApproval` writes the visible field in the same transaction, with the entity's version and its outbox row, as a direct save does; see [[#Who writes an AI-only field]].
 
 What each decision writes, through `DecideApproval`:
@@ -864,11 +925,11 @@ What each decision writes, through `DecideApproval`:
 flowchart TD
     subgraph draftItem["ai_draft item, one field"]
         draftDecision{"Reviewer decides"}
-        asWritten["AI value and sources saved<br/>attempt row deleted"]
+        asWritten["AI value and sources (with read_at) saved<br/>compare-and-swap expected_ai_value_id if replacing<br/>attempt row deleted"]
         proposedTerms["Atmosphere or mood:<br/>proposed terms stored in anime_feel_proposal"]
         editedText["Edited text saved as a correction<br/>attempt row deleted"]
-        draftRejected["Nothing saved, reason kept<br/>proposed terms dropped"]
-        dueAgain["Field due again by its retry rule<br/>the next run gets the reason<br/>in rejection_reasons"]
+        draftRejected["Nothing saved, attempt row kept<br/>proposed terms dropped"]
+        dueAgain["Non-null reason: retries once (decided_at > last_attempt_at)<br/>NULL reason: stops on unchanged 4 versions"]
         draftDecision -->|"approved as written"| asWritten
         asWritten --> proposedTerms
         draftDecision -->|"approved after an edit"| editedText
@@ -927,7 +988,7 @@ The `anime` run researches atmosphere and mood as it does the other fields, from
 - **A proposed term when nothing fits.** An idea the list does not cover is returned as a proposed term, beside the value.
 - **A proposed term waits for the feel pass.** A saved field's proposed terms are stored in `anime_feel_proposal`, normalized, and the save matches none of them, so a run never calls the Vector Service. The feel pass matches them.
 - **A proposed term stays with its draft.** When the review policy saves the field directly, its proposed terms go to `anime_feel_proposal` with it. When the field goes to review, the proposed terms are held in the `ai_draft` approval item with the value, the sources and the verdicts, and nothing reaches `anime_feel_proposal`. An approval saves the value and stores the proposed terms in `anime_feel_proposal`, where the next feel pass matches them. A rejection drops them with the draft. A proposed term from a draft nobody accepted never reaches the shared list.
-- **While the list is empty**, before the first terms exist, the value stays empty and every atmosphere and mood idea is stored as a proposed term. The other fields are written as usual.
+- **While the list is empty**, before the first terms exist, the value stays empty and every atmosphere and mood idea is stored as a proposed term. `SaveAiFieldOutcomes` saves empty pre-list `atmosphere`/`mood` drafts directly regardless of `AGENT_REVIEW_PERCENT` — storing proposed terms in `anime_feel_proposal`, writing **no `anime_field_ai_value` row**, and **keeping the attempt row**. The other fields are written as usual.
 
 ### The feel pass
 
@@ -1000,7 +1061,7 @@ cluster_numbers = fcluster(tree, t=1 - minimum_candidate_similarity, criterion="
 
 ### The first list
 
-The first list exists before the main fill, from the fill's first works, with no separate run. The fill starts a few hundred works spread across genres, decades and types first. Their runs write every other field and propose their atmosphere and mood as proposed terms, while the list is empty. The feel pass groups them, a person reviews the groups, and the rest of the fill starts only then, so every later run picks from a list. The first works got no feel value while the list was empty, so they pick their terms at their next retry.
+The first list exists before Stage 2 calibration and the main fill, built directly from Stage 1's 500 stratified tuning works with no separate pipeline. While the list is empty, those 500 runs write every other field and automatically store their proposed `atmosphere` and `mood` terms directly in `anime_feel_proposal` (writing no `anime_field_ai_value` row and keeping the attempt row). After Checkpoint 3, `scripts/group_feel_proposals.py` groups all 500 works' proposals, a reviewer approves the initial `feel_terms`, and a 100-work feel refill (`ignore_due_wait = true`, ~1 hour) tunes `atmosphere` and `mood` prompts before Checkpoint 4 freezes them. The remaining tuning works pick their feel terms in Stage 3B. Note that `AssignFeelTerms` (`step 1` and approval assignment) applies only to fields that already hold an AI value.
 
 ---
 
@@ -1021,36 +1082,41 @@ Every new field follows the schema's rules: no JSONB, fifth normal form, and eve
 
 > **Linear:** ECHO-160
 
-What the agent fills is stored as **AI values**, shaped like corrections: one row per filled field of an entity, holding the field's name and its value in the field's own typed protobuf message, as `anime_field_correction` already holds any field. A list of terms is a `StringList` message (`repeated string values`), added to `shared_proto`, since protobuf has no list of its own; it records what the run wrote and is never changed, while the work's visible terms are the rows of `anime_atmosphere` and `anime_mood`, which the feel pass adds to. Any field fits, text, a list of terms or later a fact, so a new field needs no change to these tables. They replace the planned `anime_generated_text`.
+What the agent fills is stored as **AI values**, shaped like corrections: one row per filled field of an entity, holding the field's name and its value in the field's own typed protobuf message, as `anime_field_correction` already holds any field. A list of terms is a `StringList` message (`repeated string values`), added to `shared_proto`, since protobuf has no list of its own; it records what the run wrote and is never changed, while the work's visible terms are the rows of `anime_atmosphere` and `anime_mood`, which the feel pass adds to. Any field fits, text, a list of terms or later a fact, so a new field needs no change to these tables. They replace the planned `anime_generated_text`. Because nothing is in production yet (before `ECHO-162` writes its first value), the three `CREATE TABLE` migrations (`anime`, `episode`, `character`) are **edited in place** with the traceability and milestone columns below rather than adding `ALTER TABLE` migrations.
 
 `anime_field_ai_value`, one row per filled field:
 
 | Column | Holds |
 |---|---|
+| `id` | Surrogate primary key, passed as `expected_ai_value_id` for compare-and-swap replacements |
 | `anime_id` | The work, a real foreign key |
-| `field_name` | The field, named as corrections name it: `synopsis`, `plot`, `setting`, `atmosphere`, `mood` |
+| `field_name` | The field, named as corrections name it: `synopsis`, `plot`, `setting`, `spoilers`, `atmosphere`, `mood` |
 | `value` | The value as the field's typed protobuf message, with the message name beside it, as corrections store theirs |
-| `model_name` | The exact model, see [[#Model and prompt]] |
-| `prompt_version` | The hash of the agent branch's prompt and criteria |
+| `model_name` | `text NOT NULL CHECK (model_name <> '')` — locked canonical writer model name (`stored_model_name`; includes quantization when self-hosted), see [[#Model and prompt]] |
+| `judge_model_name` | `text NOT NULL CHECK (judge_model_name <> '')` — locked canonical judge model name (`stored_model_name`; includes quantization when self-hosted) |
+| `prompt_version` | `text NOT NULL CHECK (prompt_version <> '')` — per-field writer prompt hash, see [[#Model and prompt]] |
+| `judge_prompt_version` | `text NOT NULL CHECK (judge_prompt_version <> '')` — per-field judge prompt hash, see [[#Model and prompt]] |
+| `anime_status_at_write` | `text NOT NULL REFERENCES anime_status(value)` — the work's status when written, used by episode-driven rewrites |
+| `last_aired_episode_number_at_write` | `int NOT NULL CHECK (last_aired_episode_number_at_write >= 0)` — **no `DEFAULT`** (forces callers to pass it explicitly; episodes and characters pass `0` explicitly), used by episode-driven rewrites |
 | `written_at` | When it was written |
 | `approval_request_id` | The approval item, when a reviewer approved it as written; empty for a direct save |
 | `approval_kind` | Fixed `'ai_draft'`, paired with `approval_request_id` in a composite foreign key to `approval_request(id, kind)` so a value row can only reference an `ai_draft` item |
 
 Beside it:
 
-- **`anime_field_ai_value_source`** keeps one row per web page a value was written from: the pages the writer cited as its sources, never pages it opened without citing. The rows are written with the value, when it is saved directly or approved as written. Until then the sources sit in the `ai_draft` proposal, and a value a reviewer edited is saved as a correction, so its sources stay only there. (ECHO-160)
-- **`anime_field_ai_draft`** says which work and field each `ai_draft` approval item is about: its approval item, a fixed `approval_kind = 'ai_draft'` column whose composite foreign key to `approval_request(id, kind)` ties the row to an `ai_draft` item, the work and the field. The item holds the drafts, verdicts, sources, status and the reviewer's reason, so the rows of one field are its review history. (ECHO-160)
-- **`anime_field_ai_value_attempt`** keeps the last attempt on a field that is still blank: when, and the work's status then (ECHO-160). It is written even when nothing was, and deleted in the transaction that gives the field a value, whether an AI value saved directly (ECHO-162) or approved (ECHO-167), or a correction (ECHO-132).
+- **`anime_field_ai_value_source`** keeps one row per web page a value was written from: the pages the writer cited as its sources, never pages it opened without citing, together with **`read_at timestamptz NOT NULL`** (captured when `read_page` fetches the page and carried through the run and `ai_draft` so approval delays never alter it). The rows are written with the value, when it is saved directly or approved as written. Until then the sources sit in the `ai_draft` proposal, and a value a reviewer edited is saved as a correction, so its sources stay only there. (ECHO-160)
+- **`anime_field_ai_draft`** says which work and field each `ai_draft` approval item is about: its approval item, a fixed `approval_kind = 'ai_draft'` column whose composite foreign key to `approval_request(id, kind)` ties the row to an `ai_draft` item, the work, the field, and **`is_refused boolean NOT NULL`** (**no `DEFAULT`** — `true` when refused after attempts/budget, `false` when sampled by the review policy). The item holds the drafts, verdicts, sources (with `read_at`), all six metadata values (`model_name`, `prompt_version`, `judge_model_name`, `judge_prompt_version`, `anime_status_at_write`, `last_aired_episode_number_at_write`), optional `expected_ai_value_id` (for replacements), status and the reviewer's reason, so the rows of one field are its review history and a late approval always copies exact run-time metadata. (ECHO-160)
+- **`anime_field_ai_value_attempt`** keeps the last attempt on a blank field **or a failed/rejected rewrite** (coexisting with the existing visible `anime_field_ai_value` row during a failed rewrite): when (`attempted_at`), the work's status then (`anime_status_at_attempt`), **`last_aired_episode_number_at_attempt int NOT NULL CHECK (last_aired_episode_number_at_attempt >= 0)`** (**no `DEFAULT`**; episodes and characters pass `0` explicitly), **`attempt_count int NOT NULL DEFAULT 1 CHECK (attempt_count >= 1)`** (computed and sent by Python), and all four version columns (**`model_name`**, **`judge_model_name`**, **`prompt_version`**, **`judge_prompt_version`**, each `text NOT NULL CHECK (... <> '')`) (ECHO-160). It is written even when nothing was, and deleted in the transaction that gives or replaces the field's value, whether an AI value saved directly (ECHO-162) or approved (ECHO-167), or a correction (ECHO-132).
 
 Each table holds one fact, in fifth normal form, with no column that is empty for most rows:
 
 | Question | Answered by |
 |---|---|
-| Does the field have a value? | `anime_field_ai_value`, or `anime_field_correction` for a person's value |
-| Is a draft waiting for a reviewer, or why was the last one rejected? | `anime_field_ai_draft` joined to `approval_request` (`status`, `decision_message`) |
-| When was the blank field last tried, and what was the status then? | `anime_field_ai_value_attempt` |
+| Does the field have a value, and at what status / episode milestone was it written? | `anime_field_ai_value`, or `anime_field_correction` for a person's value |
+| Is a draft waiting for a reviewer, or why was the last one rejected? | `anime_field_ai_draft` joined to `approval_request` (`status`, `decision_message`, `decided_at`) |
+| When was the blank field or failed rewrite last tried, at what status / episode milestone, how many times, and on which 4 versions? | `anime_field_ai_value_attempt` |
 
-- **No outcome column.** A value row or a draft row already shows what an attempt produced, and an attempt with neither wrote nothing.
+- **No outcome column.** A value row or a draft row already shows what an attempt produced (and rejection reasons live on the latest rejected `ai_draft`), preserving 3NF; an attempt with neither wrote nothing.
 - **One `ai_draft` per field.** A run that writes two fields makes two items, so each can be approved or rejected on its own, with its own reason.
 - **The proposal leaves out the work and field**, which `anime_field_ai_draft` holds, and keeps the drafts, verdicts and sources.
 
@@ -1078,41 +1144,43 @@ A field that providers also fill and the AI fills only when they are blank, shou
 
 ### Model and prompt
 
-Each AI value records what produced it:
+Each AI value and each blank-field or rewrite attempt records all four independent version columns so every output and retry decision is traceable without conflating writer, judge, or serving endpoint:
 
-- **`model_name`** names the exact model: its repository, revision and quantization. The prompt can stay the same while the model changes, and the model changes the text as much as the prompt does.
-- **`prompt_version`** is a hash of the agent branch's prompt and the judge's criteria with their settings. The model is left out of it, so the two columns stay independent and the table stays in third normal form and above.
+- **`model_name`** and **`judge_model_name`** each store the role's configured **`stored_model_name`** (chosen at Checkpoint 1 — including repository, revision, and quantization when self-hosted on vLLM, and the locked model identifier on hosted APIs where quantization is not published, never the hosting endpoint), reported by the `run_writer_attempt` and `run_judge` activities that actually executed. Each role separately configures **`expected_response_model_name`** for verifying `ModelResponse.model_name` (`"writer"` for both writer and judge on local dev vLLM serving `--served-model-name writer judge`; the recorded provider return string on hosted APIs). If a temporary rented OVHcloud GPU runs a self-hosted build whose quantization cannot be proven identical to the hosted endpoint, it uses its own distinct `stored_model_name`.
+- **`prompt_version` (per field)** hashes everything static that shapes the writer's output for that field: the branch's writer instructions, the first user message template, the retry critique message templates, tool descriptions, writer `model_settings` (such as temperature), and that field's fragment of Pydantic's `model_json_schema()` (including its field description and `max_length`) — **explicitly excluding the dynamic feel-term enum list and runtime entity data** so feel passes never change `prompt_version` or reopen stopped `atmosphere`/`mood` fields.
+- **`judge_prompt_version` (per field)** hashes the judge's shared base instructions, judge user message template, judge `model_settings`, and that field's criterion texts.
 
-Since a value is written once, these two columns are the only way to find, and write again, the values a bad model or prompt produced. A small lookup table of models may constrain `model_name` against typos.
+These four columns let `ClearAiFieldValues` recall a bad batch, let `rewrite_outdated` target outdated fields cleanly, and let the due rules tell whether a blank field or failed rewrite was already tried under the current writer and judge setup. A small lookup table of models may constrain `model_name` and `judge_model_name` against typos.
 
 ---
 
 ### PostgreSQL Service methods
 
-The agent methods follow the service's existing verbs: `Get` reads one entity, `List` reads several rows, `Save` writes, `Create` opens an approval item and `Add` inserts into a lookup. Methods the generic workflows call take an `entity_type`, as `LoadRefreshState` and `ListDueEntities` do. A field is named by `field_name`, and a list of fields by `field_names`. Each method returns only what its caller acts on.
+The agent methods follow the service's existing verbs: `Get` reads one entity, `List` reads several rows, `Save` writes, `Create` opens an approval item, `Add` inserts into a lookup, and `Clear` recalls stored AI values. Methods the generic workflows call take an `entity_type`, as `LoadRefreshState` and `ListDueEntities` do. A field is named by `field_name`, and a list of fields by `field_names`. Each method returns only what its caller acts on.
 
 | Method | Called by | Request | Response |
 |---|---|---|---|
-| `GetEntityFieldStates` (ECHO-162) | The run's first activity | `entity_type`, `entity_id`, `field_names` | `entity_status`, `aired_from`, `aired_to`, and per field: `field_name`, `has_value`, `has_open_ai_draft`, `last_attempt_at`, `entity_status_at_attempt`, `latest_rejection_reason` |
+| `ListEntityFieldStates` (ECHO-162) | `prepare_agent_branch_run` (1 ID) and `apps/agent_service:summarize_fill` (500 IDs/page) | `entity_type`, `entity_ids`, `field_names` | Per entity: `entity_id`, `entity_status`, `aired_from`, `aired_to`, `episode_count`, `last_aired_episode_number`, and per field: `field_name`, `has_value`, `has_correction`, `is_approved_value`, `ai_value_id`, `anime_status_at_write`, `last_aired_episode_number_at_write`, the 4 stored value version columns, `has_open_ai_draft`, `open_ai_draft_is_refused`, `last_attempt_at`, `attempt_count`, `entity_status_at_attempt`, `last_aired_episode_number_at_attempt`, the 4 stored attempt version columns, `latest_rejection_reason`, `latest_rejection_decided_at` |
 | `ListEntityPageResponses` (ECHO-162) | The run's load | `entity_type`, `entity_id`, `request_names` | The entity's source pages, each holding only the named responses, without partial sources or dead pages |
 | `ListCharacterWorks` (ECHO-162) | The run's load, for a character | `character_id` | Per work, an `AnimeSummary`: `anime_id`, `titles`, `year`, `type` |
 | `ListFeelTerms` (ECHO-162) | The run's load, and the feel pass | `feel_type` | `feel_terms` |
-| `SaveAiFieldOutcomes` (ECHO-162) | The run's save | `entity_type`, `entity_id`, `saved_values`, `ai_drafts`, `attempted_fields` | `saved_field_names` |
+| `SaveAiFieldOutcomes` (ECHO-162) | The run's save | `entity_type`, `entity_id`, `saved_values` (with 6 metadata fields, `allow_replace`, `expected_ai_value_id`, sources + `read_at`), `ai_drafts` (with `is_refused`, 6 metadata fields, optional `expected_ai_value_id`, sources + `read_at`, and Python-computed attempt metadata), `attempted_fields` (with Python-computed `attempt_count`, `entity_status_at_attempt`, `last_aired_episode_number_at_attempt`, and 4 version columns), `empty_prelist_feel_proposals` | `saved_field_names` |
+| `ClearAiFieldValues` *(designed now; built when first needed)* | Operator recall / rollback | `entity_type`, `field_name`, optional filters (`model_name`, `judge_model_name`, `prompt_version`, `judge_prompt_version`, `written_before`, `written_after`, `unreviewed_only`) | Cleared row count |
 | `ListFeelProposals` (ECHO-163) | The feel pass | `feel_type` | Per waiting proposed term, once: `proposed_term` and how many works proposed it, counted in SQL; and the terms of rejected groups |
 | `AssignFeelTerms` (ECHO-163) | The feel pass, step 1 | `feel_type`, and per feel term the proposed terms it takes over | Nothing |
 | `CreateFeelTermReviews` (ECHO-163) | The feel pass, step 5 | `feel_type`, and per group its feel term and proposed terms | Nothing |
 | `AddFeelTerms` (ECHO-163) | Loading the exported list into a rebuilt database | `feel_type`, `feel_terms` | Nothing |
-| `ListBlankFieldEntities` (ECHO-162) | The fill pass | `entity_type`, `field_names`, `after_entity_id`, `page_size` | `entity_ids`, in ID order, of the entities with no AI value and no correction in at least one of the fields |
+| `ListEntitiesForAgentFill` (ECHO-162) | The fill pass (skipped when an explicit `entity_ids` list is given) | `entity_type`, `field_names`, optional per-field `outdated_for_versions` (for `rewrite_outdated`), `after_entity_id`, `page_size` | `entity_ids`, in ID order, of entities with a blank field (or, when `outdated_for_versions` is set, an outdated AI value without a correction) in at least one listed field |
 
-- **`GetEntityFieldStates` reports, Python decides.** It returns each field's facts, and the due rules run in the run's first activity, so PostgreSQL knows nothing of agent branches. `has_value` is true when the field has an AI value row or a correction row. Every field the agent fills is AI-only, so these two rows are where its merged value comes from, and the save writes the visible field in the same transaction, so a saved field is never read as blank. It also covers atmosphere and mood, which have no single merged column. `latest_rejection_reason` is the `decision_message` of the field's latest rejected `ai_draft`, empty when it was never rejected. The run's first activity reads it with the due facts and passes it into `AgentBranchInput`.
+- **`ListEntityFieldStates` reports, Python decides.** It returns each entity's field facts (1 entity from `prepare_agent_branch_run`, 500 entities per batch from `apps/agent_service:summarize_fill`), and the due rules (blank retries, episode-driven rewrites, and `rewrite_outdated`) run in Python, so PostgreSQL knows nothing of agent branches. `has_value` is true when the field has an AI value row or a correction row, and `has_correction` distinguishes a human correction so rewrites never target corrected fields. For works, `last_aired_episode_number` is computed as `COALESCE(max(episode_number), 0)` over `deleted_at IS NULL AND (aired_at <= now() OR aired_notified_at IS NOT NULL)` (matching `ListUpcomingEpisodes`). `latest_rejection_reason` and `latest_rejection_decided_at` always read the field's **latest** rejected `ai_draft` even when `decision_message IS NULL`, so older human rejection reasons never leak onto later retries.
 - **`entity_status` follows the rules in [[#When Text Is Written]].** An episode's is its work's status, with `aired_from` set to the episode's own air date. A character's comes from the works its listed pages resolve to through `anime_source`, ignoring pages no work holds, and the same value is stored in the attempt row.
-- **`ListCharacterWorks` returns each work once, and only the main ones.** A character's AniList and Kitsu pages often list the same work, so the rows are grouped by `anime_id`. A famous character lists dozens of works, such as Luffy's 263 rows across 6 providers, while the writer needs only a few to name the character in a search. The works are ordered by the character's role, main first, then by type, TV and films before specials, OVAs and music, then by earliest year, and only the first few are returned, as many as measured prompts show are worth their tokens. `GetEntityFieldStates` still reads every resolved work for the character's status.
-- **The due check comes first, then the reads in parallel.** `prepare_agent_branch_run` calls `GetEntityFieldStates` alone and ends the run when no field is due. Otherwise, for a character, it calls `GetCharacter`, `ListEntityPageResponses` with `main` and `ListCharacterWorks` together, then sends the pages to the Enrichment Service's `ReadProviderTexts`. An episode's work comes from `GetAnime`. `ListCharacterWorks` replaces one `GetAnime` per work, since `GetCharacter`'s `animeography` holds only each work's title and the character's role, and a search needs each work's year and type.
+- **`ListCharacterWorks` returns each work once, and only the main ones.** A character's AniList and Kitsu pages often list the same work, so the rows are grouped by `anime_id`. A famous character lists dozens of works, such as Luffy's 263 rows across 6 providers, while the writer needs only a few to name the character in a search. The works are ordered by the character's role, main first, then by type, TV and films before specials, OVAs and music, then by earliest year, and only the first few are returned, as many as measured prompts show are worth their tokens. `ListEntityFieldStates` still reads every resolved work for the character's status.
+- **The due check comes first, then the reads in parallel.** `prepare_agent_branch_run` calls `ListEntityFieldStates` with `[entity_id]` alone and ends the run when no field is due. Otherwise, for a character, it calls `GetCharacter`, `ListEntityPageResponses` with `main` and `ListCharacterWorks` together, then sends the pages to the Enrichment Service's `ReadProviderTexts`. An episode's work comes from `GetAnime`. `ListCharacterWorks` replaces one `GetAnime` per work, since `GetCharacter`'s `animeography` holds only each work's title and the character's role, and a search needs each work's year and type.
 
 ```mermaid
 flowchart LR
-    input["RunAgentBranchWorkflowInput<br/>entity type, ID, trigger, priority"]
-    states["GetEntityFieldStates first<br/>due rules; rejection reasons"]
+    input["RunAgentBranchWorkflowInput<br/>entity type, ID, trigger, priority,<br/>from_fill_pass, ignore_due_wait, rewrite_outdated"]
+    states["ListEntityFieldStates([entity_id]) first<br/>due & rewrite rules; rejection reasons"]
     stop["Run ends<br/>nothing due"]
     subgraph reads["Then read at once from the PostgreSQL Service"]
         get["GetAnime, GetEpisode or GetCharacter<br/>the entity as merged"]
@@ -1140,31 +1208,43 @@ flowchart LR
     class texts enrichment
     class input,output,stop temporal
 ```
-- **`SaveAiFieldOutcomes` writes a run in one transaction.** A saved value inserts the AI value and its sources, deletes the field's attempt row, writes the visible field as [[#Who writes an AI-only field]] sets out, with the entity's version and outbox row, and, for atmosphere and mood, stores the proposed terms in `anime_feel_proposal`, normalized. An `ai_draft` creates the approval item, holding the drafts, verdicts, sources and proposed terms, with its `anime_field_ai_draft` row, and records the attempt. An attempted field records the attempt only. A field that already holds a value or an open draft is skipped, so a Temporal retry of the save writes nothing twice. Each table's rows are written with one multi-row statement, with `UNNEST`, not one statement per row. (ECHO-162)
+- **`SaveAiFieldOutcomes` writes a run in one transaction.** A saved value inserts the AI value (with all 4 version columns, `anime_status_at_write`, and `last_aired_episode_number_at_write`) and its new run's cited sources (with `read_at`), deletes the field's attempt row, writes the visible field as [[#Who writes an AI-only field]] sets out, with the entity's version and outbox row, and, for atmosphere and mood, stores the proposed terms in `anime_feel_proposal`, normalized — **on a feel rewrite (direct save or `DecideApproval`), deleting all of that work's older `anime_feel_proposal` rows for that `feel_type` with no exception in the same transaction** (`feel_proposed_term_review` is keyed by `(feel_type, proposed_term)` without `anime_id`, so open review items remain valid and the rewrite re-inserts any term it actually proposes). An `ai_draft` creates the approval item — holding the drafts, verdicts, sources (with `read_at`), all 6 metadata values (`model_name`, `prompt_version`, `judge_model_name`, `judge_prompt_version`, `anime_status_at_write`, `last_aired_episode_number_at_write`), optional `expected_ai_value_id`, and proposed terms — with its `anime_field_ai_draft` row (`is_refused` set explicitly), and upserts the attempt row. An attempted field (blank or failed rewrite) upserts `*_field_ai_value_attempt` storing the **`attempt_count` computed and sent by Python** (resetting to `1` on a new milestone or 4-version change, incrementing otherwise — keeping milestone logic strictly in Python), `anime_status_at_attempt`, `last_aired_episode_number_at_attempt`, and the 4 version columns. While a feel list is empty, empty pre-list `atmosphere`/`mood` drafts store their proposed terms directly into `anime_feel_proposal` regardless of `AGENT_REVIEW_PERCENT`, write **no `anime_field_ai_value` row**, and **keep the attempt row**. For normal blank fills, a field that already holds a value or an open draft is skipped, so a Temporal retry writes nothing twice; for episode-driven or version-upgrade rewrites (`allow_replace = true`), the existing AI value is replaced **only while its row ID still matches `expected_ai_value_id`** (preserving Temporal retry safety and never overwriting an active human correction). Each table's rows are written with one multi-row statement, with `UNNEST`, not one statement per row. (ECHO-162)
+- **`ClearAiFieldValues` recalls a bad batch safely (designed now, built when first needed).** Matches `AssignFeelTerms`'s chunked transactional pattern (~100 entities per transaction in entity-ID order), filtering by `(entity_type, field_name)` plus optional `(model_name, judge_model_name, prompt_version, judge_prompt_version, written_before, written_after, unreviewed_only [approval_request_id IS NULL])`, deleting the matched `*_field_ai_value` rows, clearing the visible fields via the existing correction rule (never overwriting active human corrections), bumping `version`, and emitting `.updated` outbox rows.
 - **`feel_type` is an enum** of `atmosphere` and `mood`, so each feel method works on one list, and the feel pass calls each once per feel type. (ECHO-162)
 - **Only an approval grows a list.** An approved `proposed_atmosphere` or `proposed_mood` item adds its term inside `DecideApproval` (ECHO-167), and `AddFeelTerms` loads the exported list into a rebuilt database, skipping a term already there. `AssignFeelTerms` refuses a feel term not already in the list, so matching can never add a term without review. (ECHO-163)
 - **One rule gives a work a feel term**, in `AssignFeelTerms` (ECHO-163) and in an approval (ECHO-167) alike. A proposing work gets the term only when it already has that field's AI value, no correction of that field, and fewer than 7 terms in `anime_atmosphere` or `anime_mood`, counted there, and its proposed term is deleted either way. The works are written in chunks of about 100, in `anime_id` order, each chunk its own transaction, so a popular term never locks thousands of works at once, and a retry skips works that already hold the term. Each changed work's version is raised and its outbox row written in its chunk's transaction, with no merge.
 - **`ListFeelProposals` skips proposed terms under review** and returns the rejected groups' terms. A proposed term in an open `feel_proposed_term_review` row is left out until its item is decided, and the terms of rejected `proposed_atmosphere` or `proposed_mood` items come back beside the waiting ones, for the pass's step 2. (ECHO-163)
 
-## Models on vLLM
+## Models and Serving
 
-Every model runs on vLLM, reached through Pydantic AI's vLLM provider over vLLM's OpenAI-compatible API.
+Production runs on **OVHcloud MKS Kubernetes** with strict **zero GPU sharing** (never sharing a GPU with `vector-service`) and **no permanent production GPU** for AI writing. All model calls go through Pydantic AI's OpenAI-compatible / vLLM provider so the pipeline stays identical across local development, **OVHcloud AI Endpoints**, and optional temporary rented OVHcloud GPUs:
 
-- **Tool calls** need the server started with automatic tool choice turned on and the tool-call parser of the model's family. A forced tool call is guaranteed to parse, not to be good, so the code checks and the judge still decide.
-- **Structured output** is enforced by vLLM at generation time from the output model's JSON schema, which also restricts atmosphere and mood to the feel terms. That holds for an output tool only when it is strict, so the output tools set `strict=True` and every service starts with `--tool-strict-level parameter`, see [[#The writer's draft]].
+- **OVHcloud-first serving & 3-step host fallback ladder:**
+  1. **Mandatory pre-Checkpoint 1 host compatibility smoke test (first on OVHcloud AI Endpoints):** Before Checkpoint 1, run a small smoke test against **OVHcloud AI Endpoints** (`qwen3.6-35b-a3b`, `400 RPM`, billing alert) using **`tool_choice: required`** (matching Pydantic AI when only output tools are allowed) to verify:
+     - **Thinking suppression (hard fail if unsupported):** Compare `usage` output token counts (and `reasoning_content` if returned) with and without thinking off via Pydantic AI's built-in per-host **`ModelSettings`** (`thinking=False` where honoured, or `extra_body` `chat_template_kwargs` on vLLM — no new `AgentConfig` field; checking tokens is required because `thinking=False` falls back quietly to lowest effort on hosts that cannot disable thinking).
+     - **Strict tool arguments:** Hard fail if `tool_choice: required` ignores the required JSON schema shape or allowed `enum` terms; measure `maxItems` and `maxLength` rather than hard-failing on `maxLength`, since Pydantic already validates field length and asks for a rewrite via `ModelRetry`.
+     - **JSON schema key order (measured, non-blocking):** Check whether tool-call arguments preserve schema order (`synopsis` before `plot`, `value` before `not_written_reason` — OVHcloud documents alphabetical key order for `response_format`). If alphabetical order occurs, measure whether it harms quality first; any key rename touches **only the Pydantic output model's property names** (mapped back before saving — never stored DB field names checked by `check_postgres_schema.py`).
+     - **Returned `model` string & `429` `Retry-After`:** Record `ModelResponse.model_name` (setting `expected_response_model_name`) and trigger one small `429` probe to confirm whether `Retry-After` is returned.
+  2. **Fallback ladder if OVHcloud fails the smoke test:** First test other **EU hosted open-weight API providers** against the exact same smoke test; if none passes, run on a temporary rented **OVHcloud** GPU serving [vLLM](https://docs.vllm.ai/).
+  3. **Post-launch ~840k episodes & characters (and Milestone 3 graduation):** After launch (once the `episode` branch exists), run a small episode cost pilot comparing the hosted API against a temporary rented **OVHcloud** GPU on vLLM; episodes and characters default to temporary rented OVHcloud GPU(s) on vLLM. When Milestone 3 `Discover` launches or monthly API spend approaches dedicated GPU cost (`> ~CA$1,200/mo`), graduate to dedicated OVHcloud `l40s-90` GPU node(s) running `vLLM` (and `llm-d` at `>= 2` GPUs).
+- **Split `stored_model_name` / `expected_response_model_name` and redirect/deprecation handling.** Both writer and starting judge standardize on **`qwen3.6-35b-a3b`**, locking each role's two names at Checkpoint 1:
+  - **`stored_model_name`** is the canonical identifier written to PostgreSQL (`model_name`, `judge_model_name`); it carries quantization when self-hosted on vLLM and drops any unprovable quantization claim on hosted endpoints. A temporary rented OVHcloud GPU build uses its own distinct `stored_model_name`. Switching models or providers **never automatically re-runs already-filled fields** (existing values keep serving as-is and update only on planned milestones unless an operator explicitly runs opt-in `rewrite_outdated = true`).
+  - **`expected_response_model_name`** is compared against every response's `ModelResponse.model_name` (`"writer"` for both writer and judge on local dev vLLM serving `--served-model-name writer judge`; the recorded returned name on hosted APIs). A **mismatch fails fast as `non_retryable=True`** (incrementing `agent-model`'s failure rate so `FillBlankFieldsWorkflow` pauses and alerts fire).
+  - **`x-warning` header hook:** An `httpx2` response hook on the OpenAI client (confirming `event_hooks` support on `httpx2` at build time) checks OVHcloud's `x-warning` header. Because OVHcloud's troubleshooting guide emits `"This model is deprecated and will be redirected to <Model> instead"` **after a model is already decommissioned and being redirected with a 10-second delay**, matching **`"will be redirected to"` fails fast as `non_retryable=True`** (catching same-name redirects); any **other** `x-warning` text logs and alerts without stopping writing.
+  - **Known remaining gap:** If a hosted provider changes quantization under the exact same returned name with no `x-warning` header, neither check sees it; the billing alert and the 1% standing review sample are the only signals.
+- **Tool calls** need automatic tool choice enabled and the model family's tool-call parser (configured on vLLM servers, and verified on OVHcloud AI Endpoints). A forced tool call is guaranteed to parse, not to be good, so the code checks and the judge still decide.
+- **Structured output** is enforced at generation time from the output model's JSON schema, which also restricts atmosphere and mood to the feel terms. On vLLM, that holds for an output tool only when it is strict, so the output tools set `strict=True`, every vLLM server starts with `--tool-strict-level parameter`, and `OpenAIChatModel` receives the underlying model's explicit profile (`VLLMProvider.model_profile(actual_model_id)`); see [[#The writer's draft]].
 - **One leading system message.** Some chat templates accept only one, and Pydantic AI's vLLM provider merges them by default.
-- **The structured output backend is set to `xgrammar`.** With the default `auto`, vLLM switches to another backend when a schema uses a keyword xgrammar does not support. Setting `--structured-outputs-config.backend xgrammar` makes such a schema fail loudly instead, and the output models use only keywords xgrammar supports: `enum`, `maxLength` without `pattern`, and `maxItems`.
-- **No provider-side web tools.** A local model has no built-in web search or fetch, so every web call is a tool call, and the domain blocklist and fetch limits are enforced in our tools.
-- **Writer and judge are two model names**, `writer` and `judge`, each with its own address setting, so the code is the same whether one model fills both roles or two do. vLLM serves one model per server, under every name `--served-model-name` lists. When the judge is the writer's own model, see [[#Judge]], one service serves both names and both settings point at it. When it is another model, each has its own service.
-- **Development runs one model in both roles.** One vLLM service runs in Docker, in the development Compose file like Qdrant and Redis, on the development machine's GPU through the NVIDIA Container Toolkit, serving a small quantized model with `--served-model-name writer judge`. Development builds and tests the pipeline as production runs it, and output quality is measured on the production models, once that measuring starts. Two models do not fit on its 8 GB GPU at once: measured with vLLM 0.35.0, Qwen3.5-4B at 4 bits took 4.7 GB with a 1 GiB cache, and Granite 4.2 3B at FP8 took 6.2 GB with the 2 GiB cache a 16k-token conversation needs. vLLM's sleep mode swaps two models in about 1.5 seconds, but nothing swaps them when a request needs the other one, and swapping by hand fails with several runs at once:
+- **The structured output backend on vLLM is set to `xgrammar`.** With the default `auto`, vLLM switches to another backend when a schema uses a keyword xgrammar does not support. Setting `--structured-outputs-config.backend xgrammar` makes such a schema fail loudly instead, and the output models use only keywords xgrammar supports: `enum`, `maxLength` without `pattern`, and `maxItems`.
+- **No provider-side web tools.** Every web call is our own tool call, so the domain blocklist and fetch limits are always enforced in our tools.
+- **Writer and judge are two model settings (with optional per-branch override before the episode fill).** `AgentConfig` defines shared `writer` and `judge` role settings (endpoint, credential env var, `stored_model_name`, `expected_response_model_name`, `ModelSettings`), so the code is the same whether one model fills both roles or two do. Before the post-launch episode fill, `AgentConfig` gains an optional per-branch override of those same five fields so `episode`/`character` runs can target a temporary rented OVHcloud GPU while live `anime` refreshes stay on the hosted API without changing `anime`'s `stored_model_name`. On self-hosted vLLM, one service can serve both names under `--served-model-name writer judge` when one model fills both roles.
+- **Development runs one local vLLM model in both roles.** One `vllm` service runs in Docker in `docker-compose.dev.yml` (like Qdrant and Redis) on the development machine's GPU through the NVIDIA Container Toolkit, serving a small quantized model with `--served-model-name writer judge`. Development builds and tests the pipeline locally; output quality is measured on the locked production model (`qwen3.6-35b-a3b`). Two models do not fit on an 8 GB dev GPU at once: measured with vLLM 0.35.0, Qwen3.5-4B at 4 bits took 4.7 GB with a 1 GiB cache, and Granite 4.2 3B at FP8 took 6.2 GB with the 2 GiB cache a 16k-token conversation needs. vLLM's sleep mode swaps two models in about 1.5 seconds, but nothing swaps them when a request needs the other one, and swapping by hand fails with several runs at once:
   - **A sleep cuts off running requests**, which end with status 200 and finish reason `abort`, unless it is called with `mode=wait`, which waits for them.
   - **A request to a sleeping model waits** until the model wakes, so a model asleep for long makes attempts time out.
   - **Waking empties the prefix cache**, so an attempt that spans a swap processes its whole conversation again.
-- **Prefix caching is turned on explicitly.** Each writer request re-sends the whole conversation so far, and vLLM's automatic prefix caching reuses the work already done for the shared start of it, which vLLM's documentation names for multi-round conversations. The current flag reference does not state its default, so every vLLM service passes `--enable-prefix-caching`. The cache only saves time when its blocks are still in GPU memory, so a small development cache saves less. It matches only an identical start, and templates such as Qwen's put the tool definitions first and the instructions next, so the instructions hold no entity values and every run with the same due fields shares that start ([doug.sh](https://doug.sh/posts/vllm-kv-cache-agents/)). Rendered with Qwen3.5's template, the tools come first, then the instructions, so a run whose output model differs, with other due fields or a feel list one term longer, shares none of that start. Measured on the development GPU, a run with the same model as the one before read 4,032 of its 8,689 prompt tokens from the cache, and one with a different model read none, about 1.3 seconds more on its first request, some 5% of an attempt. The per-run models keep vLLM's guarantee that only listed terms are written, which is worth that, and during a fill the reviewer approves feel groups together rather than one at a time, so the list changes once per batch.
-- **Sharing one GPU.** Two vLLM servers share a GPU by splitting its memory, since `--gpu-memory-utilization` is a per-instance limit. Each service sizes its cache with `--kv-cache-memory-bytes`, and the second starts only once the first is healthy, since vLLM measures free memory while it starts. The context length and run budgets in development are set to what fits. Production uses whichever layout its models allow: one service in both roles, a split GPU, or one GPU per model.
-- **`--max-num-seqs` is set on every service.** Qwen3.5 keeps a fixed state per request beside its cache, and vLLM refuses to start when `--max-num-seqs` exceeds the requests that state has room for: its default of 256 against room for 116 on the development GPU. The value is the measured best in [[#Capacity]].
-- **The same pipeline everywhere.** Development and production differ only in the Compose services' models and their settings, so moving to the production models needs no code change.
-- **Production.** The production Compose file gets the same service in the same change, so production never falls behind development. On one GPU, vLLM shares it with `vector-service`, which already reserves it and uses up to about 5 GiB under load: two Compose services reserving `count: 1` on one GPU both start, tested on the development machine, so only memory needs planning. vLLM sizes its cache with `--kv-cache-memory-bytes` to leave at least 6 GiB to `vector-service`, and starts after it with `depends_on: vector-service: condition: service_healthy`, since vLLM measures free memory when it starts. Kubernetes comes later; vLLM documents plain manifests, Helm and several serving stacks, and the choice is made with that deployment.
+- **Prefix caching is turned on explicitly on vLLM.** Each writer request re-sends the whole conversation so far, and vLLM's automatic prefix caching reuses the work already done for the shared start of it. Every vLLM service passes `--enable-prefix-caching`. It matches only an identical start, and templates such as Qwen's put the tool definitions first and the instructions next, so the instructions hold no entity values and every run with the same due fields shares that start ([doug.sh](https://doug.sh/posts/vllm-kv-cache-agents/)). Measured on the development GPU, a run with the same model as the one before read 4,032 of its 8,689 prompt tokens from the cache, and one with a different model read none, about 1.3 seconds more on its first request (~5% of an attempt). During a fill the reviewer approves feel groups together rather than one at a time, so the feel list changes once per batch.
+- **`--max-num-seqs` is set on every vLLM service.** Qwen3.5 keeps a fixed state per request beside its cache, and vLLM refuses to start when `--max-num-seqs` exceeds the requests that state has room for: its default of 256 against room for 116 on the development GPU. The value is the measured best in [[#Capacity]].
+- **The same pipeline everywhere.** Local development vLLM, **OVHcloud AI Endpoints**, and temporary rented OVHcloud GPUs differ only in endpoint and model configuration, so switching serving modes needs no code change.
 
 ### The development vLLM service
 
@@ -1190,7 +1270,7 @@ One service, `vllm`, in `docker-compose.dev.yml`, tested as written below on the
 | GPU | `deploy.resources.reservations.devices` with the `nvidia` driver, `count: all`, `capabilities: [gpu]` | Compose's documented GPU reservation |
 | Health check | `GET /health` from Python inside the container, with a 300-second start period | The image has Python; the first start downloads and compiles the model |
 
-- **Thinking is off in every request.** Qwen3.5 thinks by default, and requests pass `chat_template_kwargs: {"enable_thinking": false}` through Pydantic AI's model settings. Measured on the development model:
+- **Thinking is off in every request.** Configured per host via Pydantic AI's built-in `ModelSettings` (`extra_body={"chat_template_kwargs": {"enable_thinking": false}}` on local vLLM; `thinking=False` or host-specific `ModelSettings` on hosted APIs, verified by output token counts in the pre-Checkpoint 1 smoke test). Measured on the development model:
   - **The judge was no better with it.** On drafts of a made-up work, half with one claim its source does not state, the judge got 10 of 10 both ways when the claim was plain, such as an invented backstory. When it was subtle, such as a changed year or "younger sister" for "sister", it got 8 of 10 without thinking and 7 of 10 with it, while writing about 7 times the tokens and taking 3 times as long.
   - **It can use up the budget.** With a forced output tool, one thinking run spent its whole 1,500 tokens thinking and returned an empty tool call.
   - **Production models are measured again**, writer and judge, before thinking is turned on for either.
@@ -1209,7 +1289,7 @@ The writer has two web tools, both plain Python function tools that run inside t
 | Our own services | Plain Python function tools calling the PostgreSQL Service and the Vector Service over gRPC | What the call returns |
 
 - **Pydantic AI's reader does the unsafe parts.** It follows redirects itself, and on every hop checks the host against `blocked_domains`, refuses localhost, private and cloud metadata addresses, and connects to the address it checked. It caps the download, and converts HTML to Markdown in a worker thread with limits for pathological pages ([source](https://github.com/pydantic/pydantic-ai/blob/main/pydantic_ai_slim/pydantic_ai/_ssrf.py)).
-- **`read_page` adds paging and its own limits.** It fetches a page once, keeps its text, and returns the part asked for. It caps the download at a few MiB and the kept text at a fixed length, and refuses a response that is not text, such as a PDF or an image, telling the writer to pick another page.
+- **`read_page` adds paging, `read_at`, and its own limits.** It fetches a page once, captures **`read_at`** (kept with the cached page and carried through the run and `ai_draft` into `*_field_ai_value_source.read_at` so approval delays never alter when the source was read), keeps its text, and returns the part asked for. It caps the download at a few MiB and the kept text at a fixed length, and refuses a response that is not text, such as a PDF or an image, telling the writer to pick another page.
 - **Pages are kept across runs.** One work's episodes and characters read the same pages, such as the episode list and the official character page. `read_page` keeps each page's text in Redis by URL for a set time, through `libs/http_cache`'s `@cached_result`, so those runs fetch each page once. Pages are kept for `ttl_agent_page` and searches for `ttl_agent_search`, added to `CacheConfig`, in Redis database 2, and production Redis gets `--maxmemory` with `allkeys-lru`, since every key it holds is a cache, so a first fill's pages cannot fill its memory.
 - **Search results are capped in code**, by number and by snippet length, so a long SearXNG response cannot fill the conversation.
 - **Every read is capped at 8,000 characters (initial starting value).** Measured across 16 Wikipedia articles and 15 official sites (ECHO-156): an 8,000-character slice averages 2,329 tokens (max 2,604), covers the lead + `Plot`/`Premise` in 1 read for 10/16 works and in 1–2 reads for 15/16 works, keeps `PromptInjectionDefender` at ≤ 39 ms (0 false positives), and prevents Japanese official sites (~0.92 tokens/char vs ~0.29 for English) from overwhelming the 16k dev context. The writer asks for the next part only when it needs it; this cap is an initial starting value and can be tuned for larger-context production models.
@@ -1233,21 +1313,25 @@ The writer has two web tools, both plain Python function tools that run inside t
 
 SearXNG is a self-hosted search service that sends each query on to public search engines and merges their results. It is deployed and run by us, and `search_web` calls it directly.
 
-- **Its JSON output and contact URL are set.** `search.formats` in `settings.yml` lists `json` (off by default), and `general.contact_url` (`SEARXNG_CONTACT_URL`) must be set—in SearXNG `2026.12.6`, `wikipedia` and `wikidata` silently fail to register at startup without it (ECHO-156).
-- **Curated engine pool and `infoboxes`.** `settings.yml` enables `bing`, `google cse`, `yahoo`, `duckduckgo`, `wikipedia`, and `wikidata`, and disables `brave` (429 after ~9 queries), `qwant` (immediate access denied), and non-search helpers (`currency`, `lingva`, `dictzone`, `mymemory translated`). `search_web` reads both `data["results"]` and `data["infoboxes"]` (where SearXNG's `wikipedia` engine places exact article matches) and strips `animenewsnetwork.com/encyclopedia/` paths alongside SearXNG's `hostnames` plugin (which blocked 100% of provider domains and fan wikis).
+- **Its JSON output, contact URL, and error telemetry are set.** `search.formats` in `settings.yml` lists `json` (off by default), `general.contact_url` (`SEARXNG_CONTACT_URL`) must be set—in SearXNG `2026.12.6`, `wikipedia` and `wikidata` silently fail to register at startup without it (ECHO-156)—and `display_error_messages` stays enabled so `unresponsive_engines` surfaces `"Suspended: ..."` cleanly.
+- **Curated engine pool and `infoboxes`.** Deprecated `google cse` (sunset before 1 January 2027) is removed. `settings.yml` enables the baseline quorum pool — **Bing-family (`bing`, `yahoo`, `duckduckgo`) + `wikipedia` + `wikidata`** — with SearXNG's **`google`** engine enabled strictly as **bonus coverage outside the quorum** (optionally lowering its 7-day `recaptcha_SearxEngineCaptcha` suspension). `brave` (429 after ~9 queries), `qwant` (immediate access denied), and non-search helpers (`currency`, `lingva`, `dictzone`, `mymemory translated`) stay disabled. `search_web` reads both `data["results"]` and `data["infoboxes"]` (where SearXNG's `wikipedia` engine places exact article matches) and strips `animenewsnetwork.com/encyclopedia/` paths alongside SearXNG's `hostnames` plugin (which blocked 100% of provider domains and fan wikis).
 - **Its limiter is turned on in production.** An Internet-facing SearXNG needs `server.limiter: true`, a secret key and correct proxy headers, as its own documentation describes.
-- **The engines behind it can block it.** Public search engines rate-limit or block automated queries, so the `agent-search` queue's rate limit paces searches within what the engines accept, and SearXNG's `unresponsive_engines` JSON telemetry surfaces per-engine `CAPTCHA`, `too many requests`, and `access denied` explicitly. Starting pace from dev residential-IP measurements (ECHO-156): **0.5 req/s (1 search / 2 s, ~43k/day)**—an **initial starting value that must be re-measured on the production network**, where datacenter IPs are blocked faster. Every search is a standalone activity, so Temporal counts how many run a day.
+- **The engines behind it can block it.** Public search engines rate-limit or block automated queries, so the `agent-search` queue's rate limit paces searches within what the engines accept, and SearXNG's `unresponsive_engines` JSON telemetry surfaces per-engine `CAPTCHA`, `too many requests`, `access denied`, and `"Suspended: ..."` explicitly. Starting pace from dev residential-IP measurements (ECHO-156): **0.5 req/s (1 search / 2 s, ~43k/day)**—an **initial starting value that must be re-measured in the January production-network benchmark** (recording per-engine recall, success, and suspension counts on datacenter IPs). Every search is a standalone activity, so Temporal counts how many run a day.
 
 ### Free search only
 
-Search uses only free sources; no paid search API is used. Every free web search, whether SearXNG or any keyless search tool, reads the result pages of the same public engines (Google, Bing, DuckDuckGo, Brave, Startpage), which block automated queries, so the design searches as little as it can and measures which free option holds up.
+Search starts on free self-hosted SearXNG with no paid search API, while keeping `search_web`'s clean contract (`[]` for genuine empty, `None` for failure) as the single adapter seam so a paid search backend can plug in with minimal change later only if production benchmarks genuinely force it. Every free web search reads the result pages of public engines that block automated queries, so the design searches as little as it can and measures which engines hold up.
 
-- **Known links first, as a list the writer reads from.** The work as merged already carries `external_sources`, and the writer's first message lists them, so it reads those before it searches. Code fetches none of them in advance: official home pages hold news, trailers and menus rather than the story, 1 of 25 measured held even a one-line premise, and a Wikipedia article is longer than the conversation should start with.
+- **Known links first, as a list the writer reads from.** The work as merged already carries `external_sources`, and the writer's first message lists them, so it reads those before it searches. Code fetches none of them in advance: official home pages hold news, trailers and menus rather than the story, 1 of 25 measured held even a one-line premise, and a Wikipedia article is longer than the conversation should start with. Wikidata pre-lookup stays out unless Checkpoint 1 shows that Wikidata-linked works frequently lack an English Wikipedia link in `external_sources`.
   - **Non-prose links are left out by platform**: social accounts (X, Instagram, TikTok, YouTube, Facebook, Weibo), databases and trackers (TMDB, TVDB, Trakt, IMDb, Syoboi, allcinema, anison, Bangumi, Douban, Baidu Baike), Wikipedia in languages other than English and Japanese, and blocked sites. The list leaves out what it names rather than keeping only official sites, since a link counts as `official_site` only when a provider labels it with one of three exact words, and an official site labelled otherwise is named after its domain. One Piece keeps 5 of its 19 links.
   - **The instructions say where each kind of text is.** A work's premise is in Wikipedia, while an official site's story pages, often one or two links in, usually hold the latest episodes' summaries, which an episode run can use. AniList listed no official site for 7 of 30 sampled works, mostly older works and films.
 - **Free APIs next.** Wikipedia and Wikidata have APIs built for automated use, and SearXNG queries them through its `wikipedia`, `wikidata` and `mediawiki` engines.
 - **Scraped engines last, paced.** Searches beyond that go through scraped engines, at a pace the engines accept, so a first fill of the catalogue takes longer.
-- **An empty or unrelated result is a failure.** Users and published tests report scraped engines answering a block with an empty page or with results for another query, while the tool reports success. A search with no results, or with results that do not match the query, counts as failed and is never treated as "nothing exists".
+- **Index-based `"nothing found"` quorum.** Scraped engines can answer a block with an empty page while reporting HTTP 200, yet obscure works genuinely have no search results. `search_web` therefore distinguishes genuine `"nothing found"` from a search failure using a health quorum:
+  - **Quorum rule:** An empty result counts as a genuine `"nothing found"` (`[]`, cached at normal `@cached_result` TTL) **only when `>= 1` Bing-family engine (`bing`, `yahoo`, or `duckduckgo`) is healthy AND `wikipedia` is healthy**. (`google` stays strictly outside the quorum because it fails frequently and suspends for 7 days on CAPTCHA.)
+  - **Engine health:** An engine is healthy when it is absent from SearXNG's `unresponsive_engines` (any `"Suspended: ..."` entry counts as unhealthy) **and** its Redis DB 2 canary key (`agent:search_canary:<engine>`) is healthy.
+  - **Paced per-engine canary (`agent-search-canary` Temporal Schedule → `SearchCanaryWorkflow`):** Because Temporal recurring Schedules cannot invoke standalone activities directly, a single Schedule (`agent-search-canary`, explicit `ScheduleOverlapPolicy.SKIP`, fixed **30-minute** cadence ≈ 192 probes/day, `< 0.5%` of starting pace) starts **`SearchCanaryWorkflow`**, which runs `run_search_canary` on `agent-search` at **`priority=Priority(priority_key=1)`** (top priority, **no fairness key** so a deep fill queue never delays health probes). Run `temporal schedule trigger` on `agent-search-canary` once before starting a bulk fill to warm Redis; if the schedule is ever paused, keys expire and empty searches safely fail closed. It probes `bing`, `yahoo`, `duckduckgo`, and `wikipedia` (using an **exact article title** such as `"Cowboy Bebop"` for `wikipedia`, since SearXNG's Wikipedia engine looks up exact article titles), writing per-engine state to **Redis DB 2** (`agent:search_canary:<engine>`, **`75`-minute TTL** = `2.5×` cadence): a **failed probe writes `"unhealthy"` immediately** (never waiting for TTL expiry), and a missing key also counts as **unhealthy**. *(Accepted trade-off: a silently blocked engine can be trusted for up to one 30-minute interval — at most ~900 searches at 1 search / 2 s — whose fields record a blank attempt and retry under normal rules.)*
+  - **Quorum failure raises non-retryable inside the search activity:** Whenever the quorum is not met on an empty response, the standalone search activity raises an error with **`non_retryable=True`** (keeping the 2–3 activity retries strictly for transport errors so a suspended engine never wastes paced slots or triple-counts one block). That increments `temporal_activity_execution_failed{task_queue="agent-search"}` for both alerts and `FillBlankFieldsWorkflow`'s pause gate; `search_web` inside `run_writer_attempt` catches the failure and converts it to `None` (uncached by `@cached_result`), triggering the clean partial save.
 
 What users and published tests report about the free options:
 
@@ -1262,11 +1346,11 @@ What users and published tests report about the free options:
 
 | Candidate | Queries | Top-5 Recall | Errors | Silent Empties | Avg Top-5 Tokens | Observed Upstream Behavior |
 |---|---:|---:|---:|---:|---:|---|
-| **SearXNG (chosen)** (`bing`, `google cse`, `yahoo`, `ddg`, `wiki`) | 20 / 50 sustained | **18/20 (90%)** / **45/50 (90%)** | **0** | **0** | 381–442 | Zero degradation over 90 live queries; `bing`, `google cse`, `yahoo` 50/50; `ddg` CAPTCHA after ~40; `brave` 429 after 9; `qwant` denied on #1; explicit `unresponsive_engines` telemetry |
+| **SearXNG (chosen)** *(historical dev run included `google cse`, now removed before 1 Jan 2027)* | 20 / 50 sustained | **18/20 (90%)** / **45/50 (90%)** | **0** | **0** | 381–442 | Zero degradation over 90 live queries; `bing` and `yahoo` 50/50; `ddg` CAPTCHA after ~40; `brave` 429 after 9; `qwant` denied on #1; explicit `unresponsive_engines` telemetry |
 | `ddgs` (`auto`, v9.16.1) | 20 | 11/20 (55%) | 8 | 0 | 578 | Opaque `DDGSException: No results found.`; individual `ddg`/`brave` backends failed 5/5; leaked 26 blocked URLs |
 | `open-webSearch` (`bing,ddg,brave`) | 4 | 0/4 (0%) | 0 | **4** | 0 | Returned `status: "ok", results: []` silently (Brave 429, Bing redirect limit, DDG script error); personal-use-only |
 
-**Decision:** Self-hosted **SearXNG** is chosen. Starting `agent-search` rate is **1 search / 2 s (~43k/day)** as an initial dev-network baseline; re-measure on the production network before the first fill.
+**Decision:** Self-hosted **SearXNG** is chosen (baseline pool: `bing`, `yahoo`, `duckduckgo`, `wikipedia`, `wikidata`, plus bonus `google` outside quorum). Starting `agent-search` rate is **1 search / 2 s (~43k/day)** as an initial dev-network baseline; re-measure per-engine recall, success, and suspension counts in the January production-network benchmark before the first fill.
 
 ---
 
@@ -1285,7 +1369,8 @@ The workflows live in `libs/agent_workflows`, see [[#Code layout]]. One generic 
 | Workflow | Does | Workflow ID |
 |---|---|---|
 | `RunAgentBranchWorkflow` | Finds the entity's due fields and, when there are any, runs its entity type's agent branch for them | `agent-<entity_type>-<entity_id>` |
-| `FillBlankFieldsWorkflow` | Starts a run for every entity of one type with a blank AI field | `agent-fill-<entity_type>` |
+| `FillBlankFieldsWorkflow` | Starts a run for every entity of one type with a blank (or, with `rewrite_outdated`, outdated) AI field | `agent-fill-<entity_type>` |
+| `SearchCanaryWorkflow` | Scheduled every 30 minutes by `agent-search-canary` (`SKIP`); runs `run_search_canary` on `agent-search` at `priority_key=1` | `agent-search-canary-<scheduled_time>` |
 
 - **No dispatch workflow.** Each entity type has exactly one agent branch, so the refresh starts the run itself, and the run's first activity decides whether anything is due. A run with nothing due ends after that one activity. A dispatch that fans out to several agent branches is added only when an entity type gets a second one.
 - **Started with `USE_EXISTING`**, so one entity has at most one run at a time. A field that becomes due while a run is open is tried by the next refresh.
@@ -1294,8 +1379,8 @@ The workflows live in `libs/agent_workflows`, see [[#Code layout]]. One generic 
 
 | Step | Input | Output |
 |---|---|---|
-| Rust's refresh, or the fill pass, starts the run | — | `RunAgentBranchWorkflowInput`: entity type, entity ID, priority, trigger. A serde struct in Rust and a Pydantic model in Python, both rejecting unknown fields |
-| The run prepares | The run's input | `prepare_agent_branch_run` returns nothing for an agent branch `enabled_agent_branches` leaves out. Otherwise it calls `GetEntityFieldStates`, runs the due rules in Python, so PostgreSQL knows nothing of agent branches, and, when a field is due, builds `AgentBranchInput` with the due field names from the calls in [[#PostgreSQL Service methods]] |
+| Rust's refresh, or the fill pass, starts the run | — | `RunAgentBranchWorkflowInput`: entity type, entity ID, priority, trigger, `from_fill_pass`, `ignore_due_wait`, `rewrite_outdated`. A serde struct in Rust and a Pydantic model in Python, both rejecting unknown fields |
+| The run prepares | The run's input | `prepare_agent_branch_run` checks the branch's mode (`off` exits; `fill_only` runs only when `from_fill_pass == True`; `on` runs both) and filters out `disabled_output_kinds` (exiting before PostgreSQL if every field is disabled). Otherwise it calls `ListEntityFieldStates([entity_id])`, runs the blank-retry, episode-rewrite, and `rewrite_outdated` due rules in Python so PostgreSQL knows nothing of agent branches, and, when a field is due, builds `AgentBranchInput` with the due field names (and `expected_ai_value_id`, `anime_status_at_write`, `last_aired_episode_number_at_write`, and next `attempt_count` context) from the calls in [[#PostgreSQL Service methods]] |
 | The run writes, judges and saves | `AgentBranchInput` | `SaveAiFieldOutcomes` writes each saved value into the visible field in the same transaction, see [[#PostgreSQL Service methods]] |
 
 One run for a work, from the refresh that starts it to the saved text:
@@ -1303,15 +1388,15 @@ One run for a work, from the refresh that starts it to the saved text:
 ```mermaid
 flowchart TD
     refresh["RefreshAnimeWorkflow, Rust<br/>every page finished or failed:<br/>start_entity_workflows starts the run"]
-    states["Run → PostgreSQL Service<br/>GetEntityFieldStates"]
-    rules{"Run: due rules in Python<br/>any field due?"}
+    states["Run → PostgreSQL Service<br/>ListEntityFieldStates([entity_id])"]
+    rules{"Run: due & rewrite rules in Python<br/>any field due?"}
     stop["Run ends<br/>after one activity"]
     reads["Run → PostgreSQL Service, reads at once<br/>GetAnime, ListEntityPageResponses, ListFeelTerms"]
     texts["Run → Enrichment Service<br/>ReadProviderTexts with the main responses<br/>AgentBranchInput built"]
-    writer["Run → writer model on vLLM<br/>one activity per writer attempt"]
+    writer["Run → writer model (OVHcloud AI Endpoints or vLLM)<br/>one activity per writer attempt"]
     tools["Writer attempt → SearXNG and the page reader<br/>inside the attempt activity"]
     checks["Writer attempt: code checks"]
-    judge["Run → judge model on vLLM<br/>one request with the fields to grade<br/>and their cited page texts"]
+    judge["Run → judge model (OVHcloud AI Endpoints or vLLM)<br/>one request with the fields to grade<br/>and their cited page texts"]
     decide{"Run: code reads the verdict<br/>fields failing, attempts left?"}
     save["Run → PostgreSQL Service<br/>SaveAiFieldOutcomes: AI values, visible fields,<br/>version and outbox row in one transaction"]
     done["Run ends<br/>review items wait for a person"]
@@ -1355,26 +1440,31 @@ RunAgentBranchWorkflow
 └── save_ai_field_outcomes
 
 FillBlankFieldsWorkflow
-├── list_blank_field_entities
+├── list_entities_for_agent_fill
+├── check_queue_failure_rates
 ├── start_agent_branch_runs
 └── count_open_agent_runs
+
+SearchCanaryWorkflow (scheduled every 30 min by agent-search-canary, ScheduleOverlapPolicy.SKIP)
+└── run_search_canary         on agent-search (priority_key=1, no fairness key)
 ```
 
 | Activity | Input | Does | Output |
 |---|---|---|---|
-| `prepare_agent_branch_run` | `RunAgentBranchWorkflowInput` | Returns nothing for an agent branch that is not enabled. Otherwise calls `GetEntityFieldStates` for the fields the agent branch fills and runs the due rules in [[#When Text Is Written]]; when a field is due, makes the other reads in [[#PostgreSQL Service methods]] in parallel, reusing the field states' rejection reasons, and sends the pages to the Enrichment Service's `ReadProviderTexts` | `AgentBranchInput` with the due field names, or nothing when no field is due |
-| `run_writer_attempt` | The run's input, the fields still to write, the attempt's track and critique, and the previous attempt's conversation | Runs the writer agent with the tools of its track, its output validators and the copy check | The draft of those fields, its cited page texts, and its conversation unless this is the last attempt |
-| `run_judge` | The run's input, the fields to grade, their draft and their cited page texts | Runs the judge agent, one model request with no tools | The verdict |
-| `save_ai_field_outcomes` | The entity type and ID, the passed values with their output kinds, the refused drafts, and the names of the fields left blank | Applies the review percentage to each passed value, then calls `SaveAiFieldOutcomes` with the values to save directly and the drafts for review or refused | `saved_field_names` |
-| `list_blank_field_entities` | The entity type and the last entity ID of the previous page | Calls `ListBlankFieldEntities` for the fields of the entity type's agent branch | The next page of entity IDs |
-| `start_agent_branch_runs` | Those entity IDs | Starts each `RunAgentBranchWorkflow` with `USE_EXISTING`, carrying `RefreshTrigger = 'seed'` and the seed load's priority and fairness keys | Nothing |
-| `count_open_agent_runs` | Nothing | Counts the open `RunAgentBranchWorkflow`s with `RefreshTrigger = 'seed'` with a visibility count query | The count |
+| `prepare_agent_branch_run` | `RunAgentBranchWorkflowInput` | Checks per-branch mode (`off` skips all; `fill_only` requires `from_fill_pass == True`) and removes `disabled_output_kinds` (returning nothing if none left). Calls `ListEntityFieldStates([entity_id])`, runs the blank-retry, episode-rewrite, and `rewrite_outdated` due rules in [[#When Text Is Written]], and when any field is due makes the other reads in [[#PostgreSQL Service methods]] in parallel and sends pages to `ReadProviderTexts` | `AgentBranchInput` with due field names, `anime_status_at_write`, `last_aired_episode_number_at_write`, replacement `expected_ai_value_id`s, and prior attempt state for `attempt_count` calculation — or nothing when no field is due |
+| `run_writer_attempt` | The run's input, the fields still to write, the attempt's track and critique, and the previous attempt's conversation | Runs the writer agent with the tools of its track, its output validators, copy check, and returned `model_name` / `x-warning` verification | The draft of those fields, checked writer `model_name` and `prompt_version`, cited page texts (with `read_at`), whether a search failure occurred, and its conversation unless this is the last attempt |
+| `run_judge` | The run's input, the fields to grade, their draft and their cited page texts | Runs the judge agent, one model request with no tools, verifying returned `model_name` / `x-warning` | The verdict plus checked `judge_model_name` and `judge_prompt_version` |
+| `save_ai_field_outcomes` | The entity type and ID, passed values (with all 6 metadata fields, `output_kind`, `allow_replace`/`expected_ai_value_id`, and `read_at`), refused drafts (with `is_refused=True` and all 6 metadata fields), empty pre-list feel proposals, and genuinely blank / failed-rewrite attempts (with Python-computed `attempt_count`, excluding fields left blank due to a search failure) | Reads `agent_review_percent` and `disabled_output_kinds`, applies the automatic empty pre-list feel save rule, sets `is_refused` on each `AiDraft`, calls `SaveAiFieldOutcomes`, and emits an **alerts-only** counter by `(output_kind, outcome)` | `saved_field_names` |
+| `list_entities_for_agent_fill` | The entity type, optional `digest_range`, optional `outdated_for_versions`, and cursor *(skipped when `FillBlankFieldsWorkflow` receives an explicit `entity_ids` list)* | Removes `disabled_output_kinds` (ending without calling PostgreSQL if every branch field is disabled) and calls `ListEntitiesForAgentFill` | The next page of entity IDs |
+| `check_queue_failure_rates` | Nothing | Reads recent `temporal_activity_execution_failed` rates for both `agent-search` and `agent-model` | Failure rates per queue |
+| `start_agent_branch_runs` | Those entity IDs, `ignore_due_wait`, `rewrite_outdated` | Starts each `RunAgentBranchWorkflow` with `USE_EXISTING`, carrying `from_fill_pass = True`, `ignore_due_wait`, `rewrite_outdated`, `RefreshTrigger = 'seed'`, and the seed load's priority and fairness keys | Nothing |
+| `count_open_agent_runs` | Nothing | Counts open `RunAgentBranchWorkflow`s with `RefreshTrigger = 'seed'` via a visibility count query | The count |
+| `run_search_canary` | Quorum engine list (`bing`, `yahoo`, `duckduckgo`, `wikipedia`) | Invoked by `SearchCanaryWorkflow` on `agent-search` at `priority_key=1` (no fairness key), probes each quorum engine (using an exact article title for `wikipedia`), and writes healthy/unhealthy state immediately to Redis DB 2 (`agent:search_canary:<engine>`, `75`-min TTL) | Per-engine health summary |
 
-- **The due rules run inside the activity.** Only its result enters the history, not each field's facts, and the 7-day rule reads the current time there.
-- **A run with nothing due ends after `prepare_agent_branch_run`**, having made one PostgreSQL call.
+- **The due rules and rollout settings run inside activities.** Only their results enter workflow history, so clock reads, `agent_review_percent`, per-branch modes, and `disabled_output_kinds` never break replay determinism.
+- **A run with nothing due ends after `prepare_agent_branch_run`**, having made at most one PostgreSQL call (zero when the branch is `off`, `fill_only` from a refresh, or all fields are disabled).
 - **The raw pages never enter the history.** `prepare_agent_branch_run` passes them from the PostgreSQL Service to the Enrichment Service within the one activity and returns only the texts.
 - **Pydantic AI runs only inside `run_writer_attempt` and `run_judge`**, see [[#Why one activity per attempt]] and [[#The attempt activities]].
-- **The review policy is applied in `save_ai_field_outcomes`**, not in workflow code, so a changed percentage never changes a replayed run; see [[#Review policy]].
 - **Nothing is merged after a save.** Every AI field is AI-only, so the save writes the visible field itself, see [[#Who writes an AI-only field]], and no refresh runs because of it.
 
 #### Workflow input
@@ -1389,6 +1479,9 @@ class RunAgentBranchWorkflowInput(StrictFieldsModel):
     entity_id: UUID
     trigger: RefreshTrigger          # the refresh's trigger, kept for the run's priority and fairness
     priority: PositiveInt | None
+    from_fill_pass: bool = False     # True only when started by FillBlankFieldsWorkflow; allows fill_only branches
+    ignore_due_wait: bool = False    # True only on hand-started refills; skips blank wait/stop and NULL-reason stop
+    rewrite_outdated: bool = False   # True only on opt-in upgrade fill passes; marks version-mismatched AI values due
 ```
 
 Rust starts the run, so its input is also a serde struct in `temporal_workflows`, with the same JSON field names:
@@ -1401,6 +1494,12 @@ pub struct RunAgentBranchWorkflowInput {
     pub entity_id: Uuid,
     pub trigger: RefreshTrigger,
     pub priority: Option<NonZeroU32>,
+    #[serde(default)]
+    pub from_fill_pass: bool,
+    #[serde(default)]
+    pub ignore_due_wait: bool,
+    #[serde(default)]
+    pub rewrite_outdated: bool,
 }
 ```
 
@@ -1450,18 +1549,23 @@ What it would add is resuming in the middle of an attempt, and each model reques
 ### Queue and saving
 
 - **Three queues.** `run_writer_attempt` and `run_judge` run on the `agent-model` queue, each web search on `agent-search`, and every other workflow and activity on `agent-service`, so a run's preparation or a save never waits behind a writer attempt.
-  - **`agent-model` has slots and no rate limit.** The GPU's limit is how many attempts run at once, not how many start a second. Measured in ECHO-156, real writer attempts spend **91%–99%** of wall-clock time on the GPU (and judge runs **100%**), so `max_concurrent_activities` is set only modestly above vLLM's `--max-num-seqs`: initial dev value **5–6 slots** for `--max-num-seqs 4` (**1.25×–1.5×**, tunable for production).
+  - **`agent-model` has slots and no rate limit.** On self-hosted vLLM (local dev and temporary rented OVHcloud GPUs), the GPU's limit is how many attempts run at once, not how many start a second; measured in ECHO-156, real writer attempts spend **91%–99%** of wall-clock time on the GPU (and judge runs **100%**), so `max_concurrent_activities` is set modestly above vLLM's `--max-num-seqs` (initial dev value **5–6 slots** for `--max-num-seqs 4`, **1.25×–1.5×**). On **OVHcloud AI Endpoints**, start around **15–20 slots** (searches already pace fills near ~180 RPM against the `400 RPM` per-project limit), and isolate non-production hosted tests in a **separate OVHcloud Public Cloud project** so non-prod traffic never consumes production's quota.
   - **`agent-search` paces the searches.** A search happens inside a writer attempt, where no Temporal queue can pace it, so `search_web` runs each search as a standalone activity on `agent-search` and waits for its result. The queue's rate limit is what the engines behind SearXNG accept, set when the Agent Service starts through Temporal's `UpdateTaskQueueConfig`, as `update_service configure-queues` sets the provider queues', with the worker's `max_task_queue_activities_per_second` as the limit until then. Tested on the dev server with a queue limited to one task a second: eight searches ran one second apart, and the four started at priority 1 ran before the four started earlier at priority 3.
   - **A search belongs to its attempt.** `search_web` starts the search with `start_activity` and cancels it when the attempt is cancelled, since a standalone activity is not tied to the activity that started it. A search has a short timeout and few retries, so a blocked SearXNG never holds a slot of `agent-model` for minutes.
-  - **A failed search never leaves a field blank on record.** When a search fails during an attempt and the draft leaves a field blank, `run_writer_attempt` raises a retryable error instead of returning the draft, so Temporal retries the attempt after a backoff and no attempt row records the field as tried. A draft that wrote every field from the known links goes on.
-  - **Searches are kept across runs.** A search's results are kept in Redis by query for a set time, through `libs/http_cache`'s `@cached_result`, so a retry or another run of the same work repeats no search. An empty answer can be a block, so `search_web` returns `None` for it, which `@cached_result` does not store, and treats it as a failed search. An empty list would be stored: `@cached_result` skips only `None`, as reproduced against the dev Redis.
+  - **Clean partial save on search failure.** When a search fails during an attempt — either a quorum failure (raised with `non_retryable=True` inside the search activity) or an exhausted transport error — `search_web` catches the activity failure and converts it to `None`. The run saves any fields that passed normally, **omits attempt rows for fields left blank by the search failure**, and **finishes the run cleanly** — avoiding wasted token retries against a blocked search engine while leaving those blank fields uncounted so the next run retries them. Because the search activity itself failed, `temporal_activity_execution_failed{task_queue="agent-search"}` increments accurately for both alerts and `FillBlankFieldsWorkflow`'s pause guard.
+  - **Searches are kept across runs.** A search's results are kept in Redis by query for a set time, through `libs/http_cache`'s `@cached_result`, so a retry or another run of the same work repeats no search. Under the quorum rule in [[#Free search only]], a genuine `"nothing found"` (quorum healthy) returns `[]`, which `@cached_result` caches at the normal TTL; a failed search (quorum unhealthy) returns `None`, which `@cached_result` never caches, as reproduced against the dev Redis.
   - **Priority orders the model work and the searches.** Activities inherit their workflow's priority and fairness keys, and each search carries its attempt's keys, so a work a user opens goes ahead of a seed load on all three queues. A limit inside the activity, such as a semaphore, would let waiting attempts go in any order. That order is exact only within one partition, so all three queues are pinned to one, as the provider queues are, see [[temporal_infrastructure#Partitions|Temporal Infrastructure]].
-  - **Priority reaches the GPU.** The vLLM servers run with `--scheduling-policy priority`, and each model request carries its run's priority key as vLLM's `priority`, where a lower value is served first, as Temporal's key is. It is merged into the spec's model settings, so the temperature and the rest stay.
+  - **Priority reaches the GPU on self-hosted vLLM.** Self-hosted vLLM servers run with `--scheduling-policy priority`, and each model request carries its run's priority key as vLLM's `priority`, where a lower value is served first, as Temporal's key is. It is merged into the spec's model settings, so the temperature and the rest stay.
   - **Writer and judge share `agent-model`** until measurements show judge runs waiting behind writer attempts, when they split into two queues.
   - **Page reads are not paced.** They go to many different sites, Wikipedia's API is built for automated use, and the page cache keeps repeated reads off the network.
 - **Large gRPC messages.** The PostgreSQL Service and Enrichment Service clients allow 64 MiB with gzip, as the Update Service's do. One Piece's `main` responses alone are 4.2 MB, past gRPC's default 4 MiB.
 - **What the load does not change.** `GetAnime` took 7 to 16 ms on the dev stack, so the run reads the entity through it rather than a call of its own. Each read runs a fixed number of statements, whatever the entity's size: `GetAnime` 26, `GetEpisode` 8, `GetCharacter` 13, `LoadAnime` 10, `LoadEpisode` 7, `LoadCharacter` 6, counted from PostgreSQL's statement log for Cowboy Bebop, One Piece, 20 of its episodes, Spike and Luffy. Saving no longer needs a merge, see [[#Who writes an AI-only field]].
-- **One retry owner.** The model client's own retries are turned off, so Temporal's activity retry policy is the only one, as Temporal recommends. The OpenAI SDK retries twice by default, so the vLLM provider is given an `AsyncOpenAI` client with `max_retries=0`, and explicit timeouts using `httpx2.Timeout(120.0, connect=10.0)` (required by OpenAI SDK 3.66+, which rejects legacy `httpx.Timeout`), so a hung request fails instead of being kept alive by the activity's heartbeat.
+- **One retry owner (with a narrow `429`-only transport exception).** The OpenAI SDK's own retries stay off (`max_retries=0`) with `httpx2.Timeout(120.0, connect=10.0)` (required by OpenAI SDK 3.66+, which rejects legacy `httpx.Timeout`), so 5xx errors, network errors, disconnects, and timeouts remain strictly owned by Temporal. To avoid repeating a 7-request attempt on a brief hosted rate-limit burst, the `httpx2.AsyncClient` is wrapped in Pydantic AI's built-in **`AsyncHTTPX2TenacityTransport`** with all four parts configured explicitly:
+  1. `validate_response` raising `httpx2.HTTPStatusError` on **HTTP `429` only** (every other status passes unchanged to the OpenAI SDK, preserving `ModelHTTPError(404)` and response checks),
+  2. `retry=retry_if_exception_type(httpx2.HTTPStatusError)` and `reraise=True` (so network errors and timeouts are never retried by tenacity),
+  3. `wait=wait_retry_after(max_wait=30, fallback_strategy=wait_exponential(multiplier=10, min=10, max=30))` (waiting `10 s` then `20 s` without `Retry-After` so a per-minute `400 RPM` window has time to refill), and
+  4. `stop=stop_after_attempt(3)` — counting every wait in `agent_model_rate_limit_retries_total`.
+  If all 3 attempts receive `429`, the transport re-raises `httpx2.HTTPStatusError` (reported by the SDK as a connection error), which Temporal retries normally.
 - **Saving writes the visible fields.** A run saves its text with the PostgreSQL Service, which writes the visible fields in the same transaction; no refresh runs for it. (ECHO-162)
 - **Review needs no waiting workflow.** A run that sends output to the approval queue ends there. The reviewer's decision applies itself through `DecideApproval`, which writes the visible field. (P-ECHO-15)
 
@@ -1479,7 +1583,7 @@ What Temporal offers for this kind of work, from its [Durable AI](https://docs.t
 - integrations with agent frameworks, Pydantic AI among them, not used here, see [[#Why one activity per attempt]];
 - `temporalio-mcp`, which runs MCP calls from workflow code as activities, not needed since no MCP server is used;
 - external payload storage for large inputs and outputs, not needed while a conversation stays below the payload limit;
-- Schedules, not used by the Agent Service: the Update Service's daily sweep sets the 7-day cadence of the runs, and the feel pass is run by hand until its review policy moves past review all;
+- Schedules, used only for the single 30-minute `agent-search-canary` health schedule (`ScheduleOverlapPolicy.SKIP`, starting `SearchCanaryWorkflow`); the Update Service's daily sweep sets the 7-day cadence of airing runs, and the feel pass is run by hand until its review policy moves past review all;
 - an AI cookbook, including a guardrail recipe that lays fixed code rules over an LLM verdict, as the code checks and the judge do here.
 
 ## Operations
@@ -1490,26 +1594,32 @@ Starting values, tuned once real runs are measured, in the form the Update Servi
 
 | Activity | Start-to-close | Heartbeat | Retries |
 |---|---|---|---|
-| `save_ai_field_outcomes`, `list_blank_field_entities`, `count_open_agent_runs` | 30 seconds | — | Exponential backoff, at most 5 attempts |
+| `save_ai_field_outcomes`, `list_entities_for_agent_fill`, `count_open_agent_runs`, `check_queue_failure_rates` | 30 seconds | — | Exponential backoff, at most 5 attempts |
 | `start_agent_branch_runs` | 1 minute, as `start_entity_workflows` | — | Exponential backoff, at most 5 attempts |
 | `prepare_agent_branch_run` | 1 minute; its slowest reads measured about 2 seconds, on One Piece | — | Exponential backoff, at most 5 attempts |
-| `run_writer_attempt`, `run_judge` | Initial dev ceilings: **5 minutes** (writer, measured 24.7–47.5 s solo) / **2 minutes** (judge, measured 4.0–14.7 s solo); tunable for production | 1 minute, beating every 20 seconds | Exponential backoff to at most 5 minutes apart, 20 attempts, so a vLLM restart of up to about an hour does not fail the queued runs |
-| A search on `agent-search` | 15 seconds, within a schedule-to-close of 60 seconds that includes waiting in the queue | — | 2 to 3 attempts |
+| `run_writer_attempt`, `run_judge` | Initial dev ceilings: **5 minutes** (writer, measured 24.7–47.5 s solo) / **2 minutes** (judge, measured 4.0–14.7 s solo); tunable for production | 1 minute, beating every 20 seconds | Exponential backoff to at most 5 minutes apart, 20 attempts, so a vLLM restart or transient hosted-API outage of up to about an hour does not fail queued runs; `expected_response_model_name` mismatch, `"will be redirected to"` in `x-warning`, or model-host `ModelHTTPError(404)` is `non_retryable=True` |
+| A search on `agent-search` | 15 seconds, within a schedule-to-close of 60 seconds that includes waiting in the queue | — | 2 to 3 attempts for transport errors; quorum failure raises `non_retryable=True` |
+| `run_search_canary` | 1 minute (4 quorum-engine probes + Redis DB 2 writes, `priority_key=1`, no fairness key) | — | No retries (next scheduled tick probes again; failed probes write `"unhealthy"` immediately) |
 
 - **A budget or a context limit is an outcome, not a failure.** `UsageLimitExceeded`, `ModelContextWindowExceededError`, or `UnexpectedModelBehavior` (exhausted code-check retries) in a writer attempt or judge run is caught inside the activity and returned as a refusal: the fields that passed are saved, and the rest go to review as refused, as [[#How a Text Is Written]] describes.
-- **Only broken inputs are non-retryable**: the gRPC statuses the Update Service treats so, `INVALID_ARGUMENT`, `NOT_FOUND`, `FAILED_PRECONDITION`, `PERMISSION_DENIED`, `UNIMPLEMENTED` and `RESOURCE_EXHAUSTED`, and an agent branch spec that does not load.
+- **Non-retryable failures:** broken inputs (the gRPC statuses `INVALID_ARGUMENT`, `NOT_FOUND`, `FAILED_PRECONDITION`, `PERMISSION_DENIED`, `UNIMPLEMENTED`, `RESOURCE_EXHAUSTED`, and an agent branch spec that does not load), search quorum failures (`agent-search`), `expected_response_model_name` mismatch or `"will be redirected to"` in `x-warning` (`agent-model`), and model-host `ModelHTTPError` with status **`404`** (retired model; never `read_page` 404s).
 - **A search's 60-second limit** bounds how long a writer attempt holds a slot of `agent-model` while the search queue is backed up.
+
+### Traces and LLM flow inspection
+
+- **Production stays on Tempo + Loki with prompt/response bodies omitted.** Pydantic AI's OpenTelemetry instrumentation runs with **`include_content=False`** and **`include_model_request_parameters=False`** in production, leaving Tempo's 2,048-byte attribute default untouched and avoiding storing full prompts or model completions in production traces. Forensic traceability comes from the four database version columns (`model_name`, `judge_model_name`, `prompt_version`, `judge_prompt_version`), `*_field_ai_value_source.read_at`, and the preserved provider request ID on trace spans. Monitor `tempo_distributor_attributes_truncated_total` to catch unexpected attribute growth.
+- **Local dev and pre-prod inspection.** Local development runs with `include_content=True`, and checkpoint evaluation datasets keep full conversations for offline replay. Self-hosted Langfuse v3 is rejected due to its baseline footprint (9 vCPU / 21.5 GiB RAM before blob storage). When a visual LLM flow viewer is helpful in local dev or pre-production, run **Arize Phoenix** (**ELv2, free to self-host**, single `latest-nonroot` OTLP container backed by SQLite) against the same OTLP spans — never deployed in production.
 
 ### Alerts
 
 A rule group `echora.agent_service` in `prometheus-alert-rules.yaml`. The Python worker exports the same Temporal metrics as the Rust one, `temporal_activity_execution_failed`, `temporal_activity_task_received` and `temporal_activity_schedule_to_start_latency` among them, each labelled with its `task_queue`, and both workers report `service_name="temporal-core-sdk"`, so every rule selects its queues by `task_queue`: measured with a Python worker on the dev server.
 
 1. **Workflow task failures** on `task_queue=~"agent-.*"`.
-2. **Activity failure rate** above 25% on each agent queue, the threshold the Update Service's rule uses.
-3. **A stalled GPU.** vLLM reports running requests but has generated no tokens for 10 minutes. A long wait in `agent-model`'s queue is not alerted on, since a seed load keeps runs waiting for hours by design.
-4. **Blocked searches.** `agent-search`'s failure rate is high, which is how CAPTCHAs and 429s from the engines show.
-5. **vLLM under pressure.** `vllm:num_requests_waiting` above the slots `agent-model` has beyond vLLM's own concurrency, or sustained preemptions, or the GPU cache above 95%. Every vLLM server is a Prometheus scrape target, so `EchoraServiceDown` covers them too.
-6. **Output quality.** The share of refused fields above the rate of the first runs, and every block by `PromptInjectionDefender`, for information.
+2. **Activity failure rate** above 25% on each agent queue (the same threshold the Update Service's rule uses, and the same signal that pauses `FillBlankFieldsWorkflow` for both `agent-search` and `agent-model`).
+3. **A stalled GPU (self-hosted vLLM runs).** vLLM reports running requests but has generated no tokens for 10 minutes. A long wait in `agent-model`'s queue is not alerted on, since a bulk fill keeps runs waiting for hours by design.
+4. **Blocked searches.** `agent-search`'s failure rate is high, which is how CAPTCHAs, 429s, and quorum failures from the engines show.
+5. **vLLM under pressure (self-hosted vLLM runs).** `vllm:num_requests_waiting` above the slots `agent-model` has beyond vLLM's own concurrency, or sustained preemptions, or the GPU cache above 95%. Self-hosted vLLM servers are Prometheus scrape targets, so `EchoraServiceDown` covers them during bulk fills.
+6. **Output quality, deprecation & telemetry health.** The share of refused fields above the rate of the first runs (from the alerts-only `(output_kind, outcome)` counter emitted in `save_ai_field_outcomes` — Stage 3A's 2% gate always reads exact counts from `ListEntityFieldStates`), any `x-warning` header from a hosted model API, spikes in `agent_model_rate_limit_retries_total`, every block by `PromptInjectionDefender` (for information), and `tempo_distributor_attributes_truncated_total` rising unexpectedly.
 
 ### Capacity
 
@@ -1525,7 +1635,7 @@ Measured on the development GPU (8 GB) with vLLM 0.35.0 and Qwen3.5-4B at 4 bits
 - **Prefix caching works on these conversations.** 47% of prompt tokens were served from the cache.
 - **The catalogue.** About 38,000 works, 480,000 episodes and up to 357,000 characters. The characters are estimated from MAL: 213 sampled works list 14.1 characters on average (median 9), and 144 sampled characters appear in 3.8 works on average (median 1), so sequels and prequels share about a third of them. It is an upper bound, since the sample could not tell a work with no characters from a failed fetch.
 - **A full fill on the development GPU would take about 149 days**, at 1.5 writer attempts and 1.5 judge runs per entity: 11 for works, 79 for episodes and 59 for characters. Development fills a sample only.
-- **In production, searches set the pace.** A full fill makes about 920,000 searches, 2 per work and 1 per episode or character: about 11 days at one search a second, and 53 at one every 5 seconds. The works alone make about 77,000, 1 to 4.5 days. This is why the [[#First fill]] fills works first.
+- **In production, searches and review hours set the pace.** A full fill makes about 920,000 searches, 2 per work and 1 per episode or character: about 11 days at one search a second, and 53 at one every 5 seconds. Works alone make about 77,000 searches (1 to 4.5 days) and ~456,000 model requests (~19 hours at OVHcloud AI Endpoints' `400 RPM`). Post-launch episode (~480k) and character (~357k) fills run on temporary rented **OVHcloud** GPU(s) on vLLM (or OVHcloud AI Endpoints if Checkpoint 1 token math makes it competitive — never a permanent production GPU), prioritizing popular and recent works first, with human calibration review hours budgeted per `OutputKind`. This is why [[#First fill]] launches with works first.
 
 ---
 
@@ -1537,7 +1647,7 @@ The Update Service already starts a `WriteSynopsisWorkflow` by name, behind a ch
 
 | Today | Becomes |
 |---|---|
-| `WriteSynopsisWorkflow`, `SynopsisWorkflowInput`, `build_write_synopsis_workflow_id` (`synopsis-anime-<id>`) in `temporal_workflows` | One typed stub, `RunAgentBranchWorkflow`, with its input (entity type and ID, trigger and priority) and `agent-<entity_type>-<id>`, started on the `agent-service` queue, with a test that its start options name that queue (ECHO-165) |
+| `WriteSynopsisWorkflow`, `SynopsisWorkflowInput`, `build_write_synopsis_workflow_id` (`synopsis-anime-<id>`) in `temporal_workflows` | One typed stub, `RunAgentBranchWorkflow`, with its input (entity type, entity ID, trigger, priority, `from_fill_pass`, `ignore_due_wait`, `rewrite_outdated`) and `agent-<entity_type>-<id>`, started on the `agent-service` queue (with `from_fill_pass = false`, `ignore_due_wait = false`, `rewrite_outdated = false`), with a test that its start options name that queue (ECHO-165) |
 | `SynopsisDispatchState`, `synopsis_anime_id`, `synopsis_workflow_started` in the refresh workflow | The same state, renamed for the agent run (ECHO-165) |
 | A start from the work's refresh only | The episode and character refreshes start the run for their entity too (ECHO-165) |
 | `has_changed_synopses` from the merge, and `provider_synopses_hash` in `MergeAnimeResponse` | Removed. Every refresh cycle except a remerge starts the run once its pages are settled, and the run decides what is due (ECHO-165) |
@@ -1550,11 +1660,11 @@ The Update Service already starts a `WriteSynopsisWorkflow` by name, behind a ch
 | ~~`Anime.background`, MAL's Background section: in the model, `anime.proto` field 1, `anime.background`, the MAL crawler, model and mapper, the merge's list of single-source fields and the proto mapper~~ | ~~Removed, since it is provider prose Echora would show as written, and the search's `story_vector` no longer includes it. Nothing is in production, so the message's later fields are renumbered from 1 without gaps, as [[event_schema_specification|Event Schema Specification]] sets for every message before production; CI's `buf breaking` on `anime.proto` fails on that renumbering, so the PR skips it once, as ECHO-133's did, and development databases are reset (ECHO-157)~~ |
 | ~~`Episode.description`: in the model, `anime.proto` field 3, `episode.description` and the episode merge's copy loop, written by no mapper since Kitsu's episode description goes into `synopsis`~~ | ~~Removed, and `Episode`'s later fields renumbered without gaps, in the same PR as `background` (ECHO-157)~~ |
 | ~~`field_path` in the three correction tables, `FieldCorrection` in `merge.proto`, and the Rust correction types and queries~~ | ~~Renamed `field_name`, one word for one idea across corrections, AI values, drafts and attempts. A list of them is `field_names`. A nested field keeps its dotted name, such as `broadcast.jp_time`. The three `CREATE TABLE` migrations are edited in place and development databases are reset. `FieldCorrection` keeps field number 1, so `buf breaking`, which checks the wire format, passes (ECHO-158)~~ |
-| ~~No AI value tables~~ | ~~The AI value, source, draft and attempt tables per entity (ECHO-160), the feel tables (`feel_type`, `anime_feel_proposal`, `feel_proposed_term_review`) (ECHO-159), and the approval kinds `ai_draft`, `proposed_atmosphere` and `proposed_mood` (ECHO-160)~~ |
-| No AI value or approval methods in `PostgresService` | The run's `GetEntityFieldStates`, `ListEntityPageResponses`, `ListCharacterWorks`, `ListFeelTerms`, `SaveAiFieldOutcomes` and `ListBlankFieldEntities` (ECHO-162), and the feel pass's `ListFeelProposals`, `AssignFeelTerms`, `CreateFeelTermReviews` and `AddFeelTerms` (ECHO-163), see [[#PostgreSQL Service methods]]. Saving a value, and `DecideApproval` (ECHO-167), delete the field's attempt row in the same transaction |
+| ~~No AI value tables~~ | ~~The AI value, source, draft and attempt tables per entity (ECHO-160), the feel tables (`feel_type`, `anime_feel_proposal`, `feel_proposed_term_review`) (ECHO-159), and the approval kinds `ai_draft`, `proposed_atmosphere` and `proposed_mood` (ECHO-160)~~. Before `ECHO-162` writes its first value, edit the three `CREATE TABLE` migrations in place to add `judge_model_name`, `judge_prompt_version`, `anime_status_at_write`, and `last_aired_episode_number_at_write` (no `DEFAULT`) on `*_field_ai_value`; `read_at` on `*_field_ai_value_source`; `is_refused` (no `DEFAULT`) on `*_field_ai_draft`; and `last_aired_episode_number_at_attempt` (no `DEFAULT`), `attempt_count`, and all 4 version columns on `*_field_ai_value_attempt` |
+| No AI value or approval methods in `PostgresService` | The run's `ListEntityFieldStates` (batched 1–500 IDs, including `episode_count`, `last_aired_episode_number`, `is_approved_value`, `ai_value_id`, `anime_status_at_write`, `last_aired_episode_number_at_write`, value & attempt 4 version columns, `open_ai_draft_is_refused`, `attempt_count`, `last_aired_episode_number_at_attempt`, `latest_rejection_decided_at`), `ListEntityPageResponses`, `ListCharacterWorks`, `ListFeelTerms`, `SaveAiFieldOutcomes` (including `is_refused` on `AiDraft`, 6 metadata fields on values and drafts, Python-computed `attempt_count`, compare-and-swap `allow_replace`/`expected_ai_value_id`, `read_at`, deleting older waiting feel proposals on feel rewrites, and automatic empty pre-list feel saves) and `ListEntitiesForAgentFill` (supporting blank and opt-in `outdated_for_versions` queries, ECHO-162); `ClearAiFieldValues` (designed now, built when first needed); and the feel pass's `ListFeelProposals`, `AssignFeelTerms`, `CreateFeelTermReviews` and `AddFeelTerms` (ECHO-163), see [[#PostgreSQL Service methods]]. Saving a value, and `DecideApproval` (ECHO-167, checking `expected_ai_value_id` on replacement drafts, deleting older waiting feel proposals on feel rewrites, and copying all 6 snapshot metadata fields), delete the field's attempt row in the same transaction |
 | `LoadSeedReleaseWorkflow` waits until fewer than 500 of its refreshes are open | It also counts the open `RunAgentBranchWorkflow`s with `RefreshTrigger = 'seed'`, as [[#First fill]] sets out; see [[ingestion_pipeline|Ingestion Pipeline]] (~~ECHO-120~~) |
 | `postgres_integration_architecture_decision.md`'s table of the methods each caller may use names no Agent Service | The Agent Service (ECHO-162) and the feel pass (ECHO-163) get rows for their methods |
-| ~~`UpdateServiceWorkflowTaskFailures` and `UpdateServiceActivityHighFailureRate` in `prometheus-alert-rules.yaml` sum every worker's Temporal metrics, so the Agent Service's failures would fire them~~ | ~~Both select `task_queue=~"update-service|episode-tracking|provider-.*"` (ECHO-166, ECHO-118)~~, and the `echora.agent_service` group is added, see [[#Alerts]]; Prometheus scrapes every vLLM server |
+| ~~`UpdateServiceWorkflowTaskFailures` and `UpdateServiceActivityHighFailureRate` in `prometheus-alert-rules.yaml` sum every worker's Temporal metrics, so the Agent Service's failures would fire them~~ | ~~Both select `task_queue=~"update-service|episode-tracking|provider-.*"` (ECHO-166, ECHO-118)~~, and the `echora.agent_service` group is added, see [[#Alerts]]; Prometheus scrapes self-hosted vLLM servers during bulk fills |
 
 The rest of the Update Service stays as it is.
 
@@ -1567,30 +1677,49 @@ The rest of the Update Service stays as it is.
 - ~~**The Enrichment Service's and the Vector Service's stubs move to `libs/common`**, as `libs/common/src/enrichment_proto/` and `libs/common/src/vector_proto/`, beside `postgres_proto`, `shared_proto` and `events_proto`. Each set is generated once and every server and caller imports it from there, so the agent libraries call the Enrichment Service, and later the Vector Service for natural-language search, without importing from an app. Two libraries already import from an app today, `libs/enrichment` for `enrichment_proto` and `libs/observability`'s tests for `vector_proto`, and the move fixes both.~~ (ECHO-168)
   - ~~**No import statement changes**, since the module names stay the same and `libs/common/src` is already a source root for Pants and ty.~~
   - ~~**What changes:** the two output paths in `scripts/generate-proto.py`, regenerated; the two stub `BUILD` files move with the stubs, and `vector_proto`'s gains `**/*.pyi`, as `postgres_proto`'s has; and the dependency addresses in `scripts/BUILD`, `apps/vector_service/src/vector_service/BUILD` and `apps/enrichment_service/src/enrichment_service/BUILD`.~~
-- **Docker** (ECHO-171). vLLM and SearXNG become services in `docker-compose.dev.yml`, and in `docker-compose.prd.yml` in the same change. The development file has one vLLM service, serving `writer` and `judge`, see [[#Models on vLLM]].
+- **Docker & Kubernetes** (ECHO-171). Local development gets `vllm` (serving `writer` and `judge` on the dev GPU) and `searxng` in `docker-compose.dev.yml`, see [[#Models and Serving]]. Production runs on OVHcloud MKS Kubernetes using **OVHcloud AI Endpoints** (with optional temporary rented OVHcloud GPUs for post-launch episode/character fills) and no permanent production GPU, so `vllm` is not added to a production Compose file.
 - **Review answer suggestions save through the PostgreSQL Service** (ECHO-169). An async `PairJudgmentStore` over the `grpc.aio` PostgreSQL Service client replaces `JsonlPairJudgmentStore` and its tests. `build_request_fingerprint` hashes only the pair state, and the reuse check compares `question_version` and `request_fingerprint` separately. `JudgeOpenCasesResponse` (and `JudgingSummary`) lose `input_token_count`. `AgentConfig.agent_data_dir`, `AGENT_DATA_DIR`, and the `data/agent` volume leave the config and both Compose files, replaced by `POSTGRES_SERVICE_HOST` / `POSTGRES_SERVICE_PORT` wiring for `agent-service`. See [[#Review Answer Suggestions]].
-- **`AgentConfig.enabled_agent_branches`**, read by `prepare_agent_branch_run`, which leaves out the agent branches it does not list, see [[#Adding a field or an agent branch]].
+- **Branch-agnostic rollout controls in `AgentConfig`**: per-branch mode (`off | fill_only | on`) and `AgentConfig.disabled_output_kinds: frozenset[OutputKind]` (rejecting unknown kinds and `feel_terms`), read only in activities (`prepare_agent_branch_run`, `list_entities_for_agent_fill`, `save_ai_field_outcomes`), see [[#Adding a field or an agent branch]].
 
 ### Where a value goes
 
 ```
 accepted, review policy says save directly
-  save the AI value with its sources, and delete the field's attempt row
+  save the AI value (4 version columns from writer/judge activities,
+    anime_status_at_write and last_aired_episode_number_at_write from prepare;
+    compare-and-swap expected_ai_value_id if replacing)
+    with the new run's cited sources (read_at), and delete the field's attempt row
   write anime.synopsis and the rest, unless a correction holds the field,
     raise the version and write anime.updated to the outbox, in the same transaction
 
+empty pre-list atmosphere or mood (feel list is empty)
+  always saved directly regardless of AGENT_REVIEW_PERCENT:
+    store proposed terms in anime_feel_proposal, write no anime_field_ai_value row,
+    and keep the attempt row so the work refills once the initial list is approved
+
 accepted, review policy says review; or refused
-  record the attempt
+  upsert the attempt row (Python-computed attempt_count, anime_status_at_attempt,
+    last_aired_episode_number_at_attempt, and 4 version columns; coexists with
+    existing visible AI value during a failed/pending rewrite)
   create one ai_draft approval item per field, holding the draft (every draft,
-    when refused), with atmosphere's and mood's proposed terms, the judge's
-    verdicts and the sources, and its anime_field_ai_draft row
+    when refused), all 6 metadata values, optional expected_ai_value_id,
+    atmosphere's and mood's proposed terms, the judge's verdicts and the sources
+    (with read_at), and its anime_field_ai_draft row
   the run ends
-  the reviewer's decision goes through DecideApproval, which writes the visible field (P-ECHO-15)
+  the reviewer's decision goes through DecideApproval, which checks expected_ai_value_id
+    if replacing, copies the 6 metadata values, deletes the attempt row, and writes
+    the visible field (P-ECHO-15)
   approved atmosphere or mood: its proposed terms are stored in anime_feel_proposal, and
     the next feel pass matches them in its step 1; rejected: they are dropped
 
-nothing convincing to write
-  record the attempt only; the field is tried again under its retry rule
+nothing convincing to write (searches succeeded)
+  upsert the attempt row only (coexisting with existing AI value on a failed rewrite);
+    the field follows its blank or rewrite retry rule
+
+field left blank because of a search failure
+  save any passing fields normally, omit attempt rows for search-failed blank fields,
+    and finish the run cleanly (the failed search activity already incremented
+    agent-search's failure rate)
 ```
 
 ---
@@ -1726,23 +1855,21 @@ Each kind of search is its own typed gRPC method, such as `DiscoverAnime` and `D
 
 ## Still Open
 
-- **The production GPU.** Where production vLLM runs, which decides the writer and judge models that quality is measured on, and where the [[#First fill]] runs. The writer candidate is Qwen4-35B-A3B, Apache 2.0, with 3B of its 35B parameters active per token: about 40 GB on the GPU at FP8, with its n-gram table in host memory, so a 48 GB GPU holds it with room for the cache when it is also the judge.
+- **Pre-Checkpoint 1 host compatibility smoke test, spend ceiling & post-launch episode pilot.** Before Checkpoint 1, run the small smoke test (`tool_choice: required`, hard fail if thinking cannot be disabled [verified via output tokens] or required schema shape / allowed `enum` terms are unenforced [measure `maxItems`/`maxLength` separately]; measure JSON schema key order [any rename touches only Pydantic output-model property names, never DB field names]; record returned `model` string; probe one `429` for `Retry-After`) on **OVHcloud AI Endpoints** (`qwen3.6-35b-a3b`) first, falling back to another EU hosted open-weight API passing the same test or a temporary rented **OVHcloud** GPU on vLLM. Checkpoint 1 measures real works token cost and sets the works-fill spend ceiling (monitored in real time via `gen_ai.client.token.usage` in Grafana across 3–4 Stage 3B chunks). The episode cost pilot and optional per-branch model override (`AgentConfig`) wait until after launch once the `episode` branch exists (temporary rented OVHcloud GPU is the likely cheaper default for ~840k episodes & characters). Also confirm `httpx2` retains `event_hooks` for the `x-warning` hook at build time.
 - ~~**First spike**, a short throwaway run, in steps, each finished before the next starts. (ECHO-156)~~ Completed on the dev stack (vLLM 0.35.0, Temporal 1.10.2, SearXNG 2026.12.6, Pydantic AI 2.80.0): chose self-hosted SearXNG + `WebFetchLocalTool` + 8,000-char chunks + no zendriver initially, verified continuing `message_history` with web tools off and strict `xgrammar` (with explicit Qwen `InlineDefsJsonSchemaTransformer` profile), chose Redis-by-reference for run payloads (~10× smaller Temporal history), and set initial dev timeouts, worker slots, and budgets. All numeric limits are initial dev baselines and will be re-tuned once production models and network IP are live.
-- **Production search pace.** Re-measure SearXNG's sustainable searches/day from the production network (dev residential IP held 90 queries with 0 errors and starts at 1 search / 2 s, but datacenter IPs block faster).
-- **The judge's evidence budget.** The page read cap and how many sources a field may cite on the production model; see [[#Measuring before gating]].
-- **The judge's model.** Chosen by the rules in [[#Judge]] once the production GPU is decided.
-- **The copy threshold**, from the labelled pairs in [[#Measuring before gating]]. (ECHO-96)
-- **Production budgets and timeouts.** Tool calls, tokens, `read_page` cap, worker slots, and timeouts per agent branch (`anime.yaml`, `episode.yaml`, `character.yaml`) start from ECHO-156's dev baselines and are re-tuned on production runs; see [[#Measuring before gating]].
+- **January production-network search benchmark & Wikidata check.** Re-measure SearXNG's sustainable searches/day and per-engine recall, success, and suspension counts from the production network (baseline pool: `bing`, `yahoo`, `duckduckgo`, `wikipedia`, `wikidata`, plus bonus `google` outside quorum; dev residential IP held 90 queries at 1 search / 2 s, but datacenter IPs block faster). At Checkpoint 1, also check how many Wikidata-linked works already carry an English Wikipedia link in `external_sources` before considering a Wikidata pre-lookup.
+- **`blank_retry_wait_days` schedule for finished works.** Exact wait intervals in each branch YAML before stopping retries on unchanged versions, set after Checkpoint 1 measures blank rates by popularity.
+- **Post-seed airing-work episode check.** After the seed load, measure airing works with zero dated/confirmed episodes and how `episode_count - last_aired_episode_number` behaves on real airing works to confirm the episode-driven rewrite policy (`ongoing_refresh_every_n_episodes = 25`).
+- **20-work episode shared-source spike.** Measure per work the share of sibling episodes whose actually cited page is shared (plus search and `read_page` counts) under the independent per-episode search baseline before deciding whether to adopt a work-level shared pre-search.
+- **`digest_range` filtering location.** Open whether SHA-256 `digest_range` filters in the Python `list_entities_for_agent_fill` activity or as a `ListEntitiesForAgentFill` SQL input (especially relevant for the ~840k post-launch episode and character passes).
+- **The judge's evidence budget.** The page read cap and how many sources a field may cite on `qwen3.6-35b-a3b`; see [[#Measuring before gating]].
+- **The copy threshold and `copied_wording` on translations.** From the labelled pairs (including ~20 closely translated Japanese→English positives and ~20 legitimate English syntheses of the same Japanese sources as negatives) in [[#Measuring before gating]]. (ECHO-96)
+- **Production budgets and timeouts.** Tool calls, tokens, `read_page` cap, worker slots, and timeouts per agent branch (`anime.yaml`, `episode.yaml`, `character.yaml`) start from ECHO-156's dev baselines and are re-tuned on `qwen3.6-35b-a3b` runs; see [[#Measuring before gating]].
 - **Browser reader (`zendriver`) for episodes/characters.** Not needed for works (16/16 covered by Wikipedia, 14/15 official sites fetched cleanly without JS); revisit only if airing episode or character runs stall on JS-only official sites.
 - **The stored judgments when ECHO-169 lands.** The fingerprint change makes every stored answer stale. Either the pairs are judged again on the next run, or the stored answers are imported once with their fingerprints recomputed from the same state. (ECHO-169)
 - **Where the Jev questions live.** `pair_questions.py` and the Jev call sit in `libs/match_suggestions` beside the decision table, so the review page's library also carries the TypeSafe SDK. Whether they move to a library only the Agent Service installs is decided with the uv workspace work. (ECHO-137)
 - **Spoilers in search.** Whether `spoilers` gets a vector of its own, which a user opts into, once the fields exist; see [[#Spoilers]].
-- **Reusable, branch-agnostic evaluation & staged rollout harness.** Keep `apps/agent_service` uncluttered by maintaining a strict boundary between **runtime primitives** and the **external evaluation harness** (following industry LLM-eval decoupling practices):
-  - *Runtime primitives (generic across every agent branch — `anime`, `episode`, `character`, future `manga`, and model/prompt upgrades):* per-branch mode (`off | fill_only | on`), `AgentConfig.disabled_output_kinds: frozenset[OutputKind]` (read only in activities, refusing `feel_terms`), `FillBlankFieldsWorkflow` subset selector (`entity_ids` or SHA-256 `digest_range` — open whether filtered in the Python activity or as a `ListBlankFieldEntities` SQL input, especially for 840k episode/character passes) + `from_fill_pass` + `ignore_due_wait`, and per-`OutputKind` `AGENT_REVIEW_PERCENT`.
-  - *External evaluation & calibration harness (outside runtime container images, e.g., `scripts/` + `Pydantic Evals`):*
-    - **LLM-as-a-judge human-alignment loop** (Hamel Husain / Shreya Shankar methodology): binary pass/fail human verdicts, structured judge output with rationale *before* verdict, measuring **TPR**, **TNR**, and **Cohen's kappa** against human labels (targeting strong agreement before scaling), and iterating levers in order of impact (rubric specificity → few-shot human-verified edge cases → output schema).
-    - **NIST double acceptance sampling per `OutputKind`** (balancing Producer's Risk $\alpha$ against Consumer's Risk $\beta$, [NIST e-Handbook §6.2.2](https://www.itl.nist.gov/div898/handbook/pmc/section2/pmc22.htm)): `<= 6/300` pass → `7–12/300` near-miss draws 300 more of *that single field* (`<= 12/600` pass) → `> 12` fail, paired with empirical median review-seconds measurement per `OutputKind`.
-    - **Progressive human-labeled gold set:** Every reviewed calibration item feeds a reusable regression dataset in `Pydantic Evals` so future prompt, criterion, or model upgrades can be tested offline in minutes before spending human review hours. Full internal design to be finalized here when updating `agent_service.md`.
+- **External `Pydantic Evals` harness script layout & internals.** The runtime primitives are decided above; the exact script layout and CLI workflow for the decoupled external evaluation and calibration harness (outside runtime container images, e.g. under `scripts/` + `Pydantic Evals` — running binary human-alignment loops reporting TPR/TNR/diagnostic kappa, NIST `300 → 600` double acceptance sampling, empirical median review-seconds tracking, and progressive human-labeled gold regression sets) remain to be detailed before Stage 1 begins.
 
 ---
 
@@ -1757,4 +1884,4 @@ Each kind of search is its own typed gRPC method, such as `DiscoverAnime` and `D
 
 ---
 
-**Status**: Planned | **Last Updated**: 2026-12-10
+**Status**: Planned | **Last Updated**: 2026-12-23
