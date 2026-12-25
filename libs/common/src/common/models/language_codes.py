@@ -7,7 +7,9 @@ one convention holds from the mappers to the database.
 
 import logging
 from functools import cache
+from importlib.resources import as_file, files
 from typing import Annotated
+from xml.etree import ElementTree
 
 import langcodes
 from langcodes.registry_parser import parse_registry
@@ -21,16 +23,35 @@ UNDETERMINED_LANGUAGE = "und"
 
 @cache
 def _read_country_codes() -> frozenset[str]:
-    """Read the assigned two-letter country codes from the IANA subtag registry.
+    """Read the two-letter codes ISO 3166-1 assigns to countries.
 
-    The registry ships with ``langcodes``. A region counts as a country when its
-    subtag is two letters and the registry neither deprecates it nor reserves it
-    for private use, so codes such as ``AA``, ``ZZ``, ``XX`` (inside a private-use
-    range) and the former ``YU`` are not countries.
+    A code counts as a country when it meets every rule below.
+
+    - The IANA subtag registry that ships with ``langcodes`` lists it as a
+      two-letter region it neither deprecates (the former ``YU``) nor reserves
+      for private use (``AA``, ``ZZ`` and the ``XA`` to ``XZ`` range).
+    - Unicode's CLDR, which ships with ``langcodes[data]``, gives it an ISO 3166
+      numeric code. The codes ISO only reserves, such as ``AC`` (Ascension
+      Island), ``IC`` (Canary Islands) and ``UN`` (United Nations), have none.
+    - CLDR does not mark it as a grouping of countries, as it does ``EU``.
 
     Returns:
         The upper-case country codes.
     """
+    supplemental_data = files("language_data") / "data" / "supplementalData.xml"
+    with as_file(supplemental_data) as supplemental_path:
+        # Trusted data shipped with an installed package, not outside input
+        cldr_tree = ElementTree.parse(supplemental_path)  # noqa: S314
+    numeric_codes = {
+        territory.get("type")
+        for territory in cldr_tree.iter("territoryCodes")
+        if territory.get("numeric")
+    }
+    grouping_codes = {
+        territory_group.get("type")
+        for territory_group in cldr_tree.iter("group")
+        if territory_group.get("grouping") == "true"
+    }
     return frozenset(
         record["Subtag"]
         for record in parse_registry()
@@ -39,6 +60,8 @@ def _read_country_codes() -> frozenset[str]:
         and record["Subtag"].isalpha()
         and "Deprecated" not in record
         and record["Description"] != ["Private use"]
+        and record["Subtag"] in numeric_codes
+        and record["Subtag"] not in grouping_codes
     )
 
 
@@ -117,8 +140,9 @@ def standardize_country_code(value: object) -> object:
     - An assigned two-letter code is upper-cased: ``jp`` becomes ``JP``.
     - A code Unicode's CLDR aliases to another becomes that code: ``UK``
       becomes ``GB`` and the former ``BU`` becomes ``MM``.
-    - Any other text, including private-use codes such as ``ZZ``, becomes None
-      and logs a warning, since an unknown country is no country at all.
+    - Any other text becomes None and logs a warning, since an unknown country
+      is no country at all. That includes private-use codes such as ``ZZ`` and
+      codes that name no country, such as ``EU`` and ``UN``.
 
     A value that is not a string is returned unchanged, so the field's own type
     check reports it.

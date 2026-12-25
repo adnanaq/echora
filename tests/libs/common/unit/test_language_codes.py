@@ -71,7 +71,16 @@ def test_standardize_language_code_non_string_returns_value_unchanged() -> None:
 
 @pytest.mark.parametrize(
     ("provider_value", "country_code"),
-    [("JP", "JP"), ("jp", "JP"), (" kr ", "KR"), ("UK", "GB"), ("bu", "MM")],
+    [
+        ("JP", "JP"),
+        ("jp", "JP"),
+        (" kr ", "KR"),
+        ("UK", "GB"),
+        ("bu", "MM"),
+        ("aq", "AQ"),
+        ("SS", "SS"),
+        ("BQ", "BQ"),
+    ],
 )
 def test_standardize_country_code_iso_code_returns_upper_case_code(
     provider_value: str, country_code: str
@@ -80,7 +89,8 @@ def test_standardize_country_code_iso_code_returns_upper_case_code(
 
 
 @pytest.mark.parametrize(
-    "provider_value", ["XX", "ZZ", "AA", "JPN", "419", "Japan", "J1"]
+    "provider_value",
+    ["XX", "ZZ", "AA", "JPN", "419", "Japan", "J1", "EU", "EZ", "UN", "AC", "IC", "TA"],
 )
 def test_standardize_country_code_unknown_code_returns_none_and_logs_warning(
     provider_value: str, caplog: pytest.LogCaptureFixture
