@@ -711,22 +711,22 @@ mod tests {
         assert_eq!(remaining_genres, Some(0));
     }
 
-    async fn read_word_labels(pool: &PgPool) -> Vec<(String, String, i16)> {
-        let mut word_labels = Vec::new();
-        for word_table in ["genre", "tag", "demographic", "content_warning"] {
+    async fn read_term_labels(pool: &PgPool) -> Vec<(String, String, i16)> {
+        let mut term_labels = Vec::new();
+        for term_table in ["genre", "tag", "demographic", "content_warning"] {
             let table_labels: Vec<(String, String, i16)> = sqlx::query_as(&format!(
-                "SELECT key, name, provider_rank FROM {word_table} ORDER BY key"
+                "SELECT key, name, provider_rank FROM {term_table} ORDER BY key"
             ))
             .fetch_all(pool)
             .await
             .unwrap();
-            word_labels.extend(table_labels);
+            term_labels.extend(table_labels);
         }
-        word_labels
+        term_labels
     }
 
     #[sqlx::test]
-    async fn upsert_shared_detail_rows_word_relabeled_only_by_lower_rank(pool: PgPool) {
+    async fn upsert_shared_detail_rows_term_relabeled_only_by_lower_rank(pool: PgPool) {
         let build_details_with_spelling = |name: &str, provider_rank: i16| {
             let defined_term = build_test_defined_term("superpower", name, provider_rank);
             AnimeDetailsInput {
@@ -752,7 +752,7 @@ mod tests {
             tx.commit().await.unwrap();
 
             assert_eq!(
-                read_word_labels(&pool).await,
+                read_term_labels(&pool).await,
                 vec![
                     (
                         "superpower".to_owned(),

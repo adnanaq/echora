@@ -614,7 +614,7 @@ async fn read_visible_anime_text_lists_sort_by_code_point(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn save_anime_word_shared_by_two_works_reads_one_label_from_lowest_rank(pool: PgPool) {
+async fn save_anime_term_shared_by_two_works_reads_one_label_from_lowest_rank(pool: PgPool) {
     let first_anime_id = insert_unmerged_anime(&pool).await;
     let second_anime_id = insert_unmerged_anime(&pool).await;
     let mut first_save = build_anime_save(first_anime_id, 1, "first-v1", Vec::new());
@@ -679,18 +679,18 @@ async fn save_anime_word_shared_by_two_works_reads_one_label_from_lowest_rank(po
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn save_anime_two_works_relabeling_crossed_words_at_once_both_succeed(pool: PgPool) {
+async fn save_anime_two_works_relabeling_crossed_terms_at_once_both_succeed(pool: PgPool) {
     for attempt in 0..20 {
-        let word_keys: Vec<String> = (0..30)
-            .map(|word_number| format!("word-{attempt}-{word_number}"))
+        let term_keys: Vec<String> = (0..30)
+            .map(|term_number| format!("term-{attempt}-{term_number}"))
             .collect();
         let build_tags = |provider_rank: i16| -> Vec<_> {
-            word_keys
+            term_keys
                 .iter()
-                .map(|word_key| {
+                .map(|term_key| {
                     build_defined_term(
-                        word_key,
-                        &format!("{word_key} rank {provider_rank}"),
+                        term_key,
+                        &format!("{term_key} rank {provider_rank}"),
                         provider_rank,
                     )
                 })
@@ -719,7 +719,7 @@ async fn save_anime_two_works_relabeling_crossed_words_at_once_both_succeed(pool
 
         let stored_labels: Vec<(String, i16)> =
             sqlx::query_as("SELECT name, provider_rank FROM tag WHERE key = ANY($1) ORDER BY key")
-                .bind(&word_keys)
+                .bind(&term_keys)
                 .fetch_all(&pool)
                 .await
                 .expect("read the labels");
