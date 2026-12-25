@@ -161,15 +161,24 @@ better than the list.
 
 ### Which spelling survives
 
-The one most providers used, with priority breaking ties. AniDB writes everything
-lowercase and would otherwise decide the storage form for every word it touches.
+The one with the best rank (`rank_spelling` in `same_word.py`). The most trusted
+provider's spelling ranks first, and an all-lowercase spelling ranks after every
+capitalized one, so AniDB, which writes everything lowercase, never decides a
+label another provider capitalizes. The PostgreSQL Service keeps one label per
+word by the same rank, so every work shows the same spelling.
 
-Spellings differing beyond case are handled by `same_word.py`, which layers a
-hand-checked table over the shared fold: `science fiction` / `sci fi`,
-`superpowers` / `super power`, `cross dressing` / `crossdressing`, `iyashi kei` /
-`iyashikei`.
+Spellings of one word share a key (`build_word_key`). The key folds case and
+punctuation, puts each part in its singular form with `inflect`, and ignores
+spaces, so `Aliens`, `alien` and `Alien` are one word, and so are `Super Power`
+and `Superpowers`. A content warning never joins another word only by ignoring
+spaces, which keeps AniList's adult `Watersports` apart from aniSearch's
+`Water Sports`. A word with no letter or digit, such as `♀`, has no key and is
+left out with a warning.
 
-**Each of the twelve entries was verified by hand, and that is the point.**
+**Six pairs no rule reaches are listed by hand, each verified.** They are an
+abbreviation and its expansion (`science fiction` / `sci fi`), romanizations of
+one word (`kaijuu` / `kaiju`), and spelling variants (`modelling` / `modeling`).
+No similarity threshold replaces that check.
 Close-looking words are usually not the same word: `France` scores 77% against
 `Romance`, `sentai` 83% against `Hentai`, and `Shounen Ai` 82% against `Shounen`
 while meaning something else entirely. Of 26 candidates a similarity threshold
@@ -177,10 +186,11 @@ proposed, **24 were wrong**. A threshold cannot be tuned into correctness here.
 
 ### Shape changes with the field
 
-`themes` holds `ThemeEntry` objects; the other three hold plain strings. A word
-that changes field has to change shape with it — a bare genre promoted to a theme
-gains a `name` and no description; a theme demoted to a tag loses its
-description. Miss this and the model rejects the record.
+`themes` holds `ThemeEntry` objects; the other four hold `DefinedTerm` entries
+(name, key, rank). A word that changes field has to change shape with it — a
+genre promoted to a theme keeps its name and drops its key and rank; a theme
+demoted to a tag loses its description and gains a key and rank. Miss this and
+the model rejects the record.
 
 ### What it fixes for free
 

@@ -32,7 +32,7 @@ enum FilterClause {
 
 // A single typed filter condition.
 message FilterCondition {
-  // Indexed payload field name (e.g. "status", "year", "genres").
+  // Indexed payload field name (e.g. "status", "year", "genres[].key").
   string field = 1;
   // Comparison operator.
   FilterOperator operator = 2;
