@@ -475,7 +475,7 @@ def test_provider_value_found_in_live_data_maps_to_member(
     assert caplog.text == ""
 
 
-def test_anime_plain_word_becomes_term_holding_only_name() -> None:
+def test_anime_plain_word_becomes_defined_term_holding_only_name() -> None:
     anime = _anime(
         genres=["Action", {"name": "Sci-Fi", "key": "scifi", "provider_rank": 1}]
     )
@@ -495,7 +495,7 @@ def test_anime_plain_word_becomes_term_holding_only_name() -> None:
         7,
     ],
 )
-def test_anime_term_with_rank_below_one_unknown_field_or_no_name_fails(
+def test_anime_defined_term_with_rank_below_one_unknown_field_or_no_name_fails(
     term: object,
 ) -> None:
     with pytest.raises(ValidationError):
