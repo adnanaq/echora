@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT name_variation FROM character_name_variation\n         WHERE character_id = $1 ORDER BY name_variation COLLATE \"C\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name_variation",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "f080c0477e5ba4b26cc2cf235d99dc69ce3b60de350a2391eb0d1cf13f0463a9"
+}

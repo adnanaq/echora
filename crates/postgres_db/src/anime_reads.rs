@@ -296,22 +296,22 @@ async fn read_anime_classification(
 ) -> Result<AnimeClassification, Error> {
     let titles = sqlx::query_as!(
         AnimeTitleInput,
-        "SELECT language, title FROM anime_title WHERE anime_id = $1 ORDER BY language",
+        r#"SELECT language, title FROM anime_title WHERE anime_id = $1 ORDER BY language COLLATE "C""#,
         anime_id
     )
     .fetch_all(&mut **tx)
     .await?;
     let synonyms = sqlx::query_scalar!(
-        "SELECT synonym FROM anime_synonym WHERE anime_id = $1 ORDER BY synonym",
+        r#"SELECT synonym FROM anime_synonym WHERE anime_id = $1 ORDER BY synonym COLLATE "C""#,
         anime_id
     )
     .fetch_all(&mut **tx)
     .await?;
     let genres = sqlx::query_as!(
         DefinedTermInput,
-        "SELECT genre.key, genre.name, genre.provider_rank
+        r#"SELECT genre.key, genre.name, genre.provider_rank
          FROM anime_genre JOIN genre ON genre.key = anime_genre.genre_key
-         WHERE anime_genre.anime_id = $1 ORDER BY genre.key",
+         WHERE anime_genre.anime_id = $1 ORDER BY genre.key COLLATE "C""#,
         anime_id
     )
     .fetch_all(&mut **tx)
@@ -323,7 +323,7 @@ async fn read_anime_classification(
         FROM anime_theme
         JOIN theme ON theme.name = anime_theme.theme
         WHERE anime_theme.anime_id = $1
-        ORDER BY anime_theme.theme
+        ORDER BY anime_theme.theme COLLATE "C"
         "#,
         anime_id
     )
@@ -331,27 +331,27 @@ async fn read_anime_classification(
     .await?;
     let demographics = sqlx::query_as!(
         DefinedTermInput,
-        "SELECT demographic.key, demographic.name, demographic.provider_rank
+        r#"SELECT demographic.key, demographic.name, demographic.provider_rank
          FROM anime_demographic JOIN demographic ON demographic.key = anime_demographic.demographic_key
-         WHERE anime_demographic.anime_id = $1 ORDER BY demographic.key",
+         WHERE anime_demographic.anime_id = $1 ORDER BY demographic.key COLLATE "C""#,
         anime_id
     )
     .fetch_all(&mut **tx)
     .await?;
     let content_warnings = sqlx::query_as!(
         DefinedTermInput,
-        "SELECT content_warning.key, content_warning.name, content_warning.provider_rank
+        r#"SELECT content_warning.key, content_warning.name, content_warning.provider_rank
          FROM anime_content_warning JOIN content_warning ON content_warning.key = anime_content_warning.content_warning_key
-         WHERE anime_content_warning.anime_id = $1 ORDER BY content_warning.key",
+         WHERE anime_content_warning.anime_id = $1 ORDER BY content_warning.key COLLATE "C""#,
         anime_id
     )
     .fetch_all(&mut **tx)
     .await?;
     let tags = sqlx::query_as!(
         DefinedTermInput,
-        "SELECT tag.key, tag.name, tag.provider_rank
+        r#"SELECT tag.key, tag.name, tag.provider_rank
          FROM anime_tag JOIN tag ON tag.key = anime_tag.tag_key
-         WHERE anime_tag.anime_id = $1 ORDER BY tag.key",
+         WHERE anime_tag.anime_id = $1 ORDER BY tag.key COLLATE "C""#,
         anime_id
     )
     .fetch_all(&mut **tx)
@@ -359,7 +359,7 @@ async fn read_anime_classification(
     let images = sqlx::query_as!(
         AnimeImageInput,
         r#"SELECT image_type, source AS url FROM anime_image
-           WHERE anime_id = $1 ORDER BY image_type, source"#,
+           WHERE anime_id = $1 ORDER BY image_type COLLATE "C", source COLLATE "C""#,
         anime_id
     )
     .fetch_all(&mut **tx)
@@ -382,13 +382,13 @@ async fn read_anime_feel_terms(
     anime_id: Uuid,
 ) -> Result<(Vec<String>, Vec<String>), Error> {
     let atmosphere = sqlx::query_scalar!(
-        "SELECT atmosphere FROM anime_atmosphere WHERE anime_id = $1 ORDER BY atmosphere",
+        r#"SELECT atmosphere FROM anime_atmosphere WHERE anime_id = $1 ORDER BY atmosphere COLLATE "C""#,
         anime_id
     )
     .fetch_all(&mut **tx)
     .await?;
     let mood = sqlx::query_scalar!(
-        "SELECT mood FROM anime_mood WHERE anime_id = $1 ORDER BY mood",
+        r#"SELECT mood FROM anime_mood WHERE anime_id = $1 ORDER BY mood COLLATE "C""#,
         anime_id
     )
     .fetch_all(&mut **tx)
@@ -405,12 +405,12 @@ async fn read_anime_page_sources(
 ) -> Result<(Vec<String>, Vec<String>), Error> {
     let page_sources = sqlx::query!(
         r#"
-        SELECT page.source AS "source!", false AS "is_partial_source!"
+        SELECT page.source COLLATE "C" AS "source!", false AS "is_partial_source!"
         FROM anime_source link
         JOIN provider_page page USING (provider, entity_type, address)
         WHERE link.anime_id = $1 AND NOT page.is_dead AND page.source IS NOT NULL
         UNION ALL
-        SELECT page.source AS "source!", true AS "is_partial_source!"
+        SELECT page.source COLLATE "C" AS "source!", true AS "is_partial_source!"
         FROM anime_partial_source link
         JOIN provider_page page USING (provider, entity_type, address)
         WHERE link.anime_id = $1 AND page.source IS NOT NULL
@@ -637,8 +637,8 @@ async fn read_anime_statistics(
     }
 
     let statistics_rows = sqlx::query!(
-        "SELECT provider, score::float8 AS score, scored_by, members, favorites, rank, popularity
-         FROM anime_statistics WHERE anime_id = $1 ORDER BY provider",
+        r#"SELECT provider, score::float8 AS score, scored_by, members, favorites, rank, popularity
+         FROM anime_statistics WHERE anime_id = $1 ORDER BY provider COLLATE "C""#,
         anime_id
     )
     .fetch_all(&mut **tx)
@@ -728,7 +728,7 @@ async fn read_related_anime(
          AND pair_edge.to_id = target.id
          AND pair_edge.to_node_type = 'anime'
         WHERE relation.from_anime_id = $1
-        ORDER BY relation.to_page_provider, relation.to_page_address
+        ORDER BY relation.to_page_provider COLLATE "C", relation.to_page_address COLLATE "C"
         "#,
         anime_id
     )
@@ -872,22 +872,22 @@ async fn read_related_source_material(
         SELECT relation.relation_type, material.id, material.title, material.title_english,
                material.title_japanese, material.type AS source_material_type, material.status,
                material.score::float8 AS score, material.chapters, material.volumes,
-               coalesce((SELECT array_agg(image.source ORDER BY image.source)
+               coalesce((SELECT array_agg(image.source ORDER BY image.source COLLATE "C")
                          FROM source_material_image image
                          WHERE image.source_material_id = material.id), '{}') AS "images!",
-               coalesce((SELECT array_agg(xref.provider ORDER BY xref.provider)
+               coalesce((SELECT array_agg(xref.provider ORDER BY xref.provider COLLATE "C")
                          FROM source_material_xref xref
                          WHERE xref.source_material_id = material.id), '{}') AS "xref_providers!",
-               coalesce((SELECT array_agg(xref.external_id ORDER BY xref.provider)
+               coalesce((SELECT array_agg(xref.external_id ORDER BY xref.provider COLLATE "C")
                          FROM source_material_xref xref
                          WHERE xref.source_material_id = material.id), '{}') AS "xref_external_ids!",
-               coalesce((SELECT array_agg(xref.source ORDER BY xref.provider)
+               coalesce((SELECT array_agg(xref.source ORDER BY xref.provider COLLATE "C")
                          FROM source_material_xref xref
                          WHERE xref.source_material_id = material.id), '{}') AS "xref_sources!"
         FROM anime_related_source_material relation
         JOIN source_material material ON material.id = relation.source_material_id
         WHERE relation.anime_id = $1
-        ORDER BY relation.relation_type, material.title, material.id
+        ORDER BY relation.relation_type COLLATE "C", material.title COLLATE "C", material.id
         "#,
         anime_id
     )
@@ -930,18 +930,18 @@ async fn read_anime_companies(
     let company_rows = sqlx::query!(
         r#"
         SELECT company.name, company.description,
-               array_agg(credit.role ORDER BY credit.role) AS "roles!",
-               coalesce((SELECT array_agg(xref.provider ORDER BY xref.provider)
+               array_agg(credit.role ORDER BY credit.role COLLATE "C") AS "roles!",
+               coalesce((SELECT array_agg(xref.provider ORDER BY xref.provider COLLATE "C")
                          FROM company_xref xref
                          WHERE xref.company_id = company.id), '{}') AS "xref_providers!",
-               coalesce((SELECT array_agg(xref.source ORDER BY xref.provider)
+               coalesce((SELECT array_agg(xref.source ORDER BY xref.provider COLLATE "C")
                          FROM company_xref xref
                          WHERE xref.company_id = company.id), '{}') AS "xref_sources!"
         FROM anime_company credit
         JOIN company ON company.id = credit.company_id
         WHERE credit.anime_id = $1
         GROUP BY company.id
-        ORDER BY company.name, company.id
+        ORDER BY company.name COLLATE "C", company.id
         "#,
         anime_id
     )

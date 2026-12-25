@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT provider, score::float8 AS score, scored_by, members, favorites, rank, popularity\n         FROM anime_statistics WHERE anime_id = $1 ORDER BY provider",
+  "query": "SELECT provider, score::float8 AS score, scored_by, members, favorites, rank, popularity\n         FROM anime_statistics WHERE anime_id = $1 ORDER BY provider COLLATE \"C\"",
   "describe": {
     "columns": [
       {
@@ -54,5 +54,5 @@
       true
     ]
   },
-  "hash": "5d91d19ec6b1742e49bfd5d54364da466221e8c42b9bd79ceb8c160f7d8d76fe"
+  "hash": "eaea40c5daaa965bd1a4e572eeaaff87146c9de1dc26b07ee6059b0d15adf7ff"
 }

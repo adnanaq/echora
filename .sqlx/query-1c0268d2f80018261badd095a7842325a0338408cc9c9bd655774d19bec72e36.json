@@ -1,16 +1,16 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT spoiler_name, spoiler_value FROM character_spoiler_attribute\n         WHERE character_id = $1 ORDER BY spoiler_name",
+  "query": "SELECT image_type, source AS url FROM anime_image\n           WHERE anime_id = $1 ORDER BY image_type COLLATE \"C\", source COLLATE \"C\"",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "spoiler_name",
+        "name": "image_type",
         "type_info": "Text"
       },
       {
         "ordinal": 1,
-        "name": "spoiler_value",
+        "name": "url",
         "type_info": "Text"
       }
     ],
@@ -24,5 +24,5 @@
       false
     ]
   },
-  "hash": "9ef9f53b519fde68f0e1799b66c1c59a96489d3a969c4f2bb35789ad70ca1330"
+  "hash": "1c0268d2f80018261badd095a7842325a0338408cc9c9bd655774d19bec72e36"
 }

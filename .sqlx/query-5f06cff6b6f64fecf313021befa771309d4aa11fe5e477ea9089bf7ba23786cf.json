@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT anime_theme.theme AS name, theme.description\n        FROM anime_theme\n        JOIN theme ON theme.name = anime_theme.theme\n        WHERE anime_theme.anime_id = $1\n        ORDER BY anime_theme.theme\n        ",
+  "query": "\n        SELECT anime_theme.theme AS name, theme.description\n        FROM anime_theme\n        JOIN theme ON theme.name = anime_theme.theme\n        WHERE anime_theme.anime_id = $1\n        ORDER BY anime_theme.theme COLLATE \"C\"\n        ",
   "describe": {
     "columns": [
       {
@@ -24,5 +24,5 @@
       true
     ]
   },
-  "hash": "8b0ee6d2d2d4bf11b1d3d607118d29a355bbc6eb2e127f670b6449a2f70e2f01"
+  "hash": "5f06cff6b6f64fecf313021befa771309d4aa11fe5e477ea9089bf7ba23786cf"
 }

@@ -1,11 +1,11 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT nickname FROM character_nickname WHERE character_id = $1 ORDER BY nickname",
+  "query": "SELECT mood FROM anime_mood WHERE anime_id = $1 ORDER BY mood COLLATE \"C\"",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "nickname",
+        "name": "mood",
         "type_info": "Text"
       }
     ],
@@ -18,5 +18,5 @@
       false
     ]
   },
-  "hash": "2717aab6de9a13fa8070cb83c5fd12c4792c69939128ebe7eef825afbc12292d"
+  "hash": "65dda7cd5b7a295555f4aed7cbb2e7a4d996e65d2f73da7db1912c073f72eca8"
 }

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT trait.key, trait.name, trait.provider_rank\n         FROM character_trait JOIN trait ON trait.key = character_trait.trait_key\n         WHERE character_trait.character_id = $1 ORDER BY trait.key",
+  "query": "SELECT demographic.key, demographic.name, demographic.provider_rank\n         FROM anime_demographic JOIN demographic ON demographic.key = anime_demographic.demographic_key\n         WHERE anime_demographic.anime_id = $1 ORDER BY demographic.key COLLATE \"C\"",
   "describe": {
     "columns": [
       {
@@ -30,5 +30,5 @@
       false
     ]
   },
-  "hash": "32f67ed8863692d8030db44f7cc9845ce9006e85568f09d1246b4996eee7680b"
+  "hash": "3754f5d402795363abcd666c2b7a420d1511689523756837795caa40120902c5"
 }

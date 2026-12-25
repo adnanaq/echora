@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT link.episode_id, page.source AS \"source!\"\n        FROM episode_source link\n        JOIN provider_page page USING (provider, entity_type, address)\n        WHERE link.episode_id = ANY($1) AND NOT page.is_dead AND page.source IS NOT NULL\n        ORDER BY link.episode_id, page.source COLLATE \"C\"\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "episode_id",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 1,
+        "name": "source!",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "UuidArray"
+      ]
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "37dd7c21a97b6610075098f06734ef3e59f3ef3eec7ea713f1de813fc424b043"
+}
