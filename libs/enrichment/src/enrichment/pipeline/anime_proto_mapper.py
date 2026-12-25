@@ -335,26 +335,28 @@ def _populate_related_source_material(
             target_list.items.append(item)
 
 
-def build_defined_term_entries(items: Sequence[Any]) -> list[anime_pb2.DefinedTerm]:
+def build_defined_term_entries(
+    merged_terms: Sequence[Any],
+) -> list[anime_pb2.DefinedTerm]:
     """Build the defined terms of one list field, each with its key and rank when the merge set them.
 
     Args:
-        items: ``{"name", "key", "provider_rank"}`` entries from the merge.
+        merged_terms: ``{"name", "key", "provider_rank"}`` entries from the merge.
 
     Returns:
         One ``DefinedTerm`` per entry that has a name.
     """
-    entries: list[anime_pb2.DefinedTerm] = []
-    for item in items:
-        if not item.get("name"):
+    defined_terms: list[anime_pb2.DefinedTerm] = []
+    for merged_term in merged_terms:
+        if not merged_term.get("name"):
             continue
-        entry = anime_pb2.DefinedTerm(name=str(item["name"]))
-        if item.get("key"):
-            entry.key = str(item["key"])
-        if item.get("provider_rank") is not None:
-            entry.provider_rank = int(item["provider_rank"])
-        entries.append(entry)
-    return entries
+        defined_term = anime_pb2.DefinedTerm(name=str(merged_term["name"]))
+        if merged_term.get("key"):
+            defined_term.key = str(merged_term["key"])
+        if merged_term.get("provider_rank") is not None:
+            defined_term.provider_rank = int(merged_term["provider_rank"])
+        defined_terms.append(defined_term)
+    return defined_terms
 
 
 def _populate_media_and_links(msg: anime_pb2.Anime, record: dict[str, Any]) -> None:

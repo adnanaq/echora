@@ -28,13 +28,14 @@ from typing import Any
 
 from common.models.anime import Statistics
 from common.utils.datetime_utils import to_japan_time
-from enrichment.pipeline.relationship_merger import PROVIDER_PRIORITY, is_signal
+from enrichment.pipeline.page_sources import rank_provider_priority
+from enrichment.pipeline.relationship_merger import is_signal
 from enrichment.pipeline.same_company import company_keys
 from enrichment.pipeline.same_word import (
     LOWERCASE_RANK_PENALTY,
+    build_spaced_word_key,
+    build_word_key,
     rank_spelling,
-    spaced_word_key,
-    word_key,
 )
 from enrichment.sources.base.external_links import normalize_link_url
 from enrichment.utils.text_utils import (
@@ -234,7 +235,7 @@ def merge_categories(ranked: Ranked) -> dict[str, list[Any]]:
     about the word: ``Shounen`` arrives as a demographic from MAL and AniList, a
     genre from AnimeSchedule, a theme from Kitsu and a tag from AniDB. Keeping all
     of them would store one word four times. Spellings of one word share a key
-    (``word_key``), so ``Aliens``, ``alien`` and ``Alien`` are one word.
+    (``build_word_key``), so ``Aliens``, ``alien`` and ``Alien`` are one word.
 
     - **Field.** The most trusted provider that actually classified the word
       decides where it goes. A ``tags`` entry is not a classification: it means the
@@ -264,104 +265,163 @@ def merge_categories(ranked: Ranked) -> dict[str, list[Any]]:
         ``content_warnings``, ``genres``, ``demographics``, ``themes`` and
         ``tags``, each word in exactly one of them.
     """
-    warning_spellings = _collect_warning_spellings(ranked)
-    # grouping key -> field -> spelling -> best rank of the providers that wrote it
-    claims: dict[tuple[str, str], dict[str, dict[str, int]]] = {}
-    descriptions: dict[tuple[str, str], str] = {}
+    spelling_ranks_by_group, theme_descriptions = _collect_spelling_ranks(ranked)
 
-    for provider, record in ranked:
-        position = _priority_position(provider)
-        for field in _CATEGORY_ORDER:
-            for raw in record.get(field) or []:
-                name = _read_category_name(raw)
-                if not name:
-                    continue
-                group = _group_word(name, field, warning_spellings)
-                spellings = claims.setdefault(group, {}).setdefault(field, {})
-                rank = rank_spelling(name, position)
-                spellings[name] = min(rank, spellings.get(name, rank))
-                if isinstance(raw, dict) and raw.get("description"):
-                    descriptions.setdefault(group, raw["description"])
-
-    merged: dict[str, list[Any]] = {field: [] for field in _CATEGORY_ORDER}
-    for group, by_field in claims.items():
-        field = _chosen_field(by_field)
-        name, rank = min(by_field[field].items(), key=lambda item: (item[1], item[0]))
-        if field == "themes":
-            description = descriptions.get(group)
-            merged[field].append(
-                {"name": name, "description": description}
-                if description
-                else {"name": name}
+    merged_categories: dict[str, list[Any]] = {
+        category_field: [] for category_field in _CATEGORY_ORDER
+    }
+    for word_group, spelling_ranks_by_field in spelling_ranks_by_group.items():
+        category_field = _choose_category_field(spelling_ranks_by_field)
+        kept_spelling, kept_rank = min(
+            spelling_ranks_by_field[category_field].items(),
+            key=lambda spelling_and_rank: (spelling_and_rank[1], spelling_and_rank[0]),
+        )
+        if category_field == "themes":
+            theme_description = theme_descriptions.get(word_group)
+            merged_categories[category_field].append(
+                {"name": kept_spelling, "description": theme_description}
+                if theme_description
+                else {"name": kept_spelling}
             )
         else:
-            merged[field].append({"name": name, "key": group[0], "provider_rank": rank})
-    return merged
+            merged_categories[category_field].append(
+                {
+                    "name": kept_spelling,
+                    "key": word_group[0],
+                    "provider_rank": kept_rank,
+                }
+            )
+    return merged_categories
 
 
-def merge_defined_terms(
-    ranked: Sequence[tuple[str, Mapping[str, Any]]], field: str
-) -> list[dict[str, Any]]:
-    """Merge one list field's words, such as a character's traits, into one entry per word.
-
-    Spellings of one word share a key (``word_key``), and the spelling with the
-    best rank survives, as in ``merge_categories``, so ``Vampire`` from aniSearch
-    and ``vampire`` from AniDB are one trait.
+def _collect_spelling_ranks(
+    ranked: Ranked,
+) -> tuple[
+    dict[tuple[str, str], dict[str, dict[str, int]]], dict[tuple[str, str], str]
+]:
+    """Collect every category spelling with its best rank, by word group and field.
 
     Args:
         ranked: Provider records in priority order.
-        field: The list field to merge, such as ``traits``.
+
+    Returns:
+        Each word group's fields, each holding its spellings and their best rank,
+        and the first description any provider gave a theme of the group.
+    """
+    warning_spellings = _collect_warning_spellings(ranked)
+    # word group -> field -> spelling -> best rank of the providers that wrote it
+    spelling_ranks_by_group: dict[tuple[str, str], dict[str, dict[str, int]]] = {}
+    theme_descriptions: dict[tuple[str, str], str] = {}
+
+    for provider, record in ranked:
+        provider_position = rank_provider_priority(provider)
+        for category_field in _CATEGORY_ORDER:
+            for category_entry in record.get(category_field) or []:
+                spelling = _read_keyed_spelling(
+                    category_entry, provider, category_field
+                )
+                if not spelling:
+                    continue
+                word_group = _find_word_group(
+                    spelling, category_field, warning_spellings
+                )
+                spelling_ranks = spelling_ranks_by_group.setdefault(
+                    word_group, {}
+                ).setdefault(category_field, {})
+                spelling_rank = rank_spelling(spelling, provider_position)
+                spelling_ranks[spelling] = min(
+                    spelling_rank, spelling_ranks.get(spelling, spelling_rank)
+                )
+                if isinstance(category_entry, dict) and category_entry.get(
+                    "description"
+                ):
+                    theme_descriptions.setdefault(
+                        word_group, category_entry["description"]
+                    )
+    return spelling_ranks_by_group, theme_descriptions
+
+
+def merge_defined_terms(
+    ranked: Sequence[tuple[str, Mapping[str, Any]]], field_name: str
+) -> list[dict[str, Any]]:
+    """Merge one list field's words, such as a character's traits, into one entry per word.
+
+    Spellings of one word share a key (``build_word_key``), and the spelling with
+    the best rank survives, as in ``merge_categories``, so ``Vampire`` from
+    aniSearch and ``vampire`` from AniDB are one trait.
+
+    Args:
+        ranked: Provider records in priority order.
+        field_name: The list field to merge, such as ``traits``.
 
     Returns:
         ``{"name", "key", "provider_rank"}`` entries, one per word.
     """
-    best: dict[str, tuple[int, str]] = {}
+    best_spelling_by_key: dict[str, tuple[int, str]] = {}
     for provider, record in ranked:
-        position = _priority_position(provider)
-        for raw in record.get(field) or []:
-            name = _read_category_name(raw)
-            if not name:
+        provider_position = rank_provider_priority(provider)
+        for category_entry in record.get(field_name) or []:
+            spelling = _read_keyed_spelling(category_entry, provider, field_name)
+            if not spelling:
                 continue
-            key = word_key(name)
-            candidate = (rank_spelling(name, position), name)
-            if key not in best or candidate < best[key]:
-                best[key] = candidate
+            word_key = build_word_key(spelling)
+            ranked_spelling = (rank_spelling(spelling, provider_position), spelling)
+            if (
+                word_key not in best_spelling_by_key
+                or ranked_spelling < best_spelling_by_key[word_key]
+            ):
+                best_spelling_by_key[word_key] = ranked_spelling
     return [
-        {"name": name, "key": key, "provider_rank": rank}
-        for key, (rank, name) in best.items()
+        {"name": kept_spelling, "key": word_key, "provider_rank": kept_rank}
+        for word_key, (kept_rank, kept_spelling) in best_spelling_by_key.items()
     ]
 
 
-def _priority_position(provider: str) -> int:
-    """Return a provider's position in the merge's priority order, counted from 0.
-
-    The position is the same for every work, so a spelling's rank means the same
-    wherever it is stored. A provider missing from the order ranks last.
-
-    Args:
-        provider: A provider name such as ``mal``.
-
-    Returns:
-        The provider's position.
-    """
-    return (
-        PROVIDER_PRIORITY.index(provider)
-        if provider in PROVIDER_PRIORITY
-        else len(PROVIDER_PRIORITY)
-    )
-
-
-def _read_category_name(raw: Any) -> str | None:
+def _read_category_spelling(category_entry: Any) -> str | None:
     """Read a category word with its runs of whitespace collapsed to single spaces.
 
     Args:
-        raw: A word as a string, or an entry holding it under ``name``.
+        category_entry: One item of a provider's category list, either the word itself,
+            such as ``"Action"``, or a dict holding it under ``name``.
 
     Returns:
-        The word, or None when there is none.
+        The word as the provider spelled it, or None when there is none.
     """
-    name = raw.get("name") if isinstance(raw, dict) else raw
-    return " ".join(name.split()) if isinstance(name, str) else None
+    spelling = (
+        category_entry.get("name")
+        if isinstance(category_entry, dict)
+        else category_entry
+    )
+    return " ".join(spelling.split()) if isinstance(spelling, str) else None
+
+
+def _read_keyed_spelling(
+    category_entry: Any, provider: str, field_name: str
+) -> str | None:
+    """Read a category word that has a key, leaving out one made only of symbols.
+
+    A word such as ``♀`` or ``???`` has no letter or digit to build a key from,
+    and the PostgreSQL Service refuses a word without a key, so keeping the word
+    would block the whole save. The word is left out with a warning instead.
+
+    Args:
+        category_entry: One item of a provider's category list, either the word itself,
+            such as ``"Action"``, or a dict holding it under ``name``.
+        provider: The provider that wrote the word, for the warning.
+        field_name: The field the provider filed the word under, for the warning.
+
+    Returns:
+        The word as the provider spelled it, or None when there is none or it has
+        no key.
+    """
+    spelling = _read_category_spelling(category_entry)
+    if spelling and not build_word_key(spelling):
+        logger.warning(
+            f"Leaving out {provider} {field_name} entry {spelling!r}: it has no "
+            f"letter or digit to build a key from"
+        )
+        return None
+    return spelling
 
 
 def _collect_warning_spellings(ranked: Ranked) -> dict[str, set[str]]:
@@ -373,22 +433,24 @@ def _collect_warning_spellings(ranked: Ranked) -> dict[str, set[str]]:
     Returns:
         Each content warning's word key, holding the spaced keys written for it.
     """
-    spellings: dict[str, set[str]] = defaultdict(set)
+    warning_spellings: dict[str, set[str]] = defaultdict(set)
     for _, record in ranked:
-        for raw in record.get("content_warnings") or []:
-            if name := _read_category_name(raw):
-                spellings[word_key(name)].add(spaced_word_key(name))
-    return spellings
+        for category_entry in record.get("content_warnings") or []:
+            if spelling := _read_category_spelling(category_entry):
+                warning_spellings[build_word_key(spelling)].add(
+                    build_spaced_word_key(spelling)
+                )
+    return warning_spellings
 
 
-def _group_word(
-    name: str, field: str, warning_spellings: dict[str, set[str]]
+def _find_word_group(
+    spelling: str, category_field: str, warning_spellings: dict[str, set[str]]
 ) -> tuple[str, str]:
-    """Return the group a word joins: its key, kept apart from a warning it only resembles.
+    """Find the group a word joins, its key kept apart from a warning it only resembles.
 
     Args:
-        name: The word as a provider wrote it.
-        field: The field the provider filed it under.
+        spelling: The word as a provider wrote it.
+        category_field: The field the provider filed it under.
         warning_spellings: The content warnings' spaced keys, by word key.
 
     Returns:
@@ -396,19 +458,23 @@ def _group_word(
         ``(key, spaced key)`` for a word that matches a content warning only once
         spaces are ignored.
     """
-    key = word_key(name)
-    if field == "content_warnings" or key not in warning_spellings:
-        return key, ""
-    spaced = spaced_word_key(name)
-    return (key, "") if spaced in warning_spellings[key] else (key, spaced)
+    word_key = build_word_key(spelling)
+    if category_field == "content_warnings" or word_key not in warning_spellings:
+        return word_key, ""
+    spaced_key = build_spaced_word_key(spelling)
+    return (
+        (word_key, "")
+        if spaced_key in warning_spellings[word_key]
+        else (word_key, spaced_key)
+    )
 
 
-def _chosen_field(by_field: dict[str, dict[str, int]]) -> str:
-    """Decide which field a word belongs in.
+def _choose_category_field(spelling_ranks_by_field: dict[str, dict[str, int]]) -> str:
+    """Choose which field a word belongs in.
 
     Args:
-        by_field: Each field the word was filed under, holding the spellings used
-            and the best rank of the providers that used them.
+        spelling_ranks_by_field: Each field the word was filed under, holding the
+            spellings used and the best rank of the providers that used them.
 
     Returns:
         The field the most trusted provider that classified the word used.
@@ -417,35 +483,46 @@ def _chosen_field(by_field: dict[str, dict[str, int]]) -> str:
     # A content warning outranks everyone, including MAL. Another provider
     # calling the word a theme is not a denial that it is adult content, and
     # the two mistakes are not equally bad - the same reasoning as `is_nsfw`.
-    if "content_warnings" in by_field:
+    if "content_warnings" in spelling_ranks_by_field:
         return "content_warnings"
 
-    classified = {f: v for f, v in by_field.items() if f != "tags"}
-    if not classified:
-        return "tags"
-    best = min(
-        _provider_of(rank)
-        for spellings in classified.values()
-        for rank in spellings.values()
-    )
-    contenders = {
-        field
-        for field, spellings in classified.items()
-        if any(_provider_of(rank) == best for rank in spellings.values())
+    classifying_fields = {
+        category_field: spelling_ranks
+        for category_field, spelling_ranks in spelling_ranks_by_field.items()
+        if category_field != "tags"
     }
-    return next(f for f in _CATEGORY_ORDER if f in contenders)
+    if not classifying_fields:
+        return "tags"
+    best_provider_position = min(
+        _find_provider_position(spelling_rank)
+        for spelling_ranks in classifying_fields.values()
+        for spelling_rank in spelling_ranks.values()
+    )
+    fields_of_best_provider = {
+        category_field
+        for category_field, spelling_ranks in classifying_fields.items()
+        if any(
+            _find_provider_position(spelling_rank) == best_provider_position
+            for spelling_rank in spelling_ranks.values()
+        )
+    }
+    return next(
+        category_field
+        for category_field in _CATEGORY_ORDER
+        if category_field in fields_of_best_provider
+    )
 
 
-def _provider_of(rank: int) -> int:
-    """Return the provider position a spelling's rank came from, ignoring its case.
+def _find_provider_position(spelling_rank: int) -> int:
+    """Find the provider position a spelling's rank came from, ignoring its case.
 
     Args:
-        rank: A rank from ``rank_spelling``.
+        spelling_rank: A rank from ``rank_spelling``.
 
     Returns:
         The provider's position, so two spellings from one provider compare equal.
     """
-    return (rank - 1) % LOWERCASE_RANK_PENALTY
+    return (spelling_rank - 1) % LOWERCASE_RANK_PENALTY
 
 
 def merge_synonyms(ranked: Ranked, titles: Iterable[str | None]) -> list[str]:

@@ -2,7 +2,7 @@
 
 Providers write one word several ways: in another case or with other punctuation
 (``Sci-Fi``, ``sci fi``), with or without a space (``Super Power``,
-``Superpower``), and in the plural (``Robot``, ``Robots``). ``word_key`` folds
+``Superpower``), and in the plural (``Robot``, ``Robots``). ``build_word_key`` folds
 all of these into one key: it folds case and punctuation, puts every part in
 its singular form with ``inflect``, and ignores spaces.
 
@@ -11,10 +11,10 @@ use, the rule joins every group that is one word and keeps apart the words that
 only look alike (``Hero``/``Heroine``, ``World War I``/``World War II``,
 ``omiai``/``omimai``). Ignoring spaces wrongly joins one pair, AniList's adult
 ``Watersports`` and aniSearch's ``Water Sports``, which ``merge_categories``
-keeps apart with ``spaced_word_key``.
+keeps apart with ``build_spaced_word_key``.
 
 A rule cannot know that an abbreviation and its expansion are one word, or two
-romanizations of one Japanese word. Those pairs are listed in ``_SAME``, each
+romanizations of one Japanese word. Those pairs are listed in ``_KEYS_JOINED_BY_HAND``, each
 checked by hand.
 
 There is deliberately no list of genres or themes here. Which field a word
@@ -29,9 +29,9 @@ from functools import cache
 import inflect
 from enrichment.utils.text_utils import fold_for_comparison
 
-# One word written in a way no rule joins, as word_key forms it before this list.
+# One word written in a way no rule joins, as build_word_key forms it before this list.
 # Each key maps to the key of the other spelling.
-_SAME: dict[str, str] = {
+_KEYS_JOINED_BY_HAND: dict[str, str] = {
     # abbreviation and expansion
     "sciencefiction": "scifi",
     # two romanizations of one Japanese word
@@ -52,57 +52,66 @@ LOWERCASE_RANK_PENALTY = 100
 
 _inflect_engine = inflect.engine()
 
+# Plural pronouns, from inflect's own table. inflect gives "us" the singular "me" and
+# "them" the singular "it", which would join the words "Us" and "Me" or "Them" and "It".
+_PLURAL_PRONOUNS = frozenset(inflect.si_pron["nom"]) | frozenset(inflect.si_pron["acc"])
 
-def _singular(part: str) -> str:
-    """Return the singular form ``inflect`` gives one part of a word, or the part itself.
+
+def _find_singular_form(word_part: str) -> str:
+    """Find the singular form ``inflect`` gives one part of a word, or the part itself.
 
     Args:
-        part: One folded part of a word, such as ``robots``.
+        word_part: One folded part of a word, such as ``robots``.
 
     Returns:
-        The singular form, or ``part`` when it is not a plural.
+        The singular form, or ``word_part`` when it is not a plural noun.
     """
-    return _inflect_engine.singular_noun(part) or part
+    if word_part in _PLURAL_PRONOUNS:
+        return word_part
+    return _inflect_engine.singular_noun(word_part) or word_part
 
 
 @cache
-def spaced_word_key(value: str) -> str:
-    """Return the key of a word with its spaces kept.
+def build_spaced_word_key(provider_word: str) -> str:
+    """Build the key of a word with its spaces kept.
 
     Two words whose keys match only once spaces are ignored, such as ``water sport``
     and ``watersport``, have different spaced keys.
 
     Args:
-        value: A genre, theme, demographic, tag, content warning or trait as a
-            provider wrote it.
+        provider_word: A genre, theme, demographic, tag, content warning or trait
+            as a provider wrote it.
 
     Returns:
         The folded, singular parts of the word joined by single spaces.
 
-    >>> spaced_word_key("Water Sports")
+    >>> build_spaced_word_key("Water Sports")
     'water sport'
     """
-    return " ".join(_singular(part) for part in fold_for_comparison(value).split())
+    return " ".join(
+        _find_singular_form(word_part)
+        for word_part in fold_for_comparison(provider_word).split()
+    )
 
 
 @cache
-def word_key(value: str) -> str:
-    """Return the key every spelling of this word shares.
+def build_word_key(provider_word: str) -> str:
+    """Build the key every spelling of this word shares.
 
     Args:
-        value: A genre, theme, demographic, tag, content warning or trait as a
-            provider wrote it.
+        provider_word: A genre, theme, demographic, tag, content warning or trait
+            as a provider wrote it.
 
     Returns:
         A key for grouping. Two values that mean the same word share it.
 
-    >>> word_key("Super Powers")
+    >>> build_word_key("Super Powers")
     'superpower'
-    >>> word_key("Science-Fiction") == word_key("Sci-Fi")
+    >>> build_word_key("Science-Fiction") == build_word_key("Sci-Fi")
     True
     """
-    folded = spaced_word_key(value).replace(" ", "")
-    return _SAME.get(folded, folded)
+    folded_key = build_spaced_word_key(provider_word).replace(" ", "")
+    return _KEYS_JOINED_BY_HAND.get(folded_key, folded_key)
 
 
 def rank_spelling(spelling: str, provider_position: int) -> int:
@@ -124,5 +133,5 @@ def rank_spelling(spelling: str, provider_position: int) -> int:
     >>> rank_spelling("super power", 2)
     103
     """
-    penalty = LOWERCASE_RANK_PENALTY if spelling == spelling.lower() else 0
-    return provider_position + 1 + penalty
+    lowercase_penalty = LOWERCASE_RANK_PENALTY if spelling == spelling.lower() else 0
+    return provider_position + 1 + lowercase_penalty

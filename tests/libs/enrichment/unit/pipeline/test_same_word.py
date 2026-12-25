@@ -1,6 +1,10 @@
 import pytest
 from enrichment.pipeline.relationship_merger import PROVIDER_PRIORITY
-from enrichment.pipeline.same_word import rank_spelling, spaced_word_key, word_key
+from enrichment.pipeline.same_word import (
+    build_spaced_word_key,
+    build_word_key,
+    rank_spelling,
+)
 
 
 @pytest.mark.parametrize(
@@ -25,12 +29,14 @@ from enrichment.pipeline.same_word import rank_spelling, spaced_word_key, word_k
         ("Iyashikei", "iyashi-kei"),
     ],
 )
-def test_word_key_spellings_of_one_word_share_key(spellings: tuple[str, ...]) -> None:
-    assert len({word_key(spelling) for spelling in spellings}) == 1
+def test_build_word_key_spellings_of_one_word_share_key(
+    spellings: tuple[str, ...],
+) -> None:
+    assert len({build_word_key(spelling) for spelling in spellings}) == 1
 
 
 @pytest.mark.parametrize(
-    ("first", "second"),
+    ("first_word", "second_word"),
     [
         ("Hero of Strong Character", "Heroine of Strong Character"),
         ("World War I", "World War II"),
@@ -40,25 +46,48 @@ def test_word_key_spellings_of_one_word_share_key(spellings: tuple[str, ...]) ->
         ("Crude", "rude"),
         ("10th Century", "11th Century"),
         ("Shounen", "Shounen Ai"),
+        ("Us", "Me"),
+        ("Them", "It"),
+        ("Theirs", "Its"),
     ],
 )
-def test_word_key_words_only_looking_alike_stay_apart(first: str, second: str) -> None:
-    assert word_key(first) != word_key(second)
+def test_build_word_key_words_only_looking_alike_stay_apart(
+    first_word: str, second_word: str
+) -> None:
+    assert build_word_key(first_word) != build_word_key(second_word)
 
 
-def test_spaced_word_key_keeps_apart_words_joined_only_by_ignoring_spaces() -> None:
-    assert word_key("Watersports") == word_key("Water Sports")
-    assert spaced_word_key("Watersports") != spaced_word_key("Water Sports")
-    assert spaced_word_key("watersports") == spaced_word_key("Watersports")
+def test_build_spaced_word_key_keeps_apart_words_joined_only_by_ignoring_spaces() -> (
+    None
+):
+    assert build_word_key("Watersports") == build_word_key("Water Sports")
+    assert build_spaced_word_key("Watersports") != build_spaced_word_key("Water Sports")
+    assert build_spaced_word_key("watersports") == build_spaced_word_key("Watersports")
 
 
 def test_rank_spelling_lowercase_ranks_below_every_capitalized_spelling() -> None:
-    positions = range(len(PROVIDER_PRIORITY) + 1)
-    worst_capitalized = max(rank_spelling("Action", position) for position in positions)
-    best_lowercase = min(rank_spelling("action", position) for position in positions)
-
-    assert worst_capitalized < best_lowercase
-    assert [rank_spelling("Action", position) for position in positions] == sorted(
-        rank_spelling("Action", position) for position in positions
+    provider_positions = range(len(PROVIDER_PRIORITY) + 1)
+    worst_capitalized_rank = max(
+        rank_spelling("Action", provider_position)
+        for provider_position in provider_positions
     )
-    assert min(rank_spelling("Action", position) for position in positions) == 1
+    best_lowercase_rank = min(
+        rank_spelling("action", provider_position)
+        for provider_position in provider_positions
+    )
+
+    assert worst_capitalized_rank < best_lowercase_rank
+    assert [
+        rank_spelling("Action", provider_position)
+        for provider_position in provider_positions
+    ] == sorted(
+        rank_spelling("Action", provider_position)
+        for provider_position in provider_positions
+    )
+    assert (
+        min(
+            rank_spelling("Action", provider_position)
+            for provider_position in provider_positions
+        )
+        == 1
+    )

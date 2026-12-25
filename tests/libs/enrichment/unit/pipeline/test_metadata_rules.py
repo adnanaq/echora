@@ -201,8 +201,8 @@ def test_no_companies_anywhere_returns_nothing() -> None:
     assert merge_companies([("mal", {}), ("kitsu", _record())]) == []
 
 
-def test_merge_terms_spellings_of_one_trait_become_one_entry() -> None:
-    merged = merge_defined_terms(
+def test_merge_defined_terms_spellings_of_one_trait_become_one_entry() -> None:
+    merged_traits = merge_defined_terms(
         [
             ("anidb", {"traits": ["vampire", "black  hair", ""]}),
             ("anime_planet", {"traits": ["Vampires"]}),
@@ -211,13 +211,26 @@ def test_merge_terms_spellings_of_one_trait_become_one_entry() -> None:
         "traits",
     )
 
-    assert merged == [
+    assert merged_traits == [
         {"name": "Vampires", "key": "vampire", "provider_rank": 4},
         {"name": "black hair", "key": "blackhair", "provider_rank": 103},
     ]
 
 
-def test_merge_terms_field_no_provider_filled_gives_no_entry() -> None:
+def test_merge_defined_terms_symbol_only_trait_left_out_with_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    merged_traits = merge_defined_terms(
+        [("anidb", {"traits": ["♀", "Brave"]}), ("anilist", {"traits": ["???"]})],
+        "traits",
+    )
+
+    assert merged_traits == [{"name": "Brave", "key": "brave", "provider_rank": 3}]
+    assert "anidb traits entry '♀'" in caplog.text
+    assert "anilist traits entry '???'" in caplog.text
+
+
+def test_merge_defined_terms_field_no_provider_filled_gives_no_entry() -> None:
     assert (
         merge_defined_terms([("mal", {}), ("kitsu", {"traits": None})], "traits") == []
     )
