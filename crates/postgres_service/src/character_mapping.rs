@@ -297,8 +297,8 @@ mod tests {
                 ),
             ],
             traits: vec![
-                crate::anime_mapping::tests::build_defined_term("rubber", "Rubber", 1),
-                crate::anime_mapping::tests::build_defined_term("captain", "Captain", 2),
+                crate::anime_mapping::build_test_defined_term("rubber", "Rubber", 1),
+                crate::anime_mapping::build_test_defined_term("captain", "Captain", 2),
             ],
             images: vec!["https://cdn.example/luffy.jpg".to_owned()],
             mangaography: vec![

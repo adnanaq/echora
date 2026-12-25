@@ -1001,8 +1001,8 @@ async fn save_character_two_characters_adding_crossed_new_traits_at_once_both_su
         let second_character_id = insert_unmerged_character(&pool, "Zoro").await;
         let shared_traits: Vec<_> = (0..30)
             .map(|trait_number| {
-                let key = format!("trait-{attempt}-{trait_number}");
-                build_defined_term(&key, &key, 1)
+                let trait_key = format!("trait-{attempt}-{trait_number}");
+                build_defined_term(&trait_key, &trait_key, 1)
             })
             .collect();
         let mut first_input = build_character_save(first_character_id, 1, "hash");

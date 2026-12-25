@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH proposed AS (\n                 SELECT * FROM UNNEST($1::text[], $2::text[], $3::int2[])\n                     AS entry(key, name, provider_rank)\n             ),\n             inserted AS (\n                 INSERT INTO content_warning (key, name, provider_rank)\n                 SELECT key, name, provider_rank FROM proposed ORDER BY key\n                 ON CONFLICT (key) DO NOTHING\n             ),\n             outranked AS (\n                 SELECT stored.key FROM content_warning AS stored JOIN proposed ON proposed.key = stored.key\n                 WHERE proposed.provider_rank < stored.provider_rank\n                 ORDER BY stored.key\n                 FOR NO KEY UPDATE OF stored\n             )\n             UPDATE content_warning AS stored SET name = proposed.name, provider_rank = proposed.provider_rank\n             FROM proposed JOIN outranked ON outranked.key = proposed.key\n             WHERE stored.key = proposed.key AND proposed.provider_rank < stored.provider_rank",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "TextArray",
+        "Int2Array"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f28cb764a1e6431cb79bc4b936b64ff3147de15e0684b6d6897ed87a32cddbc9"
+}

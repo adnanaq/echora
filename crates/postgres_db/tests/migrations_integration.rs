@@ -218,38 +218,46 @@ async fn cast_to_domain(pool: &PgPool, domain: &str, code: &str) -> Result<Strin
 
 #[sqlx::test(migrations = "./migrations")]
 async fn language_and_country_domains_accept_standard_codes_and_refuse_others(pool: PgPool) {
-    for code in STANDARDIZED_LANGUAGE_CODES {
+    for language_code in STANDARDIZED_LANGUAGE_CODES {
         assert_eq!(
-            cast_to_domain(&pool, "language_code", code)
+            cast_to_domain(&pool, "language_code", language_code)
                 .await
-                .unwrap_or_else(|error| panic!("{code:?} should be a language_code: {error}")),
-            code
+                .unwrap_or_else(|cast_error| panic!(
+                    "{language_code:?} should be a language_code: {cast_error}"
+                )),
+            language_code
         );
     }
-    for code in NON_CANONICAL_LANGUAGE_CODES {
-        let error = cast_to_domain(&pool, "language_code", code)
+    for language_code in NON_CANONICAL_LANGUAGE_CODES {
+        let cast_error = cast_to_domain(&pool, "language_code", language_code)
             .await
-            .expect_err(&format!("{code:?} should not be a language_code"));
-        assert!(error.is_invalid_argument(), "{code:?}: {error}");
+            .expect_err(&format!("{language_code:?} should not be a language_code"));
         assert!(
-            error.to_string().contains("language_code"),
-            "{code:?}: {error}"
+            cast_error.is_invalid_argument(),
+            "{language_code:?}: {cast_error}"
+        );
+        assert!(
+            cast_error.to_string().contains("language_code"),
+            "{language_code:?}: {cast_error}"
         );
     }
 
-    for code in ["JP", "CN", "KR", "TW", "GB"] {
+    for country_code in ["JP", "CN", "KR", "TW", "GB"] {
         assert_eq!(
-            cast_to_domain(&pool, "country_code", code)
+            cast_to_domain(&pool, "country_code", country_code)
                 .await
                 .expect("an upper-case ISO 3166-1 alpha-2 code is a country_code"),
-            code
+            country_code
         );
     }
-    for code in ["", "jp", "Jp", "JPN", "J1", "419", " JP"] {
-        let error = cast_to_domain(&pool, "country_code", code)
+    for country_code in ["", "jp", "Jp", "JPN", "J1", "419", " JP"] {
+        let cast_error = cast_to_domain(&pool, "country_code", country_code)
             .await
-            .expect_err(&format!("{code:?} should not be a country_code"));
-        assert!(error.is_invalid_argument(), "{code:?}: {error}");
+            .expect_err(&format!("{country_code:?} should not be a country_code"));
+        assert!(
+            cast_error.is_invalid_argument(),
+            "{country_code:?}: {cast_error}"
+        );
     }
 }
 

@@ -24,8 +24,8 @@ use crate::service::shared_proto::v1::{
 use postgres_db::to_proto_timestamp;
 
 /// Converts stored defined terms to proto defined terms: the key, the word's one label and its rank.
-pub(crate) fn build_defined_term_entries(terms: Vec<DefinedTermInput>) -> Vec<DefinedTerm> {
-    terms
+pub(crate) fn build_defined_term_entries(defined_terms: Vec<DefinedTermInput>) -> Vec<DefinedTerm> {
+    defined_terms
         .into_iter()
         .map(
             |DefinedTermInput {

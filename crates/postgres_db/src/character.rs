@@ -24,7 +24,10 @@ use crate::anime_relations::{
     PageLockMode, SourceMaterialXrefInput, lock_anime_pages_shared, lock_source_material_xrefs,
 };
 use crate::begin_read_snapshot;
-use crate::defined_term::{DefinedTermInput, build_defined_term_columns, validate_defined_terms};
+use crate::defined_term::{
+    DefinedTermInput, DefinedTermTable, build_defined_term_columns, upsert_defined_terms,
+    validate_defined_terms,
+};
 use crate::outbox::insert_catalogue_outbox_event;
 use crate::provider_page::{
     NamedPageDetails, collect_named_page_details, record_page_sources,
@@ -428,7 +431,12 @@ pub async fn save_character(
 
     let mut tx = pool.begin().await?;
     record_character_save_pages(&mut tx, input).await?;
-    upsert_traits(&mut tx, &input.traits).await?;
+    upsert_defined_terms(
+        &mut tx,
+        DefinedTermTable::Trait,
+        &build_defined_term_columns(&input.traits),
+    )
+    .await?;
     record_mangaography_pages(&mut tx, &input.mangaography).await?;
 
     let existing = sqlx::query!(
@@ -676,52 +684,6 @@ async fn record_mangaography_pages(
         &external_ids as &[&str],
         &sources as &[Option<&str>],
         &titles as &[Option<&str>],
-    )
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
-}
-
-/// Adds new traits to the shared `trait` table and relabels stored ones a lower-ranked spelling beats.
-///
-/// Traits are written in key order and the rows to relabel are locked in key order, so two
-/// saves at once take their row locks in the same order. A trait a concurrent save adds
-/// after this statement starts keeps that save's spelling until a later save brings a
-/// lower-ranked one.
-///
-/// # Errors
-///
-/// Returns a database error when the statement fails.
-async fn upsert_traits(
-    tx: &mut Transaction<'_, Postgres>,
-    traits: &[DefinedTermInput],
-) -> Result<(), Error> {
-    let terms = build_defined_term_columns(traits);
-    if terms.is_empty() {
-        return Ok(());
-    }
-    sqlx::query!(
-        "WITH proposed AS (
-             SELECT * FROM UNNEST($1::text[], $2::text[], $3::int2[])
-                 AS entry(key, name, provider_rank)
-         ),
-         inserted AS (
-             INSERT INTO trait (key, name, provider_rank)
-             SELECT key, name, provider_rank FROM proposed ORDER BY key
-             ON CONFLICT (key) DO NOTHING
-         ),
-         outranked AS (
-             SELECT trait.key FROM trait JOIN proposed ON proposed.key = trait.key
-             WHERE proposed.provider_rank < trait.provider_rank
-             ORDER BY trait.key
-             FOR NO KEY UPDATE OF trait
-         )
-         UPDATE trait SET name = proposed.name, provider_rank = proposed.provider_rank
-         FROM proposed JOIN outranked ON outranked.key = proposed.key
-         WHERE trait.key = proposed.key AND proposed.provider_rank < trait.provider_rank",
-        &terms.keys,
-        &terms.names,
-        &terms.provider_ranks,
     )
     .execute(&mut **tx)
     .await?;

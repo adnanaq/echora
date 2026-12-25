@@ -262,9 +262,9 @@ pub fn build_save_anime_input(
 /// missing, or its rank does not fit a `smallint`.
 pub(crate) fn build_defined_term_inputs(
     field_name: &str,
-    terms: Vec<DefinedTerm>,
+    defined_terms: Vec<DefinedTerm>,
 ) -> Result<Vec<DefinedTermInput>, Status> {
-    terms
+    defined_terms
         .into_iter()
         .map(
             |DefinedTerm {
@@ -272,14 +272,14 @@ pub(crate) fn build_defined_term_inputs(
                  key,
                  provider_rank,
              }| {
-                let key = key.filter(|key| !key.trim().is_empty()).ok_or_else(|| {
+                let key = key.filter(|term_key| !term_key.trim().is_empty()).ok_or_else(|| {
                     Status::invalid_argument(format!(
-                        "{field_name} {name:?} has no key; the merge sets one for every term"
+                        "{field_name} {name:?} has no key; the merge sets one for every defined term"
                     ))
                 })?;
                 let provider_rank = provider_rank.ok_or_else(|| {
                 Status::invalid_argument(format!(
-                    "{field_name} {key:?} has no provider_rank; the merge sets one for every term"
+                    "{field_name} {key:?} has no provider_rank; the merge sets one for every defined term"
                 ))
             })?;
                 let provider_rank = i16::try_from(provider_rank).map_err(|_| {
@@ -298,9 +298,21 @@ pub(crate) fn build_defined_term_inputs(
         .collect()
 }
 
+/// Builds a defined term as the merge sends it, for unit tests across the crate.
+#[cfg(test)]
+pub(crate) fn build_test_defined_term(key: &str, name: &str, provider_rank: i32) -> DefinedTerm {
+    DefinedTerm {
+        name: name.to_owned(),
+        key: Some(key.to_owned()),
+        provider_rank: Some(provider_rank),
+    }
+}
+
 /// Sorts a list field's defined terms by key, then name, so the change hash ignores their order.
-pub(crate) fn sort_defined_terms(terms: &mut [DefinedTerm]) {
-    terms.sort_by(|left, right| (&left.key, &left.name).cmp(&(&right.key, &right.name)));
+pub(crate) fn sort_defined_terms(defined_terms: &mut [DefinedTerm]) {
+    defined_terms.sort_by(|left_term, right_term| {
+        (&left_term.key, &left_term.name).cmp(&(&right_term.key, &right_term.name))
+    });
 }
 
 #[expect(
@@ -580,7 +592,7 @@ pub(crate) fn map_source_material_type(enum_number: i32) -> Result<&'static str,
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use echora_domain::{PageKey, Provider};
     use postgres_db::PageSource;
     use tonic::Code;
@@ -588,19 +600,10 @@ pub(crate) mod tests {
 
     use super::*;
 
-    /// Builds a defined term as the merge sends it, with its key and rank.
-    pub(crate) fn build_defined_term(key: &str, name: &str, provider_rank: i32) -> DefinedTerm {
-        DefinedTerm {
-            name: name.to_owned(),
-            key: Some(key.to_owned()),
-            provider_rank: Some(provider_rank),
-        }
-    }
-
     #[test]
-    fn build_term_inputs_term_with_key_and_rank_maps_to_save_input() {
+    fn build_defined_term_inputs_defined_term_with_key_and_rank_maps_to_save_input() {
         assert_eq!(
-            build_defined_term_inputs("genre", vec![build_defined_term("scifi", "Sci-Fi", 1)])
+            build_defined_term_inputs("genre", vec![build_test_defined_term("scifi", "Sci-Fi", 1)])
                 .expect("a term with a key and a rank maps"),
             vec![DefinedTermInput {
                 key: "scifi".to_owned(),
@@ -611,7 +614,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn build_term_inputs_missing_key_or_rank_or_oversized_rank_is_refused() {
+    fn build_defined_term_inputs_missing_key_or_rank_or_oversized_rank_is_refused() {
         for (term, expected_message) in [
             (
                 DefinedTerm {
@@ -638,7 +641,7 @@ pub(crate) mod tests {
                 "genre \"scifi\" has no provider_rank",
             ),
             (
-                build_defined_term("scifi", "Sci-Fi", 40_000),
+                build_test_defined_term("scifi", "Sci-Fi", 40_000),
                 "genre \"scifi\" has provider_rank 40000; it must be at most 32767",
             ),
         ] {
@@ -668,8 +671,8 @@ pub(crate) mod tests {
             r#type: AnimeType::Tv as i32,
             status: AnimeStatus::Finished as i32,
             genres: vec![
-                build_defined_term("thriller", "Thriller", 1),
-                build_defined_term("drama", "Drama", 1),
+                build_test_defined_term("thriller", "Thriller", 1),
+                build_test_defined_term("drama", "Drama", 1),
             ],
             ..Anime::default()
         };
@@ -969,12 +972,12 @@ pub(crate) mod tests {
             titles,
             synonyms: vec!["MONSTER".to_owned()],
             genres: vec![
-                build_defined_term("drama", "Drama", 1),
-                build_defined_term("mystery", "Mystery", 2),
+                build_test_defined_term("drama", "Drama", 1),
+                build_test_defined_term("mystery", "Mystery", 2),
             ],
-            tags: vec![build_defined_term("crime", "Crime", 103)],
-            demographics: vec![build_defined_term("seinen", "Seinen", 1)],
-            content_warnings: vec![build_defined_term("violence", "Violence", 7)],
+            tags: vec![build_test_defined_term("crime", "Crime", 103)],
+            demographics: vec![build_test_defined_term("seinen", "Seinen", 1)],
+            content_warnings: vec![build_test_defined_term("violence", "Violence", 7)],
             themes: vec![ThemeEntry {
                 name: "Psychological".to_owned(),
                 description: Some("Mind games".to_owned()),
@@ -1025,26 +1028,26 @@ pub(crate) mod tests {
         assert_eq!(input.details.titles.len(), 1);
         assert_eq!(input.details.titles[0].language, "de");
         assert_eq!(input.details.synonyms, vec!["MONSTER"]);
-        let term_keys = |terms: &[DefinedTermInput]| -> Vec<(String, i16)> {
-            terms
+        let list_keys_and_ranks = |defined_terms: &[DefinedTermInput]| -> Vec<(String, i16)> {
+            defined_terms
                 .iter()
-                .map(|term| (term.key.clone(), term.provider_rank))
+                .map(|defined_term| (defined_term.key.clone(), defined_term.provider_rank))
                 .collect()
         };
         assert_eq!(
-            term_keys(&input.details.genres),
+            list_keys_and_ranks(&input.details.genres),
             vec![("drama".to_owned(), 1), ("mystery".to_owned(), 2)]
         );
         assert_eq!(
-            term_keys(&input.details.tags),
+            list_keys_and_ranks(&input.details.tags),
             vec![("crime".to_owned(), 103)]
         );
         assert_eq!(
-            term_keys(&input.details.demographics),
+            list_keys_and_ranks(&input.details.demographics),
             vec![("seinen".to_owned(), 1)]
         );
         assert_eq!(
-            term_keys(&input.details.content_warnings),
+            list_keys_and_ranks(&input.details.content_warnings),
             vec![("violence".to_owned(), 7)]
         );
         assert_eq!(input.details.themes[0].name, "Psychological");

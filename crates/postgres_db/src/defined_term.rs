@@ -9,6 +9,8 @@
 
 use std::collections::BTreeMap;
 
+use sqlx::{Postgres, Transaction};
+
 use crate::error::Error;
 
 /// A genre, tag, demographic, content warning or trait, as saved or as read.
@@ -48,29 +50,31 @@ impl DefinedTermColumns {
 /// The merge sends one entry per key, but an entity's list may still repeat a key, so a
 /// repeat keeps the lower rank, then the lower spelling, the same choice the shared row
 /// makes.
-pub(crate) fn build_defined_term_columns(terms: &[DefinedTermInput]) -> DefinedTermColumns {
+pub(crate) fn build_defined_term_columns(defined_terms: &[DefinedTermInput]) -> DefinedTermColumns {
     let mut best_by_key: BTreeMap<&str, &DefinedTermInput> = BTreeMap::new();
-    for term in terms {
+    for defined_term in defined_terms {
         best_by_key
-            .entry(term.key.as_str())
-            .and_modify(|kept| {
-                if (term.provider_rank, &term.name) < (kept.provider_rank, &kept.name) {
-                    *kept = term;
+            .entry(defined_term.key.as_str())
+            .and_modify(|kept_term| {
+                if (defined_term.provider_rank, &defined_term.name)
+                    < (kept_term.provider_rank, &kept_term.name)
+                {
+                    *kept_term = defined_term;
                 }
             })
-            .or_insert(term);
+            .or_insert(defined_term);
     }
-    let mut columns = DefinedTermColumns {
+    let mut term_columns = DefinedTermColumns {
         keys: Vec::with_capacity(best_by_key.len()),
         names: Vec::with_capacity(best_by_key.len()),
         provider_ranks: Vec::with_capacity(best_by_key.len()),
     };
-    for (key, term) in best_by_key {
-        columns.keys.push(key.to_owned());
-        columns.names.push(term.name.clone());
-        columns.provider_ranks.push(term.provider_rank);
+    for (term_key, defined_term) in best_by_key {
+        term_columns.keys.push(term_key.to_owned());
+        term_columns.names.push(defined_term.name.clone());
+        term_columns.provider_ranks.push(defined_term.provider_rank);
     }
-    columns
+    term_columns
 }
 
 /// Checks that every defined term has a key and a name, and a rank of at least 1.
@@ -79,23 +83,111 @@ pub(crate) fn build_defined_term_columns(terms: &[DefinedTermInput]) -> DefinedT
 ///
 /// Returns an invalid-argument error naming `field_name` and the refused defined term.
 pub(crate) fn validate_defined_terms(
-    terms: &[DefinedTermInput],
+    defined_terms: &[DefinedTermInput],
     field_name: &str,
 ) -> Result<(), Error> {
-    for term in terms {
-        if term.key.trim().is_empty() || term.name.trim().is_empty() {
+    for defined_term in defined_terms {
+        if defined_term.key.trim().is_empty() || defined_term.name.trim().is_empty() {
             return Err(Error::invalid_argument(format!(
                 "{field_name} entries require a non-empty key and name, got key {:?} and name {:?}",
-                term.key, term.name
+                defined_term.key, defined_term.name
             )));
         }
-        if term.provider_rank < 1 {
+        if defined_term.provider_rank < 1 {
             return Err(Error::invalid_argument(format!(
                 "{field_name} {:?} has provider_rank {}; it must be at least 1",
-                term.key, term.provider_rank
+                defined_term.key, defined_term.provider_rank
             )));
         }
     }
+    Ok(())
+}
+
+/// The table that stores one row per word of a defined-term field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DefinedTermTable {
+    /// `genre`, for `Anime.genres`.
+    Genre,
+    /// `tag`, for `Anime.tags`.
+    Tag,
+    /// `demographic`, for `Anime.demographics`.
+    Demographic,
+    /// `content_warning`, for `Anime.content_warnings`.
+    ContentWarning,
+    /// `trait`, for `Character.traits`.
+    Trait,
+}
+
+/// Runs the word upsert on the table named by the literal `$table_name`.
+///
+/// `sqlx::query!` checks a statement at compile time only when it is a string literal or
+/// literals joined with `+`, so the table name cannot be a runtime value. The macro keeps
+/// one copy of the statement while every table's query stays checked.
+macro_rules! execute_defined_term_upsert {
+    ($tx:expr, $table_name:literal, $term_columns:expr) => {
+        sqlx::query!(
+            "WITH proposed AS (
+                 SELECT * FROM UNNEST($1::text[], $2::text[], $3::int2[])
+                     AS entry(key, name, provider_rank)
+             ),
+             inserted AS (
+                 INSERT INTO "
+                + $table_name
+                + " (key, name, provider_rank)
+                 SELECT key, name, provider_rank FROM proposed ORDER BY key
+                 ON CONFLICT (key) DO NOTHING
+             ),
+             outranked AS (
+                 SELECT stored.key FROM "
+                + $table_name
+                + " AS stored JOIN proposed ON proposed.key = stored.key
+                 WHERE proposed.provider_rank < stored.provider_rank
+                 ORDER BY stored.key
+                 FOR NO KEY UPDATE OF stored
+             )
+             UPDATE "
+                + $table_name
+                + " AS stored SET name = proposed.name, provider_rank = proposed.provider_rank
+             FROM proposed JOIN outranked ON outranked.key = proposed.key
+             WHERE stored.key = proposed.key AND proposed.provider_rank < stored.provider_rank",
+            &$term_columns.keys,
+            &$term_columns.names,
+            &$term_columns.provider_ranks,
+        )
+        .execute(&mut **$tx)
+        .await
+    };
+}
+
+/// Adds new words to `term_table` and relabels stored ones a lower-ranked spelling beats.
+///
+/// New words are written in key order and the rows to relabel are locked in key order, so
+/// two saves sharing words take their row locks in the same order and cannot deadlock. A
+/// word a concurrent save adds after this statement starts keeps that save's spelling until
+/// a later save brings a lower-ranked one.
+///
+/// # Errors
+///
+/// Returns a database error when the statement fails.
+pub(crate) async fn upsert_defined_terms(
+    tx: &mut Transaction<'_, Postgres>,
+    term_table: DefinedTermTable,
+    term_columns: &DefinedTermColumns,
+) -> Result<(), Error> {
+    if term_columns.is_empty() {
+        return Ok(());
+    }
+    match term_table {
+        DefinedTermTable::Genre => execute_defined_term_upsert!(tx, "genre", term_columns),
+        DefinedTermTable::Tag => execute_defined_term_upsert!(tx, "tag", term_columns),
+        DefinedTermTable::Demographic => {
+            execute_defined_term_upsert!(tx, "demographic", term_columns)
+        }
+        DefinedTermTable::ContentWarning => {
+            execute_defined_term_upsert!(tx, "content_warning", term_columns)
+        }
+        DefinedTermTable::Trait => execute_defined_term_upsert!(tx, "trait", term_columns),
+    }?;
     Ok(())
 }
 
@@ -117,54 +209,52 @@ pub(crate) fn build_test_defined_term(
 mod tests {
     use super::*;
 
-    fn term(key: &str, name: &str, provider_rank: i16) -> DefinedTermInput {
-        build_test_defined_term(key, name, provider_rank)
-    }
-
     #[test]
-    fn build_term_columns_repeated_key_keeps_best_rank_sorted_by_key() {
-        let columns = build_defined_term_columns(&[
-            term("superpower", "superpower", 103),
-            term("alien", "Aliens", 2),
-            term("superpower", "Super Power", 1),
-            term("alien", "Alien", 2),
+    fn build_defined_term_columns_repeated_key_keeps_best_rank_sorted_by_key() {
+        let term_columns = build_defined_term_columns(&[
+            build_test_defined_term("superpower", "superpower", 103),
+            build_test_defined_term("alien", "Aliens", 2),
+            build_test_defined_term("superpower", "Super Power", 1),
+            build_test_defined_term("alien", "Alien", 2),
         ]);
 
         assert_eq!(
-            columns,
+            term_columns,
             DefinedTermColumns {
                 keys: vec!["alien".to_owned(), "superpower".to_owned()],
                 names: vec!["Alien".to_owned(), "Super Power".to_owned()],
                 provider_ranks: vec![2, 1],
             }
         );
-        assert!(!columns.is_empty());
+        assert!(!term_columns.is_empty());
         assert!(build_defined_term_columns(&[]).is_empty());
     }
 
     #[test]
-    fn validate_terms_blank_key_or_name_or_rank_below_one_is_refused() {
-        assert!(validate_defined_terms(&[term("alien", "Aliens", 1)], "tag").is_ok());
+    fn validate_defined_terms_blank_key_or_name_or_rank_below_one_is_refused() {
+        assert!(
+            validate_defined_terms(&[build_test_defined_term("alien", "Aliens", 1)], "tag").is_ok()
+        );
 
-        for (refused, expected_message) in [
+        for (refused_term, expected_message) in [
             (
-                term(" ", "Aliens", 1),
+                build_test_defined_term(" ", "Aliens", 1),
                 "tag entries require a non-empty key and name",
             ),
             (
-                term("alien", "", 1),
+                build_test_defined_term("alien", "", 1),
                 "tag entries require a non-empty key and name",
             ),
             (
-                term("alien", "Aliens", 0),
+                build_test_defined_term("alien", "Aliens", 0),
                 "tag \"alien\" has provider_rank 0",
             ),
         ] {
-            let error = validate_defined_terms(&[refused], "tag").unwrap_err();
-            assert!(error.is_invalid_argument());
+            let validation_error = validate_defined_terms(&[refused_term], "tag").unwrap_err();
+            assert!(validation_error.is_invalid_argument());
             assert!(
-                error.to_string().contains(expected_message),
-                "{error} should contain {expected_message}"
+                validation_error.to_string().contains(expected_message),
+                "{validation_error} should contain {expected_message}"
             );
         }
     }

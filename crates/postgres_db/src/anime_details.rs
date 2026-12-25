@@ -6,7 +6,8 @@ use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::defined_term::{
-    DefinedTermColumns, DefinedTermInput, build_defined_term_columns, validate_defined_terms,
+    DefinedTermInput, DefinedTermTable, build_defined_term_columns, upsert_defined_terms,
+    validate_defined_terms,
 };
 use crate::error::Error;
 
@@ -135,10 +136,14 @@ pub(crate) async fn upsert_shared_detail_rows(
     tx: &mut Transaction<'_, Postgres>,
     details: &AnimeDetailsInput,
 ) -> Result<(), Error> {
-    upsert_genres(tx, &build_defined_term_columns(&details.genres)).await?;
-    upsert_tags(tx, &build_defined_term_columns(&details.tags)).await?;
-    upsert_demographics(tx, &build_defined_term_columns(&details.demographics)).await?;
-    upsert_content_warnings(tx, &build_defined_term_columns(&details.content_warnings)).await?;
+    for (term_table, defined_terms) in [
+        (DefinedTermTable::Genre, &details.genres),
+        (DefinedTermTable::Tag, &details.tags),
+        (DefinedTermTable::Demographic, &details.demographics),
+        (DefinedTermTable::ContentWarning, &details.content_warnings),
+    ] {
+        upsert_defined_terms(tx, term_table, &build_defined_term_columns(defined_terms)).await?;
+    }
     upsert_shared_themes(tx, &details.themes).await
 }
 
@@ -198,182 +203,6 @@ fn sort_unique_strings(values: &[String]) -> Vec<String> {
         .into_iter()
         .map(str::to_owned)
         .collect()
-}
-
-/// Adds new words to `genre` and relabels stored ones a lower-ranked spelling beats.
-///
-/// Rows to relabel are locked in key order, so two saves relabeling the same words cannot
-/// deadlock. A word a concurrent save adds after this statement starts keeps that save's
-/// spelling until a later save brings a lower-ranked one.
-///
-/// # Errors
-///
-/// Returns a database error when the statement fails.
-async fn upsert_genres(
-    tx: &mut Transaction<'_, Postgres>,
-    terms: &DefinedTermColumns,
-) -> Result<(), Error> {
-    if terms.is_empty() {
-        return Ok(());
-    }
-    sqlx::query!(
-        "WITH proposed AS (
-             SELECT * FROM UNNEST($1::text[], $2::text[], $3::int2[])
-                 AS entry(key, name, provider_rank)
-         ),
-         inserted AS (
-             INSERT INTO genre (key, name, provider_rank)
-             SELECT key, name, provider_rank FROM proposed ORDER BY key
-             ON CONFLICT (key) DO NOTHING
-         ),
-         outranked AS (
-             SELECT genre.key FROM genre JOIN proposed ON proposed.key = genre.key
-             WHERE proposed.provider_rank < genre.provider_rank
-             ORDER BY genre.key
-             FOR NO KEY UPDATE OF genre
-         )
-         UPDATE genre SET name = proposed.name, provider_rank = proposed.provider_rank
-         FROM proposed JOIN outranked ON outranked.key = proposed.key
-         WHERE genre.key = proposed.key AND proposed.provider_rank < genre.provider_rank",
-        &terms.keys,
-        &terms.names,
-        &terms.provider_ranks,
-    )
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
-}
-
-/// Adds new words to `tag` and relabels stored ones a lower-ranked spelling beats.
-///
-/// Rows to relabel are locked in key order, so two saves relabeling the same words cannot
-/// deadlock. A word a concurrent save adds after this statement starts keeps that save's
-/// spelling until a later save brings a lower-ranked one.
-///
-/// # Errors
-///
-/// Returns a database error when the statement fails.
-async fn upsert_tags(
-    tx: &mut Transaction<'_, Postgres>,
-    terms: &DefinedTermColumns,
-) -> Result<(), Error> {
-    if terms.is_empty() {
-        return Ok(());
-    }
-    sqlx::query!(
-        "WITH proposed AS (
-             SELECT * FROM UNNEST($1::text[], $2::text[], $3::int2[])
-                 AS entry(key, name, provider_rank)
-         ),
-         inserted AS (
-             INSERT INTO tag (key, name, provider_rank)
-             SELECT key, name, provider_rank FROM proposed ORDER BY key
-             ON CONFLICT (key) DO NOTHING
-         ),
-         outranked AS (
-             SELECT tag.key FROM tag JOIN proposed ON proposed.key = tag.key
-             WHERE proposed.provider_rank < tag.provider_rank
-             ORDER BY tag.key
-             FOR NO KEY UPDATE OF tag
-         )
-         UPDATE tag SET name = proposed.name, provider_rank = proposed.provider_rank
-         FROM proposed JOIN outranked ON outranked.key = proposed.key
-         WHERE tag.key = proposed.key AND proposed.provider_rank < tag.provider_rank",
-        &terms.keys,
-        &terms.names,
-        &terms.provider_ranks,
-    )
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
-}
-
-/// Adds new words to `demographic` and relabels stored ones a lower-ranked spelling beats.
-///
-/// Rows to relabel are locked in key order, so two saves relabeling the same words cannot
-/// deadlock. A word a concurrent save adds after this statement starts keeps that save's
-/// spelling until a later save brings a lower-ranked one.
-///
-/// # Errors
-///
-/// Returns a database error when the statement fails.
-async fn upsert_demographics(
-    tx: &mut Transaction<'_, Postgres>,
-    terms: &DefinedTermColumns,
-) -> Result<(), Error> {
-    if terms.is_empty() {
-        return Ok(());
-    }
-    sqlx::query!(
-        "WITH proposed AS (
-             SELECT * FROM UNNEST($1::text[], $2::text[], $3::int2[])
-                 AS entry(key, name, provider_rank)
-         ),
-         inserted AS (
-             INSERT INTO demographic (key, name, provider_rank)
-             SELECT key, name, provider_rank FROM proposed ORDER BY key
-             ON CONFLICT (key) DO NOTHING
-         ),
-         outranked AS (
-             SELECT demographic.key FROM demographic JOIN proposed ON proposed.key = demographic.key
-             WHERE proposed.provider_rank < demographic.provider_rank
-             ORDER BY demographic.key
-             FOR NO KEY UPDATE OF demographic
-         )
-         UPDATE demographic SET name = proposed.name, provider_rank = proposed.provider_rank
-         FROM proposed JOIN outranked ON outranked.key = proposed.key
-         WHERE demographic.key = proposed.key AND proposed.provider_rank < demographic.provider_rank",
-        &terms.keys,
-        &terms.names,
-        &terms.provider_ranks,
-    )
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
-}
-
-/// Adds new words to `content_warning` and relabels stored ones a lower-ranked spelling beats.
-///
-/// Rows to relabel are locked in key order, so two saves relabeling the same words cannot
-/// deadlock. A word a concurrent save adds after this statement starts keeps that save's
-/// spelling until a later save brings a lower-ranked one.
-///
-/// # Errors
-///
-/// Returns a database error when the statement fails.
-async fn upsert_content_warnings(
-    tx: &mut Transaction<'_, Postgres>,
-    terms: &DefinedTermColumns,
-) -> Result<(), Error> {
-    if terms.is_empty() {
-        return Ok(());
-    }
-    sqlx::query!(
-        "WITH proposed AS (
-             SELECT * FROM UNNEST($1::text[], $2::text[], $3::int2[])
-                 AS entry(key, name, provider_rank)
-         ),
-         inserted AS (
-             INSERT INTO content_warning (key, name, provider_rank)
-             SELECT key, name, provider_rank FROM proposed ORDER BY key
-             ON CONFLICT (key) DO NOTHING
-         ),
-         outranked AS (
-             SELECT content_warning.key FROM content_warning JOIN proposed ON proposed.key = content_warning.key
-             WHERE proposed.provider_rank < content_warning.provider_rank
-             ORDER BY content_warning.key
-             FOR NO KEY UPDATE OF content_warning
-         )
-         UPDATE content_warning SET name = proposed.name, provider_rank = proposed.provider_rank
-         FROM proposed JOIN outranked ON outranked.key = proposed.key
-         WHERE content_warning.key = proposed.key AND proposed.provider_rank < content_warning.provider_rank",
-        &terms.keys,
-        &terms.names,
-        &terms.provider_ranks,
-    )
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
 }
 
 /// Syncs a work's localized titles in place.
@@ -883,28 +712,28 @@ mod tests {
     }
 
     async fn read_word_labels(pool: &PgPool) -> Vec<(String, String, i16)> {
-        let mut labels = Vec::new();
-        for table in ["genre", "tag", "demographic", "content_warning"] {
-            let rows: Vec<(String, String, i16)> = sqlx::query_as(&format!(
-                "SELECT key, name, provider_rank FROM {table} ORDER BY key"
+        let mut word_labels = Vec::new();
+        for word_table in ["genre", "tag", "demographic", "content_warning"] {
+            let table_labels: Vec<(String, String, i16)> = sqlx::query_as(&format!(
+                "SELECT key, name, provider_rank FROM {word_table} ORDER BY key"
             ))
             .fetch_all(pool)
             .await
             .unwrap();
-            labels.extend(rows);
+            word_labels.extend(table_labels);
         }
-        labels
+        word_labels
     }
 
     #[sqlx::test]
     async fn upsert_shared_detail_rows_word_relabeled_only_by_lower_rank(pool: PgPool) {
-        let details_with = |name: &str, provider_rank: i16| {
-            let term = build_test_defined_term("superpower", name, provider_rank);
+        let build_details_with_spelling = |name: &str, provider_rank: i16| {
+            let defined_term = build_test_defined_term("superpower", name, provider_rank);
             AnimeDetailsInput {
-                genres: vec![term.clone()],
-                tags: vec![term.clone()],
-                demographics: vec![term.clone()],
-                content_warnings: vec![term],
+                genres: vec![defined_term.clone()],
+                tags: vec![defined_term.clone()],
+                demographics: vec![defined_term.clone()],
+                content_warnings: vec![defined_term],
                 ..AnimeDetailsInput::default()
             }
         };
@@ -917,7 +746,7 @@ mod tests {
             ("Super Power", 1, "Super Power", 1),
         ] {
             let mut tx = pool.begin().await.unwrap();
-            upsert_shared_detail_rows(&mut tx, &details_with(name, provider_rank))
+            upsert_shared_detail_rows(&mut tx, &build_details_with_spelling(name, provider_rank))
                 .await
                 .unwrap();
             tx.commit().await.unwrap();
