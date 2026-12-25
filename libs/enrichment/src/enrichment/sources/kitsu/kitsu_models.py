@@ -20,7 +20,14 @@ from enrichment.sources.base.field_types import (
     strip_text_or_none,
     strip_texts,
 )
-from pydantic import AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field
+from pydantic import (
+    AfterValidator,
+    AliasChoices,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    Field,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -125,6 +132,11 @@ _LOCALE_LANGUAGES: dict[str, str] = {
 }
 # Title locales that have a field of their own: English, romaji and Japanese.
 _OWN_TITLE_LOCALES = frozenset({"en", "en_us", "en_jp", "ja_jp"})
+# Title locales Kitsu misspelled, read as the locale meant. "xh_cn" holds the
+# simplified Chinese title of a Chinese series, beside its "en_cn" romanization,
+# so it is "zh_cn" and not Xhosa. "kr_ko" holds the title of a Korean series with
+# language and country swapped, so it is "ko_kr" and not Kanuri.
+_MISSPELLED_TITLE_LOCALES: dict[str, str] = {"xh_cn": "zh_cn", "kr_ko": "ko_kr"}
 
 
 def _resolve_locale_language(value: object) -> object:
@@ -209,10 +221,17 @@ class KitsuImage(BaseModel):
 class KitsuTitles(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="allow")
 
+    # Kitsu writes a few locale keys with a hyphen ("en-us"), meaning the same locale
     en: StrippedText = None  # English title
-    en_jp: StrippedText = None  # Romanized title
-    en_us: StrippedText = None  # US English title, the only English title of some works
-    ja_jp: StrippedText = None  # Japanese title
+    en_jp: StrippedText = Field(
+        None, validation_alias=AliasChoices("en_jp", "en-jp")
+    )  # Romanized title
+    en_us: StrippedText = Field(
+        None, validation_alias=AliasChoices("en_us", "en-us")
+    )  # US English title, the only English title of some works
+    ja_jp: StrippedText = Field(
+        None, validation_alias=AliasChoices("ja_jp", "ja-jp")
+    )  # Japanese title
 
     def list_localized_titles(self) -> list[tuple[str, str]]:
         """List the titles in every other locale, each with its language code.
@@ -228,6 +247,7 @@ class KitsuTitles(BaseModel):
             text = strip_text_or_none(title)
             # Kitsu writes a few keys with a hyphen ("zh-cn"); they mean the same locale
             normalized = locale.strip().lower().replace("-", "_")
+            normalized = _MISSPELLED_TITLE_LOCALES.get(normalized, normalized)
             if not isinstance(text, str) or normalized in _OWN_TITLE_LOCALES:
                 continue
             if language := _resolve_title_locale_language(normalized):

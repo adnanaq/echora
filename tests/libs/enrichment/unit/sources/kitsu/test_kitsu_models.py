@@ -99,11 +99,33 @@ def test_kitsu_titles_locale_naming_no_language_left_out_with_warning(
     assert repr(locale) in caplog.text
 
 
-def test_kitsu_titles_hyphenated_locale_reads_as_underscored_locale() -> None:
+def test_kitsu_titles_misspelled_locale_reads_as_locale_meant() -> None:
     titles = KitsuTitles.model_validate(
-        {"zh-cn": "是王者啊? 第二季", "en-us": "Pop Team Epic", "Zh_cn": "赛尔号"}
+        {"xh_cn": "太空历险记", "kr_ko": "BT21 ORIGINAL STORY"}
     )
 
+    assert titles.list_localized_titles() == [
+        ("zh-Hans", "太空历险记"),
+        ("ko", "BT21 ORIGINAL STORY"),
+    ]
+
+
+def test_kitsu_titles_hyphenated_locale_reads_as_underscored_locale() -> None:
+    titles = KitsuTitles.model_validate(
+        {
+            "zh-cn": "是王者啊? 第二季",
+            "en-us": "Pop Team Epic",
+            "en-jp": "Poputepipikku",
+            "ja-jp": "ポプテピピック",
+            "Zh_cn": "赛尔号",
+        }
+    )
+
+    assert (titles.en_us, titles.en_jp, titles.ja_jp) == (
+        "Pop Team Epic",
+        "Poputepipikku",
+        "ポプテピピック",
+    )
     assert titles.list_localized_titles() == [
         ("zh-Hans", "是王者啊? 第二季"),
         ("zh-Hans", "赛尔号"),
