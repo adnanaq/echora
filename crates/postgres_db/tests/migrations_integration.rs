@@ -1,5 +1,7 @@
 //! Integration tests verifying `postgres_db` migrations, page observations, and saves.
 
+mod support;
+
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
@@ -19,6 +21,8 @@ use prost::Message as _;
 use sqlx::PgPool;
 use url::Url;
 use uuid::Uuid;
+
+use crate::support::build_defined_term;
 
 #[sqlx::test(migrations = false)]
 async fn lookup_and_name_tables_migrate_and_seed_expected_rows(pool: PgPool) -> Result<(), Error> {
@@ -73,6 +77,14 @@ async fn lookup_and_name_tables_migrate_and_seed_expected_rows(pool: PgPool) -> 
     .await?;
     assert_eq!(shared_name_table_count, Some(7));
 
+    let code_table_count = sqlx::query_scalar!(
+        "SELECT COUNT(*) FROM information_schema.tables
+         WHERE table_schema = 'public' AND table_name IN ('language', 'country')"
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(code_table_count, Some(0));
+
     let feel_types = sqlx::query_scalar!("SELECT value FROM feel_type ORDER BY value")
         .fetch_all(&pool)
         .await?;
@@ -110,6 +122,143 @@ async fn lookup_and_name_tables_migrate_and_seed_expected_rows(pool: PgPool) -> 
     assert!(duplicate_err.is_unique_violation());
 
     Ok(())
+}
+
+/// Every language code the canonical model produced from the providers' cached pages,
+/// plus the tag shapes BCP 47 allows beyond them: variants, extensions and private use.
+const STANDARDIZED_LANGUAGE_CODES: [&str; 72] = [
+    "af",
+    "ar",
+    "bg",
+    "bn",
+    "ca",
+    "cs",
+    "da",
+    "de",
+    "de-1996",
+    "el",
+    "en",
+    "en-u-ca-gregory",
+    "eo",
+    "es",
+    "es-419",
+    "et",
+    "fa",
+    "fi",
+    "fil",
+    "fr",
+    "gl",
+    "he",
+    "he-Latn",
+    "hi",
+    "hr",
+    "hu",
+    "id",
+    "is",
+    "it",
+    "ja",
+    "ja-JP-u-ca-japanese",
+    "ja-Latn",
+    "ko",
+    "ko-Latn",
+    "kr",
+    "lt",
+    "lv",
+    "mis",
+    "mn",
+    "ms",
+    "nan",
+    "nl",
+    "no",
+    "pl",
+    "pt",
+    "pt-BR",
+    "ro",
+    "ru",
+    "sk",
+    "sl",
+    "sl-biske-rozaj",
+    "sq",
+    "sr",
+    "sv",
+    "ta",
+    "te",
+    "th",
+    "th-Latn",
+    "tr",
+    "tt",
+    "uk",
+    "und",
+    "ur",
+    "vi",
+    "x-jat",
+    "x-klingon",
+    "xh",
+    "zh",
+    "zh-Hans",
+    "zh-Hant",
+    "zh-Hant-TW",
+    "zh-Latn",
+];
+
+/// Language codes no canonical tag takes: provider spellings, wrong case, extended
+/// language subtags and broken separators.
+const NON_CANONICAL_LANGUAGE_CODES: [&str; 13] = [
+    "", "Japanese", "JP", "ja_JP", "ja-jp", "zh-hant", "EN", "zh-nan", "en-", "en--US", "x", " ja",
+    "ja ",
+];
+
+async fn cast_to_domain(pool: &PgPool, domain: &str, code: &str) -> Result<String, Error> {
+    let cast_statement = format!("SELECT $1::text::{domain}::text");
+    Ok(sqlx::query_scalar(&cast_statement)
+        .bind(code)
+        .fetch_one(pool)
+        .await?)
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn language_and_country_domains_accept_standard_codes_and_refuse_others(pool: PgPool) {
+    for language_code in STANDARDIZED_LANGUAGE_CODES {
+        assert_eq!(
+            cast_to_domain(&pool, "language_code", language_code)
+                .await
+                .unwrap_or_else(|cast_error| panic!(
+                    "{language_code:?} should be a language_code: {cast_error}"
+                )),
+            language_code
+        );
+    }
+    for language_code in NON_CANONICAL_LANGUAGE_CODES {
+        let cast_error = cast_to_domain(&pool, "language_code", language_code)
+            .await
+            .expect_err(&format!("{language_code:?} should not be a language_code"));
+        assert!(
+            cast_error.is_invalid_argument(),
+            "{language_code:?}: {cast_error}"
+        );
+        assert!(
+            cast_error.to_string().contains("language_code"),
+            "{language_code:?}: {cast_error}"
+        );
+    }
+
+    for country_code in ["JP", "CN", "KR", "TW", "GB"] {
+        assert_eq!(
+            cast_to_domain(&pool, "country_code", country_code)
+                .await
+                .expect("an upper-case ISO 3166-1 alpha-2 code is a country_code"),
+            country_code
+        );
+    }
+    for country_code in ["", "jp", "Jp", "JPN", "J1", "419", " JP"] {
+        let cast_error = cast_to_domain(&pool, "country_code", country_code)
+            .await
+            .expect_err(&format!("{country_code:?} should not be a country_code"));
+        assert!(
+            cast_error.is_invalid_argument(),
+            "{country_code:?}: {cast_error}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -769,13 +918,13 @@ async fn save_anime_replaces_names_classification_themes_and_images(
             ],
             synonyms: vec!["MONSTER".to_owned(), "MONSTER".to_owned()],
             genres: vec![
-                "Thriller".to_owned(),
-                "Drama".to_owned(),
-                "Drama".to_owned(),
+                build_defined_term("thriller", "Thriller", 1),
+                build_defined_term("drama", "Drama", 1),
+                build_defined_term("drama", "drama", 103),
             ],
-            tags: vec!["Crime".to_owned()],
-            demographics: vec!["Seinen".to_owned()],
-            content_warnings: vec!["Violence".to_owned()],
+            tags: vec![build_defined_term("crime", "Crime", 2)],
+            demographics: vec![build_defined_term("seinen", "Seinen", 1)],
+            content_warnings: vec![build_defined_term("violence", "Violence", 2)],
             themes: vec![AnimeThemeInput {
                 name: "Psychological".to_owned(),
                 description: Some("Cat and mouse".to_owned()),
@@ -801,7 +950,7 @@ async fn save_anime_replaces_names_classification_themes_and_images(
     assert_eq!(first_save.version, 2);
 
     let genre_matches: Vec<Uuid> = sqlx::query_scalar!(
-        "SELECT anime_id FROM anime_genre WHERE genre = 'Drama' AND anime_id = $1",
+        "SELECT anime_id FROM anime_genre WHERE genre_key = 'drama' AND anime_id = $1",
         anime_id
     )
     .fetch_all(&pool)
@@ -809,7 +958,7 @@ async fn save_anime_replaces_names_classification_themes_and_images(
     assert_eq!(genre_matches, vec![anime_id]);
 
     let tag_matches: Vec<Uuid> = sqlx::query_scalar!(
-        "SELECT anime_id FROM anime_tag WHERE tag = 'Crime' AND anime_id = $1",
+        "SELECT anime_id FROM anime_tag WHERE tag_key = 'crime' AND anime_id = $1",
         anime_id
     )
     .fetch_all(&pool)
@@ -817,7 +966,7 @@ async fn save_anime_replaces_names_classification_themes_and_images(
     assert_eq!(tag_matches, vec![anime_id]);
 
     let demographic_matches: Vec<Uuid> = sqlx::query_scalar!(
-        "SELECT anime_id FROM anime_demographic WHERE demographic = 'Seinen' AND anime_id = $1",
+        "SELECT anime_id FROM anime_demographic WHERE demographic_key = 'seinen' AND anime_id = $1",
         anime_id
     )
     .fetch_all(&pool)
@@ -825,7 +974,7 @@ async fn save_anime_replaces_names_classification_themes_and_images(
     assert_eq!(demographic_matches, vec![anime_id]);
 
     let warning_matches: Vec<Uuid> = sqlx::query_scalar!(
-        "SELECT anime_id FROM anime_content_warning WHERE content_warning = 'Violence' AND anime_id = $1",
+        "SELECT anime_id FROM anime_content_warning WHERE content_warning_key = 'violence' AND anime_id = $1",
         anime_id
     )
     .fetch_all(&pool)
@@ -842,8 +991,8 @@ async fn save_anime_replaces_names_classification_themes_and_images(
                 title: "Monster ES".to_owned(),
             }],
             synonyms: vec!["Dr. Tenma".to_owned()],
-            genres: vec!["Mystery".to_owned()],
-            tags: vec!["Police".to_owned()],
+            genres: vec![build_defined_term("mystery", "Mystery", 1)],
+            tags: vec![build_defined_term("police", "Police", 2)],
             demographics: Vec::new(),
             content_warnings: Vec::new(),
             themes: vec![AnimeThemeInput {
@@ -879,20 +1028,20 @@ async fn save_anime_replaces_names_classification_themes_and_images(
     assert_eq!(synonyms, vec!["Dr. Tenma"]);
 
     let genres: Vec<String> = sqlx::query_scalar!(
-        "SELECT genre FROM anime_genre WHERE anime_id = $1 ORDER BY genre",
+        "SELECT genre_key FROM anime_genre WHERE anime_id = $1 ORDER BY genre_key",
         anime_id
     )
     .fetch_all(&pool)
     .await?;
-    assert_eq!(genres, vec!["Mystery"]);
+    assert_eq!(genres, vec!["mystery"]);
 
     let tags: Vec<String> = sqlx::query_scalar!(
-        "SELECT tag FROM anime_tag WHERE anime_id = $1 ORDER BY tag",
+        "SELECT tag_key FROM anime_tag WHERE anime_id = $1 ORDER BY tag_key",
         anime_id
     )
     .fetch_all(&pool)
     .await?;
-    assert_eq!(tags, vec!["Police"]);
+    assert_eq!(tags, vec!["police"]);
 
     let demographics_count: i64 = sqlx::query_scalar!(
         "SELECT COUNT(*) FROM anime_demographic WHERE anime_id = $1",

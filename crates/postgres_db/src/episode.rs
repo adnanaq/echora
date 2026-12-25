@@ -817,11 +817,11 @@ async fn sync_episode_images(
     Ok(())
 }
 
-/// Adds the language codes and streaming URLs an episode's save references, before its row is locked.
+/// Adds the streaming URLs an episode's save references, before its row is locked.
 ///
-/// A work's save writes the same tables in the same order, language codes and then
-/// external sources, before it locks any entity row. Two saves at once, such as a work's
-/// and one of its episodes', therefore cannot each hold a new shared row the other waits for.
+/// A work's save writes external sources too, in the same sorted order, before it locks
+/// any entity row. Two saves at once, such as a work's and one of its episodes', therefore
+/// cannot each hold a new shared row the other waits for.
 ///
 /// # Errors
 ///
@@ -830,11 +830,6 @@ async fn upsert_episode_shared_rows(
     tx: &mut Transaction<'_, Postgres>,
     input: &SaveEpisodeInput,
 ) -> Result<(), Error> {
-    crate::language_code::insert_language_codes(
-        tx,
-        input.titles.iter().map(|entry| entry.language.as_str()),
-    )
-    .await?;
     let url_details: BTreeMap<&str, (&str, Option<&str>)> = input
         .streaming
         .iter()

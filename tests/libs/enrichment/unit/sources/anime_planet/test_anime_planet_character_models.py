@@ -23,6 +23,9 @@ def test_anime_planet_character_anime_role_known_flags_become_language_codes() -
             "es": [],
             "de": [],
             "ko": [],
+            "br": [RODRIGUES],
+            "it": [WARD],
+            "tw": [],
         },
     )
 
@@ -33,6 +36,23 @@ def test_anime_planet_character_anime_role_known_flags_become_language_codes() -
         "es": [],
         "de": [],
         "ko": [],
+        "pt": [AnimePlanetVoiceActor(**RODRIGUES)],
+        "it": [AnimePlanetVoiceActor(**WARD)],
+        "zh-Hant": [],
+    }
+
+
+def test_anime_planet_character_anime_role_two_flags_of_one_language_join_actors() -> (
+    None
+):
+    role = AnimePlanetCharacterAnimeRole(
+        title="One Piece",
+        url="/anime/one-piece",
+        voice_actors={"us": [SANDS], "gb": [WARD]},
+    )
+
+    assert role.voice_actors == {
+        "en": [AnimePlanetVoiceActor(**SANDS), AnimePlanetVoiceActor(**WARD)]
     }
 
 
@@ -42,15 +62,15 @@ def test_anime_planet_character_anime_role_unknown_flags_become_undetermined_kee
     role = AnimePlanetCharacterAnimeRole(
         title="One Piece",
         url="/anime/one-piece",
-        voice_actors={"jp": [TANAKA], "br": [RODRIGUES], "it": [WARD]},
+        voice_actors={"jp": [TANAKA], "qq": [RODRIGUES], "zz": [WARD]},
     )
 
     assert role.voice_actors == {
         "ja": [AnimePlanetVoiceActor(**TANAKA)],
         "und": [AnimePlanetVoiceActor(**RODRIGUES), AnimePlanetVoiceActor(**WARD)],
     }
-    assert "Anime-Planet flag 'br' names no known language; using und" in caplog.text
-    assert "Anime-Planet flag 'it' names no known language; using und" in caplog.text
+    assert "No language code matches 'qq'; using und" in caplog.text
+    assert "No language code matches 'zz'; using und" in caplog.text
 
 
 def test_anime_planet_character_anime_role_without_voice_actors_returns_empty_dict() -> (

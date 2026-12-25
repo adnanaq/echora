@@ -274,7 +274,9 @@ def test_merge_character_across_providers_and_apply_corrections() -> None:
     assert char.attributes["height"] == "172-174"
     assert "Joy Boy" in char.spoiler_attributes.values()
     assert list(char.images) == sorted(char.images)
-    assert list(char.traits) == sorted(char.traits)
+    assert [trait.key for trait in char.traits] == sorted(
+        trait.key for trait in char.traits
+    )
     assert list(char.sources) == sorted(char.sources)
     page_sources_by_address = {
         (page.page_key.provider, page.page_key.address): page.source

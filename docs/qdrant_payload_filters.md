@@ -106,10 +106,12 @@ Every condition has an optional `clause` field (default: `"must"`):
 
 | Field | Index type | Notes |
 |---|---|---|
-| `genres` | keyword | Array — use `in` operator (e.g. `["Action", "Adventure"]`) |
-| `tags` | keyword | Array — use `in` operator |
-| `demographics` | keyword | Controlled values e.g. `Shounen`, `Seinen`, `Josei`, `Shoujo`, `Kids` — use `in` operator |
-| `content_warnings` | keyword | Controlled values e.g. `Violence`, `Nudity` — use `in` operator |
+| `genres[].key` | keyword | Genre keys — use `in` operator (e.g. `["action", "scifi"]`) |
+| `tags[].key` | keyword | Tag keys — use `in` operator |
+| `demographics[].key` | keyword | Demographic keys e.g. `shounen`, `seinen`, `josei` — use `in` operator |
+| `content_warnings[].key` | keyword | Content warning keys e.g. `violence`, `nudity` — use `in` operator |
+
+Each of these fields holds a list of `{ "key", "name" }` entries, and `genres[].key` matches a work when any of its genres has that key. The value is the key, never the label, so `scifi` matches every work labelled `Sci-Fi`, while `Sci-Fi` matches nothing and returns no error. Keys come from the `key` of each `DefinedTerm` a work's read returns, and of each `DefinedTermFacet` the backend will return.
 
 ### 4. Statistics (per platform)
 
@@ -165,7 +167,7 @@ filters = [
 
 ```json
 { "filters": [
-  { "field": "genres",               "operator": "in",    "value": ["Action"] },
+  { "field": "genres[].key",         "operator": "in",    "value": ["action"] },
   { "field": "year",                 "operator": "range", "value": { "gte": 2023 } },
   { "field": "statistics.mal.score", "operator": "range", "value": { "gte": 7.5 } },
   { "field": "status",               "operator": "eq",    "value": "CANCELLED", "clause": "must_not" }
@@ -174,7 +176,7 @@ filters = [
 
 ```python
 filters = [
-    SearchFilterCondition(field="genres", operator="in", value=["Action"]),
+    SearchFilterCondition(field="genres[].key", operator="in", value=["action"]),
     SearchFilterCondition(field="year", operator="range", value=SearchRange(gte=2023)),
     SearchFilterCondition(field="statistics.mal.score", operator="range", value=SearchRange(gte=7.5)),
     SearchFilterCondition(field="status", operator="eq", value="CANCELLED", clause="must_not"),

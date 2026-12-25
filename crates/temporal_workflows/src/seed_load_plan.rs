@@ -187,11 +187,11 @@ pub fn read_seed_lines(seed_key: &str, seed_text: &str) -> Result<Vec<SeedLine>,
             ))
         })?;
         let seed_line = SeedLine {
-            source_pages: parse_page_keys(&fields.source_pages).map_err(&refuse_line)?,
+            source_pages: parse_page_keys(&fields.source_pages).map_err(refuse_line)?,
             partial_source_pages: parse_page_keys(&fields.partial_source_pages)
-                .map_err(&refuse_line)?,
+                .map_err(refuse_line)?,
         };
-        check_seed_line(&seed_line).map_err(&refuse_line)?;
+        check_seed_line(&seed_line).map_err(refuse_line)?;
         for page_key in &seed_line.source_pages {
             if let Some(first_line_number) =
                 source_line_by_page.insert(page_key.clone(), line_number)

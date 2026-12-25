@@ -491,7 +491,7 @@ pub(crate) async fn upsert_shared_schedule_rows(
 /// Syncs a work's songs, trailers, links, streaming, statistics and broadcast in place, and records its hiatus.
 ///
 /// The save has already added every shared row these reference, with
-/// [`upsert_shared_schedule_rows`] and the language codes.
+/// [`upsert_shared_schedule_rows`].
 ///
 /// # Errors
 ///

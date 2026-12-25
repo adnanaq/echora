@@ -10,6 +10,7 @@ mod anime_schedule_and_stats;
 mod approval;
 mod character;
 mod character_reads;
+mod defined_term;
 mod episode;
 mod episode_airing;
 mod episode_reads;
@@ -17,7 +18,6 @@ mod episode_sync;
 mod episode_sync_writes;
 mod error;
 mod graph_projection;
-mod language_code;
 mod lookup_text;
 mod outbox;
 mod provider_page;
@@ -61,6 +61,8 @@ pub use character::{
 #[doc(inline)]
 pub use character_reads::{VisibleCharacterRecord, VisibleOgraphyEntry, read_visible_character};
 use chrono::{DateTime, Utc};
+#[doc(inline)]
+pub use defined_term::DefinedTermInput;
 #[doc(inline)]
 pub use episode::{
     EpisodeCharacterInput, EpisodeListEntry, EpisodeReference, EpisodeStreamingInput,

@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use postgres_db::{
     AnimeBroadcastInput, AnimeCompanyInput, AnimeContextualRankInput, AnimeExternalSourceInput,
     AnimeHiatusInput, AnimeImageInput, AnimeSourceMaterialInput, AnimeStatisticsInput,
-    AnimeStreamingSourceInput, AnimeThemeSongInput, AnimeTrailerInput, VisibleAnimeRecord,
-    VisibleAnimeRelation, VisibleCharacterRecord, VisibleEpisodeCharacter, VisibleEpisodeRecord,
-    VisibleOgraphyEntry,
+    AnimeStreamingSourceInput, AnimeThemeSongInput, AnimeTrailerInput, DefinedTermInput,
+    VisibleAnimeRecord, VisibleAnimeRelation, VisibleCharacterRecord, VisibleEpisodeCharacter,
+    VisibleEpisodeRecord, VisibleOgraphyEntry,
 };
 use tonic::Status;
 
@@ -15,13 +15,31 @@ use crate::lookup_text::read_enum_number;
 use crate::service::postgres_service_proto::v1::{VisibleAnime, VisibleCharacter, VisibleEpisode};
 use crate::service::shared_proto::v1::{
     AiredDates, Anime, AnimeHiatus, AnimeImages, AnimeRating, AnimeSeason, AnimeStatus, AnimeType,
-    Broadcast, Character, CharacterRole, CompanyEntry, CompanyRole, ContextualRank,
+    Broadcast, Character, CharacterRole, CompanyEntry, CompanyRole, ContextualRank, DefinedTerm,
     EntityType as ProtoEntityType, Episode, EpisodeCharacter, EpisodeRange, ExternalLink, Ography,
     RelatedAnime, RelatedAnimeList, RelatedSourceMaterial, RelatedSourceMaterialList,
     ScoreCalculations, SourceMaterialType, Statistics, StreamingEntry, ThemeEntry, ThemeSong,
     TrailerEntry,
 };
 use postgres_db::to_proto_timestamp;
+
+/// Converts stored defined terms to proto defined terms: the key, the word's one label and its rank.
+pub(crate) fn build_defined_term_entries(defined_terms: Vec<DefinedTermInput>) -> Vec<DefinedTerm> {
+    defined_terms
+        .into_iter()
+        .map(
+            |DefinedTermInput {
+                 key,
+                 name,
+                 provider_rank,
+             }| DefinedTerm {
+                name,
+                key: Some(key),
+                provider_rank: Some(i32::from(provider_rank)),
+            },
+        )
+        .collect()
+}
 
 /// Converts a stored work into the [`VisibleAnime`] reads return.
 ///
@@ -92,7 +110,7 @@ pub(crate) fn build_visible_anime(record: VisibleAnimeRecord) -> Result<VisibleA
             .map(|title| (title.language, title.title))
             .collect(),
         synonyms: record.synonyms,
-        genres: record.genres,
+        genres: build_defined_term_entries(record.genres),
         themes: record
             .themes
             .into_iter()
@@ -101,9 +119,9 @@ pub(crate) fn build_visible_anime(record: VisibleAnimeRecord) -> Result<VisibleA
                 description: theme.description,
             })
             .collect(),
-        demographics: record.demographics,
-        content_warnings: record.content_warnings,
-        tags: record.tags,
+        demographics: build_defined_term_entries(record.demographics),
+        content_warnings: build_defined_term_entries(record.content_warnings),
+        tags: build_defined_term_entries(record.tags),
         sources: record.sources,
         partial_sources: record.partial_sources,
         images: Some(build_anime_images(record.images)?),
@@ -218,7 +236,7 @@ pub(crate) fn build_visible_character(
         roles,
         anime_ids,
         animeography: build_ography(record.animeography)?,
-        traits: record.traits,
+        traits: build_defined_term_entries(record.traits),
         images: record.images,
         mangaography: build_ography(record.mangaography)?,
         name_variations: record.name_variations,

@@ -1,0 +1,94 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT relation.provider AS \"provider!: Provider\",\n               relation.relation_type AS \"relation_type!\",\n               relation.to_page_provider AS \"to_page_provider!\",\n               relation.to_page_address AS \"to_page_address!\",\n               target_page.source AS \"target_page_source?\",\n               target_page.title AS \"target_page_title?\",\n               target.id AS \"target_anime_id?\", target.title AS \"target_title?\",\n               target.type AS \"target_type?\", target.status AS \"target_status?\",\n               target.year AS \"target_year?\", target.episode_count AS \"target_episode_count?\",\n               pair_edge.edge_type AS \"pair_edge_type?\"\n        FROM anime_related_anime relation\n        LEFT JOIN provider_page target_page\n          ON target_page.provider = relation.to_page_provider\n         AND target_page.entity_type = 'anime'\n         AND target_page.address = relation.to_page_address\n        LEFT JOIN anime_source target_link\n          ON target_link.provider = relation.to_page_provider\n         AND target_link.entity_type = 'anime'\n         AND target_link.address = relation.to_page_address\n         AND target_link.anime_id <> relation.from_anime_id\n        LEFT JOIN anime_visible target ON target.id = target_link.anime_id\n        LEFT JOIN graph_edge pair_edge\n          ON pair_edge.from_id = relation.from_anime_id\n         AND pair_edge.from_node_type = 'anime'\n         AND pair_edge.to_id = target.id\n         AND pair_edge.to_node_type = 'anime'\n        WHERE relation.from_anime_id = $1\n        ORDER BY relation.to_page_provider COLLATE \"C\", relation.to_page_address COLLATE \"C\"\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "provider!: Provider",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "relation_type!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "to_page_provider!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 3,
+        "name": "to_page_address!",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 4,
+        "name": "target_page_source?",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 5,
+        "name": "target_page_title?",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 6,
+        "name": "target_anime_id?",
+        "type_info": "Uuid"
+      },
+      {
+        "ordinal": 7,
+        "name": "target_title?",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 8,
+        "name": "target_type?",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 9,
+        "name": "target_status?",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 10,
+        "name": "target_year?",
+        "type_info": "Int2"
+      },
+      {
+        "ordinal": 11,
+        "name": "target_episode_count?",
+        "type_info": "Int4"
+      },
+      {
+        "ordinal": 12,
+        "name": "pair_edge_type?",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      false
+    ]
+  },
+  "hash": "64432c4c32129eeb0c06ec5edf2fb6dd90a37d717101279896e14304c7ab44e8"
+}

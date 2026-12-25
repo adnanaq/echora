@@ -335,6 +335,30 @@ def _populate_related_source_material(
             target_list.items.append(item)
 
 
+def build_defined_term_entries(
+    merged_terms: Sequence[Any],
+) -> list[anime_pb2.DefinedTerm]:
+    """Build the defined terms of one list field, each with its key and rank when the merge set them.
+
+    Args:
+        merged_terms: ``{"name", "key", "provider_rank"}`` entries from the merge.
+
+    Returns:
+        One ``DefinedTerm`` per entry that has a name.
+    """
+    defined_terms: list[anime_pb2.DefinedTerm] = []
+    for merged_term in merged_terms:
+        if not merged_term.get("name"):
+            continue
+        defined_term = anime_pb2.DefinedTerm(name=str(merged_term["name"]))
+        if merged_term.get("key"):
+            defined_term.key = str(merged_term["key"])
+        if merged_term.get("provider_rank") is not None:
+            defined_term.provider_rank = int(merged_term["provider_rank"])
+        defined_terms.append(defined_term)
+    return defined_terms
+
+
 def _populate_media_and_links(msg: anime_pb2.Anime, record: dict[str, Any]) -> None:
     """Populate themes, trailers, external links, streaming, and companies.
 
@@ -465,17 +489,17 @@ def _populate_scalar_and_list_fields(
         )
     for list_field in (
         "atmosphere",
-        "content_warnings",
-        "demographics",
-        "genres",
         "mood",
         "sources",
         "partial_sources",
         "synonyms",
-        "tags",
     ):
         getattr(msg, list_field).extend(
             str(item) for item in (record.get(list_field) or []) if item
+        )
+    for term_field in ("content_warnings", "demographics", "genres", "tags"):
+        getattr(msg, term_field).extend(
+            build_defined_term_entries(record.get(term_field) or [])
         )
 
 
@@ -592,6 +616,23 @@ def _theme_sort_key(theme: anime_pb2.ThemeSong) -> tuple[Any, ...]:
     )
 
 
+def _sort_defined_term_lists(anime: anime_pb2.Anime) -> None:
+    """Sort the genres, tags, demographics and content warnings by key, then name.
+
+    Args:
+        anime: Target ``anime_pb2.Anime`` message mutated in place.
+    """
+    for defined_terms in (
+        anime.content_warnings,
+        anime.demographics,
+        anime.genres,
+        anime.tags,
+    ):
+        defined_terms.sort(
+            key=lambda defined_term: (defined_term.key, defined_term.name)
+        )
+
+
 def sort_anime_proto_lists(anime: anime_pb2.Anime) -> None:
     """Sort every repeated field on ``Anime`` for deterministic change hashing.
 
@@ -600,18 +641,15 @@ def sort_anime_proto_lists(anime: anime_pb2.Anime) -> None:
     """
     for scalar_list in (
         "atmosphere",
-        "content_warnings",
-        "demographics",
-        "genres",
         "mood",
         "sources",
         "partial_sources",
         "synonyms",
-        "tags",
     ):
         items = sorted(getattr(anime, scalar_list))
         del getattr(anime, scalar_list)[:]
         getattr(anime, scalar_list).extend(items)
+    _sort_defined_term_lists(anime)
     anime.images.covers[:] = sorted(anime.images.covers)
     anime.images.posters[:] = sorted(anime.images.posters)
     anime.images.banners[:] = sorted(anime.images.banners)

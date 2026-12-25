@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT trait.key, trait.name, trait.provider_rank\n         FROM character_trait JOIN trait ON trait.key = character_trait.trait_key\n         WHERE character_trait.character_id = $1 ORDER BY trait.key COLLATE \"C\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "key",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "provider_rank",
+        "type_info": "Int2"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "f5f4fc9865c0a87a23ba285035fdc3010dd6480c7d2e52da33a6128b575b8da4"
+}

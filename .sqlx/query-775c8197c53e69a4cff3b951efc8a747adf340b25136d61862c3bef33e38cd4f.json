@@ -1,0 +1,34 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT content_warning.key, content_warning.name, content_warning.provider_rank\n         FROM anime_content_warning JOIN content_warning ON content_warning.key = anime_content_warning.content_warning_key\n         WHERE anime_content_warning.anime_id = $1 ORDER BY content_warning.key COLLATE \"C\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "key",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 2,
+        "name": "provider_rank",
+        "type_info": "Int2"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false,
+      false
+    ]
+  },
+  "hash": "775c8197c53e69a4cff3b951efc8a747adf340b25136d61862c3bef33e38cd4f"
+}

@@ -1,5 +1,6 @@
 """Pydantic models for anime, character, and episode data used across Echora services."""
 
+from collections.abc import Iterable
 from datetime import date, datetime, time
 from enum import StrEnum
 from typing import Annotated
@@ -9,6 +10,7 @@ from common.models.base import ProviderMappedEnum, StrictFieldsModel
 from common.models.language_codes import CountryCode, LanguageCode
 from pydantic import (
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     FiniteFloat,
@@ -752,6 +754,52 @@ class ThemeEntry(StrictFieldsModel):
     description: str | None = Field(None, description="Theme description")
 
 
+def _read_defined_term_name(value: object) -> object:
+    """Read a provider's plain word as a defined term that holds only its name.
+
+    Mappers pass each word as the provider wrote it, and the merge adds the key and the
+    rank. A value that is not a string is returned unchanged, so the model checks it.
+
+    Args:
+        value: A word such as ``"Action"``, or a defined term already in object form.
+
+    Returns:
+        ``{"name": value}`` for a string, otherwise ``value``.
+    """
+    return {"name": value} if isinstance(value, str) else value
+
+
+class DefinedTerm(StrictFieldsModel):
+    """A genre, tag, demographic, content warning or trait.
+
+    - A provider's record holds only the name, as the provider wrote it.
+    - The merge adds the key every spelling of the word shares and the rank of the
+      spelling it kept.
+    - A read gives the key and the word's one label as the name.
+    """
+
+    name: str = Field(description="The word as written, or its one label when read")
+    key: str | None = Field(None, description="Key every spelling of the word shares")
+    provider_rank: PositiveInt | None = Field(
+        None, description="Rank of the kept spelling, the lowest being the best"
+    )
+
+
+DefinedTermValue = Annotated[DefinedTerm, BeforeValidator(_read_defined_term_name)]
+
+
+def build_defined_terms(names: Iterable[str]) -> list[DefinedTerm]:
+    """Build defined terms that hold only a name, as a provider's mapper records them.
+
+    Args:
+        names: Words as the provider wrote them.
+
+    Returns:
+        One defined term per word, without a key or a rank.
+    """
+    return [DefinedTerm(name=name) for name in names]
+
+
 class EpisodeRange(StrictFieldsModel):
     """Represents a range of episodes (e.g., 1-12) or a single episode (range_start=range_end)."""
 
@@ -1012,10 +1060,10 @@ class Anime(StrictFieldsModel):
         default_factory=list,
         description="Studios, producers and licensors, each carrying its roles",
     )
-    content_warnings: list[str] = Field(
+    content_warnings: list[DefinedTermValue] = Field(
         default_factory=list, description="Content warnings"
     )
-    demographics: list[str] = Field(
+    demographics: list[DefinedTermValue] = Field(
         default_factory=list, description="Target demographics (Shounen, Seinen, etc.)"
     )
     ending_themes: list[ThemeSong] = Field(
@@ -1024,7 +1072,9 @@ class Anime(StrictFieldsModel):
     external_sources: list[ExternalLink] = Field(
         default_factory=list, description="External links (official site, social media)"
     )
-    genres: list[str] = Field(default_factory=list, description="Anime genres")
+    genres: list[DefinedTermValue] = Field(
+        default_factory=list, description="Anime genres"
+    )
     mood: list[str] = Field(
         default_factory=list,
         description="Emotional tone feel terms, set by the Agent Service or a correction",
@@ -1054,7 +1104,7 @@ class Anime(StrictFieldsModel):
         default_factory=list, description="Streaming platform information"
     )
     synonyms: list[str] = Field(default_factory=list, description="Alternative titles")
-    tags: list[str] = Field(
+    tags: list[DefinedTermValue] = Field(
         default_factory=list,
         description="Descriptive tags (cast traits, settings, technical notes)",
     )
@@ -1139,7 +1189,7 @@ class Character(StrictFieldsModel):
         default_factory=list,
         description="Anime appearances with role context (from MAL character page)",
     )
-    traits: list[str] = Field(
+    traits: list[DefinedTermValue] = Field(
         default_factory=list,
         description="Character traits/tags (e.g., 'Ninja', 'Pirates', 'Superpowers')",
     )

@@ -21,6 +21,10 @@ def _record(**fields: object) -> dict[str, object]:
     return {"sources": [_MAL_URL], **fields}
 
 
+def _names(entries: list[dict[str, object]]) -> list[object]:
+    return [entry["name"] for entry in entries]
+
+
 def test_first_signal_takes_the_most_trusted_concrete_value() -> None:
     merged = merge_provider_records(
         {
@@ -134,7 +138,7 @@ def test_sources_union_the_offline_seed_and_the_providers() -> None:
 def test_merge_provider_records_partial_sources_kept_out_of_sources(
     seed_sources: list[str],
 ) -> None:
-    merged = merge_provider_records(
+    merged_record = merge_provider_records(
         {
             "anidb": {
                 "sources": [
@@ -148,28 +152,28 @@ def test_merge_provider_records_partial_sources_kept_out_of_sources(
             "partialSources": ["https://myanimelist.net/anime/45447"],
         },
     )
-    assert (merged["sources"], merged["partial_sources"]) == (
+    assert (merged_record["sources"], merged_record["partial_sources"]) == (
         ["https://anidb.net/anime/16517"],
         ["https://myanimelist.net/anime/45447"],
     )
 
 
 def test_merge_provider_records_kitsu_slug_beside_number_keeps_number() -> None:
-    merged = merge_provider_records(
+    merged_record = merge_provider_records(
         {
             "kitsu": _record(sources=["https://kitsu.app/anime/12"]),
             "animeschedule": _record(sources=["https://kitsu.io/anime/one-piece"]),
         },
         {"sources": ["https://kitsu.app/anime/12"]},
     )
-    assert merged["sources"] == ["https://kitsu.app/anime/12"]
+    assert merged_record["sources"] == ["https://kitsu.app/anime/12"]
 
 
 def test_merge_provider_records_kitsu_slug_alone_kept() -> None:
-    merged = merge_provider_records(
+    merged_record = merge_provider_records(
         {"animeschedule": {"sources": ["https://kitsu.io/anime/one-piece"]}}
     )
-    assert merged["sources"] == ["https://kitsu.io/anime/one-piece"]
+    assert merged_record["sources"] == ["https://kitsu.io/anime/one-piece"]
 
 
 def test_numeric_url_survives_when_no_slug_rivals_it() -> None:
@@ -281,8 +285,8 @@ def test_the_most_trusted_provider_decides_the_field() -> None:
             "kitsu": _record(themes=[{"name": "Shounen"}, {"name": "Super Power"}]),
         }
     )
-    assert merged["demographics"] == ["Shounen"]
-    assert merged["genres"] == ["Action"]
+    assert _names(merged["demographics"]) == ["Shounen"]
+    assert _names(merged["genres"]) == ["Action"]
     assert [t["name"] for t in merged["themes"]] == ["Super Power"]
 
 
@@ -305,7 +309,7 @@ def test_field_order_settles_one_provider_using_two_of_its_own_fields() -> None:
     merged = merge_provider_records(
         {"kitsu": _record(genres=["Super Power"], themes=[{"name": "Super Power"}])}
     )
-    assert merged["genres"] == ["Super Power"]
+    assert _names(merged["genres"]) == ["Super Power"]
     assert merged["themes"] == []
 
 
@@ -317,14 +321,14 @@ def test_tags_only_hold_what_nobody_else_claimed() -> None:
         }
     )
     assert [t["name"] for t in merged["themes"]] == ["Military"]
-    assert merged["tags"] == ["bounty hunter"]
+    assert _names(merged["tags"]) == ["bounty hunter"]
 
 
 def test_a_word_no_provider_classified_stays_a_tag() -> None:
     # AniDB files everything as a tag. With nobody else supplying the word,
     # a tag is what it is - we do not second-guess it from a word list.
     merged = merge_provider_records({"anidb": _record(tags=["ecchi"])})
-    assert merged["tags"] == ["ecchi"]
+    assert _names(merged["tags"]) == ["ecchi"]
     assert merged["genres"] == []
 
 
@@ -333,27 +337,110 @@ def test_provider_specific_genres_are_kept_as_genres() -> None:
     merged = merge_provider_records(
         {"anisearch": _record(genres=["Fighting-Shounen", "Ganbatte"])}
     )
-    assert merged["genres"] == ["Fighting-Shounen", "Ganbatte"]
+    assert _names(merged["genres"]) == ["Fighting-Shounen", "Ganbatte"]
 
 
-def test_most_providers_decide_the_spelling() -> None:
-    # AniDB writes everything lowercase. One provider must not decide how a
-    # word is stored when six others disagree.
-    merged = merge_provider_records(
+def test_merge_provider_records_outnumbered_trusted_spelling_wins() -> None:
+    merged_record = merge_provider_records(
         {
-            "mal": _record(genres=["Action"]),
-            "anilist": _record(genres=["Action"]),
-            "anidb": _record(genres=["action"]),
+            "mal": _record(genres=["Sci-Fi"]),
+            "anilist": _record(genres=["Sci Fi"]),
+            "kitsu": _record(genres=["Sci Fi"]),
         }
     )
-    assert merged["genres"] == ["Action"]
+    assert merged_record["genres"] == [
+        {"name": "Sci-Fi", "key": "scifi", "provider_rank": 1}
+    ]
 
 
-def test_the_trusted_provider_breaks_a_spelling_tie() -> None:
-    merged = merge_provider_records(
-        {"mal": _record(genres=["Sci-Fi"]), "anidb": _record(genres=["sci-fi"])}
+def test_merge_provider_records_capitalized_spelling_beats_trusted_lowercase() -> None:
+    merged_record = merge_provider_records(
+        {"anidb": _record(genres=["action"]), "kitsu": _record(genres=["Action"])}
     )
-    assert merged["genres"] == ["Sci-Fi"]
+    assert merged_record["genres"] == [
+        {"name": "Action", "key": "action", "provider_rank": 7}
+    ]
+
+
+def test_merge_provider_records_word_nobody_capitalizes_keeps_lowercase() -> None:
+    merged_record = merge_provider_records({"anidb": _record(tags=["coming of age"])})
+    assert merged_record["tags"] == [
+        {"name": "coming of age", "key": "comingofage", "provider_rank": 103}
+    ]
+
+
+def test_merge_provider_records_lone_provider_ranked_by_global_order() -> None:
+    merged_record = merge_provider_records({"kitsu": _record(genres=["Action"])})
+    assert merged_record["genres"][0]["provider_rank"] == 7
+
+
+def test_merge_provider_records_plural_and_spacing_variants_join_one_word() -> None:
+    merged_record = merge_provider_records(
+        {
+            "anilist": _record(tags=["Aliens", "Super Power"]),
+            "anidb": _record(tags=["alien", "superpowers"]),
+            "kitsu": _record(tags=["Alien", "Superpower"]),
+        }
+    )
+    assert merged_record["tags"] == [
+        {"name": "Aliens", "key": "alien", "provider_rank": 2},
+        {"name": "Super Power", "key": "superpower", "provider_rank": 2},
+    ]
+
+
+def test_merge_provider_records_whitespace_runs_collapse_in_kept_spelling() -> None:
+    merged_record = merge_provider_records(
+        {"anisearch": _record(tags=["Bakumatsu   Meiji Period"])}
+    )
+    assert _names(merged_record["tags"]) == ["Bakumatsu Meiji Period"]
+
+
+def test_merge_provider_records_symbol_only_words_left_out_with_warning(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    merged_record = merge_provider_records(
+        {
+            "anidb": _record(tags=["♀", "Comedy"]),
+            "anilist": _record(genres=["???"], tags=["+"]),
+        }
+    )
+
+    assert merged_record["genres"] == []
+    assert merged_record["tags"] == [
+        {"name": "Comedy", "key": "comedy", "provider_rank": 3}
+    ]
+    for refused_entry in (
+        "anidb tags entry '♀'",
+        "anilist genres entry '???'",
+        "anilist tags entry '+'",
+    ):
+        assert refused_entry in caplog.text
+
+
+def test_merge_provider_records_warning_matching_only_without_spaces_stays_apart() -> (
+    None
+):
+    merged_record = merge_provider_records(
+        {
+            "anilist": _record(content_warnings=["Watersports"]),
+            "anisearch": _record(tags=["Water Sports"]),
+        }
+    )
+    assert _names(merged_record["content_warnings"]) == ["Watersports"]
+    assert merged_record["tags"] == [
+        {"name": "Water Sports", "key": "watersport", "provider_rank": 5}
+    ]
+
+
+def test_merge_provider_records_warning_joins_same_word_from_tag() -> None:
+    merged_record = merge_provider_records(
+        {
+            "anilist": _record(content_warnings=["Watersports"]),
+            "anidb": _record(tags=["watersports"]),
+        }
+    )
+    assert _names(merged_record["content_warnings"]) == ["Watersports"]
+    assert merged_record["tags"] == []
 
 
 def test_differently_written_words_collapse_into_one() -> None:
@@ -365,8 +452,8 @@ def test_differently_written_words_collapse_into_one() -> None:
             "anilist": _record(tags=["Crossdressing"]),
         }
     )
-    assert merged["genres"] == ["Sci-Fi"]
-    assert "science fiction" not in merged["tags"]
+    assert _names(merged["genres"]) == ["Sci-Fi"]
+    assert merged["tags"] == []
     assert [t["name"] for t in merged["themes"]] == ["Cross Dressing"]
 
 
@@ -385,7 +472,7 @@ def test_a_word_promoted_out_of_themes_drops_the_description() -> None:
             "animeschedule": _record(genres=["Magic"]),
         }
     )
-    assert merged["genres"] == ["Magic"]
+    assert _names(merged["genres"]) == ["Magic"]
     assert merged["themes"] == []
 
 
@@ -549,7 +636,7 @@ def test_external_sources_drop_links_another_field_owns() -> None:
 def test_merge_provider_records_kitsu_mapping_links_keep_aggregators_and_drop_provider_pages() -> (
     None
 ):
-    merged = merge_provider_records(
+    merged_record = merge_provider_records(
         {
             "kitsu": {
                 "sources": ["https://kitsu.io/anime/one-piece"],
@@ -569,8 +656,8 @@ def test_merge_provider_records_kitsu_mapping_links_keep_aggregators_and_drop_pr
             }
         }
     )
-    assert merged["sources"] == ["https://kitsu.io/anime/one-piece"]
-    assert [link["platform"] for link in merged["external_sources"]] == [
+    assert merged_record["sources"] == ["https://kitsu.io/anime/one-piece"]
+    assert [link["platform"] for link in merged_record["external_sources"]] == [
         "thetvdb",
         "trakt",
     ]
@@ -636,7 +723,7 @@ def test_synonyms_fold_apostrophe_variants() -> None:
 def test_merge_provider_records_source_material_merged_and_related_anime_left_out() -> (
     None
 ):
-    merged = merge_provider_records(
+    merged_record = merge_provider_records(
         {
             "mal": _record(
                 related_anime={
@@ -660,8 +747,11 @@ def test_merge_provider_records_source_material_merged_and_related_anime_left_ou
             )
         }
     )
-    assert merged["related_source_material"]["ADAPTATION"][0]["title"] == "One Piece"
-    assert "related_anime" not in merged
+    assert (
+        merged_record["related_source_material"]["ADAPTATION"][0]["title"]
+        == "One Piece"
+    )
+    assert "related_anime" not in merged_record
 
 
 def test_streaming_link_filed_as_external_is_moved_not_dropped() -> None:
@@ -689,7 +779,7 @@ def test_streaming_link_filed_as_external_is_moved_not_dropped() -> None:
 def test_merge_provider_records_external_streaming_link_keeps_only_streaming_fields() -> (
     None
 ):
-    merged = merge_provider_records(
+    merged_record = merge_provider_records(
         {
             "anidb": _record(
                 external_sources=[
@@ -704,7 +794,7 @@ def test_merge_provider_records_external_streaming_link_keeps_only_streaming_fie
         }
     )
 
-    assert merged["streaming_sources"] == [
+    assert merged_record["streaming_sources"] == [
         {
             "platform": "crunchyroll",
             "source": "https://crunchyroll.com/series/one-piece",
@@ -743,7 +833,7 @@ def test_a_content_warning_outranks_every_provider() -> None:
             "anilist": _record(content_warnings=["Nudity"]),
         }
     )
-    assert merged["content_warnings"] == ["Nudity"]
+    assert _names(merged["content_warnings"]) == ["Nudity"]
     assert merged["themes"] == []
 
 
@@ -755,7 +845,7 @@ def test_a_warning_does_not_also_sit_in_tags() -> None:
             "anidb": _record(tags=["large breasts"]),
         }
     )
-    assert merged["content_warnings"] == ["Large Breasts"]
+    assert _names(merged["content_warnings"]) == ["Large Breasts"]
     assert merged["tags"] == []
 
 
@@ -766,16 +856,16 @@ def test_words_nobody_flagged_are_untouched_by_the_warning_rule() -> None:
             "anilist": _record(content_warnings=["Nudity"]),
         }
     )
-    assert merged["genres"] == ["Action"]
+    assert _names(merged["genres"]) == ["Action"]
     assert [t["name"] for t in merged["themes"]] == ["Military"]
-    assert merged["content_warnings"] == ["Nudity"]
+    assert _names(merged["content_warnings"]) == ["Nudity"]
 
 
 def test_a_category_entry_without_a_name_is_dropped() -> None:
     merged = merge_provider_records(
         {"mal": _record(genres=[{"name": ""}, {"name": "Action"}, None])}
     )
-    assert merged["genres"] == ["Action"]
+    assert _names(merged["genres"]) == ["Action"]
 
 
 def test_an_unreadable_premiere_date_leaves_the_month_unset(caplog) -> None:
@@ -830,13 +920,13 @@ def test_merge_agent_metadata_reads_the_per_provider_files(tmp_path) -> None:
 
 
 def test_merge_provider_records_titles_keep_first_provider_titles_unchanged() -> None:
-    merged = merge_provider_records(
+    merged_record = merge_provider_records(
         {
             "anidb": _record(titles={"zh-Hans": "海贼王", "zh-Hant": "海贼王"}),
             "anisearch": _record(titles={"de": "One Piece Staffel"}),
         }
     )
-    assert merged["titles"] == {
+    assert merged_record["titles"] == {
         "zh-Hans": "海贼王",
         "zh-Hant": "海贼王",
         "de": "One Piece Staffel",
@@ -846,17 +936,17 @@ def test_merge_provider_records_titles_keep_first_provider_titles_unchanged() ->
 def test_merge_provider_records_titles_language_already_present_keeps_first_provider_title() -> (
     None
 ):
-    merged = merge_provider_records(
+    merged_record = merge_provider_records(
         {
             "anisearch": _record(titles={"de": "Tower of God: Staffel 2"}),
             "anidb": _record(titles={"de": "Kami no Tou"}),
         }
     )
-    assert merged["titles"] == {"de": "Kami no Tou"}
+    assert merged_record["titles"] == {"de": "Kami no Tou"}
 
 
 def test_merge_provider_records_titles_same_text_under_other_language_dropped() -> None:
-    merged = merge_provider_records(
+    merged_record = merge_provider_records(
         {
             "anidb": _record(titles={"zh-Hans": "巴啦啦小魔仙之奇迹舞步"}),
             "anisearch": _record(
@@ -864,23 +954,26 @@ def test_merge_provider_records_titles_same_text_under_other_language_dropped() 
             ),
         }
     )
-    assert merged["titles"] == {"zh-Hans": "巴啦啦小魔仙之奇迹舞步", "ko": "바라라"}
+    assert merged_record["titles"] == {
+        "zh-Hans": "巴啦啦小魔仙之奇迹舞步",
+        "ko": "바라라",
+    }
 
 
 def test_merge_provider_records_titles_later_provider_repeating_title_kept_once() -> (
     None
 ):
-    merged = merge_provider_records(
+    merged_record = merge_provider_records(
         {
             "anidb": _record(titles={"en": "One Piece"}),
             "anisearch": _record(titles={"zh": "海贼王", "zh-Hans": "海贼王"}),
         }
     )
-    assert merged["titles"] == {"en": "One Piece", "zh": "海贼王"}
+    assert merged_record["titles"] == {"en": "One Piece", "zh": "海贼王"}
 
 
 def test_merge_provider_records_titles_none_supplied_leaves_titles_out() -> None:
-    merged = merge_provider_records(
+    merged_record = merge_provider_records(
         {"mal": _record(titles={}), "anisearch": _record(titles={})}
     )
-    assert "titles" not in merged
+    assert "titles" not in merged_record

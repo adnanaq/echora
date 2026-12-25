@@ -29,6 +29,7 @@ from common.models.anime import (
     SourceMaterialType,
     Statistics,
     StreamingEntry,
+    build_defined_terms,
 )
 from common.utils.datetime_utils import (
     normalize_to_utc,
@@ -228,7 +229,7 @@ def anime_from_animeschedule(anime: AnimeScheduleAnime) -> dict[str, Any]:
         source_material=source_material,
         synopsis=anime.description,
         synonyms=synonyms,
-        genres=genres,
+        genres=build_defined_terms(genres),
         companies=companies_from_roles(
             studios=studios,
         ),

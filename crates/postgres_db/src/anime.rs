@@ -581,11 +581,11 @@ async fn save_anime_in_tx(
 
 /// Adds or updates every shared row a work's save references, before the work's row is locked.
 ///
-/// The tables are written in one fixed order, each in sorted key order: language codes,
-/// the country, the shared names and themes, then external sources and trailers. An
-/// episode's save writes its language codes and external sources in the same order before
-/// it locks the episode's row. Every writer therefore takes these locks in one order and
-/// before any entity row, so no two saves can each hold what the other waits for.
+/// The tables are written in one fixed order, each in sorted key order: the shared names
+/// and themes, then external sources and trailers. An episode's save writes its external
+/// sources in the same order before it locks the episode's row. Every writer therefore
+/// takes these locks in one order and before any entity row, so no two saves can each
+/// hold what the other waits for.
 ///
 /// # Errors
 ///
@@ -594,31 +594,6 @@ async fn upsert_anime_shared_rows(
     tx: &mut Transaction<'_, Postgres>,
     input: &SaveAnimeInput,
 ) -> Result<(), Error> {
-    let title_languages = input
-        .details
-        .titles
-        .iter()
-        .map(|entry| entry.language.as_str());
-    let link_languages = input
-        .schedule_and_stats
-        .external_sources
-        .iter()
-        .filter_map(|link| link.language.as_deref());
-    let subtitle_languages = input
-        .schedule_and_stats
-        .streaming_sources
-        .iter()
-        .flat_map(|entry| entry.subtitle_languages.iter().map(String::as_str));
-    crate::language_code::insert_language_codes(
-        tx,
-        title_languages
-            .chain(link_languages)
-            .chain(subtitle_languages),
-    )
-    .await?;
-    if let Some(country_code) = input.country_of_origin.as_deref() {
-        crate::language_code::insert_country_code(tx, country_code).await?;
-    }
     crate::anime_details::upsert_shared_detail_rows(tx, &input.details).await?;
     crate::anime_schedule_and_stats::upsert_shared_schedule_rows(tx, &input.schedule_and_stats)
         .await
@@ -652,7 +627,8 @@ async fn update_anime_row(
             episode_count = $12,
             duration_seconds = $13,
             is_nsfw = $14,
-            country_of_origin = $15,
+            -- sqlx maps no domain parameter; the column's country_code still checks it
+            country_of_origin = $15::text,
             aired_from = $16,
             aired_to = $17,
             score_weighted = $18::float8::numeric(4, 2),
@@ -913,10 +889,21 @@ mod tests {
                     title: "Monster".to_owned(),
                 }],
                 synonyms: vec!["MONSTER".to_owned()],
-                genres: vec!["Mystery".to_owned(), "Thriller".to_owned()],
-                tags: vec!["Psychological".to_owned()],
-                demographics: vec!["Seinen".to_owned()],
-                content_warnings: vec!["Violence".to_owned()],
+                genres: vec![
+                    crate::defined_term::build_test_defined_term("mystery", "Mystery", 1),
+                    crate::defined_term::build_test_defined_term("thriller", "Thriller", 1),
+                ],
+                tags: vec![crate::defined_term::build_test_defined_term(
+                    "psychological",
+                    "Psychological",
+                    2,
+                )],
+                demographics: vec![crate::defined_term::build_test_defined_term(
+                    "seinen", "Seinen", 1,
+                )],
+                content_warnings: vec![crate::defined_term::build_test_defined_term(
+                    "violence", "Violence", 2,
+                )],
                 themes: vec![AnimeThemeInput {
                     name: "Psychological".to_owned(),
                     description: None,

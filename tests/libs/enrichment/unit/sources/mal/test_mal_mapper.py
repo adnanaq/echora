@@ -231,7 +231,11 @@ def test_anime_from_mal_genres_themes_demographics_and_synonyms_mapped() -> None
             synonyms=["OP"],
         )
     )
-    assert (result["genres"], result["demographics"], result["synonyms"]) == (
+    assert (
+        [term["name"] for term in result["genres"]],
+        [term["name"] for term in result["demographics"]],
+        result["synonyms"],
+    ) == (
         ["Action"],
         ["Shounen"],
         ["OP"],

@@ -366,6 +366,11 @@ impl From<sqlx::Error> for Error {
                     ErrorKind::UniqueViolation(db_err.message().to_owned())
                 } else if db_err.is_foreign_key_violation() {
                     ErrorKind::ForeignKeyViolation(db_err.message().to_owned())
+                } else if db_err.is_check_violation() {
+                    // A value a CHECK or domain refuses, such as a language code not in
+                    // canonical form. The same value always fails, so it is the caller's
+                    // to fix, not to retry.
+                    ErrorKind::InvalidArgument(db_err.message().to_owned())
                 } else {
                     match db_err.code().as_deref() {
                         Some(PG_SERIALIZATION_FAILURE) => {
@@ -507,6 +512,10 @@ mod tests {
         let serialization = raise_database_error(&pool, "40001").await;
         assert!(serialization.is_version_conflict());
         assert!(serialization.to_string().contains("version conflict"));
+
+        let check = raise_database_error(&pool, "23514").await;
+        assert!(check.is_invalid_argument());
+        assert!(check.to_string().contains("raised by test"));
 
         let undefined_table = raise_database_error(&pool, "42P01").await;
         assert!(undefined_table.is_database());

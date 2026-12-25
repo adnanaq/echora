@@ -170,6 +170,8 @@ idna==3.20
     #   requests
     #   tldextract
     #   yarl
+inflect==7.6.0
+    # via echora
 iniconfig==2.3.0
     # via pytest
 ir-datasets==0.6.3
@@ -180,6 +182,8 @@ jaconv==0.5.0
     # via
     #   echora
     #   pykakasi
+jaraco-functools==4.6.0
+    # via inflect
 jellyfish==1.2.1
     # via echora
 jinja2==3.1.6
@@ -217,6 +221,10 @@ matplotlib==3.11.2
     # via seaborn
 mdurl==0.1.2
     # via markdown-it-py
+more-itertools==11.2.1
+    # via
+    #   inflect
+    #   jaraco-functools
 mpmath==1.3.0
     # via sympy
 msgpack==1.2.3
@@ -593,6 +601,8 @@ truststore==0.10.5 ; sys_platform != 'emscripten'
     #   httpx2
     #   typesafe-sdk
 ty==0.0.84
+typeguard==4.7.0
+    # via inflect
 typer==0.27.2
     # via transformers
 types-requests==2.33.0.20260906
@@ -614,6 +624,7 @@ typing-extensions==4.16.0
     #   pydantic-core
     #   sentence-transformers
     #   torch
+    #   typeguard
     #   typesafe-sdk
     #   typing-inspection
 typing-inspection==0.4.4

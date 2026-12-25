@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT tag_key FROM anime_tag WHERE anime_id = $1 ORDER BY tag_key",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "tag_key",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "566cb558fb04a11268f2b60b125a70359db09b4bb8f64efd39f936a5fd75732d"
+}

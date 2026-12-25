@@ -23,8 +23,8 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::support::{
-    build_anime_save, insert_unmerged_anime, insert_unmerged_character, link_character_page,
-    link_mal_anime_pages, read_row_versions,
+    build_anime_save, build_defined_term, insert_unmerged_anime, insert_unmerged_character,
+    link_character_page, link_mal_anime_pages, read_row_versions,
 };
 
 fn build_character_save(
@@ -237,7 +237,10 @@ async fn save_character_first_save_stores_every_field_and_sends_created(pool: Pg
     input.favorites = Some(150_000);
     input.name_variations = vec!["Luffy".to_owned(), "Luffy".to_owned()];
     input.nicknames = vec!["Straw Hat".to_owned()];
-    input.traits = vec!["Rubber".to_owned(), "Captain".to_owned()];
+    input.traits = vec![
+        build_defined_term("rubber", "Rubber", 1),
+        build_defined_term("captain", "Captain", 2),
+    ];
     input.images = vec!["https://cdn.example/luffy.jpg".to_owned()];
     input.attributes = BTreeMap::from([("Age".to_owned(), "19".to_owned())]);
     input.spoiler_attributes = BTreeMap::from([
@@ -287,7 +290,7 @@ async fn save_character_first_save_stores_every_field_and_sends_created(pool: Pg
         "SELECT
              ARRAY(SELECT name_variation FROM character_name_variation WHERE character_id = $1 ORDER BY 1),
              ARRAY(SELECT nickname FROM character_nickname WHERE character_id = $1 ORDER BY 1),
-             ARRAY(SELECT trait FROM character_trait WHERE character_id = $1 ORDER BY 1),
+             ARRAY(SELECT trait_key FROM character_trait WHERE character_id = $1 ORDER BY 1),
              ARRAY(SELECT source FROM character_image WHERE character_id = $1 ORDER BY 1)",
     )
     .bind(character_id)
@@ -299,7 +302,7 @@ async fn save_character_first_save_stores_every_field_and_sends_created(pool: Pg
         (
             vec!["Luffy".to_owned()],
             vec!["Straw Hat".to_owned()],
-            vec!["Captain".to_owned(), "Rubber".to_owned()],
+            vec!["captain".to_owned(), "rubber".to_owned()],
             vec!["https://cdn.example/luffy.jpg".to_owned()],
         )
     );
@@ -411,7 +414,7 @@ async fn save_character_changed_save_replaces_details_and_sends_updated(pool: Pg
         .expect("store the work with its source page");
     let character_id = insert_unmerged_character(&pool, "Luffy").await;
     let mut first_input = build_character_save(character_id, 1, "first-hash");
-    first_input.traits = vec!["Rubber".to_owned()];
+    first_input.traits = vec![build_defined_term("rubber", "Rubber", 1)];
     first_input.nicknames = vec!["Straw Hat".to_owned()];
     first_input.animeography = vec![build_appearance("mal", "21", "MAIN")];
     save_character(&pool, &first_input)
@@ -426,7 +429,7 @@ async fn save_character_changed_save_replaces_details_and_sends_updated(pool: Pg
         .expect("set character AI-only fields");
 
     let mut second_input = build_character_save(character_id, 2, "second-hash");
-    second_input.traits = vec!["Captain".to_owned()];
+    second_input.traits = vec![build_defined_term("captain", "Captain", 2)];
     second_input.animeography = vec![build_appearance("mal", "459", "SUPPORTING")];
     let second = save_character(&pool, &second_input)
         .await
@@ -441,14 +444,14 @@ async fn save_character_changed_save_replaces_details_and_sends_updated(pool: Pg
     );
     let stored_lists: (Vec<String>, Vec<String>) = sqlx::query_as(
         "SELECT
-             ARRAY(SELECT trait FROM character_trait WHERE character_id = $1),
+             ARRAY(SELECT trait_key FROM character_trait WHERE character_id = $1),
              ARRAY(SELECT nickname FROM character_nickname WHERE character_id = $1)",
     )
     .bind(character_id)
     .fetch_one(&pool)
     .await
     .expect("read the lists");
-    assert_eq!(stored_lists, (vec!["Captain".to_owned()], Vec::new()));
+    assert_eq!(stored_lists, (vec!["captain".to_owned()], Vec::new()));
     assert_eq!(
         list_character_anime(&pool, character_id)
             .await
@@ -567,7 +570,7 @@ async fn save_character_invalid_fields_return_invalid_argument(pool: PgPool) {
         (
             "blank trait",
             SaveCharacterInput {
-                traits: vec![" ".to_owned()],
+                traits: vec![build_defined_term("rubber", " ", 1)],
                 ..valid_input.clone()
             },
         ),
@@ -996,8 +999,11 @@ async fn save_character_two_characters_adding_crossed_new_traits_at_once_both_su
     for attempt in 0..20 {
         let first_character_id = insert_unmerged_character(&pool, "Luffy").await;
         let second_character_id = insert_unmerged_character(&pool, "Zoro").await;
-        let shared_traits: Vec<String> = (0..30)
-            .map(|trait_number| format!("trait-{attempt}-{trait_number}"))
+        let shared_traits: Vec<_> = (0..30)
+            .map(|trait_number| {
+                let trait_key = format!("trait-{attempt}-{trait_number}");
+                build_defined_term(&trait_key, &trait_key, 1)
+            })
             .collect();
         let mut first_input = build_character_save(first_character_id, 1, "hash");
         first_input.traits = shared_traits.clone();
@@ -1195,7 +1201,10 @@ async fn save_character_with_every_detail(pool: &PgPool) -> SaveCharacterInput {
     let mut character_save = build_character_save(character_id, 1, "1:spike-v1");
     character_save.name_variations = vec!["Spike".to_owned(), "Spiegel".to_owned()];
     character_save.nicknames = vec!["Swimming Bird".to_owned(), "Cowboy".to_owned()];
-    character_save.traits = vec!["Bounty Hunter".to_owned(), "Martial Artist".to_owned()];
+    character_save.traits = vec![
+        build_defined_term("bountyhunter", "Bounty Hunter", 1),
+        build_defined_term("martialartist", "Martial Artist", 2),
+    ];
     character_save.images = vec![
         "https://cdn.example/spike-a.jpg".to_owned(),
         "https://cdn.example/spike-b.jpg".to_owned(),
@@ -1279,5 +1288,33 @@ async fn save_character_removed_entries_delete_only_their_rows(pool: PgPool) {
         let removed_rows = before[table].len() - after[table].len();
         let expected_removals = if table == "graph_edge" { 2 } else { 1 };
         assert_eq!(removed_rows, expected_removals, "{table}");
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_character_trait_shared_by_two_characters_reads_one_label(pool: PgPool) {
+    let first_character_id = insert_unmerged_character(&pool, "Alucard").await;
+    let second_character_id = insert_unmerged_character(&pool, "Seras").await;
+    let mut first_input = build_character_save(first_character_id, 1, "first-hash");
+    first_input.traits = vec![build_defined_term("vampire", "vampire", 103)];
+    save_character(&pool, &first_input)
+        .await
+        .expect("the first character saves");
+    let mut second_input = build_character_save(second_character_id, 1, "second-hash");
+    second_input.traits = vec![build_defined_term("vampire", "Vampire", 5)];
+    save_character(&pool, &second_input)
+        .await
+        .expect("the second character saves");
+
+    for character_id in [first_character_id, second_character_id] {
+        let traits: Vec<(String, String)> =
+            postgres_db::read_visible_character(&pool, character_id)
+                .await
+                .expect("the saved character reads back")
+                .traits
+                .into_iter()
+                .map(|character_trait| (character_trait.key, character_trait.name))
+                .collect();
+        assert_eq!(traits, vec![("vampire".to_owned(), "Vampire".to_owned())]);
     }
 }

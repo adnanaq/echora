@@ -14,6 +14,7 @@ from common.models.anime import (
     Broadcast,
     CharacterRole,
     ContextualRank,
+    DefinedTerm,
     Episode,
     EpisodeRange,
     ProductionStaff,
@@ -280,7 +281,7 @@ def test_anime_language_and_country_fields_hold_standard_codes() -> None:
 
 
 def test_anime_unknown_country_of_origin_becomes_none() -> None:
-    assert _anime(country_of_origin="UK").country_of_origin is None
+    assert _anime(country_of_origin="ZZ").country_of_origin is None
 
 
 def test_streaming_entry_unknown_key_fails() -> None:
@@ -472,3 +473,30 @@ def test_provider_value_found_in_live_data_maps_to_member(
         assert enum(provider_value) is expected
 
     assert caplog.text == ""
+
+
+def test_anime_plain_word_becomes_defined_term_holding_only_name() -> None:
+    anime = _anime(
+        genres=["Action", {"name": "Sci-Fi", "key": "scifi", "provider_rank": 1}]
+    )
+
+    assert anime.genres == [
+        DefinedTerm(name="Action"),
+        DefinedTerm(name="Sci-Fi", key="scifi", provider_rank=1),
+    ]
+
+
+@pytest.mark.parametrize(
+    "term",
+    [
+        {"name": "Action", "provider_rank": 0},
+        {"name": "Action", "weight": 3},
+        {"key": "action"},
+        7,
+    ],
+)
+def test_anime_defined_term_with_rank_below_one_unknown_field_or_no_name_fails(
+    term: object,
+) -> None:
+    with pytest.raises(ValidationError):
+        _anime(tags=[term])

@@ -61,39 +61,39 @@ tags:
 - name: Pirate
 - name: Rebel
 voice_actors:
-- language: Japanese
+- language: ja
   name: Mayumi TANAKA
   url: https://www.anisearch.com/person/19,mayumi-tanaka
-- language: Japanese
+- language: ja
   name: Urara TAKANO
   url: https://www.anisearch.com/person/22,urara-takano
-- language: English
+- language: en
   name: Colleen CLINKENBEARD
   url: https://www.anisearch.com/person/8780,colleen-clinkenbeard
-- language: German
+- language: de
   name: Daniel SCHLAUCH
   url: https://www.anisearch.com/person/3302,daniel-schlauch
-- language: Spanish
+- language: es
   name: Jaime ROCA
   url: https://www.anisearch.com/person/20114,jaime-roca
-- language: Spanish
+- language: es
   name: Desireé GONZÁLEZ
   url: https://www.anisearch.com/person/74867,desiree-gonzalez
-- language: Spanish
+- language: es
   name: Carlos LLADÓ
   url: https://www.anisearch.com/person/20786,carlos-llado
-- language: Spanish
+- language: es
   name: Mireya MENDOZA
   url: https://www.anisearch.com/person/76000,mireya-mendoza
-- language: Spanish
+- language: es
   name: Ayari RIVERA
   url: https://www.anisearch.com/person/105290,ayari-rivera
-- language: French
+- language: fr
   name: Stéphane EXCOFFIER
   url: https://www.anisearch.com/person/20001,stephane-excoffier
-- language: Italian
+- language: it
   name: Gigi ROSA
   url: https://www.anisearch.com/person/20245,gigi-rosa
-- language: Italian
+- language: it
   name: Renato NOVARA
   url: https://www.anisearch.com/person/20247,renato-novara

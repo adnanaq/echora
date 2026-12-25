@@ -1,0 +1,22 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT synonym FROM anime_synonym WHERE anime_id = $1 ORDER BY synonym COLLATE \"C\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "synonym",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false
+    ]
+  },
+  "hash": "e30b0511024c60d18db0f30b1fc5f58e2873b283c161dc0e4db0b0b3bd2b8c74"
+}

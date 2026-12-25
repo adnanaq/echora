@@ -394,7 +394,11 @@ grpc.health.v1.Health/Check                        # Standard gRPC health check 
   "title_english": "Attack on Titan",
   "title_japanese": "進撃の巨人",
   "synopsis": "Humanity fights for survival...",
-  "genres": ["Action", "Drama", "Fantasy"],
+  "genres": [
+    { "key": "action", "name": "Action" },
+    { "key": "drama", "name": "Drama" },
+    { "key": "fantasy", "name": "Fantasy" }
+  ],
   "themes": ["Military", "Survival", "Betrayal"],
   "type": "TV",
   "status": "Completed",

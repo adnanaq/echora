@@ -142,7 +142,7 @@ def test_anime_from_anidb_heading_tags_left_out_of_tags() -> None:
             AniDBTag(id="36", parent_id="2607", name="military"),
         ]
     )
-    assert result["tags"] == ["military"]
+    assert [term["name"] for term in result["tags"]] == ["military"]
 
 
 def test_anime_from_anidb_other_language_titles_become_titles() -> None:
@@ -616,7 +616,7 @@ def test_character_from_anidb_page_trait_groups_joined_into_traits() -> None:
         supernatural_abilities=["Haki"],
     )
     result = character_from_anidb(AniDBCharacter(id=40, name="Luffy"), page_data=page)
-    assert result["traits"] == [
+    assert [term["name"] for term in result["traits"]] == [
         "Gomu Gomu",
         "Scar under left eye",
         "Cheerful",

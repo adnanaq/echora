@@ -15,6 +15,7 @@ use sha2::{Digest as _, Sha256};
 use tonic::Status;
 use uuid::Uuid;
 
+use crate::anime_mapping::{build_defined_term_inputs, sort_defined_terms};
 use crate::anime_relations_mapping::{
     build_page_source_from_url, build_source_material_xref_from_url, parse_anime_target_from_url,
 };
@@ -95,7 +96,7 @@ pub fn build_save_character_input(
         favorites,
         name_variations,
         nicknames,
-        traits,
+        traits: build_defined_term_inputs("trait", traits)?,
         images,
         attributes,
         spoiler_attributes,
@@ -190,8 +191,8 @@ pub fn compute_save_character_hash(character: &Character) -> String {
     canonical_character.anime_ids.clear();
     canonical_character.description = None;
     canonical_character.spoilers = None;
+    sort_defined_terms(&mut canonical_character.traits);
     for list in [
-        &mut canonical_character.traits,
         &mut canonical_character.images,
         &mut canonical_character.name_variations,
         &mut canonical_character.nicknames,
@@ -295,7 +296,10 @@ mod tests {
                     &["https://example.com/x"],
                 ),
             ],
-            traits: vec!["Rubber".to_owned(), "Captain".to_owned()],
+            traits: vec![
+                crate::anime_mapping::build_test_defined_term("rubber", "Rubber", 1),
+                crate::anime_mapping::build_test_defined_term("captain", "Captain", 2),
+            ],
             images: vec!["https://cdn.example/luffy.jpg".to_owned()],
             mangaography: vec![
                 build_ography(

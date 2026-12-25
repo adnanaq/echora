@@ -25,6 +25,7 @@ from common.models.anime import (
     ThemeEntry,
     TrailerEntry,
     VoiceActor,
+    build_defined_terms,
 )
 from common.utils.datetime_utils import (
     determine_anime_season,
@@ -39,9 +40,11 @@ from enrichment.sources.base.page_fetcher import (
     parse_json_response,
     require_json_object,
 )
+from enrichment.sources.base.utils import collect_localized_titles
 from enrichment.sources.kitsu.kitsu_models import (
     KitsuAnime,
     KitsuCategory,
+    KitsuCharacterVoiceAttributes,
     KitsuEpisode,
     KitsuGenre,
     KitsuMapping,
@@ -149,10 +152,15 @@ def anime_from_kitsu(anime: KitsuAnime) -> dict[str, Any]:
                 )
             )
 
+    title_english = titles.en or titles.en_us
     result = Anime(
         title=title,
-        title_english=titles.en,
+        title_english=title_english,
         title_japanese=titles.ja_jp,
+        titles=collect_localized_titles(
+            titles.list_localized_titles(),
+            (title, title_english, titles.en_jp, titles.ja_jp),
+        ),
         synopsis=attrs.synopsis,
         type=AnimeType(attrs.subtype),
         status=AnimeStatus(attrs.status),
@@ -162,7 +170,7 @@ def anime_from_kitsu(anime: KitsuAnime) -> dict[str, Any]:
         season=season,
         is_nsfw=attrs.nsfw,
         rating=rating,
-        genres=anime.genres,
+        genres=build_defined_terms(anime.genres),
         themes=anime.themes,
         synonyms=attrs.abbreviatedTitles,
         sources=[_kitsu_page("anime", anime.id)],
@@ -577,7 +585,9 @@ def _extract_kitsu_character_voices(
                 voice_actors.append(
                     VoiceActor(
                         name=person_name,
-                        language=(casting.get("attributes") or {}).get("locale"),
+                        language=KitsuCharacterVoiceAttributes.model_validate(
+                            casting.get("attributes") or {}
+                        ).locale,
                         sources=[f"https://kitsu.app/people/{person_id}"],
                     ).model_dump(mode="json", exclude_none=True)
                 )

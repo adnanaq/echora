@@ -13,7 +13,11 @@ anime {
   title_japanese: "ワンピース"
   type: ANIME_TYPE_TV
   year: 1999
-  demographics: "Shounen"
+  demographics {
+    name: "Shounen"
+    key: "shounen"
+    provider_rank: 1
+  }
   ending_themes {
     title: "A to Z ~One Piece Edition~ (A to Z〜ONE PIECE Edition〜)"
     artist: "ZZ"
@@ -245,13 +249,41 @@ anime {
       range_end: 968
     }
   }
-  genres: "Action"
-  genres: "Adventure"
-  genres: "Comedy"
-  genres: "Drama"
-  genres: "Fantasy"
-  genres: "Fighting-Shounen"
-  genres: "Ganbatte"
+  genres {
+    name: "Action"
+    key: "action"
+    provider_rank: 1
+  }
+  genres {
+    name: "Adventure"
+    key: "adventure"
+    provider_rank: 1
+  }
+  genres {
+    name: "Comedy"
+    key: "comedy"
+    provider_rank: 5
+  }
+  genres {
+    name: "Drama"
+    key: "drama"
+    provider_rank: 5
+  }
+  genres {
+    name: "Fantasy"
+    key: "fantasy"
+    provider_rank: 1
+  }
+  genres {
+    name: "Fighting-Shounen"
+    key: "fightingshounen"
+    provider_rank: 5
+  }
+  genres {
+    name: "Ganbatte"
+    key: "ganbatte"
+    provider_rank: 5
+  }
   opening_themes {
     title: "BON VOYAGE!"
     artist: "Bon-Bon Blanco"
@@ -543,23 +575,91 @@ anime {
   }
   synonyms: "OP"
   synonyms: "OneP"
-  tags: "Alternative World"
-  tags: "Beastman"
-  tags: "Bionic Powers"
-  tags: "Coming of Age"
-  tags: "Cyborg"
-  tags: "Demon"
-  tags: "Food Preparation"
-  tags: "Guns"
-  tags: "Hero of Strong Character"
-  tags: "Magic"
-  tags: "Martial Arts"
-  tags: "Monster"
-  tags: "Pirate"
-  tags: "Slapstick"
-  tags: "Swords & Co"
-  tags: "Tragedy"
-  tags: "War"
+  tags {
+    name: "Alternative World"
+    key: "alternativeworld"
+    provider_rank: 5
+  }
+  tags {
+    name: "Beastman"
+    key: "beastman"
+    provider_rank: 5
+  }
+  tags {
+    name: "Bionic Powers"
+    key: "bionicpower"
+    provider_rank: 5
+  }
+  tags {
+    name: "Coming of Age"
+    key: "comingofage"
+    provider_rank: 5
+  }
+  tags {
+    name: "Cyborg"
+    key: "cyborg"
+    provider_rank: 5
+  }
+  tags {
+    name: "Demon"
+    key: "demon"
+    provider_rank: 5
+  }
+  tags {
+    name: "Food Preparation"
+    key: "foodpreparation"
+    provider_rank: 5
+  }
+  tags {
+    name: "Guns"
+    key: "gun"
+    provider_rank: 5
+  }
+  tags {
+    name: "Hero of Strong Character"
+    key: "heroofstrongcharacter"
+    provider_rank: 5
+  }
+  tags {
+    name: "Magic"
+    key: "magic"
+    provider_rank: 5
+  }
+  tags {
+    name: "Martial Arts"
+    key: "martialart"
+    provider_rank: 5
+  }
+  tags {
+    name: "Monster"
+    key: "monster"
+    provider_rank: 5
+  }
+  tags {
+    name: "Pirate"
+    key: "pirate"
+    provider_rank: 5
+  }
+  tags {
+    name: "Slapstick"
+    key: "slapstick"
+    provider_rank: 5
+  }
+  tags {
+    name: "Swords & Co"
+    key: "swordco"
+    provider_rank: 5
+  }
+  tags {
+    name: "Tragedy"
+    key: "tragedy"
+    provider_rank: 5
+  }
+  tags {
+    name: "War"
+    key: "war"
+    provider_rank: 5
+  }
   trailers {
     source: "https://www.youtube.com/watch?v=-tviZNY6CSw"
     title: "PV Madman 32, English dub version"

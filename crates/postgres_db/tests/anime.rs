@@ -18,9 +18,9 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::support::{
-    build_anime_save, build_full_anime_details, build_full_company, build_full_schedule_and_stats,
-    build_full_source_material, build_mal_relation, insert_unmerged_anime, link_mal_anime_pages,
-    read_row_versions,
+    build_anime_save, build_defined_term, build_full_anime_details, build_full_company,
+    build_full_schedule_and_stats, build_full_source_material, build_mal_relation,
+    insert_unmerged_anime, link_mal_anime_pages, read_row_versions,
 };
 
 #[sqlx::test(migrations = "./migrations")]
@@ -463,7 +463,10 @@ async fn save_work_with_every_detail(pool: &PgPool) -> SaveAnimeInput {
     });
     let mut anime_save = build_anime_save(anime_id, 1, "every-detail-v1", vec![episode]);
     anime_save.details = build_full_anime_details();
-    anime_save.details.genres.push("Comedy".to_owned());
+    anime_save
+        .details
+        .genres
+        .push(build_defined_term("comedy", "Comedy", 1));
     anime_save.schedule_and_stats = build_full_schedule_and_stats();
     anime_save.relations_and_graph = AnimeRelationsAndGraphInput {
         relations: vec![
@@ -610,7 +613,10 @@ async fn save_anime_removed_entries_delete_only_their_rows(pool: PgPool) {
     let before = read_row_versions(&pool, &WORK_SAVE_TABLES).await;
 
     "every-detail-v2".clone_into(&mut anime_save.merged_record_hash);
-    anime_save.details.genres.retain(|genre| genre != "Comedy");
+    anime_save
+        .details
+        .genres
+        .retain(|genre| genre.key != "comedy");
     anime_save
         .relations_and_graph
         .relations

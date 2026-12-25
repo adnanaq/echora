@@ -6,10 +6,12 @@ common operations used across multiple crawler implementations.
 """
 
 import re
+from collections.abc import Iterable
 from datetime import date
 from pathlib import Path
 
 from common.utils.datetime_utils import ENGLISH_MONTH_NAMES
+from enrichment.utils.text_utils import fold_for_comparison
 
 _DATE_RANGE_SEPARATOR = re.compile(r"\s+to\s+|\s*[–‑]\s*|\s+-\s+")
 _WHITESPACE = re.compile(r"\s+")
@@ -315,3 +317,31 @@ def parse_broadcast_string(
     if match := _BROADCAST_WITH_AT.match(text) or _BROADCAST_WITHOUT_AT.match(text):
         return match.group(1), match.group(2), match.group(3)
     return None, None, None
+
+
+def collect_localized_titles(
+    candidates: Iterable[tuple[str, str | None]],
+    own_titles: Iterable[str | None],
+) -> dict[str, str]:
+    """Key a provider's localized titles by language, leaving out repeats.
+
+    - The first title for a language wins.
+    - A title is left out when it repeats one already kept, the provider's own
+      main, English or Japanese title included, ignoring case and punctuation.
+    - An empty title is left out.
+
+    Args:
+        candidates: Language code and title pairs, in the provider's order.
+        own_titles: The provider's titles that have a field of their own.
+
+    Returns:
+        Titles keyed by language code.
+    """
+    kept = {fold_for_comparison(title) for title in own_titles if title}
+    titles: dict[str, str] = {}
+    for language, title in candidates:
+        key = fold_for_comparison(title) if title else ""
+        if title and key and key not in kept and language not in titles:
+            titles[language] = title
+            kept.add(key)
+    return titles

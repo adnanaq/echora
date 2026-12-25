@@ -326,11 +326,11 @@ class QdrantConfig(EnvSettings):
             "rating": "keyword",
             "source_material": "keyword",
             "is_nsfw": "bool",
-            # Categorical fields
-            "genres": "keyword",
-            "tags": "keyword",
-            "demographics": "keyword",
-            "content_warnings": "keyword",
+            # Categorical fields, filtered by the key every spelling of a word shares
+            "genres[].key": "keyword",
+            "tags[].key": "keyword",
+            "demographics[].key": "keyword",
+            "content_warnings[].key": "keyword",
             # Temporal fields (flattened)
             "year": "integer",
             "season": "keyword",

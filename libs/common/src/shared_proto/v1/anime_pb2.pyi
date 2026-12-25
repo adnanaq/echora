@@ -390,6 +390,16 @@ class ThemeEntry(_message.Message):
     description: str
     def __init__(self, name: _Optional[str] = ..., description: _Optional[str] = ...) -> None: ...
 
+class DefinedTerm(_message.Message):
+    __slots__ = ("name", "key", "provider_rank")
+    NAME_FIELD_NUMBER: _ClassVar[int]
+    KEY_FIELD_NUMBER: _ClassVar[int]
+    PROVIDER_RANK_FIELD_NUMBER: _ClassVar[int]
+    name: str
+    key: str
+    provider_rank: int
+    def __init__(self, name: _Optional[str] = ..., key: _Optional[str] = ..., provider_rank: _Optional[int] = ...) -> None: ...
+
 class EpisodeRange(_message.Message):
     __slots__ = ("range_start", "range_end")
     RANGE_START_FIELD_NUMBER: _ClassVar[int]
@@ -630,7 +640,7 @@ class Character(_message.Message):
     roles: _containers.RepeatedScalarFieldContainer[CharacterRole]
     anime_ids: _containers.RepeatedScalarFieldContainer[str]
     animeography: _containers.RepeatedCompositeFieldContainer[Ography]
-    traits: _containers.RepeatedScalarFieldContainer[str]
+    traits: _containers.RepeatedCompositeFieldContainer[DefinedTerm]
     images: _containers.RepeatedScalarFieldContainer[str]
     mangaography: _containers.RepeatedCompositeFieldContainer[Ography]
     name_variations: _containers.RepeatedScalarFieldContainer[str]
@@ -640,7 +650,7 @@ class Character(_message.Message):
     attributes: _containers.ScalarMap[str, str]
     spoiler_attributes: _containers.ScalarMap[str, str]
     spoilers: str
-    def __init__(self, description: _Optional[str] = ..., favorites: _Optional[int] = ..., id: _Optional[str] = ..., entity_type: _Optional[_Union[EntityType, str]] = ..., name: _Optional[str] = ..., name_native: _Optional[str] = ..., roles: _Optional[_Iterable[_Union[CharacterRole, str]]] = ..., anime_ids: _Optional[_Iterable[str]] = ..., animeography: _Optional[_Iterable[_Union[Ography, _Mapping]]] = ..., traits: _Optional[_Iterable[str]] = ..., images: _Optional[_Iterable[str]] = ..., mangaography: _Optional[_Iterable[_Union[Ography, _Mapping]]] = ..., name_variations: _Optional[_Iterable[str]] = ..., nicknames: _Optional[_Iterable[str]] = ..., sources: _Optional[_Iterable[str]] = ..., voice_actors: _Optional[_Iterable[_Union[VoiceActor, _Mapping]]] = ..., attributes: _Optional[_Mapping[str, str]] = ..., spoiler_attributes: _Optional[_Mapping[str, str]] = ..., spoilers: _Optional[str] = ...) -> None: ...
+    def __init__(self, description: _Optional[str] = ..., favorites: _Optional[int] = ..., id: _Optional[str] = ..., entity_type: _Optional[_Union[EntityType, str]] = ..., name: _Optional[str] = ..., name_native: _Optional[str] = ..., roles: _Optional[_Iterable[_Union[CharacterRole, str]]] = ..., anime_ids: _Optional[_Iterable[str]] = ..., animeography: _Optional[_Iterable[_Union[Ography, _Mapping]]] = ..., traits: _Optional[_Iterable[_Union[DefinedTerm, _Mapping]]] = ..., images: _Optional[_Iterable[str]] = ..., mangaography: _Optional[_Iterable[_Union[Ography, _Mapping]]] = ..., name_variations: _Optional[_Iterable[str]] = ..., nicknames: _Optional[_Iterable[str]] = ..., sources: _Optional[_Iterable[str]] = ..., voice_actors: _Optional[_Iterable[_Union[VoiceActor, _Mapping]]] = ..., attributes: _Optional[_Mapping[str, str]] = ..., spoiler_attributes: _Optional[_Mapping[str, str]] = ..., spoilers: _Optional[str] = ...) -> None: ...
 
 class Episode(_message.Message):
     __slots__ = ("aired_at", "anime_id", "duration_seconds", "episode_number", "is_filler", "id", "entity_type", "is_recap", "score", "season_number", "synopsis", "title", "title_japanese", "title_romaji", "images", "streaming", "sources", "characters", "staff", "titles", "spoilers")
@@ -795,17 +805,17 @@ class Anime(_message.Message):
     title_japanese: str
     type: AnimeType
     year: int
-    content_warnings: _containers.RepeatedScalarFieldContainer[str]
-    demographics: _containers.RepeatedScalarFieldContainer[str]
+    content_warnings: _containers.RepeatedCompositeFieldContainer[DefinedTerm]
+    demographics: _containers.RepeatedCompositeFieldContainer[DefinedTerm]
     ending_themes: _containers.RepeatedCompositeFieldContainer[ThemeSong]
-    genres: _containers.RepeatedScalarFieldContainer[str]
+    genres: _containers.RepeatedCompositeFieldContainer[DefinedTerm]
     opening_themes: _containers.RepeatedCompositeFieldContainer[ThemeSong]
     related_anime: _containers.MessageMap[str, RelatedAnimeList]
     related_source_material: _containers.MessageMap[str, RelatedSourceMaterialList]
     sources: _containers.RepeatedScalarFieldContainer[str]
     streaming_sources: _containers.RepeatedCompositeFieldContainer[StreamingEntry]
     synonyms: _containers.RepeatedScalarFieldContainer[str]
-    tags: _containers.RepeatedScalarFieldContainer[str]
+    tags: _containers.RepeatedCompositeFieldContainer[DefinedTerm]
     themes: _containers.RepeatedCompositeFieldContainer[ThemeEntry]
     trailers: _containers.RepeatedCompositeFieldContainer[TrailerEntry]
     aired_dates: AiredDates
@@ -824,7 +834,7 @@ class Anime(_message.Message):
     spoilers: str
     atmosphere: _containers.RepeatedScalarFieldContainer[str]
     mood: _containers.RepeatedScalarFieldContainer[str]
-    def __init__(self, country_of_origin: _Optional[str] = ..., duration_seconds: _Optional[int] = ..., episode_count: _Optional[int] = ..., id: _Optional[str] = ..., entity_type: _Optional[_Union[EntityType, str]] = ..., month: _Optional[int] = ..., is_nsfw: _Optional[bool] = ..., rating: _Optional[_Union[AnimeRating, str]] = ..., season: _Optional[_Union[AnimeSeason, str]] = ..., source_material: _Optional[_Union[SourceMaterialType, str]] = ..., status: _Optional[_Union[AnimeStatus, str]] = ..., synopsis: _Optional[str] = ..., title: _Optional[str] = ..., title_english: _Optional[str] = ..., title_japanese: _Optional[str] = ..., type: _Optional[_Union[AnimeType, str]] = ..., year: _Optional[int] = ..., content_warnings: _Optional[_Iterable[str]] = ..., demographics: _Optional[_Iterable[str]] = ..., ending_themes: _Optional[_Iterable[_Union[ThemeSong, _Mapping]]] = ..., genres: _Optional[_Iterable[str]] = ..., opening_themes: _Optional[_Iterable[_Union[ThemeSong, _Mapping]]] = ..., related_anime: _Optional[_Mapping[str, RelatedAnimeList]] = ..., related_source_material: _Optional[_Mapping[str, RelatedSourceMaterialList]] = ..., sources: _Optional[_Iterable[str]] = ..., streaming_sources: _Optional[_Iterable[_Union[StreamingEntry, _Mapping]]] = ..., synonyms: _Optional[_Iterable[str]] = ..., tags: _Optional[_Iterable[str]] = ..., themes: _Optional[_Iterable[_Union[ThemeEntry, _Mapping]]] = ..., trailers: _Optional[_Iterable[_Union[TrailerEntry, _Mapping]]] = ..., aired_dates: _Optional[_Union[AiredDates, _Mapping]] = ..., broadcast: _Optional[_Union[Broadcast, _Mapping]] = ..., external_sources: _Optional[_Iterable[_Union[ExternalLink, _Mapping]]] = ..., images: _Optional[_Union[AnimeImages, _Mapping]] = ..., score: _Optional[_Union[ScoreCalculations, _Mapping]] = ..., production_staff: _Optional[_Union[ProductionStaff, _Mapping]] = ..., statistics: _Optional[_Mapping[str, Statistics]] = ..., hiatus: _Optional[_Union[AnimeHiatus, _Mapping]] = ..., titles: _Optional[_Mapping[str, str]] = ..., companies: _Optional[_Iterable[_Union[CompanyEntry, _Mapping]]] = ..., partial_sources: _Optional[_Iterable[str]] = ..., plot: _Optional[str] = ..., setting: _Optional[str] = ..., spoilers: _Optional[str] = ..., atmosphere: _Optional[_Iterable[str]] = ..., mood: _Optional[_Iterable[str]] = ...) -> None: ...
+    def __init__(self, country_of_origin: _Optional[str] = ..., duration_seconds: _Optional[int] = ..., episode_count: _Optional[int] = ..., id: _Optional[str] = ..., entity_type: _Optional[_Union[EntityType, str]] = ..., month: _Optional[int] = ..., is_nsfw: _Optional[bool] = ..., rating: _Optional[_Union[AnimeRating, str]] = ..., season: _Optional[_Union[AnimeSeason, str]] = ..., source_material: _Optional[_Union[SourceMaterialType, str]] = ..., status: _Optional[_Union[AnimeStatus, str]] = ..., synopsis: _Optional[str] = ..., title: _Optional[str] = ..., title_english: _Optional[str] = ..., title_japanese: _Optional[str] = ..., type: _Optional[_Union[AnimeType, str]] = ..., year: _Optional[int] = ..., content_warnings: _Optional[_Iterable[_Union[DefinedTerm, _Mapping]]] = ..., demographics: _Optional[_Iterable[_Union[DefinedTerm, _Mapping]]] = ..., ending_themes: _Optional[_Iterable[_Union[ThemeSong, _Mapping]]] = ..., genres: _Optional[_Iterable[_Union[DefinedTerm, _Mapping]]] = ..., opening_themes: _Optional[_Iterable[_Union[ThemeSong, _Mapping]]] = ..., related_anime: _Optional[_Mapping[str, RelatedAnimeList]] = ..., related_source_material: _Optional[_Mapping[str, RelatedSourceMaterialList]] = ..., sources: _Optional[_Iterable[str]] = ..., streaming_sources: _Optional[_Iterable[_Union[StreamingEntry, _Mapping]]] = ..., synonyms: _Optional[_Iterable[str]] = ..., tags: _Optional[_Iterable[_Union[DefinedTerm, _Mapping]]] = ..., themes: _Optional[_Iterable[_Union[ThemeEntry, _Mapping]]] = ..., trailers: _Optional[_Iterable[_Union[TrailerEntry, _Mapping]]] = ..., aired_dates: _Optional[_Union[AiredDates, _Mapping]] = ..., broadcast: _Optional[_Union[Broadcast, _Mapping]] = ..., external_sources: _Optional[_Iterable[_Union[ExternalLink, _Mapping]]] = ..., images: _Optional[_Union[AnimeImages, _Mapping]] = ..., score: _Optional[_Union[ScoreCalculations, _Mapping]] = ..., production_staff: _Optional[_Union[ProductionStaff, _Mapping]] = ..., statistics: _Optional[_Mapping[str, Statistics]] = ..., hiatus: _Optional[_Union[AnimeHiatus, _Mapping]] = ..., titles: _Optional[_Mapping[str, str]] = ..., companies: _Optional[_Iterable[_Union[CompanyEntry, _Mapping]]] = ..., partial_sources: _Optional[_Iterable[str]] = ..., plot: _Optional[str] = ..., setting: _Optional[str] = ..., spoilers: _Optional[str] = ..., atmosphere: _Optional[_Iterable[str]] = ..., mood: _Optional[_Iterable[str]] = ...) -> None: ...
 
 class AnimeRecord(_message.Message):
     __slots__ = ("anime", "characters", "episodes")

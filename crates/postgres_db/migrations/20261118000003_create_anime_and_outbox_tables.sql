@@ -15,7 +15,7 @@ CREATE TABLE anime (
   episode_count        int NOT NULL DEFAULT 0 CHECK (episode_count >= 0),
   duration_seconds     int CHECK (duration_seconds >= 0),
   is_nsfw              boolean,
-  country_of_origin    text REFERENCES country(code),
+  country_of_origin    country_code,
   synopsis             text,
   plot                 text,
   setting              text,
@@ -49,7 +49,7 @@ CREATE INDEX anime_merged_into_idx
   ON anime(merged_into_anime_id)
   WHERE merged_into_anime_id IS NOT NULL;
 
--- Works by country, and the foreign key check when an unused country is deleted
+-- Works by country, for the browse filter on country of origin
 CREATE INDEX anime_country_of_origin_idx
   ON anime(country_of_origin)
   WHERE country_of_origin IS NOT NULL;

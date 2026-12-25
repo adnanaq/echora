@@ -2,6 +2,7 @@ import pytest
 from enrichment.sources.anisearch.anisearch_anime_models import (
     AniSearchAnime,
     AniSearchCharacter,
+    AniSearchTitleBlock,
 )
 from pydantic import ValidationError
 
@@ -59,7 +60,7 @@ def test_anisearch_anime_chinese_work_with_japanese_release_files_japanese_romaj
         "Mo Dao Zu Shi: Qianchen Pian",
         "The Founder of Diabolism",
         "魔道祖師 前塵編",
-        {"zh": "魔道祖师 前尘篇", "x-jat": "Madou Soshi: Zenjin Hen"},
+        {"zh": "魔道祖师 前尘篇", "ja-Latn": "Madou Soshi: Zenjin Hen"},
     )
 
 
@@ -71,11 +72,54 @@ def test_anisearch_anime_korean_language_code_becomes_ko() -> None:
     )[3] == {"ko": "뽀로로의 대모험", "fr": "Pororo au Royaume des Friandises"}
 
 
-def test_anisearch_anime_hong_kong_code_becomes_zh_hk() -> None:
+@pytest.mark.parametrize(
+    ("flag", "language"),
+    [
+        ("hk", "zh-Hant"),
+        ("tw", "zh-Hant"),
+        ("kp", "ko"),
+        ("kr", "ko"),
+        ("my", "ms"),
+        ("sg", "en"),
+        ("vn", "vi"),
+        ("ph", "fil"),
+        ("ja", "ja"),
+        ("zh", "zh"),
+        ("de", "de"),
+    ],
+)
+def test_anisearch_title_block_flag_becomes_language_of_country(
+    flag: str, language: str
+) -> None:
+    block = AniSearchTitleBlock.model_validate({"language": flag, "title": "Title"})
+
+    assert block.language == language
+
+
+@pytest.mark.parametrize(
+    ("flag", "title", "native_title", "language"),
+    [
+        ("hk", "Siu Sin", "小倩", "zh-Hant"),
+        ("tw", "Buxiang De Yifang", "不詳的一方", "zh-Hant"),
+        ("kp", "Dalam-iwa Goseumdochi", "다람이와 고슴도치", "ko"),
+    ],
+)
+def test_anisearch_anime_flagged_original_title_files_native_script_under_language(
+    flag: str, title: str, native_title: str, language: str
+) -> None:
     assert _title_fields(
-        _block("hk", "Siu Sin", "小倩"),
-        _block("en", "A Chinese Ghost Story"),
-    )[3] == {"zh-HK": "小倩"}
+        _block(flag, title, native_title),
+        _block("en", "English Title"),
+    )[3] == {language: native_title}
+
+
+def test_anisearch_anime_singapore_flag_fills_english_title() -> None:
+    assert _title_fields(
+        _block("sg", "Ikeda Spa: The Story of Aiko San's Wedding Ring"),
+    )[:2] == (
+        "Ikeda Spa: The Story of Aiko San's Wedding Ring",
+        "Ikeda Spa: The Story of Aiko San's Wedding Ring",
+    )
 
 
 def test_anisearch_anime_titles_repeating_another_title_left_out() -> None:

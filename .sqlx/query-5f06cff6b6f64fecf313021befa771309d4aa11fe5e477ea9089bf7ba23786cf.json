@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT anime_theme.theme AS name, theme.description\n        FROM anime_theme\n        JOIN theme ON theme.name = anime_theme.theme\n        WHERE anime_theme.anime_id = $1\n        ORDER BY anime_theme.theme COLLATE \"C\"\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "description",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      true
+    ]
+  },
+  "hash": "5f06cff6b6f64fecf313021befa771309d4aa11fe5e477ea9089bf7ba23786cf"
+}

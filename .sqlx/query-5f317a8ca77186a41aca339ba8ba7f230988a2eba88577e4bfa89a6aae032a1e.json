@@ -1,0 +1,28 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT attribute_name, attribute_value FROM character_attribute\n         WHERE character_id = $1 ORDER BY attribute_name COLLATE \"C\"",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "attribute_name",
+        "type_info": "Text"
+      },
+      {
+        "ordinal": 1,
+        "name": "attribute_value",
+        "type_info": "Text"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      false
+    ]
+  },
+  "hash": "5f317a8ca77186a41aca339ba8ba7f230988a2eba88577e4bfa89a6aae032a1e"
+}

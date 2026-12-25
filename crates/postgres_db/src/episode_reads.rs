@@ -254,8 +254,8 @@ async fn read_episode_titles_and_images(
     details: &mut EpisodeDetails,
 ) -> Result<(), Error> {
     let title_rows = sqlx::query!(
-        "SELECT episode_id, language, title FROM episode_title
-         WHERE episode_id = ANY($1) ORDER BY episode_id, language",
+        r#"SELECT episode_id, language, title FROM episode_title
+         WHERE episode_id = ANY($1) ORDER BY episode_id, language COLLATE "C""#,
         episode_ids
     )
     .fetch_all(&mut **tx)
@@ -272,8 +272,8 @@ async fn read_episode_titles_and_images(
     }
 
     let image_rows = sqlx::query!(
-        "SELECT episode_id, source FROM episode_image
-         WHERE episode_id = ANY($1) ORDER BY episode_id, source",
+        r#"SELECT episode_id, source FROM episode_image
+         WHERE episode_id = ANY($1) ORDER BY episode_id, source COLLATE "C""#,
         episode_ids
     )
     .fetch_all(&mut **tx)
@@ -301,7 +301,7 @@ async fn read_episode_streaming(
         FROM episode_streaming streaming
         JOIN external_source ON external_source.source = streaming.source
         WHERE streaming.episode_id = ANY($1)
-        ORDER BY streaming.episode_id, streaming.source
+        ORDER BY streaming.episode_id, streaming.source COLLATE "C"
         "#,
         episode_ids
     )
@@ -333,7 +333,7 @@ async fn read_episode_page_sources(
         FROM episode_source link
         JOIN provider_page page USING (provider, entity_type, address)
         WHERE link.episode_id = ANY($1) AND NOT page.is_dead AND page.source IS NOT NULL
-        ORDER BY link.episode_id, page.source
+        ORDER BY link.episode_id, page.source COLLATE "C"
         "#,
         episode_ids
     )
@@ -364,13 +364,13 @@ async fn read_episode_characters(
         SELECT appearance.episode_id AS "episode_id!",
                coalesce(
                    character.name,
-                   (array_agg(page.title ORDER BY appearance.character_page_provider,
-                                                  appearance.character_page_address)
+                   (array_agg(page.title ORDER BY appearance.character_page_provider COLLATE "C",
+                                                  appearance.character_page_address COLLATE "C")
                         FILTER (WHERE page.title IS NOT NULL))[1]
                ) AS "name?",
                (array_agg(appearance.role ORDER BY role_order.rank))[1] AS "role!",
                coalesce(
-                   array_agg(page.source ORDER BY page.source) FILTER (WHERE page.source IS NOT NULL),
+                   array_agg(page.source ORDER BY page.source COLLATE "C") FILTER (WHERE page.source IS NOT NULL),
                    '{}'
                ) AS "sources!"
         FROM episode_character appearance
@@ -389,8 +389,8 @@ async fn read_episode_characters(
                  CASE WHEN character.id IS NULL
                       THEN appearance.character_page_provider || ':'
                            || appearance.character_page_address END
-        ORDER BY appearance.episode_id, min(role_order.rank), character.name NULLS LAST,
-                 min(appearance.character_page_provider || ':' || appearance.character_page_address)
+        ORDER BY appearance.episode_id, min(role_order.rank), character.name COLLATE "C" NULLS LAST,
+                 min((appearance.character_page_provider || ':' || appearance.character_page_address) COLLATE "C")
         "#,
         episode_ids
     )

@@ -192,6 +192,30 @@ async fn save_anime_episode_pages_from_two_providers_links_both(pool: PgPool) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn save_episode_title_language_not_in_canonical_form_is_refused_and_writes_nothing(
+    pool: PgPool,
+) {
+    let (_, episode_id) = insert_episode_with_mal_page(&pool, 1, "21:1").await;
+    let mut episode_save = build_episode_save(episode_id, 1, "episode-v1");
+    episode_save.titles = vec![EpisodeTitleInput {
+        language: "ja_JP".to_owned(),
+        title: "アステロイド・ブルース".to_owned(),
+    }];
+
+    let error = save_episode(&pool, &episode_save)
+        .await
+        .expect_err("a non-canonical episode title language must be refused");
+
+    assert!(error.is_invalid_argument(), "{error}");
+    assert!(error.to_string().contains("language_code"), "{error}");
+    let stored_titles: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM episode_title")
+        .fetch_one(&pool)
+        .await
+        .expect("count episode titles");
+    assert_eq!(stored_titles, 0);
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn save_episode_empty_lists_removes_previous_rows(pool: PgPool) {
     let episode_id = create_listed_episode(&pool, build_episode_reference(Uuid::now_v7(), 1))
         .await
@@ -225,10 +249,12 @@ async fn save_episode_empty_lists_removes_previous_rows(pool: PgPool) {
     .await
     .expect("the streaming URL is stored once with its platform");
     assert_eq!(stored_platform, "crunchyroll");
-    let stored_languages: Vec<String> = sqlx::query_scalar("SELECT code FROM language")
-        .fetch_all(&pool)
-        .await
-        .expect("read the language codes");
+    let stored_languages: Vec<String> =
+        sqlx::query_scalar("SELECT language FROM episode_title WHERE episode_id = $1")
+            .bind(episode_id)
+            .fetch_all(&pool)
+            .await
+            .expect("read the language codes");
     assert_eq!(stored_languages, vec!["en".to_owned()]);
     sqlx::query("UPDATE episode SET synopsis = $1, spoilers = $2 WHERE id = $3")
         .bind("Luffy meets Coby aboard Alvida's ship.")

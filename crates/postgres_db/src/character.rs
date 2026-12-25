@@ -24,6 +24,10 @@ use crate::anime_relations::{
     PageLockMode, SourceMaterialXrefInput, lock_anime_pages_shared, lock_source_material_xrefs,
 };
 use crate::begin_read_snapshot;
+use crate::defined_term::{
+    DefinedTermInput, DefinedTermTable, build_defined_term_columns, upsert_defined_terms,
+    validate_defined_terms,
+};
 use crate::outbox::insert_catalogue_outbox_event;
 use crate::provider_page::{
     NamedPageDetails, collect_named_page_details, record_page_sources,
@@ -91,8 +95,8 @@ pub struct SaveCharacterInput {
     pub name_variations: Vec<String>,
     /// Nicknames.
     pub nicknames: Vec<String>,
-    /// Trait names, stored once in the shared `trait` table.
-    pub traits: Vec<String>,
+    /// Traits, each linked by key to its row in the shared `trait` table.
+    pub traits: Vec<DefinedTermInput>,
     /// Image URLs.
     pub images: Vec<String>,
     /// Biographical attributes by name (for example `"Age"`).
@@ -369,7 +373,7 @@ async fn record_character_save_pages(
 /// # use echora_domain::{EntityType, PageKey, Provider};
 /// # use postgres_db::{
 /// #     CharacterAppearanceInput, PageSource, SaveCharacterInput,
-/// #     SaveCharacterOutcome, save_character,
+/// #     SaveCharacterOutcome, DefinedTermInput, save_character,
 /// # };
 /// # async fn example(pool: &PgPool, character_id: Uuid) -> Result<(), Box<dyn std::error::Error>> {
 /// let input = SaveCharacterInput {
@@ -380,7 +384,11 @@ async fn record_character_save_pages(
 ///     favorites: Some(150_000),
 ///     name_variations: vec!["Luffy".to_owned()],
 ///     nicknames: vec!["Straw Hat".to_owned()],
-///     traits: vec!["Rubber".to_owned()],
+///     traits: vec![DefinedTermInput {
+///         key: "rubber".to_owned(),
+///         name: "Rubber".to_owned(),
+///         provider_rank: 1,
+///     }],
 ///     images: Vec::new(),
 ///     attributes: BTreeMap::from([("Age".to_owned(), "19".to_owned())]),
 ///     spoiler_attributes: BTreeMap::new(),
@@ -423,7 +431,12 @@ pub async fn save_character(
 
     let mut tx = pool.begin().await?;
     record_character_save_pages(&mut tx, input).await?;
-    insert_traits(&mut tx, &input.traits).await?;
+    upsert_defined_terms(
+        &mut tx,
+        DefinedTermTable::Trait,
+        &build_defined_term_columns(&input.traits),
+    )
+    .await?;
     record_mangaography_pages(&mut tx, &input.mangaography).await?;
 
     let existing = sqlx::query!(
@@ -529,10 +542,10 @@ fn validate_save_character_input(input: &SaveCharacterInput) -> Result<(), Error
     if input.merge_version < 0 {
         return Err(Error::invalid_argument("merge_version must be >= 0"));
     }
+    validate_defined_terms(&input.traits, "trait")?;
     for (field_name, values) in [
         ("name_variations", &input.name_variations),
         ("nicknames", &input.nicknames),
-        ("traits", &input.traits),
         ("images", &input.images),
     ] {
         if values.iter().any(|value| value.trim().is_empty()) {
@@ -677,37 +690,6 @@ async fn record_mangaography_pages(
     Ok(())
 }
 
-/// Adds the trait names a character's save references to the shared `trait` table.
-///
-/// The names are inserted in sorted order, so two saves adding new traits at once take
-/// their row locks in the same order.
-///
-/// # Errors
-///
-/// Returns a database error when the insert fails.
-async fn insert_traits(tx: &mut Transaction<'_, Postgres>, traits: &[String]) -> Result<(), Error> {
-    let trait_names: Vec<String> = traits
-        .iter()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(str::to_owned)
-        .collect();
-    if trait_names.is_empty() {
-        return Ok(());
-    }
-    sqlx::query!(
-        "INSERT INTO trait (name)
-         SELECT name FROM UNNEST($1::text[]) WITH ORDINALITY AS entry(name, position)
-         ORDER BY position
-         ON CONFLICT (name) DO NOTHING",
-        &trait_names
-    )
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
-}
-
 /// Writes the character's own columns, its new version and its merge metadata.
 ///
 /// The first merge also sets `merged_at`.
@@ -798,17 +780,18 @@ async fn sync_character_traits_and_images(
     tx: &mut Transaction<'_, Postgres>,
     input: &SaveCharacterInput,
 ) -> Result<(), Error> {
-    let traits = sort_unique(&input.traits);
+    let trait_keys = build_defined_term_columns(&input.traits).keys;
     let images = sort_unique(&input.images);
     sqlx::query!(
         "WITH removed AS (
-             DELETE FROM character_trait WHERE character_id = $1 AND trait <> ALL($2::text[])
+             DELETE FROM character_trait
+             WHERE character_id = $1 AND trait_key <> ALL($2::text[])
          )
-         INSERT INTO character_trait (character_id, trait)
-         SELECT $1, trait FROM UNNEST($2::text[]) AS entry(trait)
+         INSERT INTO character_trait (character_id, trait_key)
+         SELECT $1, key FROM UNNEST($2::text[]) AS entry(key)
          ON CONFLICT DO NOTHING",
         input.character_id,
-        &traits,
+        &trait_keys,
     )
     .execute(&mut **tx)
     .await?;

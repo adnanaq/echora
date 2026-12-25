@@ -1,58 +1,137 @@
-"""Decide when two differently-written words are the same word.
+"""Decide when two differently-written words are the same word, and which spelling to keep.
 
-Providers write the same thing several ways. Folding case and punctuation
-catches most of it — ``action`` and ``Action``, ``cross-dressing`` and
-``Cross Dressing`` — but not the ones where the text genuinely differs:
-``science fiction`` against ``Sci-Fi``, ``Superpowers`` against
-``Super Power``.
+Providers write one word several ways: in another case or with other punctuation
+(``Sci-Fi``, ``sci fi``), with or without a space (``Super Power``,
+``Superpower``), and in the plural (``Robot``, ``Robots``). ``build_word_key`` folds
+all of these into one key: it folds case and punctuation, puts every part in
+its singular form with ``inflect``, and ignores spaces.
 
-Those are listed below. Every one was found by comparing all 3,124 words the
-seven providers publish — MAL, AniList, AniDB, Kitsu, Anime-Planet, AniSearch
-and AnimeSchedule — and each was checked by hand. That check is the whole
-point: close-looking words are usually not the same word. ``France`` scores
-77% against ``Romance``, ``sentai`` 83% against ``Hentai``, and ``Shounen Ai``
-82% against ``Shounen`` while meaning something else entirely. Of 26 candidates
-a similarity threshold proposed, 24 were wrong.
+Measured on the 2,827 genres, themes, demographics and tags the seven providers
+use, the rule joins every group that is one word and keeps apart the words that
+only look alike (``Hero``/``Heroine``, ``World War I``/``World War II``,
+``omiai``/``omimai``). Ignoring spaces wrongly joins one pair, AniList's adult
+``Watersports`` and aniSearch's ``Water Sports``, which ``merge_categories``
+keeps apart with ``build_spaced_word_key``.
+
+A rule cannot know that an abbreviation and its expansion are one word, or two
+romanizations of one Japanese word. Those pairs are listed in ``_KEYS_JOINED_BY_HAND``, each
+checked by hand.
 
 There is deliberately no list of genres or themes here. Which field a word
 belongs in is decided by what the providers called it, not by a vocabulary we
-maintain — see ``merge_categories``.
+maintain. See ``merge_categories``.
 """
 
 from __future__ import annotations
 
+from functools import cache
+
+import inflect
 from enrichment.utils.text_utils import fold_for_comparison
 
-# Written differently, meaning the same. Left side and right side both fold to
-# the same key, so either spelling can arrive from any provider.
-_SAME: dict[str, str] = {
+# One word written in a way no rule joins, as build_word_key forms it before this list.
+# Each key maps to the key of the other spelling.
+_KEYS_JOINED_BY_HAND: dict[str, str] = {
     # abbreviation and expansion
-    "science fiction": "sci fi",
-    # singular against plural
-    "delinquent": "delinquents",
-    "detectives": "detective",
-    "high stakes games": "high stakes game",
-    "pet": "pets",
-    "strategy games": "strategy game",
-    "superpowers": "super power",
-    "vampires": "vampire",
-    "video games": "video game",
-    # one word against two
-    "cross dressing": "crossdressing",
-    "iyashi kei": "iyashikei",
+    "sciencefiction": "scifi",
+    # two romanizations of one Japanese word
+    "kaijuu": "kaiju",
+    "shougi": "shogi",
+    # British and American spelling
+    "modelling": "modeling",
+    # the same themes, with and without the trailing Q
+    "lgbtqtheme": "lgbttheme",
     # different ending, same idea
     "anthropomorphism": "anthropomorphic",
 }
 
+# Rank added to an all-lowercase spelling. Larger than any provider's position, so a
+# lowercase spelling, such as everything AniDB writes, ranks below every capitalized one.
+# The PostgreSQL Service keeps a word's label from the lowest rank it has seen.
+LOWERCASE_RANK_PENALTY = 100
 
-def word_key(value: str) -> str:
-    """Return the key every spelling of this word shares.
+_inflect_engine = inflect.engine()
+
+# Plural pronouns, from inflect's own table. inflect gives "us" the singular "me" and
+# "them" the singular "it", which would join the words "Us" and "Me" or "Them" and "It".
+_PLURAL_PRONOUNS = frozenset(inflect.si_pron["nom"]) | frozenset(inflect.si_pron["acc"])
+
+
+def _find_singular_form(word_part: str) -> str:
+    """Find the singular form ``inflect`` gives one part of a word, or the part itself.
 
     Args:
-        value: A genre, theme, demographic or tag as a provider wrote it.
+        word_part: One folded part of a word, such as ``robots``.
+
+    Returns:
+        The singular form, or ``word_part`` when it is not a plural noun.
+    """
+    if word_part in _PLURAL_PRONOUNS:
+        return word_part
+    return _inflect_engine.singular_noun(word_part) or word_part
+
+
+@cache
+def build_spaced_word_key(provider_word: str) -> str:
+    """Build the key of a word with its spaces kept.
+
+    Two words whose keys match only once spaces are ignored, such as ``water sport``
+    and ``watersport``, have different spaced keys.
+
+    Args:
+        provider_word: A genre, theme, demographic, tag, content warning or trait
+            as a provider wrote it.
+
+    Returns:
+        The folded, singular parts of the word joined by single spaces.
+
+    >>> build_spaced_word_key("Water Sports")
+    'water sport'
+    """
+    return " ".join(
+        _find_singular_form(word_part)
+        for word_part in fold_for_comparison(provider_word).split()
+    )
+
+
+@cache
+def build_word_key(provider_word: str) -> str:
+    """Build the key every spelling of this word shares.
+
+    Args:
+        provider_word: A genre, theme, demographic, tag, content warning or trait
+            as a provider wrote it.
 
     Returns:
         A key for grouping. Two values that mean the same word share it.
+
+    >>> build_word_key("Super Powers")
+    'superpower'
+    >>> build_word_key("Science-Fiction") == build_word_key("Sci-Fi")
+    True
     """
-    folded = fold_for_comparison(value)
-    return _SAME.get(folded, folded)
+    folded_key = build_spaced_word_key(provider_word).replace(" ", "")
+    return _KEYS_JOINED_BY_HAND.get(folded_key, folded_key)
+
+
+def rank_spelling(spelling: str, provider_position: int) -> int:
+    """Rank one provider's spelling of a word, the lowest rank being the best.
+
+    - The more trusted the provider, the lower the rank.
+    - An all-lowercase spelling ranks below every capitalized one.
+
+    Args:
+        spelling: The word as the provider wrote it.
+        provider_position: The provider's position in the merge's priority order,
+            counted from 0.
+
+    Returns:
+        The spelling's rank, at least 1.
+
+    >>> rank_spelling("Super Power", 0)
+    1
+    >>> rank_spelling("super power", 2)
+    103
+    """
+    lowercase_penalty = LOWERCASE_RANK_PENALTY if spelling == spelling.lower() else 0
+    return provider_position + 1 + lowercase_penalty

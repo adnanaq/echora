@@ -33,6 +33,7 @@ from common.models.anime import (
     RelatedAnime,
     Statistics,
     VoiceActor,
+    build_defined_terms,
 )
 from common.utils.datetime_utils import (
     determine_anime_season,
@@ -214,7 +215,7 @@ def anime_from_anidb(anime: AniDBAnime, *, anidb_url: str) -> dict[str, Any]:
         season=season,
         sources=sources,
         synonyms=synonyms,
-        tags=tags,
+        tags=build_defined_terms(tags),
         titles=titles,
         aired_dates=aired_dates,
         external_sources=external_sources,

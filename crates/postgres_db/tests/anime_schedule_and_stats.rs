@@ -3,15 +3,17 @@
 mod support;
 
 use postgres_db::{
-    AnimeDetailsInput, AnimeExternalSourceInput, AnimeScheduleAndStatsInput, AnimeStatisticsInput,
-    AnimeStreamingSourceInput, AnimeThemeInput, AnimeThemeSongInput, AnimeTitleInput,
-    AnimeTrailerInput, EpisodeRangeInput, SaveAnimeInput, save_anime,
+    AnimeDetailsInput, AnimeExternalSourceInput, AnimeImageInput, AnimeScheduleAndStatsInput,
+    AnimeStatisticsInput, AnimeStreamingSourceInput, AnimeThemeInput, AnimeThemeSongInput,
+    AnimeTitleInput, AnimeTrailerInput, EpisodeRangeInput, SaveAnimeInput, read_visible_anime,
+    save_anime,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::support::{
-    build_anime_save, build_full_schedule_and_stats, insert_unmerged_anime, read_row_versions,
+    build_anime_save, build_defined_term, build_full_schedule_and_stats, insert_unmerged_anime,
+    read_row_versions,
 };
 
 async fn count_rows(pool: &PgPool, table: &str) -> i64 {
@@ -172,13 +174,19 @@ async fn save_anime_details_shared_by_two_anime_stored_once_with_labels_per_anim
     );
     assert_eq!(count_rows(&pool, "anime_theme").await, 2);
     assert_eq!(
-        read_text_rows(&pool, "SELECT code FROM language ORDER BY code")
-            .await
-            .expect("read the rows"),
+        read_text_rows(
+            &pool,
+            "SELECT language FROM anime_title
+             UNION SELECT language FROM external_source WHERE language IS NOT NULL
+             UNION SELECT language FROM anime_streaming_source_subtitle_language
+             ORDER BY 1"
+        )
+        .await
+        .expect("read the rows"),
         vec!["de", "en", "ja", "pt-BR"]
     );
     assert_eq!(
-        read_text_rows(&pool, "SELECT code FROM country")
+        read_text_rows(&pool, "SELECT DISTINCT country_of_origin FROM anime")
             .await
             .expect("read the rows"),
         vec!["JP"]
@@ -481,4 +489,246 @@ async fn save_anime_changed_added_and_removed_songs_write_only_their_rows(pool: 
             "opening|Tank! (TV edit)|{[1,4)}",
         ]
     );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_language_code_not_in_canonical_form_is_refused_and_writes_nothing(
+    pool: PgPool,
+) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    let valid_save = build_shared_details_save(anime_id, 1, "work-v1", "Official");
+    let mut bad_title = valid_save.clone();
+    bad_title.details.titles[0].language = "de_DE".to_owned();
+    let mut bad_link = valid_save.clone();
+    bad_link.schedule_and_stats.external_sources[0].language = Some("Japanese".to_owned());
+    let mut bad_subtitle = valid_save.clone();
+    bad_subtitle.schedule_and_stats.streaming_sources[0].subtitle_languages =
+        vec!["en".to_owned(), "pt-br".to_owned()];
+
+    for (column, anime_save) in [
+        ("anime_title.language", bad_title),
+        ("external_source.language", bad_link),
+        ("subtitle language", bad_subtitle),
+    ] {
+        let save_error = save_anime(&pool, &anime_save)
+            .await
+            .expect_err(&format!("a non-canonical {column} must be refused"));
+
+        assert!(save_error.is_invalid_argument(), "{column}: {save_error}");
+        assert!(
+            save_error.to_string().contains("language_code"),
+            "{column}: {save_error}"
+        );
+        for child_table in [
+            "anime_title",
+            "anime_external_source",
+            "anime_streaming_source",
+            "external_source",
+        ] {
+            assert_eq!(
+                count_rows(&pool, child_table).await,
+                0,
+                "{column} left rows in {child_table}"
+            );
+        }
+    }
+
+    save_anime(&pool, &valid_save)
+        .await
+        .expect("the same save with canonical codes is stored");
+    assert_eq!(count_rows(&pool, "anime_title").await, 1);
+}
+
+async fn read_tag_labels(
+    pool: &PgPool,
+    anime_id: Uuid,
+) -> Result<Vec<(String, String)>, postgres_db::Error> {
+    Ok(read_visible_anime(pool, anime_id)
+        .await?
+        .tags
+        .into_iter()
+        .map(|tag| (tag.key, tag.name))
+        .collect())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn read_visible_anime_text_lists_sort_by_code_point(pool: PgPool) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    let mut anime_save = build_anime_save(anime_id, 1, "work-v1", Vec::new());
+    anime_save.details.synonyms = vec!["OneP".to_owned(), "OP".to_owned()];
+    anime_save.details.tags = vec![
+        build_defined_term("café", "Café", 1),
+        build_defined_term("cafz", "Cafz", 1),
+    ];
+    anime_save.details.themes = ["Supernatural", "Super Power"]
+        .map(|theme_name| AnimeThemeInput {
+            name: theme_name.to_owned(),
+            description: None,
+        })
+        .into();
+    anime_save.details.images = [
+        "https://cdn.example/1011/cover.jpg",
+        "https://cdn.example/10/cover.jpg",
+    ]
+    .map(|image_url| AnimeImageInput {
+        image_type: "cover".to_owned(),
+        url: image_url.to_owned(),
+    })
+    .into();
+    save_anime(&pool, &anime_save)
+        .await
+        .expect("the work saves");
+
+    let visible_anime = read_visible_anime(&pool, anime_id)
+        .await
+        .expect("the work reads back");
+
+    assert_eq!(visible_anime.synonyms, ["OP", "OneP"]);
+    assert_eq!(
+        visible_anime
+            .tags
+            .iter()
+            .map(|tag| tag.key.as_str())
+            .collect::<Vec<_>>(),
+        ["cafz", "café"]
+    );
+    assert_eq!(
+        visible_anime
+            .themes
+            .iter()
+            .map(|theme| theme.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Super Power", "Supernatural"]
+    );
+    assert_eq!(
+        visible_anime
+            .images
+            .iter()
+            .map(|image| image.url.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "https://cdn.example/10/cover.jpg",
+            "https://cdn.example/1011/cover.jpg"
+        ]
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_term_shared_by_two_works_reads_one_label_from_lowest_rank(pool: PgPool) {
+    let first_anime_id = insert_unmerged_anime(&pool).await;
+    let second_anime_id = insert_unmerged_anime(&pool).await;
+    let mut first_save = build_anime_save(first_anime_id, 1, "first-v1", Vec::new());
+    first_save.details.tags = vec![
+        build_defined_term("alien", "alien", 103),
+        build_defined_term("superpower", "Superpower", 6),
+    ];
+    save_anime(&pool, &first_save)
+        .await
+        .expect("the first work saves");
+    let mut second_save = build_anime_save(second_anime_id, 1, "second-v1", Vec::new());
+    second_save.details.tags = vec![
+        build_defined_term("alien", "Aliens", 2),
+        build_defined_term("superpower", "Superpowers", 2),
+    ];
+    save_anime(&pool, &second_save)
+        .await
+        .expect("the second work saves");
+
+    let shared_labels = vec![
+        ("alien".to_owned(), "Aliens".to_owned()),
+        ("superpower".to_owned(), "Superpowers".to_owned()),
+    ];
+    assert_eq!(
+        read_tag_labels(&pool, first_anime_id)
+            .await
+            .expect("the first work reads back"),
+        shared_labels
+    );
+    assert_eq!(
+        read_tag_labels(&pool, second_anime_id)
+            .await
+            .expect("the second work reads back"),
+        shared_labels
+    );
+    assert_eq!(count_rows(&pool, "tag").await, 2);
+
+    first_save.expected_version = 2;
+    "first-v2".clone_into(&mut first_save.merged_record_hash);
+    first_save.details.tags[1] = build_defined_term("superpower", "Super Power", 1);
+    save_anime(&pool, &first_save)
+        .await
+        .expect("the first work saves a better-ranked spelling");
+
+    let relabeled_labels = vec![
+        ("alien".to_owned(), "Aliens".to_owned()),
+        ("superpower".to_owned(), "Super Power".to_owned()),
+    ];
+    assert_eq!(
+        read_tag_labels(&pool, first_anime_id)
+            .await
+            .expect("the first work reads back"),
+        relabeled_labels
+    );
+    assert_eq!(
+        read_tag_labels(&pool, second_anime_id)
+            .await
+            .expect("the second work reads back"),
+        relabeled_labels
+    );
+    assert_eq!(count_rows(&pool, "tag").await, 2);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_two_works_relabeling_crossed_terms_at_once_both_succeed(pool: PgPool) {
+    for attempt in 0..20 {
+        let term_keys: Vec<String> = (0..30)
+            .map(|term_number| format!("term-{attempt}-{term_number}"))
+            .collect();
+        let build_tags = |provider_rank: i16| -> Vec<_> {
+            term_keys
+                .iter()
+                .map(|term_key| {
+                    build_defined_term(
+                        term_key,
+                        &format!("{term_key} rank {provider_rank}"),
+                        provider_rank,
+                    )
+                })
+                .collect()
+        };
+        let seeding_anime_id = insert_unmerged_anime(&pool).await;
+        let mut seeding_save = build_anime_save(seeding_anime_id, 1, "seed-v1", Vec::new());
+        seeding_save.details.tags = build_tags(50);
+        save_anime(&pool, &seeding_save)
+            .await
+            .expect("the seeding work saves");
+
+        let first_anime_id = insert_unmerged_anime(&pool).await;
+        let second_anime_id = insert_unmerged_anime(&pool).await;
+        let mut first_save = build_anime_save(first_anime_id, 1, "first-v1", Vec::new());
+        first_save.details.tags = build_tags(3);
+        let mut second_save = build_anime_save(second_anime_id, 1, "second-v1", Vec::new());
+        second_save.details.tags = build_tags(2).into_iter().rev().collect();
+
+        let (first_outcome, second_outcome) = tokio::join!(
+            save_anime(&pool, &first_save),
+            save_anime(&pool, &second_save),
+        );
+        first_outcome.expect("the first relabeling save succeeds");
+        second_outcome.expect("the second relabeling save succeeds");
+
+        let stored_labels: Vec<(String, i16)> =
+            sqlx::query_as("SELECT name, provider_rank FROM tag WHERE key = ANY($1) ORDER BY key")
+                .bind(&term_keys)
+                .fetch_all(&pool)
+                .await
+                .expect("read the labels");
+        assert_eq!(stored_labels.len(), 30, "attempt {attempt}");
+        assert!(
+            stored_labels
+                .iter()
+                .all(|(name, provider_rank)| *provider_rank == 2 && name.ends_with("rank 2")),
+            "attempt {attempt}: {stored_labels:?}"
+        );
+    }
 }

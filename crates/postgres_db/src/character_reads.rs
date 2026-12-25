@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::{CharacterAnime, Error, begin_read_snapshot};
+use crate::{CharacterAnime, DefinedTermInput, Error, begin_read_snapshot};
 
 /// One work, manga or novel in a character's animeography or mangaography.
 ///
@@ -46,8 +46,8 @@ pub struct VisibleCharacterRecord {
     pub name_variations: Vec<String>,
     /// Nicknames.
     pub nicknames: Vec<String>,
-    /// Traits.
-    pub traits: Vec<String>,
+    /// Traits, each with its one label.
+    pub traits: Vec<DefinedTermInput>,
     /// Images.
     pub images: Vec<String>,
     /// Typed attributes map.
@@ -109,7 +109,7 @@ pub async fn read_visible_character(
         FROM character_source link
         JOIN provider_page page USING (provider, entity_type, address)
         WHERE link.character_id = $1 AND NOT page.is_dead AND page.source IS NOT NULL
-        ORDER BY page.source
+        ORDER BY page.source COLLATE "C"
         "#,
         character_id
     )
@@ -146,7 +146,7 @@ pub async fn read_visible_character(
 struct CharacterProfile {
     name_variations: Vec<String>,
     nicknames: Vec<String>,
-    traits: Vec<String>,
+    traits: Vec<DefinedTermInput>,
     images: Vec<String>,
     attributes: BTreeMap<String, String>,
     spoiler_attributes: BTreeMap<String, String>,
@@ -158,33 +158,36 @@ async fn read_character_profile(
     character_id: Uuid,
 ) -> Result<CharacterProfile, Error> {
     let name_variations = sqlx::query_scalar!(
-        "SELECT name_variation FROM character_name_variation
-         WHERE character_id = $1 ORDER BY name_variation",
+        r#"SELECT name_variation FROM character_name_variation
+         WHERE character_id = $1 ORDER BY name_variation COLLATE "C""#,
         character_id
     )
     .fetch_all(&mut **tx)
     .await?;
     let nicknames = sqlx::query_scalar!(
-        "SELECT nickname FROM character_nickname WHERE character_id = $1 ORDER BY nickname",
+        r#"SELECT nickname FROM character_nickname WHERE character_id = $1 ORDER BY nickname COLLATE "C""#,
         character_id
     )
     .fetch_all(&mut **tx)
     .await?;
-    let traits = sqlx::query_scalar!(
-        "SELECT trait FROM character_trait WHERE character_id = $1 ORDER BY trait",
+    let traits = sqlx::query_as!(
+        DefinedTermInput,
+        r#"SELECT trait.key, trait.name, trait.provider_rank
+         FROM character_trait JOIN trait ON trait.key = character_trait.trait_key
+         WHERE character_trait.character_id = $1 ORDER BY trait.key COLLATE "C""#,
         character_id
     )
     .fetch_all(&mut **tx)
     .await?;
     let images = sqlx::query_scalar!(
-        "SELECT source FROM character_image WHERE character_id = $1 ORDER BY source",
+        r#"SELECT source FROM character_image WHERE character_id = $1 ORDER BY source COLLATE "C""#,
         character_id
     )
     .fetch_all(&mut **tx)
     .await?;
     let attributes = sqlx::query!(
-        "SELECT attribute_name, attribute_value FROM character_attribute
-         WHERE character_id = $1 ORDER BY attribute_name",
+        r#"SELECT attribute_name, attribute_value FROM character_attribute
+         WHERE character_id = $1 ORDER BY attribute_name COLLATE "C""#,
         character_id
     )
     .fetch_all(&mut **tx)
@@ -193,8 +196,8 @@ async fn read_character_profile(
     .map(|attribute| (attribute.attribute_name, attribute.attribute_value))
     .collect();
     let spoiler_attributes = sqlx::query!(
-        "SELECT spoiler_name, spoiler_value FROM character_spoiler_attribute
-         WHERE character_id = $1 ORDER BY spoiler_name",
+        r#"SELECT spoiler_name, spoiler_value FROM character_spoiler_attribute
+         WHERE character_id = $1 ORDER BY spoiler_name COLLATE "C""#,
         character_id
     )
     .fetch_all(&mut **tx)
@@ -252,13 +255,13 @@ async fn read_character_animeography(
         r#"
         SELECT coalesce(
                    anime.title,
-                   (array_agg(page.title ORDER BY appearance.anime_page_provider,
-                                                  appearance.anime_page_address)
+                   (array_agg(page.title ORDER BY appearance.anime_page_provider COLLATE "C",
+                                                  appearance.anime_page_address COLLATE "C")
                         FILTER (WHERE page.title IS NOT NULL))[1]
                ) AS "title?",
                (array_agg(appearance.role ORDER BY role_order.rank))[1] AS "role!",
                coalesce(
-                   array_agg(page.source ORDER BY page.source) FILTER (WHERE page.source IS NOT NULL),
+                   array_agg(page.source ORDER BY page.source COLLATE "C") FILTER (WHERE page.source IS NOT NULL),
                    '{}'
                ) AS "sources!"
         FROM character_animeography appearance
@@ -276,8 +279,8 @@ async fn read_character_animeography(
         GROUP BY anime.id, anime.title,
                  CASE WHEN anime.id IS NULL
                       THEN appearance.anime_page_provider || ':' || appearance.anime_page_address END
-        ORDER BY min(role_order.rank), anime.title NULLS LAST,
-                 min(appearance.anime_page_provider || ':' || appearance.anime_page_address)
+        ORDER BY min(role_order.rank), anime.title COLLATE "C" NULLS LAST,
+                 min((appearance.anime_page_provider || ':' || appearance.anime_page_address) COLLATE "C")
         "#,
         character_id
     )
@@ -299,13 +302,13 @@ async fn read_character_mangaography(
         r#"
         SELECT coalesce(
                    material.title,
-                   (array_agg(xref.title ORDER BY appearance.source_material_provider,
-                                                  appearance.source_material_external_id)
+                   (array_agg(xref.title ORDER BY appearance.source_material_provider COLLATE "C",
+                                                  appearance.source_material_external_id COLLATE "C")
                         FILTER (WHERE xref.title IS NOT NULL))[1]
                ) AS "title?",
                (array_agg(appearance.role ORDER BY role_order.rank))[1] AS "role!",
                coalesce(
-                   array_agg(xref.source ORDER BY xref.source) FILTER (WHERE xref.source IS NOT NULL),
+                   array_agg(xref.source ORDER BY xref.source COLLATE "C") FILTER (WHERE xref.source IS NOT NULL),
                    '{}'
                ) AS "sources!"
         FROM character_mangaography appearance
@@ -319,9 +322,9 @@ async fn read_character_mangaography(
                  CASE WHEN material.id IS NULL
                       THEN appearance.source_material_provider || ':'
                            || appearance.source_material_external_id END
-        ORDER BY min(role_order.rank), material.title NULLS LAST,
-                 min(appearance.source_material_provider || ':'
-                     || appearance.source_material_external_id)
+        ORDER BY min(role_order.rank), material.title COLLATE "C" NULLS LAST,
+                 min((appearance.source_material_provider || ':'
+                     || appearance.source_material_external_id) COLLATE "C")
         "#,
         character_id
     )
