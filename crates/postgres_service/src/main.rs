@@ -20,7 +20,7 @@ use common::{CommonSettings, init_telemetry};
 use event_bus::{EventBus, StreamReplicas};
 use mimalloc::MiMalloc;
 use opentelemetry_http::HeaderExtractor;
-use postgres_db::{connect_pool, run_migrations};
+use postgres_db::{ACQUIRE_TIMEOUT, STATEMENT_TIMEOUT, connect_pool, run_migrations};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tonic::codec::CompressionEncoding;
 use tonic::codegen::http;
@@ -53,6 +53,30 @@ const NATS_CLIENT_NAME: &str = SERVICE_NAME;
 /// logs one warning every few seconds rather than a flood.
 const STREAM_SETUP_RETRY_WAIT: Duration = Duration::from_secs(5);
 
+/// Most connections the gRPC handlers use at once.
+///
+/// Each replica opens this many plus [`RELAY_CONNECTIONS`], and all replicas together must stay
+/// below PostgreSQL's `max_connections`, 100 by default.
+const REQUEST_CONNECTIONS: u32 = 10;
+
+/// Connections kept for the outbox relay, which runs one statement at a time.
+///
+/// They are apart from [`REQUEST_CONNECTIONS`], so blocked requests never stop saved events
+/// from being published.
+const RELAY_CONNECTIONS: u32 = 1;
+
+/// Longest a request may take, from its headers to its answer.
+///
+/// An expired request is dropped, which rolls its transaction back, and its caller gets
+/// `CANCELLED`. The Update Service gives up on its shortest calls after 30 seconds, so ending
+/// here first tells it the outcome and leaves no work running that nobody waits for.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+const _: () = assert!(
+    ACQUIRE_TIMEOUT.as_millis() + STATEMENT_TIMEOUT.as_millis() < REQUEST_TIMEOUT.as_millis(),
+    "REQUEST_TIMEOUT must leave room for a connection wait and a full statement, or it hides the database's own error"
+);
+
 /// Starts the PostgreSQL Service's gRPC server and runs until `SIGINT` or `SIGTERM`.
 ///
 /// The JetStream streams are set up in the background after every connect to NATS, retried
@@ -75,8 +99,9 @@ async fn main() -> anyhow::Result<()> {
     let interrupt_signal = signal(SignalKind::interrupt())?;
     let terminate_signal = signal(SignalKind::terminate())?;
 
-    let pool = connect_pool(&database_url, 10).await?;
-    run_migrations(&pool).await?;
+    run_migrations(&database_url).await?;
+    let request_pool = connect_pool(&database_url, REQUEST_CONNECTIONS).await?;
+    let relay_pool = connect_pool(&database_url, RELAY_CONNECTIONS).await?;
 
     // Reads and saves never wait for NATS, since saved rows wait in the outbox until it answers.
     // The connection lives as long as `event_bus`, and the streams are set up after every connect.
@@ -88,7 +113,7 @@ async fn main() -> anyhow::Result<()> {
     );
     // The relay publishes the rows saves wrote, and is started again if it ever exits.
     let outbox_relay = OutboxRelay::new(
-        pool.clone(),
+        relay_pool,
         event_bus.jetstream().clone(),
         &opentelemetry::global::meter(SERVICE_NAME),
     );
@@ -101,12 +126,14 @@ async fn main() -> anyhow::Result<()> {
 
     let providers_without_review =
         read_providers_without_review(|setting_name| std::env::var(setting_name).ok());
-    let grpc_service =
-        PostgresServiceServer::new(PostgresGrpcService::new(pool, providers_without_review))
-            .max_decoding_message_size(MAX_PAGE_MESSAGE_BYTES)
-            .max_encoding_message_size(MAX_PAGE_MESSAGE_BYTES)
-            .accept_compressed(CompressionEncoding::Gzip)
-            .send_compressed(CompressionEncoding::Gzip);
+    let grpc_service = PostgresServiceServer::new(PostgresGrpcService::new(
+        request_pool,
+        providers_without_review,
+    ))
+    .max_decoding_message_size(MAX_PAGE_MESSAGE_BYTES)
+    .max_encoding_message_size(MAX_PAGE_MESSAGE_BYTES)
+    .accept_compressed(CompressionEncoding::Gzip)
+    .send_compressed(CompressionEncoding::Gzip);
 
     tracing::event!(
         name: "postgres_service.server.starting",
@@ -117,6 +144,7 @@ async fn main() -> anyhow::Result<()> {
 
     Server::builder()
         .trace_fn(build_request_span)
+        .timeout(REQUEST_TIMEOUT)
         .add_service(health_service)
         .add_service(grpc_service)
         .serve_with_shutdown(

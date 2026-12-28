@@ -18,7 +18,7 @@ use postgres_db::{
     save_anime,
 };
 use prost::Message as _;
-use sqlx::{AssertSqlSafe, PgPool};
+use sqlx::{AssertSqlSafe, ConnectOptions as _, PgPool};
 use url::Url;
 use uuid::Uuid;
 
@@ -26,8 +26,9 @@ use crate::support::build_defined_term;
 
 #[sqlx::test(migrations = false)]
 async fn lookup_and_name_tables_migrate_and_seed_expected_rows(pool: PgPool) -> Result<(), Error> {
-    run_migrations(&pool).await?;
-    run_migrations(&pool).await?;
+    let database_url = pool.connect_options().to_url_lossy();
+    run_migrations(database_url.as_str()).await?;
+    run_migrations(database_url.as_str()).await?;
 
     let provider_count = sqlx::query_scalar!("SELECT COUNT(*) FROM provider")
         .fetch_one(&pool)

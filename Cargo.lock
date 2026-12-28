@@ -2153,6 +2153,7 @@ dependencies = [
  "tokio",
  "tonic",
  "tonic-health",
+ "tonic-prost",
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
