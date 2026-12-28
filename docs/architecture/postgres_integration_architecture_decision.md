@@ -288,7 +288,7 @@ Sources: [Rust API Guidelines checklist](https://rust-lang.github.io/api-guideli
 
 ## Planned Fixes
 
-None of these loses or corrupts data today. The issue that fixes each one is in brackets, or in the last column. Three come first: the missing regression tests (ECHO-195), since most of the refactors wait for them, then database errors that reach callers and are not logged (ECHO-196), then time limits (ECHO-197), since a blocked request can hold a connection indefinitely. Fixes to corrections, words and character fields have IDs that start with C and are in [[Database Schema#Known gaps|Database Schema]].
+None of these loses or corrupts data today. The issue that fixes each one is in brackets, or in the last column. Three come first: ~~the missing regression tests (ECHO-195), since most of the refactors wait for them~~, ~~then database errors that reach callers and are not logged (ECHO-196)~~, then time limits (ECHO-197), since a blocked request can hold a connection indefinitely. Fixes to corrections, words and character fields have IDs that start with C and are in [[Database Schema#Known gaps|Database Schema]].
 
 ### High
 
@@ -301,12 +301,12 @@ None of these loses or corrupts data today. The issue that fixes each one is in 
 - *Fix:* give `insert_outbox_row` an already encoded subject and payload, produced by an encoder the caller supplies. Key `LookupText` on domain enums in `echora_domain`.
 - *Constraint:* the outbox row must still be written in the save's transaction. The event contains values read under lock (version, database time), so the encoder has to run inside that transaction. Moving the insert to after the commit would be a regression.
 
-**H2. Internal error text goes to callers and is never logged.** (ECHO-196)
+~~**H2. Internal error text goes to callers and is never logged.** (ECHO-196)~~
 
-- `map_db_error` (`svc/service.rs:80-93`) sends `err.to_string()` for every class, including `INTERNAL`. For database errors that is raw driver text (`db/error.rs:326`).
-- `Display` also appends the backtrace when one was captured (`db/error.rs:328-334`). Capture depends on `RUST_BACKTRACE` or `RUST_LIB_BACKTRACE` ([std::backtrace](https://doc.rust-lang.org/std/backtrace/index.html)). No Dockerfile or Compose file sets them, so this part is latent.
-- No RPC path logs an internal error, so the server has no record of it.
-- *Fix:* change `map_db_error`, not `Display`. `docs/rust-guidelines.txt` requires `Display` to print the backtrace. In the `INTERNAL` branch, log the full error and return a fixed message. Client-fault messages can keep the library's summary, without the backtrace.
+- ~~`map_db_error` (`svc/service.rs:80-93`) sends `err.to_string()` for every class, including `INTERNAL`. For database errors that is raw driver text (`db/error.rs:326`).~~
+- ~~`Display` also appends the backtrace when one was captured (`db/error.rs:328-334`). Capture depends on `RUST_BACKTRACE` or `RUST_LIB_BACKTRACE` ([std::backtrace](https://doc.rust-lang.org/std/backtrace/index.html)). No Dockerfile or Compose file sets them, so this part is latent.~~
+- ~~No RPC path logs an internal error, so the server has no record of it.~~
+- ~~*Fix:* change `map_db_error`, not `Display`. `docs/rust-guidelines.txt` requires `Display` to print the backtrace. In the `INTERNAL` branch, log the full error and return a fixed message. Client-fault messages can keep the library's summary, without the backtrace.~~
 - ECHO-182 sends the Rust logs to Loki, where these errors become searchable.
 
 ### Medium
@@ -531,7 +531,7 @@ These pin behaviour that a planned fix changes. A failure here is expected; a fa
 | Fix | Tests |
 | --- | --- |
 | H1 | The two stored-byte tests move with the encoder. Their bytes must not change |
-| H2 | None. `every_rpc_database_failure_returns_internal` checks only codes. `display_captured_backtrace_follows_summary` must **not** change. `map_db_error_unique_violation_returns_failed_precondition` needs the constraint name in the message, and `map_db_error_maps_precondition_failed_to_failed_precondition` needs the refusal text, so only the `INTERNAL` message can become fixed text |
+| ~~H2~~ | ~~None. `every_rpc_database_failure_returns_internal` checks only codes. `display_captured_backtrace_follows_summary` must **not** change. `map_db_error_unique_violation_returns_failed_precondition` needs the constraint name in the message, and `map_db_error_maps_precondition_failed_to_failed_precondition` needs the refusal text, so only the `INTERNAL` message can become fixed text~~ |
 | M2 | The two `store_page_*` approval tests, which compare proposal bytes, and `decide_approval_invalid_request_returns_error` |
 | M3 | `error_kind_predicates_match_variants` and `map_db_error_maps_error_kinds_to_expected_grpc_codes` (both pin `PoolTimedOut`), `every_rpc_database_failure_returns_internal`, and `relay_batch_closed_pool_names_claim_step` if the error text changes. `from_database_error_classifies_sqlstate` needs new cases, not changed ones |
 | M4, reported as `INVALID_ARGUMENT` | `load_anime_stored_invalid_episode_address_returns_invalid_argument`, `load_anime_stored_episode_page_url_not_url_returns_invalid_argument`, `helpers_reject_unknown_values_and_corrupt_gzip` |
@@ -563,9 +563,9 @@ These pin behaviour that a planned fix changes. A failure here is expected; a fa
 
 ### Missing tests
 
-The struck-through ones are built (ECHO-195). The others come with the change they protect.
+The struck-through ones are built. The others come with the change they protect.
 
-1. An `INTERNAL` status contains no driver text, and the server logs the error. (ECHO-196)
+1. ~~An `INTERNAL` status contains no driver text, and the server logs the error. (ECHO-196)~~
 2. `40P01`, `23502`, `23P01`, `55P03` and `57014` are classified as intended. (ECHO-198)
 3. A blocked statement ends at the configured limit and its connection returns to the pool. The test must use `connect_pool`, not the pool from `#[sqlx::test]`. (ECHO-197)
 4. The database refuses a second open review for one page, without relying on the advisory lock. Today's test repeats the answer one at a time. (ECHO-200)

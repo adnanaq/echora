@@ -167,6 +167,8 @@ a catalogue event reaches `ANIME_DLQ`.
 
 Echora uses **W3C Trace Context** for propagation.
 
+The PostgreSQL Service starts a span for every call, except health checks, and joins the caller's trace when the request carries a `traceparent` header. A database failure appears in that span as an event with the real error, which the caller never sees. The Update Service sends no `traceparent` yet, so its calls start their own traces.
+
 #### Sampling Policy
 - **Errors**: 100% of traces with an `ERROR` status are kept.
 - **Slow Requests**: 100% of traces > 2s are kept.

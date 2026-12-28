@@ -55,6 +55,14 @@ The server also answers `grpc.health.v1.Health`.
 | Unique violation, precondition failed | `FAILED_PRECONDITION` | No |
 | Anything else | `INTERNAL` | Yes |
 
+A caller's own mistake keeps the error's message, without a backtrace. For `INTERNAL` the caller only gets `internal database error`, and the service logs the real error once, as `postgres_service.database.failed`.
+
+## Traces
+
+Every call of the PostgreSQL Service gets a span named after its method, such as `postgres_service.v1.PostgresService/LoadAnime`, built by `build_request_span` in `src/main.rs`. A request with a `traceparent` header joins the caller's trace, and any other request starts its own. Everything logged during the call is attached to its span, so a failed call shows the real database error in Grafana. Health checks get no span.
+
+Spans are at the `INFO` level, so a `LOG_LEVEL` of `WARNING` or quieter turns them off.
+
 ## Messages
 
 Methods that carry page bodies accept and send messages up to 64 MB, compressed with gzip. Only a larger message gets `RESOURCE_EXHAUSTED`. The largest message seen is recorded as the `postgres_service.grpc.max_message_bytes` metric.
