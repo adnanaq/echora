@@ -263,7 +263,8 @@ async fn postgres_service_database_failure_logs_real_error_and_returns_fixed_mes
         &[
             ("NATS_URL", &read_nats_test_url()),
             ("RUST_BACKTRACE", "1"),
-            ("LOG_LEVEL", "INFO"),
+            ("LOG_LEVEL", "ERROR"),
+            ("OTEL_ENABLE_LOGGING", "true"),
         ],
     )
     .env_remove("RUST_LOG")

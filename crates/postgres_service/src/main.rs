@@ -145,7 +145,9 @@ fn build_request_span(request: &http::Request<()>) -> Span {
     }) else {
         return Span::none();
     };
-    let request_span = tracing::info_span!(
+    // `LOG_LEVEL` drops spans below it, and a logged error needs its span at every level. The
+    // span's level does not mark the call as failed.
+    let request_span = tracing::error_span!(
         "rpc.server",
         otel.name = method_name,
         otel.kind = "server",
@@ -178,12 +180,14 @@ mod tests {
     use opentelemetry::trace::{SpanId, SpanKind, Status, TraceId, TracerProvider as _};
     use opentelemetry_sdk::propagation::TraceContextPropagator;
     use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider, SpanData};
+    use tracing_subscriber::EnvFilter;
     use tracing_subscriber::layer::SubscriberExt as _;
 
     use super::*;
 
     /// Runs `inside_span` in the span of a request, then returns the spans it exported.
     fn export_request_spans(
+        log_level: &str,
         request: &http::Request<()>,
         inside_span: impl FnOnce(),
     ) -> Vec<SpanData> {
@@ -193,6 +197,7 @@ mod tests {
             .with_simple_exporter(span_exporter.clone())
             .build();
         let subscriber = tracing_subscriber::registry()
+            .with(EnvFilter::new(log_level))
             .with(tracing_opentelemetry::layer().with_tracer(tracer_provider.tracer("test")));
         tracing::subscriber::with_default(subscriber, || {
             build_request_span(request).in_scope(inside_span);
@@ -213,7 +218,7 @@ mod tests {
             .body(())
             .expect("build request");
 
-        let request_spans = export_request_spans(&request, || {
+        let request_spans = export_request_spans("error", &request, || {
             let database_failure = postgres_db::Error::from(sqlx::Error::PoolTimedOut);
             let _ = service::map_db_error(&database_failure);
         });
@@ -254,7 +259,7 @@ mod tests {
             .body(())
             .expect("build request");
 
-        let request_spans = export_request_spans(&request, || ());
+        let request_spans = export_request_spans("info", &request, || ());
 
         let [request_span] = request_spans.as_slice() else {
             panic!("expected one span, found {request_spans:?}");
@@ -269,6 +274,23 @@ mod tests {
     }
 
     #[test]
+    fn build_request_span_every_log_level_keeps_successful_call_unfailed() {
+        let request = http::Request::builder()
+            .uri("http://localhost/postgres_service.v1.PostgresService/GetAnime")
+            .body(())
+            .expect("build request");
+
+        for log_level in ["debug", "info", "warn", "error"] {
+            let request_spans = export_request_spans(log_level, &request, || ());
+
+            let [request_span] = request_spans.as_slice() else {
+                panic!("expected one span at {log_level}, found {request_spans:?}");
+            };
+            assert_eq!(request_span.status, Status::Unset, "{log_level}");
+        }
+    }
+
+    #[test]
     fn build_request_span_other_paths_return_no_span() {
         for other_path in ["/grpc.health.v1.Health/Check", "/", "*"] {
             let request = http::Request::builder()
@@ -277,7 +299,7 @@ mod tests {
                 .expect("build request");
 
             assert!(
-                export_request_spans(&request, || ()).is_empty(),
+                export_request_spans("info", &request, || ()).is_empty(),
                 "{other_path} must not start a trace"
             );
         }
