@@ -20,7 +20,8 @@ use uuid::Uuid;
 use crate::support::{
     build_anime_save, build_defined_term, build_full_anime_details, build_full_company,
     build_full_schedule_and_stats, build_full_source_material, build_mal_relation,
-    insert_unmerged_anime, link_mal_anime_pages, read_row_versions,
+    count_outbox_events, insert_unmerged_anime, link_mal_anime_pages, read_row_versions,
+    refuse_commits_after_update,
 };
 
 #[sqlx::test(migrations = "./migrations")]
@@ -654,4 +655,20 @@ async fn save_anime_removed_entries_delete_only_their_rows(pool: PgPool) {
             "{table}"
         );
     }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_failed_commit_leaves_no_outbox_event(pool: PgPool) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    refuse_commits_after_update(&pool, "anime").await;
+
+    let save_error = save_anime(&pool, &build_anime_save(anime_id, 1, "work-v1", Vec::new()))
+        .await
+        .expect_err("the commit fails");
+
+    assert!(
+        save_error.to_string().contains("refused at commit"),
+        "{save_error}"
+    );
+    assert_eq!(count_outbox_events(&pool, anime_id).await, 0);
 }

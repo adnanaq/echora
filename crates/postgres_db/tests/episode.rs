@@ -20,7 +20,8 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::support::{
-    build_anime_save, insert_episode_with_mal_page, insert_unmerged_anime, read_row_versions,
+    build_anime_save, count_outbox_events, insert_episode_with_mal_page, insert_unmerged_anime,
+    read_row_versions, refuse_commits_after_update,
 };
 
 fn build_episode_reference(episode_id: Uuid, episode_number: i32) -> EpisodeReference {
@@ -1290,4 +1291,20 @@ async fn save_episode_removed_entries_delete_only_their_rows(pool: PgPool) {
         ));
         assert_eq!(removed_rows, expected_removals, "{table}");
     }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_episode_failed_commit_leaves_no_outbox_event(pool: PgPool) {
+    let (_, episode_id) = insert_episode_with_mal_page(&pool, 1, "21:1").await;
+    refuse_commits_after_update(&pool, "episode").await;
+
+    let save_error = save_episode(&pool, &build_episode_save(episode_id, 1, "episode-v1"))
+        .await
+        .expect_err("the commit fails");
+
+    assert!(
+        save_error.to_string().contains("refused at commit"),
+        "{save_error}"
+    );
+    assert_eq!(count_outbox_events(&pool, episode_id).await, 0);
 }

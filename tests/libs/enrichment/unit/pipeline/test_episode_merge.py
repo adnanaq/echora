@@ -41,6 +41,13 @@ def _pack_bool(value: bool) -> AnyProto:
     return packed
 
 
+def _pack_int32(value: int) -> AnyProto:
+    packed = AnyProto()
+    int32_cls = getattr(wrappers_pb2, "Int32Value")
+    packed.Pack(int32_cls(value=value))
+    return packed
+
+
 def test_merge_episode_from_list_entries_without_pages() -> None:
     req = MergeEpisodeRequest(
         episode_id="0195b42a-0000-7000-8000-000000000101",
@@ -171,12 +178,16 @@ def test_merge_episode_with_mal_and_kitsu_pages_and_corrections() -> None:
                 field_name="is_filler",
                 value=_pack_bool(True),
             ),
+            FieldCorrection(
+                field_name="episode_number",
+                value=_pack_int32(2),
+            ),
         ],
     )
     resp = merge_episode_pages(req)
     ep = resp.episode
 
-    assert ep.episode_number == 1
+    assert ep.episode_number == 2
     assert ep.season_number == 1
     assert ep.title == "Corrected Episode Title"
     assert ep.title_japanese == "俺はルフィ!"
