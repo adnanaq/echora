@@ -23,7 +23,10 @@ use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 use tonic::codegen::http::uri::PathAndQuery;
 use tonic::transport::{Channel, Endpoint};
-use tonic::{Code, Request};
+use tonic::{Code, Request, Streaming};
+use tonic_health::pb::health_check_response::ServingStatus;
+use tonic_health::pb::health_client::HealthClient;
+use tonic_health::pb::{HealthCheckRequest, HealthCheckResponse};
 use tonic_prost::ProstCodec;
 use uuid::Uuid;
 
@@ -43,6 +46,9 @@ const SHORTEST_CALLER_LIMIT: Duration = Duration::from_secs(30);
 
 /// Pause between checks while waiting on the server.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Names the server reports its health under, the empty one standing for the whole server.
+const HEALTH_SERVICE_NAMES: [&str; 2] = ["", "postgres_service.v1.PostgresService"];
 
 /// Held by a test that deletes the shared NATS streams or needs them to stay.
 static NATS_STREAMS: Mutex<()> = Mutex::const_new(());
@@ -132,6 +138,23 @@ async fn connect_channel(port: u16) -> Channel {
         .connect()
         .await
         .expect("connect to postgres_service")
+}
+
+fn build_health_request(service_name: &str) -> HealthCheckRequest {
+    HealthCheckRequest {
+        service: service_name.to_owned(),
+    }
+}
+
+/// Reads the next status of a health watch, or `None` once the server ended the watch.
+async fn read_watched_status(
+    health_watch: &mut Streaming<HealthCheckResponse>,
+) -> Option<ServingStatus> {
+    tokio::time::timeout(LIMIT_TOLERANCE, health_watch.message())
+        .await
+        .expect("the server updates or ends the watch")
+        .expect("the watch ends without an error")
+        .map(|health_response| health_response.status())
 }
 
 /// Waits until `request_count` statements of the server wait for a lock.
@@ -231,19 +254,111 @@ fn send_signal(server: &ServerProcess, signal_name: &str) {
 }
 
 #[sqlx::test(migrations = false)]
-async fn postgres_service_shutdown_signal_stops_server_cleanly(
+async fn postgres_service_health_check_reports_serving_for_known_names(
     _pool_options: PgPoolOptions,
     connect_options: PgConnectOptions,
 ) {
+    let port = find_free_port();
+    let mut server = start_server(
+        port,
+        Some(&build_database_url(&connect_options)),
+        "127.0.0.1",
+    );
+    wait_until_listening(&mut server, port);
+    let mut health_client = HealthClient::new(connect_channel(port).await);
+
+    for service_name in HEALTH_SERVICE_NAMES {
+        let health_response = health_client
+            .check(build_health_request(service_name))
+            .await
+            .expect("the name is registered")
+            .into_inner();
+        assert_eq!(
+            health_response.status(),
+            ServingStatus::Serving,
+            "{service_name:?}"
+        );
+    }
+    let unknown_name = health_client
+        .check(build_health_request("unknown.Service"))
+        .await
+        .expect_err("the name is not registered");
+    assert_eq!(unknown_name.code(), Code::NotFound);
+}
+
+#[sqlx::test(migrations = false)]
+async fn postgres_service_shutdown_signal_ends_health_watches_and_finishes_requests(
+    pool_options: PgPoolOptions,
+    connect_options: PgConnectOptions,
+) {
     let database_url = build_database_url(&connect_options);
+    let pool = pool_options
+        .connect_with(connect_options)
+        .await
+        .expect("connect to the test database");
     for signal_name in ["TERM", "INT"] {
         let port = find_free_port();
         let mut server = start_server(port, Some(&database_url), "127.0.0.1");
         wait_until_listening(&mut server, port);
+        let mut health_client = HealthClient::new(connect_channel(port).await);
+        let mut health_watches = Vec::with_capacity(HEALTH_SERVICE_NAMES.len());
+        for service_name in HEALTH_SERVICE_NAMES {
+            let mut health_watch = health_client
+                .watch(build_health_request(service_name))
+                .await
+                .expect("the name is registered")
+                .into_inner();
+            assert_eq!(
+                read_watched_status(&mut health_watch).await,
+                Some(ServingStatus::Serving),
+                "{service_name:?} before SIG{signal_name}"
+            );
+            health_watches.push((service_name, health_watch));
+        }
+        let mut client = PostgresServiceClient::new(connect_channel(port).await);
+        let mut lock_holder = pool.begin().await.expect("begin");
+        sqlx::query("LOCK TABLE anime IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *lock_holder)
+            .await
+            .expect("lock the anime table");
+        let running_request = tokio::spawn(async move {
+            client
+                .load_anime(LoadAnimeRequest {
+                    anime_id: Uuid::now_v7().to_string(),
+                })
+                .await
+        });
+        wait_for_blocked_statements(&pool, 1).await;
 
         send_signal(&server, signal_name);
-        let exit_status = wait_for_exit(&mut server);
 
+        for (service_name, health_watch) in &mut health_watches {
+            assert_eq!(
+                read_watched_status(health_watch).await,
+                Some(ServingStatus::NotServing),
+                "{service_name:?} after SIG{signal_name}"
+            );
+            assert_eq!(
+                read_watched_status(health_watch).await,
+                None,
+                "the {service_name:?} watch must end after SIG{signal_name}"
+            );
+        }
+        assert!(
+            !running_request.is_finished(),
+            "the request must still run while the server reports NOT_SERVING"
+        );
+        lock_holder.rollback().await.expect("release the lock");
+        let finished_request = running_request
+            .await
+            .expect("wait for the request")
+            .expect_err("the work does not exist");
+        // The watching client stays connected, as a load balancer would.
+        let exit_status = tokio::task::spawn_blocking(move || wait_for_exit(&mut server))
+            .await
+            .expect("wait for the server");
+
+        assert_eq!(finished_request.code(), Code::NotFound);
         assert!(
             exit_status.success(),
             "SIG{signal_name} exit: {exit_status}"

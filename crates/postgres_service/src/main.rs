@@ -25,6 +25,8 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use tonic::codec::CompressionEncoding;
 use tonic::codegen::http;
 use tonic::transport::Server;
+use tonic_health::ServingStatus;
+use tonic_health::server::HealthReporter;
 use tracing::{Level, Span};
 use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
@@ -121,7 +123,7 @@ async fn main() -> anyhow::Result<()> {
 
     let (health_reporter, health_service) = tonic_health::server::health_reporter();
     health_reporter
-        .set_serving::<tonic_health::pb::health_server::HealthServer<tonic_health::server::HealthReporter>>()
+        .set_serving::<PostgresServiceServer<PostgresGrpcService>>()
         .await;
 
     let providers_without_review =
@@ -147,10 +149,10 @@ async fn main() -> anyhow::Result<()> {
         .timeout(REQUEST_TIMEOUT)
         .add_service(health_service)
         .add_service(grpc_service)
-        .serve_with_shutdown(
-            listen_addr,
-            wait_for_shutdown(interrupt_signal, terminate_signal),
-        )
+        .serve_with_shutdown(listen_addr, async move {
+            wait_for_shutdown(interrupt_signal, terminate_signal).await;
+            report_not_serving(health_reporter).await;
+        })
         .await?;
 
     Ok(())
@@ -201,6 +203,20 @@ async fn wait_for_shutdown(mut interrupt_signal: Signal, mut terminate_signal: S
         Level::INFO,
         "received shutdown signal, stopping postgres_service",
     );
+}
+
+/// Reports `NOT_SERVING` to every client watching the server's health, then ends their streams.
+///
+/// The server stops only after every open stream has ended, and a health watch never ends by
+/// itself. Clearing a status ends its watches, which still deliver `NOT_SERVING` first.
+async fn report_not_serving(mut health_reporter: HealthReporter) {
+    // The empty name stands for the whole server in the gRPC health checking protocol.
+    for service_name in ["", GRPC_SERVICE_NAME] {
+        health_reporter
+            .set_service_status(service_name, ServingStatus::NotServing)
+            .await;
+        health_reporter.clear_service_status(service_name).await;
+    }
 }
 
 #[cfg(test)]
