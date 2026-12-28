@@ -9,7 +9,6 @@ use postgres_db::{
 use prost::Message as _;
 use sha2::{Digest as _, Sha256};
 use tonic::Status;
-use uuid::Uuid;
 
 use crate::anime_relations_mapping::{
     build_page_source_from_url, build_relations_and_graph, map_relation_claims,
@@ -22,7 +21,9 @@ use crate::service::shared_proto::v1::{
     Anime, AnimeImages, AnimeRating, AnimeSeason, AnimeStatus, AnimeType, DefinedTerm, EntityType,
     EpisodeReference, RelationClaim, SourceMaterialType, ThemeEntry,
 };
-use crate::service::{parse_page_sources, validate_body_entity_id, validate_merge_version};
+use crate::service::{
+    parse_page_sources, parse_uuid_arg, validate_body_entity_id, validate_merge_version,
+};
 use postgres_db::LookupText as _;
 
 /// Current canonical hash format prefix embedded in `anime.merged_record_hash`.
@@ -68,11 +69,10 @@ pub fn build_save_anime_input(
         episodes,
         page_sources,
     } = request;
-    let anime_id = Uuid::parse_str(&anime_id_text)
-        .map_err(|err| Status::invalid_argument(format!("invalid anime_id UUID: {err}")))?;
+    let anime_id = parse_uuid_arg(&anime_id_text, "anime_id")?;
     let merge_version = validate_merge_version(merge_version)?;
     let anime = anime.ok_or_else(|| Status::invalid_argument("anime must be provided"))?;
-    let page_sources = parse_page_sources(page_sources)?;
+    let page_sources = parse_page_sources(page_sources, "page_sources")?;
 
     let (relations, kept_claims) = map_relation_claims(anime_id, relation_claims)?;
     let merged_record_hash = compute_save_record_hash(&anime, &kept_claims, &episodes);
@@ -599,6 +599,7 @@ mod tests {
     use url::Url;
 
     use super::*;
+    use uuid::Uuid;
 
     #[test]
     fn build_defined_term_inputs_defined_term_with_key_and_rank_maps_to_save_input() {

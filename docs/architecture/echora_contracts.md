@@ -178,7 +178,7 @@ Two of these stop being stored as Protobuf. A corrected value becomes plain text
 
 #### Encoded bytes are not an identity
 
-Protobuf's own guidance says [serialization is not canonical](https://protobuf.dev/programming-guides/serialization-not-canonical/) and that hashes of serialized messages are fragile. Nothing is in production, so new stored formats, record hashes (ECHO-213) and lock keys (ECHO-203) are cheap today and expensive after launch, and these changes happen first:
+Protobuf's own guidance says [serialization is not canonical](https://protobuf.dev/programming-guides/serialization-not-canonical/) and that hashes of serialized messages are fragile. Nothing is in production, so new stored formats, record hashes (ECHO-213) and ~~lock keys (ECHO-203)~~ are cheap today and expensive after launch, and these changes happen first:
 
 - **Record hashes** (M8). Ordered map fields (`btree_map`) and a format version in each hash lower the risk today. A prost upgrade that changed the bytes would save every record again, not corrupt it. ECHO-213 replaces these hashes.
 - **Approval proposals** (M2). Here a byte change would be worse. An open request would no longer match, so it could be duplicated or never closed. ECHO-200 stores the page as columns instead.

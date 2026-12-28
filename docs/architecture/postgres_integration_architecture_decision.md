@@ -147,7 +147,7 @@ Edition 2024, `rust-version = "1.94"`, PostgreSQL 19 in CI.
 | Runtime and types | `tokio` 1.54.1, `chrono` 0.4.45, `uuid` 1.29.3, `bytes` 1.12.2, `sha2` 0.10.9, `flate2` 1.1.11 |
 | Messaging | `async-nats` 0.53.0 |
 
-`postgres_db` depends on `echora_protos`, `prost`, `prost-types` and `event_bus`. `postgres_service` depends on `sqlx`, only to name `PgPool`. **Neither crate depends on Temporal.** `tonic-types` is in the lockfile but is not a direct dependency of either crate.
+`postgres_db` depends on `echora_protos`, `prost`, `prost-types` and `event_bus`. `postgres_service` depends on `sqlx`, only to name `PgPool`. It imports the type from `sqlx` itself, since `postgres_db` accepts and returns it but does not re-export another crate's type. **Neither crate depends on Temporal.** `tonic-types` is in the lockfile but is not a direct dependency of either crate.
 
 ## Where Each Rule Lives
 
@@ -272,7 +272,7 @@ Event building does not have to wait for this. The service can pass an encoder i
 | # | Rule | Today |
 | --- | --- | --- |
 | R1 | Dependencies point inward and have no cycles | Partial (H1, L15) |
-| R2 | SQL and driver types stay in the persistence crate | Partial (L1) |
+| R2 | SQL and driver types stay in the persistence crate | Pass (~~L1~~), with `PgPool` accepted as the one driver type `postgres_service` names |
 | R3 | tonic, prost and Temporal stay out of persistence | tonic and Temporal pass; prost fails (H1) |
 | R4 | Errors are translated once per boundary and leak no driver text | Pass (~~H2~~) |
 | R5 | One clear transaction owner per use case | Pass |
@@ -384,16 +384,16 @@ Many long functions are mostly SQL text or field lists. Split where responsibili
 
 | ID | What is wrong | Where | Issue |
 | --- | --- | --- | --- |
-| L1 | The service names `sqlx::PgPool` | `svc/service.rs:22`, `98`, `110`; `svc/outbox_relay.rs:41`, `210` | ECHO-203 |
-| L2 | The crate documentation understates what `postgres_db` does | `db/lib.rs:1` | ECHO-203 |
-| L3 | A shared entity-type mapper always reports a `relation_claim` error, even for other RPCs | `svc/anime_relations_mapping.rs:285-296`; used at `svc/service.rs:483`, `524`, `556`, `636`, `735` | ECHO-203 |
-| L4 | UUID parsing is repeated although `parse_uuid_arg` exists, and `map_key_error` detours through a database error | `svc/service.rs:173`, `250`, `308`, `330`, `606`, `824`, `980-982` | ECHO-203 |
-| L5 | `sort_unique` and `sort_unique_strings` are the same function; near-identical per-entity SQL is repeated (the SQL stays, since sqlx checks each query at build time) | `db/character.rs:1203`, `db/anime_details.rs:198`; `db/provider_page.rs:684-748`; `db/scheduling.rs:386-525` | ECHO-203 |
-| L6 | Hand-written FNV-1a lock key, and one lock query per pair | `db/graph_projection.rs:12-32`, `64-68` | ECHO-203 |
-| L7 | Hand-written hex encoding | `db/provider_page.rs:475-480` | ECHO-203 |
+| ~~L1~~ | ~~The service names `sqlx::PgPool`~~ | ~~`svc/service.rs:22`, `98`, `110`; `svc/outbox_relay.rs:41`, `210`~~ | ~~ECHO-203~~ |
+| ~~L2~~ | ~~The crate documentation understates what `postgres_db` does~~ | ~~`db/lib.rs:1`~~ | ~~ECHO-203~~ |
+| ~~L3~~ | ~~A shared entity-type mapper always reports a `relation_claim` error, even for other RPCs~~ | ~~`svc/anime_relations_mapping.rs:285-296`; used at `svc/service.rs:483`, `524`, `556`, `636`, `735`~~ | ~~ECHO-203~~ |
+| ~~L4~~ | ~~UUID parsing is repeated although `parse_uuid_arg` exists, and `map_key_error` detours through a database error~~ | ~~`svc/service.rs:173`, `250`, `308`, `330`, `606`, `824`, `980-982`~~ | ~~ECHO-203~~ |
+| ~~L5~~ | ~~`sort_unique` and `sort_unique_strings` are the same function; near-identical per-entity SQL is repeated (the SQL stays, since sqlx checks each query at build time)~~ | ~~`db/character.rs:1203`, `db/anime_details.rs:198`; `db/provider_page.rs:684-748`; `db/scheduling.rs:386-525`~~ | ~~ECHO-203~~ |
+| ~~L6~~ | ~~Hand-written FNV-1a lock key, and one lock query per pair~~ | ~~`db/graph_projection.rs:12-32`, `64-68`~~ | ~~ECHO-203~~ |
+| ~~L7~~ | ~~Hand-written hex encoding~~ | ~~`db/provider_page.rs:475-480`~~ | ~~ECHO-203~~ |
 | L8 | Outbox rows are inserted one at a time in loops | `db/anime_relations.rs:385-396`, `db/character.rs:1124-1137`, `db/episode.rs:1145-1156` | ECHO-205 |
-| L9 | Three near-identical lock statements | `db/anime_relations.rs:596-607`, `633-643`, `818-829` | ECHO-203 |
-| L10 | The proto list is written twice in the build script | `crates/echora_protos/build.rs:4-8`, `17-19` | ECHO-203 |
+| ~~L9~~ | ~~Three near-identical lock statements~~ | ~~`db/anime_relations.rs:596-607`, `633-643`, `818-829`~~ | ~~ECHO-203~~ |
+| ~~L10~~ | ~~The proto list is written twice in the build script~~ | ~~`crates/echora_protos/build.rs:4-8`, `17-19`~~ | ~~ECHO-203~~ |
 | L11 | Weak wire types: provider, season and IDs as strings; no `reserved` statements | `protos/postgres_service/v1/postgres_service.proto`, `protos/shared_proto/v1/*.proto` | ECHO-210 |
 | L12 | Several RPCs return lists with no page limit | `ListEpisodes`, `ListUpcomingEpisodes`; batch size also unbounded in `CreateAnime`, `RelinkPages`, `FindEntitiesByPages` | ECHO-210 |
 | L13 | Three rules for `merge_version`: above 0, at least 0, and unchecked | `svc/service.rs:1100-1105`; `db/episode.rs:633`, `db/character.rs:542`; anime save | ECHO-210 |
@@ -416,7 +416,7 @@ Each row was checked against documentation or source for the pinned version.
 
 | Where | Today | Built-in | Reference |
 | --- | --- | --- | --- |
-| `db/provider_page.rs:475-480` | Loop writing `{byte:02x}` | `format!("{digest:x}")`, from `LowerHex` on the digest's `GenericArray`. The three hash functions in `svc/` already do this | [`LowerHex`](https://doc.rust-lang.org/std/fmt/trait.LowerHex.html), `generic-array` 0.14 |
+| ~~`db/provider_page.rs:475-480`~~ | ~~Loop writing `{byte:02x}`~~ | ~~`format!("{digest:x}")`, from `LowerHex` on the digest's `GenericArray`. The three hash functions in `svc/` already do this~~ | ~~[`LowerHex`](https://doc.rust-lang.org/std/fmt/trait.LowerHex.html), `generic-array` 0.14~~ |
 | `db/anime.rs:819-826` | `read_to_end` with no limit | `std::io::Read::take(limit)`, with an error when the limit is reached | [`Read::take`](https://doc.rust-lang.org/std/io/trait.Read.html#method.take) |
 | `db/anime.rs:346`, `db/provider_page.rs:532-540` | CPU work on async workers | `tokio::task::spawn_blocking`, with a semaphore to limit parallel work | [tokio 1.54.1](https://docs.rs/tokio/1.54.1/tokio/task/fn.spawn_blocking.html) |
 
@@ -429,7 +429,7 @@ Each row was checked against documentation or source for the pinned version.
 | `db/error.rs:353-385` | Two hand-checked codes | `DatabaseError::kind()` covers unique, foreign key, not-null, check and exclusion. `40P01`, `55P03` and `57014` still need `code()` | [`DatabaseError`](https://docs.rs/sqlx/0.9.1/sqlx/error/trait.DatabaseError.html), [error codes](https://www.postgresql.org/docs/19/errcodes-appendix.html) |
 | `db/anime_relations.rs:1123-1131`, `1214-1231`, `1280-1291` | Query per cross-reference | One statement over `UNNEST($1::text[], $2::text[])`. The upserts can keep `ON CONFLICT DO SELECT` (new in PostgreSQL 19, already used here) | [`INSERT`](https://www.postgresql.org/docs/19/sql-insert.html), [array functions](https://www.postgresql.org/docs/19/functions-array.html) |
 | `db/anime.rs:275`, `db/episode.rs:269`, `db/character.rs:216` | Read text, then `.parse()` | Column override `AS "provider!: Provider"`, using the `Type` and `Decode` already in `echora_domain/src/sql.rs` | [`sqlx::Type`](https://docs.rs/sqlx/0.9.1/sqlx/trait.Type.html) |
-| `db/graph_projection.rs:12-32` | Hand-written FNV-1a | `hashtextextended`, already used for the crate's other locks. It changes the lock keys, so old and new servers would not exclude each other during a rolling deployment. That is safe before launch, so it is part of ECHO-203 | [Advisory lock functions](https://www.postgresql.org/docs/19/functions-admin.html) |
+| ~~`db/graph_projection.rs:12-32`~~ | ~~Hand-written FNV-1a~~ | ~~`hashtextextended`, already used for the crate's other locks. It changes the lock keys, so old and new servers would not exclude each other during a rolling deployment. That is safe before launch, so it is part of ECHO-203~~ | ~~[Advisory lock functions](https://www.postgresql.org/docs/19/functions-admin.html)~~ |
 | `svc/outbox_relay.rs` | Polling every second | `PgListener` with `pg_notify`. Polling stays as a slower fallback, since notifications are lost while disconnected (ECHO-215) | [`PgListener`](https://docs.rs/sqlx/0.9.1/sqlx/postgres/struct.PgListener.html), [`NOTIFY`](https://www.postgresql.org/docs/19/sql-notify.html) |
 
 **Checked and left alone:**
@@ -444,7 +444,7 @@ Each row was checked against documentation or source for the pinned version.
 | ~~`svc/main.rs:113`~~ | ~~No request limit~~ | ~~`Server::timeout`. In 0.14.9 an expired request returns `CANCELLED`, which `update_service` treats as retryable. Set it below the caller's 30 s~~ | ~~[`Server`](https://docs.rs/tonic/0.14.9/tonic/transport/server/struct.Server.html)~~ |
 | ~~`svc/main.rs:92-95`~~ | ~~Health registered for the health service~~ | ~~`set_serving::<PostgresServiceServer<PostgresGrpcService>>()`, and `set_service_status` with `NotServing` on shutdown, then `clear_service_status`, since an open health watch keeps the server from stopping~~ | ~~[`HealthReporter`](https://docs.rs/tonic-health/0.14.9/tonic_health/server/struct.HealthReporter.html), [gRPC health checking](https://grpc.io/docs/guides/health-checking/)~~ |
 | `svc/service.rs:80-93` | Error details only as text | `tonic_types::StatusExt` for typed details. **Optional:** needs a new direct dependency, and no caller reads details today | [`StatusExt`](https://docs.rs/tonic-types/0.14.9/tonic_types/trait.StatusExt.html) |
-| `crates/echora_protos/build.rs:4-8` | Five `rerun-if-changed` lines | One line for the `../../protos` directory, which Cargo scans. It would also rerun for unrelated protos | [Build scripts](https://doc.rust-lang.org/cargo/reference/build-scripts.html) |
+| ~~`crates/echora_protos/build.rs:4-8`~~ | ~~Five `rerun-if-changed` lines~~ | ~~One line for the `../../protos` directory, which Cargo scans. It would also rerun for unrelated protos~~ | ~~[Build scripts](https://doc.rust-lang.org/cargo/reference/build-scripts.html)~~ |
 | `crates/echora_protos/build.rs:13` | `bytes` fields become `Vec<u8>` | `prost_build::Config::bytes` for `PageResponse.body` | [`Config`](https://docs.rs/prost-build/0.14.6/prost_build/struct.Config.html) |
 
 **Two built-ins that do not do what their names suggest:**
@@ -513,7 +513,7 @@ Coverage was not measured for this baseline. CI requires at least 99% line cover
 | Page key bytes and timestamps | `encode_page_key_proto_matches_protobuf_wire_format`, `to_proto_timestamp_keeps_seconds_and_nanos_before_and_after_epoch` |
 | Enum text matches the lookup tables | `lookup_text_every_proto_enum_value_exists_in_lookup_table`, `lookup_text_every_relation_enum_value_exists_in_lookup_table`, `graph_edge_shape_lists_relations_inverses_company_roles_and_fixed_links_both_ways` |
 | Lock order | All `*_never_deadlocks` tests, `save_anime_related_works_saved_together_never_deadlock`, `save_anime_two_anime_sharing_rows_saved_at_once_both_succeed`. **None shares a company or source material** |
-| Lock key text | Tests take the same locks with raw SQL, such as `mal:anime:21` and `source_material_xref:mal:N`. `pair_advisory_lock_key_is_symmetric` checks only symmetry and distinctness |
+| Lock key text | Tests take the same locks with raw SQL, such as `mal:anime:21` and `source_material_xref:mal:N`. `recompute_anime_pair_graph_edges_waits_only_for_locks_of_given_pairs` takes `anime_pair:<lower id>:<higher id>` the same way |
 | Only changed rows are written | `save_anime_changed_values_rewrite_only_their_rows_and_read_back`, `save_anime_removed_entries_delete_only_their_rows`, `save_anime_changed_member_count_rewrites_only_its_statistics_row`, `sync_anime_episodes_bulk_diff_skips_locks_on_unchanged_and_handles_restore_and_conflicts` |
 | Relay claims | `claim_outbox_rows_concurrent_relays_never_claim_same_row`, and the outbox relay suite |
 | Approval lifecycle | `decide_approval_*`, `store_page_tracks_failures_and_dead_page_reviews`, `store_page_closes_open_dead_page_approval_on_recovery` |
@@ -541,9 +541,9 @@ These pin behaviour that a planned fix changes. A failure here is expected; a fa
 | M10 | Tests that exercise only a test helper: `link_anime_source_page_*`, `concurrent_link_anime_source_page_on_mutually_related_works_never_deadlocks`, `delete_episode_soft_deletes_cleans_links_and_writes_outbox` |
 | M12 | `build_visible_*_unknown_*_returns_internal`, `read_enum_number_*`. With typed records these states cannot be built, so the check moves to decoding |
 | M13 | Read tests that compare results with `*Input` values, such as `read_visible_anime_returns_every_saved_field` |
-| L3 | `map_entity_type_proto_numbers_return_entity_types`, which pins the `relation_claim` text |
-| L4 | `build_page_observation_unset_or_unknown_key_value_lists_accepted_values`, which pins the `invalid argument: ` prefix added by the detour |
-| L5 | `sort_unique_strings_deduplicates_and_sorts` and `sort_unique_returns_sorted_values_once` become one test |
+| ~~L3~~ | ~~`map_entity_type_proto_numbers_return_entity_types`, which pins the `relation_claim` text~~ |
+| ~~L4~~ | ~~`build_page_observation_unset_or_unknown_key_value_lists_accepted_values`, which pins the `invalid argument: ` prefix added by the detour~~ |
+| ~~L5~~ | ~~`sort_unique_strings_deduplicates_and_sorts` and `sort_unique_returns_sorted_values_once` become one test~~ |
 
 ### Regression risk
 

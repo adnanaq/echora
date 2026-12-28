@@ -19,9 +19,11 @@ use sqlx::{PgPool, Postgres, Transaction};
 use tracing::Level;
 use uuid::Uuid;
 
+use crate::advisory_locks::LockMode;
 use crate::anime::{FieldCorrectionRecord, LoadedSourcePage, decompress_body};
+use crate::anime_details::sort_unique_strings;
 use crate::anime_relations::{
-    PageLockMode, SourceMaterialXrefInput, lock_anime_pages_shared, lock_source_material_xrefs,
+    SourceMaterialXrefInput, lock_anime_pages, lock_source_material_xrefs,
 };
 use crate::begin_read_snapshot;
 use crate::defined_term::{
@@ -333,7 +335,7 @@ async fn record_character_save_pages(
             (anime_page_key.provider(), anime_page_key.address().as_str())
         })
         .collect();
-    lock_anime_pages_shared(tx, &anime_pages).await?;
+    lock_anime_pages(tx, &anime_pages, LockMode::Shared).await?;
     record_page_sources(
         tx,
         EntityType::Character,
@@ -616,7 +618,7 @@ async fn record_mangaography_pages(
     lock_source_material_xrefs(
         tx,
         mangaography.iter().flat_map(|entry| entry.xrefs.iter()),
-        PageLockMode::Shared,
+        LockMode::Shared,
     )
     .await?;
     let details_by_page = collect_named_page_details(
@@ -741,8 +743,8 @@ async fn sync_character_names(
     tx: &mut Transaction<'_, Postgres>,
     input: &SaveCharacterInput,
 ) -> Result<(), Error> {
-    let name_variations = sort_unique(&input.name_variations);
-    let nicknames = sort_unique(&input.nicknames);
+    let name_variations = sort_unique_strings(&input.name_variations);
+    let nicknames = sort_unique_strings(&input.nicknames);
     sqlx::query!(
         "WITH removed AS (
              DELETE FROM character_name_variation
@@ -752,7 +754,7 @@ async fn sync_character_names(
          SELECT $1, name_variation FROM UNNEST($2::text[]) AS entry(name_variation)
          ON CONFLICT DO NOTHING",
         input.character_id,
-        &name_variations,
+        &name_variations as &[&str],
     )
     .execute(&mut **tx)
     .await?;
@@ -764,7 +766,7 @@ async fn sync_character_names(
          SELECT $1, nickname FROM UNNEST($2::text[]) AS entry(nickname)
          ON CONFLICT DO NOTHING",
         input.character_id,
-        &nicknames,
+        &nicknames as &[&str],
     )
     .execute(&mut **tx)
     .await?;
@@ -781,7 +783,7 @@ async fn sync_character_traits_and_images(
     input: &SaveCharacterInput,
 ) -> Result<(), Error> {
     let trait_keys = build_defined_term_columns(&input.traits).keys;
-    let images = sort_unique(&input.images);
+    let images = sort_unique_strings(&input.images);
     sqlx::query!(
         "WITH removed AS (
              DELETE FROM character_trait
@@ -803,7 +805,7 @@ async fn sync_character_traits_and_images(
          SELECT $1, source FROM UNNEST($2::text[]) AS entry(source)
          ON CONFLICT DO NOTHING",
         input.character_id,
-        &images,
+        &images as &[&str],
     )
     .execute(&mut **tx)
     .await?;
@@ -1198,26 +1200,4 @@ pub async fn list_character_anime(
             role: row.role,
         })
         .collect())
-}
-
-/// Returns `values` sorted with repeats removed, ready for an `UNNEST` insert.
-fn sort_unique(values: &[String]) -> Vec<String> {
-    values
-        .iter()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(str::to_owned)
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sort_unique_returns_sorted_values_once() {
-        let values = vec!["b".to_owned(), "a".to_owned(), "b".to_owned()];
-        assert_eq!(sort_unique(&values), vec!["a".to_owned(), "b".to_owned()]);
-    }
 }

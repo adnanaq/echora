@@ -8,7 +8,6 @@ use postgres_db::{
 use prost::Message as _;
 use sha2::{Digest as _, Sha256};
 use tonic::Status;
-use uuid::Uuid;
 
 use crate::anime_mapping::parse_proto_timestamp;
 use crate::anime_relations_mapping::{build_page_source_from_url, parse_character_target_from_url};
@@ -19,8 +18,8 @@ use crate::service::shared_proto::v1::{
     PageSource as ProtoPageSource,
 };
 use crate::service::{
-    map_key_error, parse_page_sources, to_proto_episode_list_entry, validate_body_entity_id,
-    validate_merge_version,
+    parse_page_sources, parse_provider, parse_uuid_arg, to_proto_episode_list_entry,
+    validate_body_entity_id, validate_merge_version,
 };
 use postgres_db::LookupText as _;
 
@@ -47,11 +46,10 @@ pub fn build_episode_references(
                  page_sources,
                  list_entries,
              }| {
-                let parsed_episode_id = Uuid::parse_str(&episode_id).map_err(|err| {
-                    Status::invalid_argument(format!("invalid episode_id UUID: {err}"))
-                })?;
+                let parsed_episode_id = parse_uuid_arg(&episode_id, "episode_id")?;
 
-                let mapped_page_sources = parse_page_sources(page_sources)?;
+                let mapped_page_sources =
+                    parse_page_sources(page_sources, "episodes.page_sources")?;
                 if mapped_page_sources
                     .iter()
                     .any(|page_source| page_source.page_key.entity_type() != DbEntityType::Episode)
@@ -78,7 +76,7 @@ pub fn build_episode_references(
                                 })
                                 .transpose()?;
                             Ok(EpisodeListEntry {
-                                provider: provider.parse().map_err(map_key_error)?,
+                                provider: parse_provider(&provider)?,
                                 title: entry_title,
                                 aired_at: parsed_aired_at,
                                 duration_seconds,
@@ -157,11 +155,10 @@ pub fn build_save_episode_input(
         merge_version,
         page_sources,
     } = request;
-    let episode_id = Uuid::parse_str(&episode_id_text)
-        .map_err(|err| Status::invalid_argument(format!("invalid episode_id UUID: {err}")))?;
+    let episode_id = parse_uuid_arg(&episode_id_text, "episode_id")?;
     let merge_version = validate_merge_version(merge_version)?;
     let episode = episode.ok_or_else(|| Status::invalid_argument("episode must be provided"))?;
-    let page_sources = parse_page_sources(page_sources)?;
+    let page_sources = parse_page_sources(page_sources, "page_sources")?;
 
     let merged_record_hash = compute_save_episode_hash(&episode);
 
@@ -323,6 +320,7 @@ mod tests {
 
     use super::*;
     use crate::service::shared_proto::v1::{EntityType, PageKey as ProtoPageKey};
+    use uuid::Uuid;
 
     #[test]
     #[expect(
@@ -495,6 +493,17 @@ mod tests {
     #[test]
     fn build_episode_references_invalid_reference_returns_invalid_argument() {
         assert!(build_episode_references(vec![build_valid_reference()]).is_ok());
+
+        let mut untyped_reference = build_valid_reference();
+        first_page_key(&mut untyped_reference).entity_type = EntityType::Unspecified as i32;
+        let untyped_status = build_episode_references(vec![untyped_reference])
+            .expect_err("an episode's page needs an entity type");
+        assert!(
+            untyped_status
+                .message()
+                .starts_with("episodes.page_sources.page_key.entity_type must be specified; "),
+            "{untyped_status:?}"
+        );
         let breaking_changes: Vec<fn(&mut ProtoEpisodeReference)> = vec![
             |reference| reference.episode_id = "not-a-uuid".to_owned(),
             |reference| first_page_key(reference).provider = "not_a_provider".to_owned(),

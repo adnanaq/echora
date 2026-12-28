@@ -1,10 +1,11 @@
 //! gRPC service handlers and error mapping for `postgres_service`.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::Duration as ChronoDuration;
-use echora_domain::{KeyError, PageKey, Provider, build_proto_entity_type_choices};
+use echora_domain::{EntityType, KeyError, PageKey, Provider, build_proto_entity_type_choices};
 use opentelemetry::global;
 use opentelemetry::metrics::Gauge;
 use postgres_db::{
@@ -32,7 +33,6 @@ use crate::anime_links_mapping::{
     parse_list_anime_source_pages_request, parse_relink_pages_request,
 };
 use crate::anime_mapping::{build_save_anime_input, parse_proto_timestamp};
-use crate::anime_relations_mapping::map_entity_type;
 use crate::character_mapping::build_save_character_input;
 use crate::episode_mapping::{build_save_episode_input, to_proto_episode_reference};
 use crate::read_mapping::{build_visible_anime, build_visible_character, build_visible_episode};
@@ -185,8 +185,7 @@ impl PostgresService for PostgresGrpcService {
         &self,
         request: Request<LoadAnimeRequest>,
     ) -> Result<Response<LoadAnimeResponse>, Status> {
-        let anime_id = Uuid::parse_str(&request.into_inner().anime_id)
-            .map_err(|err| Status::invalid_argument(format!("invalid anime_id UUID: {err}")))?;
+        let anime_id = parse_uuid_arg(&request.into_inner().anime_id, "anime_id")?;
 
         let outcome = load_anime(&self.pool, anime_id)
             .await
@@ -262,8 +261,7 @@ impl PostgresService for PostgresGrpcService {
         &self,
         request: Request<LoadEpisodeRequest>,
     ) -> Result<Response<LoadEpisodeResponse>, Status> {
-        let episode_id = Uuid::parse_str(&request.into_inner().episode_id)
-            .map_err(|err| Status::invalid_argument(format!("invalid episode_id UUID: {err}")))?;
+        let episode_id = parse_uuid_arg(&request.into_inner().episode_id, "episode_id")?;
 
         let outcome = load_episode(&self.pool, episode_id)
             .await
@@ -320,8 +318,7 @@ impl PostgresService for PostgresGrpcService {
         request: Request<MarkEpisodeAiredRequest>,
     ) -> Result<Response<MarkEpisodeAiredResponse>, Status> {
         let traceparent = extract_traceparent(&request);
-        let episode_id = Uuid::parse_str(&request.into_inner().episode_id)
-            .map_err(|err| Status::invalid_argument(format!("invalid episode_id UUID: {err}")))?;
+        let episode_id = parse_uuid_arg(&request.into_inner().episode_id, "episode_id")?;
 
         let outcome = mark_episode_aired(&self.pool, episode_id, traceparent.as_deref())
             .await
@@ -342,8 +339,7 @@ impl PostgresService for PostgresGrpcService {
         &self,
         request: Request<LoadCharacterRequest>,
     ) -> Result<Response<LoadCharacterResponse>, Status> {
-        let character_id = Uuid::parse_str(&request.into_inner().character_id)
-            .map_err(|err| Status::invalid_argument(format!("invalid character_id UUID: {err}")))?;
+        let character_id = parse_uuid_arg(&request.into_inner().character_id, "character_id")?;
 
         let outcome = load_character(&self.pool, character_id)
             .await
@@ -495,7 +491,7 @@ impl PostgresService for PostgresGrpcService {
         request: Request<LoadRefreshStateRequest>,
     ) -> Result<Response<LoadRefreshStateResponse>, Status> {
         let req = request.into_inner();
-        let entity_type = map_entity_type(req.entity_type)?;
+        let entity_type = map_entity_type(req.entity_type, "entity_type")?;
         let entity_id = parse_uuid_arg(&req.entity_id, "entity_id")?;
         let refresh_state = load_refresh_state(&self.pool, entity_type, entity_id)
             .await
@@ -536,7 +532,7 @@ impl PostgresService for PostgresGrpcService {
         request: Request<RecordRefreshRequest>,
     ) -> Result<Response<RecordRefreshResponse>, Status> {
         let req = request.into_inner();
-        let entity_type = map_entity_type(req.entity_type)?;
+        let entity_type = map_entity_type(req.entity_type, "entity_type")?;
         let entity_id = parse_uuid_arg(&req.entity_id, "entity_id")?;
         let outcome = map_refresh_outcome(req.outcome)?;
         let refresh_after = parse_proto_duration(req.refresh_after)?;
@@ -568,7 +564,7 @@ impl PostgresService for PostgresGrpcService {
         request: Request<ListDueEntitiesRequest>,
     ) -> Result<Response<ListDueEntitiesResponse>, Status> {
         let req = request.into_inner();
-        let entity_type = map_entity_type(req.entity_type)?;
+        let entity_type = map_entity_type(req.entity_type, "entity_type")?;
         let query = parse_due_query(&req)?;
         let due = list_due_entities(&self.pool, entity_type, &query)
             .await
@@ -618,9 +614,7 @@ impl PostgresService for PostgresGrpcService {
         request: Request<GetEpisodeAiringRequest>,
     ) -> Result<Response<GetEpisodeAiringResponse>, Status> {
         let req = request.into_inner();
-        let anime_id = Uuid::parse_str(&req.anime_id).map_err(|err| {
-            Status::invalid_argument(format!("invalid anime_id UUID {:?}: {err}", req.anime_id))
-        })?;
+        let anime_id = parse_uuid_arg(&req.anime_id, "anime_id")?;
         let airing = read_episode_airing(&self.pool, anime_id, req.episode_number)
             .await
             .map_err(|err| map_db_error(&err))?;
@@ -648,7 +642,7 @@ impl PostgresService for PostgresGrpcService {
         request: Request<ListRequestedMergesRequest>,
     ) -> Result<Response<ListRequestedMergesResponse>, Status> {
         let req = request.into_inner();
-        let entity_type = map_entity_type(req.entity_type)?;
+        let entity_type = map_entity_type(req.entity_type, "entity_type")?;
         let ids = list_requested_merges(&self.pool, entity_type, req.limit)
             .await
             .map_err(|err| map_db_error(&err))?;
@@ -747,7 +741,7 @@ impl PostgresService for PostgresGrpcService {
         request: Request<ListEntityVersionsRequest>,
     ) -> Result<Response<ListEntityVersionsResponse>, Status> {
         let req = request.into_inner();
-        let entity_type = map_entity_type(req.entity_type)?;
+        let entity_type = map_entity_type(req.entity_type, "entity_type")?;
         let after_id = req
             .after_id
             .as_deref()
@@ -780,7 +774,7 @@ impl PostgresService for PostgresGrpcService {
         request: Request<ListDuePagesRequest>,
     ) -> Result<Response<ListDuePagesResponse>, Status> {
         let req = request.into_inner();
-        let provider: Provider = req.provider.parse().map_err(map_key_error)?;
+        let provider = parse_provider(&req.provider)?;
         let refresh_after = parse_proto_duration(req.refresh_after)?;
         let pages = list_due_pages(&self.pool, provider, refresh_after, req.page_size)
             .await
@@ -835,10 +829,15 @@ impl PostgresService for PostgresGrpcService {
     }
 }
 
-/// Parses a UUID string argument for an RPC field, returning `INVALID_ARGUMENT` on failure.
-pub(crate) fn parse_uuid_arg(raw: &str, field_name: &str) -> Result<Uuid, Status> {
-    Uuid::parse_str(raw)
-        .map_err(|err| Status::invalid_argument(format!("invalid {field_name} UUID: {err}")))
+/// Parses the UUID text of the request field `field_name`.
+///
+/// # Errors
+///
+/// Returns `INVALID_ARGUMENT` naming the field and the refused text.
+pub(crate) fn parse_uuid_arg(uuid_text: &str, field_name: &str) -> Result<Uuid, Status> {
+    Uuid::parse_str(uuid_text).map_err(|err| {
+        Status::invalid_argument(format!("invalid {field_name} UUID {uuid_text:?}: {err}"))
+    })
 }
 
 /// Maps a proto `RefreshOutcome` enum value to `postgres_db::RefreshOutcome`.
@@ -992,8 +991,43 @@ pub(crate) fn to_proto_episode_list_entry(entry: EpisodeListEntry) -> ProtoEpiso
 }
 
 /// Maps a refused provider name, entity type or page address to `INVALID_ARGUMENT`.
-pub(crate) fn map_key_error(err: KeyError) -> Status {
-    map_db_error(&postgres_db::Error::from(err))
+fn map_key_error(err: &KeyError) -> Status {
+    Status::invalid_argument(err.to_string())
+}
+
+/// Maps a refused entity type of the request field `field_name` to `INVALID_ARGUMENT`.
+///
+/// An unspecified entity type means the caller left the field out, so its message names the
+/// field. Every other refused value is named by [`map_key_error`].
+fn map_entity_type_error(err: &KeyError, field_name: fmt::Arguments<'_>) -> Status {
+    if err.is_unspecified_entity_type() {
+        Status::invalid_argument(format!(
+            "{field_name} must be specified; expected {}",
+            build_proto_entity_type_choices()
+        ))
+    } else {
+        map_key_error(err)
+    }
+}
+
+/// Converts the `shared_proto.v1.EntityType` number of the request field `field_name`.
+///
+/// # Errors
+///
+/// Returns `INVALID_ARGUMENT` for an unspecified or unknown value, listing the values that are
+/// accepted.
+pub(crate) fn map_entity_type(enum_number: i32, field_name: &str) -> Result<EntityType, Status> {
+    EntityType::try_from(enum_number)
+        .map_err(|err| map_entity_type_error(&err, format_args!("{field_name}")))
+}
+
+/// Parses a provider name such as `mal`.
+///
+/// # Errors
+///
+/// Returns `INVALID_ARGUMENT` for an unknown provider, listing the ones that are accepted.
+pub(crate) fn parse_provider(provider_name: &str) -> Result<Provider, Status> {
+    provider_name.parse().map_err(|err| map_key_error(&err))
 }
 
 /// Converts a fetched page from a `StorePage` request into a page observation.
@@ -1027,6 +1061,7 @@ fn build_page_observation(
     }
     let page_key = parse_page_key(
         page_key.ok_or_else(|| Status::invalid_argument("page.page_key must be provided"))?,
+        "page.page_key",
     )?;
     let observed_at = parse_proto_timestamp(
         "page.fetched_at",
@@ -1064,24 +1099,16 @@ fn build_page_observation(
     })
 }
 
-/// Converts a proto page key into a validated [`PageKey`].
+/// Converts the proto page key of the request field `field_name` into a validated [`PageKey`].
 ///
 /// # Errors
 ///
 /// Returns `INVALID_ARGUMENT` for an unknown provider, an unspecified or unknown entity type,
 /// or an address the provider's pattern does not allow. The message for a provider or entity
 /// type lists the values that are accepted.
-pub(crate) fn parse_page_key(proto_key: ProtoPageKey) -> Result<PageKey, Status> {
-    PageKey::try_from(proto_key).map_err(|err| {
-        if err.is_unspecified_entity_type() {
-            Status::invalid_argument(format!(
-                "page.page_key.entity_type must be specified; expected {}",
-                build_proto_entity_type_choices()
-            ))
-        } else {
-            map_key_error(err)
-        }
-    })
+pub(crate) fn parse_page_key(proto_key: ProtoPageKey, field_name: &str) -> Result<PageKey, Status> {
+    PageKey::try_from(proto_key)
+        .map_err(|err| map_entity_type_error(&err, format_args!("{field_name}.entity_type")))
 }
 
 /// Refuses a save whose entity carries an ID other than the request's.
@@ -1119,22 +1146,24 @@ pub(crate) fn validate_merge_version(merge_version: i32) -> Result<i32, Status> 
     Ok(merge_version)
 }
 
-/// Converts a save request's page URLs into validated [`PageSource`]s.
+/// Converts the page URLs of the request field `field_name` into validated [`PageSource`]s.
 ///
 /// # Errors
 ///
 /// Returns `INVALID_ARGUMENT` when a page source has no page key or an invalid one.
 pub(crate) fn parse_page_sources(
     proto_page_sources: Vec<ProtoPageSource>,
+    field_name: &str,
 ) -> Result<Vec<PageSource>, Status> {
+    let key_field_name = format!("{field_name}.page_key");
     proto_page_sources
         .into_iter()
         .map(|proto_page_source| {
             let proto_key = proto_page_source.page_key.ok_or_else(|| {
-                Status::invalid_argument("page_sources.page_key must be provided")
+                Status::invalid_argument(format!("{key_field_name} must be provided"))
             })?;
             Ok(PageSource {
-                page_key: parse_page_key(proto_key)?,
+                page_key: parse_page_key(proto_key, &key_field_name)?,
                 source: parse_page_url(&proto_page_source.source)?,
                 title: parse_page_title(&proto_page_source.title),
             })
@@ -2411,15 +2440,109 @@ mod tests {
         );
         assert_eq!(
             refused_message(99, "mal"),
-            "invalid argument: unknown EntityType number 99; expected ENTITY_TYPE_ANIME (1), \
+            "unknown EntityType number 99; expected ENTITY_TYPE_ANIME (1), \
              ENTITY_TYPE_CHARACTER (2) or ENTITY_TYPE_EPISODE (3)"
         );
         assert_eq!(
             refused_message(ProtoEntityType::Anime as i32, "myanimelist"),
-            "invalid argument: unknown provider \"myanimelist\"; expected mal, anilist, kitsu, \
+            "unknown provider \"myanimelist\"; expected mal, anilist, kitsu, \
              anidb, anime_planet, anisearch, animeschedule, syoboi, ann, livechart, simkl or \
              animecountdown"
         );
+    }
+
+    #[test]
+    fn parse_page_sources_refused_page_key_names_request_field() {
+        for field_name in ["page_sources", "episodes.page_sources"] {
+            let refused_message = |page_key| {
+                let page_source = ProtoPageSource {
+                    page_key,
+                    ..ProtoPageSource::default()
+                };
+                let status = parse_page_sources(vec![page_source], field_name)
+                    .expect_err("a page source needs a page key with an entity type");
+                assert_eq!(status.code(), tonic::Code::InvalidArgument);
+                status.message().to_owned()
+            };
+
+            assert_eq!(
+                refused_message(None),
+                format!("{field_name}.page_key must be provided")
+            );
+            let untyped_message =
+                refused_message(Some(build_page_key(ProtoEntityType::Unspecified, "21")));
+            assert!(
+                untyped_message.starts_with(&format!(
+                    "{field_name}.page_key.entity_type must be specified; expected "
+                )),
+                "{untyped_message}"
+            );
+        }
+    }
+
+    #[test]
+    fn map_entity_type_proto_numbers_return_entity_types() {
+        assert_eq!(
+            map_entity_type(ProtoEntityType::Anime as i32, "entity_type").ok(),
+            Some(EntityType::Anime)
+        );
+        assert_eq!(
+            map_entity_type(ProtoEntityType::Episode as i32, "entity_type").ok(),
+            Some(EntityType::Episode)
+        );
+        assert_eq!(
+            map_entity_type(ProtoEntityType::Character as i32, "entity_type").ok(),
+            Some(EntityType::Character)
+        );
+        let accepted_entity_types =
+            "ENTITY_TYPE_ANIME (1), ENTITY_TYPE_CHARACTER (2) or ENTITY_TYPE_EPISODE (3)";
+        assert_eq!(
+            map_entity_type(ProtoEntityType::Unspecified as i32, "entity_type")
+                .unwrap_err()
+                .message(),
+            format!("entity_type must be specified; expected {accepted_entity_types}")
+        );
+        assert_eq!(
+            map_entity_type(99, "entity_type").unwrap_err().message(),
+            format!("unknown EntityType number 99; expected {accepted_entity_types}")
+        );
+    }
+
+    #[sqlx::test(migrations = "../postgres_db/migrations")]
+    async fn entity_type_rpcs_unspecified_entity_type_names_request_field(pool: PgPool) {
+        let service = build_service(pool);
+        let refused_statuses = [
+            service
+                .load_refresh_state(Request::new(LoadRefreshStateRequest::default()))
+                .await
+                .expect_err("load_refresh_state"),
+            service
+                .record_refresh(Request::new(RecordRefreshRequest::default()))
+                .await
+                .expect_err("record_refresh"),
+            service
+                .list_due_entities(Request::new(ListDueEntitiesRequest::default()))
+                .await
+                .expect_err("list_due_entities"),
+            service
+                .list_requested_merges(Request::new(ListRequestedMergesRequest::default()))
+                .await
+                .expect_err("list_requested_merges"),
+            service
+                .list_entity_versions(Request::new(ListEntityVersionsRequest::default()))
+                .await
+                .expect_err("list_entity_versions"),
+        ];
+
+        for status in refused_statuses {
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+            assert!(
+                status
+                    .message()
+                    .starts_with("entity_type must be specified; expected "),
+                "{status:?}"
+            );
+        }
     }
 
     #[sqlx::test(migrations = "../postgres_db/migrations")]
@@ -2619,6 +2742,12 @@ mod tests {
             .await
             .expect_err("a malformed work ID is refused");
         assert_eq!(malformed_id_status.code(), tonic::Code::InvalidArgument);
+        assert!(
+            malformed_id_status
+                .message()
+                .starts_with("invalid anime_id UUID \"not-a-uuid\": "),
+            "{malformed_id_status:?}"
+        );
 
         let airing = service
             .get_episode_airing(Request::new(GetEpisodeAiringRequest {
@@ -3778,8 +3907,11 @@ mod tests {
             .await
             .expect("insert the work");
         for page_source in &merged.page_sources {
-            let page_key = parse_page_key(page_source.page_key.clone().expect("a page key"))
-                .expect("a valid page key");
+            let page_key = parse_page_key(
+                page_source.page_key.clone().expect("a page key"),
+                "page_sources.page_key",
+            )
+            .expect("a valid page key");
             postgres_db::link_anime_source_page(&pool, anime_id, &page_key)
                 .await
                 .expect("link the work's source page");

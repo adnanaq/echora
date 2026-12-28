@@ -8,6 +8,7 @@ use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::Error;
+use crate::advisory_locks::{LockMode, lock_advisory_keys};
 use crate::episode::{EpisodeReference, soft_delete_episodes};
 use crate::episode_sync::{
     ChangedEpisode, SyncPlan, normalize_list_entries, select_desired_page_keys,
@@ -377,7 +378,7 @@ async fn link_episode_pages_batch(
     upsert_episode_page_links(tx, &episode_ids, &providers, &addresses).await
 }
 
-/// Locks the episode pages in `links` for this transaction, in sorted `COLLATE "C"` order.
+/// Locks the episode pages in `links` for this transaction.
 ///
 /// # Errors
 ///
@@ -386,28 +387,11 @@ async fn lock_linked_pages(
     tx: &mut Transaction<'_, Postgres>,
     links: &[(Uuid, PageKey)],
 ) -> Result<(), Error> {
-    if links.is_empty() {
-        return Ok(());
-    }
-    let (providers, addresses): (Vec<&str>, Vec<&str>) = links
+    let lock_keys: Vec<String> = links
         .iter()
-        .map(|(_, key)| (key.provider().as_str(), key.address().as_str()))
-        .unzip();
-    sqlx::query!(
-        r#"
-        SELECT pg_advisory_xact_lock(hashtextextended(page_key.provider || ':episode:' || page_key.address, 0))
-        FROM (
-            SELECT provider, address
-            FROM UNNEST($1::text[], $2::text[]) AS raw_key(provider, address)
-            ORDER BY provider COLLATE "C", address COLLATE "C"
-        ) AS page_key
-        "#,
-        &providers as &[&str],
-        &addresses as &[&str],
-    )
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
+        .map(|(_, key)| format!("{}:episode:{}", key.provider(), key.address()))
+        .collect();
+    lock_advisory_keys(tx, &lock_keys, LockMode::Exclusive).await
 }
 
 /// Replaces each episode's page links for the updated providers and ensures `provider_page` rows.

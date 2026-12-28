@@ -12,6 +12,7 @@ use tracing::Level;
 use uuid::Uuid;
 
 use crate::anime::{FieldCorrectionRecord, LoadedSourcePage, decompress_body, to_proto_timestamp};
+use crate::anime_details::sort_unique_strings;
 use crate::outbox::{insert_catalogue_outbox_event, insert_outbox_row};
 use crate::provider_page::{record_page_sources, record_referenced_page_sources};
 use crate::{Error, PageResponse, PageSource};
@@ -796,12 +797,7 @@ async fn sync_episode_images(
     episode_id: Uuid,
     images: &[String],
 ) -> Result<(), Error> {
-    let urls: Vec<&str> = images
-        .iter()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let urls = sort_unique_strings(images);
     sqlx::query!(
         "WITH removed AS (
              DELETE FROM episode_image WHERE episode_id = $1 AND source <> ALL($2::text[])

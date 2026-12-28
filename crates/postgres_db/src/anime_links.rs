@@ -18,9 +18,10 @@ use sqlx::{PgPool, Postgres, Transaction};
 use tracing::Level;
 use uuid::{Uuid, Version};
 
+use crate::advisory_locks::LockMode;
 use crate::anime_relations::{
     RelatingAnimePage, bump_anime_versions_and_notify, ensure_anime_provider_pages,
-    lock_anime_pages_exclusive, read_graph_neighbor_anime_ids, read_relating_anime_for_pages,
+    lock_anime_pages, read_graph_neighbor_anime_ids, read_relating_anime_for_pages,
 };
 use crate::character::notify_characters_naming_anime_pages;
 use crate::episode::soft_delete_episodes;
@@ -464,7 +465,7 @@ pub async fn create_anime(
     let transaction_time = read_transaction_time(&mut transaction).await?;
 
     let all_pages = collect_work_pages(&validated_works);
-    lock_anime_pages_exclusive(&mut transaction, &all_pages).await?;
+    lock_anime_pages(&mut transaction, &all_pages, LockMode::Exclusive).await?;
     let relating_rows = read_relating_anime_for_pages(&mut transaction, &all_pages).await?;
 
     let sorted_anime_ids: Vec<Uuid> = validated_works
@@ -618,7 +619,7 @@ pub async fn relink_pages(
         .collect();
     let mut touched_pages = moved_pages.clone();
     touched_pages.extend(collect_rename_pages(page_renames));
-    lock_anime_pages_exclusive(&mut transaction, &touched_pages).await?;
+    lock_anime_pages(&mut transaction, &touched_pages, LockMode::Exclusive).await?;
     // A save locks its pages before its work, so the page rows come first here too.
     ensure_anime_provider_pages(&mut transaction, &touched_pages).await?;
     // A rename keeps every relation reaching the same work, so only moved pages' relating
@@ -756,7 +757,7 @@ pub async fn delete_anime(
             .iter()
             .map(|(provider, address)| (*provider, address.as_str()))
             .collect();
-        lock_anime_pages_exclusive(&mut transaction, &owned_page_refs).await?;
+        lock_anime_pages(&mut transaction, &owned_page_refs, LockMode::Exclusive).await?;
         let relating_rows =
             read_relating_anime_for_pages(&mut transaction, &owned_page_refs).await?;
 

@@ -38,7 +38,10 @@ pub(crate) fn parse_find_entities_request(
     request_payload: FindEntitiesByPagesRequest,
 ) -> Result<Vec<PageKey>, Status> {
     let FindEntitiesByPagesRequest { page_keys } = request_payload;
-    page_keys.into_iter().map(parse_page_key).collect()
+    page_keys
+        .into_iter()
+        .map(|page_key| parse_page_key(page_key, "page_keys"))
+        .collect()
 }
 
 /// Maps stored [`PageOwnerRecord`] rows into a [`FindEntitiesByPagesResponse`].
@@ -111,11 +114,11 @@ pub(crate) fn parse_create_anime_request(
             let parsed_anime_id = parse_entity_id(&anime_id, "anime_id")?;
             let parsed_source_pages = source_pages
                 .into_iter()
-                .map(parse_page_key)
+                .map(|page_key| parse_page_key(page_key, "new_works.source_pages"))
                 .collect::<Result<Vec<_>, _>>()?;
             let parsed_partial_pages = partial_source_pages
                 .into_iter()
-                .map(parse_page_key)
+                .map(|page_key| parse_page_key(page_key, "new_works.partial_source_pages"))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(NewAnimeInput {
                 anime_id: parsed_anime_id,
@@ -191,8 +194,8 @@ fn parse_proto_page_rename(proto_rename: ProtoPageRename) -> Result<PageRenameIn
     let new_page_key = new_page_key
         .ok_or_else(|| Status::invalid_argument("page_renames.new_page_key must be provided"))?;
     Ok(PageRenameInput {
-        old_page_key: parse_page_key(old_page_key)?,
-        new_page_key: parse_page_key(new_page_key)?,
+        old_page_key: parse_page_key(old_page_key, "page_renames.old_page_key")?,
+        new_page_key: parse_page_key(new_page_key, "page_renames.new_page_key")?,
     })
 }
 
@@ -206,7 +209,7 @@ fn parse_proto_page_move(proto_move: ProtoPageMove) -> Result<PageMoveInput, Sta
     } = proto_move;
     let raw_page_key =
         page_key.ok_or_else(|| Status::invalid_argument("page_moves.page_key must be provided"))?;
-    let parsed_page_key = parse_page_key(raw_page_key)?;
+    let parsed_page_key = parse_page_key(raw_page_key, "page_moves.page_key")?;
     let parsed_from_id = if from_anime_id.is_empty() {
         None
     } else {
@@ -382,6 +385,77 @@ mod tests {
 
         let response = build_create_anime_response(vec![valid_id]);
         assert_eq!(response.created_anime_ids, vec![valid_id.to_string()]);
+    }
+
+    #[test]
+    fn parse_requests_unspecified_entity_type_names_request_field() {
+        let valid_page = build_proto_page_key(Provider::Mal, EntityType::Anime, "21");
+        let mut untyped_page = valid_page.clone();
+        untyped_page.entity_type = ProtoEntityType::Unspecified as i32;
+        let build_new_work = |source_pages, partial_source_pages| CreateAnimeRequest {
+            new_works: vec![ProtoNewAnime {
+                anime_id: Uuid::now_v7().to_string(),
+                source_pages,
+                partial_source_pages,
+            }],
+        };
+        let build_rename = |old_page_key: &ProtoPageKey, new_page_key: &ProtoPageKey| {
+            parse_relink_pages_request(RelinkPagesRequest {
+                page_renames: vec![ProtoPageRename {
+                    old_page_key: Some(old_page_key.clone()),
+                    new_page_key: Some(new_page_key.clone()),
+                }],
+                ..RelinkPagesRequest::default()
+            })
+        };
+
+        for (refused_request, field_name) in [
+            (
+                parse_find_entities_request(FindEntitiesByPagesRequest {
+                    page_keys: vec![untyped_page.clone()],
+                })
+                .map(drop),
+                "page_keys",
+            ),
+            (
+                parse_create_anime_request(build_new_work(vec![untyped_page.clone()], Vec::new()))
+                    .map(drop),
+                "new_works.source_pages",
+            ),
+            (
+                parse_create_anime_request(build_new_work(Vec::new(), vec![untyped_page.clone()]))
+                    .map(drop),
+                "new_works.partial_source_pages",
+            ),
+            (
+                build_rename(&untyped_page, &valid_page).map(drop),
+                "page_renames.old_page_key",
+            ),
+            (
+                build_rename(&valid_page, &untyped_page).map(drop),
+                "page_renames.new_page_key",
+            ),
+            (
+                parse_relink_pages_request(RelinkPagesRequest {
+                    page_moves: vec![ProtoPageMove {
+                        page_key: Some(untyped_page.clone()),
+                        ..ProtoPageMove::default()
+                    }],
+                    ..RelinkPagesRequest::default()
+                })
+                .map(drop),
+                "page_moves.page_key",
+            ),
+        ] {
+            let status = refused_request.expect_err(field_name);
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert!(
+                status.message().starts_with(&format!(
+                    "{field_name}.entity_type must be specified; expected "
+                )),
+                "{status:?}"
+            );
+        }
     }
 
     #[test]

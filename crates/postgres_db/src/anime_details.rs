@@ -194,15 +194,12 @@ pub(crate) async fn sync_anime_details(
     Ok(())
 }
 
-/// Returns the distinct values of `values` in sorted order.
-fn sort_unique_strings(values: &[String]) -> Vec<String> {
-    values
-        .iter()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(str::to_owned)
-        .collect()
+/// Returns the distinct values of `values` in sorted order, ready for an `UNNEST` insert.
+pub(crate) fn sort_unique_strings(values: &[String]) -> Vec<&str> {
+    let mut unique_values: Vec<&str> = values.iter().map(String::as_str).collect();
+    unique_values.sort_unstable();
+    unique_values.dedup();
+    unique_values
 }
 
 /// Syncs a work's localized titles in place.
@@ -252,7 +249,7 @@ async fn sync_anime_titles(
 async fn sync_anime_synonyms(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-    synonyms: &[String],
+    synonyms: &[&str],
 ) -> Result<(), Error> {
     sqlx::query!(
         "WITH removed AS (
@@ -262,7 +259,7 @@ async fn sync_anime_synonyms(
          SELECT $1, synonym FROM UNNEST($2::text[]) AS entry(synonym)
          ON CONFLICT DO NOTHING",
         anime_id,
-        synonyms,
+        synonyms as &[&str],
     )
     .execute(&mut **tx)
     .await?;
@@ -594,10 +591,7 @@ mod tests {
             "Sci-Fi".to_owned(),
             "Drama".to_owned(),
         ];
-        assert_eq!(
-            sort_unique_strings(&input),
-            vec!["Action".to_owned(), "Drama".to_owned(), "Sci-Fi".to_owned()]
-        );
+        assert_eq!(sort_unique_strings(&input), ["Action", "Drama", "Sci-Fi"]);
     }
 
     #[sqlx::test]

@@ -8,6 +8,8 @@ use event_bus::{CatalogueChange, catalogue_subject};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::advisory_locks::{LockMode, lock_advisory_keys};
+use crate::anime_details::sort_unique_strings;
 use crate::anime_relation_type::invert_anime_relation_type;
 use crate::error::Error;
 use crate::graph_projection::{
@@ -421,7 +423,7 @@ pub(crate) async fn link_anime_source_page_in_tx(
     let locked_pages = BTreeSet::from([(page_key.provider(), page_key.address().as_str())]);
     // Lock the page, store its row and discover relating works before locking any anime row,
     // since a save locks its pages before its work.
-    lock_anime_pages_exclusive(tx, &locked_pages).await?;
+    lock_anime_pages(tx, &locked_pages, LockMode::Exclusive).await?;
     ensure_anime_provider_pages(tx, &locked_pages).await?;
     let relating_rows = read_relating_anime_for_pages(tx, &locked_pages).await?;
 
@@ -570,80 +572,28 @@ pub(crate) async fn lock_relation_target_pages(
             )
         })
         .collect();
-    lock_anime_pages_shared(tx, &target_pages).await
+    lock_anime_pages(tx, &target_pages, LockMode::Shared).await
 }
 
-/// Locks work pages, given as `(provider, address)`, exclusively in ascending hash order.
+/// Locks work pages, given as `(provider, address)`, for this transaction.
 ///
-/// Linking a work page takes this lock, which waits for every save holding the page shared
-/// through [`lock_anime_pages_shared`], and makes later ones wait. Acquiring locks in one batched
-/// query sorted by ascending hashed lock key avoids per-page round-trips and prevents deadlocks.
+/// A save that names work pages locks them [`LockMode::Shared`]. Saves naming the same page do
+/// not wait for each other, since none of them changes which work holds it. Linking a page
+/// locks it [`LockMode::Exclusive`], which waits for every such save and makes later ones wait.
 ///
 /// # Errors
 ///
-/// Returns a database error when a lock query fails.
-pub(crate) async fn lock_anime_pages_exclusive(
+/// Returns a database error when the lock query fails.
+pub(crate) async fn lock_anime_pages(
     tx: &mut Transaction<'_, Postgres>,
     anime_pages: &BTreeSet<(Provider, &str)>,
+    lock_mode: LockMode,
 ) -> Result<(), Error> {
-    if anime_pages.is_empty() {
-        return Ok(());
-    }
-    let (provider_names, page_addresses): (Vec<&str>, Vec<&str>) = anime_pages
+    let lock_keys: Vec<String> = anime_pages
         .iter()
-        .map(|(provider, address)| (provider.as_str(), *address))
-        .unzip();
-    sqlx::query!(
-        "WITH ordered_locks AS MATERIALIZED (
-             SELECT DISTINCT hashtextextended(page.provider || ':anime:' || page.address, 0) AS lock_key
-             FROM UNNEST($1::text[], $2::text[]) AS page(provider, address)
-             ORDER BY lock_key
-         )
-         SELECT pg_advisory_xact_lock(lock_key)
-         FROM ordered_locks",
-        &provider_names as &[&str],
-        &page_addresses as &[&str],
-    )
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
-}
-
-/// Locks work pages, given as `(provider, address)`, shared in ascending hash order.
-///
-/// A save that names work pages takes this lock. Saves naming the same page do not wait for
-/// each other, since none of them changes which work holds it, but they wait for a link of
-/// the page, which takes the lock exclusively through [`lock_anime_pages_exclusive`]. Both lock
-/// modes sort by the same ascending hashed lock key so concurrent transactions cannot deadlock.
-///
-/// # Errors
-///
-/// Returns a database error when a lock query fails.
-pub(crate) async fn lock_anime_pages_shared(
-    tx: &mut Transaction<'_, Postgres>,
-    anime_pages: &BTreeSet<(Provider, &str)>,
-) -> Result<(), Error> {
-    if anime_pages.is_empty() {
-        return Ok(());
-    }
-    let (provider_names, page_addresses): (Vec<&str>, Vec<&str>) = anime_pages
-        .iter()
-        .map(|(provider, address)| (provider.as_str(), *address))
-        .unzip();
-    sqlx::query!(
-        "WITH ordered_locks AS MATERIALIZED (
-             SELECT DISTINCT hashtextextended(page.provider || ':anime:' || page.address, 0) AS lock_key
-             FROM UNNEST($1::text[], $2::text[]) AS page(provider, address)
-             ORDER BY lock_key
-         )
-         SELECT pg_advisory_xact_lock_shared(lock_key)
-         FROM ordered_locks",
-        &provider_names as &[&str],
-        &page_addresses as &[&str],
-    )
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
+        .map(|(provider, address)| format!("{provider}:anime:{address}"))
+        .collect();
+    lock_advisory_keys(tx, &lock_keys, lock_mode).await
 }
 
 /// Syncs the relations a work's providers state in place, each stored by its target page.
@@ -785,20 +735,11 @@ async fn read_relation_target_ids(
     Ok(target_ids)
 }
 
-/// Whether saves can hold a lock on the same page side by side.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PageLockMode {
-    /// Held by a save that only names the page, together with other such saves.
-    Shared,
-    /// Held by a save that decides which entity the page belongs to, and by no other.
-    Exclusive,
-}
-
-/// Locks source material pages for this transaction, in ascending hash order.
+/// Locks source material pages for this transaction.
 ///
 /// Every save takes this lock before it writes the pages' `source_material_xref` rows, so no save
 /// holds one page's row while it waits for another's. A work's save takes it
-/// [`PageLockMode::Exclusive`], and a character's save [`PageLockMode::Shared`].
+/// [`LockMode::Exclusive`], and a character's save [`LockMode::Shared`].
 ///
 /// # Errors
 ///
@@ -806,33 +747,18 @@ pub(crate) enum PageLockMode {
 pub(crate) async fn lock_source_material_xrefs<'a>(
     tx: &mut Transaction<'_, Postgres>,
     xrefs: impl IntoIterator<Item = &'a SourceMaterialXrefInput>,
-    lock_mode: PageLockMode,
+    lock_mode: LockMode,
 ) -> Result<(), Error> {
-    let (providers, external_ids): (Vec<&str>, Vec<&str>) = xrefs
+    let lock_keys: Vec<String> = xrefs
         .into_iter()
-        .map(|xref| (xref.provider.as_str(), xref.external_id.as_str()))
-        .unzip();
-    if providers.is_empty() {
-        return Ok(());
-    }
-    sqlx::query!(
-        "WITH ordered_locks AS MATERIALIZED (
-             SELECT DISTINCT hashtextextended(
-                 'source_material_xref:' || xref.provider || ':' || xref.external_id, 0
-             ) AS lock_key
-             FROM UNNEST($1::text[], $2::text[]) AS xref(provider, external_id)
-             ORDER BY lock_key
-         )
-         SELECT CASE WHEN $3 THEN pg_advisory_xact_lock_shared(lock_key)
-                     ELSE pg_advisory_xact_lock(lock_key) END
-         FROM ordered_locks",
-        &providers as &[&str],
-        &external_ids as &[&str],
-        lock_mode == PageLockMode::Shared,
-    )
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
+        .map(|xref| {
+            format!(
+                "source_material_xref:{}:{}",
+                xref.provider, xref.external_id
+            )
+        })
+        .collect();
+    lock_advisory_keys(tx, &lock_keys, lock_mode).await
 }
 
 /// Syncs a work's source material links in place, creating or updating the shared rows only where they differ.
@@ -850,7 +776,7 @@ async fn sync_anime_source_materials(
     lock_source_material_xrefs(
         tx,
         materials.iter().flat_map(|material| material.xrefs.iter()),
-        PageLockMode::Exclusive,
+        LockMode::Exclusive,
     )
     .await?;
 
@@ -1078,12 +1004,7 @@ async fn sync_source_material_images(
     source_material_id: Uuid,
     images: &[String],
 ) -> Result<(), Error> {
-    let unique_urls: Vec<&str> = images
-        .iter()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let unique_urls = sort_unique_strings(images);
     sqlx::query!(
         "WITH removed AS (
              DELETE FROM source_material_image
