@@ -15,9 +15,8 @@ use echora_protos::postgres_service_proto::v1::EntityPage;
 use echora_protos::shared_proto::v1::{EntityType as ProtoEntityType, PageKey as ProtoPageKey};
 use object_store::ObjectStoreExt as _;
 use support::{
-    MockCatalogueState, complete_refresh_workflow, retry_on_free_port,
-    start_configurable_mock_grpc_server, start_local_environment_on_free_port,
-    start_mock_grpc_server,
+    MockCatalogueState, complete_refresh_workflow, read_server_address,
+    start_configurable_mock_grpc_server, start_mock_grpc_server,
 };
 use temporal_workflows::testing::start_local_environment;
 use temporal_workflows::{
@@ -81,10 +80,9 @@ fn load_settings_error(pairs: &[(&str, &str)]) -> String {
     }
 }
 
-async fn start_bare_environment(port: u16) -> anyhow::Result<WorkflowEnvironment<LocalServer>> {
+async fn start_bare_environment() -> anyhow::Result<WorkflowEnvironment<LocalServer>> {
     let options = LocalWorkflowEnvironmentOptions::builder()
         .client_options(ClientOptions::new(DEFAULT_TEMPORAL_NAMESPACE).build())
-        .port(port)
         .build();
     Ok(WorkflowEnvironment::start_local(options).await?)
 }
@@ -723,7 +721,8 @@ async fn build_runtime_options_supports_disabled_and_otlp_metrics() -> anyhow::R
 
 #[tokio::test]
 async fn run_workers_running_workers_complete_workflow_then_stop_cleanly() -> anyhow::Result<()> {
-    let (environment, address) = start_local_environment_on_free_port().await?;
+    let environment = start_local_environment(None).await?;
+    let address = read_server_address(environment.client()).await?;
     let grpc_endpoint = start_mock_grpc_server().await?;
     let settings = load_settings(&[
         ("TEMPORAL_ADDRESS", address.as_str()),
@@ -971,7 +970,8 @@ async fn run_workers_unreachable_server_fails_with_address() -> anyhow::Result<(
 
 #[tokio::test]
 async fn run_workers_unknown_namespace_fails_before_polling() -> anyhow::Result<()> {
-    let (environment, address) = start_local_environment_on_free_port().await?;
+    let environment = start_local_environment(None).await?;
+    let address = read_server_address(environment.client()).await?;
     let settings = load_settings(&[
         ("TEMPORAL_ADDRESS", address.as_str()),
         ("TEMPORAL_NAMESPACE", "missing-namespace"),
@@ -997,7 +997,8 @@ async fn run_workers_unknown_namespace_fails_before_polling() -> anyhow::Result<
 
 #[tokio::test]
 async fn run_workers_missing_search_attribute_creates_keyword_once() -> anyhow::Result<()> {
-    let (environment, address) = retry_on_free_port(start_bare_environment).await?;
+    let environment = start_bare_environment().await?;
+    let address = read_server_address(environment.client()).await?;
     let settings = load_settings(&[("TEMPORAL_ADDRESS", address.as_str())])?;
     let common_settings = otel_disabled_common_settings();
     let client = environment.client().clone();
@@ -1019,7 +1020,8 @@ async fn run_workers_missing_search_attribute_creates_keyword_once() -> anyhow::
 
 #[tokio::test]
 async fn run_workers_refresh_trigger_wrong_type_fails() -> anyhow::Result<()> {
-    let (environment, address) = retry_on_free_port(start_bare_environment).await?;
+    let environment = start_bare_environment().await?;
+    let address = read_server_address(environment.client()).await?;
     environment
         .client()
         .connection()
@@ -1203,7 +1205,8 @@ fn queue_config_settings_ignores_worker_only_vars_and_redacts_api_key() -> anyho
 
 #[tokio::test]
 async fn configure_provider_queues_end_to_end_and_error_paths() -> anyhow::Result<()> {
-    let (environment, address) = start_local_environment_on_free_port().await?;
+    let environment = start_local_environment(None).await?;
+    let address = read_server_address(environment.client()).await?;
 
     let valid_settings = load_settings(&[
         ("TEMPORAL_ADDRESS", address.as_str()),
@@ -1256,7 +1259,8 @@ async fn configure_provider_queues_end_to_end_and_error_paths() -> anyhow::Resul
 #[tokio::test]
 async fn run_workers_split_enrichment_addresses_route_fetch_and_merge_separately()
 -> anyhow::Result<()> {
-    let (environment, address) = start_local_environment_on_free_port().await?;
+    let environment = start_local_environment(None).await?;
+    let address = read_server_address(environment.client()).await?;
     let postgres_state = Arc::new(Mutex::new(MockCatalogueState {
         pages: vec![EntityPage {
             page_key: Some(ProtoPageKey {

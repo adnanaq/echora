@@ -7,9 +7,8 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail, ensure};
-use support::{
-    complete_refresh_workflow, start_local_environment_on_free_port, start_mock_grpc_server,
-};
+use support::{complete_refresh_workflow, read_server_address, start_mock_grpc_server};
+use temporal_workflows::testing::start_local_environment;
 use temporal_workflows::{DEFAULT_TEMPORAL_NAMESPACE, SECONDS_PER_DAY};
 use temporalio_client::tonic::Request;
 use temporalio_common::protos::temporal::api::enums::v1::TaskQueueType;
@@ -102,7 +101,8 @@ fn send_signal(worker: &Child, signal_name: &str) -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn update_service_each_shutdown_signal_drains_workers_and_exits_zero() -> anyhow::Result<()> {
-    let (environment, address) = start_local_environment_on_free_port().await?;
+    let environment = start_local_environment(None).await?;
+    let address = read_server_address(environment.client()).await?;
     let grpc_endpoint = start_mock_grpc_server().await?;
     for signal_name in ["TERM", "INT"] {
         let mut worker = start_worker_process(&[
@@ -153,7 +153,8 @@ async fn update_service_invalid_versioning_setting_exits_nonzero() -> anyhow::Re
 #[tokio::test]
 async fn update_service_configure_queues_subcommand_applies_limits_and_exits_zero()
 -> anyhow::Result<()> {
-    let (environment, address) = start_local_environment_on_free_port().await?;
+    let environment = start_local_environment(None).await?;
+    let address = read_server_address(environment.client()).await?;
     let mut process = start_update_service_process(
         &["configure-queues"],
         &[
@@ -231,7 +232,8 @@ async fn update_service_help_flag_prints_usage_and_exits_zero() -> anyhow::Resul
 
 #[tokio::test]
 async fn update_service_start_seed_load_subcommand_starts_one_load() -> anyhow::Result<()> {
-    let (environment, address) = start_local_environment_on_free_port().await?;
+    let environment = start_local_environment(None).await?;
+    let address = read_server_address(environment.client()).await?;
     let seed_sha256 = "0".repeat(64);
     let load_args = ["start-seed-load", "cleaned_seed.jsonl", &seed_sha256];
     let load_vars = [("TEMPORAL_ADDRESS", address.as_str())];
@@ -256,7 +258,8 @@ async fn update_service_start_seed_load_subcommand_starts_one_load() -> anyhow::
 
 #[tokio::test]
 async fn update_service_configure_queues_missing_namespace_exits_nonzero() -> anyhow::Result<()> {
-    let (environment, address) = start_local_environment_on_free_port().await?;
+    let environment = start_local_environment(None).await?;
+    let address = read_server_address(environment.client()).await?;
     let mut process = start_update_service_process(
         &["configure-queues"],
         &[
