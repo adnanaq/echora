@@ -19,10 +19,11 @@ use sqlx::{PgPool, Postgres, Transaction};
 use tracing::Level;
 use uuid::Uuid;
 
+use crate::advisory_locks::LockMode;
 use crate::anime::{FieldCorrectionRecord, LoadedSourcePage, decompress_body};
 use crate::anime_details::sort_unique_strings;
 use crate::anime_relations::{
-    PageLockMode, SourceMaterialXrefInput, lock_anime_pages_shared, lock_source_material_xrefs,
+    SourceMaterialXrefInput, lock_anime_pages, lock_source_material_xrefs,
 };
 use crate::begin_read_snapshot;
 use crate::defined_term::{
@@ -334,7 +335,7 @@ async fn record_character_save_pages(
             (anime_page_key.provider(), anime_page_key.address().as_str())
         })
         .collect();
-    lock_anime_pages_shared(tx, &anime_pages).await?;
+    lock_anime_pages(tx, &anime_pages, LockMode::Shared).await?;
     record_page_sources(
         tx,
         EntityType::Character,
@@ -617,7 +618,7 @@ async fn record_mangaography_pages(
     lock_source_material_xrefs(
         tx,
         mangaography.iter().flat_map(|entry| entry.xrefs.iter()),
-        PageLockMode::Shared,
+        LockMode::Shared,
     )
     .await?;
     let details_by_page = collect_named_page_details(

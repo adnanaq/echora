@@ -1,0 +1,24 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH ordered_locks AS MATERIALIZED (\n             SELECT DISTINCT hashtextextended(lock_key, 0) AS key_hash\n             FROM UNNEST($1::text[]) AS requested(lock_key)\n             ORDER BY key_hash\n         )\n         SELECT CASE WHEN $2 THEN pg_advisory_xact_lock_shared(key_hash)\n                     ELSE pg_advisory_xact_lock(key_hash) END\n         FROM ordered_locks",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "pg_advisory_xact_lock",
+        "type_info": "Void",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "Bool"
+      ]
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "8785037a31fe44cbefc816584968fc5ba87a317122cd004f2785640079698d08"
+}

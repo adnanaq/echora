@@ -16,6 +16,7 @@
 //!   to at most one work, and moving a page notifies every entity built from it.
 //! - **Refresh scheduling.** The crate records when each entity is due and lists what is.
 
+mod advisory_locks;
 mod anime;
 mod anime_details;
 mod anime_links;
