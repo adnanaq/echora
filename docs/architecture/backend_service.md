@@ -1283,6 +1283,7 @@ type Anime {
   airedDates: AiredDates
   broadcast: BroadcastInfo
   hiatus: AnimeHiatus            # Detail page only (omitted from AnimeCard until airing agent closes hiatuses)
+  pastHiatuses: [AnimeHiatus!]!  # Detail page only, newest first; an empty hiatusUntil means the end date is unknown
   score: ScoreSummary
   images(limitPerCategory: Int = 2): AnimeImages!  # Validated 0..=10 (BAD_USER_INPUT outside range)
   trailers: [TrailerEntry!]!

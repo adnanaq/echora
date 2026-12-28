@@ -205,7 +205,7 @@ ECHO-208 goes through the rules one by one, and ECHO-202 moves the events.
   - A link's platform wins over a streaming entry's for the same URL.
   - The last work saved sets a source material's or company's title, type and status.
   - A cross-reference keeps the first source material it was given.
-  - A hiatus row is added only when it differs from the latest one.
+  - A hiatus with the current one's start date updates its row. Another start date, or no hiatus, ends it.
   - A character or page given twice keeps its strongest role.
   - The entity holding a page sets its URL and title, and a save that only names the page fills them while they are empty. The longest URL and the first title win.
 - Read rules:

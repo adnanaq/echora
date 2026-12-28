@@ -216,7 +216,7 @@ The order of the refactor of `postgres_db` and `postgres_service`, and of the ta
 | ~~2~~ | ~~ECHO-196~~ | ~~Fixed message for internal errors, with the real error logged~~ | ~~High~~ |  | H2 |
 | ~~3~~ | ~~ECHO-216~~ | ~~Fetch AniList's tag rank and spoiler flags. **Before the full seed load**~~ | ~~High~~ |  | C6 |
 | ~~4~~ | ~~ECHO-225~~ | ~~Fix the word key rule, give themes a key and keep the order of images. **Before the full seed load**~~ | ~~High~~ |  | C10, C11 |
-| 5 | ECHO-224 | A hiatus ends when the provider removes it, and past ones can be read. **Before launch.** Independent of the rest | Medium |  | C9 |
+| ~~5~~ | ~~ECHO-224~~ | ~~A hiatus ends when the provider removes it, and past ones can be read. **Before launch.** Independent of the rest~~ | ~~Medium~~ |  | C9 |
 | ~~6~~ | ~~ECHO-201~~ | ~~Health check knows the service's name and reports shutdown~~ | ~~Low~~ |  | L16 |
 | ~~7~~ | ~~ECHO-203~~ | ~~Replace hand-written helpers, duplicated code and the pair lock key~~ | ~~Low~~ |  | L1 to L7, L9, L10 |
 | ~~8~~ | ~~ECHO-197~~ | ~~Time limits on requests, statements and lock waits~~ | ~~High~~ |  | M5 |
