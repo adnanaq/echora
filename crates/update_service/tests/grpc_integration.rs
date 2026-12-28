@@ -80,7 +80,12 @@ fn map_grpc_status_classifies_permanent_blocked_and_transient_codes_and_keeps_so
         assert_eq!(source.code(), code);
     }
 
-    for code in [Code::Unavailable, Code::DeadlineExceeded, Code::Internal] {
+    for code in [
+        Code::Cancelled,
+        Code::Unavailable,
+        Code::DeadlineExceeded,
+        Code::Internal,
+    ] {
         let err = map_grpc_status(Status::new(code, "transient"));
         assert!(err.is_retryable(), "{code:?} must be retryable");
         let source = err
