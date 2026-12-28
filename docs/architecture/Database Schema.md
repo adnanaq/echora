@@ -871,7 +871,7 @@ The test is simple. **Do it now if waiting means changing existing tables, store
 
 | Now | Before what | Why it cannot wait | Issue |
 | --- | --- | --- | --- |
-| AniList's tag rank and spoiler flags | The full seed load | Every AniList page would have to be fetched again | ECHO-216 |
+| ~~AniList's tag rank and spoiler flags~~ | ~~The full seed load~~ | ~~Every AniList page would have to be fetched again~~ | ~~ECHO-216~~ |
 | The word key rule, for words such as `virus` | The full seed load | It changes keys that would already be stored | ECHO-225 |
 | A key for themes | The full seed load, and so before search (ECHO-114) and public filters | Edits, search and filters all find a word by its key | ECHO-225 |
 | Character fields and sections as rows | The character load (ECHO-135), and so before launch, since the anime page shows its cast | Every loaded character would have to be moved | ECHO-217 |
@@ -902,7 +902,7 @@ Nothing writes corrections yet. C1 to C3 would lose edits once ECHO-132 ships, s
 | C3 | Medium | Only one correction per field can be stored, so a second one erases the first | `UNIQUE (anime_id, field_name)`, and the same for episodes and characters | ECHO-132 |
 | C4 | Low | Nothing records which value an editor saw, so a later change by the provider goes unnoticed | Correction tables | ECHO-132 |
 | C5 | Medium | Which work and field a suggested edit is about is only inside encoded bytes, so it cannot be queried | `approval_request` | ECHO-132 |
-| C6 | High | AniList's tag `rank` and spoiler flags are never requested. After the full seed load, adding them means fetching every AniList page again. [[frontend_plan]] needs `rank` to train the `Grounded` ⟷ `Fantastical` slider, and rules out using provider tags directly as slider values. How to use the spoiler flags is still open | `anilist_fetcher.py`, `_MEDIA_FIELDS` | ECHO-216 |
+| ~~C6~~ | ~~High~~ | ~~AniList's tag `rank` and spoiler flags are never requested. After the full seed load, adding them means fetching every AniList page again.~~ [[frontend_plan]] needs `rank` to train the `Grounded` ⟷ `Fantastical` slider, and rules out using provider tags directly as slider values. How to use the spoiler flags is still open | ~~`anilist_fetcher.py`, `_MEDIA_FIELDS`~~ | ~~ECHO-216~~ |
 | C7 | Low | A provider with a better rank replaces a word's label, even one a person chose | `crates/postgres_db/src/defined_term.rs` | Later, with renaming words |
 | C8 | Low | Correction values are stored as Protobuf bytes, which SQL cannot read and provider pages cannot rebuild. Single values sit in standard wrappers, so our own field numbers matter only for whole messages | `value` in the correction tables | ECHO-132, stored as text |
 | C9 | Medium | A hiatus the provider removes stays the current one. It is still shown, and episode tracking can give up on a new episode. Past hiatuses are stored but cannot be read. Of 19,540 cached AnimeSchedule works, 265 have a hiatus and 7 have no end date | `record_hiatus_if_changed` in `crates/postgres_db/src/anime_schedule_and_stats.rs` | ECHO-224 |

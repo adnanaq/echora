@@ -86,6 +86,17 @@ async def test_anilist_fetcher_fetches_raw_anime_and_character_pages() -> None:
                 "title": {"romaji": "ONE PIECE", "english": "One Piece"},
                 "format": "TV",
                 "status": "RELEASING",
+                "tags": [
+                    {
+                        "name": "Pirates",
+                        "description": "Prominently features sea-faring adventurers.",
+                        "category": "Theme-Other",
+                        "isAdult": False,
+                        "rank": 98,
+                        "isGeneralSpoiler": False,
+                        "isMediaSpoiler": True,
+                    }
+                ],
             }
         }
     }
@@ -144,6 +155,10 @@ async def test_anilist_fetcher_fetches_raw_anime_and_character_pages() -> None:
     assert fetched.responses[0].content_type == "application/json"
     assert json.loads(fetched.responses[0].body) == main_payload
     assert calls[0]["headers"]["Cache-Control"] == "no-cache"  # type: ignore[index]
+    assert (
+        "tags { name description category isAdult rank isGeneralSpoiler isMediaSpoiler }"
+        in calls[0]["json"]["query"]  # type: ignore[index]
+    )
 
 
 @pytest.mark.asyncio
