@@ -2,7 +2,7 @@
 
 mod support;
 
-use chrono::{Days, NaiveDate, Utc};
+use chrono::NaiveDate;
 use postgres_db::{
     AnimeDetailsInput, AnimeExternalSourceInput, AnimeHiatusInput, AnimeImageInput,
     AnimeScheduleAndStatsInput, AnimeStatisticsInput, AnimeStreamingSourceInput, AnimeThemeInput,
@@ -1020,6 +1020,7 @@ async fn save_anime_removed_changed_and_returned_hiatus_keep_one_row_each(pool: 
     let first_start = NaiveDate::from_ymd_opt(2025, 2, 10);
     let second_start = NaiveDate::from_ymd_opt(2025, 6, 1);
     let open_hiatus = build_hiatus("Delayed", first_start, None);
+    let production_hiatus = build_hiatus("Production", first_start, None);
     let dated_hiatus = build_hiatus(
         "Production",
         first_start,
@@ -1027,18 +1028,22 @@ async fn save_anime_removed_changed_and_returned_hiatus_keep_one_row_each(pool: 
     );
     let later_hiatus = build_hiatus("Delayed", second_start, None);
 
-    for (hiatus, expected_past) in [
-        (None, vec![]),
-        (Some(&open_hiatus), vec![]),
-        (Some(&dated_hiatus), vec![]),
-        (None, vec![&dated_hiatus]),
-        (None, vec![&dated_hiatus]),
-        (Some(&dated_hiatus), vec![]),
-        (Some(&later_hiatus), vec![&dated_hiatus]),
-        (None, vec![&later_hiatus, &dated_hiatus]),
+    for (hiatus, expected_past, expected_row_count) in [
+        (None, vec![], 0),
+        (None, vec![], 0),
+        (Some(&open_hiatus), vec![], 1),
+        (Some(&production_hiatus), vec![], 1),
+        (Some(&dated_hiatus), vec![], 1),
+        (Some(&production_hiatus), vec![], 1),
+        (Some(&dated_hiatus), vec![], 1),
+        (None, vec![&dated_hiatus], 1),
+        (None, vec![&dated_hiatus], 1),
+        (Some(&dated_hiatus), vec![], 1),
+        (Some(&later_hiatus), vec![&dated_hiatus], 2),
+        (None, vec![&later_hiatus, &dated_hiatus], 2),
         // An earlier start date is another hiatus as well, and here it is a stored one.
-        (Some(&later_hiatus), vec![&dated_hiatus]),
-        (Some(&open_hiatus), vec![&later_hiatus]),
+        (Some(&later_hiatus), vec![&dated_hiatus], 2),
+        (Some(&open_hiatus), vec![&later_hiatus], 2),
     ] {
         let (current_hiatus, past_hiatuses) = save_hiatus(&pool, &mut anime_save, hiatus)
             .await
@@ -1050,8 +1055,8 @@ async fn save_anime_removed_changed_and_returned_hiatus_keep_one_row_each(pool: 
             "past hiatuses at version {}",
             anime_save.expected_version
         );
+        assert_eq!(count_rows(&pool, "anime_hiatus").await, expected_row_count);
     }
-    assert_eq!(count_rows(&pool, "anime_hiatus").await, 2);
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -1068,35 +1073,49 @@ async fn save_anime_unchanged_hiatuses_are_not_rewritten(pool: PgPool) {
         save_hiatus(&pool, &mut anime_save, hiatus)
             .await
             .expect("the hiatus saves");
-        let before = read_row_versions(&pool, &["anime_hiatus"]).await;
+        let saved_row_versions = read_row_versions(&pool, &["anime_hiatus"]).await;
         save_hiatus(&pool, &mut anime_save, hiatus)
             .await
             .expect("the hiatus saves");
-        assert_eq!(read_row_versions(&pool, &["anime_hiatus"]).await, before);
+        assert_eq!(
+            read_row_versions(&pool, &["anime_hiatus"]).await,
+            saved_row_versions
+        );
     }
 }
 
 #[sqlx::test(migrations = "./migrations")]
 async fn read_visible_anime_hiatus_removed_before_start_is_not_past(pool: PgPool) {
     let anime_id = insert_unmerged_anime(&pool).await;
-    let mut anime_save = build_anime_save(anime_id, 1, "work-v1", Vec::new());
-    let today = Utc::now().date_naive();
-    let cancelled_hiatus = build_hiatus("Cancelled", today.checked_add_days(Days::new(30)), None);
-    let undated_hiatus = build_hiatus("Undated", None, None);
-    let started_hiatus = build_hiatus("Started", today.checked_sub_days(Days::new(1)), None);
-
-    for hiatus in [&cancelled_hiatus, &undated_hiatus, &started_hiatus] {
-        save_hiatus(&pool, &mut anime_save, Some(hiatus))
-            .await
-            .expect("the hiatus saves");
-    }
-    let (current_hiatus, past_hiatuses) = save_hiatus(&pool, &mut anime_save, None)
+    save_anime(&pool, &build_anime_save(anime_id, 1, "work-v1", Vec::new()))
         .await
-        .expect("the hiatus saves");
+        .expect("save anime");
+    sqlx::query(
+        "INSERT INTO anime_hiatus (anime_id, reason, hiatus_from, ended_at)
+         SELECT $1, reason, hiatus_from, '2025-03-10 23:30:00+00'
+         FROM (VALUES ('undated', NULL),
+                      ('day before', date '2025-03-09'),
+                      ('same day', date '2025-03-10'),
+                      ('day after', date '2025-03-11')) AS hiatus(reason, hiatus_from)",
+    )
+    .bind(anime_id)
+    .execute(&pool)
+    .await
+    .expect("insert ended hiatuses");
 
-    assert_eq!(current_hiatus, None);
-    assert_eq!(past_hiatuses, [started_hiatus, undated_hiatus]);
-    assert_eq!(count_rows(&pool, "anime_hiatus").await, 3);
+    let visible_anime = read_visible_anime(&pool, anime_id)
+        .await
+        .expect("read anime");
+
+    assert_eq!(visible_anime.hiatus, None);
+    assert_eq!(
+        visible_anime.past_hiatuses,
+        [
+            build_hiatus("same day", NaiveDate::from_ymd_opt(2025, 3, 10), None),
+            build_hiatus("day before", NaiveDate::from_ymd_opt(2025, 3, 9), None),
+            build_hiatus("undated", None, None),
+        ]
+    );
 }
 
 #[sqlx::test(migrations = "./migrations")]

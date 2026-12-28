@@ -2,11 +2,12 @@
 
 mod support;
 
-use chrono::{Duration, Utc};
+use chrono::{Duration, NaiveDate, Utc};
 use echora_domain::{EntityType, PageKey, Provider};
 use postgres_db::{
-    AnimeRelationInput, AnimeRelationsAndGraphInput, PageSource, RelatedAnimeSummary,
-    VisibleAnimeRelation, link_anime_source_page, read_visible_anime, save_anime,
+    AnimeHiatusInput, AnimeRelationInput, AnimeRelationsAndGraphInput, PageSource,
+    RelatedAnimeSummary, VisibleAnimeRelation, link_anime_source_page, read_visible_anime,
+    save_anime,
 };
 use sqlx::PgPool;
 use url::Url;
@@ -60,6 +61,14 @@ async fn read_visible_anime_returns_every_saved_field(pool: PgPool) {
         .execute(&pool)
         .await
         .expect("set anime AI text fields");
+    sqlx::query(
+        "INSERT INTO anime_hiatus (anime_id, reason, hiatus_from, hiatus_until, ended_at)
+         VALUES ($1, 'Broadcast break', '1998-05-01', '1998-05-08', now())",
+    )
+    .bind(anime_id)
+    .execute(&pool)
+    .await
+    .expect("insert past hiatus");
     sqlx::query("INSERT INTO atmosphere (name) VALUES ('jazz noir'), ('dusty frontier')")
         .execute(&pool)
         .await
@@ -141,6 +150,14 @@ async fn read_visible_anime_returns_every_saved_field(pool: PgPool) {
     assert_eq!(visible_anime.statistics, merge_ordered_statistics);
     assert_eq!(visible_anime.broadcast, saved_schedule.broadcast);
     assert_eq!(visible_anime.hiatus, saved_schedule.hiatus);
+    assert_eq!(
+        visible_anime.past_hiatuses,
+        [AnimeHiatusInput {
+            reason: Some("Broadcast break".to_owned()),
+            hiatus_from: NaiveDate::from_ymd_opt(1998, 5, 1),
+            hiatus_until: NaiveDate::from_ymd_opt(1998, 5, 8),
+        }]
+    );
     assert_eq!(visible_anime.related_source_material, vec![source_material]);
     assert_eq!(visible_anime.companies, vec![company]);
 
