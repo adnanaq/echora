@@ -51,10 +51,34 @@ pub(crate) async fn lock_advisory_keys(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
+    use std::time::Duration;
+
     use sqlx::PgPool;
 
     use super::*;
+
+    /// Waits until a transaction in this test's database is blocked on an advisory lock.
+    pub(crate) async fn wait_until_lock_is_awaited(pool: &PgPool) {
+        for _ in 0..500 {
+            let is_awaited: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                     SELECT 1 FROM pg_locks
+                     WHERE locktype = 'advisory' AND NOT granted
+                       AND database = (SELECT oid FROM pg_database
+                                       WHERE datname = current_database())
+                 )",
+            )
+            .fetch_one(pool)
+            .await
+            .expect("read the awaited locks");
+            if is_awaited {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no transaction waited for an advisory lock");
+    }
 
     /// Returns whether another transaction could take `lock_key` in `lock_mode` right now.
     async fn is_lock_free(pool: &PgPool, lock_key: &str, lock_mode: LockMode) -> bool {
@@ -112,5 +136,43 @@ mod tests {
             .await
             .expect("an empty list locks nothing");
         assert_eq!(count_held_locks(&mut tx).await, 0);
+    }
+
+    #[sqlx::test(migrations = false)]
+    async fn lock_advisory_keys_locks_in_ascending_hash_order(pool: PgPool) {
+        let keys_by_hash: Vec<String> = sqlx::query_scalar(
+            "SELECT lock_key FROM UNNEST(ARRAY['mal:anime:20', 'mal:anime:21']) AS lock_key
+             ORDER BY hashtextextended(lock_key, 0)",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("sort the keys by hash");
+        let [lower_key, higher_key] = <[String; 2]>::try_from(keys_by_hash).expect("two keys");
+
+        let mut holding_tx = pool.begin().await.expect("begin a transaction");
+        lock_advisory_keys(
+            &mut holding_tx,
+            std::slice::from_ref(&lower_key),
+            LockMode::Exclusive,
+        )
+        .await
+        .expect("lock the lower key");
+
+        let waiting_pool = pool.clone();
+        let descending_keys = [higher_key.clone(), lower_key];
+        let waiting_task = tokio::spawn(async move {
+            let mut tx = waiting_pool.begin().await?;
+            lock_advisory_keys(&mut tx, &descending_keys, LockMode::Exclusive).await?;
+            tx.rollback().await?;
+            Ok::<(), Error>(())
+        });
+        wait_until_lock_is_awaited(&pool).await;
+        assert!(is_lock_free(&pool, &higher_key, LockMode::Exclusive).await);
+
+        holding_tx.rollback().await.expect("roll back");
+        waiting_task
+            .await
+            .expect("join the waiting task")
+            .expect("lock both keys");
     }
 }

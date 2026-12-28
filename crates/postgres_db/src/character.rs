@@ -754,7 +754,7 @@ async fn sync_character_names(
          SELECT $1, name_variation FROM UNNEST($2::text[]) AS entry(name_variation)
          ON CONFLICT DO NOTHING",
         input.character_id,
-        &name_variations,
+        &name_variations as &[&str],
     )
     .execute(&mut **tx)
     .await?;
@@ -766,7 +766,7 @@ async fn sync_character_names(
          SELECT $1, nickname FROM UNNEST($2::text[]) AS entry(nickname)
          ON CONFLICT DO NOTHING",
         input.character_id,
-        &nicknames,
+        &nicknames as &[&str],
     )
     .execute(&mut **tx)
     .await?;
@@ -805,7 +805,7 @@ async fn sync_character_traits_and_images(
          SELECT $1, source FROM UNNEST($2::text[]) AS entry(source)
          ON CONFLICT DO NOTHING",
         input.character_id,
-        &images,
+        &images as &[&str],
     )
     .execute(&mut **tx)
     .await?;

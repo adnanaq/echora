@@ -18,7 +18,7 @@ use crate::service::shared_proto::v1::{
     PageSource as ProtoPageSource,
 };
 use crate::service::{
-    map_key_error, parse_page_sources, parse_uuid_arg, to_proto_episode_list_entry,
+    parse_page_sources, parse_provider, parse_uuid_arg, to_proto_episode_list_entry,
     validate_body_entity_id, validate_merge_version,
 };
 use postgres_db::LookupText as _;
@@ -48,7 +48,8 @@ pub fn build_episode_references(
              }| {
                 let parsed_episode_id = parse_uuid_arg(&episode_id, "episode_id")?;
 
-                let mapped_page_sources = parse_page_sources(page_sources)?;
+                let mapped_page_sources =
+                    parse_page_sources(page_sources, "episodes.page_sources")?;
                 if mapped_page_sources
                     .iter()
                     .any(|page_source| page_source.page_key.entity_type() != DbEntityType::Episode)
@@ -75,7 +76,7 @@ pub fn build_episode_references(
                                 })
                                 .transpose()?;
                             Ok(EpisodeListEntry {
-                                provider: provider.parse().map_err(|err| map_key_error(&err))?,
+                                provider: parse_provider(&provider)?,
                                 title: entry_title,
                                 aired_at: parsed_aired_at,
                                 duration_seconds,
@@ -157,7 +158,7 @@ pub fn build_save_episode_input(
     let episode_id = parse_uuid_arg(&episode_id_text, "episode_id")?;
     let merge_version = validate_merge_version(merge_version)?;
     let episode = episode.ok_or_else(|| Status::invalid_argument("episode must be provided"))?;
-    let page_sources = parse_page_sources(page_sources)?;
+    let page_sources = parse_page_sources(page_sources, "page_sources")?;
 
     let merged_record_hash = compute_save_episode_hash(&episode);
 
@@ -492,6 +493,17 @@ mod tests {
     #[test]
     fn build_episode_references_invalid_reference_returns_invalid_argument() {
         assert!(build_episode_references(vec![build_valid_reference()]).is_ok());
+
+        let mut untyped_reference = build_valid_reference();
+        first_page_key(&mut untyped_reference).entity_type = EntityType::Unspecified as i32;
+        let untyped_status = build_episode_references(vec![untyped_reference])
+            .expect_err("an episode's page needs an entity type");
+        assert!(
+            untyped_status
+                .message()
+                .starts_with("episodes.page_sources.page_key.entity_type must be specified; "),
+            "{untyped_status:?}"
+        );
         let breaking_changes: Vec<fn(&mut ProtoEpisodeReference)> = vec![
             |reference| reference.episode_id = "not-a-uuid".to_owned(),
             |reference| first_page_key(reference).provider = "not_a_provider".to_owned(),

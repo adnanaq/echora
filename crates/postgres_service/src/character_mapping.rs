@@ -53,7 +53,7 @@ pub fn build_save_character_input(
     let merge_version = validate_merge_version(merge_version)?;
     let character =
         character.ok_or_else(|| Status::invalid_argument("character must be provided"))?;
-    let page_sources = parse_page_sources(page_sources)?;
+    let page_sources = parse_page_sources(page_sources, "page_sources")?;
     let merged_record_hash = compute_save_character_hash(&character);
 
     let Character {

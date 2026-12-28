@@ -2,7 +2,7 @@
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Cargo scans the whole directory, so a proto that another one imports is watched too.
-    println!("cargo:rerun-if-changed=../../protos");
+    println!("cargo::rerun-if-changed=../../protos");
 
     let protoc_path = protoc_bin_vendored::protoc_bin_path()?;
     let mut prost_config = prost_build::Config::new();

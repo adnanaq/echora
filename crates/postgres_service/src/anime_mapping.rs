@@ -72,7 +72,7 @@ pub fn build_save_anime_input(
     let anime_id = parse_uuid_arg(&anime_id_text, "anime_id")?;
     let merge_version = validate_merge_version(merge_version)?;
     let anime = anime.ok_or_else(|| Status::invalid_argument("anime must be provided"))?;
-    let page_sources = parse_page_sources(page_sources)?;
+    let page_sources = parse_page_sources(page_sources, "page_sources")?;
 
     let (relations, kept_claims) = map_relation_claims(anime_id, relation_claims)?;
     let merged_record_hash = compute_save_record_hash(&anime, &kept_claims, &episodes);

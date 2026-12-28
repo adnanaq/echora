@@ -9,6 +9,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::advisory_locks::{LockMode, lock_advisory_keys};
+use crate::anime_details::sort_unique_strings;
 use crate::anime_relation_type::invert_anime_relation_type;
 use crate::error::Error;
 use crate::graph_projection::{
@@ -1003,12 +1004,7 @@ async fn sync_source_material_images(
     source_material_id: Uuid,
     images: &[String],
 ) -> Result<(), Error> {
-    let unique_urls: Vec<&str> = images
-        .iter()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let unique_urls = sort_unique_strings(images);
     sqlx::query!(
         "WITH removed AS (
              DELETE FROM source_material_image

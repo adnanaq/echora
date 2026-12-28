@@ -246,6 +246,7 @@ async fn sync_anime_node_edges(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::advisory_locks::tests::wait_until_lock_is_awaited;
     use sqlx::PgPool;
 
     #[test]
@@ -291,7 +292,77 @@ mod tests {
                     assert!(error.to_string().contains("lock timeout"), "{error}");
                 }
             }
+            tx.rollback().await.unwrap();
         }
+        holding_tx.rollback().await.unwrap();
+    }
+
+    #[sqlx::test]
+    async fn recompute_anime_pair_graph_edges_locks_every_pair_before_reading_first(pool: PgPool) {
+        let [anime_id, first_related_id, last_related_id] = [10, 20, 30].map(Uuid::from_u128);
+        for id in [anime_id, first_related_id, last_related_id] {
+            sqlx::query(
+                "INSERT INTO anime (id, title, type, status, rating)
+                 VALUES ($1, 'Work', 'TV', 'FINISHED', 'PG-13 - Teens 13 or older')",
+            )
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "INSERT INTO provider_page (provider, entity_type, address) VALUES ('mal', 'anime', '20')",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO anime_source (anime_id, provider, entity_type, address)
+             VALUES ($1, 'mal', 'anime', '20')",
+        )
+        .bind(first_related_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let mut holding_tx = pool.begin().await.unwrap();
+        lock_advisory_keys(
+            &mut holding_tx,
+            &[build_pair_lock_key(anime_id, last_related_id)],
+            LockMode::Exclusive,
+        )
+        .await
+        .unwrap();
+        let waiting_pool = pool.clone();
+        let waiting_task = tokio::spawn(async move {
+            let mut tx = waiting_pool.begin().await?;
+            let pairs = BTreeSet::from([(anime_id, first_related_id), (anime_id, last_related_id)]);
+            recompute_anime_pair_graph_edges(&mut tx, pairs).await?;
+            tx.commit().await?;
+            Ok::<(), Error>(())
+        });
+        wait_until_lock_is_awaited(&pool).await;
+
+        sqlx::query(
+            "INSERT INTO anime_related_anime
+                 (from_anime_id, provider, relation_type, to_page_provider, to_page_address)
+             VALUES ($1, 'mal', 'SEQUEL', 'mal', '20')",
+        )
+        .bind(anime_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        holding_tx.rollback().await.unwrap();
+        waiting_task.await.unwrap().unwrap();
+
+        let edge_count: i64 = sqlx::query_scalar("SELECT count(*) FROM graph_edge")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(
+            edge_count, 2,
+            "a relation saved during the wait must be read"
+        );
     }
 
     #[sqlx::test]

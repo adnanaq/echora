@@ -272,7 +272,7 @@ Event building does not have to wait for this. The service can pass an encoder i
 | # | Rule | Today |
 | --- | --- | --- |
 | R1 | Dependencies point inward and have no cycles | Partial (H1, L15) |
-| R2 | SQL and driver types stay in the persistence crate | Partial (L1) |
+| R2 | SQL and driver types stay in the persistence crate | Pass (~~L1~~), with `PgPool` accepted as the one driver type `postgres_service` names |
 | R3 | tonic, prost and Temporal stay out of persistence | tonic and Temporal pass; prost fails (H1) |
 | R4 | Errors are translated once per boundary and leak no driver text | Pass (~~H2~~) |
 | R5 | One clear transaction owner per use case | Pass |
