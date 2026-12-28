@@ -206,7 +206,7 @@ struct SourceChangeNotification<'a> {
 /// # use sqlx::PgPool;
 /// # use echora_domain::{EntityType, PageKey, Provider};
 /// # use postgres_db::find_entities_by_pages;
-/// # async fn example(pool: &PgPool) -> Result<(), postgres_db::Error> {
+/// # async fn example(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
 /// let mal_page = PageKey::new(Provider::Mal, EntityType::Anime, "21")?;
 /// let page_owners = find_entities_by_pages(pool, &[mal_page]).await?;
 /// for page_owner in page_owners {
@@ -218,8 +218,8 @@ struct SourceChangeNotification<'a> {
 ///
 /// # Errors
 ///
-/// Returns a database error when the snapshot transaction or lookup query fails, or an
-/// invalid-argument error if a stored page key fails domain validation.
+/// Returns a database error when the snapshot transaction or lookup query fails, or a
+/// corrupt-data error when a stored page key no longer passes validation.
 pub async fn find_entities_by_pages(
     pool: &PgPool,
     page_keys: &[PageKey],
@@ -275,7 +275,8 @@ pub async fn find_entities_by_pages(
 /// # Errors
 ///
 /// Returns an invalid-argument error when `anime_ids` names more than [`MAX_PAGE_SIZE`] works,
-/// or a database error when the query fails.
+/// a corrupt-data error when a stored page key no longer passes validation, or a database error
+/// when the query fails.
 pub async fn list_anime_source_pages(
     pool: &PgPool,
     anime_ids: &[Uuid],
@@ -307,14 +308,20 @@ pub async fn list_anime_source_pages(
         anime_ids,
     )
     .fetch_all(&mut *transaction)
-    .await?;
+    .await
+    .map_err(|err| Error::from_typed_query(err, "provider of a source page of a listed work"))?;
     transaction.commit().await?;
     source_rows
         .into_iter()
         .map(|source_row| {
+            let anime_id = source_row.anime_id;
+            let page_key = PageKey::new(source_row.provider, EntityType::Anime, source_row.address)
+                .map_err(|err| {
+                    Error::corrupt_data_with_source(format!("source page of anime {anime_id}"), err)
+                })?;
             Ok(AnimeSourcePageRecord {
-                anime_id: source_row.anime_id,
-                page_key: PageKey::new(source_row.provider, EntityType::Anime, source_row.address)?,
+                anime_id,
+                page_key,
                 is_missing_or_dead: source_row.is_missing_or_dead,
             })
         })
@@ -400,7 +407,14 @@ async fn query_page_owner_records(
 
     let mut page_owners = Vec::with_capacity(owner_rows.len());
     for owner_row in owner_rows {
-        let page_key = PageKey::new(owner_row.provider, owner_row.entity_type, owner_row.address)?;
+        let entity_type = owner_row.entity_type;
+        let page_key =
+            PageKey::new(owner_row.provider, entity_type, owner_row.address).map_err(|err| {
+                Error::corrupt_data_with_source(
+                    format!("page of {entity_type} {}", owner_row.entity_id),
+                    err,
+                )
+            })?;
         page_owners.push(PageOwnerRecord {
             page_key,
             entity_id: owner_row.entity_id,
@@ -429,7 +443,7 @@ async fn query_page_owner_records(
 /// # use uuid::Uuid;
 /// # use echora_domain::{EntityType, PageKey, Provider};
 /// # use postgres_db::{NewAnimeInput, create_anime};
-/// # async fn example(pool: &PgPool) -> Result<(), postgres_db::Error> {
+/// # async fn example(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
 /// let new_work = NewAnimeInput {
 ///     anime_id: Uuid::now_v7(),
 ///     source_pages: vec![PageKey::new(Provider::Mal, EntityType::Anime, "21")?],
@@ -566,7 +580,7 @@ pub async fn create_anime(
 /// # use uuid::Uuid;
 /// # use echora_domain::{EntityType, PageKey, Provider};
 /// # use postgres_db::{PageMoveInput, relink_pages};
-/// # async fn example(pool: &PgPool, from_id: Uuid, to_id: Uuid) -> Result<(), postgres_db::Error> {
+/// # async fn example(pool: &PgPool, from_id: Uuid, to_id: Uuid) -> Result<(), Box<dyn std::error::Error>> {
 /// let page_move = PageMoveInput {
 ///     page_key: PageKey::new(Provider::Mal, EntityType::Anime, "21")?,
 ///     from_anime_id: Some(from_id),
@@ -731,7 +745,8 @@ pub async fn relink_pages(
 /// exist, or is already deleted; [`Error::is_not_found`] when `anime_id` does not exist;
 /// [`Error::is_version_conflict`] when `expected_version` does not match or source pages changed
 /// concurrently; [`Error::is_precondition_failed`] when `anime_id` was already deleted with a
-/// different `merged_into_anime_id`; or a database error when any query fails.
+/// different `merged_into_anime_id`; [`Error::is_corrupt_data`] when a source page's stored
+/// provider is unknown; or a database error when any query fails.
 pub async fn delete_anime(
     pool: &PgPool,
     input: &DeleteAnimeInput,
@@ -2332,7 +2347,13 @@ async fn read_anime_source_pages(
         anime_id,
     )
     .fetch_all(&mut **transaction)
-    .await?;
+    .await
+    .map_err(|err| {
+        Error::from_typed_query(
+            err,
+            format_args!("provider of a source page of anime {anime_id}"),
+        )
+    })?;
     Ok(source_rows
         .into_iter()
         .map(|source_row| (source_row.provider, source_row.address))

@@ -99,7 +99,7 @@ async fn load_anime_never_fetched_source_page_returns_no_source_pages(pool: PgPo
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn load_anime_stored_invalid_episode_address_returns_invalid_argument(pool: PgPool) {
+async fn load_anime_stored_invalid_episode_address_returns_corrupt_data(pool: PgPool) {
     let anime_id = Uuid::now_v7();
     let episode_id = Uuid::now_v7();
     sqlx::query("INSERT INTO anime (id) VALUES ($1)")
@@ -132,7 +132,12 @@ async fn load_anime_stored_invalid_episode_address_returns_invalid_argument(pool
         .await
         .expect_err("an invalid stored address must be refused");
 
-    assert!(load_error.is_invalid_argument());
+    assert!(load_error.is_corrupt_data());
+    assert!(
+        load_error
+            .to_string()
+            .contains(&format!("source page of episode {episode_id}"))
+    );
 }
 
 #[sqlx::test(migrations = "./migrations")]

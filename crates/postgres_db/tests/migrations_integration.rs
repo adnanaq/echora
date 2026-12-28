@@ -275,7 +275,8 @@ async fn store_page_updates_hashes_and_ignores_stale_fetches(pool: PgPool) -> Re
 
     // Fetch times may not lie ahead of the database clock, so each timeline starts a week back.
     let t0 = Utc::now() - Duration::days(7);
-    let page_key = PageKey::new(Provider::Mal, EntityType::Anime, test_address)?;
+    let page_key =
+        PageKey::new(Provider::Mal, EntityType::Anime, test_address).expect("valid page key");
     let response = PageResponse {
         request_name: "main".to_owned(),
         content_type: "application/json".to_owned(),
@@ -332,7 +333,8 @@ async fn store_page_tracks_failures_and_dead_page_reviews(pool: PgPool) -> Resul
     let test_address = "999999002";
     // Fetch times may not lie ahead of the database clock, so each timeline starts a week back.
     let t0 = Utc::now() - Duration::days(7);
-    let page_key = PageKey::new(Provider::Mal, EntityType::Anime, test_address)?;
+    let page_key =
+        PageKey::new(Provider::Mal, EntityType::Anime, test_address).expect("valid page key");
     let expected_proposal = postgres_db::encode_page_key_proto(&page_key);
 
     let failed = record_page_observation(
@@ -425,7 +427,8 @@ async fn store_page_closes_open_dead_page_approval_on_recovery(pool: PgPool) -> 
     let test_address = "999999004";
     // Fetch times may not lie ahead of the database clock, so each timeline starts a week back.
     let t0 = Utc::now() - Duration::days(7);
-    let page_key = PageKey::new(Provider::Mal, EntityType::Anime, test_address)?;
+    let page_key =
+        PageKey::new(Provider::Mal, EntityType::Anime, test_address).expect("valid page key");
     let expected_proposal = postgres_db::encode_page_key_proto(&page_key);
 
     record_page_observation(
@@ -485,7 +488,8 @@ async fn store_page_ignores_stale_success_after_not_found(pool: PgPool) -> Resul
 
     // Fetch times may not lie ahead of the database clock, so each timeline starts a week back.
     let t0 = Utc::now() - Duration::days(7);
-    let page_key = PageKey::new(Provider::Mal, EntityType::Anime, test_address)?;
+    let page_key =
+        PageKey::new(Provider::Mal, EntityType::Anime, test_address).expect("valid page key");
 
     record_page_observation(
         &pool,
@@ -562,7 +566,8 @@ async fn load_and_save_anime_enforce_versions_hashes_visibility_and_outbox(
     record_page_observation(
         &pool,
         PageObservation {
-            page_key: PageKey::new(Provider::Mal, EntityType::Anime, source_address)?,
+            page_key: PageKey::new(Provider::Mal, EntityType::Anime, source_address)
+                .expect("valid page key"),
             observed_at: Utc::now(),
             outcome: FetchOutcome::Success {
                 responses: vec![PageResponse {
@@ -578,7 +583,8 @@ async fn load_and_save_anime_enforce_versions_hashes_visibility_and_outbox(
     record_page_observation(
         &pool,
         PageObservation {
-            page_key: PageKey::new(Provider::AniList, EntityType::Anime, partial_address)?,
+            page_key: PageKey::new(Provider::AniList, EntityType::Anime, partial_address)
+                .expect("valid page key"),
             observed_at: Utc::now(),
             outcome: FetchOutcome::Failed,
         },
@@ -764,7 +770,8 @@ async fn store_page_bumps_linked_anime_version_and_blocks_stale_save(
 ) -> Result<(), Error> {
     let anime_id = Uuid::now_v7();
     let page_address = "999999012";
-    let page_key = PageKey::new(Provider::Mal, EntityType::Anime, page_address)?;
+    let page_key =
+        PageKey::new(Provider::Mal, EntityType::Anime, page_address).expect("valid page key");
     // Fetch times may not lie ahead of the database clock, so each timeline starts a week back.
     let t0 = Utc::now() - Duration::days(7);
 
@@ -1317,7 +1324,8 @@ async fn save_anime_and_link_page_persist_relations_xrefs_and_graph_edges(
     record_page_observation(
         &pool,
         PageObservation {
-            page_key: PageKey::new(Provider::Mal, EntityType::Anime, target_address.clone())?,
+            page_key: PageKey::new(Provider::Mal, EntityType::Anime, target_address.clone())
+                .expect("valid page key"),
             observed_at: Utc::now(),
             outcome: FetchOutcome::Success {
                 responses: vec![PageResponse {
@@ -1429,7 +1437,8 @@ async fn save_anime_and_link_page_persist_relations_xrefs_and_graph_edges(
     let resolved_count = link_anime_source_page(
         &pool,
         anime_b,
-        &PageKey::new(Provider::Mal, EntityType::Anime, target_address.clone())?,
+        &PageKey::new(Provider::Mal, EntityType::Anime, target_address.clone())
+            .expect("valid page key"),
     )
     .await?;
     assert_eq!(resolved_count, 1);
@@ -1540,7 +1549,8 @@ async fn save_anime_and_episode_lifecycle_load_save_mark_aired_and_delete(
         .await?;
 
     let episode_page_key =
-        PageKey::new(Provider::Mal, EntityType::Episode, episode_address.clone())?;
+        PageKey::new(Provider::Mal, EntityType::Episode, episode_address.clone())
+            .expect("valid page key");
     let initial_aired_at =
         DateTime::parse_from_rfc3339("2020-01-01T00:00:00Z")?.with_timezone(&Utc);
 
@@ -1869,7 +1879,8 @@ async fn sync_anime_episodes_validates_page_ownership_replacement_and_timestamp_
             episode_number: 1,
             title: "Ep 1".to_owned(),
             page_sources: vec![PageSource {
-                page_key: PageKey::new(Provider::Mal, EntityType::Episode, first_address.clone())?,
+                page_key: PageKey::new(Provider::Mal, EntityType::Episode, first_address.clone())
+                    .expect("valid page key"),
                 source: None,
                 title: None,
             }],
@@ -1893,7 +1904,8 @@ async fn sync_anime_episodes_validates_page_ownership_replacement_and_timestamp_
             episode_number: 1,
             title: "Ep 1".to_owned(),
             page_sources: vec![PageSource {
-                page_key: PageKey::new(Provider::Mal, EntityType::Episode, second_address.clone())?,
+                page_key: PageKey::new(Provider::Mal, EntityType::Episode, second_address.clone())
+                    .expect("valid page key"),
                 source: None,
                 title: None,
             }],
@@ -1934,7 +1946,8 @@ async fn sync_anime_episodes_validates_page_ownership_replacement_and_timestamp_
                         Provider::Mal,
                         EntityType::Episode,
                         second_address.clone(),
-                    )?,
+                    )
+                    .expect("valid page key"),
                     source: None,
                     title: None,
                 }],
@@ -2969,5 +2982,6 @@ async fn approval_kind_decode_rejects_unknown_stored_value(
             .contains("unknown approval kind"),
         "expected meaningful ApprovalKindError message, got {unknown_decode_err}"
     );
+    assert!(Error::from(unknown_decode_err).is_corrupt_data());
     Ok(())
 }

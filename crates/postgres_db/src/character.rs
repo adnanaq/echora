@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
-use echora_domain::{EntityType, PageKey, Provider};
+use echora_domain::{EntityType, Provider};
 use event_bus::{CatalogueChange, catalogue_subject};
 use sqlx::{PgPool, Postgres, Transaction};
 use tracing::Level;
@@ -32,7 +32,7 @@ use crate::defined_term::{
 };
 use crate::outbox::insert_catalogue_outbox_event;
 use crate::provider_page::{
-    NamedPageDetails, collect_named_page_details, record_page_sources,
+    NamedPageDetails, collect_named_page_details, parse_page_key, record_page_sources,
     record_referenced_page_sources,
 };
 use crate::{Error, PageResponse, PageSource};
@@ -148,8 +148,9 @@ pub struct SaveCharacterOutcome {
 ///
 /// # Errors
 ///
-/// Returns [`Error::is_not_found`] when `character_id` does not exist or is deleted, or a
-/// database error when a query or a body's decompression fails.
+/// Returns [`Error::is_not_found`] when `character_id` does not exist or is deleted,
+/// [`Error::is_corrupt_data`] when a stored page key or body cannot be read, or a database error
+/// when a query fails.
 pub async fn load_character(
     pool: &PgPool,
     character_id: Uuid,
@@ -181,8 +182,8 @@ pub async fn load_character(
 ///
 /// # Errors
 ///
-/// Returns a database error when a query fails or a body cannot be decompressed, or an
-/// invalid-argument error when a stored page key no longer passes validation.
+/// Returns a database error when a query fails, or a corrupt-data error when a stored page key
+/// or body cannot be read.
 async fn load_character_pages(
     tx: &mut Transaction<'_, Postgres>,
     character_id: Uuid,
@@ -215,9 +216,13 @@ async fn load_character_pages(
         let Some(fetched_at) = row.fetched_at else {
             continue;
         };
-        let provider: Provider = row.provider.parse()?;
-        let entity_type: EntityType = row.entity_type.parse()?;
-        let page_key = PageKey::new(provider, entity_type, &row.address)?;
+        let page_key =
+            parse_page_key(&row.provider, &row.entity_type, &row.address).map_err(|err| {
+                Error::corrupt_data_with_source(
+                    format!("source page of character {character_id}"),
+                    err,
+                )
+            })?;
         let responses = responses_by_page
             .remove(&(row.provider, row.address))
             .unwrap_or_default();
@@ -236,7 +241,8 @@ async fn load_character_pages(
 ///
 /// # Errors
 ///
-/// Returns a database error when the query fails or a stored body cannot be decompressed.
+/// Returns a database error when the query fails, or a corrupt-data error when a stored body
+/// cannot be decompressed.
 async fn load_character_responses_by_page(
     tx: &mut Transaction<'_, Postgres>,
     character_id: Uuid,
@@ -264,7 +270,15 @@ async fn load_character_responses_by_page(
 
     let mut responses_by_page: HashMap<(String, String), Vec<PageResponse>> = HashMap::new();
     for row in response_rows {
-        let body = decompress_body(&row.body)?;
+        let body = decompress_body(&row.body).map_err(|err| {
+            Error::corrupt_data_with_source(
+                format!(
+                    "body of response {:?} of page {}:character:{}",
+                    row.request_name, row.provider, row.address
+                ),
+                err,
+            )
+        })?;
         responses_by_page
             .entry((row.provider, row.address))
             .or_default()

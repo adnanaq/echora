@@ -83,8 +83,10 @@ const INTERNAL_ERROR_MESSAGE: &str = "internal database error";
 ///   lookup tables do not have.
 ///
 /// These statuses keep the error's message, without its backtrace. Every other error is the
-/// service's own failure. It is logged here in full, and the caller gets `INTERNAL` with a
-/// fixed message, so database details stay on the server.
+/// service's own failure, logged here in full.
+/// - Corrupt stored data is `DATA_LOSS`, which callers do not retry, since reading the row again
+///   fails the same way. The message names the entity and field, so the row can be repaired.
+/// - Anything else is `INTERNAL` with a fixed message, so database details stay on the server.
 #[must_use]
 pub fn map_db_error(err: &postgres_db::Error) -> Status {
     let code = if err.is_version_conflict() {
@@ -95,6 +97,14 @@ pub fn map_db_error(err: &postgres_db::Error) -> Status {
         Code::InvalidArgument
     } else if err.is_unique_violation() || err.is_precondition_failed() {
         Code::FailedPrecondition
+    } else if err.is_corrupt_data() {
+        tracing::event!(
+            name: "postgres_service.stored_data.corrupt",
+            Level::ERROR,
+            error.message = %err,
+            "stored data cannot be read: {{error.message}}",
+        );
+        Code::DataLoss
     } else {
         tracing::event!(
             name: "postgres_service.database.failed",
@@ -667,7 +677,7 @@ impl PostgresService for PostgresGrpcService {
             .await
             .map_err(|err| map_db_error(&err))?;
         Ok(Response::new(GetAnimeResponse {
-            visible_anime: Some(build_visible_anime(record)?),
+            visible_anime: Some(build_visible_anime(record).map_err(|err| map_db_error(&err))?),
         }))
     }
 
@@ -686,7 +696,7 @@ impl PostgresService for PostgresGrpcService {
             .await
             .map_err(|err| map_db_error(&err))?;
         Ok(Response::new(GetEpisodeResponse {
-            visible_episode: Some(build_visible_episode(record)?),
+            visible_episode: Some(build_visible_episode(record).map_err(|err| map_db_error(&err))?),
         }))
     }
 
@@ -707,7 +717,8 @@ impl PostgresService for PostgresGrpcService {
             episodes: records
                 .into_iter()
                 .map(build_visible_episode)
-                .collect::<Result<Vec<_>, Status>>()?,
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|err| map_db_error(&err))?,
         }))
     }
 
@@ -726,7 +737,9 @@ impl PostgresService for PostgresGrpcService {
             .await
             .map_err(|err| map_db_error(&err))?;
         Ok(Response::new(GetCharacterResponse {
-            visible_character: Some(build_visible_character(record)?),
+            visible_character: Some(
+                build_visible_character(record).map_err(|err| map_db_error(&err))?,
+            ),
         }))
     }
 
@@ -1598,6 +1611,104 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../postgres_db/migrations")]
+    async fn read_rpcs_unreadable_stored_value_returns_data_loss_naming_entity(pool: PgPool) {
+        let service = build_service(pool.clone());
+        let anime_id = insert_unmerged_anime(&pool).await;
+        let episode_id = Uuid::now_v7();
+        let mut anime_save = build_anime_save_request(anime_id, 1);
+        anime_save.episodes = vec![build_listed_episode(episode_id)];
+        service
+            .save_anime(Request::new(anime_save))
+            .await
+            .expect("save the work");
+        let character_id = insert_character_with_page(&pool, "40").await;
+        service
+            .save_character(Request::new(build_character_save_request(character_id)))
+            .await
+            .expect("save the character");
+        service
+            .save_episode(Request::new(build_episode_save_request(
+                episode_id,
+                1_600_000_000,
+            )))
+            .await
+            .expect("save the episode");
+        for damage in [
+            "INSERT INTO anime_status VALUES ('AIRING')",
+            "UPDATE anime SET status = 'AIRING'",
+            "INSERT INTO character_role (value, rank) VALUES ('HERO', 99)",
+            "UPDATE character_animeography SET role = 'HERO'",
+            "INSERT INTO provider_page (provider, entity_type, address)
+             VALUES ('mal', 'character', '40') ON CONFLICT DO NOTHING",
+            "INSERT INTO episode_character
+                 (episode_id, character_page_provider, character_page_address, role)
+             SELECT id, 'mal', '40', 'HERO' FROM episode",
+            "UPDATE provider_page SET source = 'not a url' WHERE entity_type = 'episode'",
+        ] {
+            sqlx::query(damage)
+                .execute(&pool)
+                .await
+                .expect("damage the stored values");
+        }
+
+        let anime_id_text = anime_id.to_string();
+        let episode_field = format!("character role of episode {episode_id}");
+        let refused_reads = [
+            (
+                service
+                    .get_anime(Request::new(GetAnimeRequest {
+                        anime_id: anime_id_text.clone(),
+                    }))
+                    .await
+                    .err(),
+                format!("status of anime {anime_id}"),
+            ),
+            (
+                service
+                    .get_episode(Request::new(GetEpisodeRequest {
+                        episode_id: episode_id.to_string(),
+                    }))
+                    .await
+                    .err(),
+                episode_field.clone(),
+            ),
+            (
+                service
+                    .list_episodes(Request::new(ListEpisodesRequest {
+                        anime_id: anime_id_text.clone(),
+                    }))
+                    .await
+                    .err(),
+                episode_field,
+            ),
+            (
+                service
+                    .get_character(Request::new(GetCharacterRequest {
+                        character_id: character_id.to_string(),
+                    }))
+                    .await
+                    .err(),
+                format!("character role of character {character_id}"),
+            ),
+            (
+                service
+                    .load_anime(Request::new(LoadAnimeRequest {
+                        anime_id: anime_id_text,
+                    }))
+                    .await
+                    .err(),
+                format!("of page mal:episode:{EPISODE_PAGE_ADDRESS}"),
+            ),
+        ];
+        for (refused_status, expected_field) in refused_reads {
+            let status = refused_status.expect("the stored value is unreadable");
+            assert_eq!(status.code(), tonic::Code::DataLoss, "{status}");
+            assert!(status.message().starts_with("corrupt stored data: "));
+            assert!(status.message().contains(&expected_field), "{status}");
+        }
+    }
+
+    #[sqlx::test(migrations = "../postgres_db/migrations")]
     async fn load_anime_returns_pages_corrections_and_known_episodes(pool: PgPool) {
         let service = build_service(pool.clone());
         let (anime_id, episode_id) = create_listed_episode(&service, &pool).await;
@@ -2168,6 +2279,30 @@ mod tests {
             map_db_error(&postgres_db::Error::from(sqlx::Error::PoolTimedOut)).code(),
             tonic::Code::Internal
         );
+        assert_eq!(
+            map_db_error(&postgres_db::Error::corrupt_data("status of anime 1")).code(),
+            tonic::Code::DataLoss
+        );
+    }
+
+    #[traced_test]
+    #[test]
+    fn map_db_error_corrupt_data_logs_error_and_names_stored_value() {
+        let status = map_db_error(&postgres_db::Error::corrupt_data(
+            "status \"AIRING\" of anime 1 has no proto value",
+        ));
+
+        let expected_message =
+            "corrupt stored data: status \"AIRING\" of anime 1 has no proto value";
+        assert_eq!(status.message(), expected_message);
+        logs_assert(|log_lines: &[&str]| match log_lines {
+            [error_line] if error_line.contains("ERROR") && error_line.contains("of anime 1") => {
+                Ok(())
+            }
+            _ => Err(format!(
+                "expected one error naming the value, found {log_lines:?}"
+            )),
+        });
     }
 
     #[traced_test]

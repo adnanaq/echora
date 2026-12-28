@@ -163,9 +163,9 @@ pub struct DuePageRecord {
 ///
 /// # Errors
 ///
-/// Returns [`Error::not_found`] when the entity does not exist or is deleted, an
-/// invalid-argument error when a stored page key no longer passes validation, or a database
-/// error when a query fails.
+/// Returns [`Error::not_found`] when the entity does not exist or is deleted, a corrupt-data
+/// error when a stored provider or entity type is unknown, or a database error when a query
+/// fails.
 pub async fn load_refresh_state(
     pool: &PgPool,
     entity_type: EntityType,
@@ -228,24 +228,23 @@ pub async fn load_refresh_state(
         entity_type.as_str()
     )
     .fetch_all(&mut *tx)
-    .await?;
+    .await
+    .map_err(|err| {
+        Error::from_typed_query(
+            err,
+            format_args!("provider or entity type of a page of {entity_type} {entity_id}"),
+        )
+    })?;
 
     let mut pages = Vec::with_capacity(page_rows.len());
     for page_row in page_rows {
-        let page_key = match PageKey::new(page_row.provider, page_row.entity_type, page_row.address)
-        {
-            Ok(page_key) => page_key,
-            Err(err) => {
-                tracing::event!(
-                    name: "postgres_db.load_refresh_state.invalid_page_key",
-                    tracing::Level::WARN,
-                    entity.id = %entity_id,
-                    provider = %page_row.provider.as_str(),
-                    error.message = %err,
-                    "skipping malformed page key on {{entity.id}} ({{provider}}): {{error.message}}",
-                );
-                continue;
-            }
+        let Some(page_key) = resolve_listed_page_key(
+            page_row.provider,
+            page_row.entity_type,
+            page_row.address,
+            entity_id,
+        ) else {
+            continue;
         };
         pages.push(EntityPageRecord {
             page_key,
@@ -264,6 +263,32 @@ pub async fn load_refresh_state(
         version: entity_row.version,
         is_merge_requested: entity_row.is_merge_requested,
     })
+}
+
+/// Builds the key of a page listed for `entity_id`, or logs a malformed one and returns `None`.
+///
+/// These lists decide which pages to fetch, and a page without a valid address cannot be
+/// fetched. Skipping it lets the other pages be fetched, where an error would stop the whole
+/// refresh, or every due page of the provider. The merge does not skip it: loading an entity
+/// fails with a corrupt-data error when a page it was built from is malformed.
+fn resolve_listed_page_key(
+    provider: Provider,
+    entity_type: EntityType,
+    address: String,
+    entity_id: Uuid,
+) -> Option<PageKey> {
+    PageKey::new(provider, entity_type, address)
+        .inspect_err(|err| {
+            tracing::event!(
+                name: "postgres_db.scheduling.page_key_skipped",
+                tracing::Level::WARN,
+                entity.id = %entity_id,
+                provider = provider.as_str(),
+                error.message = %err,
+                "skipping malformed page key on {{entity.id}} ({{provider}}): {{error.message}}",
+            );
+        })
+        .ok()
 }
 
 /// Records how a refresh ended and sets the entity's `next_refresh_at`.
@@ -884,7 +909,8 @@ pub async fn list_entity_versions(
 /// listed, since a partial-source page is never merged. Dead pages are left out, as is a page
 /// stored, or answered as not found, less than `refresh_after` ago, so neither a small catalogue
 /// nor a page the provider no longer has is fetched in a loop. A page whose last fetch failed
-/// waits `2^fetch_failures` hours, at most a week, after the failure.
+/// waits `2^fetch_failures` hours, at most a week, after the failure. A stored page key that is
+/// malformed is logged and left out, so the list can hold fewer than `page_size` pages.
 ///
 /// # Examples
 ///
@@ -904,9 +930,9 @@ pub async fn list_entity_versions(
 ///
 /// # Errors
 ///
-/// Returns an invalid-argument error when `page_size` is outside 1 to [`MAX_PAGE_SIZE`],
-/// `refresh_after` is negative or a stored page key no longer passes validation, or a database
-/// error when the query fails.
+/// Returns an invalid-argument error when `page_size` is outside 1 to [`MAX_PAGE_SIZE`] or
+/// `refresh_after` is negative, a corrupt-data error when a stored entity type is unknown, or a
+/// database error when the query fails.
 pub async fn list_due_pages(
     pool: &PgPool,
     provider: Provider,
@@ -943,15 +969,76 @@ pub async fn list_due_pages(
         refresh_interval
     )
     .fetch_all(pool)
-    .await?;
+    .await
+    .map_err(|err| {
+        Error::from_typed_query(err, format_args!("entity type of a due {provider} page"))
+    })?;
 
-    page_rows
+    Ok(page_rows
         .into_iter()
-        .map(|page_row| {
-            Ok(DuePageRecord {
-                page_key: PageKey::new(page_row.provider, page_row.entity_type, page_row.address)?,
-                anime_id: page_row.anime_id,
-            })
+        .filter_map(|page_row| {
+            let anime_id = page_row.anime_id;
+            let page_key = resolve_listed_page_key(
+                page_row.provider,
+                page_row.entity_type,
+                page_row.address,
+                anime_id,
+            )?;
+            Some(DuePageRecord { page_key, anime_id })
         })
-        .collect()
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use tracing_test::traced_test;
+
+    use super::*;
+
+    #[traced_test]
+    #[test]
+    fn resolve_listed_page_key_malformed_address_logs_warning_and_returns_none() {
+        let entity_id = Uuid::now_v7();
+
+        let listed_key = resolve_listed_page_key(
+            Provider::Mal,
+            EntityType::Anime,
+            "not-a-number".to_owned(),
+            entity_id,
+        );
+
+        assert_eq!(listed_key, None);
+        logs_assert(|log_lines: &[&str]| match log_lines {
+            [warning_line]
+                if warning_line.contains("WARN")
+                    && warning_line.contains(&entity_id.to_string())
+                    && warning_line.contains("not-a-number") =>
+            {
+                Ok(())
+            }
+            _ => Err(format!(
+                "expected one warning naming the page, found {log_lines:?}"
+            )),
+        });
+    }
+
+    #[traced_test]
+    #[test]
+    fn resolve_listed_page_key_valid_address_returns_key_and_logs_nothing() {
+        let listed_key = resolve_listed_page_key(
+            Provider::Mal,
+            EntityType::Anime,
+            "21".to_owned(),
+            Uuid::now_v7(),
+        );
+
+        assert_eq!(
+            listed_key,
+            PageKey::new(Provider::Mal, EntityType::Anime, "21").ok()
+        );
+        logs_assert(|log_lines: &[&str]| match log_lines {
+            [] => Ok(()),
+            _ => Err(format!("expected no log, found {log_lines:?}")),
+        });
+    }
 }

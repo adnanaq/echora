@@ -96,7 +96,8 @@ pub struct DecideApprovalOutcome {
 ///
 /// Returns an invalid-argument error for a blank `decided_by`, a not-found error for an unknown
 /// request, a precondition-failed error for a request that is not open or whose kind is not
-/// `dead_page`, and a database error when a query fails or the stored proposal is unreadable.
+/// `dead_page`, a corrupt-data error for an unreadable stored kind or proposal, and a database
+/// error when a query fails.
 pub async fn decide_approval(
     pool: &PgPool,
     input: &DecideApprovalInput,
@@ -145,7 +146,8 @@ pub async fn decide_approval(
 /// # Errors
 ///
 /// Returns a not-found error for an unknown request, a precondition-failed error for a request
-/// of another kind, and a database error when the query fails or the proposal is unreadable.
+/// of another kind, a corrupt-data error for an unreadable stored kind or proposal, and a
+/// database error when the query fails.
 async fn read_dead_page_proposal(
     tx: &mut Transaction<'_, Postgres>,
     approval_request_id: i64,
@@ -155,7 +157,13 @@ async fn read_dead_page_proposal(
         approval_request_id,
     )
     .fetch_optional(&mut **tx)
-    .await?
+    .await
+    .map_err(|err| {
+        Error::from_typed_query(
+            err,
+            format_args!("kind of approval request {approval_request_id}"),
+        )
+    })?
     .ok_or_else(|| {
         Error::not_found_with_message(format!(
             "approval request {approval_request_id} does not exist"
@@ -170,9 +178,10 @@ async fn read_dead_page_proposal(
         )));
     }
     let page_key = decode_page_key(&approval_request.proposal).map_err(|err| {
-        let message =
-            format!("proposal of approval request {approval_request_id} is not a page key: {err}");
-        sqlx::Error::Decode(message.into())
+        Error::corrupt_data_with_source(
+            format!("proposal of approval request {approval_request_id} is not a page key"),
+            err,
+        )
     })?;
     Ok(page_key)
 }

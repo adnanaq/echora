@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::io::Write as _;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use echora_domain::{ApprovalKind, EntityType, PageKey};
+use echora_domain::{ApprovalKind, EntityType, KeyError, PageKey};
 use echora_protos::shared_proto::v1::PageKey as ProtoPageKey;
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -306,6 +306,20 @@ pub(crate) async fn record_referenced_page_sources<'a>(
     Ok(())
 }
 
+/// Parses the text columns of a stored page link into a checked page key.
+///
+/// # Errors
+///
+/// Returns the key error for an unknown provider or entity type, or for an address the
+/// provider's rules refuse. The caller names the entity holding the page.
+pub(crate) fn parse_page_key(
+    provider: &str,
+    entity_type: &str,
+    address: &str,
+) -> Result<PageKey, KeyError> {
+    PageKey::new(provider.parse()?, entity_type.parse()?, address)
+}
+
 /// Encodes `page_key` as a `shared_proto.v1.PageKey` protobuf payload.
 ///
 /// # Examples
@@ -565,7 +579,7 @@ fn prepare_outcome(outcome: FetchOutcome) -> Result<PreparedOutcome, Error> {
 /// # use sqlx::PgPool;
 /// # use echora_domain::{EntityType, PageKey, Provider};
 /// # use postgres_db::{FetchOutcome, PageObservation, PageResponse, record_page_observation};
-/// # async fn example(pool: &PgPool) -> Result<(), postgres_db::Error> {
+/// # async fn example(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
 /// let page_key = PageKey::new(Provider::Mal, EntityType::Anime, "21")?;
 ///
 /// // A fetch that failed every attempt only counts the failure: nothing changed.
@@ -1168,6 +1182,26 @@ mod tests {
                 (Provider::AniList, "2", None, Some("Sequel")),
             ]
         );
+    }
+
+    #[test]
+    fn parse_page_key_unreadable_column_returns_matching_key_error() {
+        assert_eq!(
+            parse_page_key("mal", "episode", "21:1").ok(),
+            PageKey::new(echora_domain::Provider::Mal, EntityType::Episode, "21:1").ok()
+        );
+
+        let unknown_provider =
+            parse_page_key("crunchyroll", "anime", "21").expect_err("unknown provider");
+        assert!(unknown_provider.is_unknown_provider());
+        let unknown_entity_type =
+            parse_page_key("mal", "manga", "21").expect_err("unknown entity type");
+        assert!(unknown_entity_type.is_unknown_entity_type());
+        for address in ["", "bad", "021"] {
+            let invalid_address =
+                parse_page_key("mal", "anime", address).expect_err("invalid address");
+            assert!(invalid_address.is_invalid_address(), "{address:?}");
+        }
     }
 
     #[test]

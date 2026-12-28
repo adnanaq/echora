@@ -5,11 +5,11 @@ use std::collections::BTreeMap;
 use postgres_db::{
     AnimeBroadcastInput, AnimeCompanyInput, AnimeContextualRankInput, AnimeExternalSourceInput,
     AnimeHiatusInput, AnimeImageInput, AnimeSourceMaterialInput, AnimeStatisticsInput,
-    AnimeStreamingSourceInput, AnimeThemeSongInput, AnimeTrailerInput, DefinedTermInput,
-    VisibleAnimeRecord, VisibleAnimeRelation, VisibleCharacterRecord, VisibleEpisodeCharacter,
-    VisibleEpisodeRecord, VisibleOgraphyEntry,
+    AnimeStreamingSourceInput, AnimeThemeInput, AnimeThemeSongInput, AnimeTrailerInput,
+    DefinedTermInput, Error, VisibleAnimeRecord, VisibleAnimeRelation, VisibleCharacterRecord,
+    VisibleEpisodeCharacter, VisibleEpisodeRecord, VisibleOgraphyEntry,
 };
-use tonic::Status;
+use uuid::Uuid;
 
 use crate::lookup_text::read_enum_number;
 use crate::service::postgres_service_proto::v1::{VisibleAnime, VisibleCharacter, VisibleEpisode};
@@ -41,29 +41,47 @@ pub(crate) fn build_defined_term_entries(defined_terms: Vec<DefinedTermInput>) -
         .collect()
 }
 
+/// Converts stored themes into [`ThemeEntry`] messages, in the same order.
+fn build_theme_entries(themes: Vec<AnimeThemeInput>) -> Vec<ThemeEntry> {
+    themes
+        .into_iter()
+        .map(|theme| ThemeEntry {
+            name: theme.defined_term.name,
+            description: theme.description,
+            key: Some(theme.defined_term.key),
+            provider_rank: Some(i32::from(theme.defined_term.provider_rank)),
+        })
+        .collect()
+}
+
 /// Converts a stored work into the [`VisibleAnime`] reads return.
 ///
 /// # Errors
 ///
-/// Returns `INTERNAL` when a stored lookup value has no proto enum value.
+/// Returns a corrupt-data error when a stored lookup value has no proto enum value.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "proto score fields are f32, and stored scores hold two decimals between 0 and 10"
 )]
-pub(crate) fn build_visible_anime(record: VisibleAnimeRecord) -> Result<VisibleAnime, Status> {
-    let anime_type = read_enum_number::<AnimeType>(&record.anime_type, "anime.type")?;
-    let status = read_enum_number::<AnimeStatus>(&record.status, "anime.status")?;
-    let rating = read_enum_number::<AnimeRating>(&record.rating, "anime.rating")?;
+pub(crate) fn build_visible_anime(record: VisibleAnimeRecord) -> Result<VisibleAnime, Error> {
+    let anime_id = record.anime_id;
+    let anime_type = read_enum_number::<AnimeType>(&record.anime_type, "type of anime", anime_id)?;
+    let status = read_enum_number::<AnimeStatus>(&record.status, "status of anime", anime_id)?;
+    let rating = read_enum_number::<AnimeRating>(&record.rating, "rating of anime", anime_id)?;
     let season = record
         .season
         .as_deref()
-        .map(|season| read_enum_number::<AnimeSeason>(season, "anime.season"))
+        .map(|season| read_enum_number::<AnimeSeason>(season, "season of anime", anime_id))
         .transpose()?;
     let source_material = record
         .source_material
         .as_deref()
         .map(|source_material| {
-            read_enum_number::<SourceMaterialType>(source_material, "anime.source_material")
+            read_enum_number::<SourceMaterialType>(
+                source_material,
+                "source material of anime",
+                anime_id,
+            )
         })
         .transpose()?;
 
@@ -82,7 +100,7 @@ pub(crate) fn build_visible_anime(record: VisibleAnimeRecord) -> Result<VisibleA
     });
 
     let anime = Anime {
-        id: record.anime_id.to_string(),
+        id: anime_id.to_string(),
         entity_type: ProtoEntityType::Anime as i32,
         title: record.title,
         title_english: record.title_english,
@@ -111,22 +129,13 @@ pub(crate) fn build_visible_anime(record: VisibleAnimeRecord) -> Result<VisibleA
             .collect(),
         synonyms: record.synonyms,
         genres: build_defined_term_entries(record.genres),
-        themes: record
-            .themes
-            .into_iter()
-            .map(|theme| ThemeEntry {
-                name: theme.defined_term.name,
-                description: theme.description,
-                key: Some(theme.defined_term.key),
-                provider_rank: Some(i32::from(theme.defined_term.provider_rank)),
-            })
-            .collect(),
+        themes: build_theme_entries(record.themes),
         demographics: build_defined_term_entries(record.demographics),
         content_warnings: build_defined_term_entries(record.content_warnings),
         tags: build_defined_term_entries(record.tags),
         sources: record.sources,
         partial_sources: record.partial_sources,
-        images: Some(build_anime_images(record.images)?),
+        images: Some(build_anime_images(record.images, anime_id)?),
         opening_themes: build_theme_songs(record.opening_themes),
         ending_themes: build_theme_songs(record.ending_themes),
         trailers: build_trailers(record.trailers),
@@ -138,8 +147,11 @@ pub(crate) fn build_visible_anime(record: VisibleAnimeRecord) -> Result<VisibleA
         aired_dates,
         score,
         related_anime: build_related_anime(record.related_anime)?,
-        related_source_material: build_related_source_material(record.related_source_material)?,
-        companies: build_company_entries(record.companies)?,
+        related_source_material: build_related_source_material(
+            record.related_source_material,
+            anime_id,
+        )?,
+        companies: build_company_entries(record.companies, anime_id)?,
         production_staff: None,
     };
 
@@ -155,19 +167,17 @@ pub(crate) fn build_visible_anime(record: VisibleAnimeRecord) -> Result<VisibleA
 ///
 /// # Errors
 ///
-/// Returns `INTERNAL` when a stored character role has no proto enum value.
+/// Returns a corrupt-data error when a stored character role has no proto enum value.
 #[expect(
     clippy::cast_possible_truncation,
     reason = "proto score fields are f32, and stored scores hold two decimals between 0 and 10"
 )]
-pub(crate) fn build_visible_episode(
-    record: VisibleEpisodeRecord,
-) -> Result<VisibleEpisode, Status> {
+pub(crate) fn build_visible_episode(record: VisibleEpisodeRecord) -> Result<VisibleEpisode, Error> {
     let characters = record
         .characters
         .into_iter()
-        .map(build_episode_character)
-        .collect::<Result<Vec<_>, Status>>()?;
+        .map(|episode_character| build_episode_character(episode_character, record.episode_id))
+        .collect::<Result<Vec<_>, Error>>()?;
 
     let episode = Episode {
         aired_at: record.aired_at.map(to_proto_timestamp),
@@ -215,14 +225,19 @@ pub(crate) fn build_visible_episode(
 ///
 /// # Errors
 ///
-/// Returns `INTERNAL` when a stored character role has no proto enum value.
+/// Returns a corrupt-data error when a stored character role has no proto enum value.
 pub(crate) fn build_visible_character(
     record: VisibleCharacterRecord,
-) -> Result<VisibleCharacter, Status> {
+) -> Result<VisibleCharacter, Error> {
+    let character_id = record.character_id;
     let mut roles = Vec::new();
     let mut anime_ids = Vec::with_capacity(record.anime.len());
     for character_anime in record.anime {
-        let role = read_character_role(&character_anime.role)?;
+        let role = read_enum_number::<CharacterRole>(
+            &character_anime.role,
+            "character role of character",
+            character_id,
+        )?;
         if !roles.contains(&role) {
             roles.push(role);
         }
@@ -232,16 +247,16 @@ pub(crate) fn build_visible_character(
     let character = Character {
         description: record.description,
         favorites: record.favorites.map(i64::from),
-        id: Some(record.character_id.to_string()),
+        id: Some(character_id.to_string()),
         entity_type: ProtoEntityType::Character as i32,
         name: record.name,
         name_native: record.name_native,
         roles,
         anime_ids,
-        animeography: build_ography(record.animeography)?,
+        animeography: build_ography(record.animeography, character_id)?,
         traits: build_defined_term_entries(record.traits),
         images: record.images,
-        mangaography: build_ography(record.mangaography)?,
+        mangaography: build_ography(record.mangaography, character_id)?,
         name_variations: record.name_variations,
         nicknames: record.nicknames,
         sources: record.sources,
@@ -258,21 +273,21 @@ pub(crate) fn build_visible_character(
     })
 }
 
-/// Converts stored character role text into its proto enum number.
-fn read_character_role(role: &str) -> Result<i32, Status> {
-    read_enum_number::<CharacterRole>(role, "character role")
-}
-
 /// Converts an episode's character appearance into an [`EpisodeCharacter`].
 ///
 /// The name is the visible character's, or otherwise the name the character's page gives,
 /// and is empty while neither is stored.
 fn build_episode_character(
     episode_character: VisibleEpisodeCharacter,
-) -> Result<EpisodeCharacter, Status> {
+    episode_id: Uuid,
+) -> Result<EpisodeCharacter, Error> {
     Ok(EpisodeCharacter {
         name: episode_character.name.unwrap_or_default(),
-        role: read_character_role(&episode_character.role)?,
+        role: read_enum_number::<CharacterRole>(
+            &episode_character.role,
+            "character role of episode",
+            episode_id,
+        )?,
         sources: episode_character.sources,
         voice_actors: Vec::new(),
     })
@@ -282,13 +297,20 @@ fn build_episode_character(
 ///
 /// The title is the visible work's or the stored source material's, or otherwise the title
 /// the entry's page gives, and is empty while none is stored.
-fn build_ography(ography_entries: Vec<VisibleOgraphyEntry>) -> Result<Vec<Ography>, Status> {
+fn build_ography(
+    ography_entries: Vec<VisibleOgraphyEntry>,
+    character_id: Uuid,
+) -> Result<Vec<Ography>, Error> {
     ography_entries
         .into_iter()
         .map(|ography_entry| {
             Ok(Ography {
                 title: ography_entry.title.unwrap_or_default(),
-                role: read_character_role(&ography_entry.role)?,
+                role: read_enum_number::<CharacterRole>(
+                    &ography_entry.role,
+                    "character role of character",
+                    character_id,
+                )?,
                 sources: ography_entry.sources,
             })
         })
@@ -299,9 +321,13 @@ fn build_ography(ography_entries: Vec<VisibleOgraphyEntry>) -> Result<Vec<Ograph
 ///
 /// # Errors
 ///
-/// Returns `INTERNAL` for a stored image type with no list here, like every other lookup
-/// value a read cannot map, so an image type added to the lookup table is not dropped unseen.
-fn build_anime_images(anime_images: Vec<AnimeImageInput>) -> Result<AnimeImages, Status> {
+/// Returns a corrupt-data error for a stored image type with no list here, like every other
+/// lookup value a read cannot map, so an image type added to the lookup table is not dropped
+/// unseen.
+fn build_anime_images(
+    anime_images: Vec<AnimeImageInput>,
+    anime_id: Uuid,
+) -> Result<AnimeImages, Error> {
     let mut images = AnimeImages::default();
     for anime_image in anime_images {
         match anime_image.image_type.as_str() {
@@ -309,8 +335,8 @@ fn build_anime_images(anime_images: Vec<AnimeImageInput>) -> Result<AnimeImages,
             "poster" => images.posters.push(anime_image.url),
             "banner" => images.banners.push(anime_image.url),
             other_image_type => {
-                return Err(Status::internal(format!(
-                    "stored anime image type {other_image_type:?} has no proto list"
+                return Err(Error::corrupt_data(format!(
+                    "image type {other_image_type:?} of anime {anime_id} has no proto list"
                 )));
             }
         }
@@ -463,7 +489,7 @@ fn build_hiatus(hiatus: AnimeHiatusInput) -> AnimeHiatus {
 /// stored, with an unspecified type.
 fn build_related_anime(
     relations: Vec<VisibleAnimeRelation>,
-) -> Result<BTreeMap<String, RelatedAnimeList>, Status> {
+) -> Result<BTreeMap<String, RelatedAnimeList>, Error> {
     let mut related_anime: BTreeMap<String, RelatedAnimeList> = BTreeMap::new();
     for VisibleAnimeRelation {
         relation_type,
@@ -477,12 +503,14 @@ fn build_related_anime(
                 title: target_anime.title,
                 r#type: read_enum_number::<AnimeType>(
                     &target_anime.anime_type,
-                    "related anime type",
+                    "type of anime",
+                    target_anime.anime_id,
                 )?,
                 sources: target_page_sources,
                 status: Some(read_enum_number::<AnimeStatus>(
                     &target_anime.status,
-                    "related anime status",
+                    "status of anime",
+                    target_anime.anime_id,
                 )?),
                 year: target_anime.year.map(i32::from),
                 score: None,
@@ -516,21 +544,27 @@ fn build_related_anime(
 )]
 fn build_related_source_material(
     source_materials: Vec<AnimeSourceMaterialInput>,
-) -> Result<BTreeMap<String, RelatedSourceMaterialList>, Status> {
+    anime_id: Uuid,
+) -> Result<BTreeMap<String, RelatedSourceMaterialList>, Error> {
     let mut related_source_material: BTreeMap<String, RelatedSourceMaterialList> = BTreeMap::new();
     for source_material in source_materials {
         let related_entry = RelatedSourceMaterial {
             title: source_material.title,
             r#type: read_enum_number::<SourceMaterialType>(
                 &source_material.source_material_type,
-                "related source material type",
+                "type of source material related to anime",
+                anime_id,
             )?,
             sources: sort_sources(source_material.xrefs.into_iter().map(|xref| xref.url)),
             status: source_material
                 .status
                 .as_deref()
                 .map(|status| {
-                    read_enum_number::<AnimeStatus>(status, "related source material status")
+                    read_enum_number::<AnimeStatus>(
+                        status,
+                        "status of source material related to anime",
+                        anime_id,
+                    )
                 })
                 .transpose()?,
             score: source_material.score.map(|score| score as f32),
@@ -559,7 +593,10 @@ fn sort_sources(urls: impl Iterator<Item = String>) -> Vec<String> {
 }
 
 /// Converts a work's companies into [`CompanyEntry`] messages, one per company.
-fn build_company_entries(companies: Vec<AnimeCompanyInput>) -> Result<Vec<CompanyEntry>, Status> {
+fn build_company_entries(
+    companies: Vec<AnimeCompanyInput>,
+    anime_id: Uuid,
+) -> Result<Vec<CompanyEntry>, Error> {
     companies
         .into_iter()
         .map(|company| {
@@ -570,8 +607,10 @@ fn build_company_entries(companies: Vec<AnimeCompanyInput>) -> Result<Vec<Compan
                 roles: company
                     .roles
                     .iter()
-                    .map(|role| read_enum_number::<CompanyRole>(role, "company role"))
-                    .collect::<Result<Vec<_>, Status>>()?,
+                    .map(|role| {
+                        read_enum_number::<CompanyRole>(role, "company role of anime", anime_id)
+                    })
+                    .collect::<Result<Vec<_>, Error>>()?,
             })
         })
         .collect()
@@ -583,8 +622,6 @@ mod tests {
         CharacterAnime, CompanyXrefInput, EpisodeStreamingInput, RelatedAnimeSummary,
         SourceMaterialXrefInput,
     };
-    use tonic::Code;
-    use uuid::Uuid;
 
     use super::*;
     use crate::service::shared_proto::v1::{
@@ -792,13 +829,13 @@ mod tests {
     }
 
     #[test]
-    fn build_visible_anime_unknown_stored_text_returns_internal() {
+    fn build_visible_anime_unknown_stored_text_returns_corrupt_data() {
         for record in [
             build_anime_record("ANIME_TYPE_TV", "UNKNOWN"),
             build_anime_record("TV", "PG_13"),
         ] {
-            let status = build_visible_anime(record).expect_err("unknown text");
-            assert_eq!(status.code(), Code::Internal);
+            let read_error = build_visible_anime(record).expect_err("unknown text");
+            assert!(read_error.is_corrupt_data());
         }
     }
 
@@ -965,8 +1002,8 @@ mod tests {
     }
 
     #[test]
-    fn build_visible_character_unknown_role_returns_internal() {
-        let status = build_visible_character(VisibleCharacterRecord {
+    fn build_visible_character_unknown_role_returns_corrupt_data() {
+        let read_error = build_visible_character(VisibleCharacterRecord {
             character_id: Uuid::now_v7(),
             version: 1,
             next_refresh_at: None,
@@ -990,7 +1027,7 @@ mod tests {
             mangaography: Vec::new(),
         })
         .expect_err("unknown role");
-        assert_eq!(status.code(), Code::Internal);
+        assert!(read_error.is_corrupt_data());
     }
 
     #[test]
@@ -1222,41 +1259,57 @@ mod tests {
     }
 
     #[test]
-    fn build_visible_anime_unknown_nested_lookup_text_returns_internal() {
+    fn build_visible_anime_unknown_related_anime_text_returns_corrupt_data_naming_target() {
+        let related_anime_id = Uuid::now_v7();
+        let related_summary = RelatedAnimeSummary {
+            anime_id: related_anime_id,
+            title: "Sequel".to_owned(),
+            anime_type: "TV".to_owned(),
+            status: "FINISHED".to_owned(),
+            year: None,
+            episode_count: 1,
+        };
+        let [unknown_related_type, unknown_related_status] = [
+            RelatedAnimeSummary {
+                anime_type: "SERIES".to_owned(),
+                ..related_summary.clone()
+            },
+            RelatedAnimeSummary {
+                status: "AIRING".to_owned(),
+                ..related_summary
+            },
+        ]
+        .map(|target_anime| VisibleAnimeRecord {
+            related_anime: vec![VisibleAnimeRelation {
+                relation_type: "SEQUEL".to_owned(),
+                target_page_sources: Vec::new(),
+                target_page_title: None,
+                target_anime: Some(target_anime),
+            }],
+            ..build_anime_record("TV", "UNKNOWN")
+        });
+        for (record, expected_field) in [
+            (unknown_related_type, "type of anime"),
+            (unknown_related_status, "status of anime"),
+        ] {
+            let expected_text = format!("{expected_field} {related_anime_id}");
+            let read_error = build_visible_anime(record).expect_err("unknown stored text");
+            assert!(read_error.is_corrupt_data(), "{read_error}");
+            assert!(
+                read_error.to_string().contains(&expected_text),
+                "{read_error}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_visible_anime_unknown_nested_lookup_text_returns_corrupt_data() {
         let mut unknown_season = build_anime_record("TV", "UNKNOWN");
         unknown_season.season = Some("AUTUMN".to_owned());
         let mut unknown_source_material = build_anime_record("TV", "UNKNOWN");
         unknown_source_material.source_material = Some("COMIC BOOK".to_owned());
         let mut unknown_status = build_anime_record("TV", "UNKNOWN");
         unknown_status.status = "AIRING".to_owned();
-        let mut unknown_related_type = build_anime_record("TV", "UNKNOWN");
-        unknown_related_type.related_anime = vec![VisibleAnimeRelation {
-            relation_type: "SEQUEL".to_owned(),
-            target_page_sources: Vec::new(),
-            target_page_title: None,
-            target_anime: Some(RelatedAnimeSummary {
-                anime_id: Uuid::now_v7(),
-                title: "Sequel".to_owned(),
-                anime_type: "SERIES".to_owned(),
-                status: "FINISHED".to_owned(),
-                year: None,
-                episode_count: 1,
-            }),
-        }];
-        let mut unknown_related_status = build_anime_record("TV", "UNKNOWN");
-        unknown_related_status.related_anime = vec![VisibleAnimeRelation {
-            relation_type: "SEQUEL".to_owned(),
-            target_page_sources: Vec::new(),
-            target_page_title: None,
-            target_anime: Some(RelatedAnimeSummary {
-                anime_id: Uuid::now_v7(),
-                title: "Sequel".to_owned(),
-                anime_type: "TV".to_owned(),
-                status: "AIRING".to_owned(),
-                year: None,
-                episode_count: 1,
-            }),
-        }];
         let source_material = AnimeSourceMaterialInput {
             relation_type: "ADAPTATION".to_owned(),
             title: "Manga".to_owned(),
@@ -1292,24 +1345,33 @@ mod tests {
             image_type: "thumbnail".to_owned(),
             url: "https://cdn.example/thumbnail.jpg".to_owned(),
         }];
-        for record in [
-            unknown_season,
-            unknown_source_material,
-            unknown_status,
-            unknown_related_type,
-            unknown_related_status,
-            unknown_material_type,
-            unknown_material_status,
-            unknown_company_role,
-            unknown_image_type,
+        for (record, expected_field) in [
+            (unknown_season, "season of anime"),
+            (unknown_source_material, "source material of anime"),
+            (unknown_status, "status of anime"),
+            (
+                unknown_material_type,
+                "type of source material related to anime",
+            ),
+            (
+                unknown_material_status,
+                "status of source material related to anime",
+            ),
+            (unknown_company_role, "company role of anime"),
+            (unknown_image_type, "image type \"thumbnail\" of anime"),
         ] {
-            let status = build_visible_anime(record).expect_err("unknown stored text");
-            assert_eq!(status.code(), Code::Internal, "{}", status.message());
+            let expected_text = format!("{expected_field} {}", record.anime_id);
+            let read_error = build_visible_anime(record).expect_err("unknown stored text");
+            assert!(read_error.is_corrupt_data(), "{read_error}");
+            assert!(
+                read_error.to_string().contains(&expected_text),
+                "{read_error}"
+            );
         }
     }
 
     #[test]
-    fn build_visible_episode_unknown_character_role_returns_internal() {
+    fn build_visible_episode_unknown_character_role_returns_corrupt_data() {
         let episode = VisibleEpisodeRecord {
             episode_id: Uuid::now_v7(),
             anime_id: Uuid::now_v7(),
@@ -1350,7 +1412,7 @@ mod tests {
                 .as_deref(),
             Some("Episode twist.")
         );
-        let status = build_visible_episode(VisibleEpisodeRecord {
+        let read_error = build_visible_episode(VisibleEpisodeRecord {
             characters: vec![VisibleEpisodeCharacter {
                 name: None,
                 role: "HERO".to_owned(),
@@ -1359,11 +1421,11 @@ mod tests {
             ..episode
         })
         .expect_err("unknown role");
-        assert_eq!(status.code(), Code::Internal);
+        assert!(read_error.is_corrupt_data());
     }
 
     #[test]
-    fn build_visible_character_unknown_ography_role_returns_internal() {
+    fn build_visible_character_unknown_ography_role_returns_corrupt_data() {
         let character = VisibleCharacterRecord {
             character_id: Uuid::now_v7(),
             version: 1,
@@ -1399,8 +1461,8 @@ mod tests {
                 ..character
             },
         ] {
-            let status = build_visible_character(record).expect_err("unknown role");
-            assert_eq!(status.code(), Code::Internal);
+            let read_error = build_visible_character(record).expect_err("unknown role");
+            assert!(read_error.is_corrupt_data());
         }
     }
 }

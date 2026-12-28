@@ -70,6 +70,7 @@ fn map_grpc_status_classifies_permanent_blocked_and_transient_codes_and_keeps_so
         Code::ResourceExhausted,
         Code::FailedPrecondition,
         Code::Unimplemented,
+        Code::DataLoss,
     ] {
         let err = map_grpc_status(Status::new(code, "permanent"));
         assert!(err.is_non_retryable(), "{code:?} must be non-retryable");

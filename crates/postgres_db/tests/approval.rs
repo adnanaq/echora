@@ -586,12 +586,12 @@ async fn decide_approval_invalid_request_returns_error(pool: PgPool) {
         ),
         (
             build_decision(malformed_id, ApprovalDecision::Approved),
-            Error::is_database,
+            Error::is_corrupt_data,
             "is not a page key",
         ),
         (
             build_decision(empty_key_id, ApprovalDecision::Approved),
-            Error::is_database,
+            Error::is_corrupt_data,
             "unknown provider",
         ),
     ];

@@ -1,11 +1,11 @@
 //! Work loading and version-checked saving, with the save's outbox events.
 
 use std::collections::HashMap;
-use std::io::Read as _;
+use std::io::{self, Read as _};
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
-use echora_domain::{EntityType, PageKey, Provider};
+use echora_domain::{EntityType, PageKey};
 use echora_protos::events_proto::v1::AnimeStatusChangedNotification;
 use echora_protos::shared_proto::v1::AnimeStatus;
 use event_bus::{ANIME_STATUS_CHANGED_SUBJECT, CatalogueChange, catalogue_subject};
@@ -24,7 +24,7 @@ use crate::episode_sync::{
     load_known_episodes, sync_anime_episodes, validate_anime_episode_references,
 };
 use crate::outbox::{insert_catalogue_outbox_event, insert_outbox_row};
-use crate::provider_page::{record_page_sources, record_referenced_page_sources};
+use crate::provider_page::{parse_page_key, record_page_sources, record_referenced_page_sources};
 use crate::{
     AnimeDetailsInput, AnimeRelationsAndGraphInput, AnimeScheduleAndStatsInput, EpisodeReference,
     Error, PageResponse, PageSource,
@@ -182,7 +182,7 @@ pub struct SaveAnimeOutcome {
 /// # use uuid::Uuid;
 /// # use echora_domain::{EntityType, PageKey, Provider};
 /// # use postgres_db::load_anime;
-/// # async fn example(pool: &PgPool, anime_id: Uuid) -> Result<(), postgres_db::Error> {
+/// # async fn example(pool: &PgPool, anime_id: Uuid) -> Result<(), Box<dyn std::error::Error>> {
 /// // A work the seed load just created: its MAL page is linked but not fetched yet, and
 /// // an AniDB page listing the larger work it is part of is linked as a partial source.
 /// let loaded = load_anime(pool, anime_id).await?;
@@ -199,8 +199,9 @@ pub struct SaveAnimeOutcome {
 ///
 /// # Errors
 ///
-/// Returns [`Error::is_not_found`] when `anime_id` does not exist or is
-/// deleted, or a database error when any query or decompression fails.
+/// Returns [`Error::is_not_found`] when `anime_id` does not exist or is deleted,
+/// [`Error::is_corrupt_data`] when a stored page key, URL or body cannot be read, or a database
+/// error when a query fails.
 pub async fn load_anime(pool: &PgPool, anime_id: Uuid) -> Result<LoadAnimeOutcome, Error> {
     // Read version, linked page metadata, response bodies, and corrections from
     // one consistent snapshot so concurrent store_page calls cannot mix fields.
@@ -272,9 +273,10 @@ async fn load_linked_pages(
         let Some(fetched_at) = row.fetched_at else {
             continue;
         };
-        let provider: Provider = row.provider.parse()?;
-        let entity_type: EntityType = row.entity_type.parse()?;
-        let page_key = PageKey::new(provider, entity_type, &row.address)?;
+        let page_key =
+            parse_page_key(&row.provider, &row.entity_type, &row.address).map_err(|err| {
+                Error::corrupt_data_with_source(format!("source page of anime {anime_id}"), err)
+            })?;
         let responses = responses_by_page
             .remove(&(row.provider, row.entity_type, row.address))
             .unwrap_or_default();
@@ -301,9 +303,14 @@ async fn load_linked_pages(
 
     let mut partial_source_pages = Vec::with_capacity(partial_source_rows.len());
     for row in partial_source_rows {
-        let provider: Provider = row.provider.parse()?;
-        let entity_type: EntityType = row.entity_type.parse()?;
-        partial_source_pages.push(PageKey::new(provider, entity_type, &row.address)?);
+        let page_key =
+            parse_page_key(&row.provider, &row.entity_type, &row.address).map_err(|err| {
+                Error::corrupt_data_with_source(
+                    format!("partial-source page of anime {anime_id}"),
+                    err,
+                )
+            })?;
+        partial_source_pages.push(page_key);
     }
 
     Ok((source_pages, partial_source_pages))
@@ -313,7 +320,8 @@ async fn load_linked_pages(
 ///
 /// # Errors
 ///
-/// Returns a database error when the query fails or a stored body cannot be decompressed.
+/// Returns a database error when the query fails, or a corrupt-data error when a stored body
+/// cannot be decompressed.
 async fn load_source_responses_by_page(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
@@ -343,7 +351,15 @@ async fn load_source_responses_by_page(
     let mut responses_by_page: HashMap<(String, String, String), Vec<PageResponse>> =
         HashMap::new();
     for row in response_rows {
-        let body = decompress_body(&row.body)?;
+        let body = decompress_body(&row.body).map_err(|err| {
+            Error::corrupt_data_with_source(
+                format!(
+                    "body of response {:?} of page {}:anime:{}",
+                    row.request_name, row.provider, row.address
+                ),
+                err,
+            )
+        })?;
         responses_by_page
             .entry((row.provider, row.entity_type, row.address))
             .or_default()
@@ -708,8 +724,18 @@ async fn emit_anime_outbox_events(
         && let Some(prev_status_str) = previous_status
         && prev_status_str != input.status
     {
-        let prev_status = status_to_proto(prev_status_str)?;
-        let curr_status = status_to_proto(&input.status)?;
+        let prev_status = AnimeStatus::find_by_lookup_text(prev_status_str).ok_or_else(|| {
+            Error::corrupt_data(format!(
+                "status {prev_status_str:?} of anime {} names no AnimeStatus value",
+                input.anime_id
+            ))
+        })?;
+        let curr_status = AnimeStatus::find_by_lookup_text(&input.status).ok_or_else(|| {
+            Error::invalid_argument(format!(
+                "status {:?} names no AnimeStatus value",
+                input.status
+            ))
+        })?;
         let notif_event_id = Uuid::now_v7();
         let notification = AnimeStatusChangedNotification {
             event_id: notif_event_id.to_string(),
@@ -798,30 +824,15 @@ fn validate_save_input(input: &SaveAnimeInput) -> Result<(), Error> {
     Ok(())
 }
 
-/// Converts stored `anime_status` lookup text into its proto enum value.
-///
-/// # Errors
-///
-/// Returns an invalid-argument error for text the lookup table does not list.
-fn status_to_proto(status: &str) -> Result<AnimeStatus, Error> {
-    AnimeStatus::find_by_lookup_text(status).ok_or_else(|| {
-        Error::invalid_argument(format!(
-            "stored anime_status {status:?} names no AnimeStatus value"
-        ))
-    })
-}
-
 /// Decompresses a stored gzip response body.
 ///
 /// # Errors
 ///
-/// Returns an invalid-argument error when the body is not valid gzip.
-pub(crate) fn decompress_body(compressed: &[u8]) -> Result<Vec<u8>, Error> {
+/// Returns the decoder's error when the body is not valid gzip. The caller names the page.
+pub(crate) fn decompress_body(compressed: &[u8]) -> io::Result<Vec<u8>> {
     let mut decoder = GzDecoder::new(compressed);
     let mut out = Vec::new();
-    decoder
-        .read_to_end(&mut out)
-        .map_err(|err| Error::invalid_argument(format!("invalid gzip page body: {err}")))?;
+    decoder.read_to_end(&mut out)?;
     Ok(out)
 }
 
@@ -846,6 +857,8 @@ pub fn to_proto_timestamp(timestamp: DateTime<Utc>) -> Timestamp {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
+
     use super::*;
     use crate::provider_page::{
         FetchOutcome, PageObservation, PageResponse, record_page_observation,
@@ -853,6 +866,8 @@ mod tests {
     use crate::{AnimeImageInput, AnimeThemeInput, AnimeTitleInput};
     use echora_domain::{PageKey, Provider};
     use echora_protos::events_proto::v1::CatalogueEvent;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
 
     fn sample_save_input(anime_id: Uuid, expected_version: i64) -> SaveAnimeInput {
         SaveAnimeInput {
@@ -982,7 +997,7 @@ mod tests {
     }
 
     #[test]
-    fn helpers_reject_unknown_values_and_corrupt_gzip() {
+    fn stored_entity_type_and_status_text_unknown_value_is_refused() {
         assert_eq!("anime".parse::<EntityType>().ok(), Some(EntityType::Anime));
         assert_eq!(
             "episode".parse::<EntityType>().ok(),
@@ -992,12 +1007,7 @@ mod tests {
             "character".parse::<EntityType>().ok(),
             Some(EntityType::Character)
         );
-        assert!(
-            "unknown"
-                .parse::<EntityType>()
-                .map_err(Error::from)
-                .is_err_and(|error| error.is_invalid_argument())
-        );
+        assert!("unknown".parse::<EntityType>().is_err());
 
         for (stored_status, proto_status) in [
             ("FINISHED", AnimeStatus::Finished),
@@ -1006,19 +1016,39 @@ mod tests {
             ("UNKNOWN", AnimeStatus::Unknown),
             ("CANCELLED", AnimeStatus::Cancelled),
         ] {
-            assert_eq!(status_to_proto(stored_status).ok(), Some(proto_status));
-        }
-        for unknown_status in ["UNSPECIFIED", "finished", "BOGUS", ""] {
-            let status_error = status_to_proto(unknown_status).expect_err(unknown_status);
-            assert!(status_error.is_invalid_argument());
-            assert!(
-                status_error
-                    .to_string()
-                    .contains(&format!("{unknown_status:?}"))
+            assert_eq!(
+                AnimeStatus::find_by_lookup_text(stored_status),
+                Some(proto_status)
             );
         }
+        for unknown_status in ["UNSPECIFIED", "finished", "BOGUS", ""] {
+            assert_eq!(
+                AnimeStatus::find_by_lookup_text(unknown_status),
+                None,
+                "{unknown_status:?}"
+            );
+        }
+    }
 
-        assert!(matches!(decompress_body(b"not-gzip"), Err(e) if e.is_invalid_argument()));
+    #[test]
+    fn decompress_body_damaged_gzip_returns_decoder_error() {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder
+            .write_all(b"{\"mal_id\":21}")
+            .expect("compress the body");
+        let compressed = encoder.finish().expect("finish the body");
+        assert_eq!(
+            decompress_body(&compressed).ok().as_deref(),
+            Some(b"{\"mal_id\":21}".as_slice())
+        );
+
+        let truncated = &compressed[..compressed.len() - 1];
+        let mut wrong_checksum = compressed.clone();
+        let checksum_start = wrong_checksum.len() - 8;
+        wrong_checksum[checksum_start] ^= 0xff;
+        for damaged_body in [b"not-gzip".as_slice(), b"", truncated, &wrong_checksum] {
+            assert!(decompress_body(damaged_body).is_err(), "{damaged_body:?}");
+        }
     }
 
     /// `CatalogueEvent` bytes written to the outbox by the encoder this crate used before

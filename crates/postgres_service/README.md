@@ -39,7 +39,7 @@ The server also answers `grpc.health.v1.Health`, for the name `postgres_service.
 - An `animeography` work and an episode character are each turned from their URL into a `PageSource`: the page key the URL names, validated, with the URL and the entry's title or name. A URL that names no valid page is left out. A relation claim gives its target's page key directly. A claim whose target address is not valid is left out of the save and of the record hash, with a warning that starts with `left out a` and names the work and the address. An invalid address among the entity's own pages refuses the save. The database joins the page to `anime_source` or `character_source`, so an entity stored later still reaches it, and the save stores the URL and title on the page while none is stored.
 - `SaveCharacter` turns each `mangaography` entry into the source material identifiers its URLs name, each with the entry's title. The database records each identifier's page with its URL and title and no source material, until a work's save relating it attaches it.
 - `SaveEpisode` refuses an `episode_number` other than the one the work's episode list assigned, which `LoadEpisode` returns.
-- Enum fields are stored as their lookup text (`TV SPECIAL`, `PG-13 - Teens 13 or older`), which differs from the proto value names. `lookup_text.rs` holds one table per enum, used by both the saves and the reads, so the two directions cannot drift. Each table becomes a complete `match`, so a value added to the proto fails the build until its table lists it. A save refuses an unspecified type, status, season, source material or character role, stores an unspecified rating as `UNKNOWN`, and leaves out an unspecified company role; a read returns `INTERNAL` for stored text that has no proto value.
+- Enum fields are stored as their lookup text (`TV SPECIAL`, `PG-13 - Teens 13 or older`), which differs from the proto value names. `lookup_text.rs` holds one table per enum, used by both the saves and the reads, so the two directions cannot drift. Each table becomes a complete `match`, so a value added to the proto fails the build until its table lists it. A save refuses an unspecified type, status, season, source material or character role, stores an unspecified rating as `UNKNOWN`, and leaves out an unspecified company role; a read returns `DATA_LOSS` for stored text that has no proto value.
 - A page key's address is lowercased, as work matching builds page keys, so a slug written with capitals names the same stored page. Character page URLs are read in the singular (`/character/`) and in the plural (`/characters/`, as Kitsu and Anime-Planet write them).
 - `StorePage` refuses a page marked dead. Only an approval through `DecideApproval`, or the provider's two "not found" answers once its review is off, mark a page dead.
 
@@ -53,9 +53,10 @@ The server also answers `grpc.health.v1.Health`, for the name `postgres_service.
 | Not found | `NOT_FOUND` | No |
 | Invalid argument, foreign-key violation | `INVALID_ARGUMENT` | No |
 | Unique violation, precondition failed | `FAILED_PRECONDITION` | No |
+| Corrupt stored data | `DATA_LOSS` | No |
 | Anything else | `INTERNAL` | Yes |
 
-A caller's own mistake keeps the error's message, without a backtrace. For `INTERNAL` the caller only gets `internal database error`, and the service logs the real error once, as `postgres_service.database.failed`.
+A caller's own mistake keeps the error's message, without a backtrace. Corrupt stored data keeps it too, since the message names the entity and field to repair, and the service logs it once, as `postgres_service.stored_data.corrupt`. The request was correct and the same row fails again, so it is neither `INVALID_ARGUMENT` nor retried. For `INTERNAL` the caller only gets `internal database error`, and the service logs the real error once, as `postgres_service.database.failed`.
 
 ## Time Limits
 

@@ -4,8 +4,7 @@ use std::cmp::Reverse;
 use std::collections::BTreeSet;
 
 use echora_domain::Provider;
-
-use crate::error::Error;
+use sqlx::error::BoxDynError;
 
 /// Providers in the order their relation types win a tie, most trusted first.
 ///
@@ -50,7 +49,7 @@ const RELATION_PROVIDER_PRIORITY: [Provider; 7] = [
 pub(crate) fn resolve_pair_relation_types(
     outgoing: &BTreeSet<(Provider, String)>,
     incoming: &BTreeSet<(Provider, String)>,
-) -> Result<(Option<String>, Option<String>), Error> {
+) -> Result<(Option<String>, Option<String>), BoxDynError> {
     let mut deciding_relation = None;
     for (is_incoming, own_relations, answering_relations) in
         [(false, outgoing, incoming), (true, incoming, outgoing)]
@@ -137,7 +136,7 @@ pub(crate) fn rank_provider_relation(
 /// # Errors
 ///
 /// Returns an invalid-argument error for an unknown relation type.
-fn is_agreeing_answer(relation_type: &str, answering_type: &str) -> Result<bool, Error> {
+fn is_agreeing_answer(relation_type: &str, answering_type: &str) -> Result<bool, BoxDynError> {
     Ok(
         invert_anime_relation_type(relation_type)? == Some(answering_type)
             || invert_anime_relation_type(answering_type)? == Some(relation_type)
@@ -170,11 +169,11 @@ fn rank_relation_provider(provider: Provider) -> usize {
 ///
 /// # Errors
 ///
-/// Returns [`Error::invalid_argument`] when `relation_type` is not a recognized
-/// `anime_relation_type` lookup value.
+/// Returns an error naming a `relation_type` that is not a recognized `anime_relation_type`
+/// lookup value. The caller knows whether the type was requested or stored.
 pub(crate) fn invert_anime_relation_type(
     relation_type: &str,
-) -> Result<Option<&'static str>, Error> {
+) -> Result<Option<&'static str>, BoxDynError> {
     match relation_type {
         "SEQUEL" => Ok(Some("PREQUEL")),
         "PREQUEL" => Ok(Some("SEQUEL")),
@@ -190,9 +189,7 @@ pub(crate) fn invert_anime_relation_type(
         "CHARACTER" => Ok(Some("CHARACTER")),
         "OTHER" => Ok(Some("OTHER")),
         "ADAPTATION" => Ok(None),
-        unknown => Err(Error::invalid_argument(format!(
-            "unknown anime_relation_type {unknown:?}"
-        ))),
+        unknown => Err(format!("unknown anime_relation_type {unknown:?}").into()),
     }
 }
 

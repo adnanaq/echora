@@ -347,14 +347,7 @@ async fn load_refresh_state_and_record_refresh_cover_all_entities_and_outcomes(p
     )
     .await
     .expect("record character pages failed");
-    assert!(
-        postgres_db::Error::from(
-            "invalid"
-                .parse::<EntityType>()
-                .expect_err("unknown entity type")
-        )
-        .is_invalid_argument()
-    );
+    assert!("invalid".parse::<EntityType>().is_err());
 
     // Negative duration -> InvalidArgument; missing entity -> NotFound
     assert!(
@@ -880,9 +873,21 @@ async fn list_upcoming_requested_versions_and_due_pages_cover_all_rules(pool: Pg
         .execute(&pool)
         .await
         .expect("link due pages");
+    let malformed_page_id = insert_unmerged_anime(&pool).await;
+    insert_page(&pool, "anidb", "anime", "bad", None, false, None, 0).await;
+    sqlx::query("INSERT INTO anime_source (anime_id, provider, entity_type, address) VALUES ($1, 'anidb', 'anime', 'bad')")
+        .bind(malformed_page_id)
+        .execute(&pool)
+        .await
+        .expect("link malformed page");
     let due_pages = list_due_pages(&pool, Provider::AniDb, Duration::days(7), 10)
         .await
-        .expect("list_due_pages");
+        .expect("a malformed page key must not hide the other due pages");
+    assert!(
+        due_pages
+            .iter()
+            .all(|due_page| due_page.anime_id != malformed_page_id)
+    );
     assert_eq!(due_pages.len(), 2);
     assert_eq!(
         due_pages[0].page_key,
