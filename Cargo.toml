@@ -36,6 +36,7 @@ icu_properties = { version = "2.4", default-features = false }
 mimalloc = { version = "0.1", default-features = false }
 object_store = { version = "0.14", default-features = false }
 opentelemetry = { version = "0.32", default-features = false, features = ["trace", "metrics", "logs"] }
+opentelemetry-http = { version = "0.32", default-features = false }
 opentelemetry-otlp = { version = "0.32", default-features = false, features = ["grpc-tonic", "trace", "metrics", "logs"] }
 opentelemetry-resource-detectors = { version = "0.12", default-features = false }
 opentelemetry_sdk = { version = "0.32", default-features = false, features = ["rt-tokio", "trace", "metrics", "logs"] }

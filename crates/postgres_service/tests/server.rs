@@ -9,13 +9,18 @@
 )]
 
 use std::net::{TcpListener, TcpStream};
-use std::process::{Child, Command, ExitStatus};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use echora_protos::postgres_service_proto::v1::LoadAnimeRequest;
+use echora_protos::postgres_service_proto::v1::postgres_service_client::PostgresServiceClient;
 use event_bus::{EventBus, EventStream, delete_streams, read_nats_test_url};
 use sqlx::ConnectOptions as _;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use tonic::Code;
+use tonic::transport::Endpoint;
+use uuid::Uuid;
 
 /// Longest wait for the server to start or stop before the test fails.
 ///
@@ -53,6 +58,17 @@ fn start_server_with_settings(
     host: &str,
     settings: &[(&str, &str)],
 ) -> Child {
+    build_server_command(port, database_url, host, settings)
+        .spawn()
+        .expect("start postgres_service")
+}
+
+fn build_server_command(
+    port: u16,
+    database_url: Option<&str>,
+    host: &str,
+    settings: &[(&str, &str)],
+) -> Command {
     let mut server_command = Command::new(env!("CARGO_BIN_EXE_postgres_service"));
     server_command
         .env("POSTGRES_SERVICE_HOST", host)
@@ -63,7 +79,7 @@ fn start_server_with_settings(
     if let Some(url) = database_url {
         server_command.env("DATABASE_URL", url);
     }
-    server_command.spawn().expect("start postgres_service")
+    server_command
 }
 
 fn wait_until_listening(server: &mut Child, port: u16) {
@@ -232,4 +248,84 @@ async fn postgres_service_invalid_nats_settings_exit_with_error(
             "{invalid_settings:?} must stop the server"
         );
     }
+}
+
+#[sqlx::test(migrations = false)]
+async fn postgres_service_database_failure_logs_real_error_and_returns_fixed_message(
+    pool_options: PgPoolOptions,
+    connect_options: PgConnectOptions,
+) {
+    let port = find_free_port();
+    let mut server = build_server_command(
+        port,
+        Some(&build_database_url(&connect_options)),
+        "127.0.0.1",
+        &[
+            ("NATS_URL", &read_nats_test_url()),
+            ("RUST_BACKTRACE", "1"),
+            ("LOG_LEVEL", "INFO"),
+        ],
+    )
+    .env_remove("RUST_LOG")
+    .stdout(Stdio::piped())
+    .spawn()
+    .expect("start postgres_service");
+    wait_until_listening(&mut server, port);
+    let server_channel = Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
+        .expect("build the server address")
+        .connect()
+        .await
+        .expect("connect to postgres_service");
+    let mut client = PostgresServiceClient::new(server_channel);
+    let load_request = LoadAnimeRequest {
+        anime_id: Uuid::now_v7().to_string(),
+    };
+
+    let missing_work = client
+        .load_anime(load_request.clone())
+        .await
+        .expect_err("the work does not exist");
+    let pool = pool_options
+        .connect_with(connect_options)
+        .await
+        .expect("connect to the test database");
+    sqlx::query("DROP TABLE anime CASCADE")
+        .execute(&pool)
+        .await
+        .expect("drop the anime table");
+    let database_failure = client
+        .load_anime(load_request)
+        .await
+        .expect_err("the anime table is gone");
+
+    send_signal(&server, "TERM");
+    // The client answers the server's request to disconnect only while the runtime is free.
+    let server_output = tokio::task::spawn_blocking(move || server.wait_with_output())
+        .await
+        .expect("wait for the server")
+        .expect("read the server's log lines");
+    let error_lines: Vec<serde_json::Value> = String::from_utf8(server_output.stdout)
+        .expect("log lines are UTF-8")
+        .lines()
+        .map(|log_line| serde_json::from_str(log_line).expect("a log line is JSON"))
+        .filter(|log_line: &serde_json::Value| log_line["level"] == "ERROR")
+        .collect();
+
+    assert_eq!(missing_work.code(), Code::NotFound);
+    assert!(missing_work.message().starts_with("record not found"));
+    assert!(!missing_work.message().contains("backtrace"));
+    assert_eq!(database_failure.code(), Code::Internal);
+    assert_eq!(database_failure.message(), "internal database error");
+    let [error_line] = error_lines.as_slice() else {
+        panic!("expected one error line, found {error_lines:?}");
+    };
+    let logged_error = error_line["fields"]["error.message"]
+        .as_str()
+        .expect("the error line holds the error");
+    assert!(logged_error.contains("relation \"anime\" does not exist"));
+    assert!(logged_error.contains("backtrace:"));
+    assert_eq!(
+        error_line["span"]["rpc.method"],
+        "postgres_service.v1.PostgresService/LoadAnime"
+    );
 }

@@ -1,6 +1,7 @@
 //! Integration tests for telemetry setup, which installs process-wide state.
 
 use common::{CommonSettings, ObservabilitySettings, init_telemetry};
+use opentelemetry::global;
 
 fn build_settings(
     collector_endpoint: &str,
@@ -39,8 +40,14 @@ async fn init_telemetry_installs_once_and_refuses_invalid_collector() {
     )
     .expect_err("a second subscriber must be refused");
     drop(telemetry_guard);
+    let is_traceparent_read = global::get_text_map_propagator(|propagator| {
+        propagator
+            .fields()
+            .any(|header_name| header_name == "traceparent")
+    });
 
     assert!(invalid_tracing.is_telemetry_init());
     assert!(invalid_metrics.is_telemetry_init());
     assert!(repeated_setup.is_telemetry_init());
+    assert!(is_traceparent_read);
 }

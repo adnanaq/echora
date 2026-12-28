@@ -9,6 +9,7 @@ use opentelemetry_otlp::WithExportConfig as _;
 use opentelemetry_resource_detectors::ServiceInstanceIdResourceDetector;
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::metrics::SdkMeterProvider;
+use opentelemetry_sdk::propagation::TraceContextPropagator;
 use opentelemetry_sdk::resource::ResourceBuilder;
 use opentelemetry_sdk::trace::SdkTracerProvider;
 use tracing::Level;
@@ -95,7 +96,8 @@ impl Drop for TelemetryGuard {
 /// Initializes structured `tracing` logs and optional OpenTelemetry OTLP export.
 ///
 /// Reads log level, structured logging toggle, and OTLP collector settings from
-/// `settings` and installs the global `tracing` subscriber.
+/// `settings` and installs the global `tracing` subscriber. When traces are exported, it also
+/// installs the W3C Trace Context propagator, which reads and writes `traceparent` headers.
 ///
 /// # Errors
 ///
@@ -142,6 +144,8 @@ pub fn init_telemetry(
                 .with_batch_exporter(exporter)
                 .with_resource(resource.clone())
                 .build();
+
+            global::set_text_map_propagator(TraceContextPropagator::new());
 
             let tracer = provider.tracer(service_name.to_owned());
             let layer = tracing_opentelemetry::layer().with_tracer(tracer);
