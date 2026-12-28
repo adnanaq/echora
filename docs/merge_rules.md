@@ -109,7 +109,7 @@ Disagreement on a field expected to be uniform is **logged**, because for those 
 | `sources` | One URL per work, not one per spelling. Providers and the offline seed are both unioned — neither is complete alone. See [Links](#links) |
 | `streaming_sources` | Union keyed on canonical platform + normalised URL. Platform derived from the host where it names the service, else the provider's own label folded |
 | `external_sources` | `list[ExternalLink]`. The **residual**: what remains once `sources` and `streaming_sources` have claimed theirs, decided by platform as well as by URL |
-| `images` | Each category (`covers` / `posters` / `banners`) unioned separately, deduped only on identical URL. No priority ordering — every provider contributes different artwork, and MAL alone supplies 20 covers. A provider with covers but no banners must not suppress another's banners |
+| `images` | Each category (`covers` / `posters` / `banners`) unioned separately, deduped only on identical URL, in provider priority order and then page order. Every provider's images are kept, since each contributes different artwork and MAL alone supplies 20 covers. A provider with covers but no banners must not suppress another's banners |
 | `trailers` | Union by normalised URL. MAL and Kitsu supply *different* videos for the same anime, so both survive; on a collision the entry with more fields wins, since MAL carries `title` and `thumbnail` where Kitsu carries neither |
 | `aired_dates`, `broadcast` | **Sub-field merge, never whole-object.** Providers partition these: mal/anisearch carry `day`/`time`/`timezone`, anilist/kitsu carry `next_episode_at`, animeschedule carries `jp_time`/`sub_time`/`dub_time`/`premiere_*`. Taking the highest-ranked object whole keeps MAL's three keys and discards the other six |
 | `statistics` | Provider-keyed dict, plain merge — nothing is arbitrated, since no metric is comparable across platforms. Scale conversion is **not** done here: only a mapper knows its own provider's scale, so `normalize_score` is applied there |
@@ -168,9 +168,10 @@ label another provider capitalizes. The PostgreSQL Service keeps one label per
 word by the same rank, so every work shows the same spelling.
 
 Spellings of one word share a key (`build_word_key`). The key folds case and
-punctuation, puts each part in its singular form with `inflect`, and ignores
+punctuation, shortens each part with `inflect` until nothing changes, and ignores
 spaces, so `Aliens`, `alien` and `Alien` are one word, and so are `Super Power`
-and `Superpowers`. A content warning never joins another word only by ignoring
+and `Superpowers`. `inflect` also shortens some words that are already singular, so
+`Virus` and `Viruses` share the key `viru`. The key is never shown. A content warning never joins another word only by ignoring
 spaces, which keeps AniList's adult `Watersports` apart from aniSearch's
 `Water Sports`. A word with no letter or digit, such as `♀`, has no key and is
 left out with a warning.
@@ -186,11 +187,9 @@ proposed, **24 were wrong**. A threshold cannot be tuned into correctness here.
 
 ### Shape changes with the field
 
-`themes` holds `ThemeEntry` objects; the other four hold `DefinedTerm` entries
-(name, key, rank). A word that changes field has to change shape with it — a
-genre promoted to a theme keeps its name and drops its key and rank; a theme
-demoted to a tag loses its description and gains a key and rank. Miss this and
-the model rejects the record.
+All five hold a name, a key and a rank. `themes` holds `ThemeEntry` objects, which
+also have a description, and the other four hold `DefinedTerm` entries. A theme
+demoted to a tag loses its description, or the model rejects the record.
 
 ### What it fixes for free
 

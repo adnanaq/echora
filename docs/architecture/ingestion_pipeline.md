@@ -210,7 +210,7 @@ These change what the load stores, so they come first. Doing them later means fe
 
 - **Before the full seed load:**
   - ~~The AniList fetch asks for each tag's `rank` and spoiler flags (`_MEDIA_FIELDS` in `anilist_fetcher.py`). Otherwise every AniList page is fetched again. (ECHO-216)~~
-  - The word key rule stops cutting words such as `virus`, and themes get a key. Otherwise keys that are already stored change. (ECHO-225)
+  - ~~The word key rule gives words such as `virus` and `viruses` one key, and themes get a key. Otherwise keys that are already stored change. (ECHO-225)~~
 - **Before the characters are loaded:** character fields and sections are rows (ECHO-217). Otherwise every loaded character has to be moved. That is also before launch, since the anime page shows its cast.
 
 ---

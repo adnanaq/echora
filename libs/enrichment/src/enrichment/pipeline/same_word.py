@@ -3,8 +3,12 @@
 Providers write one word several ways: in another case or with other punctuation
 (``Sci-Fi``, ``sci fi``), with or without a space (``Super Power``,
 ``Superpower``), and in the plural (``Robot``, ``Robots``). ``build_word_key`` folds
-all of these into one key: it folds case and punctuation, puts every part in
+all of these into one key: it folds case and punctuation, shortens every part to
 its singular form with ``inflect``, and ignores spaces.
+
+A key identifies a word and is never shown. ``inflect`` also takes the ``s`` off some
+words that are already singular, so ``Virus`` has the key ``viru``. ``Viruses`` has the
+same key, because each part is shortened until ``inflect`` changes nothing more.
 
 Measured on the 2,827 genres, themes, demographics and tags the seven providers
 use, the rule joins every group that is one word and keeps apart the words that
@@ -58,17 +62,27 @@ _PLURAL_PRONOUNS = frozenset(inflect.si_pron["nom"]) | frozenset(inflect.si_pron
 
 
 def _find_singular_form(word_part: str) -> str:
-    """Find the singular form ``inflect`` gives one part of a word, or the part itself.
+    """Find the form of one part of a word that its singular and plural share.
+
+    ``inflect`` shortens ``viruses`` to ``virus``, and ``virus`` itself to ``viru``.
+    Repeating the step until nothing changes gives both the same form. A form already
+    seen ends the search, so no ``inflect`` rule can make it run forever.
 
     Args:
         word_part: One folded part of a word, such as ``robots``.
 
     Returns:
-        The singular form, or ``word_part`` when it is not a plural noun.
+        The shared form, or ``word_part`` when ``inflect`` finds nothing to shorten.
     """
-    if word_part in _PLURAL_PRONOUNS:
-        return word_part
-    return _inflect_engine.singular_noun(word_part) or word_part
+    singular_form = word_part
+    seen_forms = {word_part}
+    while singular_form not in _PLURAL_PRONOUNS:
+        shorter_form = _inflect_engine.singular_noun(singular_form)
+        if not shorter_form or shorter_form in seen_forms:
+            break
+        seen_forms.add(shorter_form)
+        singular_form = shorter_form
+    return singular_form
 
 
 @cache

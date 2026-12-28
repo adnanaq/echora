@@ -295,9 +295,9 @@ To let `crates/backend` build, test, and ship Phase 1 independently while downst
 
 > **Decision (`[Decided]`):** Adopt **Option A** — Global `PostgresService.ListFilterFacets` for dynamic open tables (`genre`, `tag`, `theme` + description, `demographic`, `content_warning`, approved `atmosphere`/`mood`, plus `min_year`/`max_year`), scoped to `anime_visible` with global visible-work counts. Fixed canonical enums (`anime_type`, `anime_status`, `anime_rating`, `anime_season`, `source_material_type`) come directly from GraphQL/TypeScript codegen. Rejected Option B (per-click cross-filtered counts) and Option C (hardcoded frontend lists). Exact caching layers, TTLs, and invalidation mechanics will be finalized in Phases 2–3.
 
-> `genre`, `tag`, `demographic` and `content_warning` hold one row per word: the key every spelling shares, the word's one label and the rank of the spelling it came from. Works link to the key. So a facet groups by key and shows the label, a filter sends keys, and the same word never appears as two facets (`Aliens`/`alien`) (~~ECHO-191~~).
+> `genre`, `tag`, `theme`, `demographic` and `content_warning` hold one row per word: the key every spelling shares, the word's one label and the rank of the spelling it came from. Works link to the key. So a facet groups by key and shows the label, a filter sends keys, and the same word never appears as two facets (`Aliens`/`alien`) (~~ECHO-191~~) (~~ECHO-225~~).
 
-Fixed enums (`anime_type`, `anime_status`, `anime_rating`, `anime_season`, `source_material_type`) are **already compiled into GraphQL enums** via `anime.py` → `anime.proto` → TypeScript codegen—no facet RPC is needed for them. Open data-driven tables (`genre`, `tag`, `theme` + description, `demographic`, `content_warning`, and later approved `atmosphere`/`mood` feel terms + `min_year`/`max_year`) cannot be static enums. All 7 junction tables already have covering indexes (`anime_genre_genre_key_idx`, `anime_tag_tag_key_idx`, `anime_theme_theme_idx`, `anime_demographic_demographic_key_idx`, `anime_content_warning_content_warning_key_idx`, `anime_atmosphere_atmosphere_idx`, `anime_mood_mood_idx`) in migration `0004`.
+Fixed enums (`anime_type`, `anime_status`, `anime_rating`, `anime_season`, `source_material_type`) are **already compiled into GraphQL enums** via `anime.py` → `anime.proto` → TypeScript codegen—no facet RPC is needed for them. Open data-driven tables (`genre`, `tag`, `theme` + description, `demographic`, `content_warning`, and later approved `atmosphere`/`mood` feel terms + `min_year`/`max_year`) cannot be static enums. All 7 junction tables already have covering indexes (`anime_genre_genre_key_idx`, `anime_tag_tag_key_idx`, `anime_theme_theme_key_idx`, `anime_demographic_demographic_key_idx`, `anime_content_warning_content_warning_key_idx`, `anime_atmosphere_atmosphere_idx`, `anime_mood_mood_idx`) in migration `0004`.
 
 | Option | Freshness & Load | System-Wide Trade-Offs & Ripple Effects |
 |---|---|---|
@@ -1078,6 +1078,7 @@ type PartialSource {
 }
 
 type ThemeEntry {
+  key: String!
   name: String!
   description: String
 }
@@ -1463,6 +1464,7 @@ type DefinedTermFacet {
 }
 
 type ThemeFacet {
+  key: String!
   name: String!
   description: String
   count: Int!

@@ -94,24 +94,30 @@ CREATE TABLE anime_content_warning (
 CREATE INDEX anime_content_warning_content_warning_key_idx
   ON anime_content_warning(content_warning_key, anime_id);
 
--- One row per theme, shared by every work that has it, like genre. The description
--- describes the theme, not the work.
+-- One row per theme, shared by every work that has it, like genre: the key every spelling
+-- shares, and the name and rank of the best-ranked spelling. The description describes the
+-- theme, not the work.
 CREATE TABLE theme (
-  name         text PRIMARY KEY,
-  description  text
+  key            text PRIMARY KEY CHECK (key <> ''),
+  name           text NOT NULL CHECK (name <> ''),
+  provider_rank  smallint NOT NULL CHECK (provider_rank > 0),
+  description    text
 );
 
 CREATE TABLE anime_theme (
-  anime_id  uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
-  theme     text NOT NULL REFERENCES theme(name),
-  PRIMARY KEY (anime_id, theme)
+  anime_id   uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+  theme_key  text NOT NULL REFERENCES theme(key),
+  PRIMARY KEY (anime_id, theme_key)
 );
 
-CREATE INDEX anime_theme_theme_idx ON anime_theme(theme, anime_id);
+-- Works by theme
+CREATE INDEX anime_theme_theme_key_idx ON anime_theme(theme_key, anime_id);
 
+-- position orders the images of one type, the best provider's first, counted from 1.
 CREATE TABLE anime_image (
   anime_id    uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
   image_type  text NOT NULL REFERENCES anime_image_type(value),
   source      text NOT NULL,
+  position    smallint NOT NULL CHECK (position > 0),
   PRIMARY KEY (anime_id, image_type, source)
 );

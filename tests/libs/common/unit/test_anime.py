@@ -24,6 +24,7 @@ from common.models.anime import (
     StaffMember,
     Statistics,
     StreamingEntry,
+    ThemeEntry,
 )
 from pydantic import ValidationError
 
@@ -483,6 +484,20 @@ def test_anime_plain_word_becomes_defined_term_holding_only_name() -> None:
     assert anime.genres == [
         DefinedTerm(name="Action"),
         DefinedTerm(name="Sci-Fi", key="scifi", provider_rank=1),
+    ]
+
+
+def test_anime_theme_keeps_key_rank_and_description() -> None:
+    theme = {
+        "name": "Viruses",
+        "key": "viru",
+        "provider_rank": 2,
+        "description": "Outbreaks.",
+    }
+
+    assert _anime(themes=[theme, {"name": "School"}]).themes == [
+        ThemeEntry(**theme),
+        ThemeEntry(name="School"),
     ]
 
 

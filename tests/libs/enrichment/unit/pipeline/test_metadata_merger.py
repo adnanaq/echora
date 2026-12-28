@@ -401,11 +401,14 @@ def test_merge_provider_records_symbol_only_words_left_out_with_warning(
     merged_record = merge_provider_records(
         {
             "anidb": _record(tags=["♀", "Comedy"]),
-            "anilist": _record(genres=["???"], tags=["+"]),
+            "anilist": _record(
+                genres=["???"], tags=["+"], themes=[{"name": "☆"}, {"name": "Travel"}]
+            ),
         }
     )
 
     assert merged_record["genres"] == []
+    assert _names(merged_record["themes"]) == ["Travel"]
     assert merged_record["tags"] == [
         {"name": "Comedy", "key": "comedy", "provider_rank": 3}
     ]
@@ -413,6 +416,7 @@ def test_merge_provider_records_symbol_only_words_left_out_with_warning(
         "anidb tags entry '♀'",
         "anilist genres entry '???'",
         "anilist tags entry '+'",
+        "anilist themes entry '☆'",
     ):
         assert refused_entry in caplog.text
 
@@ -461,7 +465,31 @@ def test_a_theme_keeps_its_description() -> None:
     merged = merge_provider_records(
         {"anilist": _record(themes=[{"name": "Travel", "description": "Moves about."}])}
     )
-    assert merged["themes"] == [{"name": "Travel", "description": "Moves about."}]
+    assert merged["themes"] == [
+        {
+            "name": "Travel",
+            "key": "travel",
+            "provider_rank": 2,
+            "description": "Moves about.",
+        }
+    ]
+
+
+def test_merge_provider_records_theme_spellings_join_under_best_ranked_name() -> None:
+    merged_record = merge_provider_records(
+        {
+            "anilist": _record(themes=[{"name": "Viruses"}]),
+            "kitsu": _record(themes=[{"name": "virus", "description": "Outbreaks."}]),
+        }
+    )
+    assert merged_record["themes"] == [
+        {
+            "name": "Viruses",
+            "key": "viru",
+            "provider_rank": 2,
+            "description": "Outbreaks.",
+        }
+    ]
 
 
 def test_a_word_promoted_out_of_themes_drops_the_description() -> None:

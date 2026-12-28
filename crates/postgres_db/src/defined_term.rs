@@ -1,11 +1,12 @@
-//! Genres, tags, demographics, content warnings and traits, each stored once per word.
+//! Genres, tags, themes, demographics, content warnings and traits, each stored once per word.
 //!
 //! The Enrichment Service gives every spelling of a word one key and ranks the spelling it
 //! kept, so the database never decides which spellings are one word. Each word is one row
-//! of its table (`genre`, `tag`, `demographic`, `content_warning` or `trait`): the key, the
-//! word's label and the rank the label came from. A save adds a word the first time it
+//! of its table (`genre`, `tag`, `theme`, `demographic`, `content_warning` or `trait`): the
+//! key, the word's label and the rank the label came from. A save adds a word the first time it
 //! appears and replaces its label only with a better-ranked spelling, so every entity shows
-//! one spelling of each word. Entities link to the key.
+//! one spelling of each word. Entities link to the key. A theme also has a description, so
+//! `anime_details` writes its table.
 
 use std::collections::BTreeMap;
 
@@ -13,7 +14,7 @@ use sqlx::{Postgres, Transaction};
 
 use crate::error::Error;
 
-/// A genre, tag, demographic, content warning or trait, as saved or as read.
+/// A genre, tag, theme, demographic, content warning or trait, as saved or as read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DefinedTermInput {
     /// Key every spelling of the word shares, such as `superpower`.
@@ -29,16 +30,16 @@ pub struct DefinedTermInput {
 /// Writing a table's rows in key order makes two saves lock shared rows in the same order,
 /// so they cannot deadlock.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct DefinedTermColumns {
+pub(crate) struct DefinedTermColumns<'defined_terms> {
     /// Keys in ascending order.
-    pub(crate) keys: Vec<String>,
+    pub(crate) keys: Vec<&'defined_terms str>,
     /// The best-ranked spelling of each key.
-    pub(crate) names: Vec<String>,
+    pub(crate) names: Vec<&'defined_terms str>,
     /// The rank of each spelling.
     pub(crate) provider_ranks: Vec<i16>,
 }
 
-impl DefinedTermColumns {
+impl DefinedTermColumns<'_> {
     /// Reports whether the list holds no defined term.
     pub(crate) fn is_empty(&self) -> bool {
         self.keys.is_empty()
@@ -50,7 +51,9 @@ impl DefinedTermColumns {
 /// The merge sends one entry per key, but an entity's list may still repeat a key, so a
 /// repeat keeps the lower rank, then the lower spelling, the same choice the shared row
 /// makes.
-pub(crate) fn build_defined_term_columns(defined_terms: &[DefinedTermInput]) -> DefinedTermColumns {
+pub(crate) fn build_defined_term_columns<'defined_terms>(
+    defined_terms: impl IntoIterator<Item = &'defined_terms DefinedTermInput>,
+) -> DefinedTermColumns<'defined_terms> {
     let mut best_by_key: BTreeMap<&str, &DefinedTermInput> = BTreeMap::new();
     for defined_term in defined_terms {
         best_by_key
@@ -70,8 +73,8 @@ pub(crate) fn build_defined_term_columns(defined_terms: &[DefinedTermInput]) -> 
         provider_ranks: Vec::with_capacity(best_by_key.len()),
     };
     for (term_key, defined_term) in best_by_key {
-        term_columns.keys.push(term_key.to_owned());
-        term_columns.names.push(defined_term.name.clone());
+        term_columns.keys.push(term_key);
+        term_columns.names.push(&defined_term.name);
         term_columns.provider_ranks.push(defined_term.provider_rank);
     }
     term_columns
@@ -82,8 +85,8 @@ pub(crate) fn build_defined_term_columns(defined_terms: &[DefinedTermInput]) -> 
 /// # Errors
 ///
 /// Returns an invalid-argument error naming `field_name` and the refused defined term.
-pub(crate) fn validate_defined_terms(
-    defined_terms: &[DefinedTermInput],
+pub(crate) fn validate_defined_terms<'defined_terms>(
+    defined_terms: impl IntoIterator<Item = &'defined_terms DefinedTermInput>,
     field_name: &str,
 ) -> Result<(), Error> {
     for defined_term in defined_terms {
@@ -150,8 +153,8 @@ macro_rules! execute_defined_term_upsert {
                 + " AS stored SET name = proposed.name, provider_rank = proposed.provider_rank
              FROM proposed JOIN outranked ON outranked.key = proposed.key
              WHERE stored.key = proposed.key AND proposed.provider_rank < stored.provider_rank",
-            &$term_columns.keys,
-            &$term_columns.names,
+            &$term_columns.keys as &[&str],
+            &$term_columns.names as &[&str],
             &$term_columns.provider_ranks,
         )
         .execute(&mut **$tx)
@@ -172,7 +175,7 @@ macro_rules! execute_defined_term_upsert {
 pub(crate) async fn upsert_defined_terms(
     tx: &mut Transaction<'_, Postgres>,
     term_table: DefinedTermTable,
-    term_columns: &DefinedTermColumns,
+    term_columns: &DefinedTermColumns<'_>,
 ) -> Result<(), Error> {
     if term_columns.is_empty() {
         return Ok(());
@@ -211,18 +214,19 @@ mod tests {
 
     #[test]
     fn build_defined_term_columns_repeated_key_keeps_best_rank_sorted_by_key() {
-        let term_columns = build_defined_term_columns(&[
+        let defined_terms = [
             build_test_defined_term("superpower", "superpower", 103),
             build_test_defined_term("alien", "Aliens", 2),
             build_test_defined_term("superpower", "Super Power", 1),
             build_test_defined_term("alien", "Alien", 2),
-        ]);
+        ];
+        let term_columns = build_defined_term_columns(&defined_terms);
 
         assert_eq!(
             term_columns,
             DefinedTermColumns {
-                keys: vec!["alien".to_owned(), "superpower".to_owned()],
-                names: vec!["Alien".to_owned(), "Super Power".to_owned()],
+                keys: vec!["alien", "superpower"],
+                names: vec!["Alien", "Super Power"],
                 provider_ranks: vec![2, 1],
             }
         );

@@ -245,9 +245,13 @@ message StreamingEntry {
   repeated string subtitle_languages = 7;
 }
 
+// A theme, which has a key and a rank like a DefinedTerm, and a description of what it
+// means.
 message ThemeEntry {
   string name = 1;
   optional string description = 2;
+  optional string key = 3;
+  optional int32 provider_rank = 4;
 }
 
 // A genre, tag, demographic, content warning or trait. A provider's record holds only the

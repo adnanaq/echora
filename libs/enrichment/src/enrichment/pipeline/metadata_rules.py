@@ -254,9 +254,8 @@ def merge_categories(ranked: Ranked) -> dict[str, list[Any]]:
       ``Water Sports``, so a word matching a content warning only once spaces are
       ignored stays apart.
 
-    Themes carry a description and are stored by name, so they are
-    ``{"name", "description"}``; the other fields are ``{"name", "key",
-    "provider_rank"}``.
+    Every entry is ``{"name", "key", "provider_rank"}``. A theme also has a
+    ``description`` when a provider gave one.
 
     Args:
         ranked: Provider records in priority order.
@@ -276,21 +275,14 @@ def merge_categories(ranked: Ranked) -> dict[str, list[Any]]:
             spelling_ranks_by_field[category_field].items(),
             key=lambda spelling_and_rank: (spelling_and_rank[1], spelling_and_rank[0]),
         )
-        if category_field == "themes":
-            theme_description = theme_descriptions.get(word_group)
-            merged_categories[category_field].append(
-                {"name": kept_spelling, "description": theme_description}
-                if theme_description
-                else {"name": kept_spelling}
-            )
-        else:
-            merged_categories[category_field].append(
-                {
-                    "name": kept_spelling,
-                    "key": word_group[0],
-                    "provider_rank": kept_rank,
-                }
-            )
+        merged_word: dict[str, Any] = {
+            "name": kept_spelling,
+            "key": word_group[0],
+            "provider_rank": kept_rank,
+        }
+        if category_field == "themes" and word_group in theme_descriptions:
+            merged_word["description"] = theme_descriptions[word_group]
+        merged_categories[category_field].append(merged_word)
     return merged_categories
 
 

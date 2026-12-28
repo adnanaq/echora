@@ -179,6 +179,7 @@ erDiagram
   theme {
     text key PK
     text name
+    smallint provider_rank
     text description
   }
   anime_title {
@@ -214,6 +215,7 @@ erDiagram
     uuid anime_id PK
     text image_type PK
     text source PK
+    smallint position
   }
   atmosphere {
     text name PK
@@ -813,13 +815,13 @@ What each form means here:
 | **No JSONB** | Every field of the canonical models has a column or a table, so every value is typed, constrained and queryable. |
 | **No denormalized copies of other entities** | A related work's title, type and year are read from its own row through the link. An unresolved link shows only the link until the target is stored. |
 | ~~**Lookup tables instead of CHECK constraints**~~ | ~~Enum-like columns use single-column lookup tables seeded from the enums in `anime.py`, so valid values are visible in SQL and new ones need no DDL change. (ECHO-93)~~ |
-| **One label per word** | Genres, tags, demographics, content warnings and character traits are rows in `genre`, `tag`, `demographic`, `content_warning` and `trait`, one per word: the key every spelling shares, the word's label and the rank of the spelling it came from. The Enrichment Service decides which spellings are one word (the key) and ranks each spelling (the most trusted provider first, a lowercase spelling after every capitalized one). A save adds a word the first time it appears and relabels it only with a lower-ranked spelling, so every entity shows one spelling and nothing recounts labels later. Entities link to the key (~~ECHO-191~~). A relabel does not yet reach the Qdrant points of the other works that use the word, so their payload label and embedding keep the old spelling until each work is next saved (ECHO-194). Themes get a key and a rank by the same rule (ECHO-225). |
-| **Provider words stay in separate tables** | `genre`, `tag`, `theme`, `demographic`, `content_warning` and `trait` are not joined into one table. Every word has a key, themes included (ECHO-225), so the tables can still be joined later without breaking edits or filters. |
+| **One label per word** | Genres, tags, demographics, content warnings and character traits are rows in `genre`, `tag`, `demographic`, `content_warning` and `trait`, one per word: the key every spelling shares, the word's label and the rank of the spelling it came from. The Enrichment Service decides which spellings are one word (the key) and ranks each spelling (the most trusted provider first, a lowercase spelling after every capitalized one). A save adds a word the first time it appears and relabels it only with a lower-ranked spelling, so every entity shows one spelling and nothing recounts labels later. Entities link to the key (~~ECHO-191~~). A relabel does not yet reach the Qdrant points of the other works that use the word, so their payload label and embedding keep the old spelling until each work is next saved (ECHO-194). Themes get a key and a rank by the same rule (~~ECHO-225~~). |
+| **Provider words stay in separate tables** | `genre`, `tag`, `theme`, `demographic`, `content_warning` and `trait` are not joined into one table. Every word has a key, themes included (~~ECHO-225~~), so the tables can still be joined later without breaking edits or filters. |
 | **Works keep strict columns, characters get rows** | A character field that varies by series is a row, unless our code depends on it. Everything else gets a real column or table. See [[#Characters get rows, works stay strict]]. (ECHO-217) |
 | **`episode_count` is the provider's total** | It is the number of episodes providers report for the work, which can be ahead of the episodes stored. It is not a count of `episode` rows. |
 | **`score_weighted`, `score_mean`, `score_median` are columns** | `ScoreCalculations` has exactly three values, each depending only on the work, so the work's row holds them as three typed columns. A table of three name and value rows would lose the typed columns and their checks, and gains nothing, since the number of values never varies. |
 | **Language and country codes are column types** | The model standardizes each code before it is saved, so each column only checks the code's shape through the `language_code` or `country_code` domain, and no table holds the codes. A save pays no extra upsert or lock for them. Reads need no join, since the code is the value shown; a display name in any language comes from the code when read (~~ECHO-191~~). |
-| **Shared tables keyed by URL or name** | `external_source`, `trailer` and `theme` hold what depends on the URL or name alone, written in sorted key order like `genre`, so concurrent saves cannot deadlock. Rows no work uses any more are removed by the cleanup job. (ECHO-133) (ECHO-116) `theme` moves to a key, like `genre`. (ECHO-225) |
+| **Shared tables keyed by URL or word** | `external_source`, `trailer` and `theme` hold what depends on the URL or word alone, written in sorted key order like `genre`, so concurrent saves cannot deadlock. Rows no work uses any more are removed by the cleanup job. (ECHO-133) (ECHO-116) `theme` is keyed by the word's key, like `genre`. (~~ECHO-225~~) |
 | ~~**`graph_edge` is the one stored projection**~~ | ~~It exists for the recursive graph reads. Everything else that could be derived, such as a relation's target work, is found by a join when read. (ECHO-133)~~ |
 | ~~**Hiatus history**~~ | ~~Each change of the hiatus snapshot adds a row to `anime_hiatus`, so the frontend can show a work's pauses. The current hiatus is the latest row. (ECHO-101)~~ The current hiatus is the one row whose `ended_at` is empty. A save ends it when the provider removes or changes it, and past ones can be read. (ECHO-224) |
 | ~~**Source material and companies deduplicate through cross-references**~~ | ~~A source URL already in `source_material_xref` or `company_xref` reuses its row. Names are never used to merge two rows, since similar names belong to different companies and works. (ECHO-102)~~ |
@@ -872,8 +874,8 @@ The test is simple. **Do it now if waiting means changing existing tables, store
 | Now | Before what | Why it cannot wait | Issue |
 | --- | --- | --- | --- |
 | ~~AniList's tag rank and spoiler flags~~ | ~~The full seed load~~ | ~~Every AniList page would have to be fetched again~~ | ~~ECHO-216~~ |
-| The word key rule, for words such as `virus` | The full seed load | It changes keys that would already be stored | ECHO-225 |
-| A key for themes | The full seed load, and so before search (ECHO-114) and public filters | Edits, search and filters all find a word by its key | ECHO-225 |
+| ~~The word key rule, for words such as `virus`~~ | ~~The full seed load~~ | ~~It changes keys that would already be stored~~ | ~~ECHO-225~~ |
+| ~~A key for themes~~ | ~~The full seed load, and so before search (ECHO-114) and public filters~~ | ~~Edits, search and filters all find a word by its key~~ | ~~ECHO-225~~ |
 | Character fields and sections as rows | The character load (ECHO-135), and so before launch, since the anime page shows its cast | Every loaded character would have to be moved | ECHO-217 |
 | Correction and suggestion tables: text values, history, and who made the change | The first real correction | Corrections cannot be rebuilt from provider pages | ECHO-132, tables only |
 
@@ -906,8 +908,8 @@ Nothing writes corrections yet. C1 to C3 would lose edits once ECHO-132 ships, s
 | C7 | Low | A provider with a better rank replaces a word's label, even one a person chose | `crates/postgres_db/src/defined_term.rs` | Later, with renaming words |
 | C8 | Low | Correction values are stored as Protobuf bytes, which SQL cannot read and provider pages cannot rebuild. Single values sit in standard wrappers, so our own field numbers matter only for whole messages | `value` in the correction tables | ECHO-132, stored as text |
 | C9 | Medium | A hiatus the provider removes stays the current one. It is still shown, and episode tracking can give up on a new episode. Past hiatuses are stored but cannot be read. Of 19,540 cached AnimeSchedule works, 265 have a hiatus and 7 have no end date | `record_hiatus_if_changed` in `crates/postgres_db/src/anime_schedule_and_stats.rs` | ECHO-224 |
-| C10 | Low | Themes have no key, only a name, so two works whose providers spell a theme differently, such as `Bakumatsu - Meiji Period` and `Bakumatsu Meiji Period`, store it twice | `theme` table | ECHO-225 |
-| C11 | Low | The word key rule cuts words that only look plural. `virus` becomes `viru`, while `viruses` becomes `virus`. Nothing in the dev cache is split by this | `_find_singular_form` in `same_word.py` | ECHO-225 |
+| ~~C10~~ | ~~Low~~ | ~~Themes have no key, only a name, so two works whose providers spell a theme differently, such as `Bakumatsu - Meiji Period` and `Bakumatsu Meiji Period`, store it twice~~ | ~~`theme` table~~ | ~~ECHO-225~~ |
+| ~~C11~~ | ~~Low~~ | ~~The word key rule cuts words that only look plural. `virus` becomes `viru`, while `viruses` becomes `virus`. Nothing in the dev cache is split by this~~ | ~~`_find_singular_form` in `same_word.py`~~ | ~~ECHO-225~~ |
 
 #### How corrections work
 
@@ -1303,7 +1305,7 @@ CREATE INDEX anime_content_warning_content_warning_key_idx ON anime_content_warn
 
 -- One row per theme, shared by every work that has it, like genre. Every spelling shares the key,
 -- and the name is replaced only by a spelling with a lower rank. A description is kept when a
--- later save has none. (ECHO-225)
+-- later save has none. (~~ECHO-225~~)
 CREATE TABLE theme (
   key            text PRIMARY KEY CHECK (key <> ''),
   name           text NOT NULL CHECK (name <> ''),              -- ThemeEntry.name
@@ -1311,13 +1313,13 @@ CREATE TABLE theme (
   description    text                          -- ThemeEntry.description; describes the theme, not the work
 );
 
-CREATE TABLE anime_theme (  -- (ECHO-100) (ECHO-133) (ECHO-225)
+CREATE TABLE anime_theme (  -- (ECHO-100) (ECHO-133) (~~ECHO-225~~)
   anime_id   uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
   theme_key  text NOT NULL REFERENCES theme(key),
   CONSTRAINT anime_theme_pkey PRIMARY KEY (anime_id, theme_key)
 );
 
-CREATE INDEX anime_theme_theme_key_idx ON anime_theme(theme_key, anime_id);  -- (ECHO-225)
+CREATE INDEX anime_theme_theme_key_idx ON anime_theme(theme_key, anime_id);  -- (~~ECHO-225~~)
 
 -- Which list of a work a song belongs to: Anime.opening_themes or Anime.ending_themes (~~ECHO-190~~)
 CREATE TABLE theme_song_kind (value text PRIMARY KEY);
@@ -1397,10 +1399,12 @@ CREATE TABLE anime_streaming_source_subtitle_language (
     REFERENCES anime_streaming_source(id) ON DELETE CASCADE
 );
 
+-- position orders the images of one type, the best provider's first, counted from 1. (~~ECHO-225~~)
 CREATE TABLE anime_image (  -- (ECHO-100)
   anime_id    uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
   image_type  text NOT NULL REFERENCES anime_image_type(value),
   source      text NOT NULL,
+  position    smallint NOT NULL CHECK (position > 0),
   PRIMARY KEY (anime_id, image_type, source)
 );
 
@@ -2352,7 +2356,7 @@ CREATE INDEX outbox_unpublished_idx ON outbox(id) WHERE published_at IS NULL AND
 - **The rejection reason** is the item's `decision_message`. The next run of the field reads the latest rejected item's reason through `anime_field_ai_draft`. (ECHO-162)
 - The protobuf messages of proposals and decisions per approval kind are defined with the multi-user review page. (P-ECHO-15)
 - A correction can be made without review: `approval_request_id` stays empty and `approved_by_kind` and `approved_by_id` say who made it. (P-ECHO-15) (ECHO-132)
-- The tables for corrections, suggested edits, dead-page reviews, character fields, sections and arcs ran on a throwaway PostgreSQL 19 on top of the current migrations and refused bad rows. No service code was written against them. The new `theme` table was not run. (ECHO-132, ECHO-200, ECHO-217, ECHO-219, ECHO-221, ECHO-223, ECHO-225)
+- The tables for corrections, suggested edits, dead-page reviews, character fields, sections and arcs ran on a throwaway PostgreSQL 19 on top of the current migrations and refused bad rows. No service code was written against them. (ECHO-132, ECHO-200, ECHO-217, ECHO-219, ECHO-221, ECHO-223)
 - `LoadAnime` returns the work's relation corrections with its other corrections. `MergeAnime` drops the ignored claims before it picks each link's type, then applies `set_type`, so a refresh never brings a corrected link back. (P-ECHO-22)
 - The daily cleanup job reports a relation correction whose pages no longer give that link, and sends one back to review when the provider's claim changed type since `seen_relation_type`. (P-ECHO-22)
 - `ExportCorrections` writes every correction, crossover mark and confirmed link to a file in the repository, and `ImportCorrections` loads that file into a rebuilt database. The decisions are then kept in git history as well as in backups. (P-ECHO-15)
@@ -2975,7 +2979,7 @@ Graph reads are `PostgresService` methods. Their messages are defined when the k
 | `path` | `FindPath` | How two nodes connect, shortest first |
 | `compare` | `CompareEntities` | What two nodes of the same type share and where they differ |
 
-Each read takes a start node with its type, the edge types to follow (the walk defaults when none are given), and **node filters** applied to the works it returns: work type, year range, status, and genre or tag keys or theme names, matched through `anime_genre`, `anime_tag` and `anime_theme`. A filter narrows the results; it does not block the walk from passing through a work.
+Each read takes a start node with its type, the edge types to follow (the walk defaults when none are given), and **node filters** applied to the works it returns: work type, year range, status, and genre, tag or theme keys, matched through `anime_genre`, `anime_tag` and `anime_theme`. A filter narrows the results; it does not block the walk from passing through a work.
 
 All reads share these rules:
 
@@ -3117,12 +3121,12 @@ Every field of the canonical models in `libs/common/src/common/models/anime.py` 
 - `titles` → `anime_title`, keyed by a `language_code`. `synonyms` → `anime_synonym`.
 - `country_of_origin` → `anime.country_of_origin`, a `country_code`.
 - `genres`, `tags`, `demographics`, `content_warnings` → `anime_genre`, `anime_tag`, `anime_demographic`, `anime_content_warning`, each holding the key, with the word's label and rank in `genre`, `tag`, `demographic` and `content_warning`.
-- `themes` → `anime_theme`, holding the key, with each theme's label, rank and description in `theme`. (ECHO-225)
+- `themes` → `anime_theme`, holding the key, with each theme's label, rank and description in `theme`. (~~ECHO-225~~)
 - `opening_themes` and `ending_themes` → `anime_theme_song`, with `song_kind` `opening` or `ending`, and each song's ranges in `episodes`. (~~ECHO-190~~)
 - `trailers` → `anime_trailer`, with each video's title and thumbnail in `trailer`.
 - `external_sources` → `anime_external_source`, with each URL's platform and language in `external_source`.
 - `streaming_sources` → `anime_streaming_source` and `anime_streaming_source_subtitle_language`, with each URL's platform in `external_source`.
-- `images` → `anime_image` (types `cover`, `poster`, `banner`).
+- `images` → `anime_image` (types `cover`, `poster`, `banner`), with each image's place in its list in `position`. (~~ECHO-225~~)
 - `statistics` → `anime_statistics`, one row per provider, and `anime_statistics_contextual_rank`, one row per ranking that provider gives. (~~ECHO-189~~)
 - `companies` → `company`, `company_xref`, `anime_company`, one row per role.
 - `broadcast` → `anime_broadcast`. `hiatus` → `anime_hiatus`, a row per change, the current one having no `ended_at` (ECHO-224).
@@ -3159,11 +3163,11 @@ Every field of the canonical models in `libs/common/src/common/models/anime.py` 
 - ~~**`Broadcast`**: typed fields. `day` becomes an ISO weekday, `time` merges into `jp_time` as a time, `timezone` becomes an IANA zone, and `sub_time` and `dub_time` become times. (ECHO-88)~~
 - ~~**`AnimeHiatus`**: `hiatus_from` and `hiatus_until` become dates. (ECHO-88)~~
 - ~~**Language and country codes**: every language field (`Anime.titles` and `Episode.titles` keys, `ExternalLink.language`, `StreamingEntry.subtitle_languages`, `VoiceActor.language`) holds a BCP 47 code, and `country_of_origin` an ISO 3166-1 alpha-2 code. The shared types `LanguageCode` and `CountryCode` in `libs/common` check and standardize the value with `langcodes`: a provider's `"Japanese"`, `ja_jp` or `jpn` becomes `ja`, and a word no code matches becomes `und` with a warning, as unmapped enum words fall back to `UNKNOWN`. (ECHO-133)~~
-- **Genres, tags, demographics, content warnings and traits**: each is a `DefinedTerm` (`name`, `key`, `provider_rank`). A provider's record holds only the name; the merge adds the key every spelling of the word shares (`build_word_key`: case and punctuation folded, each part singular with `inflect`, spaces ignored, plus a short hand-checked list for abbreviations and romanizations) and the rank of the spelling it kept. A content warning never joins another word only by ignoring spaces (`Watersports` and `Water Sports`). Reads give the word's one label as the name. Qdrant indexes `genres[].key` and the others, and embeds the names (~~ECHO-191~~).
+- **Genres, tags, demographics, content warnings and traits**: each is a `DefinedTerm` (`name`, `key`, `provider_rank`). A provider's record holds only the name; the merge adds the key every spelling of the word shares (`build_word_key`: case and punctuation folded, each part shortened with `inflect`, spaces ignored, plus a short hand-checked list for abbreviations and romanizations) and the rank of the spelling it kept. A content warning never joins another word only by ignoring spaces (`Watersports` and `Water Sports`). Reads give the word's one label as the name. Qdrant indexes `genres[].key` and the others, and embeds the names (~~ECHO-191~~).
   - **One rule, in one place.** `build_word_key` in the Enrichment Service joins spellings such as `Robot`, `Robots` and `robot`. Of the 2,789 different words in the dev cache, from all seven providers, 74 groups are joined only by its plural rule.
-  - **Words that only look plural stay as they are** (C11). These are words that end in `us`, `is` or `ss`, plus `chaos` and `lens`. In the cache this keeps every group and changes 46 keys. A few words such as `kamis` and `taxis` then have to be listed by hand. (ECHO-225)
-  - **A test pins the keys of known words**, so that a new version of the plural library cannot change them unnoticed. (ECHO-225)
-  - **Themes get a key and a rank** (C10), like the other kinds of word. (ECHO-225)
+  - ~~**Each part is shortened until `inflect` changes nothing more** (C11), so `Virus` and `Viruses` share the key `viru`, and `Taxi` and `Taxis` the key `taxi`. The key identifies the word and is never shown, so it does not have to be a correct word. No plural is listed by hand. (ECHO-225)~~
+  - ~~**A test pins the keys of known words**, so that a new version of the plural library cannot change them unnoticed. (ECHO-225)~~
+  - ~~**Themes get a key and a rank** (C10), like the other kinds of word, and also hold a description. (ECHO-225)~~
   - **Other names for a word come later**, such as `shonen` for `shounen`. They help people find a word and never decide its key.
 - **Character fields**: `Character` holds a list of `CharacterFact` (`field`, a `DefinedTerm`, and `values`). Each `CharacterFactValue` has `value`, `number_from`, `number_to`, `note` and `is_spoiler`. `Section` has `heading`, `body` and `is_spoiler`. (ECHO-217)
 - **Codes in canonical form**: `LanguageCode` gives a canonical tag, so an extended form such as `zh-nan` becomes `nan` (RFC 5646 section 4.5), and `CountryCode` keeps only the 249 assigned ISO 3166-1 codes, which are the regions the IANA subtag registry assigns that CLDR gives an ISO numeric code and does not mark as a group of countries. So `ZZ`, `EU`, `UN` and `AC` are refused, and `UK` becomes `GB`. A provider that labels languages with country flags converts them in its own model through `standardize_flag_language`, which takes a country's main language from CLDR: aniSearch's `tw` becomes `zh-Hant` and Anime-Planet's `br` becomes `pt`. A Latin-letter title for a country (Kitsu's `en_cn`) becomes the romanized language, `zh-Latn`, as AniDB's `x-zht` does (~~ECHO-191~~).

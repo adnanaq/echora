@@ -335,6 +335,23 @@ def _populate_related_source_material(
             target_list.items.append(item)
 
 
+def _fill_defined_term(
+    defined_term: anime_pb2.DefinedTerm | anime_pb2.ThemeEntry,
+    merged_defined_term: dict[str, Any],
+) -> None:
+    """Fill the name, key and rank of one word, leaving a key or rank the merge did not set unset.
+
+    Args:
+        defined_term: Target message mutated in place.
+        merged_defined_term: ``{"name", "key", "provider_rank"}`` entry from the merge.
+    """
+    defined_term.name = str(merged_defined_term["name"])
+    if merged_defined_term.get("key"):
+        defined_term.key = str(merged_defined_term["key"])
+    if merged_defined_term.get("provider_rank") is not None:
+        defined_term.provider_rank = int(merged_defined_term["provider_rank"])
+
+
 def build_defined_term_entries(
     merged_terms: Sequence[Any],
 ) -> list[anime_pb2.DefinedTerm]:
@@ -350,13 +367,34 @@ def build_defined_term_entries(
     for merged_term in merged_terms:
         if not merged_term.get("name"):
             continue
-        defined_term = anime_pb2.DefinedTerm(name=str(merged_term["name"]))
-        if merged_term.get("key"):
-            defined_term.key = str(merged_term["key"])
-        if merged_term.get("provider_rank") is not None:
-            defined_term.provider_rank = int(merged_term["provider_rank"])
+        defined_term = anime_pb2.DefinedTerm()
+        _fill_defined_term(defined_term, merged_term)
         defined_terms.append(defined_term)
     return defined_terms
+
+
+def _build_theme_entries(
+    merged_themes: Sequence[Any],
+) -> list[anime_pb2.ThemeEntry]:
+    """Build the theme entries, each a defined term with its description when it has one.
+
+    Args:
+        merged_themes: ``{"name", "key", "provider_rank", "description"}`` entries from
+            the merge.
+
+    Returns:
+        One ``ThemeEntry`` per theme that has a name.
+    """
+    theme_entries: list[anime_pb2.ThemeEntry] = []
+    for merged_theme in merged_themes:
+        if not merged_theme.get("name"):
+            continue
+        theme_entry = anime_pb2.ThemeEntry()
+        _fill_defined_term(theme_entry, merged_theme)
+        if merged_theme.get("description"):
+            theme_entry.description = str(merged_theme["description"])
+        theme_entries.append(theme_entry)
+    return theme_entries
 
 
 def _populate_media_and_links(msg: anime_pb2.Anime, record: dict[str, Any]) -> None:
@@ -368,11 +406,7 @@ def _populate_media_and_links(msg: anime_pb2.Anime, record: dict[str, Any]) -> N
     """
     msg.opening_themes.extend(_build_theme_songs(record.get("opening_themes") or []))
     msg.ending_themes.extend(_build_theme_songs(record.get("ending_themes") or []))
-    for theme in record.get("themes") or []:
-        entry = anime_pb2.ThemeEntry(name=str(theme.get("name") or ""))
-        if theme.get("description"):
-            entry.description = str(theme["description"])
-        msg.themes.append(entry)
+    msg.themes.extend(_build_theme_entries(record.get("themes") or []))
     for trailer in record.get("trailers") or []:
         entry = anime_pb2.TrailerEntry()
         for field in ("source", "title", "thumbnail_source"):
@@ -617,7 +651,7 @@ def _theme_sort_key(theme: anime_pb2.ThemeSong) -> tuple[Any, ...]:
 
 
 def _sort_defined_term_lists(anime: anime_pb2.Anime) -> None:
-    """Sort the genres, tags, demographics and content warnings by key, then name.
+    """Sort the genres, tags, demographics, content warnings and themes by key, then name.
 
     Args:
         anime: Target ``anime_pb2.Anime`` message mutated in place.
@@ -627,6 +661,7 @@ def _sort_defined_term_lists(anime: anime_pb2.Anime) -> None:
         anime.demographics,
         anime.genres,
         anime.tags,
+        anime.themes,
     ):
         defined_terms.sort(
             key=lambda defined_term: (defined_term.key, defined_term.name)
@@ -634,7 +669,9 @@ def _sort_defined_term_lists(anime: anime_pb2.Anime) -> None:
 
 
 def sort_anime_proto_lists(anime: anime_pb2.Anime) -> None:
-    """Sort every repeated field on ``Anime`` for deterministic change hashing.
+    """Sort the repeated fields on ``Anime`` for deterministic change hashing.
+
+    The images keep the order the merge gives them, the best provider's first.
 
     Args:
         anime: Target ``anime_pb2.Anime`` message mutated in place.
@@ -650,13 +687,9 @@ def sort_anime_proto_lists(anime: anime_pb2.Anime) -> None:
         del getattr(anime, scalar_list)[:]
         getattr(anime, scalar_list).extend(items)
     _sort_defined_term_lists(anime)
-    anime.images.covers[:] = sorted(anime.images.covers)
-    anime.images.posters[:] = sorted(anime.images.posters)
-    anime.images.banners[:] = sorted(anime.images.banners)
     _sort_anime_nested_lists(anime)
     anime.opening_themes.sort(key=_theme_sort_key)
     anime.ending_themes.sort(key=_theme_sort_key)
-    anime.themes.sort(key=lambda theme: (theme.name, theme.description))
     anime.trailers.sort(
         key=lambda trailer: (trailer.source, trailer.title, trailer.thumbnail_source)
     )

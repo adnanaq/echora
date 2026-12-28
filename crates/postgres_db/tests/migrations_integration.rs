@@ -927,7 +927,7 @@ async fn save_anime_replaces_names_classification_themes_and_images(
             demographics: vec![build_defined_term("seinen", "Seinen", 1)],
             content_warnings: vec![build_defined_term("violence", "Violence", 2)],
             themes: vec![AnimeThemeInput {
-                name: "Psychological".to_owned(),
+                defined_term: build_defined_term("psychological", "Psychological", 1),
                 description: Some("Cat and mouse".to_owned()),
             }],
             images: vec![
@@ -997,7 +997,7 @@ async fn save_anime_replaces_names_classification_themes_and_images(
             demographics: Vec::new(),
             content_warnings: Vec::new(),
             themes: vec![AnimeThemeInput {
-                name: "Medical".to_owned(),
+                defined_term: build_defined_term("medical", "Medical", 1),
                 description: None,
             }],
             images: vec![AnimeImageInput {
@@ -1062,13 +1062,13 @@ async fn save_anime_replaces_names_classification_themes_and_images(
     .unwrap_or_default();
     assert_eq!(warnings_count, 0);
 
-    let theme_names: Vec<String> = sqlx::query_scalar!(
-        "SELECT theme FROM anime_theme WHERE anime_id = $1 ORDER BY theme",
+    let theme_keys: Vec<String> = sqlx::query_scalar!(
+        "SELECT theme_key FROM anime_theme WHERE anime_id = $1 ORDER BY theme_key",
         anime_id
     )
     .fetch_all(&pool)
     .await?;
-    assert_eq!(theme_names, vec!["Medical"]);
+    assert_eq!(theme_keys, vec!["medical"]);
 
     let image_types: Vec<String> = sqlx::query_scalar!(
         "SELECT image_type FROM anime_image WHERE anime_id = $1 ORDER BY image_type",

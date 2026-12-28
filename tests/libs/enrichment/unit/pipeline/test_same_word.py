@@ -1,4 +1,8 @@
+from unittest.mock import create_autospec
+
+import inflect
 import pytest
+from enrichment.pipeline import same_word
 from enrichment.pipeline.relationship_merger import PROVIDER_PRIORITY
 from enrichment.pipeline.same_word import (
     build_spaced_word_key,
@@ -27,6 +31,19 @@ from enrichment.pipeline.same_word import (
         ("Anthropomorphic", "Anthropomorphism"),
         ("Bakumatsu   Meiji Period", "Bakumatsu - Meiji Period"),
         ("Iyashikei", "iyashi-kei"),
+        ("Virus", "Viruses", "virus"),
+        ("Octopus", "Octopuses"),
+        ("Kami", "Kamis"),
+        ("Taxi", "Taxis"),
+        ("Ski", "Skis"),
+        ("Water Ski", "Water Skis"),
+        ("Menu", "Menus"),
+        ("Otaku", "Otakus"),
+        ("Samurai", "Samurais"),
+        ("Alibi", "Alibis"),
+        ("Class", "Classes"),
+        ("Crisis", "Crises"),
+        ("Lens", "Lenses"),
     ],
 )
 def test_build_word_key_spellings_of_one_word_share_key(
@@ -55,6 +72,59 @@ def test_build_word_key_words_only_looking_alike_stay_apart(
     first_word: str, second_word: str
 ) -> None:
     assert build_word_key(first_word) != build_word_key(second_word)
+
+
+@pytest.mark.parametrize(
+    ("spelling", "word_key"),
+    [
+        ("Robots", "robot"),
+        ("Virus", "viru"),
+        ("Viruses", "viru"),
+        ("Octopus", "octopu"),
+        ("Octopuses", "octopu"),
+        ("Space Opera", "spaceopu"),
+        ("Crisis", "crisi"),
+        ("Crises", "crisi"),
+        ("Class", "class"),
+        ("Classes", "class"),
+        ("Lens", "len"),
+        ("Lenses", "len"),
+        ("Kami", "kami"),
+        ("Kamis", "kami"),
+        ("Taxi", "taxi"),
+        ("Taxis", "taxi"),
+        ("Ski", "ski"),
+        ("Skis", "ski"),
+        ("Menu", "menu"),
+        ("Menus", "menu"),
+        ("Otaku", "otaku"),
+        ("Otakus", "otaku"),
+        ("Elf", "elf"),
+        ("Elves", "elf"),
+        ("Rivalry", "rivalry"),
+        ("Rivalries", "rivalry"),
+        ("Sports", "sport"),
+        ("Sci-Fi", "scifi"),
+        ("Super Powers", "superpower"),
+        ("Them", "them"),
+        ("???", ""),
+    ],
+)
+def test_build_word_key_spelling_returns_exact_key(
+    spelling: str, word_key: str
+) -> None:
+    assert build_word_key(spelling) == word_key
+
+
+def test_build_word_key_singular_forms_repeating_in_circle_returns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = create_autospec(inflect.engine, instance=True)
+    engine.singular_noun.side_effect = {"zigword": "zagword", "zagword": "zigword"}.get
+    monkeypatch.setattr(same_word, "_inflect_engine", engine)
+
+    assert build_word_key("zigword") == "zagword"
+    assert engine.singular_noun.call_count == 2
 
 
 def test_build_spaced_word_key_keeps_apart_words_joined_only_by_ignoring_spaces() -> (
