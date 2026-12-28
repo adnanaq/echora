@@ -6,72 +6,131 @@
       {
         "ordinal": 0,
         "name": "relation_type",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "anime_related_source_material",
+            "name": "relation_type"
+          }
+        }
       },
       {
         "ordinal": 1,
         "name": "id",
-        "type_info": "Uuid"
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "source_material",
+            "name": "id"
+          }
+        }
       },
       {
         "ordinal": 2,
         "name": "title",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "source_material",
+            "name": "title"
+          }
+        }
       },
       {
         "ordinal": 3,
         "name": "title_english",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "source_material",
+            "name": "title_english"
+          }
+        }
       },
       {
         "ordinal": 4,
         "name": "title_japanese",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "source_material",
+            "name": "title_japanese"
+          }
+        }
       },
       {
         "ordinal": 5,
         "name": "source_material_type",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "source_material",
+            "name": "type"
+          }
+        }
       },
       {
         "ordinal": 6,
         "name": "status",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "source_material",
+            "name": "status"
+          }
+        }
       },
       {
         "ordinal": 7,
         "name": "score",
-        "type_info": "Float8"
+        "type_info": "Float8",
+        "origin": "Expression"
       },
       {
         "ordinal": 8,
         "name": "chapters",
-        "type_info": "Int4"
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "source_material",
+            "name": "chapters"
+          }
+        }
       },
       {
         "ordinal": 9,
         "name": "volumes",
-        "type_info": "Int4"
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "source_material",
+            "name": "volumes"
+          }
+        }
       },
       {
         "ordinal": 10,
         "name": "images!",
-        "type_info": "TextArray"
+        "type_info": "TextArray",
+        "origin": "Expression"
       },
       {
         "ordinal": 11,
         "name": "xref_providers!",
-        "type_info": "TextArray"
+        "type_info": "TextArray",
+        "origin": "Expression"
       },
       {
         "ordinal": 12,
         "name": "xref_external_ids!",
-        "type_info": "TextArray"
+        "type_info": "TextArray",
+        "origin": "Expression"
       },
       {
         "ordinal": 13,
         "name": "xref_sources!",
-        "type_info": "TextArray"
+        "type_info": "TextArray",
+        "origin": "Expression"
       }
     ],
     "parameters": {

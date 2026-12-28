@@ -269,9 +269,9 @@ pub async fn read_row_versions<'table>(
 ) -> BTreeMap<&'table str, BTreeSet<String>> {
     let mut versions_by_table = BTreeMap::new();
     for table in tables {
-        let row_versions: Vec<String> = sqlx::query_scalar(&format!(
+        let row_versions: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT ctid::text || '@' || xmin::text FROM {table}"
-        ))
+        )))
         .fetch_all(pool)
         .await
         .expect("read the row versions");
@@ -523,12 +523,12 @@ pub fn build_full_schedule_and_stats() -> AnimeScheduleAndStatsInput {
 /// The check waits for the commit, so all statements of the transaction, its outbox event
 /// included, have run by the time it fails.
 pub async fn refuse_commits_after_update(pool: &PgPool, entity_table: &str) {
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE FUNCTION refuse_commit() RETURNS trigger LANGUAGE plpgsql
          AS $$ BEGIN RAISE EXCEPTION 'refused at commit'; END $$;
          CREATE CONSTRAINT TRIGGER refuse_commit AFTER UPDATE ON {entity_table}
          DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_commit();"
-    ))
+    )))
     .execute(pool)
     .await
     .expect("make commits fail");

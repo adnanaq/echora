@@ -78,9 +78,9 @@ async fn create_listed_episode(
 }
 
 async fn count_episode_rows(pool: &PgPool, table: &str, episode_id: Uuid) -> i64 {
-    sqlx::query_scalar(&format!(
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM {table} WHERE episode_id = $1"
-    ))
+    )))
     .bind(episode_id)
     .fetch_one(pool)
     .await

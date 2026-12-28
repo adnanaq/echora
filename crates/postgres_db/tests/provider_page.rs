@@ -214,10 +214,10 @@ async fn record_page_observation_changed_page_requests_merge_of_source_anime_onl
         (source_anime_id, "anime_source"),
         (partial_anime_id, "anime_partial_source"),
     ] {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {link_table} (anime_id, provider, entity_type, address)
              VALUES ($1, 'mal', 'anime', '25')"
-        ))
+        )))
         .bind(anime_id)
         .execute(&pool)
         .await

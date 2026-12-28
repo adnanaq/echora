@@ -6,22 +6,46 @@
       {
         "ordinal": 0,
         "name": "version",
-        "type_info": "Int8"
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "anime",
+            "name": "version"
+          }
+        }
       },
       {
         "ordinal": 1,
         "name": "status",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "anime",
+            "name": "status"
+          }
+        }
       },
       {
         "ordinal": 2,
         "name": "merged_at",
-        "type_info": "Timestamptz"
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "anime",
+            "name": "merged_at"
+          }
+        }
       },
       {
         "ordinal": 3,
         "name": "merged_record_hash",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "anime",
+            "name": "merged_record_hash"
+          }
+        }
       }
     ],
     "parameters": {

@@ -900,9 +900,9 @@ mod tests {
         lookup_texts: Vec<&str>,
     ) {
         for lookup_text in lookup_texts {
-            let is_stored: bool = sqlx::query_scalar(&format!(
+            let is_stored: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT EXISTS(SELECT 1 FROM {lookup_table} WHERE value = $1)"
-            ))
+            )))
             .bind(lookup_text)
             .fetch_one(pool)
             .await

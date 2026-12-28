@@ -25,7 +25,7 @@ A migration that builds an index with `CREATE INDEX CONCURRENTLY` starts with `-
 
 | Function | What it does |
 | --- | --- |
-| `connect_pool`, `run_migrations` | Open a pool and bring the schema up to date |
+| `connect_pool`, `run_migrations` | Open a pool whose connection waits, lock waits and statements are limited, and bring the schema up to date on a connection without limits (see [Time Limits](../postgres_service/README.md#time-limits)) |
 | `record_page_observation` | Store one fetch of a provider page: a success, the provider's "not found", or a failure |
 | `decide_approval` | Record a reviewer's decision on an open `dead_page` request and apply it in the same transaction: an approval marks the page dead and requests a merge of every entity built from it, a rejection starts the page's "not found" count again |
 | `load_anime`, `save_anime` | Read a work's pages, corrections, known episodes (undeleted ones, then soft-deleted ones) and version; save its merged record, soft-deleting episodes no provider lists any more and bringing back a deleted one the merge lists again |
@@ -86,6 +86,7 @@ When `RUST_BACKTRACE` is set, the error also captures a backtrace and prints it 
 Unit tests sit beside the code they test. Integration tests are in `tests/`, one file per area, with shared helpers in `tests/support/`. Each test gets a fresh database with every migration applied.
 
 - A test fails when PostgreSQL would cut a table, index or constraint name at its 63-byte limit, so a long generated name is named explicitly in its migration.
+- `#[sqlx::test]` builds its own pool without time limits, so `tests/connection_limits.rs` opens the pools it checks with `connect_pool`.
 - Saves that share rows are tested running at the same moment, so a change to the lock order shows up as a deadlock in the tests.
 
 ```bash

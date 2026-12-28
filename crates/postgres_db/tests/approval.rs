@@ -143,9 +143,9 @@ async fn read_missing_state(pool: &PgPool, page_key: &PageKey) -> MissingState {
 }
 
 async fn read_merge_state(pool: &PgPool, entity_type: EntityType, entity_id: Uuid) -> (i64, bool) {
-    sqlx::query_as(&format!(
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT version, merge_requested_at IS NOT NULL FROM {entity_type} WHERE id = $1"
-    ))
+    )))
     .bind(entity_id)
     .fetch_one(pool)
     .await

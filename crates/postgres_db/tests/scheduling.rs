@@ -1410,10 +1410,10 @@ async fn record_refresh_every_outcome_updates_each_entity_type(pool: PgPool) {
             )
             .await
             .expect("record refresh");
-            let refresh_state: (i32, bool) = sqlx::query_as(&format!(
+            let refresh_state: (i32, bool) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "SELECT refresh_failures, refreshed_at IS NOT NULL
                  FROM {table} WHERE id = $1"
-            ))
+            )))
             .bind(entity_id)
             .fetch_one(&pool)
             .await
@@ -1483,12 +1483,12 @@ async fn set_refresh_history(
     next_refresh_at: chrono::DateTime<Utc>,
 ) {
     let (merge_version, refreshed_at, refresh_failures) = refresh_history;
-    sqlx::query(&format!(
+    sqlx::query(sqlx::AssertSqlSafe(format!(
         "UPDATE {table}
          SET merge_version = $2, refreshed_at = $3,
              refresh_failures = $4, next_refresh_at = $5
          WHERE id = $1"
-    ))
+    )))
     .bind(entity_id)
     .bind(merge_version)
     .bind(refreshed_at)

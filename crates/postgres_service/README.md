@@ -57,6 +57,25 @@ The server also answers `grpc.health.v1.Health`.
 
 A caller's own mistake keeps the error's message, without a backtrace. For `INTERNAL` the caller only gets `internal database error`, and the service logs the real error once, as `postgres_service.database.failed`.
 
+## Time Limits
+
+A blocked or slow request ends at a known limit and gives its connection back. Each limit leaves room for the ones above it, and the last ends before the caller gives up.
+
+| Limit | Value | What happens | Why this value |
+| --- | --- | --- | --- |
+| Lock wait (`lock_timeout`) | 5 s | PostgreSQL cancels the statement, `INTERNAL` | Saves hold their locks for well under a second, so a longer wait means the holder is stuck. It ends before the statement limit, so the logged error names the lock |
+| Free connection (`acquire_timeout`) | 5 s | The request fails, `INTERNAL` | A pool that stays full is held by slow or blocked statements, so the caller fails early and tries again later |
+| Statement (`statement_timeout`) | 10 s | PostgreSQL cancels the statement, `INTERNAL` | Far above any statement of the largest work's save, and low enough to free a connection soon |
+| Request (`Server::timeout`) | 20 s | The request is dropped and its transaction rolled back, `CANCELLED` | Leaves room for a connection wait and a full statement. The Update Service gives up on its shortest calls after 30 s |
+
+Neither PostgreSQL nor `sqlx` runs a canceled statement again. The caller does, since a save is one transaction and has to run from its start. The Update Service retries both statuses. A caller that sends a shorter `grpc-timeout` gets its own limit instead of the 20 seconds. PostgreSQL does not notice that a request was dropped, so a statement still running keeps its connection until it finishes or reaches its own limit.
+
+`postgres_db::connect_pool` sets the first three on every connection, and `src/main.rs` sets the request limit. A build fails when a changed value breaks their order.
+
+Requests share 10 connections, and the outbox relay has one of its own, so blocked requests never stop events from being published.
+
+Migrations run on a connection that turns both PostgreSQL limits off, whatever the role or database sets, since building an index can take minutes and a second service starting at the same time waits for the first. A migration that changes a table in use sets its own `lock_timeout`, so it does not hold up every other query while it waits.
+
 ## Traces
 
 Every call of the PostgreSQL Service gets a span named after its method, such as `postgres_service.v1.PostgresService/LoadAnime`, built by `build_request_span` in `src/main.rs`. A request with a `traceparent` header joins the caller's trace, and any other request starts its own. Everything logged during the call is attached to its span, so a failed call shows the real database error in Grafana. Health checks get no span.
@@ -101,7 +120,7 @@ At startup the service connects to NATS through [`event_bus`](../event_bus/READM
 
 `DEAD_PAGE_REVIEW_<PROVIDER>`, such as `DEAD_PAGE_REVIEW_MAL`, turns off the review of missing pages for one provider when set to `0`, `false` or `no`. That provider's pages are then marked dead directly after two "not found" answers a day apart. Review is on for every provider by default.
 
-At startup the service connects, applies any missing migrations, and starts serving. It stops cleanly on `SIGINT` or `SIGTERM`, finishing the requests in progress.
+At startup the service applies any missing migrations, opens its connections, and starts serving. While PostgreSQL refuses connections, it waits up to 30 seconds for it. It stops cleanly on `SIGINT` or `SIGTERM`, finishing the requests in progress.
 
 ## Running
 
@@ -135,7 +154,7 @@ Pants builds the production image:
 - `src/read_mapping.rs` turns stored entities back into proto messages for the reads.
 - `src/lookup_text.rs` holds the lookup text stored for each proto enum value, used by saves and reads.
 - `src/outbox_relay.rs` publishes the outbox rows to NATS and restarts itself if it exits.
-- `tests/server.rs` starts the built binary and checks how it starts and stops.
+- `tests/server.rs` starts the built binary and checks how it starts, stops, and ends blocked and unfinished requests.
 
 ## Tests
 

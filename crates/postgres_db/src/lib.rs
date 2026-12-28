@@ -23,6 +23,14 @@ mod outbox;
 mod provider_page;
 mod scheduling;
 
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use sqlx::migrate::Migrator;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use sqlx::{PgPool, Postgres, Transaction};
+use tracing::Level;
+
 #[doc(inline)]
 pub use anime::{
     FieldCorrectionRecord, LoadAnimeOutcome, LoadedSourcePage, SaveAnimeInput, SaveAnimeOutcome,
@@ -60,7 +68,6 @@ pub use character::{
 };
 #[doc(inline)]
 pub use character_reads::{VisibleCharacterRecord, VisibleOgraphyEntry, read_visible_character};
-use chrono::{DateTime, Utc};
 #[doc(inline)]
 pub use defined_term::DefinedTermInput;
 #[doc(inline)]
@@ -100,15 +107,49 @@ pub use scheduling::{
     EntityVersionRecord, RefreshOutcome, RefreshStateRecord, list_due_entities, list_due_pages,
     list_entity_versions, list_requested_merges, load_refresh_state, record_refresh,
 };
-use sqlx::migrate::Migrator;
-use sqlx::postgres::PgPoolOptions;
-use sqlx::{PgPool, Postgres, Transaction};
-use tracing::Level;
 
 /// Embeds the `migrations/` folder at build time, so the binary carries its own schema.
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 
-/// Connects a PostgreSQL connection pool using `database_url` and `max_connections`.
+/// Longest a statement waits for a lock before PostgreSQL cancels it.
+///
+/// Saves hold their locks for well under a second, so a wait this long means the lock's holder
+/// is stuck. It is shorter than [`STATEMENT_TIMEOUT`], so a blocked statement fails with
+/// PostgreSQL's lock error, which names the cause.
+pub const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Longest a statement runs, lock waits included, before PostgreSQL cancels it.
+///
+/// Every statement of the largest work's save finishes far below it. A lower value could refuse
+/// a large save on a busy server, and a higher one keeps a connection busy for longer. The
+/// gRPC server's request timeout must stay above it.
+pub const STATEMENT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Longest a caller waits for a free connection of a pool.
+///
+/// A pool that is still full after this long is held by slow or blocked statements, so the
+/// caller fails early and tries again later. A connection wait and a full
+/// [`STATEMENT_TIMEOUT`] still fit in the gRPC server's request timeout.
+pub const ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
+
+const _: () = assert!(
+    LOCK_TIMEOUT.as_millis() > 0,
+    "LOCK_TIMEOUT must be at least 1 ms, since PostgreSQL reads 0 as no limit"
+);
+const _: () = assert!(
+    LOCK_TIMEOUT.as_millis() < STATEMENT_TIMEOUT.as_millis(),
+    "LOCK_TIMEOUT must be shorter than STATEMENT_TIMEOUT, or a blocked statement never fails with the lock error"
+);
+const _: () = assert!(
+    !ACQUIRE_TIMEOUT.is_zero(),
+    "ACQUIRE_TIMEOUT must be above 0, or no caller ever gets a connection"
+);
+
+/// Connects a pool of at most `max_connections` to `database_url`, with every wait limited.
+///
+/// Each connection has [`LOCK_TIMEOUT`] and [`STATEMENT_TIMEOUT`] set on its session, and
+/// waiting for a free one ends after [`ACQUIRE_TIMEOUT`]. A canceled statement returns its
+/// error to the caller, and its connection can be used again.
 ///
 /// # Examples
 ///
@@ -116,50 +157,72 @@ static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 /// # async fn example() -> Result<(), postgres_db::Error> {
 /// let pool = postgres_db::connect_pool("postgres://localhost/echora", 5).await?;
 /// assert_eq!(pool.options().get_max_connections(), 5);
-/// postgres_db::run_migrations(&pool).await?;
 /// # Ok(())
 /// # }
 /// ```
 ///
 /// # Errors
 ///
-/// Returns an error when `database_url` is invalid or the database cannot be
-/// reached.
+/// Returns an error when `database_url` is invalid or the database cannot be reached
+/// within [`ACQUIRE_TIMEOUT`].
 pub async fn connect_pool(database_url: &str, max_connections: u32) -> Result<PgPool, Error> {
+    // PostgreSQL reads both settings as milliseconds when they carry no unit.
+    let connect_options = database_url.parse::<PgConnectOptions>()?.options([
+        ("lock_timeout", LOCK_TIMEOUT.as_millis()),
+        ("statement_timeout", STATEMENT_TIMEOUT.as_millis()),
+    ]);
     let pool = PgPoolOptions::new()
         .max_connections(max_connections)
-        .connect(database_url)
+        .acquire_timeout(ACQUIRE_TIMEOUT)
+        .connect_with(connect_options)
         .await?;
     Ok(pool)
 }
 
-/// Applies all embedded `sqlx` migrations to `pool`.
+/// Applies all embedded `sqlx` migrations to the database at `database_url`.
 ///
-/// Migrations already applied are skipped, so this is safe to run at every start.
+/// Migrations already applied are skipped, so this is safe to run at every start. They run on a
+/// connection of their own with the lock and statement limits turned off, since building an
+/// index can take minutes, and a second service starting at the same time waits here for the
+/// first. Limits set for the role, the database or in `database_url` are turned off too. A
+/// database that is still starting is retried for `sqlx`'s default of 30 seconds.
 ///
 /// # Examples
 ///
 /// ```no_run
-/// # async fn example(pool: &sqlx::PgPool) -> Result<(), postgres_db::Error> {
-/// postgres_db::run_migrations(pool).await?;
+/// # async fn example() -> Result<(), postgres_db::Error> {
+/// let database_url = "postgres://localhost/echora";
+/// postgres_db::run_migrations(database_url).await?;
+/// let pool = postgres_db::connect_pool(database_url, 5).await?;
 /// let has_schema: bool =
 ///     sqlx::query_scalar("SELECT to_regclass('anime_source') IS NOT NULL")
-///         .fetch_one(pool)
+///         .fetch_one(&pool)
 ///         .await?;
 /// assert!(has_schema, "every table exists once the migrations ran");
 ///
 /// // A second run finds every migration applied and changes nothing.
-/// postgres_db::run_migrations(pool).await?;
+/// postgres_db::run_migrations(database_url).await?;
 /// # Ok(())
 /// # }
 /// ```
 ///
 /// # Errors
 ///
-/// Returns an error when applying any migration fails or recorded checksums
-/// diverge from the database history.
-pub async fn run_migrations(pool: &PgPool) -> Result<(), Error> {
-    MIGRATOR.run(pool).await?;
+/// Returns an error when `database_url` is invalid, the database cannot be reached, applying
+/// any migration fails, or recorded checksums diverge from the database history.
+pub async fn run_migrations(database_url: &str) -> Result<(), Error> {
+    // PostgreSQL reads 0 as no limit, and a session's own setting wins over every default.
+    let connect_options = database_url
+        .parse::<PgConnectOptions>()?
+        .options([("lock_timeout", 0), ("statement_timeout", 0)]);
+    // A pool rather than a bare connection, since only a pool retries a database still starting.
+    let migration_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(connect_options)
+        .await?;
+    let migration_outcome = MIGRATOR.run(&migration_pool).await;
+    migration_pool.close().await;
+    migration_outcome?;
     tracing::event!(
         name: "postgres_db.migrations.applied",
         Level::INFO,

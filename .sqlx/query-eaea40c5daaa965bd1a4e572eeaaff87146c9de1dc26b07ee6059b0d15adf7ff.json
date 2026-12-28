@@ -6,37 +6,74 @@
       {
         "ordinal": 0,
         "name": "provider",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "anime_statistics",
+            "name": "provider"
+          }
+        }
       },
       {
         "ordinal": 1,
         "name": "score",
-        "type_info": "Float8"
+        "type_info": "Float8",
+        "origin": "Expression"
       },
       {
         "ordinal": 2,
         "name": "scored_by",
-        "type_info": "Int4"
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "anime_statistics",
+            "name": "scored_by"
+          }
+        }
       },
       {
         "ordinal": 3,
         "name": "members",
-        "type_info": "Int4"
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "anime_statistics",
+            "name": "members"
+          }
+        }
       },
       {
         "ordinal": 4,
         "name": "favorites",
-        "type_info": "Int4"
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "anime_statistics",
+            "name": "favorites"
+          }
+        }
       },
       {
         "ordinal": 5,
         "name": "rank",
-        "type_info": "Int4"
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "anime_statistics",
+            "name": "rank"
+          }
+        }
       },
       {
         "ordinal": 6,
         "name": "popularity",
-        "type_info": "Int4"
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "anime_statistics",
+            "name": "popularity"
+          }
+        }
       }
     ],
     "parameters": {

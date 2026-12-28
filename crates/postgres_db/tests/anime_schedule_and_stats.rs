@@ -17,7 +17,7 @@ use crate::support::{
 };
 
 async fn count_rows(pool: &PgPool, table: &str) -> i64 {
-    sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table}"))
+    sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) FROM {table}")))
         .fetch_one(pool)
         .await
         .unwrap_or(-1)
@@ -120,7 +120,9 @@ fn build_shared_details_save(
 }
 
 async fn read_text_rows(pool: &PgPool, query: &str) -> Result<Vec<String>, sqlx::Error> {
-    sqlx::query_scalar(query).fetch_all(pool).await
+    sqlx::query_scalar(sqlx::AssertSqlSafe(query))
+        .fetch_all(pool)
+        .await
 }
 
 #[sqlx::test(migrations = "./migrations")]

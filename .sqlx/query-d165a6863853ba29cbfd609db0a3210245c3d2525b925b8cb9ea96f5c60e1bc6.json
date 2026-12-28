@@ -6,17 +6,35 @@
       {
         "ordinal": 0,
         "name": "version",
-        "type_info": "Int8"
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "\"character\"",
+            "name": "version"
+          }
+        }
       },
       {
         "ordinal": 1,
         "name": "merged_record_hash",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "\"character\"",
+            "name": "merged_record_hash"
+          }
+        }
       },
       {
         "ordinal": 2,
         "name": "merged_at",
-        "type_info": "Timestamptz"
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "\"character\"",
+            "name": "merged_at"
+          }
+        }
       }
     ],
     "parameters": {

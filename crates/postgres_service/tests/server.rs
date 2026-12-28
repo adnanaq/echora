@@ -13,13 +13,18 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use echora_protos::postgres_service_proto::v1::LoadAnimeRequest;
 use echora_protos::postgres_service_proto::v1::postgres_service_client::PostgresServiceClient;
+use echora_protos::postgres_service_proto::v1::{LoadAnimeRequest, LoadAnimeResponse};
 use event_bus::{EventBus, EventStream, delete_streams, read_nats_test_url};
-use sqlx::ConnectOptions as _;
+use postgres_db::{LOCK_TIMEOUT, insert_test_outbox_row, read_outbox_row_state};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use tonic::Code;
-use tonic::transport::Endpoint;
+use sqlx::{ConnectOptions as _, PgPool};
+use tokio::sync::Mutex;
+use tokio::task::JoinSet;
+use tonic::codegen::http::uri::PathAndQuery;
+use tonic::transport::{Channel, Endpoint};
+use tonic::{Code, Request};
+use tonic_prost::ProstCodec;
 use uuid::Uuid;
 
 /// Longest wait for the server to start or stop before the test fails.
@@ -27,8 +32,34 @@ use uuid::Uuid;
 /// Startup runs the migrations, which takes a few seconds on a fresh database.
 const SERVER_WAIT: Duration = Duration::from_secs(60);
 
+/// Time the server gives a request that brings no limit of its own.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Longest a wait may run past its limit before the test counts the limit as missed.
+const LIMIT_TOLERANCE: Duration = Duration::from_secs(3);
+
+/// Shortest time the Update Service waits for a call before it gives up.
+const SHORTEST_CALLER_LIMIT: Duration = Duration::from_secs(30);
+
 /// Pause between checks while waiting on the server.
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Held by a test that deletes the shared NATS streams or needs them to stay.
+static NATS_STREAMS: Mutex<()> = Mutex::const_new(());
+
+/// A running server, killed when a failed step ends the test before the server's own exit.
+struct ServerProcess {
+    child: Child,
+}
+
+impl Drop for ServerProcess {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
 
 fn find_free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
@@ -42,7 +73,7 @@ fn build_database_url(connect_options: &PgConnectOptions) -> String {
     connect_options.to_url_lossy().to_string()
 }
 
-fn start_server(port: u16, database_url: Option<&str>, host: &str) -> Child {
+fn start_server(port: u16, database_url: Option<&str>, host: &str) -> ServerProcess {
     start_server_with_settings(
         port,
         database_url,
@@ -57,10 +88,11 @@ fn start_server_with_settings(
     database_url: Option<&str>,
     host: &str,
     settings: &[(&str, &str)],
-) -> Child {
-    build_server_command(port, database_url, host, settings)
+) -> ServerProcess {
+    let child = build_server_command(port, database_url, host, settings)
         .spawn()
-        .expect("start postgres_service")
+        .expect("start postgres_service");
+    ServerProcess { child }
 }
 
 fn build_server_command(
@@ -82,11 +114,11 @@ fn build_server_command(
     server_command
 }
 
-fn wait_until_listening(server: &mut Child, port: u16) {
+fn wait_until_listening(server: &mut ServerProcess, port: u16) {
     let deadline = Instant::now() + SERVER_WAIT;
     while TcpStream::connect(("127.0.0.1", port)).is_err() {
         assert!(
-            server.try_wait().expect("check the server").is_none(),
+            server.child.try_wait().expect("check the server").is_none(),
             "postgres_service exited before listening"
         );
         assert!(Instant::now() < deadline, "postgres_service did not start");
@@ -94,10 +126,65 @@ fn wait_until_listening(server: &mut Child, port: u16) {
     }
 }
 
-fn wait_for_exit(server: &mut Child) -> ExitStatus {
+async fn connect_channel(port: u16) -> Channel {
+    Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
+        .expect("build the server address")
+        .connect()
+        .await
+        .expect("connect to postgres_service")
+}
+
+/// Waits until `request_count` statements of the server wait for a lock.
+async fn wait_for_blocked_statements(pool: &PgPool, request_count: usize) {
     let deadline = Instant::now() + SERVER_WAIT;
     loop {
-        if let Some(exit_status) = server.try_wait().expect("check the server") {
+        let blocked_statements: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("count the blocked statements");
+        if usize::try_from(blocked_statements) == Ok(request_count) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{blocked_statements} of {request_count} statements are blocked"
+        );
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+fn assert_ended_at_limit(elapsed: Duration, limit: Duration) {
+    assert!(
+        (limit..limit + LIMIT_TOLERANCE).contains(&elapsed),
+        "expected an end at {limit:?}, took {elapsed:?}"
+    );
+}
+
+async fn insert_updated_event(pool: &PgPool) -> Uuid {
+    insert_test_outbox_row(pool, "anime.updated", &[0x0a, 0x01], None)
+        .await
+        .expect("insert an outbox row")
+}
+
+async fn wait_for_published_row(pool: &PgPool, outbox_id: Uuid) {
+    let deadline = Instant::now() + SERVER_WAIT;
+    while !read_outbox_row_state(pool, outbox_id)
+        .await
+        .expect("read the outbox row")
+        .is_published
+    {
+        assert!(Instant::now() < deadline, "the relay published nothing");
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+}
+
+fn wait_for_exit(server: &mut ServerProcess) -> ExitStatus {
+    let deadline = Instant::now() + SERVER_WAIT;
+    loop {
+        if let Some(exit_status) = server.child.try_wait().expect("check the server") {
             return exit_status;
         }
         assert!(Instant::now() < deadline, "postgres_service did not stop");
@@ -135,9 +222,9 @@ async fn wait_for_event_streams(nats_url: &str) {
     }
 }
 
-fn send_signal(server: &Child, signal_name: &str) {
+fn send_signal(server: &ServerProcess, signal_name: &str) {
     let kill_status = Command::new("kill")
-        .args(["-s", signal_name, &server.id().to_string()])
+        .args(["-s", signal_name, &server.child.id().to_string()])
         .status()
         .expect("run kill");
     assert!(kill_status.success(), "kill -s {signal_name} failed");
@@ -187,6 +274,7 @@ async fn postgres_service_startup_creates_streams_on_nats(
 ) {
     let database_url = build_database_url(&connect_options);
     let nats_url = read_nats_test_url();
+    let _streams_guard = NATS_STREAMS.lock().await;
     delete_event_streams(&nats_url).await;
     let port = find_free_port();
     let mut server = start_server(port, Some(&database_url), "127.0.0.1");
@@ -256,7 +344,7 @@ async fn postgres_service_database_failure_logs_real_error_and_returns_fixed_mes
     connect_options: PgConnectOptions,
 ) {
     let port = find_free_port();
-    let mut server = build_server_command(
+    let child = build_server_command(
         port,
         Some(&build_database_url(&connect_options)),
         "127.0.0.1",
@@ -271,13 +359,9 @@ async fn postgres_service_database_failure_logs_real_error_and_returns_fixed_mes
     .stdout(Stdio::piped())
     .spawn()
     .expect("start postgres_service");
+    let mut server = ServerProcess { child };
     wait_until_listening(&mut server, port);
-    let server_channel = Endpoint::from_shared(format!("http://127.0.0.1:{port}"))
-        .expect("build the server address")
-        .connect()
-        .await
-        .expect("connect to postgres_service");
-    let mut client = PostgresServiceClient::new(server_channel);
+    let mut client = PostgresServiceClient::new(connect_channel(port).await);
     let load_request = LoadAnimeRequest {
         anime_id: Uuid::now_v7().to_string(),
     };
@@ -301,12 +385,14 @@ async fn postgres_service_database_failure_logs_real_error_and_returns_fixed_mes
 
     send_signal(&server, "TERM");
     // The client answers the server's request to disconnect only while the runtime is free.
-    let server_output = tokio::task::spawn_blocking(move || server.wait_with_output())
-        .await
-        .expect("wait for the server")
-        .expect("read the server's log lines");
-    let error_lines: Vec<serde_json::Value> = String::from_utf8(server_output.stdout)
-        .expect("log lines are UTF-8")
+    let server_output = tokio::task::spawn_blocking(move || {
+        let server_stdout = server.child.stdout.take().expect("stdout is piped");
+        std::io::read_to_string(server_stdout)
+    })
+    .await
+    .expect("wait for the server")
+    .expect("read the server's log lines");
+    let error_lines: Vec<serde_json::Value> = server_output
         .lines()
         .map(|log_line| serde_json::from_str(log_line).expect("a log line is JSON"))
         .filter(|log_line: &serde_json::Value| log_line["level"] == "ERROR")
@@ -329,4 +415,170 @@ async fn postgres_service_database_failure_logs_real_error_and_returns_fixed_mes
         error_line["span"]["rpc.method"],
         "postgres_service.v1.PostgresService/LoadAnime"
     );
+}
+
+#[sqlx::test(migrations = false)]
+async fn postgres_service_unfinished_request_ends_at_request_timeout(
+    _pool_options: PgPoolOptions,
+    connect_options: PgConnectOptions,
+) {
+    let database_url = build_database_url(&connect_options);
+    let port = find_free_port();
+    let mut server = start_server(port, Some(&database_url), "127.0.0.1");
+    wait_until_listening(&mut server, port);
+    let server_channel = connect_channel(port).await;
+    let mut unfinished_client = tonic::client::Grpc::new(server_channel.clone());
+    unfinished_client.ready().await.expect("connection ready");
+    let started_at = Instant::now();
+
+    // The request's message never arrives, so only the server's own limit can end the call.
+    let unfinished_request = unfinished_client
+        .client_streaming::<_, LoadAnimeRequest, LoadAnimeResponse, _>(
+            Request::new(futures::stream::pending()),
+            PathAndQuery::from_static("/postgres_service.v1.PostgresService/LoadAnime"),
+            ProstCodec::default(),
+        );
+    let expired_request = tokio::time::timeout(SHORTEST_CALLER_LIMIT, unfinished_request)
+        .await
+        .expect("the server ends the request before its caller gives up")
+        .expect_err("the request never finished");
+    let elapsed = started_at.elapsed();
+    let later_request = PostgresServiceClient::new(server_channel)
+        .load_anime(LoadAnimeRequest {
+            anime_id: Uuid::now_v7().to_string(),
+        })
+        .await
+        .expect_err("the work does not exist");
+
+    send_signal(&server, "TERM");
+    let exit_status = tokio::task::spawn_blocking(move || wait_for_exit(&mut server))
+        .await
+        .expect("wait for the server");
+
+    assert_eq!(expired_request.code(), Code::Cancelled);
+    assert_eq!(expired_request.message(), "Timeout expired");
+    assert_ended_at_limit(elapsed, REQUEST_TIMEOUT);
+    assert_eq!(later_request.code(), Code::NotFound);
+    assert!(exit_status.success());
+}
+
+#[sqlx::test(migrations = false)]
+async fn postgres_service_shorter_caller_limit_ends_call_and_statement_at_lock_timeout(
+    pool_options: PgPoolOptions,
+    connect_options: PgConnectOptions,
+) {
+    let caller_limit = Duration::from_secs(1);
+    let database_url = build_database_url(&connect_options);
+    let port = find_free_port();
+    let mut server = start_server(port, Some(&database_url), "127.0.0.1");
+    wait_until_listening(&mut server, port);
+    let mut client = PostgresServiceClient::new(connect_channel(port).await);
+    let load_request = LoadAnimeRequest {
+        anime_id: Uuid::now_v7().to_string(),
+    };
+    let mut limited_request = Request::new(load_request.clone());
+    limited_request.set_timeout(caller_limit);
+    let pool = pool_options
+        .connect_with(connect_options)
+        .await
+        .expect("connect to the test database");
+    let mut lock_holder = pool.begin().await.expect("begin");
+    sqlx::query("LOCK TABLE anime IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock_holder)
+        .await
+        .expect("lock the anime table");
+    let started_at = Instant::now();
+
+    let expired_request = client
+        .load_anime(limited_request)
+        .await
+        .expect_err("the anime table is locked");
+    let call_elapsed = started_at.elapsed();
+    wait_for_blocked_statements(&pool, 1).await;
+    wait_for_blocked_statements(&pool, 0).await;
+    let statement_elapsed = started_at.elapsed();
+    lock_holder.rollback().await.expect("release the lock");
+    let later_request = client
+        .load_anime(load_request)
+        .await
+        .expect_err("the work does not exist");
+
+    send_signal(&server, "TERM");
+    let exit_status = tokio::task::spawn_blocking(move || wait_for_exit(&mut server))
+        .await
+        .expect("wait for the server");
+
+    assert_eq!(expired_request.code(), Code::Cancelled);
+    assert_ended_at_limit(call_elapsed, caller_limit);
+    assert_ended_at_limit(statement_elapsed, LOCK_TIMEOUT);
+    assert_eq!(later_request.code(), Code::NotFound);
+    assert!(exit_status.success());
+}
+
+#[sqlx::test(migrations = false)]
+async fn postgres_service_blocked_requests_keep_relay_publishing_then_recover(
+    pool_options: PgPoolOptions,
+    connect_options: PgConnectOptions,
+) {
+    const REQUEST_CONNECTIONS: usize = 10;
+    let _streams_guard = NATS_STREAMS.lock().await;
+    let database_url = build_database_url(&connect_options);
+    let port = find_free_port();
+    let mut server = start_server(port, Some(&database_url), "127.0.0.1");
+    wait_until_listening(&mut server, port);
+    wait_for_event_streams(&read_nats_test_url()).await;
+    let client = PostgresServiceClient::new(connect_channel(port).await);
+    let load_request = LoadAnimeRequest {
+        anime_id: Uuid::now_v7().to_string(),
+    };
+    let pool = pool_options
+        .connect_with(connect_options)
+        .await
+        .expect("connect to the test database");
+    // The relay pauses while NATS is still connecting, so it must be running before the block.
+    let first_outbox_id = insert_updated_event(&pool).await;
+    wait_for_published_row(&pool, first_outbox_id).await;
+    let mut lock_holder = pool.begin().await.expect("begin");
+    sqlx::query("LOCK TABLE anime IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock_holder)
+        .await
+        .expect("lock the anime table");
+
+    let mut blocked_requests = JoinSet::new();
+    for _ in 0..REQUEST_CONNECTIONS {
+        let mut blocked_client = client.clone();
+        let blocked_request = load_request.clone();
+        blocked_requests.spawn(async move { blocked_client.load_anime(blocked_request).await });
+    }
+    wait_for_blocked_statements(&pool, REQUEST_CONNECTIONS).await;
+    let outbox_id = insert_updated_event(&pool).await;
+    wait_for_published_row(&pool, outbox_id).await;
+    let requests_done_before_publish = blocked_requests.try_join_next().is_some();
+    let blocked_outcomes = blocked_requests.join_all().await;
+    lock_holder.rollback().await.expect("release the lock");
+    let later_request = client
+        .clone()
+        .load_anime(load_request)
+        .await
+        .expect_err("the work does not exist");
+
+    send_signal(&server, "TERM");
+    let exit_status = tokio::task::spawn_blocking(move || {
+        drop(client);
+        wait_for_exit(&mut server)
+    })
+    .await
+    .expect("wait for the server");
+
+    assert!(
+        !requests_done_before_publish,
+        "the row must be published while every request connection is blocked"
+    );
+    assert_eq!(blocked_outcomes.len(), REQUEST_CONNECTIONS);
+    for blocked_outcome in blocked_outcomes {
+        let lock_failure = blocked_outcome.expect_err("the lock wait ends at its limit");
+        assert_eq!(lock_failure.code(), Code::Internal);
+    }
+    assert_eq!(later_request.code(), Code::NotFound);
+    assert!(exit_status.success());
 }

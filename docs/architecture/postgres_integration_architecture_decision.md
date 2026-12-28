@@ -129,18 +129,18 @@ echora/
 - ~~**Generated gRPC code.** Each crate that needs gRPC types generates them from `protos/` in its own `build.rs`, the way `scripts/generate-proto.py` does for Python. The services exchange bytes, never Rust types, so no shared crate is needed. (ECHO-97)~~
 - ~~**Settings.** `common` reads the same environment variable names as the Python `EnvSettings`, and each app defines its own settings struct from it. (ECHO-87)~~
 - ~~**Ownership.** Only `postgres_service` depends on `postgres_db`, so no other crate reaches the database. (ECHO-87)~~
-- ~~**Workspace.** The root `Cargo.toml` lists every crate and declares every dependency version, the crates' own versions and the lints once, in `[workspace.dependencies]` and `[workspace.lints]`. Each crate takes them with `workspace = true`. The edition is 2024, and the minimum Rust version is 1.92, which the Temporal Rust SDK needs. (ECHO-87)~~
+- ~~**Workspace.** The root `Cargo.toml` lists every crate and declares every dependency version, the crates' own versions and the lints once, in `[workspace.dependencies]` and `[workspace.lints]`. Each crate takes them with `workspace = true`. The edition is 2024, and the minimum Rust version is 1.94, which `sqlx` needs. (ECHO-87)~~
 - ~~**Checks.** CI runs `rustfmt`, clippy with the lint set of the Microsoft Rust guidelines (the `ms-rust` skill) plus `wildcard_enum_match_arm`, `cargo-audit` for vulnerable dependencies and `cargo-udeps` for unused ones. See [[echora_contracts#The PostgreSQL Service's mapping|Schema Ownership & Contracts]] for why. (ECHO-87)~~
 - ~~**Build.** Cargo builds and tests the Rust crates. Pants has no supported Rust backend, so Pants only wraps the Cargo builds to produce the Docker images, and Python targets stay as they are. (ECHO-87)~~
   - ~~`.sqlx/` holds the prepared query data, so builds without a database still check queries. (ECHO-93)~~
 
 ### Pinned versions
 
-Edition 2024, `rust-version = "1.92"`, PostgreSQL 19 in CI.
+Edition 2024, `rust-version = "1.94"`, PostgreSQL 19 in CI.
 
 | Area | Versions from `Cargo.lock` |
 | --- | --- |
-| Database | `sqlx`, `sqlx-core`, `sqlx-postgres`, `sqlx-macros` 0.8.6 |
+| Database | `sqlx`, `sqlx-core`, `sqlx-postgres`, `sqlx-macros` 0.9.1 |
 | gRPC | `tonic`, `tonic-build`, `tonic-prost`, `tonic-prost-build`, `tonic-health`, `tonic-types` 0.14.9 |
 | Protobuf | `prost`, `prost-build`, `prost-types` 0.14.6; `protoc-bin-vendored` 3.3.0 |
 | Temporal | `temporalio-sdk`, `-client`, `-common`, `-macros`, `-workflow` 1.3.0; `-sdk-core`, `-protos` 0.12.0 |
@@ -288,7 +288,7 @@ Sources: [Rust API Guidelines checklist](https://rust-lang.github.io/api-guideli
 
 ## Planned Fixes
 
-None of these loses or corrupts data today. The issue that fixes each one is in brackets, or in the last column. Three come first: ~~the missing regression tests (ECHO-195), since most of the refactors wait for them~~, ~~then database errors that reach callers and are not logged (ECHO-196)~~, then time limits (ECHO-197), since a blocked request can hold a connection indefinitely. Fixes to corrections, words and character fields have IDs that start with C and are in [[Database Schema#Known gaps|Database Schema]].
+None of these loses or corrupts data today. The issue that fixes each one is in brackets, or in the last column. Three come first: ~~the missing regression tests (ECHO-195), since most of the refactors wait for them~~, ~~then database errors that reach callers and are not logged (ECHO-196)~~, ~~then time limits (ECHO-197), since a blocked request can hold a connection indefinitely~~. Fixes to corrections, words and character fields have IDs that start with C and are in [[Database Schema#Known gaps|Database Schema]].
 
 ### High
 
@@ -333,11 +333,11 @@ None of these loses or corrupts data today. The issue that fixes each one is in 
 - *Fix:* add one `corrupt_data` kind.
 - *Trade-off:* `INVALID_ARGUMENT` is non-retryable for `update_service`, while `INTERNAL` and `DATA_LOSS` are retried up to 5 times. Make `DATA_LOSS` non-retryable in the client in the same change. [[#Tests that must be changed on purpose]] lists the tests that pin today's behaviour.
 
-**M5. Nothing has a time limit.** (ECHO-197)
+~~**M5. Nothing has a time limit.** (ECHO-197)~~
 
-- The server sets no request timeout (`svc/main.rs:113-121`), and `connect_pool` sets only the connection count (`db/lib.rs:128-134`). PostgreSQL's `statement_timeout` and `lock_timeout` default to off.
-- The caller gives up after about 60 seconds, but a blocked statement can hold one of 10 connections (`svc/main.rs:73`) for longer. The outbox relay shares that pool.
-- *Fix:* set a lock limit, a statement limit and a request limit, each shorter than the next and all below 60 seconds. Migrations need their own connection without a statement limit, or a long one is cancelled at startup.
+- ~~The server sets no request timeout (`svc/main.rs:113-121`), and `connect_pool` sets only the connection count (`db/lib.rs:128-134`). PostgreSQL's `statement_timeout` and `lock_timeout` default to off.~~
+- ~~The caller gives up after 30 seconds on its shortest calls, but a blocked statement can hold one of 10 connections (`svc/main.rs:73`) for longer. The outbox relay shares that pool.~~
+- ~~*Fix:* set a lock limit, a statement limit and a request limit, each shorter than the next and all below those 30 seconds. Migrations need their own connection without a statement limit, or a long one is cancelled at startup.~~
 
 **M6. Compression and hashing run on async worker threads.** (ECHO-204)
 
@@ -404,7 +404,6 @@ Many long functions are mostly SQL text or field lists. Split where responsibili
 
 ### Still open
 
-- **Time limits.** Which values the lock, statement and request limits have. They must stay below the Update Service's 60 seconds and still allow the largest saves. (ECHO-197)
 - **Unreadable stored data.** Whether it returns `DATA_LOSS`, and whether a refresh keeps skipping such rows. (ECHO-199)
 - **Contract checks and request limits.** Which of them are wanted before launch. (ECHO-210)
 - **Dropped companies.** A company with no role or no link is dropped silently today. Whether that is logged, or intended. (ECHO-208)
@@ -426,12 +425,12 @@ Each row was checked against documentation or source for the pinned version.
 | Where | Today | Built-in | Reference |
 | --- | --- | --- | --- |
 | `db/provider_page.rs:919-951` | `SELECT EXISTS`, then `INSERT`, comparing encoded bytes | A side table with the page's columns and a unique index `WHERE status = 'open'`. A foreign key with `ON UPDATE CASCADE` keeps its status equal to the request's | [Partial indexes](https://www.postgresql.org/docs/19/indexes-partial.html), [foreign keys](https://www.postgresql.org/docs/19/ddl-constraints.html#DDL-CONSTRAINTS-FK) |
-| `db/lib.rs:128-134` | No time limits | `PgConnectOptions::options` with `statement_timeout` and `lock_timeout`; `PoolOptions::acquire_timeout` (30 s by default) | [`PgConnectOptions`](https://docs.rs/sqlx/0.8.6/sqlx/postgres/struct.PgConnectOptions.html), [`PoolOptions`](https://docs.rs/sqlx/0.8.6/sqlx/pool/struct.PoolOptions.html), [PostgreSQL timeouts](https://www.postgresql.org/docs/19/runtime-config-client.html) |
-| `db/error.rs:353-385` | Two hand-checked codes | `DatabaseError::kind()` covers unique, foreign key, not-null and check. It has no exclusion variant, so `23P01`, `40P01`, `55P03` and `57014` still need `code()` | [`DatabaseError`](https://docs.rs/sqlx/0.8.6/sqlx/error/trait.DatabaseError.html), [error codes](https://www.postgresql.org/docs/19/errcodes-appendix.html) |
+| ~~`db/lib.rs:128-134`~~ | ~~No time limits~~ | ~~`PgConnectOptions::options` with `statement_timeout` and `lock_timeout`; `PoolOptions::acquire_timeout` (30 s by default)~~ | ~~[`PgConnectOptions`](https://docs.rs/sqlx/0.9.1/sqlx/postgres/struct.PgConnectOptions.html), [`PoolOptions`](https://docs.rs/sqlx/0.9.1/sqlx/pool/struct.PoolOptions.html), [PostgreSQL timeouts](https://www.postgresql.org/docs/19/runtime-config-client.html)~~ |
+| `db/error.rs:353-385` | Two hand-checked codes | `DatabaseError::kind()` covers unique, foreign key, not-null, check and exclusion. `40P01`, `55P03` and `57014` still need `code()` | [`DatabaseError`](https://docs.rs/sqlx/0.9.1/sqlx/error/trait.DatabaseError.html), [error codes](https://www.postgresql.org/docs/19/errcodes-appendix.html) |
 | `db/anime_relations.rs:1123-1131`, `1214-1231`, `1280-1291` | Query per cross-reference | One statement over `UNNEST($1::text[], $2::text[])`. The upserts can keep `ON CONFLICT DO SELECT` (new in PostgreSQL 19, already used here) | [`INSERT`](https://www.postgresql.org/docs/19/sql-insert.html), [array functions](https://www.postgresql.org/docs/19/functions-array.html) |
-| `db/anime.rs:275`, `db/episode.rs:269`, `db/character.rs:216` | Read text, then `.parse()` | Column override `AS "provider!: Provider"`, using the `Type` and `Decode` already in `echora_domain/src/sql.rs` | [`sqlx::Type`](https://docs.rs/sqlx/0.8.6/sqlx/trait.Type.html) |
+| `db/anime.rs:275`, `db/episode.rs:269`, `db/character.rs:216` | Read text, then `.parse()` | Column override `AS "provider!: Provider"`, using the `Type` and `Decode` already in `echora_domain/src/sql.rs` | [`sqlx::Type`](https://docs.rs/sqlx/0.9.1/sqlx/trait.Type.html) |
 | `db/graph_projection.rs:12-32` | Hand-written FNV-1a | `hashtextextended`, already used for the crate's other locks. It changes the lock keys, so old and new servers would not exclude each other during a rolling deployment. That is safe before launch, so it is part of ECHO-203 | [Advisory lock functions](https://www.postgresql.org/docs/19/functions-admin.html) |
-| `svc/outbox_relay.rs` | Polling every second | `PgListener` with `pg_notify`. Polling stays as a slower fallback, since notifications are lost while disconnected (ECHO-215) | [`PgListener`](https://docs.rs/sqlx/0.8.6/sqlx/postgres/struct.PgListener.html), [`NOTIFY`](https://www.postgresql.org/docs/19/sql-notify.html) |
+| `svc/outbox_relay.rs` | Polling every second | `PgListener` with `pg_notify`. Polling stays as a slower fallback, since notifications are lost while disconnected (ECHO-215) | [`PgListener`](https://docs.rs/sqlx/0.9.1/sqlx/postgres/struct.PgListener.html), [`NOTIFY`](https://www.postgresql.org/docs/19/sql-notify.html) |
 
 **Checked and left alone:**
 
@@ -442,7 +441,7 @@ Each row was checked against documentation or source for the pinned version.
 
 | Where | Today | Built-in | Reference |
 | --- | --- | --- | --- |
-| `svc/main.rs:113` | No request limit | `Server::timeout`. In 0.14.9 an expired request returns `CANCELLED`, which `update_service` treats as retryable. Set it below the caller's 60 s | [`Server`](https://docs.rs/tonic/0.14.9/tonic/transport/server/struct.Server.html) |
+| ~~`svc/main.rs:113`~~ | ~~No request limit~~ | ~~`Server::timeout`. In 0.14.9 an expired request returns `CANCELLED`, which `update_service` treats as retryable. Set it below the caller's 30 s~~ | ~~[`Server`](https://docs.rs/tonic/0.14.9/tonic/transport/server/struct.Server.html)~~ |
 | `svc/main.rs:92-95` | Health registered for the health service | `set_serving::<PostgresServiceServer<PostgresGrpcService>>()`, and `set_not_serving` on shutdown | [`HealthReporter`](https://docs.rs/tonic-health/0.14.9/tonic_health/server/struct.HealthReporter.html), [gRPC health checking](https://grpc.io/docs/guides/health-checking/) |
 | `svc/service.rs:80-93` | Error details only as text | `tonic_types::StatusExt` for typed details. **Optional:** needs a new direct dependency, and no caller reads details today | [`StatusExt`](https://docs.rs/tonic-types/0.14.9/tonic_types/trait.StatusExt.html) |
 | `crates/echora_protos/build.rs:4-8` | Five `rerun-if-changed` lines | One line for the `../../protos` directory, which Cargo scans. It would also rerun for unrelated protos | [Build scripts](https://doc.rust-lang.org/cargo/reference/build-scripts.html) |
@@ -467,7 +466,7 @@ None of these were benchmarked. Measure before doing any of them for speed. ECHO
 | `Bytes` for page bodies (ECHO-212) | No body copy when decoding | Field type changes for every Rust caller |
 | Combine reads in `read_visible_anime` (about 17 to 23 queries in sequence, ECHO-212) | Fewer round trips | Larger queries that are harder to read; a snapshot uses one connection, so they cannot run in parallel |
 | Replace correlated subqueries (`db/anime_reads.rs:878-886`, `934-939`) with a join (ECHO-212) | Fewer index lookups | Check with `EXPLAIN ANALYZE` first |
-| Separate pool for the relay (ECHO-197, ECHO-212) | A busy service cannot starve the relay | More connections |
+| ~~Separate pool for the relay (ECHO-197)~~ | ~~A busy service cannot starve the relay~~ | ~~One more connection per replica~~ |
 
 **Strengths to keep:** one owned transaction per use case with a documented lock order, read-only repeatable-read snapshots, a lease-fenced outbox using `FOR UPDATE SKIP LOCKED`, no open transaction during NATS calls, compile-checked SQL, and writes that touch only changed rows.
 
@@ -552,7 +551,7 @@ These pin behaviour that a planned fix changes. A failure here is expected; a fa
 | --- | --- | --- |
 | Company batching (M9) | High | Sequential behaviour is well covered. Two saves sharing a company or source material at once are not covered at all, and that is where a wrong lock order would show |
 | Moving event encoding (H1) | High | Bytes, order and shared transaction time are covered. A failed save leaving no event is not |
-| Time limits (M5) | High | No coverage, and most tests cannot give any: `#[sqlx::test]` builds its own pool, so settings made in `connect_pool` reach only the server binary tests |
+| ~~Time limits (M5)~~ | ~~High~~ | ~~No coverage, and most tests cannot give any: `#[sqlx::test]` builds its own pool, so settings made in `connect_pool` reach only the server binary tests~~ |
 | Record hash changes (M8) | High | Hashes are compared only with each other, apart from the empty character. A format change that rewrites every record could pass |
 | Outbox batching (L8) | Medium | Event order is covered for a single entity, but not across several dependents. `tests/outbox.rs` covers the relay, not saving |
 | Error mapping (M3, M4) | Medium | Well covered here; the effect on Temporal retries is in another crate. The deadlock tests accept only success or a version conflict, so do not hide `40P01` behind a retry |
@@ -567,7 +566,7 @@ The struck-through ones are built. The others come with the change they protect.
 
 1. ~~An `INTERNAL` status contains no driver text, and the server logs the error. (ECHO-196)~~
 2. `40P01`, `23502`, `23P01`, `55P03` and `57014` are classified as intended. (ECHO-198)
-3. A blocked statement ends at the configured limit and its connection returns to the pool. The test must use `connect_pool`, not the pool from `#[sqlx::test]`. (ECHO-197)
+3. ~~A blocked statement ends at the configured limit and its connection returns to the pool. The test must use `connect_pool`, not the pool from `#[sqlx::test]`. (ECHO-197)~~
 4. The database refuses a second open review for one page, without relying on the advisory lock. Today's test repeats the answer one at a time. (ECHO-200)
 5. ~~A fixed hash for a filled-in anime, episode and character. (ECHO-195)~~
 6. An oversized gzip body is refused. (ECHO-204)
