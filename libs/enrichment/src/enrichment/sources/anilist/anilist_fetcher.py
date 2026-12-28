@@ -61,7 +61,7 @@ favourites
 stats { scoreDistribution { score amount } }
 genres
 synonyms
-tags { name description category isAdult }
+tags { name description category isAdult rank isGeneralSpoiler isMediaSpoiler }
 relations {
   edges {
     node {

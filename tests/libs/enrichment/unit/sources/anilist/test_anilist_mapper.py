@@ -336,6 +336,28 @@ def test_anime_from_anilist_adult_tag_becomes_content_warning_only() -> None:
     assert not result.get("themes")
 
 
+@pytest.mark.parametrize(
+    "rank_and_spoiler_flags",
+    [
+        {"rank": 79, "isGeneralSpoiler": True, "isMediaSpoiler": True},
+        {"rank": None, "isGeneralSpoiler": None, "isMediaSpoiler": None},
+    ],
+)
+def test_anime_from_anilist_tag_rank_and_spoiler_flags_leave_record_unchanged(
+    rank_and_spoiler_flags: dict[str, int | bool | None],
+) -> None:
+    tags = [
+        {"name": "Shounen", "category": "Demographic", "isAdult": False},
+        {"name": "Travel", "category": "Theme-Action", "isAdult": False},
+        {"name": "Pirates", "category": "Cast-Main Cast", "isAdult": False},
+        {"name": "Nudity", "category": "Theme-Ecchi", "isAdult": True},
+    ]
+    record = anime_from_anilist(
+        _anime(tags=[{**tag, **rank_and_spoiler_flags} for tag in tags])
+    )
+    assert record == anime_from_anilist(_anime(tags=tags))
+
+
 def test_anime_from_anilist_animation_studios_and_other_companies_get_roles() -> None:
     result = anime_from_anilist(
         _anime(
