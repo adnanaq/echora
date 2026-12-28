@@ -50,6 +50,7 @@ use echora_protos::postgres_service_proto::v1::{
 use echora_protos::shared_proto::v1::{
     EntityType as ProtoEntityType, PageKey, PageResponse, PageSource, StoredPage,
 };
+use temporal_workflows::testing::start_local_environment;
 use temporal_workflows::{
     RefreshAnimeOutcome, RefreshAnimeWorkflow, RefreshEntityInput, RefreshOutcome, RefreshTrigger,
     UPDATE_SERVICE_TASK_QUEUE, build_refresh_anime_workflow_id, encode_workflow_input,
@@ -57,6 +58,7 @@ use temporal_workflows::{
 use temporalio_client::{
     Client, NamespacedClient as _, WorkflowGetResultOptions, WorkflowStartOptions,
 };
+use temporalio_sdk::testing::{LocalServer, WorkflowEnvironment};
 use tonic::metadata::MetadataValue;
 use tonic::{Code, Request, Response, Status};
 use update_service::{FETCH_ERROR_METADATA_KEY, FETCH_ERROR_PROVIDER_BLOCKED};
@@ -834,4 +836,33 @@ pub async fn complete_refresh_workflow(
     ensure!(outcome.anime_id == anime_id);
     ensure!(outcome.final_outcome == Some(RefreshOutcome::Succeeded));
     Ok(())
+}
+
+const MAX_PORT_BIND_ATTEMPTS: usize = 3;
+
+/// Starts a local Temporal dev server on a free port and returns it with its address.
+pub async fn start_local_environment_on_free_port()
+-> anyhow::Result<(WorkflowEnvironment<LocalServer>, String)> {
+    retry_on_free_port(async |port| Ok(start_local_environment(Some(port)).await?)).await
+}
+
+/// Starts a dev server with `start_environment` on a free port and returns it with its address.
+///
+/// Retries with another port, since a parallel test can take the chosen port before Temporal
+/// binds it.
+pub async fn retry_on_free_port(
+    start_environment: impl AsyncFn(u16) -> anyhow::Result<WorkflowEnvironment<LocalServer>>,
+) -> anyhow::Result<(WorkflowEnvironment<LocalServer>, String)> {
+    let mut last_error = None;
+    for _ in 0..MAX_PORT_BIND_ATTEMPTS {
+        let port = find_free_port()?;
+        match start_environment(port).await {
+            Ok(environment) => return Ok((environment, format!("127.0.0.1:{port}"))),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(anyhow::anyhow!(
+        "failed to start local Temporal dev server after {MAX_PORT_BIND_ATTEMPTS} attempts: \
+         {last_error:?}"
+    ))
 }

@@ -7,37 +7,18 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, bail, ensure};
-use support::{complete_refresh_workflow, find_free_port, start_mock_grpc_server};
-use temporal_workflows::testing::start_local_environment;
+use support::{
+    complete_refresh_workflow, start_local_environment_on_free_port, start_mock_grpc_server,
+};
 use temporal_workflows::{DEFAULT_TEMPORAL_NAMESPACE, SECONDS_PER_DAY};
 use temporalio_client::tonic::Request;
 use temporalio_common::protos::temporal::api::enums::v1::TaskQueueType;
 use temporalio_common::protos::temporal::api::taskqueue::v1::TaskQueue;
 use temporalio_common::protos::temporal::api::workflowservice::v1::DescribeTaskQueueRequest;
-use temporalio_sdk::testing::{LocalServer, WorkflowEnvironment};
 use uuid::Uuid;
 
 const PROCESS_WAIT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
-const MAX_PORT_BIND_ATTEMPTS: usize = 3;
-
-/// Starts a local Temporal dev server on an ephemeral port, retrying if another parallel
-/// test grabs the chosen port before Temporal binds it.
-async fn start_local_environment_on_free_port()
--> anyhow::Result<(WorkflowEnvironment<LocalServer>, String)> {
-    let mut last_error = None;
-    for _ in 0..MAX_PORT_BIND_ATTEMPTS {
-        let port = find_free_port()?;
-        match start_local_environment(Some(port)).await {
-            Ok(environment) => return Ok((environment, format!("127.0.0.1:{port}"))),
-            Err(error) => last_error = Some(error),
-        }
-    }
-    Err(anyhow::anyhow!(
-        "failed to start local Temporal dev server after {MAX_PORT_BIND_ATTEMPTS} attempts: \
-         {last_error:?}"
-    ))
-}
 
 struct WorkerProcess {
     child: Child,
