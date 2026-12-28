@@ -439,7 +439,7 @@ Our goal is **hardware-agnostic efficiency** so optimizations carry over to any 
 ### 2.4 Observability Requirements (Aligned with `docs/observability.md`)
 
 - **Telemetry Bootstrap:** Reuse `common::init_telemetry("echora-backend", &settings)` (`tracing` JSON logs with `trace_id`/`span_id` + OTLP gRPC `:4317`).
-- **Workspace Gap Identified (`GAP-10`):** `crates/common/src/telemetry.rs` must register `global::set_text_map_propagator(TraceContextPropagator::new())` during `init_telemetry` so W3C `traceparent`/`tracestate` works across all Rust services.
+- ~~**Workspace Gap Identified (`GAP-10`):** `crates/common/src/telemetry.rs` must register `global::set_text_map_propagator(TraceContextPropagator::new())` during `init_telemetry` so W3C `traceparent`/`tracestate` works across all Rust services. (ECHO-196)~~
 - **End-to-End Trace Propagation:**
   1. Incoming HTTP (`axum` middleware): extract `traceparent` via `opentelemetry-http::HeaderExtractor` and attach to root HTTP span.
   2. GraphQL execution: attach `async-graphql`'s **`tracing` extension** (bridges into workspace `tracing-opentelemetry = 0.33` without `opentelemetry` crate version skew; scalar field tracing disabled to prevent span explosion).

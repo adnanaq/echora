@@ -303,35 +303,58 @@ impl Error {
     pub fn is_database(&self) -> bool {
         matches!(self.kind, ErrorKind::Database(_))
     }
+
+    /// Returns the error's message without the backtrace [`Display`](fmt::Display) adds.
+    ///
+    /// Use it for text sent to a caller, who has no use for the server's stack.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use postgres_db::Error;
+    ///
+    /// let stale_save = Error::version_conflict("expected version 1, found 2");
+    /// assert_eq!(
+    ///     stale_save.format_without_backtrace(),
+    ///     "version conflict: expected version 1, found 2"
+    /// );
+    /// ```
+    #[must_use]
+    pub fn format_without_backtrace(&self) -> String {
+        self.kind.to_string()
+    }
+}
+
+impl fmt::Display for ErrorKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFound(None) => write!(formatter, "record not found"),
+            Self::NotFound(Some(message)) => write!(formatter, "record not found: {message}"),
+            Self::InvalidArgument(message) => write!(formatter, "invalid argument: {message}"),
+            Self::InvalidKey(err) => write!(formatter, "invalid argument: {err}"),
+            Self::PreconditionFailed(message) => {
+                write!(formatter, "precondition failed: {message}")
+            }
+            Self::VersionConflict(message) => write!(formatter, "version conflict: {message}"),
+            Self::UniqueViolation(message) => {
+                write!(formatter, "unique constraint violation: {message}")
+            }
+            Self::ForeignKeyViolation(message) => {
+                write!(formatter, "foreign key constraint violation: {message}")
+            }
+            Self::Migration(err) => write!(formatter, "migration failed: {err}"),
+            Self::Database(err) => write!(formatter, "database error: {err}"),
+        }
+    }
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.kind {
-            ErrorKind::NotFound(None) => write!(formatter, "record not found"),
-            ErrorKind::NotFound(Some(message)) => write!(formatter, "record not found: {message}"),
-            ErrorKind::InvalidArgument(message) => write!(formatter, "invalid argument: {message}"),
-            ErrorKind::InvalidKey(err) => write!(formatter, "invalid argument: {err}"),
-            ErrorKind::PreconditionFailed(message) => {
-                write!(formatter, "precondition failed: {message}")
-            }
-            ErrorKind::VersionConflict(message) => write!(formatter, "version conflict: {message}"),
-            ErrorKind::UniqueViolation(message) => {
-                write!(formatter, "unique constraint violation: {message}")
-            }
-            ErrorKind::ForeignKeyViolation(message) => {
-                write!(formatter, "foreign key constraint violation: {message}")
-            }
-            ErrorKind::Migration(err) => write!(formatter, "migration failed: {err}"),
-            ErrorKind::Database(err) => write!(formatter, "database error: {err}"),
+        write!(formatter, "{}", self.kind)?;
+        if self.backtrace.status() == BacktraceStatus::Captured {
+            write!(formatter, "\n\nbacktrace:\n{}", self.backtrace)?;
         }
-        .and_then(|()| {
-            if self.backtrace.status() == BacktraceStatus::Captured {
-                write!(formatter, "\n\nbacktrace:\n{}", self.backtrace)
-            } else {
-                Ok(())
-            }
-        })
+        Ok(())
     }
 }
 
@@ -537,5 +560,18 @@ mod tests {
 
         assert!(traced_text.starts_with("record not found\n\nbacktrace:\n"));
         assert_eq!(untraced_error.to_string(), "record not found");
+    }
+
+    #[test]
+    fn format_without_backtrace_captured_backtrace_returns_message_only() {
+        let traced_error = Error {
+            kind: ErrorKind::VersionConflict("expected version 1, found 2".to_owned()),
+            backtrace: Backtrace::force_capture(),
+        };
+
+        assert_eq!(
+            traced_error.format_without_backtrace(),
+            "version conflict: expected version 1, found 2"
+        );
     }
 }

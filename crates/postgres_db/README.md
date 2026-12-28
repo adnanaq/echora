@@ -68,7 +68,7 @@ Every paged list takes a `page_size` from 1 to `echora_domain::MAX_PAGE_SIZE`, a
 - `is_unique_violation()` and `is_foreign_key_violation()` for constraints PostgreSQL enforced;
 - `is_migration()` and `is_database()` for everything else.
 
-When `RUST_BACKTRACE` is set, the error also captures a backtrace and prints it after the message.
+When `RUST_BACKTRACE` is set, the error also captures a backtrace and prints it after the message. `format_without_backtrace()` returns the message alone, for text sent to a caller.
 
 ## Log Events
 

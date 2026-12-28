@@ -248,21 +248,23 @@ transaction.commit().await?;
 ```rust
 // crates/postgres_service: the one place library errors become gRPC statuses (ECHO-97)
 fn map_db_error(error: &postgres_db::Error) -> Status {
-    if error.is_version_conflict() {
-        Status::aborted(error.to_string())
+    let code = if error.is_version_conflict() {
+        Code::Aborted
     } else if error.is_not_found() {
-        Status::not_found(error.to_string())
+        Code::NotFound
     } else if error.is_invalid_argument() || error.is_foreign_key_violation() {
-        Status::invalid_argument(error.to_string())
-    } else if error.is_unique_violation() {
-        Status::failed_precondition(error.to_string())
+        Code::InvalidArgument
+    } else if error.is_unique_violation() || error.is_precondition_failed() {
+        Code::FailedPrecondition
     } else {
-        Status::internal(error.to_string())
-    }
+        // Logs the full error here, then hides it from the caller (ECHO-196)
+        return Status::internal(INTERNAL_ERROR_MESSAGE);
+    };
+    Status::new(code, error.format_without_backtrace())
 }
 ```
 
-The `INTERNAL` branch sends the driver's text to the caller and logs nothing. It becomes a logged error with a fixed message. (ECHO-196)
+The `INTERNAL` branch logs the full error inside the request's trace and sends the caller a fixed message. (~~ECHO-196~~)
 
 **Where the event is built.** Today `postgres_db` builds and encodes the event and picks its subject, as above. `postgres_service` will hand the save an encoder that returns the subject and the encoded payload, and `postgres_db` only stores them. The encoder still runs inside the save's transaction, since the event holds values read under lock (version, database time). (ECHO-202) A save that notifies several entities writes its outbox rows in one statement and keeps their order, since the relay publishes in that order. (ECHO-205) See [[postgres_integration_architecture_decision#Where Each Rule Lives|PostgreSQL Service]].
 

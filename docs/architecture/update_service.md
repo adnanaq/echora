@@ -337,7 +337,7 @@ Starting values, tuned once real runs are measured:
 
 - Temporal owns retries: `RetryPolicy` with 5 attempts in `temporal_workflows` ([retry policies](https://docs.temporal.io/encyclopedia/retry-policies)). Neither `postgres_db` nor `postgres_service` retries requests. The outbox relay's own retry loop is separate and appropriate.
 - `map_grpc_status` (`crates/update_service/src/grpc_clients.rs`) turns status codes into retryable or non-retryable failures, and `temporal_workflows` turns those into `ApplicationFailure` ([Rust activities](https://docs.temporal.io/develop/rust/activities/basics)). A change to which status the PostgreSQL Service returns for temporary failures (ECHO-198) or unreadable stored data (ECHO-199) therefore changes the server and this client together. `DATA_LOSS`, if it is used, becomes non-retryable here in the same change.
-- The status message becomes the activity's failure message. Until internal errors get a fixed message (ECHO-196), database text can also end up in workflow history.
+- The status message becomes the activity's failure message. Internal errors have a fixed message, so database text stays out of workflow history. (~~ECHO-196~~)
 - The backoff in `crates/postgres_db/src/scheduling.rs` decides when an entity is next due, over days. It is not a request retry and does not duplicate Temporal.
 
 ---

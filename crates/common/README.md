@@ -30,7 +30,8 @@ Booleans accept `1`, `true`, `yes`, `on` and `0`, `false`, `no`, `off`, in any c
 `init_telemetry(service_name, &settings)` installs the global `tracing` subscriber once per process, and returns a `TelemetryGuard`. Keep the guard alive for the life of the program. Dropping it flushes the spans and metrics still waiting to be sent.
 
 - Log lines are JSON, filtered by `LOG_LEVEL`, or by `RUST_LOG` when that is set.
-- Spans and metrics go to the OTLP collector when `OTEL_ENABLED` and their own switch are on.
+- Spans and metrics go to the OTLP collector when `OTEL_ENABLED` and their own switch are on. The log filter applies to spans too.
+- While spans are exported, the global propagator reads and writes W3C `traceparent` headers, so a service can join its caller's trace.
 - Every event has a name and a message template, such as `telemetry.initialized`, so logs can be searched by event.
 
 ## Errors
