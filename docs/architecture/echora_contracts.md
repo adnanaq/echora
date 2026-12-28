@@ -126,6 +126,39 @@ The PostgreSQL Service turns each proto message into columns and rows, and back.
 
 A field change then fails in this order: the contract script, if `anime.proto` was not updated with `anime.py`; the Rust build, if the save does not handle the field or value; `cargo sqlx prepare`, if the save's SQL names a column no migration created; and `scripts/check_postgres_schema.py`, if no migration inserts the new enum value, or the field's table or column is not named after it by the naming rule in [[Database Schema#Naming Rule|Database Schema]].
 
+### Where the Rust crates use Protobuf
+
+> **Linear:** ECHO-202, ECHO-207, ECHO-210
+
+- `echora_protos` compiles every `.proto` once with prost 0.14 and tonic 0.14. Map fields are `BTreeMap` (`btree_map(["."])`), so encoding is deterministic, which the record hashes rely on. `bytes` fields are the default `Vec<u8>`.
+- `echora_domain` converts `PageKey` and `EntityType` to and from their proto messages with `From` and `TryFrom`, behind an optional `proto` feature. This is the pattern the rest of the workspace should follow.
+- `postgres_service` and `update_service::grpc_clients` are gRPC boundaries, so Protobuf belongs there. `update_service` passes `LoadAnimeResponse` fields straight into `MergeAnimeRequest` and the merged record straight into `SaveAnimeRequest`, with no remapping.
+- `temporal_workflows` and `event_bus` use no Protobuf types, apart from `event_bus` naming the event messages in its docs.
+- `postgres_db` uses Protobuf in six files, which end with ECHO-202 and ECHO-207.
+  - `outbox.rs`, `anime.rs` and `episode.rs` build `CatalogueEvent`, `AnimeStatusChangedNotification` and `EpisodeAiredNotification`.
+  - `lookup_text.rs` implements `LookupText` on proto enums, so storage text is keyed on gRPC types.
+  - `provider_page.rs` and `approval.rs` encode and decode a proto `PageKey` stored in `approval_request.proposal`.
+  - `anime.rs` exports `to_proto_timestamp`.
+
+What works well and stays:
+
+- All Rust bindings come from one crate, `echora_protos`.
+- CI runs `buf lint`, regenerates stubs and fails on drift.
+- Mapping code destructures messages in full, so a new field fails the build until it is handled.
+- Tests pin the stored event bytes and the page key bytes.
+
+What needs attention:
+
+- Protobuf is in the persistence API (H1). Keeping it at the boundaries is the plan (ECHO-202, ECHO-207), and the conversions can follow the `proto` feature `echora_domain` already has for `PageKey`.
+- The service contract has no breaking-change check (M1). Which contract checks and request limits are wanted before launch is still open (ECHO-210). How contracts are checked once services live in separate repositories is ECHO-179.
+- Validation differs by path (L13), and some enum-like values are strings on the wire (L11).
+
+**Protobuf libraries.** The workspace keeps prost and tonic. The services wait on PostgreSQL, providers and the merge, so a faster codec gains little, and switching to buffa would also replace tonic.
+
+- prost 0.14 with tonic 0.14 is what the workspace uses.
+- Google's protobuf v4 crate is built on the upb C library, needs a C compiler and ships no RPC layer ([summary](https://www.prismnews.com/hobbies/rust-programming/anthropic-releases-buffa-a-rust-native-protobuf-with-zero)).
+- buffa (published by Anthropic, pre-1.0, version 0.2) generates zero-copy view types and pairs with ConnectRPC rather than tonic ([repository](https://github.com/anthropics/buffa)). Users report decoding 2.9 to 4.9 times faster than prost on byte-heavy data ([StreamingFast](https://www.streamingfast.io/blog/substreams-0-8-0-buffa-faster-backfills)), while its author reports about 4% more throughput for services that wait on a database ([write-up](https://medium.com/@iainmcgin/zero-copy-protobuf-and-connectrpc-for-rust-69bda8ac0f02)). Both figures come from the project and its users.
+
 ## Changing a Field
 
 ### Messages PostgreSQL stores
@@ -140,6 +173,18 @@ Protobuf bytes name fields by number, so renumbering a field would make every st
 - `CatalogueEvent`, which the outbox stores before publishing.
 
 `buf breaking` runs on these from that migration on.
+
+Two of these stop being stored as Protobuf. A corrected value becomes plain text (ECHO-132), and a dead-page review stores its page as columns (ECHO-200). The other approval kinds, such as `ai_draft` and `review_case`, keep using `proposal`. Each is a snapshot for one decision, and `postgres_db` never decodes it. Decided requests are kept, so the rule against reusing field numbers still applies to them.
+
+#### Encoded bytes are not an identity
+
+Protobuf's own guidance says [serialization is not canonical](https://protobuf.dev/programming-guides/serialization-not-canonical/) and that hashes of serialized messages are fragile. Nothing is in production, so new stored formats, record hashes (ECHO-213) and lock keys (ECHO-203) are cheap today and expensive after launch, and these changes happen first:
+
+- **Record hashes** (M8). Ordered map fields (`btree_map`) and a format version in each hash lower the risk today. A prost upgrade that changed the bytes would save every record again, not corrupt it. ECHO-213 replaces these hashes.
+- **Approval proposals** (M2). Here a byte change would be worse. An open request would no longer match, so it could be duplicated or never closed. ECHO-200 stores the page as columns instead.
+- **Corrections** (C8). Their values are stored Protobuf too, and unlike the others cannot be rebuilt from provider pages. ECHO-132 stores them as text instead.
+
+The M numbers are described in [[postgres_integration_architecture_decision#Planned Fixes|PostgreSQL Service]], and the C numbers in [[Database Schema#Known gaps|Database Schema]].
 
 ### Before production
 

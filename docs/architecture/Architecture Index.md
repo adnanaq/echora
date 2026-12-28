@@ -23,7 +23,7 @@ The starting point for Echora's architecture documents. Each document describes 
 - **NATS carries notices after a commit.** The PostgreSQL Service's outbox is the only publisher of catalogue events. Consumers read the current state back over gRPC.
 - **The backend is the frontend's only entry point.** It routes each request to the service that owns the data.
 - **Entities are built from provider pages.** Works, episodes and characters each have their own pages, refresh and events. Pages are stored as received, and each entity is mapped and merged from them, with approved corrections applied on top.
-- **Every field is a column or a table.** PostgreSQL holds no JSONB. The schema is normalized to fifth normal form, and every table and column is named after the model field it stores.
+- **Every field is a column or a table.** PostgreSQL holds no JSONB. The schema is in third normal form or higher (ECHO-217), and every table and column is named after the model field it stores.
 - **IDs are UUIDv7, assigned once when an entity is first created,** and never derived from provider URLs.
 - **Echora writes its own synopses.** Provider synopses are never shown. The Agent Service writes each work's synopsis, and until it exists works show none.
 
@@ -39,12 +39,12 @@ The starting point for Echora's architecture documents. Each document describes 
 ### PostgreSQL Service
 🗄️ **[[postgres_integration_architecture_decision|PostgreSQL Service]]**
 
-Why one Rust service in this repository owns the database, what it does and does not do, its gRPC callers, its tech stack, and the Rust workspace in `crates/` (`common`, `postgres_db`, `temporal_workflows`, `postgres_service`, `update_service`).
+Why one Rust service in this repository owns the database, what it does and does not do, its gRPC callers, its tech stack, and the Rust workspace in `crates/` (`common`, `postgres_db`, `temporal_workflows`, `postgres_service`, `update_service`). Also which crate each rule belongs in, the planned fixes with their issues, and the tests that guard the refactor.
 
 ### Database Schema
 🗄️ **[[Database Schema]]**
 
-The full DDL, normalized to fifth normal form with no JSONB: provider pages and their raw responses, the links from works, episodes and characters to their pages, every field of the canonical models, relations, corrections, AI-written text, the approval queue and the outbox. Also maps every model field to its table, and covers deduplication, refresh queries and the knowledge graph: its nodes, its one edge vocabulary, relation provenance, franchises and the graph reads.
+The full DDL, in third normal form or higher with no JSONB, and the design of corrections and member edits: provider pages and their raw responses, the links from works, episodes and characters to their pages, every field of the canonical models, relations, corrections, AI-written text, the approval queue and the outbox. Also maps every model field to its table, and covers deduplication, refresh queries and the knowledge graph: its nodes, its one edge vocabulary, relation provenance, franchises and the graph reads.
 
 ### Update Service
 🔄 **[[update_service|Update Service]]**
@@ -205,6 +205,60 @@ Tracked in the Linear initiative "Catalogue platform". Cleanup issues follow the
 8. **Knowledge graph** reads and franchises, with the franchise link check sending its candidates to the approval queue. P-ECHO-22
 9. **Agent Service** for every AI-only field (P-ECHO-14), then the **Users Service** and **Notification Service**. ~~ECHO-154 (design)~~, ~~ECHO-156 (first spike)~~, ~~ECHO-157 to ECHO-161~~, ECHO-162 to ECHO-165, ~~ECHO-166~~, ~~ECHO-168~~ (schema, merges, PostgreSQL and Enrichment methods, the refresh's run start, alerts, proto stubs), ECHO-167 (approvals), ECHO-171 to ECHO-175 (vLLM/SearXNG infra, `libs/agent_orchestration`, `libs/agent_workflows`, `apps/agent_service` worker, feel pass), ECHO-91, ECHO-96, ECHO-115; Users Service and Notification Service projects
 10. **People** (staff and voice actors), last. People project
+
+### PostgreSQL Service, words and member edits
+
+The order of the refactor of `postgres_db` and `postgres_service`, and of the tables that must be ready before real data is loaded. "Waits for" lists issues that must be finished first. In the last column, H, M and L numbers are in [[postgres_integration_architecture_decision#Planned Fixes|PostgreSQL Service]], and C numbers in [[Database Schema#Known gaps|Database Schema]]. What has to be ready now and what can wait is in [[Database Schema#Ready now, built later|Database Schema]].
+
+| # | Issue | What changes | Priority | Waits for | Fixes |
+| --- | --- | --- | --- | --- | --- |
+| ~~1~~ | ~~ECHO-195~~ | ~~Add the missing regression tests, including corrections~~ | ~~High~~ |  | Missing tests, C1, C2 |
+| 2 | ECHO-196 | Fixed message for internal errors, with the real error logged | High |  | H2 |
+| 3 | ECHO-216 | Fetch AniList's tag rank and spoiler flags. **Before the full seed load** | High |  | C6 |
+| 4 | ECHO-225 | Fix the word key rule and give themes a key. **Before the full seed load** | High |  | C10, C11 |
+| 5 | ECHO-224 | A hiatus ends when the provider removes it, and past ones can be read. **Before launch.** Independent of the rest | Medium |  | C9 |
+| 6 | ECHO-201 | Health check knows the service's name and reports shutdown | Low |  | L16 |
+| 7 | ECHO-203 | Replace hand-written helpers, duplicated code and the pair lock key | Low |  | L1 to L7, L9, L10 |
+| 8 | ECHO-197 | Time limits on requests, statements and lock waits | High |  | M5 |
+| 9 | ECHO-198 | Temporary database failures return `UNAVAILABLE` | Medium |  | M3 |
+| 10 | ECHO-199 | One error for unreadable stored data | Medium |  | M4 |
+| 11 | ECHO-200 | A dead-page review stores its page as columns, and the database allows one open review per page | Medium |  | M2 |
+| 12 | ECHO-132 | **Tables only:** text values, correction history, who made each change, and the columns of a suggested edit. **Before the first real correction.** The rest comes later | Not set |  | C3, C5, C8 |
+| 13 | ECHO-204 | Limit decompressed size, and move heavy work off the async threads | Medium |  | M6 |
+| 14 | ECHO-213 | Record hashes no longer depend on Protobuf bytes | Medium | ECHO-195 | M8 |
+| 15 | ECHO-205 | Write a save's events in one statement | Low | ECHO-195 | L8 |
+| 16 | ECHO-215 | Wake the outbox relay when a save commits | Low | ECHO-205 | L14 |
+| 17 | ECHO-206 | Hide functions that only tests use | Low |  | M10 |
+| 18 | ECHO-207 | Domain enums instead of strings and proto enums | Medium | ECHO-195, ECHO-213 | M12, part of H1 |
+| 19 | ECHO-202 | Take Protobuf and event routing out of `postgres_db` | High | ECHO-195, ECHO-200, ECHO-205, ECHO-207 | H1 |
+| 20 | ECHO-217 | Character fields and sections as rows. **Before characters are loaded (ECHO-135).** Editing them comes with the rest of ECHO-132. No character type or trait groups | Medium | ECHO-195, ECHO-213 | Character fields |
+| 21 | ECHO-218 | Collect the character data we drop today, and clean up field names | Medium | ECHO-217 | Character fields |
+| 22 | ECHO-214 | Clearer tests that depend less on timing | Low |  | Problems in the tests |
+| 23 | ECHO-208 | Move business rules to `echora_domain`, starting with the list of correctable fields | Medium | ECHO-195 | M7, C1, C2 |
+| 24 | ECHO-209 | Reads get their own types | Low | ECHO-207 | M13 |
+| 25 | ECHO-210 | Research: contract checks and request limits | Low |  | M1, L11, L12, L13 |
+| 26 | ECHO-212 | Research: which speed changes are worth making | Low | ECHO-136 | L17, performance options |
+| 27 | ECHO-211 | Split the oversized files | Low | ECHO-202, ECHO-208 | M11, L15 |
+| 28 | ECHO-132 | **Later.** The rest: write corrections, and refuse those the merge cannot apply | Not set | ECHO-208, for the shared field list | C1, C2, C4 |
+| 29 | ECHO-219 | **Later.** Approved edits can add and remove an anime's words (tags, genres, themes, demographics) and synonyms | Medium | ECHO-132 | C1 |
+| 30 | ECHO-222 | **Later.** Approved edits can add and remove a character's nicknames, name variations and traits. Can start as soon as ECHO-219 is done | Medium | ECHO-219 | C1 |
+| 31 | ECHO-221 | **Later.** Sections of text for anime and episodes. Can start as soon as ECHO-217 is done | Medium | ECHO-217 | Sections |
+| 32 | ECHO-223 | **Later.** Story arcs for anime, and the arc of each episode | Medium | ECHO-132 | Story arcs |
+| 33 | ECHO-220 | Relationships between characters. **Later**, once its open questions are settled | Low |  | Character relationships |
+
+Other issues that touch this work:
+
+| Issue | How it relates |
+| --- | --- |
+| ECHO-134 | Merges duplicate companies and source material, and all company and source material work stays there. Also covers M9 and the missing test for two saves sharing a company. Waits for ECHO-133 |
+| ECHO-114 | Fills search from the database. Word keys must be settled before it |
+| ECHO-135 | Loads the characters. ECHO-217 comes before it |
+| ECHO-136 | The benchmark that ECHO-212 needs |
+| ECHO-162, ECHO-163, ECHO-167 | Add methods that would be written in the new shape if ECHO-202 lands first |
+| ECHO-179 | How contracts are checked once services live in separate repositories |
+| ECHO-188 | Fills characters from the AniDB data stored with works |
+| ECHO-194 | Updates search when a shared word changes. Joining or renaming words can reuse it. Works that use the word are updated in small background batches, never inside one approval |
+| ECHO-182 | Sends the Rust logs to Loki, where the errors from ECHO-196 become searchable |
 
 ## External Resources
 
