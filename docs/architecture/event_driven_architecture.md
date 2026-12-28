@@ -199,7 +199,7 @@ const ANIME_UPDATED_SUBJECT: &str = "anime.updated";
 const HASH_FORMAT_PREFIX: &str = "1:";
 
 let mut transaction = pool.begin().await?;
-// Version-prefixed canonical hash of everything the save writes: the work and its episode list
+// Version-prefixed hash of the named fields of everything the save writes: the work and its episode list
 let record_hash = format!("{HASH_FORMAT_PREFIX}{}", hash_merged_record(&merged_anime, &episodes));
 
 let stored_work = sqlx::query!(

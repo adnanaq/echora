@@ -10,7 +10,6 @@
     reason = "each integration test binary uses a subset of the shared mock helpers"
 )]
 
-use std::net::TcpListener;
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -57,6 +56,7 @@ use temporal_workflows::{
 use temporalio_client::{
     Client, NamespacedClient as _, WorkflowGetResultOptions, WorkflowStartOptions,
 };
+use temporalio_common::protos::temporal::api::operatorservice::v1::ListClustersRequest;
 use tonic::metadata::MetadataValue;
 use tonic::{Code, Request, Response, Status};
 use update_service::{FETCH_ERROR_METADATA_KEY, FETCH_ERROR_PROVIDER_BLOCKED};
@@ -761,11 +761,6 @@ impl EnrichmentService for ConfigurableCatalogueMock {
     }
 }
 
-/// Finds an unused ephemeral TCP port on loopback.
-pub fn find_free_port() -> anyhow::Result<u16> {
-    Ok(TcpListener::bind("127.0.0.1:0")?.local_addr()?.port())
-}
-
 /// Starts a configurable in-process gzip gRPC server backed by `state`.
 pub async fn start_configurable_mock_grpc_server(
     state: Arc<Mutex<MockCatalogueState>>,
@@ -834,4 +829,23 @@ pub async fn complete_refresh_workflow(
     ensure!(outcome.anime_id == anime_id);
     ensure!(outcome.final_outcome == Some(RefreshOutcome::Succeeded));
     Ok(())
+}
+
+/// Reads the `host:port` address of a Temporal dev server from the server itself.
+///
+/// Tests leave the port to the SDK, which keeps it reserved while the server starts. A port
+/// picked here could be given to the server's own HTTP API too, and the server would not start.
+pub async fn read_server_address(client: &Client) -> anyhow::Result<String> {
+    let listed_clusters = client
+        .connection()
+        .operator_service()
+        .list_clusters(Request::new(ListClustersRequest::default()))
+        .await?
+        .into_inner();
+    listed_clusters
+        .clusters
+        .into_iter()
+        .next()
+        .map(|cluster| cluster.address)
+        .context("the Temporal dev server lists no cluster")
 }

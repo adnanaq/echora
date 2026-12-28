@@ -5,16 +5,17 @@ use postgres_db::{
     EpisodeCharacterInput, EpisodeListEntry, EpisodeReference, EpisodeStreamingInput,
     EpisodeTitleInput, PageSource, SaveEpisodeInput,
 };
-use prost::Message as _;
-use sha2::{Digest as _, Sha256};
 use tonic::Status;
 
 use crate::anime_mapping::parse_proto_timestamp;
-use crate::anime_relations_mapping::{build_page_source_from_url, parse_character_target_from_url};
+use crate::anime_relations_mapping::{
+    build_page_source_from_url, find_entity_type_text, parse_character_target_from_url,
+};
+use crate::record_hash::{HashedRecord, RecordFields, compute_record_hash};
 use crate::service::postgres_service_proto::v1::SaveEpisodeRequest;
 use crate::service::shared_proto::v1::{
     CharacterRole, Episode, EpisodeCharacter, EpisodeListEntry as ProtoEpisodeListEntry,
-    EpisodeReference as ProtoEpisodeReference, PageKey as ProtoPageKey,
+    EpisodeReference as ProtoEpisodeReference, EpisodeStaff, PageKey as ProtoPageKey,
     PageSource as ProtoPageSource,
 };
 use crate::service::{
@@ -24,7 +25,7 @@ use crate::service::{
 use postgres_db::LookupText as _;
 
 /// Current canonical hash format prefix embedded in `episode.merged_record_hash`.
-const EPISODE_HASH_FORMAT: u16 = 1;
+const EPISODE_HASH_FORMAT: u16 = 2;
 
 /// Maps repeated proto `EpisodeReference` messages into `postgres_db` [`EpisodeReference`]s.
 ///
@@ -285,28 +286,143 @@ pub(crate) fn map_character_role(enum_number: i32) -> Result<&'static str, Statu
         .ok_or_else(|| Status::invalid_argument("CharacterRole must be specified"))
 }
 
-/// Computes a deterministic SHA-256 hex digest over a canonicalized [`Episode`].
-///
-/// The AI-only `synopsis` and `spoilers` are cleared, since the save never writes them.
+/// Computes the change hash of an episode save from its named fields.
 #[must_use]
 pub fn compute_save_episode_hash(episode: &Episode) -> String {
-    let mut canonical_episode = episode.clone();
-    canonical_episode.synopsis = None;
-    canonical_episode.spoilers = None;
-    canonical_episode.images.sort();
-    canonical_episode.sources.sort();
-    for character in &mut canonical_episode.characters {
-        character.sources.sort();
-    }
-    canonical_episode.characters.sort_by(|left, right| {
-        (&left.name, left.role, &left.sources).cmp(&(&right.name, right.role, &right.sources))
-    });
+    compute_record_hash(EPISODE_HASH_FORMAT, |fields| {
+        episode.add_hashed_fields(fields);
+    })
+}
 
-    let mut hasher = Sha256::new();
-    let encoded_bytes = canonical_episode.encode_to_vec();
-    hasher.update(encoded_bytes.len().to_be_bytes());
-    hasher.update(&encoded_bytes);
-    format!("{EPISODE_HASH_FORMAT}:{:x}", hasher.finalize())
+/// Leaves out the AI-only `synopsis` and `spoilers`, since the save never writes them.
+impl HashedRecord for Episode {
+    fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
+        let Self {
+            aired_at,
+            anime_id,
+            duration_seconds,
+            episode_number,
+            is_filler,
+            id,
+            entity_type,
+            is_recap,
+            score,
+            season_number,
+            synopsis: _,
+            title,
+            title_japanese,
+            title_romaji,
+            images,
+            streaming,
+            sources,
+            characters,
+            staff,
+            titles,
+            spoilers: _,
+        } = self;
+        fields.add_optional_timestamp("aired_at", aired_at.as_ref());
+        fields.add_optional_text("anime_id", anime_id.as_deref());
+        fields.add_optional_number("duration_seconds", *duration_seconds);
+        fields.add_number("episode_number", *episode_number);
+        fields.add_flag("is_filler", *is_filler);
+        fields.add_optional_text("id", id.as_deref());
+        fields.add_enum_text(
+            "entity_type",
+            *entity_type,
+            find_entity_type_text(*entity_type),
+        );
+        fields.add_flag("is_recap", *is_recap);
+        fields.add_optional_decimal("score", *score);
+        fields.add_optional_number("season_number", *season_number);
+        fields.add_text("title", title);
+        fields.add_optional_text("title_japanese", title_japanese.as_deref());
+        fields.add_optional_text("title_romaji", title_romaji.as_deref());
+        fields.add_unordered_texts("images", images);
+        fields.add_value_map("streaming", streaming);
+        fields.add_unordered_texts("sources", sources);
+        fields.add_unordered_records("characters", characters);
+        fields.add_ordered_records("staff", staff);
+        fields.add_value_map("titles", titles);
+    }
+}
+
+impl HashedRecord for EpisodeCharacter {
+    fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
+        let Self {
+            name,
+            role,
+            sources,
+            voice_actors,
+        } = self;
+        fields.add_text("name", name);
+        fields.add_lookup_value::<CharacterRole>("role", *role);
+        fields.add_unordered_texts("sources", sources);
+        fields.add_ordered_records("voice_actors", voice_actors);
+    }
+}
+
+impl HashedRecord for EpisodeStaff {
+    fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
+        let Self {
+            name,
+            role,
+            sources,
+        } = self;
+        fields.add_text("name", name);
+        fields.add_text("role", role);
+        fields.add_ordered_values("sources", sources);
+    }
+}
+
+impl HashedRecord for ProtoEpisodeReference {
+    fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
+        let Self {
+            episode_id,
+            episode_number,
+            title,
+            page_sources,
+            list_entries,
+        } = self;
+        fields.add_text("episode_id", episode_id);
+        fields.add_number("episode_number", *episode_number);
+        fields.add_text("title", title);
+        fields.add_unordered_records("page_sources", page_sources);
+        fields.add_unordered_records("list_entries", list_entries);
+    }
+}
+
+impl HashedRecord for ProtoEpisodeListEntry {
+    fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
+        let Self {
+            provider,
+            title,
+            aired_at,
+            duration_seconds,
+            is_filler,
+            is_recap,
+        } = self;
+        fields.add_text("provider", provider);
+        fields.add_optional_text("title", title.as_deref());
+        fields.add_optional_timestamp("aired_at", aired_at.as_ref());
+        fields.add_optional_number("duration_seconds", *duration_seconds);
+        fields.add_optional_flag("is_filler", *is_filler);
+        fields.add_optional_flag("is_recap", *is_recap);
+    }
+}
+
+/// Counts an episode's page by its key alone.
+///
+/// The save stores a listed page's URL and title only while the page has none, so a changed URL
+/// or title changes nothing stored.
+impl HashedRecord for ProtoPageSource {
+    fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
+        let Self {
+            page_key,
+            source: _,
+            title: _,
+        } = self;
+        fields.add_optional_record("page_key", page_key.as_ref());
+    }
 }
 
 #[cfg(test)]
@@ -319,6 +435,7 @@ mod tests {
     use url::Url;
 
     use super::*;
+    use crate::record_hash::{assert_each_field_changes_hash, reset_field};
     use crate::service::shared_proto::v1::{EntityType, PageKey as ProtoPageKey};
     use uuid::Uuid;
 
@@ -677,11 +794,10 @@ mod tests {
         assert_eq!(mapped_references, vec![known_episode]);
     }
 
-    #[test]
-    fn compute_save_episode_hash_filled_episode_keeps_fixed_hash() {
+    fn build_filled_episode() -> Episode {
         use crate::service::shared_proto::v1::{EpisodeStaff, VoiceActor};
 
-        let episode = Episode {
+        Episode {
             aired_at: Some(prost_types::Timestamp {
                 seconds: 1_081_267_200,
                 nanos: 0,
@@ -721,11 +837,79 @@ mod tests {
             }],
             titles: BTreeMap::from([("en".to_owned(), "Herr Dr. Tenma".to_owned())]),
             spoilers: Some("Tenma chooses to save the boy.".to_owned()),
-        };
+        }
+    }
 
+    #[test]
+    fn compute_save_episode_hash_filled_episode_keeps_fixed_hash() {
         assert_eq!(
-            compute_save_episode_hash(&episode),
-            "1:d61bec802169be93fd07cf0b4589dcc4e57338a5d650d44665e03f1ee981a628"
+            compute_save_episode_hash(&build_filled_episode()),
+            "2:2c0d3c682306eff9490b5a86dbf6731ce011faed719dd90efe981777087e270c"
+        );
+    }
+
+    #[test]
+    fn compute_save_episode_hash_each_cleared_field_changes_hash() {
+        assert_each_field_changes_hash(
+            &build_filled_episode(),
+            compute_save_episode_hash,
+            &[
+                ("aired_at", |episode| reset_field(&mut episode.aired_at)),
+                ("anime_id", |episode| reset_field(&mut episode.anime_id)),
+                ("duration_seconds", |episode| {
+                    reset_field(&mut episode.duration_seconds);
+                }),
+                ("episode_number", |episode| {
+                    reset_field(&mut episode.episode_number);
+                }),
+                ("is_filler", |episode| reset_field(&mut episode.is_filler)),
+                ("id", |episode| reset_field(&mut episode.id)),
+                ("entity_type", |episode| {
+                    reset_field(&mut episode.entity_type);
+                }),
+                ("is_recap", |episode| reset_field(&mut episode.is_recap)),
+                ("score", |episode| reset_field(&mut episode.score)),
+                ("season_number", |episode| {
+                    reset_field(&mut episode.season_number);
+                }),
+                ("title", |episode| reset_field(&mut episode.title)),
+                ("title_japanese", |episode| {
+                    reset_field(&mut episode.title_japanese);
+                }),
+                ("title_romaji", |episode| {
+                    reset_field(&mut episode.title_romaji);
+                }),
+                ("images", |episode| reset_field(&mut episode.images)),
+                ("streaming", |episode| reset_field(&mut episode.streaming)),
+                ("sources", |episode| reset_field(&mut episode.sources)),
+                ("characters", |episode| reset_field(&mut episode.characters)),
+                ("staff", |episode| reset_field(&mut episode.staff)),
+                ("titles", |episode| reset_field(&mut episode.titles)),
+                ("characters.name", |episode| {
+                    reset_field(&mut episode.characters[0].name);
+                }),
+                ("characters.role", |episode| {
+                    reset_field(&mut episode.characters[0].role);
+                }),
+                ("characters.sources", |episode| {
+                    reset_field(&mut episode.characters[0].sources);
+                }),
+                ("characters.voice_actors", |episode| {
+                    reset_field(&mut episode.characters[0].voice_actors);
+                }),
+                ("characters.voice_actors.name", |episode| {
+                    reset_field(&mut episode.characters[0].voice_actors[0].name);
+                }),
+                ("staff.name", |episode| {
+                    reset_field(&mut episode.staff[0].name);
+                }),
+                ("staff.role", |episode| {
+                    reset_field(&mut episode.staff[0].role);
+                }),
+                ("staff.sources", |episode| {
+                    reset_field(&mut episode.staff[0].sources);
+                }),
+            ],
         );
     }
 }

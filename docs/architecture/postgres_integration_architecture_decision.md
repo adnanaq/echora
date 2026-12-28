@@ -144,7 +144,7 @@ Edition 2024, `rust-version = "1.94"`, PostgreSQL 19 in CI.
 | gRPC | `tonic`, `tonic-build`, `tonic-prost`, `tonic-prost-build`, `tonic-health`, `tonic-types` 0.14.9 |
 | Protobuf | `prost`, `prost-build`, `prost-types` 0.14.6; `protoc-bin-vendored` 3.3.0 |
 | Temporal | `temporalio-sdk`, `-client`, `-common`, `-macros`, `-workflow` 1.3.0; `-sdk-core`, `-protos` 0.12.0 |
-| Runtime and types | `tokio` 1.54.1, `chrono` 0.4.45, `uuid` 1.29.3, `bytes` 1.12.2, `sha2` 0.10.9, `flate2` 1.1.11 |
+| Runtime and types | `tokio` 1.54.1, `chrono` 0.4.45, `uuid` 1.29.3, `bytes` 1.12.2, `sha2` 0.10.9, `udigest` 0.4.0, `flate2` 1.1.11 |
 | Messaging | `async-nats` 0.53.0 |
 
 `postgres_db` depends on `echora_protos`, `prost`, `prost-types` and `event_bus`. `postgres_service` depends on `sqlx`, only to name `PgPool`. It imports the type from `sqlx` itself, since `postgres_db` accepts and returns it but does not re-export another crate's type. **Neither crate depends on Temporal.** `tonic-types` is in the lockfile but is not a direct dependency of either crate.
@@ -155,7 +155,7 @@ Edition 2024, `rust-version = "1.94"`, PostgreSQL 19 in CI.
 
 `postgres_db` does its database job well: locking, versions, writing only what changed, and saving events in the same transaction. Today it also holds business rules, builds Protobuf events and picks where they are sent. `postgres_service` is mostly a clean gRPC layer. The plan:
 
-- **Protobuf leaves `postgres_db`** (ECHO-202), after the tests and smaller changes it depends on: ECHO-195, ECHO-213, ECHO-200, ECHO-205, ECHO-207, then ECHO-202. The gRPC API, the NATS events and the Temporal workflows stay the same. The cost is separate database types and the code that maps them. ECHO-177 planned the opposite and is canceled.
+- **Protobuf leaves `postgres_db`** (ECHO-202), after the tests and smaller changes it depends on: ECHO-195, ~~ECHO-213~~, ECHO-200, ECHO-205, ECHO-207, then ECHO-202. The gRPC API, the NATS events and the Temporal workflows stay the same. The cost is separate database types and the code that maps them. ECHO-177 planned the opposite and is canceled.
 - **Business rules move to `echora_domain`** as plain functions (ECHO-208). Transactions stay in `postgres_db`.
 
 The order of the work is in [[Architecture Index#PostgreSQL Service, words and member edits|Architecture Index]].
@@ -278,7 +278,7 @@ Event building does not have to wait for this. The service can pass an encoder i
 | R5 | One clear transaction owner per use case | Pass |
 | R6 | The public surface is minimal | Partial (M10) |
 | R7 | Protos have one owner and one codegen site, and convert fallibly at the edge | Codegen passes; ownership is mixed (H1) |
-| R8 | Wire and stored formats can change independently | Fails (M2, M8) |
+| R8 | Wire and stored formats can change independently | Fails (M2, ~~M8~~) |
 | R9 | One layer owns retries and idempotency | Pass |
 | R10 | Tests exercise contracts, not internals | Mostly pass, see [[#Tests]] |
 
@@ -352,7 +352,7 @@ None of these loses or corrupts data today. The issue that fixes each one is in 
 - In `postgres_service`: provider URL parsing (`svc/anime_relations_mapping.rs:329-464`).
 - *Fix:* move pure decisions to `echora_domain` as functions over plain values. Keep locking, reading and writing in `postgres_db`.
 
-**M8. Change detection hashes Protobuf bytes.** (ECHO-213) `svc/anime_mapping.rs:382-473`, `svc/character_mapping.rs:188-250`, `svc/episode_mapping.rs:295-313`. Protobuf does not promise stable bytes, so a prost upgrade could make every record look changed. *Fix:* hash named fields in a fixed order. The switch itself saves every record again once, which is why it happens before launch. See [[echora_contracts#Encoded bytes are not an identity|Schema Ownership & Contracts]].
+~~**M8. Change detection hashes Protobuf bytes.** (ECHO-213)~~
 
 **M9. Saving companies runs one query per cross-reference, three times.** (ECHO-134) Locks (`db/anime_relations.rs:1123-1131`), lookups (`1214-1231`) and upserts (`1280-1291`). Source materials in the same file already take their locks in one statement (`818-829`).
 
@@ -519,8 +519,8 @@ Coverage was not measured for this baseline. CI requires at least 99% line cover
 | Approval lifecycle | `decide_approval_*`, `store_page_tracks_failures_and_dead_page_reviews`, `store_page_closes_open_dead_page_approval_on_recovery` |
 | Company and source material identity, one save at a time | `save_anime_shared_xrefs_reuse_stored_source_material_and_company`, `save_anime_xrefs_naming_two_stored_rows_returns_invalid_argument`, `save_anime_and_link_page_persist_relations_xrefs_and_graph_edges` |
 | Real merge output reads back unchanged | `save_anime_recorded_merge_of_real_pages_reads_back_as_merged`, using a recorded enrichment result |
-| What a record hash ignores and tracks | `compute_save_record_hash_*`, `compute_save_character_hash_ignores_order_and_read_fields_and_tracks_content` |
-| Fixed hash values | `compute_save_character_hash_empty_character_is_version_and_padded_lowercase_hex`, and the doctest on `compute_responses_hash` |
+| What a record hash ignores and tracks | `compute_save_record_hash_*`, `compute_save_character_hash_ignores_order_and_read_fields_and_tracks_content`, the `compute_save_*_each_cleared_field_changes_hash` tests and the `record_hash` unit tests |
+| Fixed hash values | `compute_save_*_keeps_fixed_hash`, and the doctest on `compute_responses_hash` |
 | Query plan | `read_episode_airing_reads_only_rows_of_its_episode_and_work`. No other query has one |
 
 ### Tests that must be changed on purpose
@@ -537,7 +537,7 @@ These pin behaviour that a planned fix changes. A failure here is expected; a fa
 | M4, reported as a database or decode error | `decide_approval_invalid_request_returns_error`, `build_episode_range_input_non_canonical_range_returns_decode_error_naming_song`, `approval_kind_decode_rejects_unknown_stored_value` |
 | M4, skipped | `load_refresh_state_and_record_refresh_cover_all_entities_and_outcomes`, only if the malformed page key is no longer skipped |
 | M7 | Inline tests move with their rule. Many check exact message text, such as `relink_pages_rename_refused_requests_return_meaningful_errors` |
-| M8 | The empty-character hash, and the character tests that check the `1:` prefix |
+| ~~M8~~ | ~~The empty-character hash, and the character tests that check the `1:` prefix~~ |
 | M10 | Tests that exercise only a test helper: `link_anime_source_page_*`, `concurrent_link_anime_source_page_on_mutually_related_works_never_deadlocks`, `delete_episode_soft_deletes_cleans_links_and_writes_outbox` |
 | M12 | `build_visible_*_unknown_*_returns_internal`, `read_enum_number_*`. With typed records these states cannot be built, so the check moves to decoding |
 | M13 | Read tests that compare results with `*Input` values, such as `read_visible_anime_returns_every_saved_field` |
@@ -552,7 +552,7 @@ These pin behaviour that a planned fix changes. A failure here is expected; a fa
 | Company batching (M9) | High | Sequential behaviour is well covered. Two saves sharing a company or source material at once are not covered at all, and that is where a wrong lock order would show |
 | Moving event encoding (H1) | High | Bytes, order and shared transaction time are covered. A failed save leaving no event is not |
 | ~~Time limits (M5)~~ | ~~High~~ | ~~No coverage, and most tests cannot give any: `#[sqlx::test]` builds its own pool, so settings made in `connect_pool` reach only the server binary tests~~ |
-| Record hash changes (M8) | High | Hashes are compared only with each other, apart from the empty character. A format change that rewrites every record could pass |
+| ~~Record hash changes (M8)~~ | ~~High~~ | ~~Hashes are compared only with each other, apart from the empty character. A format change that rewrites every record could pass~~ |
 | Outbox batching (L8) | Medium | Event order is covered for a single entity, but not across several dependents. `tests/outbox.rs` covers the relay, not saving |
 | Error mapping (M3, M4) | Medium | Well covered here; the effect on Temporal retries is in another crate. The deadlock tests accept only success or a version conflict, so do not hide `40P01` behind a retry |
 | Character fields as rows (ECHO-217) | Medium | Corrections to `attributes.<name>` work today because each name has one value. As a list they would be ignored (C1), so corrections must change in the same issue |

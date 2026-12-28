@@ -1346,6 +1346,14 @@ mod tests {
         }
     }
 
+    async fn count_outbox_events(pool: &PgPool, entity_id: Uuid) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM outbox WHERE entity_id = $1")
+            .bind(entity_id)
+            .fetch_one(pool)
+            .await
+            .expect("count the outbox rows")
+    }
+
     async fn insert_correction(pool: &PgPool, table: &str, owner_column: &str, owner_id: Uuid) {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {table} ({owner_column}, field_name, value_message, value, approved_by)
@@ -1897,6 +1905,16 @@ mod tests {
 
         assert!(save_response.has_changed);
         assert_eq!(save_response.version, 2);
+        let mut repeated_request = build_episode_save_request(episode_id, 1_600_000_000);
+        repeated_request.expected_version = save_response.version;
+        let repeated_save = service
+            .save_episode(Request::new(repeated_request))
+            .await
+            .expect("the same episode saves again")
+            .into_inner();
+        assert!(!repeated_save.has_changed);
+        assert_eq!(repeated_save.version, save_response.version);
+        assert_eq!(count_outbox_events(&pool, episode_id).await, 1);
         let stored_traceparent: Option<String> = sqlx::query_scalar(
             "SELECT traceparent FROM outbox WHERE entity_id = $1 AND subject = 'episode.created'",
         )
@@ -2009,6 +2027,16 @@ mod tests {
 
         assert!(save_response.has_changed);
         assert_eq!(save_response.version, 2);
+        let mut repeated_request = build_character_save_request(character_id);
+        repeated_request.expected_version = save_response.version;
+        let repeated_save = service
+            .save_character(Request::new(repeated_request))
+            .await
+            .expect("the same character saves again")
+            .into_inner();
+        assert!(!repeated_save.has_changed);
+        assert_eq!(repeated_save.version, save_response.version);
+        assert_eq!(count_outbox_events(&pool, character_id).await, 1);
         let stored_appearance: (String, String, String) = sqlx::query_as(
             "SELECT anime_page_provider, anime_page_address, role
              FROM character_animeography WHERE character_id = $1",
@@ -3967,7 +3995,7 @@ mod tests {
         for episode in &mut episodes {
             episode.episode_id = Uuid::now_v7().to_string();
         }
-        let service = build_service(pool);
+        let service = build_service(pool.clone());
         let loaded = service
             .load_anime(Request::new(LoadAnimeRequest {
                 anime_id: anime_id.to_string(),
@@ -3976,16 +4004,17 @@ mod tests {
             .expect("the work loads")
             .into_inner();
 
+        let save_request = SaveAnimeRequest {
+            anime_id: anime_id.to_string(),
+            expected_version: loaded.version,
+            anime: Some(merged_anime.clone()),
+            merge_version: 1,
+            relation_claims: merged.relation_claims.clone(),
+            episodes: episodes.clone(),
+            page_sources: merged.page_sources.clone(),
+        };
         let saved = service
-            .save_anime(Request::new(SaveAnimeRequest {
-                anime_id: anime_id.to_string(),
-                expected_version: loaded.version,
-                anime: Some(merged_anime.clone()),
-                merge_version: 1,
-                relation_claims: merged.relation_claims.clone(),
-                episodes: episodes.clone(),
-                page_sources: merged.page_sources.clone(),
-            }))
+            .save_anime(Request::new(save_request.clone()))
             .await
             .expect("the recorded merge result saves")
             .into_inner();
@@ -4046,5 +4075,34 @@ mod tests {
             },
             merged_anime
         );
+
+        let event_count = count_outbox_events(&pool, anime_id).await;
+        let mut reordered_request = save_request;
+        reordered_request.expected_version = saved.version;
+        reordered_request.relation_claims.reverse();
+        reordered_request.episodes.reverse();
+        let repeated_save = service
+            .save_anime(Request::new(reordered_request.clone()))
+            .await
+            .expect("the same work saves again")
+            .into_inner();
+        assert!(!repeated_save.has_changed);
+        assert_eq!(repeated_save.version, saved.version);
+        assert_eq!(count_outbox_events(&pool, anime_id).await, event_count);
+
+        sqlx::query("UPDATE anime SET merged_record_hash = '5:older-format' WHERE id = $1")
+            .bind(anime_id)
+            .execute(&pool)
+            .await
+            .expect("store a hash of an older format");
+        for has_changed in [true, false] {
+            let format_save = service
+                .save_anime(Request::new(reordered_request.clone()))
+                .await
+                .expect("the work saves over an older hash format")
+                .into_inner();
+            assert_eq!(format_save.has_changed, has_changed);
+            reordered_request.expected_version = format_save.version;
+        }
     }
 }

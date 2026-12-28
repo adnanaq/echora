@@ -33,6 +33,7 @@ tonic-health.workspace = true
 url.workspace = true
 tracing.workspace = true
 tracing-opentelemetry.workspace = true
+udigest = { workspace = true, features = ["alloc", "digest"] }
 uuid.workspace = true
 
 [dev-dependencies]

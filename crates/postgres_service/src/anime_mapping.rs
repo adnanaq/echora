@@ -6,20 +6,20 @@ use postgres_db::{
     AnimeDetailsInput, AnimeImageInput, AnimeThemeInput, AnimeTitleInput, DefinedTermInput,
     SaveAnimeInput,
 };
-use prost::Message as _;
-use sha2::{Digest as _, Sha256};
 use tonic::Status;
 
 use crate::anime_relations_mapping::{
-    build_page_source_from_url, build_relations_and_graph, map_relation_claims,
-    parse_anime_target_from_url,
+    build_page_source_from_url, build_relations_and_graph, find_entity_type_text,
+    map_relation_claims, parse_anime_target_from_url,
 };
 use crate::anime_schedule_and_stats_mapping::build_schedule_and_stats;
 use crate::episode_mapping::build_episode_references;
+use crate::record_hash::{HashedRecord, RecordFields, compute_record_hash};
 use crate::service::postgres_service_proto::v1::SaveAnimeRequest;
 use crate::service::shared_proto::v1::{
-    Anime, AnimeImages, AnimeRating, AnimeSeason, AnimeStatus, AnimeType, DefinedTerm, EntityType,
-    EpisodeReference, RelationClaim, SourceMaterialType, ThemeEntry,
+    AiredDates, Anime, AnimeImages, AnimeRating, AnimeSeason, AnimeStatus, AnimeType, DefinedTerm,
+    EntityType, EpisodeReference, ProductionStaff, RelationClaim, ScoreCalculations,
+    SourceMaterialType, StaffMember, StaffMemberList, ThemeEntry,
 };
 use crate::service::{
     parse_page_sources, parse_uuid_arg, validate_body_entity_id, validate_merge_version,
@@ -29,24 +29,8 @@ use postgres_db::LookupText as _;
 /// Current canonical hash format prefix embedded in `anime.merged_record_hash`.
 ///
 /// Bumping this constant causes unchanged records to re-save once under the new format.
-const ANIME_HASH_FORMAT: u16 = 5;
+const ANIME_HASH_FORMAT: u16 = 6;
 
-/// Maps a `shared_proto.v1.Anime` and save metadata into [`SaveAnimeInput`].
-///
-/// Computes `merged_record_hash` over the full canonical `Anime` message, while
-/// persisting scalar `anime` columns plus work names, classification, themes,
-/// and images. Destructures every field of [`Anime`] without `..` and matches
-/// every proto enum exhaustively without `_` so proto changes fail compilation
-/// until handled.
-///
-/// # Errors
-///
-/// Returns [`Status::invalid_argument`] when `anime_id` is not a valid UUID,
-/// required enums are unspecified or unknown, or numeric bounds are invalid.
-#[expect(
-    clippy::too_many_lines,
-    reason = "Exhaustive destructuring of every Anime proto field without '..' is required by ECHO-98"
-)]
 /// Maps a `SaveAnime` request into the work save of `postgres_db`.
 ///
 /// The merged record hash covers the work, its relation claims and its episode list. The
@@ -56,6 +40,10 @@ const ANIME_HASH_FORMAT: u16 = 5;
 ///
 /// Returns `INVALID_ARGUMENT` for an invalid work ID, a missing work, an unknown enum value,
 /// an invalid timestamp, an invalid episode reference, or an invalid page source.
+#[expect(
+    clippy::too_many_lines,
+    reason = "every Anime field is destructured by name, so a new proto field fails the build"
+)]
 pub fn build_save_anime_input(
     request: SaveAnimeRequest,
     traceparent: Option<String>,
@@ -351,13 +339,6 @@ pub(crate) fn build_test_defined_term(key: &str, name: &str, provider_rank: i32)
     }
 }
 
-/// Sorts a list field's defined terms by key, then name, so the change hash ignores their order.
-pub(crate) fn sort_defined_terms(defined_terms: &mut [DefinedTerm]) {
-    defined_terms.sort_by(|left_term, right_term| {
-        (&left_term.key, &left_term.name).cmp(&(&right_term.key, &right_term.name))
-    });
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "Maps the eight ECHO-100 detail collections into AnimeDetailsInput"
@@ -407,111 +388,234 @@ fn build_anime_details(
     }
 }
 
-/// Computes the change hash of a work save as a SHA-256 hex digest.
+/// Computes the change hash of a work save from its named fields.
 ///
-/// The hash covers the canonical [`Anime`], its sorted [`RelationClaim`] list and its sorted
-/// episode list, so a save whose hash matches the stored one changes nothing. `relation_claims`
-/// holds only the claims the save stores, without those [`map_relation_claims`] left out. A
-/// claim's target page and an episode's pages count by their page keys alone: the save stores a
-/// listed page's URL and title only while the page has none, so a changed URL or title changes
-/// nothing stored. A claim also counts whether it gives a title at all, so the first title known
-/// for a page that no work holds is still stored. The AI-only fields are cleared, since the save
-/// never writes them.
+/// The hash covers the [`Anime`], its [`RelationClaim`] list and its episode list, so a save whose
+/// hash matches the stored one changes nothing. `relation_claims` holds only the claims the save
+/// stores, without those [`map_relation_claims`] left out. The order of the claims and of the
+/// episodes does not count.
 #[must_use]
 pub fn compute_save_record_hash(
     anime: &Anime,
     relation_claims: &[RelationClaim],
     episodes: &[EpisodeReference],
 ) -> String {
-    let mut canonical_anime = anime.clone();
-    canonical_anime.synopsis = None;
-    canonical_anime.plot = None;
-    canonical_anime.setting = None;
-    canonical_anime.spoilers = None;
-    canonical_anime.atmosphere.clear();
-    canonical_anime.mood.clear();
-    for terms in [
-        &mut canonical_anime.content_warnings,
-        &mut canonical_anime.demographics,
-        &mut canonical_anime.genres,
-        &mut canonical_anime.tags,
-    ] {
-        sort_defined_terms(terms);
-    }
-    canonical_anime
-        .themes
-        .sort_by(|left, right| (&left.key, &left.name).cmp(&(&right.key, &right.name)));
-    canonical_anime.sources.sort();
-    canonical_anime.partial_sources.sort();
-    canonical_anime.synonyms.sort();
+    compute_record_hash(ANIME_HASH_FORMAT, |fields| {
+        fields.add_optional_record("anime", Some(anime));
+        fields.add_unordered_records("relation_claims", relation_claims);
+        fields.add_unordered_records("episodes", episodes);
+    })
+}
 
-    let mut canonical_claims = relation_claims.to_vec();
-    for claim in &mut canonical_claims {
-        claim.source.clear();
-        if !claim.title.is_empty() {
-            "titled".clone_into(&mut claim.title);
-        }
+/// Leaves out the AI-only fields, which the save never writes, and `related_anime`, which the save
+/// refuses when it is not empty.
+impl HashedRecord for Anime {
+    fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
+        let Self {
+            country_of_origin,
+            duration_seconds,
+            episode_count,
+            id,
+            entity_type,
+            month,
+            is_nsfw,
+            rating,
+            season,
+            source_material,
+            status,
+            synopsis: _,
+            title,
+            title_english,
+            title_japanese,
+            r#type,
+            year,
+            content_warnings,
+            demographics,
+            ending_themes,
+            genres,
+            opening_themes,
+            related_anime: _,
+            related_source_material,
+            sources,
+            streaming_sources,
+            synonyms,
+            tags,
+            themes,
+            trailers,
+            aired_dates,
+            broadcast,
+            external_sources,
+            images,
+            score,
+            production_staff,
+            statistics,
+            hiatus,
+            titles,
+            companies,
+            partial_sources,
+            plot: _,
+            setting: _,
+            spoilers: _,
+            atmosphere: _,
+            mood: _,
+        } = self;
+        fields.add_optional_text("country_of_origin", country_of_origin.as_deref());
+        fields.add_optional_number("duration_seconds", *duration_seconds);
+        fields.add_number("episode_count", *episode_count);
+        fields.add_text("id", id);
+        fields.add_enum_text(
+            "entity_type",
+            *entity_type,
+            find_entity_type_text(*entity_type),
+        );
+        fields.add_optional_number("month", *month);
+        fields.add_optional_flag("is_nsfw", *is_nsfw);
+        fields.add_optional_lookup_value::<AnimeRating>("rating", *rating);
+        fields.add_optional_lookup_value::<AnimeSeason>("season", *season);
+        fields.add_optional_lookup_value::<SourceMaterialType>("source_material", *source_material);
+        fields.add_lookup_value::<AnimeStatus>("status", *status);
+        fields.add_text("title", title);
+        fields.add_optional_text("title_english", title_english.as_deref());
+        fields.add_optional_text("title_japanese", title_japanese.as_deref());
+        fields.add_lookup_value::<AnimeType>("type", *r#type);
+        fields.add_optional_number("year", *year);
+        fields.add_unordered_records("content_warnings", content_warnings);
+        fields.add_unordered_records("demographics", demographics);
+        fields.add_ordered_records("ending_themes", ending_themes);
+        fields.add_unordered_records("genres", genres);
+        fields.add_ordered_records("opening_themes", opening_themes);
+        fields.add_record_map("related_source_material", related_source_material);
+        fields.add_unordered_texts("sources", sources);
+        fields.add_ordered_records("streaming_sources", streaming_sources);
+        fields.add_unordered_texts("synonyms", synonyms);
+        fields.add_unordered_records("tags", tags);
+        fields.add_unordered_records("themes", themes);
+        fields.add_ordered_records("trailers", trailers);
+        fields.add_optional_record("aired_dates", aired_dates.as_ref());
+        fields.add_optional_record("broadcast", broadcast.as_ref());
+        fields.add_ordered_records("external_sources", external_sources);
+        fields.add_optional_record("images", images.as_ref());
+        fields.add_optional_record("score", score.as_ref());
+        fields.add_optional_record("production_staff", production_staff.as_ref());
+        fields.add_record_map("statistics", statistics);
+        fields.add_optional_record("hiatus", hiatus.as_ref());
+        fields.add_value_map("titles", titles);
+        fields.add_ordered_records("companies", companies);
+        fields.add_unordered_texts("partial_sources", partial_sources);
     }
-    canonical_claims.sort_by(|left, right| {
-        let left_target = left.target_page.as_ref().map(|page| {
-            (
-                page.provider.as_str(),
-                page.entity_type,
-                page.address.as_str(),
-            )
-        });
-        let right_target = right.target_page.as_ref().map(|page| {
-            (
-                page.provider.as_str(),
-                page.entity_type,
-                page.address.as_str(),
-            )
-        });
-        (&left.provider, left.relation_type, left_target).cmp(&(
-            &right.provider,
-            right.relation_type,
-            right_target,
-        ))
-    });
+}
 
-    let mut hasher = Sha256::new();
-    let anime_bytes = canonical_anime.encode_to_vec();
-    hasher.update(anime_bytes.len().to_be_bytes());
-    hasher.update(&anime_bytes);
-    for claim in &canonical_claims {
-        let claim_bytes = claim.encode_to_vec();
-        hasher.update(claim_bytes.len().to_be_bytes());
-        hasher.update(&claim_bytes);
+impl HashedRecord for DefinedTerm {
+    fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
+        let Self {
+            name,
+            key,
+            provider_rank,
+        } = self;
+        fields.add_text("name", name);
+        fields.add_optional_text("key", key.as_deref());
+        fields.add_optional_number("provider_rank", *provider_rank);
     }
+}
 
-    let mut canonical_episodes = episodes.to_vec();
-    for episode in &mut canonical_episodes {
-        for page_source in &mut episode.page_sources {
-            page_source.source.clear();
-            page_source.title.clear();
-        }
-        episode.page_sources.sort_by(|left, right| {
-            let left_key = left
-                .page_key
-                .as_ref()
-                .map(|page_key| (&page_key.provider, page_key.entity_type, &page_key.address));
-            let right_key = right
-                .page_key
-                .as_ref()
-                .map(|page_key| (&page_key.provider, page_key.entity_type, &page_key.address));
-            left_key.cmp(&right_key)
-        });
-        episode
-            .list_entries
-            .sort_by(|left, right| left.provider.cmp(&right.provider));
+impl HashedRecord for ThemeEntry {
+    fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
+        let Self {
+            name,
+            description,
+            key,
+            provider_rank,
+        } = self;
+        fields.add_text("name", name);
+        fields.add_optional_text("description", description.as_deref());
+        fields.add_optional_text("key", key.as_deref());
+        fields.add_optional_number("provider_rank", *provider_rank);
     }
-    canonical_episodes.sort_by(|left, right| left.episode_id.cmp(&right.episode_id));
-    for episode in &canonical_episodes {
-        let episode_bytes = episode.encode_to_vec();
-        hasher.update(episode_bytes.len().to_be_bytes());
-        hasher.update(&episode_bytes);
+}
+
+impl HashedRecord for AiredDates {
+    fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
+        let Self {
+            aired_from,
+            aired_to,
+        } = self;
+        fields.add_optional_timestamp("aired_from", aired_from.as_ref());
+        fields.add_optional_timestamp("aired_to", aired_to.as_ref());
     }
-    format!("{ANIME_HASH_FORMAT}:{:x}", hasher.finalize())
+}
+
+/// Counts the order of each image list, since the first image is the one shown.
+impl HashedRecord for AnimeImages {
+    fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
+        let Self {
+            covers,
+            posters,
+            banners,
+        } = self;
+        fields.add_ordered_values("covers", covers);
+        fields.add_ordered_values("posters", posters);
+        fields.add_ordered_values("banners", banners);
+    }
+}
+
+impl HashedRecord for ScoreCalculations {
+    fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
+        let Self {
+            weighted,
+            mean,
+            median,
+        } = self;
+        fields.add_optional_decimal("weighted", *weighted);
+        fields.add_optional_decimal("mean", *mean);
+        fields.add_optional_decimal("median", *median);
+    }
+}
+
+impl HashedRecord for ProductionStaff {
+    fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
+        let Self { roles } = self;
+        fields.add_record_map("roles", roles);
+    }
+}
+
+impl HashedRecord for StaffMemberList {
+    fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
+        let Self { items } = self;
+        fields.add_ordered_records("items", items);
+    }
+}
+
+impl HashedRecord for StaffMember {
+    fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
+        let Self {
+            staff_ids,
+            name,
+            native_name,
+            role,
+            image,
+            biography,
+            birth_date,
+            hometown,
+            primary_occupations,
+            years_active,
+            gender,
+            blood_type,
+            community_favorites,
+        } = self;
+        fields.add_value_map("staff_ids", staff_ids);
+        fields.add_text("name", name);
+        fields.add_optional_text("native_name", native_name.as_deref());
+        fields.add_text("role", role);
+        fields.add_optional_text("image", image.as_deref());
+        fields.add_optional_text("biography", biography.as_deref());
+        fields.add_optional_text("birth_date", birth_date.as_deref());
+        fields.add_optional_text("hometown", hometown.as_deref());
+        fields.add_ordered_values("primary_occupations", primary_occupations);
+        fields.add_ordered_values("years_active", years_active);
+        fields.add_optional_text("gender", gender.as_deref());
+        fields.add_optional_text("blood_type", blood_type.as_deref());
+        fields.add_optional_number("community_favorites", *community_favorites);
+    }
 }
 
 /// Converts a protobuf `Timestamp` field into a UTC timestamp.
@@ -641,6 +745,7 @@ mod tests {
     use url::Url;
 
     use super::*;
+    use crate::record_hash::{assert_each_field_changes_hash, reset_field};
     use uuid::Uuid;
 
     #[test]
@@ -738,7 +843,7 @@ mod tests {
     )]
     fn compute_save_record_hash_list_order_and_episode_page_urls_keep_hash() {
         use crate::service::shared_proto::v1::{
-            EntityType, EpisodeListEntry, PageKey, PageSource as ProtoPageSource,
+            EntityType, EpisodeListEntry, PageKey, PageSource as ProtoPageSource, RelatedAnimeList,
         };
 
         let mut first_anime = Anime {
@@ -809,16 +914,18 @@ mod tests {
             compute_save_record_hash(&first_anime, &[], &first_episodes),
             compute_save_record_hash(&second_anime, &[], &second_episodes)
         );
-        let mut anime_with_ai_fields = first_anime.clone();
-        anime_with_ai_fields.synopsis = Some("A surgeon hunts the boy he saved.".to_owned());
-        anime_with_ai_fields.plot = Some("Slow-burn thriller.".to_owned());
-        anime_with_ai_fields.setting = Some("Post-reunification Germany.".to_owned());
-        anime_with_ai_fields.spoilers = Some("Johan's hospital bed is empty.".to_owned());
-        anime_with_ai_fields.atmosphere = vec!["bleak noir".to_owned()];
-        anime_with_ai_fields.mood = vec!["unsettling".to_owned()];
+        let mut anime_with_unsaved_fields = first_anime.clone();
+        anime_with_unsaved_fields.synopsis = Some("A surgeon hunts the boy he saved.".to_owned());
+        anime_with_unsaved_fields.plot = Some("Slow-burn thriller.".to_owned());
+        anime_with_unsaved_fields.setting = Some("Post-reunification Germany.".to_owned());
+        anime_with_unsaved_fields.spoilers = Some("Johan's hospital bed is empty.".to_owned());
+        anime_with_unsaved_fields.atmosphere = vec!["bleak noir".to_owned()];
+        anime_with_unsaved_fields.mood = vec!["unsettling".to_owned()];
+        anime_with_unsaved_fields.related_anime =
+            std::collections::BTreeMap::from([("OTHER".to_owned(), RelatedAnimeList::default())]);
         assert_eq!(
             compute_save_record_hash(&first_anime, &[], &first_episodes),
-            compute_save_record_hash(&anime_with_ai_fields, &[], &first_episodes)
+            compute_save_record_hash(&anime_with_unsaved_fields, &[], &first_episodes)
         );
         let relation_claims = vec![
             RelationClaim {
@@ -1182,20 +1289,30 @@ mod tests {
         }
     }
 
-    #[test]
+    #[derive(Clone)]
+    struct FilledWork {
+        anime: Anime,
+        relation_claims: [RelationClaim; 1],
+        episodes: [EpisodeReference; 1],
+    }
+
+    fn compute_filled_work_hash(work: &FilledWork) -> String {
+        compute_save_record_hash(&work.anime, &work.relation_claims, &work.episodes)
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "one record fills every hashed field of a work, its relations and its episodes"
     )]
-    fn compute_save_record_hash_filled_work_keeps_fixed_hash() {
+    fn build_filled_work() -> FilledWork {
         use std::collections::BTreeMap;
 
         use crate::service::shared_proto::v1::{
             AiredDates, AnimeHiatus, AnimeRelationType, Broadcast, CompanyEntry, CompanyRole,
             ContextualRank, EpisodeListEntry, EpisodeRange, ExternalLink, PageKey as ProtoPageKey,
-            PageSource as ProtoPageSource, ProductionStaff, RelatedAnime, RelatedAnimeList,
-            RelatedSourceMaterial, RelatedSourceMaterialList, ScoreCalculations, StaffMember,
-            StaffMemberList, Statistics, StreamingEntry, ThemeSong, TrailerEntry,
+            PageSource as ProtoPageSource, ProductionStaff, RelatedSourceMaterial,
+            RelatedSourceMaterialList, ScoreCalculations, StaffMember, StaffMemberList, Statistics,
+            StreamingEntry, ThemeSong, TrailerEntry,
         };
 
         let premiere = prost_types::Timestamp {
@@ -1243,21 +1360,7 @@ mod tests {
                     range_end: Some(74),
                 }],
             }],
-            related_anime: BTreeMap::from([(
-                "OTHER".to_owned(),
-                RelatedAnimeList {
-                    items: vec![RelatedAnime {
-                        title: "Pluto".to_owned(),
-                        r#type: AnimeType::Ona as i32,
-                        sources: vec!["https://myanimelist.net/anime/35737".to_owned()],
-                        status: Some(AnimeStatus::Finished as i32),
-                        year: Some(2023),
-                        score: Some(8.5),
-                        images: vec!["https://example.com/pluto.jpg".to_owned()],
-                        episode_count: Some(8),
-                    }],
-                },
-            )]),
+            related_anime: BTreeMap::new(),
             related_source_material: BTreeMap::from([(
                 "ADAPTATION".to_owned(),
                 RelatedSourceMaterialList {
@@ -1424,9 +1527,838 @@ mod tests {
             }],
         }];
 
+        FilledWork {
+            anime,
+            relation_claims,
+            episodes,
+        }
+    }
+
+    #[test]
+    fn compute_save_record_hash_filled_work_keeps_fixed_hash() {
         assert_eq!(
-            compute_save_record_hash(&anime, &relation_claims, &episodes),
-            "5:1be809a7ffef0be67f112571ddb9b68afb3270b6d0153b3114f839d4bd4d9a3a"
+            compute_filled_work_hash(&build_filled_work()),
+            "6:1be64d423cd3bbffd9217a1f05be4af0eedcaac0b8cdcbc1adc666e7c1ec3098"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one entry clears each hashed field of a work, its relations and its episodes"
+    )]
+    fn compute_save_record_hash_each_cleared_field_changes_hash() {
+        assert_each_field_changes_hash(
+            &build_filled_work(),
+            compute_filled_work_hash,
+            &[
+                ("anime.country_of_origin", |work| {
+                    reset_field(&mut work.anime.country_of_origin);
+                }),
+                ("anime.duration_seconds", |work| {
+                    reset_field(&mut work.anime.duration_seconds);
+                }),
+                ("anime.episode_count", |work| {
+                    reset_field(&mut work.anime.episode_count);
+                }),
+                ("anime.id", |work| reset_field(&mut work.anime.id)),
+                ("anime.entity_type", |work| {
+                    reset_field(&mut work.anime.entity_type);
+                }),
+                ("anime.month", |work| reset_field(&mut work.anime.month)),
+                ("anime.is_nsfw", |work| reset_field(&mut work.anime.is_nsfw)),
+                ("anime.rating", |work| reset_field(&mut work.anime.rating)),
+                ("anime.season", |work| reset_field(&mut work.anime.season)),
+                ("anime.source_material", |work| {
+                    reset_field(&mut work.anime.source_material);
+                }),
+                ("anime.status", |work| reset_field(&mut work.anime.status)),
+                ("anime.title", |work| reset_field(&mut work.anime.title)),
+                ("anime.title_english", |work| {
+                    reset_field(&mut work.anime.title_english);
+                }),
+                ("anime.title_japanese", |work| {
+                    reset_field(&mut work.anime.title_japanese);
+                }),
+                ("anime.type", |work| reset_field(&mut work.anime.r#type)),
+                ("anime.year", |work| reset_field(&mut work.anime.year)),
+                ("anime.content_warnings", |work| {
+                    reset_field(&mut work.anime.content_warnings);
+                }),
+                ("anime.demographics", |work| {
+                    reset_field(&mut work.anime.demographics);
+                }),
+                ("anime.ending_themes", |work| {
+                    reset_field(&mut work.anime.ending_themes);
+                }),
+                ("anime.genres", |work| reset_field(&mut work.anime.genres)),
+                ("anime.opening_themes", |work| {
+                    reset_field(&mut work.anime.opening_themes);
+                }),
+                ("anime.related_source_material", |work| {
+                    reset_field(&mut work.anime.related_source_material);
+                }),
+                ("anime.sources", |work| reset_field(&mut work.anime.sources)),
+                ("anime.streaming_sources", |work| {
+                    reset_field(&mut work.anime.streaming_sources);
+                }),
+                ("anime.synonyms", |work| {
+                    reset_field(&mut work.anime.synonyms);
+                }),
+                ("anime.tags", |work| reset_field(&mut work.anime.tags)),
+                ("anime.themes", |work| reset_field(&mut work.anime.themes)),
+                ("anime.trailers", |work| {
+                    reset_field(&mut work.anime.trailers);
+                }),
+                ("anime.aired_dates", |work| {
+                    reset_field(&mut work.anime.aired_dates);
+                }),
+                ("anime.broadcast", |work| {
+                    reset_field(&mut work.anime.broadcast);
+                }),
+                ("anime.external_sources", |work| {
+                    reset_field(&mut work.anime.external_sources);
+                }),
+                ("anime.images", |work| reset_field(&mut work.anime.images)),
+                ("anime.score", |work| reset_field(&mut work.anime.score)),
+                ("anime.production_staff", |work| {
+                    reset_field(&mut work.anime.production_staff);
+                }),
+                ("anime.statistics", |work| {
+                    reset_field(&mut work.anime.statistics);
+                }),
+                ("anime.hiatus", |work| reset_field(&mut work.anime.hiatus)),
+                ("anime.titles", |work| reset_field(&mut work.anime.titles)),
+                ("anime.companies", |work| {
+                    reset_field(&mut work.anime.companies);
+                }),
+                ("anime.partial_sources", |work| {
+                    reset_field(&mut work.anime.partial_sources);
+                }),
+                ("anime.content_warnings.name", |work| {
+                    reset_field(&mut work.anime.content_warnings[0].name);
+                }),
+                ("anime.content_warnings.key", |work| {
+                    reset_field(&mut work.anime.content_warnings[0].key);
+                }),
+                ("anime.content_warnings.provider_rank", |work| {
+                    reset_field(&mut work.anime.content_warnings[0].provider_rank);
+                }),
+                ("anime.demographics.name", |work| {
+                    reset_field(&mut work.anime.demographics[0].name);
+                }),
+                ("anime.demographics.key", |work| {
+                    reset_field(&mut work.anime.demographics[0].key);
+                }),
+                ("anime.demographics.provider_rank", |work| {
+                    reset_field(&mut work.anime.demographics[0].provider_rank);
+                }),
+                ("anime.genres.name", |work| {
+                    reset_field(&mut work.anime.genres[0].name);
+                }),
+                ("anime.genres.key", |work| {
+                    reset_field(&mut work.anime.genres[0].key);
+                }),
+                ("anime.genres.provider_rank", |work| {
+                    reset_field(&mut work.anime.genres[0].provider_rank);
+                }),
+                ("anime.tags.name", |work| {
+                    reset_field(&mut work.anime.tags[0].name);
+                }),
+                ("anime.tags.key", |work| {
+                    reset_field(&mut work.anime.tags[0].key);
+                }),
+                ("anime.tags.provider_rank", |work| {
+                    reset_field(&mut work.anime.tags[0].provider_rank);
+                }),
+                ("anime.themes.name", |work| {
+                    reset_field(&mut work.anime.themes[0].name);
+                }),
+                ("anime.themes.description", |work| {
+                    reset_field(&mut work.anime.themes[0].description);
+                }),
+                ("anime.themes.key", |work| {
+                    reset_field(&mut work.anime.themes[0].key);
+                }),
+                ("anime.themes.provider_rank", |work| {
+                    reset_field(&mut work.anime.themes[0].provider_rank);
+                }),
+                ("anime.ending_themes.title", |work| {
+                    reset_field(&mut work.anime.ending_themes[0].title);
+                }),
+                ("anime.ending_themes.artist", |work| {
+                    reset_field(&mut work.anime.ending_themes[0].artist);
+                }),
+                ("anime.ending_themes.episodes", |work| {
+                    reset_field(&mut work.anime.ending_themes[0].episodes);
+                }),
+                ("anime.opening_themes.title", |work| {
+                    reset_field(&mut work.anime.opening_themes[0].title);
+                }),
+                ("anime.opening_themes.artist", |work| {
+                    reset_field(&mut work.anime.opening_themes[0].artist);
+                }),
+                ("anime.opening_themes.episodes", |work| {
+                    reset_field(&mut work.anime.opening_themes[0].episodes);
+                }),
+                ("anime.opening_themes.episodes.range_start", |work| {
+                    reset_field(&mut work.anime.opening_themes[0].episodes[0].range_start);
+                }),
+                ("anime.opening_themes.episodes.range_end", |work| {
+                    reset_field(&mut work.anime.opening_themes[0].episodes[0].range_end);
+                }),
+                ("anime.related_source_material.items", |work| {
+                    reset_field(
+                        &mut work
+                            .anime
+                            .related_source_material
+                            .get_mut("ADAPTATION")
+                            .unwrap()
+                            .items,
+                    );
+                }),
+                ("anime.related_source_material.items.title", |work| {
+                    reset_field(
+                        &mut work
+                            .anime
+                            .related_source_material
+                            .get_mut("ADAPTATION")
+                            .unwrap()
+                            .items[0]
+                            .title,
+                    );
+                }),
+                ("anime.related_source_material.items.type", |work| {
+                    reset_field(
+                        &mut work
+                            .anime
+                            .related_source_material
+                            .get_mut("ADAPTATION")
+                            .unwrap()
+                            .items[0]
+                            .r#type,
+                    );
+                }),
+                ("anime.related_source_material.items.sources", |work| {
+                    reset_field(
+                        &mut work
+                            .anime
+                            .related_source_material
+                            .get_mut("ADAPTATION")
+                            .unwrap()
+                            .items[0]
+                            .sources,
+                    );
+                }),
+                ("anime.related_source_material.items.status", |work| {
+                    reset_field(
+                        &mut work
+                            .anime
+                            .related_source_material
+                            .get_mut("ADAPTATION")
+                            .unwrap()
+                            .items[0]
+                            .status,
+                    );
+                }),
+                ("anime.related_source_material.items.score", |work| {
+                    reset_field(
+                        &mut work
+                            .anime
+                            .related_source_material
+                            .get_mut("ADAPTATION")
+                            .unwrap()
+                            .items[0]
+                            .score,
+                    );
+                }),
+                ("anime.related_source_material.items.images", |work| {
+                    reset_field(
+                        &mut work
+                            .anime
+                            .related_source_material
+                            .get_mut("ADAPTATION")
+                            .unwrap()
+                            .items[0]
+                            .images,
+                    );
+                }),
+                ("anime.related_source_material.items.chapters", |work| {
+                    reset_field(
+                        &mut work
+                            .anime
+                            .related_source_material
+                            .get_mut("ADAPTATION")
+                            .unwrap()
+                            .items[0]
+                            .chapters,
+                    );
+                }),
+                ("anime.related_source_material.items.volumes", |work| {
+                    reset_field(
+                        &mut work
+                            .anime
+                            .related_source_material
+                            .get_mut("ADAPTATION")
+                            .unwrap()
+                            .items[0]
+                            .volumes,
+                    );
+                }),
+                ("anime.streaming_sources.platform", |work| {
+                    reset_field(&mut work.anime.streaming_sources[0].platform);
+                }),
+                ("anime.streaming_sources.source", |work| {
+                    reset_field(&mut work.anime.streaming_sources[0].source);
+                }),
+                ("anime.streaming_sources.region", |work| {
+                    reset_field(&mut work.anime.streaming_sources[0].region);
+                }),
+                ("anime.streaming_sources.is_free", |work| {
+                    reset_field(&mut work.anime.streaming_sources[0].is_free);
+                }),
+                ("anime.streaming_sources.is_premium_required", |work| {
+                    reset_field(&mut work.anime.streaming_sources[0].is_premium_required);
+                }),
+                ("anime.streaming_sources.has_dub", |work| {
+                    reset_field(&mut work.anime.streaming_sources[0].has_dub);
+                }),
+                ("anime.streaming_sources.subtitle_languages", |work| {
+                    reset_field(&mut work.anime.streaming_sources[0].subtitle_languages);
+                }),
+                ("anime.trailers.source", |work| {
+                    reset_field(&mut work.anime.trailers[0].source);
+                }),
+                ("anime.trailers.title", |work| {
+                    reset_field(&mut work.anime.trailers[0].title);
+                }),
+                ("anime.trailers.thumbnail_source", |work| {
+                    reset_field(&mut work.anime.trailers[0].thumbnail_source);
+                }),
+                ("anime.aired_dates.aired_from", |work| {
+                    reset_field(&mut work.anime.aired_dates.as_mut().unwrap().aired_from);
+                }),
+                ("anime.aired_dates.aired_to", |work| {
+                    reset_field(&mut work.anime.aired_dates.as_mut().unwrap().aired_to);
+                }),
+                ("anime.broadcast.day", |work| {
+                    reset_field(&mut work.anime.broadcast.as_mut().unwrap().day);
+                }),
+                ("anime.broadcast.timezone", |work| {
+                    reset_field(&mut work.anime.broadcast.as_mut().unwrap().timezone);
+                }),
+                ("anime.broadcast.jp_time", |work| {
+                    reset_field(&mut work.anime.broadcast.as_mut().unwrap().jp_time);
+                }),
+                ("anime.broadcast.sub_time", |work| {
+                    reset_field(&mut work.anime.broadcast.as_mut().unwrap().sub_time);
+                }),
+                ("anime.broadcast.dub_time", |work| {
+                    reset_field(&mut work.anime.broadcast.as_mut().unwrap().dub_time);
+                }),
+                ("anime.broadcast.sub_delay_days", |work| {
+                    reset_field(&mut work.anime.broadcast.as_mut().unwrap().sub_delay_days);
+                }),
+                ("anime.broadcast.dub_delay_days", |work| {
+                    reset_field(&mut work.anime.broadcast.as_mut().unwrap().dub_delay_days);
+                }),
+                ("anime.broadcast.premiere_jp", |work| {
+                    reset_field(&mut work.anime.broadcast.as_mut().unwrap().premiere_jp);
+                }),
+                ("anime.broadcast.premiere_sub", |work| {
+                    reset_field(&mut work.anime.broadcast.as_mut().unwrap().premiere_sub);
+                }),
+                ("anime.broadcast.premiere_dub", |work| {
+                    reset_field(&mut work.anime.broadcast.as_mut().unwrap().premiere_dub);
+                }),
+                ("anime.broadcast.next_episode_at", |work| {
+                    reset_field(&mut work.anime.broadcast.as_mut().unwrap().next_episode_at);
+                }),
+                ("anime.broadcast.next_episode_number", |work| {
+                    reset_field(&mut work.anime.broadcast.as_mut().unwrap().next_episode_number);
+                }),
+                ("anime.external_sources.platform", |work| {
+                    reset_field(&mut work.anime.external_sources[0].platform);
+                }),
+                ("anime.external_sources.source", |work| {
+                    reset_field(&mut work.anime.external_sources[0].source);
+                }),
+                ("anime.external_sources.label", |work| {
+                    reset_field(&mut work.anime.external_sources[0].label);
+                }),
+                ("anime.external_sources.language", |work| {
+                    reset_field(&mut work.anime.external_sources[0].language);
+                }),
+                ("anime.images.covers", |work| {
+                    reset_field(&mut work.anime.images.as_mut().unwrap().covers);
+                }),
+                ("anime.images.posters", |work| {
+                    reset_field(&mut work.anime.images.as_mut().unwrap().posters);
+                }),
+                ("anime.images.banners", |work| {
+                    reset_field(&mut work.anime.images.as_mut().unwrap().banners);
+                }),
+                ("anime.score.weighted", |work| {
+                    reset_field(&mut work.anime.score.as_mut().unwrap().weighted);
+                }),
+                ("anime.score.mean", |work| {
+                    reset_field(&mut work.anime.score.as_mut().unwrap().mean);
+                }),
+                ("anime.score.median", |work| {
+                    reset_field(&mut work.anime.score.as_mut().unwrap().median);
+                }),
+                ("anime.production_staff.roles", |work| {
+                    reset_field(&mut work.anime.production_staff.as_mut().unwrap().roles);
+                }),
+                ("anime.production_staff.roles.items", |work| {
+                    reset_field(
+                        &mut work
+                            .anime
+                            .production_staff
+                            .as_mut()
+                            .unwrap()
+                            .roles
+                            .get_mut("director")
+                            .unwrap()
+                            .items,
+                    );
+                }),
+                ("anime.production_staff.roles.items.staff_ids", |work| {
+                    reset_field(
+                        &mut work
+                            .anime
+                            .production_staff
+                            .as_mut()
+                            .unwrap()
+                            .roles
+                            .get_mut("director")
+                            .unwrap()
+                            .items[0]
+                            .staff_ids,
+                    );
+                }),
+                ("anime.production_staff.roles.items.name", |work| {
+                    reset_field(
+                        &mut work
+                            .anime
+                            .production_staff
+                            .as_mut()
+                            .unwrap()
+                            .roles
+                            .get_mut("director")
+                            .unwrap()
+                            .items[0]
+                            .name,
+                    );
+                }),
+                ("anime.production_staff.roles.items.native_name", |work| {
+                    reset_field(
+                        &mut work
+                            .anime
+                            .production_staff
+                            .as_mut()
+                            .unwrap()
+                            .roles
+                            .get_mut("director")
+                            .unwrap()
+                            .items[0]
+                            .native_name,
+                    );
+                }),
+                ("anime.production_staff.roles.items.role", |work| {
+                    reset_field(
+                        &mut work
+                            .anime
+                            .production_staff
+                            .as_mut()
+                            .unwrap()
+                            .roles
+                            .get_mut("director")
+                            .unwrap()
+                            .items[0]
+                            .role,
+                    );
+                }),
+                ("anime.production_staff.roles.items.image", |work| {
+                    reset_field(
+                        &mut work
+                            .anime
+                            .production_staff
+                            .as_mut()
+                            .unwrap()
+                            .roles
+                            .get_mut("director")
+                            .unwrap()
+                            .items[0]
+                            .image,
+                    );
+                }),
+                ("anime.production_staff.roles.items.biography", |work| {
+                    reset_field(
+                        &mut work
+                            .anime
+                            .production_staff
+                            .as_mut()
+                            .unwrap()
+                            .roles
+                            .get_mut("director")
+                            .unwrap()
+                            .items[0]
+                            .biography,
+                    );
+                }),
+                ("anime.production_staff.roles.items.birth_date", |work| {
+                    reset_field(
+                        &mut work
+                            .anime
+                            .production_staff
+                            .as_mut()
+                            .unwrap()
+                            .roles
+                            .get_mut("director")
+                            .unwrap()
+                            .items[0]
+                            .birth_date,
+                    );
+                }),
+                ("anime.production_staff.roles.items.hometown", |work| {
+                    reset_field(
+                        &mut work
+                            .anime
+                            .production_staff
+                            .as_mut()
+                            .unwrap()
+                            .roles
+                            .get_mut("director")
+                            .unwrap()
+                            .items[0]
+                            .hometown,
+                    );
+                }),
+                (
+                    "anime.production_staff.roles.items.primary_occupations",
+                    |work| {
+                        reset_field(
+                            &mut work
+                                .anime
+                                .production_staff
+                                .as_mut()
+                                .unwrap()
+                                .roles
+                                .get_mut("director")
+                                .unwrap()
+                                .items[0]
+                                .primary_occupations,
+                        );
+                    },
+                ),
+                ("anime.production_staff.roles.items.years_active", |work| {
+                    reset_field(
+                        &mut work
+                            .anime
+                            .production_staff
+                            .as_mut()
+                            .unwrap()
+                            .roles
+                            .get_mut("director")
+                            .unwrap()
+                            .items[0]
+                            .years_active,
+                    );
+                }),
+                ("anime.production_staff.roles.items.gender", |work| {
+                    reset_field(
+                        &mut work
+                            .anime
+                            .production_staff
+                            .as_mut()
+                            .unwrap()
+                            .roles
+                            .get_mut("director")
+                            .unwrap()
+                            .items[0]
+                            .gender,
+                    );
+                }),
+                ("anime.production_staff.roles.items.blood_type", |work| {
+                    reset_field(
+                        &mut work
+                            .anime
+                            .production_staff
+                            .as_mut()
+                            .unwrap()
+                            .roles
+                            .get_mut("director")
+                            .unwrap()
+                            .items[0]
+                            .blood_type,
+                    );
+                }),
+                (
+                    "anime.production_staff.roles.items.community_favorites",
+                    |work| {
+                        reset_field(
+                            &mut work
+                                .anime
+                                .production_staff
+                                .as_mut()
+                                .unwrap()
+                                .roles
+                                .get_mut("director")
+                                .unwrap()
+                                .items[0]
+                                .community_favorites,
+                        );
+                    },
+                ),
+                ("anime.statistics.score", |work| {
+                    reset_field(&mut work.anime.statistics.get_mut("mal").unwrap().score);
+                }),
+                ("anime.statistics.scored_by", |work| {
+                    reset_field(&mut work.anime.statistics.get_mut("mal").unwrap().scored_by);
+                }),
+                ("anime.statistics.rank", |work| {
+                    reset_field(&mut work.anime.statistics.get_mut("mal").unwrap().rank);
+                }),
+                ("anime.statistics.popularity", |work| {
+                    reset_field(&mut work.anime.statistics.get_mut("mal").unwrap().popularity);
+                }),
+                ("anime.statistics.members", |work| {
+                    reset_field(&mut work.anime.statistics.get_mut("mal").unwrap().members);
+                }),
+                ("anime.statistics.favorites", |work| {
+                    reset_field(&mut work.anime.statistics.get_mut("mal").unwrap().favorites);
+                }),
+                ("anime.statistics.contextual_ranks", |work| {
+                    reset_field(
+                        &mut work
+                            .anime
+                            .statistics
+                            .get_mut("mal")
+                            .unwrap()
+                            .contextual_ranks,
+                    );
+                }),
+                ("anime.statistics.contextual_ranks.rank", |work| {
+                    reset_field(
+                        &mut work
+                            .anime
+                            .statistics
+                            .get_mut("mal")
+                            .unwrap()
+                            .contextual_ranks[0]
+                            .rank,
+                    );
+                }),
+                ("anime.statistics.contextual_ranks.context", |work| {
+                    reset_field(
+                        &mut work
+                            .anime
+                            .statistics
+                            .get_mut("mal")
+                            .unwrap()
+                            .contextual_ranks[0]
+                            .context,
+                    );
+                }),
+                ("anime.statistics.contextual_ranks.format", |work| {
+                    reset_field(
+                        &mut work
+                            .anime
+                            .statistics
+                            .get_mut("mal")
+                            .unwrap()
+                            .contextual_ranks[0]
+                            .format,
+                    );
+                }),
+                ("anime.statistics.contextual_ranks.year", |work| {
+                    reset_field(
+                        &mut work
+                            .anime
+                            .statistics
+                            .get_mut("mal")
+                            .unwrap()
+                            .contextual_ranks[0]
+                            .year,
+                    );
+                }),
+                ("anime.statistics.contextual_ranks.season", |work| {
+                    reset_field(
+                        &mut work
+                            .anime
+                            .statistics
+                            .get_mut("mal")
+                            .unwrap()
+                            .contextual_ranks[0]
+                            .season,
+                    );
+                }),
+                ("anime.statistics.contextual_ranks.is_all_time", |work| {
+                    reset_field(
+                        &mut work
+                            .anime
+                            .statistics
+                            .get_mut("mal")
+                            .unwrap()
+                            .contextual_ranks[0]
+                            .is_all_time,
+                    );
+                }),
+                ("anime.hiatus.reason", |work| {
+                    reset_field(&mut work.anime.hiatus.as_mut().unwrap().reason);
+                }),
+                ("anime.hiatus.hiatus_from", |work| {
+                    reset_field(&mut work.anime.hiatus.as_mut().unwrap().hiatus_from);
+                }),
+                ("anime.hiatus.hiatus_until", |work| {
+                    reset_field(&mut work.anime.hiatus.as_mut().unwrap().hiatus_until);
+                }),
+                ("anime.companies.name", |work| {
+                    reset_field(&mut work.anime.companies[0].name);
+                }),
+                ("anime.companies.description", |work| {
+                    reset_field(&mut work.anime.companies[0].description);
+                }),
+                ("anime.companies.sources", |work| {
+                    reset_field(&mut work.anime.companies[0].sources);
+                }),
+                ("anime.companies.roles", |work| {
+                    reset_field(&mut work.anime.companies[0].roles);
+                }),
+                ("relation_claims.provider", |work| {
+                    reset_field(&mut work.relation_claims[0].provider);
+                }),
+                ("relation_claims.relation_type", |work| {
+                    reset_field(&mut work.relation_claims[0].relation_type);
+                }),
+                ("relation_claims.target_page", |work| {
+                    reset_field(&mut work.relation_claims[0].target_page);
+                }),
+                ("relation_claims.title", |work| {
+                    reset_field(&mut work.relation_claims[0].title);
+                }),
+                ("relation_claims.target_page.provider", |work| {
+                    reset_field(
+                        &mut work.relation_claims[0]
+                            .target_page
+                            .as_mut()
+                            .unwrap()
+                            .provider,
+                    );
+                }),
+                ("relation_claims.target_page.entity_type", |work| {
+                    reset_field(
+                        &mut work.relation_claims[0]
+                            .target_page
+                            .as_mut()
+                            .unwrap()
+                            .entity_type,
+                    );
+                }),
+                ("relation_claims.target_page.address", |work| {
+                    reset_field(
+                        &mut work.relation_claims[0]
+                            .target_page
+                            .as_mut()
+                            .unwrap()
+                            .address,
+                    );
+                }),
+                ("episodes.episode_id", |work| {
+                    reset_field(&mut work.episodes[0].episode_id);
+                }),
+                ("episodes.episode_number", |work| {
+                    reset_field(&mut work.episodes[0].episode_number);
+                }),
+                ("episodes.title", |work| {
+                    reset_field(&mut work.episodes[0].title);
+                }),
+                ("episodes.page_sources", |work| {
+                    reset_field(&mut work.episodes[0].page_sources);
+                }),
+                ("episodes.list_entries", |work| {
+                    reset_field(&mut work.episodes[0].list_entries);
+                }),
+                ("episodes.page_sources.page_key", |work| {
+                    reset_field(&mut work.episodes[0].page_sources[0].page_key);
+                }),
+                ("episodes.page_sources.page_key.provider", |work| {
+                    reset_field(
+                        &mut work.episodes[0].page_sources[0]
+                            .page_key
+                            .as_mut()
+                            .unwrap()
+                            .provider,
+                    );
+                }),
+                ("episodes.page_sources.page_key.entity_type", |work| {
+                    reset_field(
+                        &mut work.episodes[0].page_sources[0]
+                            .page_key
+                            .as_mut()
+                            .unwrap()
+                            .entity_type,
+                    );
+                }),
+                ("episodes.page_sources.page_key.address", |work| {
+                    reset_field(
+                        &mut work.episodes[0].page_sources[0]
+                            .page_key
+                            .as_mut()
+                            .unwrap()
+                            .address,
+                    );
+                }),
+                ("episodes.list_entries.provider", |work| {
+                    reset_field(&mut work.episodes[0].list_entries[0].provider);
+                }),
+                ("episodes.list_entries.title", |work| {
+                    reset_field(&mut work.episodes[0].list_entries[0].title);
+                }),
+                ("episodes.list_entries.aired_at", |work| {
+                    reset_field(&mut work.episodes[0].list_entries[0].aired_at);
+                }),
+                ("episodes.list_entries.duration_seconds", |work| {
+                    reset_field(&mut work.episodes[0].list_entries[0].duration_seconds);
+                }),
+                ("episodes.list_entries.is_filler", |work| {
+                    reset_field(&mut work.episodes[0].list_entries[0].is_filler);
+                }),
+                ("episodes.list_entries.is_recap", |work| {
+                    reset_field(&mut work.episodes[0].list_entries[0].is_recap);
+                }),
+            ],
+        );
+    }
+
+    #[test]
+    fn compute_save_record_hash_swapped_terms_of_one_key_keep_hash() {
+        let mut anime = build_valid_anime();
+        anime.genres = vec![
+            build_test_defined_term("drama", "Drama", 1),
+            build_test_defined_term("drama", "Drama", 2),
+        ];
+        let mut swapped_anime = anime.clone();
+        swapped_anime.genres.reverse();
+
+        assert_eq!(
+            compute_save_record_hash(&anime, &[], &[]),
+            compute_save_record_hash(&swapped_anime, &[], &[])
+        );
+    }
+
+    #[test]
+    fn compute_save_record_hash_moved_character_between_titles_changes_hash() {
+        let build_titled_anime = |title: &str, title_english: &str| Anime {
+            title: title.to_owned(),
+            title_english: Some(title_english.to_owned()),
+            ..build_valid_anime()
+        };
+
+        assert_ne!(
+            compute_save_record_hash(&build_titled_anime("ab", "c"), &[], &[]),
+            compute_save_record_hash(&build_titled_anime("a", "bc"), &[], &[])
         );
     }
 }
