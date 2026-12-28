@@ -747,13 +747,6 @@ class AnimeImages(StrictFieldsModel):
     )
 
 
-class ThemeEntry(StrictFieldsModel):
-    """Thematic element with description"""
-
-    name: str = Field(description="Theme name")
-    description: str | None = Field(None, description="Theme description")
-
-
 def _read_defined_term_name(value: object) -> object:
     """Read a provider's plain word as a defined term that holds only its name.
 
@@ -783,6 +776,12 @@ class DefinedTerm(StrictFieldsModel):
     provider_rank: PositiveInt | None = Field(
         None, description="Rank of the kept spelling, the lowest being the best"
     )
+
+
+class ThemeEntry(DefinedTerm):
+    """A theme, which is a defined term with a description of what it means."""
+
+    description: str | None = Field(None, description="Theme description")
 
 
 DefinedTermValue = Annotated[DefinedTerm, BeforeValidator(_read_defined_term_name)]

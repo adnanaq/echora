@@ -1078,6 +1078,7 @@ type PartialSource {
 }
 
 type ThemeEntry {
+  key: String!
   name: String!
   description: String
 }
@@ -1463,6 +1464,7 @@ type DefinedTermFacet {
 }
 
 type ThemeFacet {
+  key: String!
   name: String!
   description: String
   count: Int!

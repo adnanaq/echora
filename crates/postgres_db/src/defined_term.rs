@@ -50,7 +50,9 @@ impl DefinedTermColumns {
 /// The merge sends one entry per key, but an entity's list may still repeat a key, so a
 /// repeat keeps the lower rank, then the lower spelling, the same choice the shared row
 /// makes.
-pub(crate) fn build_defined_term_columns(defined_terms: &[DefinedTermInput]) -> DefinedTermColumns {
+pub(crate) fn build_defined_term_columns<'terms>(
+    defined_terms: impl IntoIterator<Item = &'terms DefinedTermInput>,
+) -> DefinedTermColumns {
     let mut best_by_key: BTreeMap<&str, &DefinedTermInput> = BTreeMap::new();
     for defined_term in defined_terms {
         best_by_key
@@ -82,8 +84,8 @@ pub(crate) fn build_defined_term_columns(defined_terms: &[DefinedTermInput]) -> 
 /// # Errors
 ///
 /// Returns an invalid-argument error naming `field_name` and the refused defined term.
-pub(crate) fn validate_defined_terms(
-    defined_terms: &[DefinedTermInput],
+pub(crate) fn validate_defined_terms<'terms>(
+    defined_terms: impl IntoIterator<Item = &'terms DefinedTermInput>,
     field_name: &str,
 ) -> Result<(), Error> {
     for defined_term in defined_terms {

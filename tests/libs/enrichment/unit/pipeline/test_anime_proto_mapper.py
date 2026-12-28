@@ -152,7 +152,15 @@ def test_build_anime_proto_populates_all_fields_and_sorts() -> None:
                 ],
             },
         ],
-        "themes": [{"name": "School", "description": "Set in high school"}],
+        "themes": [
+            {
+                "name": "School",
+                "key": "school",
+                "provider_rank": 2,
+                "description": "Set in high school",
+            },
+            {"name": "Military", "key": "military", "provider_rank": 1},
+        ],
         "trailers": [
             {
                 "source": "https://youtube.com/watch?v=1",
@@ -192,8 +200,14 @@ def test_build_anime_proto_populates_all_fields_and_sorts() -> None:
                 "https://cdn.example.com/c2.jpg",
                 "https://cdn.example.com/c1.jpg",
             ],
-            "posters": ["https://cdn.example.com/p1.jpg"],
-            "banners": ["https://cdn.example.com/b1.jpg"],
+            "posters": [
+                "https://cdn.example.com/p2.jpg",
+                "https://cdn.example.com/p1.jpg",
+            ],
+            "banners": [
+                "https://cdn.example.com/b2.jpg",
+                "https://cdn.example.com/b1.jpg",
+            ],
         },
         "aired_dates": {
             "aired_from": "2026-04-01T00:00:00Z",
@@ -280,9 +294,27 @@ def test_build_anime_proto_populates_all_fields_and_sorts() -> None:
         for song in proto.ending_themes
     ] == [("Ending 1", [(1, False)])]
     assert list(proto.images.covers) == [
-        "https://cdn.example.com/c1.jpg",
         "https://cdn.example.com/c2.jpg",
+        "https://cdn.example.com/c1.jpg",
     ]
+    assert list(proto.images.posters) == [
+        "https://cdn.example.com/p2.jpg",
+        "https://cdn.example.com/p1.jpg",
+    ]
+    assert list(proto.images.banners) == [
+        "https://cdn.example.com/b2.jpg",
+        "https://cdn.example.com/b1.jpg",
+    ]
+    assert list(proto.themes) == [
+        anime_pb2.ThemeEntry(name="Military", key="military", provider_rank=1),
+        anime_pb2.ThemeEntry(
+            name="School",
+            key="school",
+            provider_rank=2,
+            description="Set in high school",
+        ),
+    ]
+    assert not proto.themes[0].HasField("description")
     assert proto.broadcast.jp_time == "23:00:00"
     assert proto.hiatus.hiatus_from == "2026-06-01"
     assert proto.score.weighted == 8.5

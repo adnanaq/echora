@@ -383,12 +383,16 @@ class StreamingEntry(_message.Message):
     def __init__(self, platform: _Optional[str] = ..., source: _Optional[str] = ..., region: _Optional[str] = ..., is_free: _Optional[bool] = ..., is_premium_required: _Optional[bool] = ..., has_dub: _Optional[bool] = ..., subtitle_languages: _Optional[_Iterable[str]] = ...) -> None: ...
 
 class ThemeEntry(_message.Message):
-    __slots__ = ("name", "description")
+    __slots__ = ("name", "description", "key", "provider_rank")
     NAME_FIELD_NUMBER: _ClassVar[int]
     DESCRIPTION_FIELD_NUMBER: _ClassVar[int]
+    KEY_FIELD_NUMBER: _ClassVar[int]
+    PROVIDER_RANK_FIELD_NUMBER: _ClassVar[int]
     name: str
     description: str
-    def __init__(self, name: _Optional[str] = ..., description: _Optional[str] = ...) -> None: ...
+    key: str
+    provider_rank: int
+    def __init__(self, name: _Optional[str] = ..., description: _Optional[str] = ..., key: _Optional[str] = ..., provider_rank: _Optional[int] = ...) -> None: ...
 
 class DefinedTerm(_message.Message):
     __slots__ = ("name", "key", "provider_rank")

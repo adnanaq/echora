@@ -168,9 +168,10 @@ label another provider capitalizes. The PostgreSQL Service keeps one label per
 word by the same rank, so every work shows the same spelling.
 
 Spellings of one word share a key (`build_word_key`). The key folds case and
-punctuation, puts each part in its singular form with `inflect`, and ignores
+punctuation, shortens each part with `inflect` until nothing changes, and ignores
 spaces, so `Aliens`, `alien` and `Alien` are one word, and so are `Super Power`
-and `Superpowers`. A content warning never joins another word only by ignoring
+and `Superpowers`. `inflect` also shortens some words that are already singular, so
+`Virus` and `Viruses` share the key `viru`. The key is never shown. A content warning never joins another word only by ignoring
 spaces, which keeps AniList's adult `Watersports` apart from aniSearch's
 `Water Sports`. A word with no letter or digit, such as `♀`, has no key and is
 left out with a warning.
@@ -186,11 +187,9 @@ proposed, **24 were wrong**. A threshold cannot be tuned into correctness here.
 
 ### Shape changes with the field
 
-`themes` holds `ThemeEntry` objects; the other four hold `DefinedTerm` entries
-(name, key, rank). A word that changes field has to change shape with it — a
-genre promoted to a theme keeps its name and drops its key and rank; a theme
-demoted to a tag loses its description and gains a key and rank. Miss this and
-the model rejects the record.
+All five hold a name, a key and a rank. `themes` holds `ThemeEntry` objects, which
+also have a description, and the other four hold `DefinedTerm` entries. A theme
+demoted to a tag loses its description, or the model rejects the record.
 
 ### What it fixes for free
 

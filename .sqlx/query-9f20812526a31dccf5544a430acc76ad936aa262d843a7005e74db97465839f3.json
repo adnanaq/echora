@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH proposed AS (\n             SELECT * FROM UNNEST($1::text[], $2::text[], $3::int2[], $4::text[])\n                 AS entry(key, name, provider_rank, description)\n         ),\n         inserted AS (\n             INSERT INTO theme (key, name, provider_rank, description)\n             SELECT key, name, provider_rank, description FROM proposed ORDER BY key\n             ON CONFLICT (key) DO NOTHING\n         ),\n         improved AS (\n             SELECT stored.key FROM theme AS stored JOIN proposed ON proposed.key = stored.key\n             WHERE proposed.provider_rank < stored.provider_rank\n                OR (proposed.description IS NOT NULL\n                    AND proposed.description IS DISTINCT FROM stored.description)\n             ORDER BY stored.key\n             FOR NO KEY UPDATE OF stored\n         )\n         UPDATE theme AS stored\n         SET name = CASE WHEN proposed.provider_rank < stored.provider_rank\n                         THEN proposed.name ELSE stored.name END,\n             provider_rank = LEAST(proposed.provider_rank, stored.provider_rank),\n             description = COALESCE(proposed.description, stored.description)\n         FROM proposed JOIN improved ON improved.key = proposed.key\n         WHERE stored.key = proposed.key",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "TextArray",
+        "Int2Array",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "9f20812526a31dccf5544a430acc76ad936aa262d843a7005e74db97465839f3"
+}

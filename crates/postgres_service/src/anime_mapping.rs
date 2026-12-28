@@ -193,7 +193,7 @@ pub fn build_save_anime_input(
         build_defined_term_inputs("tag", tags)?,
         build_defined_term_inputs("demographic", demographics)?,
         build_defined_term_inputs("content_warning", content_warnings)?,
-        themes,
+        build_theme_inputs(themes)?,
         images,
     );
 
@@ -253,6 +253,21 @@ pub fn build_save_anime_input(
 
 /// Converts one list field's defined terms to save inputs.
 ///
+/// # Errors
+///
+/// Returns `INVALID_ARGUMENT` for the first defined term [`build_defined_term_input`] refuses.
+pub(crate) fn build_defined_term_inputs(
+    field_name: &str,
+    defined_terms: Vec<DefinedTerm>,
+) -> Result<Vec<DefinedTermInput>, Status> {
+    defined_terms
+        .into_iter()
+        .map(|defined_term| build_defined_term_input(field_name, defined_term))
+        .collect()
+}
+
+/// Converts one defined term to its save input.
+///
 /// The merge gives every defined term a key and a rank, so one without them is refused rather
 /// than stored under a made-up key.
 ///
@@ -260,39 +275,64 @@ pub fn build_save_anime_input(
 ///
 /// Returns `INVALID_ARGUMENT` naming the field and the defined term when its key or rank is
 /// missing, or its rank does not fit a `smallint`.
-pub(crate) fn build_defined_term_inputs(
+fn build_defined_term_input(
     field_name: &str,
-    defined_terms: Vec<DefinedTerm>,
-) -> Result<Vec<DefinedTermInput>, Status> {
-    defined_terms
+    defined_term: DefinedTerm,
+) -> Result<DefinedTermInput, Status> {
+    let DefinedTerm {
+        name,
+        key,
+        provider_rank,
+    } = defined_term;
+    let key = key
+        .filter(|term_key| !term_key.trim().is_empty())
+        .ok_or_else(|| {
+            Status::invalid_argument(format!(
+                "{field_name} {name:?} has no key; the merge sets one for every defined term"
+            ))
+        })?;
+    let provider_rank = provider_rank.ok_or_else(|| {
+        Status::invalid_argument(format!(
+            "{field_name} {key:?} has no provider_rank; the merge sets one for every defined term"
+        ))
+    })?;
+    let provider_rank = i16::try_from(provider_rank).map_err(|_| {
+        Status::invalid_argument(format!(
+            "{field_name} {key:?} has provider_rank {provider_rank}; it must be at most {}",
+            i16::MAX
+        ))
+    })?;
+    Ok(DefinedTermInput {
+        key,
+        name,
+        provider_rank,
+    })
+}
+
+/// Converts a work's themes to save inputs, each a defined term with its description.
+///
+/// # Errors
+///
+/// Returns `INVALID_ARGUMENT` for the first theme [`build_defined_term_input`] refuses.
+fn build_theme_inputs(themes: Vec<ThemeEntry>) -> Result<Vec<AnimeThemeInput>, Status> {
+    themes
         .into_iter()
         .map(
-            |DefinedTerm {
+            |ThemeEntry {
                  name,
+                 description,
                  key,
                  provider_rank,
              }| {
-                let key = key.filter(|term_key| !term_key.trim().is_empty()).ok_or_else(|| {
-                    Status::invalid_argument(format!(
-                        "{field_name} {name:?} has no key; the merge sets one for every defined term"
-                    ))
-                })?;
-                let provider_rank = provider_rank.ok_or_else(|| {
-                Status::invalid_argument(format!(
-                    "{field_name} {key:?} has no provider_rank; the merge sets one for every defined term"
-                ))
-            })?;
-                let provider_rank = i16::try_from(provider_rank).map_err(|_| {
-                Status::invalid_argument(format!(
-                    "{field_name} {key:?} has provider_rank {provider_rank}; it must be at most {}",
-                    i16::MAX
-                ))
-            })?;
-                Ok(DefinedTermInput {
-                    key,
-                    name,
-                    provider_rank,
-                })
+                let term = build_defined_term_input(
+                    "theme",
+                    DefinedTerm {
+                        name,
+                        key,
+                        provider_rank,
+                    },
+                )?;
+                Ok(AnimeThemeInput { term, description })
             },
         )
         .collect()
@@ -327,16 +367,12 @@ fn build_anime_details(
     tags: Vec<DefinedTermInput>,
     demographics: Vec<DefinedTermInput>,
     content_warnings: Vec<DefinedTermInput>,
-    themes: Vec<ThemeEntry>,
+    themes: Vec<AnimeThemeInput>,
     images: Option<AnimeImages>,
 ) -> AnimeDetailsInput {
     let mapped_titles = titles
         .into_iter()
         .map(|(language, title)| AnimeTitleInput { language, title })
-        .collect();
-    let mapped_themes = themes
-        .into_iter()
-        .map(|ThemeEntry { name, description }| AnimeThemeInput { name, description })
         .collect();
     let mapped_images = match images {
         Some(AnimeImages {
@@ -363,7 +399,7 @@ fn build_anime_details(
         tags,
         demographics,
         content_warnings,
-        themes: mapped_themes,
+        themes,
         images: mapped_images,
     }
 }
@@ -655,6 +691,34 @@ mod tests {
                 status.message()
             );
         }
+    }
+
+    #[test]
+    fn build_theme_inputs_theme_without_key_is_refused() {
+        let status = build_theme_inputs(vec![ThemeEntry {
+            name: "Space".to_owned(),
+            ..ThemeEntry::default()
+        }])
+        .expect_err("a theme without a key is refused");
+
+        assert_eq!(status.code(), Code::InvalidArgument);
+        assert!(status.message().contains("theme \"Space\" has no key"));
+    }
+
+    #[test]
+    fn compute_save_record_hash_reordered_images_change_hash() {
+        let build_anime_with_covers = |covers: [&str; 2]| Anime {
+            images: Some(AnimeImages {
+                covers: covers.map(str::to_owned).into(),
+                ..AnimeImages::default()
+            }),
+            ..build_valid_anime()
+        };
+
+        assert_ne!(
+            compute_save_record_hash(&build_anime_with_covers(["a.jpg", "b.jpg"]), &[], &[]),
+            compute_save_record_hash(&build_anime_with_covers(["b.jpg", "a.jpg"]), &[], &[])
+        );
     }
 
     #[test]
@@ -982,6 +1046,8 @@ mod tests {
             themes: vec![ThemeEntry {
                 name: "Psychological".to_owned(),
                 description: Some("Mind games".to_owned()),
+                key: Some("psychological".to_owned()),
+                provider_rank: Some(2),
             }],
             images: Some(AnimeImages {
                 covers: vec!["https://example.com/cover.jpg".to_owned()],
@@ -1051,7 +1117,17 @@ mod tests {
             list_keys_and_ranks(&input.details.content_warnings),
             vec![("violence".to_owned(), 7)]
         );
-        assert_eq!(input.details.themes[0].name, "Psychological");
+        assert_eq!(
+            input.details.themes,
+            [AnimeThemeInput {
+                term: DefinedTermInput {
+                    key: "psychological".to_owned(),
+                    name: "Psychological".to_owned(),
+                    provider_rank: 2,
+                },
+                description: Some("Mind games".to_owned()),
+            }]
+        );
         assert_eq!(input.details.images.len(), 3);
         assert_eq!(input.details.images[0].image_type, "cover");
         assert_eq!(input.details.images[1].image_type, "poster");
@@ -1193,6 +1269,8 @@ mod tests {
             themes: vec![ThemeEntry {
                 name: "Psychological".to_owned(),
                 description: Some("Plays on the mind".to_owned()),
+                key: Some("psychological".to_owned()),
+                provider_rank: Some(2),
             }],
             trailers: vec![TrailerEntry {
                 source: Some("https://www.youtube.com/watch?v=1".to_owned()),
@@ -1329,7 +1407,7 @@ mod tests {
 
         assert_eq!(
             compute_save_record_hash(&anime, &relation_claims, &episodes),
-            "5:0e030abf4a79384c502fb5aad71dc17f57a2a4cf3648f7deea32b4b66953ce6c"
+            "5:1be809a7ffef0be67f112571ddb9b68afb3270b6d0153b3114f839d4bd4d9a3a"
         );
     }
 }

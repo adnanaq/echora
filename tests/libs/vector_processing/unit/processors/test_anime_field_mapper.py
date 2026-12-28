@@ -125,7 +125,14 @@ def test_extract_anime_text_includes_genres_temporal_and_streaming() -> None:
         genres=["Shounen", "Shoujo", "Seinen", "Josei"],
         demographics=["Shounen"],
         tags=["Magic"],
-        themes=[ThemeEntry(name="School", description="School life")],
+        themes=[
+            ThemeEntry(
+                name="Viruses",
+                key="viru",
+                provider_rank=2,
+                description="Outbreaks",
+            )
+        ],
         type=AnimeType.TV,
         status=AnimeStatus.FINISHED,
         year=2024,
@@ -143,7 +150,8 @@ def test_extract_anime_text_includes_genres_temporal_and_streaming() -> None:
     assert "Shonen (young male)" in text
     assert "Demographics: Shounen" in text
     assert "Tags: Magic" in text
-    assert "Themes: School" in text
+    assert "Themes: Viruses" in text
+    assert "viru" not in text
     assert "Year: 2024" in text
     assert "Season: SPRING" in text
     assert "Aired: 2024-04-01" in text

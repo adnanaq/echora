@@ -316,17 +316,20 @@ async fn read_anime_classification(
     )
     .fetch_all(&mut **tx)
     .await?;
-    let themes = sqlx::query_as!(
-        AnimeThemeInput,
-        r#"
-        SELECT anime_theme.theme AS name, theme.description
-        FROM anime_theme
-        JOIN theme ON theme.name = anime_theme.theme
-        WHERE anime_theme.anime_id = $1
-        ORDER BY anime_theme.theme COLLATE "C"
-        "#,
+    let themes = sqlx::query!(
+        r#"SELECT theme.key, theme.name, theme.provider_rank, theme.description
+         FROM anime_theme JOIN theme ON theme.key = anime_theme.theme_key
+         WHERE anime_theme.anime_id = $1 ORDER BY theme.key COLLATE "C""#,
         anime_id
     )
+    .map(|theme_row| AnimeThemeInput {
+        term: DefinedTermInput {
+            key: theme_row.key,
+            name: theme_row.name,
+            provider_rank: theme_row.provider_rank,
+        },
+        description: theme_row.description,
+    })
     .fetch_all(&mut **tx)
     .await?;
     let demographics = sqlx::query_as!(
@@ -359,7 +362,7 @@ async fn read_anime_classification(
     let images = sqlx::query_as!(
         AnimeImageInput,
         r#"SELECT image_type, source AS url FROM anime_image
-           WHERE anime_id = $1 ORDER BY image_type COLLATE "C", source COLLATE "C""#,
+           WHERE anime_id = $1 ORDER BY image_type COLLATE "C", position"#,
         anime_id
     )
     .fetch_all(&mut **tx)

@@ -905,7 +905,11 @@ mod tests {
                     "violence", "Violence", 2,
                 )],
                 themes: vec![AnimeThemeInput {
-                    name: "Psychological".to_owned(),
+                    term: crate::defined_term::build_test_defined_term(
+                        "psychological",
+                        "Psychological",
+                        1,
+                    ),
                     description: None,
                 }],
                 images: vec![AnimeImageInput {

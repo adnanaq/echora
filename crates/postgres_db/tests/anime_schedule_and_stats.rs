@@ -88,7 +88,7 @@ fn build_shared_details_save(
             title: "Ein Stück".to_owned(),
         }],
         themes: vec![AnimeThemeInput {
-            name: "Time Travel".to_owned(),
+            term: build_defined_term("timetravel", "Time Travel", 1),
             description: Some("Characters move through time.".to_owned()),
         }],
         ..AnimeDetailsInput::default()
@@ -350,7 +350,11 @@ fn build_many_shared_links_save(anime_id: Uuid, reverse_order: bool) -> SaveAnim
     anime_save.details.themes = link_numbers
         .iter()
         .map(|link_number| AnimeThemeInput {
-            name: format!("Theme {link_number}"),
+            term: build_defined_term(
+                &format!("theme{link_number}"),
+                &format!("Theme {link_number}"),
+                if reverse_order { 1 } else { 2 },
+            ),
             description: Some(format!("Description {link_number}")),
         })
         .collect();
@@ -562,19 +566,13 @@ async fn read_visible_anime_text_lists_sort_by_code_point(pool: PgPool) {
         build_defined_term("café", "Café", 1),
         build_defined_term("cafz", "Cafz", 1),
     ];
-    anime_save.details.themes = ["Supernatural", "Super Power"]
-        .map(|theme_name| AnimeThemeInput {
-            name: theme_name.to_owned(),
-            description: None,
-        })
-        .into();
-    anime_save.details.images = [
-        "https://cdn.example/1011/cover.jpg",
-        "https://cdn.example/10/cover.jpg",
+    anime_save.details.themes = [
+        build_defined_term("supernatural", "Supernatural", 1),
+        build_defined_term("superpower", "Super Power", 1),
     ]
-    .map(|image_url| AnimeImageInput {
-        image_type: "cover".to_owned(),
-        url: image_url.to_owned(),
+    .map(|term| AnimeThemeInput {
+        term,
+        description: None,
     })
     .into();
     save_anime(&pool, &anime_save)
@@ -598,20 +596,274 @@ async fn read_visible_anime_text_lists_sort_by_code_point(pool: PgPool) {
         visible_anime
             .themes
             .iter()
-            .map(|theme| theme.name.as_str())
+            .map(|theme| theme.term.key.as_str())
             .collect::<Vec<_>>(),
-        ["Super Power", "Supernatural"]
+        ["supernatural", "superpower"]
     );
-    assert_eq!(
-        visible_anime
-            .images
+}
+
+async fn read_stored_images(
+    pool: &PgPool,
+    anime_id: Uuid,
+) -> Result<Vec<(String, String, i16)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT image_type, source, position FROM anime_image
+         WHERE anime_id = $1 ORDER BY image_type, position",
+    )
+    .bind(anime_id)
+    .fetch_all(pool)
+    .await
+}
+
+fn build_images(images: &[(&str, &str)]) -> Vec<AnimeImageInput> {
+    images
+        .iter()
+        .map(|(image_type, url)| AnimeImageInput {
+            image_type: (*image_type).to_owned(),
+            url: (*url).to_owned(),
+        })
+        .collect()
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_images_read_back_in_listed_order_after_every_save(pool: PgPool) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    for (expected_version, listed_images, stored_images) in [
+        (
+            1,
+            build_images(&[
+                ("cover", "z.jpg"),
+                ("poster", "a.jpg"),
+                ("cover", "a.jpg"),
+                ("cover", "z.jpg"),
+                ("cover", "m.jpg"),
+            ]),
+            vec![
+                ("cover", "z.jpg", 1),
+                ("cover", "a.jpg", 2),
+                ("cover", "m.jpg", 3),
+                ("poster", "a.jpg", 1),
+            ],
+        ),
+        (
+            2,
+            build_images(&[
+                ("cover", "m.jpg"),
+                ("cover", "a.jpg"),
+                ("cover", "z.jpg"),
+                ("poster", "a.jpg"),
+            ]),
+            vec![
+                ("cover", "m.jpg", 1),
+                ("cover", "a.jpg", 2),
+                ("cover", "z.jpg", 3),
+                ("poster", "a.jpg", 1),
+            ],
+        ),
+        (
+            3,
+            build_images(&[("cover", "new.jpg"), ("cover", "z.jpg")]),
+            vec![("cover", "new.jpg", 1), ("cover", "z.jpg", 2)],
+        ),
+        (4, Vec::new(), Vec::new()),
+    ] {
+        let mut anime_save = build_anime_save(
+            anime_id,
+            expected_version,
+            &format!("images-v{expected_version}"),
+            Vec::new(),
+        );
+        anime_save.details.images = listed_images;
+        save_anime(&pool, &anime_save)
+            .await
+            .expect("the work saves");
+
+        let expected_rows: Vec<(String, String, i16)> = stored_images
             .iter()
-            .map(|image| image.url.as_str())
-            .collect::<Vec<_>>(),
-        [
-            "https://cdn.example/10/cover.jpg",
-            "https://cdn.example/1011/cover.jpg"
-        ]
+            .map(|(image_type, source, position)| {
+                ((*image_type).to_owned(), (*source).to_owned(), *position)
+            })
+            .collect();
+        assert_eq!(
+            read_stored_images(&pool, anime_id)
+                .await
+                .expect("read the images"),
+            expected_rows
+        );
+        let read_images: Vec<(String, String)> = read_visible_anime(&pool, anime_id)
+            .await
+            .expect("the work reads back")
+            .images
+            .into_iter()
+            .map(|image| (image.image_type, image.url))
+            .collect();
+        assert_eq!(
+            read_images,
+            expected_rows
+                .into_iter()
+                .map(|(image_type, source, _)| (image_type, source))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_unmoved_images_are_not_rewritten(pool: PgPool) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    let mut anime_save = build_anime_save(anime_id, 1, "images-v1", Vec::new());
+    anime_save.details.images =
+        build_images(&[("cover", "a.jpg"), ("cover", "b.jpg"), ("cover", "c.jpg")]);
+    save_anime(&pool, &anime_save)
+        .await
+        .expect("the work saves");
+    let read_row_ids = || async {
+        read_text_rows(
+            &pool,
+            "SELECT source || ' ' || xmin::text FROM anime_image ORDER BY source",
+        )
+        .await
+        .expect("read the row versions")
+    };
+    let first_rows = read_row_ids().await;
+
+    anime_save.expected_version = 2;
+    "images-v2".clone_into(&mut anime_save.merged_record_hash);
+    anime_save.details.images.swap(1, 2);
+    save_anime(&pool, &anime_save)
+        .await
+        .expect("the reordered work saves");
+    let second_rows = read_row_ids().await;
+
+    assert_eq!(first_rows[0], second_rows[0]);
+    assert_ne!(first_rows[1], second_rows[1]);
+    assert_ne!(first_rows[2], second_rows[2]);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_theme_shared_by_works_keeps_best_name_and_known_description(pool: PgPool) {
+    for (name, provider_rank, description, stored_theme) in [
+        ("virus", 103, None, "viru|virus|103|-"),
+        (
+            "Viruses",
+            7,
+            Some("Outbreaks."),
+            "viru|Viruses|7|Outbreaks.",
+        ),
+        ("Virus", 9, None, "viru|Viruses|7|Outbreaks."),
+        ("Virus", 7, Some("Epidemics."), "viru|Viruses|7|Epidemics."),
+        ("Virus", 1, None, "viru|Virus|1|Epidemics."),
+    ] {
+        let anime_id = insert_unmerged_anime(&pool).await;
+        let mut anime_save = build_anime_save(anime_id, 1, "theme-v1", Vec::new());
+        anime_save.details.themes = vec![AnimeThemeInput {
+            term: build_defined_term("viru", name, provider_rank),
+            description: description.map(str::to_owned),
+        }];
+        save_anime(&pool, &anime_save)
+            .await
+            .expect("the work saves");
+
+        assert_eq!(
+            read_text_rows(
+                &pool,
+                "SELECT key || '|' || name || '|' || provider_rank || '|' ||
+                        coalesce(description, '-') FROM theme"
+            )
+            .await
+            .expect("read the themes"),
+            [stored_theme],
+            "after saving {name:?} with rank {provider_rank}"
+        );
+    }
+    assert_eq!(count_rows(&pool, "anime_theme").await, 5);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_two_works_improving_stored_themes_at_once_keep_both_improvements(pool: PgPool) {
+    for attempt in 0..20 {
+        let theme_keys: Vec<String> = (0..30)
+            .map(|theme_number| format!("theme-{attempt}-{theme_number}"))
+            .collect();
+        let build_themes = |provider_rank: i16, description: Option<&str>| -> Vec<_> {
+            theme_keys
+                .iter()
+                .map(|theme_key| AnimeThemeInput {
+                    term: build_defined_term(
+                        theme_key,
+                        &format!("rank {provider_rank}"),
+                        provider_rank,
+                    ),
+                    description: description.map(str::to_owned),
+                })
+                .collect()
+        };
+        let seeding_anime_id = insert_unmerged_anime(&pool).await;
+        let mut seeding_save = build_anime_save(seeding_anime_id, 1, "seed-v1", Vec::new());
+        seeding_save.details.themes = build_themes(50, None);
+        save_anime(&pool, &seeding_save)
+            .await
+            .expect("the seeding work saves");
+
+        let naming_anime_id = insert_unmerged_anime(&pool).await;
+        let describing_anime_id = insert_unmerged_anime(&pool).await;
+        let mut naming_save = build_anime_save(naming_anime_id, 1, "naming-v1", Vec::new());
+        naming_save.details.themes = build_themes(2, None);
+        let mut describing_save =
+            build_anime_save(describing_anime_id, 1, "describing-v1", Vec::new());
+        describing_save.details.themes = build_themes(9, Some("Described."))
+            .into_iter()
+            .rev()
+            .collect();
+
+        let (naming_outcome, describing_outcome) = tokio::join!(
+            save_anime(&pool, &naming_save),
+            save_anime(&pool, &describing_save),
+        );
+        naming_outcome.expect("the save with the better name succeeds");
+        describing_outcome.expect("the save with the description succeeds");
+
+        let stored_themes: Vec<(String, i16, Option<String>)> = sqlx::query_as(
+            "SELECT name, provider_rank, description FROM theme WHERE key = ANY($1)",
+        )
+        .bind(&theme_keys)
+        .fetch_all(&pool)
+        .await
+        .expect("read the themes");
+        assert_eq!(
+            stored_themes,
+            vec![("rank 2".to_owned(), 2, Some("Described.".to_owned())); 30],
+            "attempt {attempt}"
+        );
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_theme_listed_twice_keeps_best_name_and_first_description(pool: PgPool) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    let mut anime_save = build_anime_save(anime_id, 1, "theme-v1", Vec::new());
+    anime_save.details.themes = [
+        ("virus", 103, None),
+        ("Viruses", 7, Some("Outbreaks.")),
+        ("Virus", 2, Some("Epidemics.")),
+    ]
+    .map(|(name, provider_rank, description)| AnimeThemeInput {
+        term: build_defined_term("viru", name, provider_rank),
+        description: description.map(str::to_owned),
+    })
+    .into();
+    save_anime(&pool, &anime_save)
+        .await
+        .expect("the work saves");
+
+    assert_eq!(
+        read_visible_anime(&pool, anime_id)
+            .await
+            .expect("the work reads back")
+            .themes,
+        [AnimeThemeInput {
+            term: build_defined_term("viru", "Virus", 2),
+            description: Some("Outbreaks.".to_owned()),
+        }]
     );
 }
 

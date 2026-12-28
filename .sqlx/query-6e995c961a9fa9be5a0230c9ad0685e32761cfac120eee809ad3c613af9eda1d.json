@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH listed AS (\n             SELECT image_type, source,\n                    (row_number() OVER (PARTITION BY image_type ORDER BY min(list_number)))::int2\n                        AS position\n             FROM UNNEST($2::text[], $3::text[]) WITH ORDINALITY\n                 AS entry(image_type, source, list_number)\n             GROUP BY image_type, source\n         ),\n         removed AS (\n             DELETE FROM anime_image stored\n             WHERE stored.anime_id = $1\n               AND NOT EXISTS (\n                   SELECT 1 FROM listed\n                   WHERE listed.image_type = stored.image_type AND listed.source = stored.source\n               )\n         )\n         INSERT INTO anime_image AS stored (anime_id, image_type, source, position)\n         SELECT $1, image_type, source, position FROM listed\n         ON CONFLICT (anime_id, image_type, source) DO UPDATE SET position = excluded.position\n           WHERE stored.position <> excluded.position",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "6e995c961a9fa9be5a0230c9ad0685e32761cfac120eee809ad3c613af9eda1d"
+}
