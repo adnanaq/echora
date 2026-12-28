@@ -1,5 +1,5 @@
 //! Protobuf-to-SQL mapping for opening and ending themes, trailers, external sources,
-//! streaming sources, statistics, broadcast schedule, and hiatus snapshot.
+//! streaming sources, statistics, broadcast schedule, and hiatus.
 
 use std::collections::BTreeMap;
 
@@ -296,7 +296,7 @@ fn map_broadcast(broadcast: Broadcast) -> Result<AnimeBroadcastInput, Status> {
     })
 }
 
-/// Converts the hiatus snapshot into its input.
+/// Converts the hiatus into its input.
 ///
 /// # Errors
 ///

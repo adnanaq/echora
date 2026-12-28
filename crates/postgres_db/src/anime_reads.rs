@@ -692,26 +692,34 @@ async fn read_anime_hiatuses(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
 ) -> Result<(Option<AnimeHiatusInput>, Vec<AnimeHiatusInput>), Error> {
-    let current_hiatus = sqlx::query_as!(
-        AnimeHiatusInput,
-        "SELECT reason, hiatus_from, hiatus_until
-         FROM anime_hiatus WHERE anime_id = $1 AND ended_at IS NULL",
-        anime_id
-    )
-    .fetch_optional(&mut **tx)
-    .await?;
-    let past_hiatuses = sqlx::query_as!(
-        AnimeHiatusInput,
-        "SELECT reason, hiatus_from, hiatus_until
-         FROM anime_hiatus
-         WHERE anime_id = $1
-           AND ended_at IS NOT NULL
-           AND (hiatus_from IS NULL OR hiatus_from <= (ended_at AT TIME ZONE 'UTC')::date)
-         ORDER BY hiatus_from DESC NULLS LAST",
+    let hiatus_rows = sqlx::query!(
+        r#"SELECT reason, hiatus_from, hiatus_until, ended_at IS NULL AS "is_current!"
+           FROM anime_hiatus
+           WHERE anime_id = $1
+             AND (ended_at IS NULL
+                  OR hiatus_from IS NULL
+                  OR hiatus_from <= (ended_at AT TIME ZONE 'UTC')::date)
+           ORDER BY hiatus_from DESC NULLS LAST"#,
         anime_id
     )
     .fetch_all(&mut **tx)
     .await?;
+
+    let mut current_hiatus = None;
+    let mut past_hiatuses = Vec::new();
+    for hiatus_row in hiatus_rows {
+        let hiatus = AnimeHiatusInput {
+            reason: hiatus_row.reason,
+            hiatus_from: hiatus_row.hiatus_from,
+            hiatus_until: hiatus_row.hiatus_until,
+        };
+        // The anime_hiatus_current_key index admits only one current row per work.
+        if hiatus_row.is_current {
+            current_hiatus = Some(hiatus);
+        } else {
+            past_hiatuses.push(hiatus);
+        }
+    }
     Ok((current_hiatus, past_hiatuses))
 }
 

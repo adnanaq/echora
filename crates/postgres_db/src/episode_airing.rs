@@ -4,7 +4,7 @@
 //!
 //! - [`list_upcoming_episodes`] finds episodes of ongoing and upcoming works expected to air
 //!   within the tracking window (including recently delayed episodes within `retry_days`).
-//! - [`get_episode_airing`] inspects one episode's current airing state, its work's latest
+//! - [`read_episode_airing`] inspects one episode's current airing state, its work's current
 //!   hiatus, and the work's latest verified refresh timestamp.
 
 use chrono::{DateTime, Utc};

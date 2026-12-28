@@ -172,7 +172,7 @@ pub struct AnimeScheduleAndStatsInput {
     pub statistics: Vec<AnimeStatisticsInput>,
     /// Broadcast slot and premiere dates.
     pub broadcast: Option<AnimeBroadcastInput>,
-    /// Current hiatus snapshot, if any.
+    /// Current hiatus, if any.
     pub hiatus: Option<AnimeHiatusInput>,
 }
 
