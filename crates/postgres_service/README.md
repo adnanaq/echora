@@ -61,7 +61,7 @@ A caller's own mistake keeps the error's message, without a backtrace. For `INTE
 
 Every call of the PostgreSQL Service gets a span named after its method, such as `postgres_service.v1.PostgresService/LoadAnime`, built by `build_request_span` in `src/main.rs`. A request with a `traceparent` header joins the caller's trace, and any other request starts its own. Everything logged during the call is attached to its span, so a failed call shows the real database error in Grafana. Health checks get no span.
 
-Spans are at the `INFO` level, so a `LOG_LEVEL` of `WARNING` or quieter turns them off.
+The span is kept at every `LOG_LEVEL`. A quieter level only leaves out the quieter events logged inside it.
 
 ## Messages
 

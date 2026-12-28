@@ -274,7 +274,7 @@ Event building does not have to wait for this. The service can pass an encoder i
 | R1 | Dependencies point inward and have no cycles | Partial (H1, L15) |
 | R2 | SQL and driver types stay in the persistence crate | Partial (L1) |
 | R3 | tonic, prost and Temporal stay out of persistence | tonic and Temporal pass; prost fails (H1) |
-| R4 | Errors are translated once per boundary and leak no driver text | Translated once, but text leaks (H2) |
+| R4 | Errors are translated once per boundary and leak no driver text | Pass (~~H2~~) |
 | R5 | One clear transaction owner per use case | Pass |
 | R6 | The public surface is minimal | Partial (M10) |
 | R7 | Protos have one owner and one codegen site, and convert fallibly at the edge | Codegen passes; ownership is mixed (H1) |
