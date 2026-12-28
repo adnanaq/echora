@@ -441,7 +441,7 @@ Each row was checked against documentation or source for the pinned version.
 
 | Where | Today | Built-in | Reference |
 | --- | --- | --- | --- |
-| `svc/main.rs:113` | No request limit | `Server::timeout`. In 0.14.9 an expired request returns `CANCELLED`, which `update_service` treats as retryable. Set it below the caller's 60 s | [`Server`](https://docs.rs/tonic/0.14.9/tonic/transport/server/struct.Server.html) |
+| ~~`svc/main.rs:113`~~ | ~~No request limit~~ | ~~`Server::timeout`. In 0.14.9 an expired request returns `CANCELLED`, which `update_service` treats as retryable. Set it below the caller's 30 s~~ | ~~[`Server`](https://docs.rs/tonic/0.14.9/tonic/transport/server/struct.Server.html)~~ |
 | `svc/main.rs:92-95` | Health registered for the health service | `set_serving::<PostgresServiceServer<PostgresGrpcService>>()`, and `set_not_serving` on shutdown | [`HealthReporter`](https://docs.rs/tonic-health/0.14.9/tonic_health/server/struct.HealthReporter.html), [gRPC health checking](https://grpc.io/docs/guides/health-checking/) |
 | `svc/service.rs:80-93` | Error details only as text | `tonic_types::StatusExt` for typed details. **Optional:** needs a new direct dependency, and no caller reads details today | [`StatusExt`](https://docs.rs/tonic-types/0.14.9/tonic_types/trait.StatusExt.html) |
 | `crates/echora_protos/build.rs:4-8` | Five `rerun-if-changed` lines | One line for the `../../protos` directory, which Cargo scans. It would also rerun for unrelated protos | [Build scripts](https://doc.rust-lang.org/cargo/reference/build-scripts.html) |
