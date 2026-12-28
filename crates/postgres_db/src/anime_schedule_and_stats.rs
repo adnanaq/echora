@@ -144,14 +144,14 @@ pub struct AnimeBroadcastInput {
     pub next_episode_number: Option<i32>,
 }
 
-/// Hiatus snapshot stored in `anime_hiatus` when it changes.
+/// One hiatus of a work, stored as one `anime_hiatus` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnimeHiatusInput {
     /// Reason for the hiatus, if stated.
     pub reason: Option<String>,
     /// Hiatus start date, if known.
     pub hiatus_from: Option<NaiveDate>,
-    /// Hiatus end date, or `None` while ongoing.
+    /// Hiatus end date the provider gave, or `None` when it gave none.
     pub hiatus_until: Option<NaiveDate>,
 }
 
@@ -172,7 +172,7 @@ pub struct AnimeScheduleAndStatsInput {
     pub statistics: Vec<AnimeStatisticsInput>,
     /// Broadcast slot and premiere dates.
     pub broadcast: Option<AnimeBroadcastInput>,
-    /// Current hiatus snapshot, if any.
+    /// Current hiatus, if any.
     pub hiatus: Option<AnimeHiatusInput>,
 }
 
@@ -488,7 +488,7 @@ pub(crate) async fn upsert_shared_schedule_rows(
     upsert_trailers(tx, &input.trailers).await
 }
 
-/// Syncs a work's songs, trailers, links, streaming, statistics and broadcast in place, and records its hiatus.
+/// Syncs a work's songs, trailers, links, streaming, statistics, broadcast and hiatus in place.
 ///
 /// The save has already added every shared row these reference, with
 /// [`upsert_shared_schedule_rows`].
@@ -507,7 +507,7 @@ pub(crate) async fn sync_schedule_and_stats(
     sync_anime_streaming_sources(tx, anime_id, &input.streaming_sources).await?;
     sync_statistics(tx, anime_id, &input.statistics).await?;
     upsert_or_delete_broadcast(tx, anime_id, input.broadcast.as_ref()).await?;
-    record_hiatus_if_changed(tx, anime_id, input.hiatus.as_ref()).await?;
+    sync_hiatus(tx, anime_id, input.hiatus.as_ref()).await?;
     Ok(())
 }
 
@@ -1173,49 +1173,53 @@ async fn upsert_or_delete_broadcast(
     Ok(())
 }
 
-/// Adds a hiatus history row when the work's hiatus differs from the latest one.
+/// Stores a work's current hiatus, and ends the stored one when it was removed or replaced.
 ///
-/// A work with no hiatus in the merge keeps its history unchanged.
+/// A work has one row per hiatus, told apart by its start date:
+///
+/// - The same start date updates the current row.
+/// - A different start date ends the current row and adds one.
+/// - No hiatus ends the current row.
+/// - The start date of an ended hiatus makes that row current again.
 ///
 /// # Errors
 ///
 /// Returns a database error when a query fails.
-async fn record_hiatus_if_changed(
+async fn sync_hiatus(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
     hiatus: Option<&AnimeHiatusInput>,
 ) -> Result<(), Error> {
-    let Some(hiatus_snapshot) = hiatus else {
-        return Ok(());
-    };
-
-    let latest_hiatus = sqlx::query!(
-        "SELECT reason, hiatus_from, hiatus_until
-         FROM anime_hiatus
+    sqlx::query!(
+        "UPDATE anime_hiatus
+         SET ended_at = now()
          WHERE anime_id = $1
-         ORDER BY recorded_at DESC, id DESC
-         LIMIT 1",
+           AND ended_at IS NULL
+           AND ($2 OR hiatus_from IS DISTINCT FROM $3)",
         anime_id,
+        hiatus.is_none(),
+        hiatus.and_then(|current_hiatus| current_hiatus.hiatus_from),
     )
-    .fetch_optional(&mut **tx)
+    .execute(&mut **tx)
     .await?;
 
-    let is_unchanged = latest_hiatus.is_some_and(|row| {
-        row.reason == hiatus_snapshot.reason
-            && row.hiatus_from == hiatus_snapshot.hiatus_from
-            && row.hiatus_until == hiatus_snapshot.hiatus_until
-    });
-    if is_unchanged {
+    let Some(current_hiatus) = hiatus else {
         return Ok(());
-    }
-
+    };
     sqlx::query!(
-        "INSERT INTO anime_hiatus (anime_id, reason, hiatus_from, hiatus_until)
-         VALUES ($1, $2, $3, $4)",
+        "INSERT INTO anime_hiatus AS stored (anime_id, reason, hiatus_from, hiatus_until)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (anime_id, hiatus_from) DO UPDATE SET
+             reason = excluded.reason,
+             hiatus_until = excluded.hiatus_until,
+             ended_at = NULL
+         WHERE stored.ended_at IS NOT NULL
+            OR (stored.reason, stored.hiatus_until)
+               IS DISTINCT FROM (excluded.reason, excluded.hiatus_until)",
         anime_id,
-        hiatus_snapshot.reason,
-        hiatus_snapshot.hiatus_from,
-        hiatus_snapshot.hiatus_until,
+        current_hiatus.reason,
+        current_hiatus.hiatus_from,
+        current_hiatus.hiatus_until,
     )
     .execute(&mut **tx)
     .await?;

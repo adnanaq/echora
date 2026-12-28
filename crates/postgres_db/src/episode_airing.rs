@@ -4,7 +4,7 @@
 //!
 //! - [`list_upcoming_episodes`] finds episodes of ongoing and upcoming works expected to air
 //!   within the tracking window (including recently delayed episodes within `retry_days`).
-//! - [`get_episode_airing`] inspects one episode's current airing state, its work's latest
+//! - [`read_episode_airing`] inspects one episode's current airing state, its work's current
 //!   hiatus, and the work's latest verified refresh timestamp.
 
 use chrono::{DateTime, Utc};
@@ -39,7 +39,7 @@ pub struct EpisodeAiringRecord {
     pub expected_air_at: Option<DateTime<Utc>>,
     /// Whether `mark_episode_aired` has already emitted `notification.episode.aired`.
     pub has_aired_notification: bool,
-    /// Whether the work's latest hiatus covers today (UTC).
+    /// Whether the work's current hiatus covers today (UTC).
     pub is_on_hiatus: bool,
     /// Latest verified work refresh timestamp (`LEAST(refreshed_at, max live source fetched_at)`
     /// when `refresh_failures = 0`), or `None` when no live source fetch has been verified.
@@ -152,7 +152,7 @@ pub async fn list_upcoming_episodes(
 /// Reads one episode's airing state, its work's hiatus, and its work's verified refresh time.
 ///
 /// Looks up the merged, undeleted work in `anime_visible`, the undeleted episode row (if any)
-/// for `episode_number`, its `anime_broadcast` row, its latest `anime_hiatus` row, and the
+/// for `episode_number`, its `anime_broadcast` row, its current `anime_hiatus` row, and the
 /// latest `provider_page.fetched_at` among its non-dead source pages.
 ///
 /// `work_refreshed_at` is `LEAST(anime.refreshed_at, latest_live_source_fetched_at)` only when
@@ -198,10 +198,10 @@ pub async fn read_episode_airing(
                ) AS "expected_air_at?",
                coalesce(episode.aired_notified_at IS NOT NULL, false) AS "has_aired_notification!",
                coalesce(
-                   latest_hiatus.hiatus_from <= (now() AT TIME ZONE 'UTC')::date
+                   current_hiatus.hiatus_from <= (now() AT TIME ZONE 'UTC')::date
                    AND (
-                       latest_hiatus.hiatus_until IS NULL
-                       OR latest_hiatus.hiatus_until >= (now() AT TIME ZONE 'UTC')::date
+                       current_hiatus.hiatus_until IS NULL
+                       OR current_hiatus.hiatus_until >= (now() AT TIME ZONE 'UTC')::date
                    ),
                    false
                ) AS "is_on_hiatus!",
@@ -222,13 +222,9 @@ pub async fn read_episode_airing(
                ON visible_episode.id = episode.id
         LEFT JOIN anime_broadcast broadcast
                ON broadcast.anime_id = anime.id
-        LEFT JOIN LATERAL (
-            SELECT hiatus_from, hiatus_until
-            FROM anime_hiatus
-            WHERE anime_id = anime.id
-            ORDER BY recorded_at DESC, id DESC
-            LIMIT 1
-        ) latest_hiatus ON true
+        LEFT JOIN anime_hiatus current_hiatus
+               ON current_hiatus.anime_id = anime.id
+              AND current_hiatus.ended_at IS NULL
         LEFT JOIN LATERAL (
             SELECT max(page.fetched_at) AS latest_fetched_at
             FROM anime_source link

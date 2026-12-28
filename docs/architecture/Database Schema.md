@@ -823,7 +823,7 @@ What each form means here:
 | **Language and country codes are column types** | The model standardizes each code before it is saved, so each column only checks the code's shape through the `language_code` or `country_code` domain, and no table holds the codes. A save pays no extra upsert or lock for them. Reads need no join, since the code is the value shown; a display name in any language comes from the code when read (~~ECHO-191~~). |
 | **Shared tables keyed by URL or word** | `external_source`, `trailer` and `theme` hold what depends on the URL or word alone, written in sorted key order like `genre`, so concurrent saves cannot deadlock. Rows no work uses any more are removed by the cleanup job. (ECHO-133) (ECHO-116) `theme` is keyed by the word's key, like `genre`. (~~ECHO-225~~) |
 | ~~**`graph_edge` is the one stored projection**~~ | ~~It exists for the recursive graph reads. Everything else that could be derived, such as a relation's target work, is found by a join when read. (ECHO-133)~~ |
-| ~~**Hiatus history**~~ | ~~Each change of the hiatus snapshot adds a row to `anime_hiatus`, so the frontend can show a work's pauses. The current hiatus is the latest row. (ECHO-101)~~ The current hiatus is the one row whose `ended_at` is empty. A save ends it when the provider removes or changes it, and past ones can be read. (ECHO-224) |
+| ~~**Hiatus history**~~ | ~~`anime_hiatus` has one row per hiatus of a work, told apart by its start date, so the frontend can show a work's pauses. The current hiatus is the one row whose `ended_at` is empty. A save updates that row when the provider changes the reason or the end date, and ends it when the provider removes the hiatus or sends another start date. `ended_at` is when the save noticed this, not the date the break ended, so it is never shown as the end date. (ECHO-224)~~ |
 | ~~**Source material and companies deduplicate through cross-references**~~ | ~~A source URL already in `source_material_xref` or `company_xref` reuses its row. Names are never used to merge two rows, since similar names belong to different companies and works. (ECHO-102)~~ |
 | ~~**Corrections are stored per entity table**~~ | ~~`anime_field_correction` has a real foreign key to its work, instead of one table with an untyped entity reference (ECHO-98)~~ |
 | ~~**Corrections are stored per entity table**~~ | ~~`episode_field_correction` has a real foreign key to its episode (ECHO-103)~~ |
@@ -879,8 +879,6 @@ The test is simple. **Do it now if waiting means changing existing tables, store
 | Character fields and sections as rows | The character load (ECHO-135), and so before launch, since the anime page shows its cast | Every loaded character would have to be moved | ECHO-217 |
 | Correction and suggestion tables: text values, history, and who made the change | The first real correction | Corrections cannot be rebuilt from provider pages | ECHO-132, tables only |
 
-The hiatus fix (ECHO-224) also comes before launch, because episode tracking is wrong without it.
-
 **Later, since they only add something new:**
 
 - Sending, reviewing and undoing edits (ECHO-132, the rest).
@@ -907,7 +905,7 @@ Nothing writes corrections yet. C1 to C3 would lose edits once ECHO-132 ships, s
 | ~~C6~~ | ~~High~~ | ~~AniList's tag `rank` and spoiler flags are never requested. After the full seed load, adding them means fetching every AniList page again.~~ [[frontend_plan]] needs `rank` to train the `Grounded` ⟷ `Fantastical` slider, and rules out using provider tags directly as slider values. How to use the spoiler flags is still open | ~~`anilist_fetcher.py`, `_MEDIA_FIELDS`~~ | ~~ECHO-216~~ |
 | C7 | Low | A provider with a better rank replaces a word's label, even one a person chose | `crates/postgres_db/src/defined_term.rs` | Later, with renaming words |
 | C8 | Low | Correction values are stored as Protobuf bytes, which SQL cannot read and provider pages cannot rebuild. Single values sit in standard wrappers, so our own field numbers matter only for whole messages | `value` in the correction tables | ECHO-132, stored as text |
-| C9 | Medium | A hiatus the provider removes stays the current one. It is still shown, and episode tracking can give up on a new episode. Past hiatuses are stored but cannot be read. Of 19,540 cached AnimeSchedule works, 265 have a hiatus and 7 have no end date | `record_hiatus_if_changed` in `crates/postgres_db/src/anime_schedule_and_stats.rs` | ECHO-224 |
+| ~~C9~~ | ~~Medium~~ | ~~A hiatus the provider removes stays the current one. It is still shown, and episode tracking can give up on a new episode. Past hiatuses are stored but cannot be read. Of 19,540 cached AnimeSchedule works, 265 have a hiatus and 7 have no end date~~ | ~~`record_hiatus_if_changed` in `crates/postgres_db/src/anime_schedule_and_stats.rs`~~ | ~~ECHO-224~~ |
 | ~~C10~~ | ~~Low~~ | ~~Themes have no key, only a name, so two works whose providers spell a theme differently, such as `Bakumatsu - Meiji Period` and `Bakumatsu Meiji Period`, store it twice~~ | ~~`theme` table~~ | ~~ECHO-225~~ |
 | ~~C11~~ | ~~Low~~ | ~~The word key rule cuts words that only look plural. `virus` becomes `viru`, while `viruses` becomes `virus`. Nothing in the dev cache is split by this~~ | ~~`_find_singular_form` in `same_word.py`~~ | ~~ECHO-225~~ |
 
@@ -934,7 +932,7 @@ The tables change first, and the rules for sending, approving and undoing edits 
 - **Approving an edit closes the other open ones for the same field.** The exception is a character field that holds a list. The others stay open, and the reviewer sees that the list has changed.
 - **One suggestion can change several fields**, such as a start and an end date, and is approved or rejected as a whole. The frontend checks that such values agree with each other. The backend checks only what would block a save.
 - **When two anime are merged, the losing one's edits go back to review** on the surviving one. Edits of its episodes go to the episode with the same number, and those without a match are closed.
-- **Hiatus fields cannot be edited until ECHO-224 is done**, since an undone hiatus would stay on the page.
+- **A hiatus that only a member's edit gave must not appear among the past ones once the edit is undone.** The save cannot tell it from a provider's hiatus, so how the undo removes it is still open. So is how a past hiatus is edited, since the merge returns only the current one. (ECHO-132)
 
 #### Editing lists
 
@@ -1463,26 +1461,26 @@ CREATE INDEX anime_broadcast_next_episode_idx  -- ~~(ECHO-108)~~
   ON anime_broadcast(next_episode_at)
   WHERE next_episode_at IS NOT NULL;
 
--- Every hiatus snapshot a work has had. When the provider changes or removes it, the save ends the
--- current row and, for a change, adds the new one. A hiatus that comes back adds a new row. A failed
--- fetch ends nothing, since the merge reads the stored page. (ECHO-224)
-CREATE TABLE anime_hiatus (  -- (ECHO-101)
+-- ~~One row per hiatus of a work, told apart by its start date. The save updates the current row when
+-- the provider changes its reason or end date, and ends it when the provider removes the hiatus or
+-- sends another start date. A hiatus that comes back is current again on its old row. A failed fetch
+-- ends nothing, since the merge reads the stored page.~~ (~~ECHO-224~~)
+CREATE TABLE anime_hiatus (  -- ~~(ECHO-101)~~
   id            bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   anime_id      uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
   reason        text,
   hiatus_from   date,
-  hiatus_until  date,                          -- NULL while the hiatus lasts
+  hiatus_until  date,                          -- the end date the provider gave, NULL when it gave none
   recorded_at   timestamptz NOT NULL DEFAULT now(),
-  ended_at      timestamptz                    -- empty while this is the current hiatus (ECHO-224)
+  ended_at      timestamptz,                   -- when a save ended it, NULL while it is the current hiatus
+  CONSTRAINT anime_hiatus_start_key UNIQUE NULLS NOT DISTINCT (anime_id, hiatus_from)
 );
 
-CREATE INDEX anime_hiatus_latest_idx ON anime_hiatus(anime_id, recorded_at DESC);  -- (ECHO-101)
-
 -- One current hiatus per work
-CREATE UNIQUE INDEX anime_hiatus_current_key ON anime_hiatus(anime_id) WHERE ended_at IS NULL;  -- (ECHO-224)
+CREATE UNIQUE INDEX anime_hiatus_current_key ON anime_hiatus(anime_id) WHERE ended_at IS NULL;  -- ~~(ECHO-224)~~
 ```
 
-Past hiatuses are read newest first. Several rows with the same start date are one hiatus whose details changed, so only the latest of them is returned. (ECHO-224)
+`GetAnime` returns the current hiatus in `anime.hiatus` and the past ones in `past_hiatuses`, newest first. A past hiatus with no `hiatus_until` has an unknown end date. A hiatus that was ended before its start date never happened, so it is left out. (~~ECHO-224~~)
 
 ---
 
@@ -2518,7 +2516,7 @@ WHERE (a.status IN ('ONGOING', 'UPCOMING')
 ORDER BY expected_air_at, anime_id, episode_number;
 
 -- GetEpisodeAiring: what an episode tracker checks on wake and after each wait, for one work ($1) and
--- episode number ($2). Reads one episode row through episode_number_uniq, one broadcast row, the latest
+-- episode number ($2). Reads one episode row through episode_number_uniq, one broadcast row, the current
 -- hiatus row, and the latest live source page fetch time. The expected time follows the same rule as
 -- ListUpcomingEpisodes: the merged episode's date, else the broadcast's time when it names this number.
 -- work_refreshed_at requires both a non-failed work refresh and at least one live source page fetch
@@ -2547,11 +2545,7 @@ FROM anime_visible a
 LEFT JOIN episode e ON e.anime_id = a.id AND e.episode_number = $2 AND e.deleted_at IS NULL
 LEFT JOIN episode_visible v ON v.id = e.id
 LEFT JOIN anime_broadcast b ON b.anime_id = a.id
-LEFT JOIN LATERAL (                                     -- the latest hiatus, through anime_hiatus_latest_idx
-  SELECT hiatus_from, hiatus_until FROM anime_hiatus
-  WHERE anime_id = a.id AND ended_at IS NULL            -- an ended hiatus is ignored (ECHO-224)
-  ORDER BY recorded_at DESC, id DESC LIMIT 1
-) h ON true
+LEFT JOIN anime_hiatus h ON h.anime_id = a.id AND h.ended_at IS NULL  -- the current hiatus, through anime_hiatus_current_key
 LEFT JOIN LATERAL (                                     -- latest live source fetch, proving fresh data arrived
   SELECT max(pp.fetched_at) AS latest_fetched_at
   FROM anime_source s
@@ -2597,9 +2591,11 @@ FROM anime a
 JOIN anime_broadcast b ON b.anime_id = a.id
 WHERE a.status = 'ONGOING' AND a.deleted_at IS NULL AND b.weekday = 7;
 
--- The current hiatus of a work
-SELECT reason, hiatus_from, hiatus_until FROM anime_hiatus
-WHERE anime_id = $1 AND ended_at IS NULL;  -- (ECHO-224)
+-- The current hiatus of a work and its past ones, newest first
+SELECT reason, hiatus_from, hiatus_until, ended_at IS NULL AS is_current FROM anime_hiatus
+WHERE anime_id = $1
+  AND (ended_at IS NULL OR hiatus_from IS NULL OR hiatus_from <= (ended_at AT TIME ZONE 'UTC')::date)
+ORDER BY hiatus_from DESC NULLS LAST;  -- ~~(ECHO-224)~~
 ```
 
 ### Common Relationship Queries
@@ -3129,7 +3125,7 @@ Every field of the canonical models in `libs/common/src/common/models/anime.py` 
 - `images` → `anime_image` (types `cover`, `poster`, `banner`), with each image's place in its list in `position`. (~~ECHO-225~~)
 - `statistics` → `anime_statistics`, one row per provider, and `anime_statistics_contextual_rank`, one row per ranking that provider gives. (~~ECHO-189~~)
 - `companies` → `company`, `company_xref`, `anime_company`, one row per role.
-- `broadcast` → `anime_broadcast`. `hiatus` → `anime_hiatus`, a row per change, the current one having no `ended_at` (ECHO-224).
+- `broadcast` → `anime_broadcast`. `hiatus` → `anime_hiatus`, a row per start date, the current one having no `ended_at` (~~ECHO-224~~).
 - `sections` → `anime_section`, later. (ECHO-221) Arcs → `anime_arc`, later. (ECHO-223)
 - `related_anime` → `anime_related_anime`, by the target's page; the target work is found by the join.
 - `related_source_material` → `source_material`, `source_material_xref`, `source_material_image`, `anime_related_source_material`.

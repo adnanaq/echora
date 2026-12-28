@@ -343,7 +343,7 @@ pub struct EpisodeAiring {
     pub expected_air_at: Option<SystemTime>,
     /// Whether `MarkEpisodeAired` has already emitted `notification.episode.aired`.
     pub has_aired_notification: bool,
-    /// Whether the work's latest hiatus covers today (UTC).
+    /// Whether the work's current hiatus covers today (UTC).
     pub is_on_hiatus: bool,
     /// Verified work refresh timestamp (`LEAST(refreshed_at, max live source fetched_at)` when
     /// `refresh_failures = 0`), or `None` when unverified.
@@ -428,7 +428,7 @@ pub enum AiringDecision {
     MovedWithinWindow(SystemTime),
     /// Expected air time moved past `EPISODE_TRACKING_WINDOW_DAYS`.
     MovedBeyondWindow(SystemTime),
-    /// Owning work's latest hiatus covers today and no later air time is scheduled.
+    /// Owning work's current hiatus covers today and no later air time is scheduled.
     OnHiatus,
     /// Expected air time is unset and broadcast has not rolled past this episode number.
     NoAirTime,

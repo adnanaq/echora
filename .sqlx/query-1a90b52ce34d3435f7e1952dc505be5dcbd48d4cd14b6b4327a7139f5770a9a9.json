@@ -1,0 +1,83 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT episode.id AS \"episode_id?\",\n               visible_episode.aired_at AS \"aired_at?\",\n               coalesce(\n                   visible_episode.aired_at,\n                   CASE\n                       WHEN broadcast.next_episode_number = $2 THEN broadcast.next_episode_at\n                   END\n               ) AS \"expected_air_at?\",\n               coalesce(episode.aired_notified_at IS NOT NULL, false) AS \"has_aired_notification!\",\n               coalesce(\n                   current_hiatus.hiatus_from <= (now() AT TIME ZONE 'UTC')::date\n                   AND (\n                       current_hiatus.hiatus_until IS NULL\n                       OR current_hiatus.hiatus_until >= (now() AT TIME ZONE 'UTC')::date\n                   ),\n                   false\n               ) AS \"is_on_hiatus!\",\n               CASE\n                   WHEN anime.refresh_failures = 0\n                    AND anime.refreshed_at IS NOT NULL\n                    AND live_sources.latest_fetched_at IS NOT NULL\n                   THEN least(anime.refreshed_at, live_sources.latest_fetched_at)\n               END AS \"work_refreshed_at?\",\n               coalesce(broadcast.next_episode_number > $2, false) AS \"has_broadcast_advanced!\",\n               now() AS \"checked_at!\"\n        FROM anime_visible anime\n        LEFT JOIN episode\n               ON episode.anime_id = anime.id\n              AND episode.episode_number = $2\n              AND episode.deleted_at IS NULL\n        LEFT JOIN episode_visible visible_episode\n               ON visible_episode.id = episode.id\n        LEFT JOIN anime_broadcast broadcast\n               ON broadcast.anime_id = anime.id\n        LEFT JOIN anime_hiatus current_hiatus\n               ON current_hiatus.anime_id = anime.id\n              AND current_hiatus.ended_at IS NULL\n        LEFT JOIN LATERAL (\n            SELECT max(page.fetched_at) AS latest_fetched_at\n            FROM anime_source link\n            JOIN provider_page page USING (provider, entity_type, address)\n            WHERE link.anime_id = anime.id\n              AND NOT page.is_dead\n        ) live_sources ON true\n        WHERE anime.id = $1\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "episode_id?",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "episode",
+            "name": "id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "aired_at?",
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "episode_visible",
+            "name": "aired_at"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "expected_air_at?",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "has_aired_notification!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 4,
+        "name": "is_on_hiatus!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 5,
+        "name": "work_refreshed_at?",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 6,
+        "name": "has_broadcast_advanced!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 7,
+        "name": "checked_at!",
+        "type_info": "Timestamptz",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Int4"
+      ]
+    },
+    "nullable": [
+      true,
+      true,
+      null,
+      null,
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "1a90b52ce34d3435f7e1952dc505be5dcbd48d4cd14b6b4327a7139f5770a9a9"
+}

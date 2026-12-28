@@ -440,11 +440,14 @@ message GetCharacterRequest {
   string character_id = 1;
 }
 
-// A merged, undeleted work with its version and next_refresh_at.
+// A merged, undeleted work with its version, next_refresh_at and past hiatuses.
 message VisibleAnime {
   shared_proto.v1.Anime anime = 1;
   int64 version = 2;
   optional google.protobuf.Timestamp next_refresh_at = 3;  // unset when due now
+  // Newest first, without the current hiatus, which is in anime.hiatus. An unset hiatus_until
+  // means the end date is unknown.
+  repeated shared_proto.v1.AnimeHiatus past_hiatuses = 4;
 }
 
 // A merged, undeleted episode with its version and next_refresh_at.

@@ -1237,7 +1237,7 @@ async fn save_anime_stores_songs_links_streaming_stats_broadcast_and_hiatus(
     .fetch_one(&pool)
     .await?
     .unwrap_or_default();
-    assert_eq!(hiatus_count_after_change, 2);
+    assert_eq!(hiatus_count_after_change, 1);
 
     let broadcast_count: i64 = sqlx::query_scalar!(
         "SELECT COUNT(*) FROM anime_broadcast WHERE anime_id = $1",

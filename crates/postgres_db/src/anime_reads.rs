@@ -148,8 +148,10 @@ pub struct VisibleAnimeRecord {
     pub statistics: Vec<AnimeStatisticsInput>,
     /// Broadcast schedule, if present.
     pub broadcast: Option<AnimeBroadcastInput>,
-    /// Latest hiatus record, if present.
+    /// Current hiatus, if present.
     pub hiatus: Option<AnimeHiatusInput>,
+    /// Ended hiatuses that had started, newest first.
+    pub past_hiatuses: Vec<AnimeHiatusInput>,
     /// Related works.
     pub related_anime: Vec<VisibleAnimeRelation>,
     /// Related source material, with its cross-references and images.
@@ -211,7 +213,8 @@ pub async fn read_visible_anime(
     let (opening_themes, ending_themes) = read_theme_songs(&mut tx, anime_id).await?;
     let links = read_anime_links(&mut tx, anime_id).await?;
     let statistics = read_anime_statistics(&mut tx, anime_id).await?;
-    let (broadcast, hiatus) = read_anime_broadcast_and_hiatus(&mut tx, anime_id).await?;
+    let broadcast = read_anime_broadcast(&mut tx, anime_id).await?;
+    let (hiatus, past_hiatuses) = read_anime_hiatuses(&mut tx, anime_id).await?;
     let related_anime = read_related_anime(&mut tx, anime_id).await?;
     let related_source_material = read_related_source_material(&mut tx, anime_id).await?;
     let companies = read_anime_companies(&mut tx, anime_id).await?;
@@ -264,6 +267,7 @@ pub async fn read_visible_anime(
         statistics,
         broadcast,
         hiatus,
+        past_hiatuses,
         related_anime,
         related_source_material,
         companies,
@@ -663,11 +667,11 @@ async fn read_anime_statistics(
         .collect())
 }
 
-/// Reads the broadcast schedule and the latest hiatus record of a work.
-async fn read_anime_broadcast_and_hiatus(
+/// Reads the broadcast schedule of a work.
+async fn read_anime_broadcast(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-) -> Result<(Option<AnimeBroadcastInput>, Option<AnimeHiatusInput>), Error> {
+) -> Result<Option<AnimeBroadcastInput>, Error> {
     let broadcast = sqlx::query_as!(
         AnimeBroadcastInput,
         "SELECT weekday, timezone, jp_time, sub_time, dub_time,
@@ -678,16 +682,45 @@ async fn read_anime_broadcast_and_hiatus(
     )
     .fetch_optional(&mut **tx)
     .await?;
-    let hiatus = sqlx::query_as!(
-        AnimeHiatusInput,
-        "SELECT reason, hiatus_from, hiatus_until
-         FROM anime_hiatus WHERE anime_id = $1
-         ORDER BY recorded_at DESC, id DESC LIMIT 1",
+    Ok(broadcast)
+}
+
+/// Reads the current hiatus of a work, and its past ones newest first.
+///
+/// A hiatus that ended before its start date never happened, so it is left out.
+async fn read_anime_hiatuses(
+    tx: &mut Transaction<'_, Postgres>,
+    anime_id: Uuid,
+) -> Result<(Option<AnimeHiatusInput>, Vec<AnimeHiatusInput>), Error> {
+    let hiatus_rows = sqlx::query!(
+        r#"SELECT reason, hiatus_from, hiatus_until, ended_at IS NULL AS "is_current!"
+           FROM anime_hiatus
+           WHERE anime_id = $1
+             AND (ended_at IS NULL
+                  OR hiatus_from IS NULL
+                  OR hiatus_from <= (ended_at AT TIME ZONE 'UTC')::date)
+           ORDER BY hiatus_from DESC NULLS LAST"#,
         anime_id
     )
-    .fetch_optional(&mut **tx)
+    .fetch_all(&mut **tx)
     .await?;
-    Ok((broadcast, hiatus))
+
+    let mut current_hiatus = None;
+    let mut past_hiatuses = Vec::new();
+    for hiatus_row in hiatus_rows {
+        let hiatus = AnimeHiatusInput {
+            reason: hiatus_row.reason,
+            hiatus_from: hiatus_row.hiatus_from,
+            hiatus_until: hiatus_row.hiatus_until,
+        };
+        // The anime_hiatus_current_key index admits only one current row per work.
+        if hiatus_row.is_current {
+            current_hiatus = Some(hiatus);
+        } else {
+            past_hiatuses.push(hiatus);
+        }
+    }
+    Ok((current_hiatus, past_hiatuses))
 }
 
 /// Reads the relations a work's own pages list, one per related visible work.

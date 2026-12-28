@@ -500,14 +500,16 @@ class GetCharacterRequest(_message.Message):
     def __init__(self, character_id: _Optional[str] = ...) -> None: ...
 
 class VisibleAnime(_message.Message):
-    __slots__ = ("anime", "version", "next_refresh_at")
+    __slots__ = ("anime", "version", "next_refresh_at", "past_hiatuses")
     ANIME_FIELD_NUMBER: _ClassVar[int]
     VERSION_FIELD_NUMBER: _ClassVar[int]
     NEXT_REFRESH_AT_FIELD_NUMBER: _ClassVar[int]
+    PAST_HIATUSES_FIELD_NUMBER: _ClassVar[int]
     anime: _anime_pb2.Anime
     version: int
     next_refresh_at: _timestamp_pb2.Timestamp
-    def __init__(self, anime: _Optional[_Union[_anime_pb2.Anime, _Mapping]] = ..., version: _Optional[int] = ..., next_refresh_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ...) -> None: ...
+    past_hiatuses: _containers.RepeatedCompositeFieldContainer[_anime_pb2.AnimeHiatus]
+    def __init__(self, anime: _Optional[_Union[_anime_pb2.Anime, _Mapping]] = ..., version: _Optional[int] = ..., next_refresh_at: _Optional[_Union[datetime.datetime, _timestamp_pb2.Timestamp, _Mapping]] = ..., past_hiatuses: _Optional[_Iterable[_Union[_anime_pb2.AnimeHiatus, _Mapping]]] = ...) -> None: ...
 
 class VisibleEpisode(_message.Message):
     __slots__ = ("episode", "version", "next_refresh_at")

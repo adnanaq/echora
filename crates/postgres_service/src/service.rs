@@ -1234,8 +1234,8 @@ mod tests {
     use crate::anime_relations_mapping::map_anime_relation_type;
 
     use crate::service::shared_proto::v1::{
-        Anime, AnimeStatus, AnimeType, Character, CharacterRole, Episode, EpisodeListEntry,
-        EpisodeReference, Ography,
+        Anime, AnimeHiatus, AnimeStatus, AnimeType, Character, CharacterRole, Episode,
+        EpisodeListEntry, EpisodeReference, Ography,
     };
 
     const WORK_PAGE_ADDRESS: &str = "21";
@@ -3022,6 +3022,53 @@ mod tests {
             vec!["https://myanimelist.net/anime/21/One_Piece"]
         );
         assert_eq!(anime.r#type, AnimeType::Tv as i32);
+    }
+
+    #[sqlx::test(migrations = "../postgres_db/migrations")]
+    async fn save_anime_removed_hiatus_moves_to_past_and_stops_episode_hiatus(pool: PgPool) {
+        let service = build_service(pool.clone());
+        let anime_id = insert_unmerged_anime(&pool).await;
+        let open_hiatus = AnimeHiatus {
+            reason: Some("Delayed".to_owned()),
+            hiatus_from: Some("2025-02-10".to_owned()),
+            hiatus_until: None,
+        };
+
+        for (expected_version, hiatus, expected_past) in [
+            (1, Some(open_hiatus.clone()), vec![]),
+            (2, None, vec![open_hiatus]),
+        ] {
+            let mut save_request = build_anime_save_request(anime_id, expected_version);
+            save_request.anime.as_mut().expect("anime").hiatus = hiatus.clone();
+            let saved = service
+                .save_anime(Request::new(save_request))
+                .await
+                .expect("save anime")
+                .into_inner();
+            assert!(saved.has_changed);
+
+            let visible_anime = service
+                .get_anime(Request::new(GetAnimeRequest {
+                    anime_id: anime_id.to_string(),
+                }))
+                .await
+                .expect("get anime")
+                .into_inner()
+                .visible_anime
+                .expect("visible anime");
+            assert_eq!(visible_anime.past_hiatuses, expected_past);
+            assert_eq!(visible_anime.anime.expect("anime").hiatus, hiatus);
+
+            let airing = service
+                .get_episode_airing(Request::new(GetEpisodeAiringRequest {
+                    anime_id: anime_id.to_string(),
+                    episode_number: 1,
+                }))
+                .await
+                .expect("get episode airing")
+                .into_inner();
+            assert_eq!(airing.is_on_hiatus, hiatus.is_some());
+        }
     }
 
     #[sqlx::test(migrations = "../postgres_db/migrations")]

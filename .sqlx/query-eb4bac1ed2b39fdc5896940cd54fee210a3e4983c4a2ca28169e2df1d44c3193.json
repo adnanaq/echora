@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE anime_hiatus\n         SET ended_at = now()\n         WHERE anime_id = $1\n           AND ended_at IS NULL\n           AND ($2 OR hiatus_from IS DISTINCT FROM $3)",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Uuid",
+        "Bool",
+        "Date"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "eb4bac1ed2b39fdc5896940cd54fee210a3e4983c4a2ca28169e2df1d44c3193"
+}
