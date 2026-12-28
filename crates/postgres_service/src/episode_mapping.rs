@@ -338,11 +338,11 @@ impl HashedRecord for Episode {
         fields.add_optional_text("title_japanese", title_japanese.as_deref());
         fields.add_optional_text("title_romaji", title_romaji.as_deref());
         fields.add_unordered_texts("images", images);
-        fields.add_text_map("streaming", streaming);
+        fields.add_value_map("streaming", streaming);
         fields.add_unordered_texts("sources", sources);
         fields.add_unordered_records("characters", characters);
         fields.add_ordered_records("staff", staff);
-        fields.add_text_map("titles", titles);
+        fields.add_value_map("titles", titles);
     }
 }
 
@@ -370,7 +370,7 @@ impl HashedRecord for EpisodeStaff {
         } = self;
         fields.add_text("name", name);
         fields.add_text("role", role);
-        fields.add_ordered_texts("sources", sources.iter().map(String::as_str));
+        fields.add_ordered_values("sources", sources);
     }
 }
 
@@ -435,7 +435,7 @@ mod tests {
     use url::Url;
 
     use super::*;
-    use crate::record_hash::{assert_each_field_changes_hash, clear};
+    use crate::record_hash::{assert_each_field_changes_hash, reset_field};
     use crate::service::shared_proto::v1::{EntityType, PageKey as ProtoPageKey};
     use uuid::Uuid;
 
@@ -844,7 +844,7 @@ mod tests {
     fn compute_save_episode_hash_filled_episode_keeps_fixed_hash() {
         assert_eq!(
             compute_save_episode_hash(&build_filled_episode()),
-            "2:5c45d2a3278470ef780d415414095fcae6ed08133d389fa57bb9087c6e44d74f"
+            "2:2c0d3c682306eff9490b5a86dbf6731ce011faed719dd90efe981777087e270c"
         );
     }
 
@@ -854,50 +854,60 @@ mod tests {
             &build_filled_episode(),
             compute_save_episode_hash,
             &[
-                ("aired_at", |episode| clear(&mut episode.aired_at)),
-                ("anime_id", |episode| clear(&mut episode.anime_id)),
+                ("aired_at", |episode| reset_field(&mut episode.aired_at)),
+                ("anime_id", |episode| reset_field(&mut episode.anime_id)),
                 ("duration_seconds", |episode| {
-                    clear(&mut episode.duration_seconds);
+                    reset_field(&mut episode.duration_seconds);
                 }),
                 ("episode_number", |episode| {
-                    clear(&mut episode.episode_number);
+                    reset_field(&mut episode.episode_number);
                 }),
-                ("is_filler", |episode| clear(&mut episode.is_filler)),
-                ("id", |episode| clear(&mut episode.id)),
-                ("entity_type", |episode| clear(&mut episode.entity_type)),
-                ("is_recap", |episode| clear(&mut episode.is_recap)),
-                ("score", |episode| clear(&mut episode.score)),
-                ("season_number", |episode| clear(&mut episode.season_number)),
-                ("title", |episode| clear(&mut episode.title)),
+                ("is_filler", |episode| reset_field(&mut episode.is_filler)),
+                ("id", |episode| reset_field(&mut episode.id)),
+                ("entity_type", |episode| {
+                    reset_field(&mut episode.entity_type);
+                }),
+                ("is_recap", |episode| reset_field(&mut episode.is_recap)),
+                ("score", |episode| reset_field(&mut episode.score)),
+                ("season_number", |episode| {
+                    reset_field(&mut episode.season_number);
+                }),
+                ("title", |episode| reset_field(&mut episode.title)),
                 ("title_japanese", |episode| {
-                    clear(&mut episode.title_japanese);
+                    reset_field(&mut episode.title_japanese);
                 }),
-                ("title_romaji", |episode| clear(&mut episode.title_romaji)),
-                ("images", |episode| clear(&mut episode.images)),
-                ("streaming", |episode| clear(&mut episode.streaming)),
-                ("sources", |episode| clear(&mut episode.sources)),
-                ("characters", |episode| clear(&mut episode.characters)),
-                ("staff", |episode| clear(&mut episode.staff)),
-                ("titles", |episode| clear(&mut episode.titles)),
+                ("title_romaji", |episode| {
+                    reset_field(&mut episode.title_romaji);
+                }),
+                ("images", |episode| reset_field(&mut episode.images)),
+                ("streaming", |episode| reset_field(&mut episode.streaming)),
+                ("sources", |episode| reset_field(&mut episode.sources)),
+                ("characters", |episode| reset_field(&mut episode.characters)),
+                ("staff", |episode| reset_field(&mut episode.staff)),
+                ("titles", |episode| reset_field(&mut episode.titles)),
                 ("characters.name", |episode| {
-                    clear(&mut episode.characters[0].name);
+                    reset_field(&mut episode.characters[0].name);
                 }),
                 ("characters.role", |episode| {
-                    clear(&mut episode.characters[0].role);
+                    reset_field(&mut episode.characters[0].role);
                 }),
                 ("characters.sources", |episode| {
-                    clear(&mut episode.characters[0].sources);
+                    reset_field(&mut episode.characters[0].sources);
                 }),
                 ("characters.voice_actors", |episode| {
-                    clear(&mut episode.characters[0].voice_actors);
+                    reset_field(&mut episode.characters[0].voice_actors);
                 }),
                 ("characters.voice_actors.name", |episode| {
-                    clear(&mut episode.characters[0].voice_actors[0].name);
+                    reset_field(&mut episode.characters[0].voice_actors[0].name);
                 }),
-                ("staff.name", |episode| clear(&mut episode.staff[0].name)),
-                ("staff.role", |episode| clear(&mut episode.staff[0].role)),
+                ("staff.name", |episode| {
+                    reset_field(&mut episode.staff[0].name);
+                }),
+                ("staff.role", |episode| {
+                    reset_field(&mut episode.staff[0].role);
+                }),
                 ("staff.sources", |episode| {
-                    clear(&mut episode.staff[0].sources);
+                    reset_field(&mut episode.staff[0].sources);
                 }),
             ],
         );

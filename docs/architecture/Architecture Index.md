@@ -226,15 +226,15 @@ The order of the refactor of `postgres_db` and `postgres_service`, and of the ta
 | 12 | ECHO-132 | **Tables only:** text values, correction history, who made each change, and the columns of a suggested edit. **Before the first real correction.** The rest comes later | Not set |  | C3, C5, C8 |
 | 13 | ECHO-204 | Limit decompressed size, and move heavy work off the async threads | Medium |  | M6 |
 | ~~14~~ | ~~ECHO-213~~ | ~~Record hashes no longer depend on Protobuf bytes~~ | ~~Medium~~ |  | M8 |
-| 15 | ECHO-205 | Write a save's events in one statement | Low | ECHO-195 | L8 |
+| 15 | ECHO-205 | Write a save's events in one statement | Low |  | L8 |
 | 16 | ECHO-215 | Wake the outbox relay when a save commits | Low | ECHO-205 | L14 |
 | 17 | ECHO-206 | Hide functions that only tests use | Low |  | M10 |
-| 18 | ECHO-207 | Domain enums instead of strings and proto enums | Medium | ECHO-195, ECHO-213 | M12, part of H1 |
-| 19 | ECHO-202 | Take Protobuf and event routing out of `postgres_db` | High | ECHO-195, ECHO-200, ECHO-205, ECHO-207 | H1 |
-| 20 | ECHO-217 | Character fields and sections as rows. **Before characters are loaded (ECHO-135).** Editing them comes with the rest of ECHO-132. No character type or trait groups | Medium | ECHO-195, ECHO-213 | Character fields |
+| 18 | ECHO-207 | Domain enums instead of strings and proto enums | Medium |  | M12, part of H1 |
+| 19 | ECHO-202 | Take Protobuf and event routing out of `postgres_db` | High | ECHO-200, ECHO-205, ECHO-207 | H1 |
+| 20 | ECHO-217 | Character fields and sections as rows. **Before characters are loaded (ECHO-135).** Editing them comes with the rest of ECHO-132. No character type or trait groups | Medium |  | Character fields |
 | 21 | ECHO-218 | Collect the character data we drop today, and clean up field names | Medium | ECHO-217 | Character fields |
 | 22 | ECHO-214 | Clearer tests that depend less on timing | Low |  | Problems in the tests |
-| 23 | ECHO-208 | Move business rules to `echora_domain`, starting with the list of correctable fields | Medium | ECHO-195 | M7, C1, C2 |
+| 23 | ECHO-208 | Move business rules to `echora_domain`, starting with the list of correctable fields | Medium |  | M7, C1, C2 |
 | 24 | ECHO-209 | Reads get their own types | Low | ECHO-207 | M13 |
 | 25 | ECHO-210 | Research: contract checks and request limits | Low |  | M1, L11, L12, L13 |
 | 26 | ECHO-212 | Research: which speed changes are worth making | Low | ECHO-136 | L17, performance options |

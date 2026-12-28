@@ -153,6 +153,7 @@ Pants builds the production image:
 - `src/anime_links_mapping.rs`, `src/anime_mapping.rs`, `src/anime_relations_mapping.rs`, `src/anime_schedule_and_stats_mapping.rs`, `src/episode_mapping.rs` and `src/character_mapping.rs` turn proto messages into `postgres_db` inputs.
 - `src/read_mapping.rs` turns stored entities back into proto messages for the reads.
 - `src/lookup_text.rs` holds the lookup text stored for each proto enum value, used by saves and reads.
+- `src/record_hash.rs` hashes the named fields of a merged record, which shows whether a save changes anything.
 - `src/outbox_relay.rs` publishes the outbox rows to NATS and restarts itself if it exits.
 - `tests/server.rs` starts the built binary and checks how it starts, stops, and ends blocked and unfinished requests.
 

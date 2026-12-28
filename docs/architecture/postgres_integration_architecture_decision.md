@@ -278,7 +278,7 @@ Event building does not have to wait for this. The service can pass an encoder i
 | R5 | One clear transaction owner per use case | Pass |
 | R6 | The public surface is minimal | Partial (M10) |
 | R7 | Protos have one owner and one codegen site, and convert fallibly at the edge | Codegen passes; ownership is mixed (H1) |
-| R8 | Wire and stored formats can change independently | Fails (M2, M8) |
+| R8 | Wire and stored formats can change independently | Fails (M2, ~~M8~~) |
 | R9 | One layer owns retries and idempotency | Pass |
 | R10 | Tests exercise contracts, not internals | Mostly pass, see [[#Tests]] |
 

@@ -448,10 +448,7 @@ impl HashedRecord for StreamingEntry {
         fields.add_optional_flag("is_free", *is_free);
         fields.add_optional_flag("is_premium_required", *is_premium_required);
         fields.add_optional_flag("has_dub", *has_dub);
-        fields.add_ordered_texts(
-            "subtitle_languages",
-            subtitle_languages.iter().map(String::as_str),
-        );
+        fields.add_ordered_values("subtitle_languages", subtitle_languages);
     }
 }
 

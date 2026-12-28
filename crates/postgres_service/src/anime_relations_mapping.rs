@@ -14,7 +14,7 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::anime_mapping::map_source_material_type;
-use crate::record_hash::{HashedRecord, RecordFields, find_enum_lookup_text};
+use crate::record_hash::{HashedRecord, RecordFields};
 use crate::service::shared_proto::v1::{
     AnimeRelationType, AnimeStatus, CompanyEntry, CompanyRole, PageKey as ProtoPageKey,
     RelatedSourceMaterial, RelatedSourceMaterialList, RelationClaim, SourceMaterialType,
@@ -507,10 +507,10 @@ impl HashedRecord for RelatedSourceMaterial {
         } = self;
         fields.add_text("title", title);
         fields.add_lookup_value::<SourceMaterialType>("type", *r#type);
-        fields.add_ordered_texts("sources", sources.iter().map(String::as_str));
+        fields.add_ordered_values("sources", sources);
         fields.add_optional_lookup_value::<AnimeStatus>("status", *status);
         fields.add_optional_decimal("score", *score);
-        fields.add_ordered_texts("images", images.iter().map(String::as_str));
+        fields.add_ordered_values("images", images);
         fields.add_optional_number("chapters", *chapters);
         fields.add_optional_number("volumes", *volumes);
     }
@@ -526,14 +526,8 @@ impl HashedRecord for CompanyEntry {
         } = self;
         fields.add_text("name", name);
         fields.add_optional_text("description", description.as_deref());
-        fields.add_ordered_texts("sources", sources.iter().map(String::as_str));
-        fields.add_ordered_texts(
-            "roles",
-            roles
-                .iter()
-                .copied()
-                .filter_map(find_enum_lookup_text::<CompanyRole>),
-        );
+        fields.add_ordered_values("sources", sources);
+        fields.add_ordered_lookup_values::<CompanyRole>("roles", roles);
     }
 }
 

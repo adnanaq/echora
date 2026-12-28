@@ -228,8 +228,8 @@ impl HashedRecord for Character {
         fields.add_unordered_texts("nicknames", nicknames);
         fields.add_unordered_texts("sources", sources);
         fields.add_unordered_records("voice_actors", voice_actors);
-        fields.add_text_map("attributes", attributes);
-        fields.add_text_map("spoiler_attributes", spoiler_attributes);
+        fields.add_value_map("attributes", attributes);
+        fields.add_value_map("spoiler_attributes", spoiler_attributes);
     }
 }
 
@@ -284,7 +284,7 @@ mod tests {
     use url::Url;
 
     use super::*;
-    use crate::record_hash::{assert_each_field_changes_hash, clear};
+    use crate::record_hash::{assert_each_field_changes_hash, reset_field};
     use crate::service::shared_proto::v1::CharacterRole;
     use uuid::Uuid;
 
@@ -625,7 +625,7 @@ mod tests {
     fn compute_save_character_hash_filled_character_keeps_fixed_hash() {
         assert_eq!(
             compute_save_character_hash(&build_filled_character()),
-            "2:bb32d35b96ceb469f36f946c48ba42b8527e4ec01cf04558bd64d527e1b5fba3"
+            "2:fcfe8c67ab03f06e35cceea89be823048f325b5eca637814a0f6767f03024920"
         );
     }
 
@@ -635,87 +635,97 @@ mod tests {
             &build_filled_character(),
             compute_save_character_hash,
             &[
-                ("favorites", |character| clear(&mut character.favorites)),
-                ("id", |character| clear(&mut character.id)),
-                ("entity_type", |character| clear(&mut character.entity_type)),
-                ("name", |character| clear(&mut character.name)),
-                ("name_native", |character| clear(&mut character.name_native)),
-                ("animeography", |character| {
-                    clear(&mut character.animeography);
+                ("favorites", |character| {
+                    reset_field(&mut character.favorites);
                 }),
-                ("traits", |character| clear(&mut character.traits)),
-                ("images", |character| clear(&mut character.images)),
+                ("id", |character| reset_field(&mut character.id)),
+                ("entity_type", |character| {
+                    reset_field(&mut character.entity_type);
+                }),
+                ("name", |character| reset_field(&mut character.name)),
+                ("name_native", |character| {
+                    reset_field(&mut character.name_native);
+                }),
+                ("animeography", |character| {
+                    reset_field(&mut character.animeography);
+                }),
+                ("traits", |character| reset_field(&mut character.traits)),
+                ("images", |character| reset_field(&mut character.images)),
                 ("mangaography", |character| {
-                    clear(&mut character.mangaography);
+                    reset_field(&mut character.mangaography);
                 }),
                 ("name_variations", |character| {
-                    clear(&mut character.name_variations);
+                    reset_field(&mut character.name_variations);
                 }),
-                ("nicknames", |character| clear(&mut character.nicknames)),
-                ("sources", |character| clear(&mut character.sources)),
+                ("nicknames", |character| {
+                    reset_field(&mut character.nicknames);
+                }),
+                ("sources", |character| reset_field(&mut character.sources)),
                 ("voice_actors", |character| {
-                    clear(&mut character.voice_actors);
+                    reset_field(&mut character.voice_actors);
                 }),
-                ("attributes", |character| clear(&mut character.attributes)),
+                ("attributes", |character| {
+                    reset_field(&mut character.attributes);
+                }),
                 ("spoiler_attributes", |character| {
-                    clear(&mut character.spoiler_attributes);
+                    reset_field(&mut character.spoiler_attributes);
                 }),
                 ("animeography.title", |character| {
-                    clear(&mut character.animeography[0].title);
+                    reset_field(&mut character.animeography[0].title);
                 }),
                 ("animeography.role", |character| {
-                    clear(&mut character.animeography[0].role);
+                    reset_field(&mut character.animeography[0].role);
                 }),
                 ("animeography.sources", |character| {
-                    clear(&mut character.animeography[0].sources);
+                    reset_field(&mut character.animeography[0].sources);
                 }),
                 ("mangaography.title", |character| {
-                    clear(&mut character.mangaography[0].title);
+                    reset_field(&mut character.mangaography[0].title);
                 }),
                 ("mangaography.role", |character| {
-                    clear(&mut character.mangaography[0].role);
+                    reset_field(&mut character.mangaography[0].role);
                 }),
                 ("mangaography.sources", |character| {
-                    clear(&mut character.mangaography[0].sources);
+                    reset_field(&mut character.mangaography[0].sources);
                 }),
                 ("traits.name", |character| {
-                    clear(&mut character.traits[0].name);
+                    reset_field(&mut character.traits[0].name);
                 }),
                 ("traits.key", |character| {
-                    clear(&mut character.traits[0].key);
+                    reset_field(&mut character.traits[0].key);
                 }),
                 ("traits.provider_rank", |character| {
-                    clear(&mut character.traits[0].provider_rank);
+                    reset_field(&mut character.traits[0].provider_rank);
                 }),
                 ("voice_actors.name", |character| {
-                    clear(&mut character.voice_actors[0].name);
+                    reset_field(&mut character.voice_actors[0].name);
                 }),
                 ("voice_actors.native_name", |character| {
-                    clear(&mut character.voice_actors[0].native_name);
+                    reset_field(&mut character.voice_actors[0].native_name);
                 }),
                 ("voice_actors.id", |character| {
-                    clear(&mut character.voice_actors[0].id);
+                    reset_field(&mut character.voice_actors[0].id);
                 }),
                 ("voice_actors.language", |character| {
-                    clear(&mut character.voice_actors[0].language);
+                    reset_field(&mut character.voice_actors[0].language);
                 }),
                 ("voice_actors.image", |character| {
-                    clear(&mut character.voice_actors[0].image);
+                    reset_field(&mut character.voice_actors[0].image);
                 }),
                 ("voice_actors.biography", |character| {
-                    clear(&mut character.voice_actors[0].biography);
+                    reset_field(&mut character.voice_actors[0].biography);
                 }),
                 ("voice_actors.birth_date", |character| {
-                    clear(&mut character.voice_actors[0].birth_date);
+                    reset_field(&mut character.voice_actors[0].birth_date);
                 }),
                 ("voice_actors.blood_type", |character| {
-                    clear(&mut character.voice_actors[0].blood_type);
+                    reset_field(&mut character.voice_actors[0].blood_type);
                 }),
                 ("voice_actors.character_assignments", |character| {
-                    clear(&mut character.voice_actors[0].character_assignments);
+                    reset_field(&mut character.voice_actors[0].character_assignments);
                 }),
                 ("voice_actors.sources", |character| {
-                    clear(&mut character.voice_actors[0].sources);
+                    reset_field(&mut character.voice_actors[0].sources);
                 }),
             ],
         );

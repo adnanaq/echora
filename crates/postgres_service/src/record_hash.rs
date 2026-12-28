@@ -1,4 +1,4 @@
-//! Hashing of merged records by named fields, for telling a changed save from an unchanged one.
+//! Hashing of merged records by named fields, which tells changed saves from unchanged ones.
 //!
 //! Each message lists its fields through [`HashedRecord`], in a fixed order and by name, so the
 //! hash depends only on the values and names written there. Protobuf bytes are never hashed,
@@ -21,6 +21,7 @@ use std::collections::BTreeMap;
 
 use postgres_db::LookupText;
 use sha2::{Digest as _, Sha256};
+use udigest::Digestable;
 use udigest::encoding::{BufferDigest, EncodeList, EncodeStruct, EncodeValue};
 
 /// A message whose named fields count towards a record hash.
@@ -36,6 +37,7 @@ pub(crate) trait HashedRecord {
 ///
 /// `hash_format` is stored with the hash, so raising it makes each record's next save count as
 /// a change.
+#[must_use]
 pub(crate) fn compute_record_hash(
     hash_format: u16,
     add_fields: impl FnOnce(&mut RecordFields<'_, '_>),
@@ -54,7 +56,7 @@ fn digest_fields(
     buffer.0.finalize()
 }
 
-/// The named fields of one message, written into the record hash in the order they are added.
+/// The named fields of one message, hashed in the order they are added.
 pub(crate) struct RecordFields<'buffer, 'tag> {
     encoder: EncodeStruct<'buffer, 'tag>,
 }
@@ -75,7 +77,8 @@ impl RecordFields<'_, '_> {
     }
 
     /// Adds a plain number field, unless it is zero.
-    pub(crate) fn add_number(&mut self, name: &'static str, number: i32) {
+    pub(crate) fn add_number(&mut self, name: &'static str, number: impl Into<i64>) {
+        let number = number.into();
         if number != 0 {
             self.add_optional_number(name, Some(number));
         }
@@ -88,7 +91,7 @@ impl RecordFields<'_, '_> {
         number: Option<impl Into<i64>>,
     ) {
         if let Some(number) = number {
-            encode_number(self.encoder.add_field(name), number);
+            self.encoder.add_field(name).encode(&number.into());
         }
     }
 
@@ -113,9 +116,7 @@ impl RecordFields<'_, '_> {
     /// Adds an optional yes or no field when it is set, even to false.
     pub(crate) fn add_optional_flag(&mut self, name: &'static str, is_set: Option<bool>) {
         if let Some(is_set) = is_set {
-            self.encoder
-                .add_field(name)
-                .encode_leaf_value([u8::from(is_set)]);
+            self.encoder.add_field(name).encode(&is_set);
         }
     }
 
@@ -136,7 +137,7 @@ impl RecordFields<'_, '_> {
         self.add_enum_text(name, enum_number, find_enum_lookup_text::<E>(enum_number));
     }
 
-    /// Adds an optional enum field as its lookup text when it is set, even to unspecified.
+    /// Adds an optional enum field as its lookup text, even when set to unspecified.
     pub(crate) fn add_optional_lookup_value<E>(
         &mut self,
         name: &'static str,
@@ -179,29 +180,37 @@ impl RecordFields<'_, '_> {
         }
     }
 
-    /// Adds a list of texts whose order counts, unless it is empty.
-    pub(crate) fn add_ordered_texts<'text>(
-        &mut self,
-        name: &'static str,
-        texts: impl IntoIterator<Item = &'text str>,
-    ) {
-        self.add_list(name, texts, |encoder, text| {
-            encoder.encode_leaf_value(text);
-        });
+    /// Adds a list of enum values whose order counts, as their lookup texts.
+    ///
+    /// Unspecified values are left out, since they are never stored. A number this build does
+    /// not know is written as it is.
+    pub(crate) fn add_ordered_lookup_values<E>(&mut self, name: &'static str, enum_numbers: &[i32])
+    where
+        E: LookupText + TryFrom<i32>,
+    {
+        let specified_numbers = enum_numbers.iter().filter(|enum_number| **enum_number != 0);
+        self.add_list(
+            name,
+            specified_numbers,
+            |encoder, enum_number| match find_enum_lookup_text::<E>(*enum_number) {
+                Some(enum_text) => encoder.encode(&enum_text),
+                None => encoder.encode(enum_number),
+            },
+        );
+    }
+
+    /// Adds a list of plain values whose order counts, unless it is empty.
+    pub(crate) fn add_ordered_values(&mut self, name: &'static str, values: &[impl Digestable]) {
+        if !values.is_empty() {
+            self.encoder.add_field(name).encode(&values);
+        }
     }
 
     /// Adds a list of texts whose order does not count, unless it is empty.
     pub(crate) fn add_unordered_texts(&mut self, name: &'static str, texts: &[String]) {
         let mut sorted_texts: Vec<&str> = texts.iter().map(String::as_str).collect();
         sorted_texts.sort_unstable();
-        self.add_ordered_texts(name, sorted_texts);
-    }
-
-    /// Adds a list of numbers whose order counts, unless it is empty.
-    pub(crate) fn add_ordered_numbers(&mut self, name: &'static str, numbers: &[i32]) {
-        self.add_list(name, numbers, |encoder, number| {
-            encode_number(encoder, *number);
-        });
+        self.add_ordered_values(name, &sorted_texts);
     }
 
     /// Adds a list of messages whose order counts, unless it is empty.
@@ -232,18 +241,15 @@ impl RecordFields<'_, '_> {
         });
     }
 
-    /// Adds a map of texts in key order, unless it is empty.
-    pub(crate) fn add_text_map(&mut self, name: &'static str, texts: &BTreeMap<String, String>) {
-        self.add_map(name, texts, |encoder, text| {
-            encoder.encode_leaf_value(text);
-        });
-    }
-
-    /// Adds a map of numbers in key order, unless it is empty.
-    pub(crate) fn add_number_map(&mut self, name: &'static str, numbers: &BTreeMap<String, i64>) {
-        self.add_map(name, numbers, |encoder, number| {
-            encode_number(encoder, *number);
-        });
+    /// Adds a map of plain values in key order, unless it is empty.
+    pub(crate) fn add_value_map(
+        &mut self,
+        name: &'static str,
+        values: &BTreeMap<String, impl Digestable>,
+    ) {
+        if !values.is_empty() {
+            self.encoder.add_field(name).encode(values);
+        }
     }
 
     /// Adds a map of messages in key order, unless it is empty.
@@ -252,20 +258,10 @@ impl RecordFields<'_, '_> {
         name: &'static str,
         records: &BTreeMap<String, impl HashedRecord>,
     ) {
-        self.add_map(name, records, encode_record);
-    }
-
-    /// Adds a map as a list of entries in key order, unless it is empty.
-    fn add_map<V>(
-        &mut self,
-        name: &'static str,
-        entries: &BTreeMap<String, V>,
-        encode_value: impl Fn(EncodeValue<'_, '_>, &V),
-    ) {
-        self.add_list(name, entries, |encoder, (key, value)| {
-            let mut entry = encoder.encode_struct();
-            entry.add_field("key").encode_leaf_value(key);
-            encode_value(entry.add_field("value"), value);
+        self.add_list(name, records, |encoder, (key, record)| {
+            let mut map_entry = encoder.encode_struct();
+            map_entry.add_field("key").encode(key);
+            encode_record(map_entry.add_field("value"), record);
         });
     }
 
@@ -290,22 +286,17 @@ impl RecordFields<'_, '_> {
 impl HashedRecord for prost_types::Timestamp {
     fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
         let Self { seconds, nanos } = self;
-        fields.add_optional_number("seconds", Some(*seconds));
+        fields.add_number("seconds", *seconds);
         fields.add_number("nanos", *nanos);
     }
 }
 
-/// Finds the lookup text of an enum number, or `None` when it is unspecified or unknown.
-pub(crate) fn find_enum_lookup_text<E>(enum_number: i32) -> Option<&'static str>
+/// Finds the lookup text of an enum number, unless it is unspecified or unknown.
+fn find_enum_lookup_text<E>(enum_number: i32) -> Option<&'static str>
 where
     E: LookupText + TryFrom<i32>,
 {
     E::try_from(enum_number).ok()?.find_lookup_text()
-}
-
-/// Writes a number the same way whatever its width, so widening a field keeps the hash.
-fn encode_number(encoder: EncodeValue<'_, '_>, number: impl Into<i64>) {
-    encoder.encode(&number.into());
 }
 
 /// Writes a message as its named fields.
@@ -319,7 +310,7 @@ fn encode_record(encoder: EncodeValue<'_, '_>, record: &impl HashedRecord) {
 #[cfg(test)]
 pub(crate) type FieldClearer<R> = (&'static str, fn(&mut R));
 
-/// Checks that clearing each named field alone changes the hash, and each to a different hash.
+/// Checks that resetting each named field alone gives a different hash.
 #[cfg(test)]
 pub(crate) fn assert_each_field_changes_hash<R: Clone>(
     filled_record: &R,
@@ -338,7 +329,7 @@ pub(crate) fn assert_each_field_changes_hash<R: Clone>(
 
 /// Resets a field to its default, which a filled record never holds.
 #[cfg(test)]
-pub(crate) fn clear<T: Default>(field: &mut T) {
+pub(crate) fn reset_field<T: Default>(field: &mut T) {
     *field = T::default();
 }
 
@@ -381,10 +372,10 @@ mod tests {
             })
         };
         let hash_list =
-            |texts: &[&str]| hash_fields(|fields| fields.add_ordered_texts("list", texts.to_vec()));
+            |texts: &[&str]| hash_fields(|fields| fields.add_ordered_values("list", texts));
         let hash_map = |key: &str, value: &str| {
             let texts = BTreeMap::from([(key.to_owned(), value.to_owned())]);
-            hash_fields(|fields| fields.add_text_map("map", &texts))
+            hash_fields(|fields| fields.add_value_map("map", &texts))
         };
 
         assert_all_hashes_differ(&[
@@ -419,7 +410,7 @@ mod tests {
                 fields.add_optional_lookup_value::<AnimeRating>("field", Some(0));
             }),
             hash_fields(|fields| fields.add_optional_lookup_value::<AnimeRating>("field", None)),
-            "a rating set to unspecified is stored as unknown, and an unset one is not stored"
+            "an optional enum set to unspecified differs from an unset one"
         );
     }
 
@@ -436,13 +427,12 @@ mod tests {
             fields.add_optional_timestamp("timestamp", None);
             fields.add_lookup_value::<AnimeRating>("lookup", 0);
             fields.add_optional_record("record", None::<&DefinedTerm>);
-            fields.add_ordered_texts("texts", []);
+            fields.add_ordered_values("texts", &[] as &[String]);
+            fields.add_ordered_lookup_values::<AnimeRating>("lookups", &[0]);
             fields.add_unordered_texts("unordered_texts", &[]);
-            fields.add_ordered_numbers("numbers", &[]);
             fields.add_ordered_records("records", &[] as &[DefinedTerm]);
             fields.add_unordered_records("unordered_records", &[] as &[DefinedTerm]);
-            fields.add_text_map("text_map", &BTreeMap::new());
-            fields.add_number_map("number_map", &BTreeMap::new());
+            fields.add_value_map("value_map", &BTreeMap::<_, String>::new());
             fields.add_record_map("record_map", &BTreeMap::<_, DefinedTerm>::new());
         });
 
@@ -483,6 +473,20 @@ mod tests {
             hash_fields(|fields| fields.add_ordered_records("terms", &terms)),
             hash_fields(|fields| fields.add_ordered_records("terms", &reversed_terms))
         );
+    }
+
+    #[test]
+    fn add_value_lists_count_order_only_when_ordered() {
+        let hash_years =
+            |years: [i32; 2]| hash_fields(|fields| fields.add_ordered_values("years", &years));
+        let hash_synonyms = |synonyms: &[&str]| {
+            let synonyms: Vec<String> = synonyms.iter().copied().map(str::to_owned).collect();
+            hash_fields(|fields| fields.add_unordered_texts("synonyms", &synonyms))
+        };
+
+        assert_ne!(hash_years([1986, 1987]), hash_years([1987, 1986]));
+        assert_eq!(hash_synonyms(&["a", "b"]), hash_synonyms(&["b", "a"]));
+        assert_ne!(hash_synonyms(&["a", "b"]), hash_synonyms(&["a", "b", "b"]));
     }
 
     #[test]
@@ -530,6 +534,27 @@ mod tests {
         assert_eq!(hash_optional_rating(AnimeRating::Rplus as i32), text_hash);
         assert_eq!(hash_rating(998), hash_optional_rating(998));
         assert_all_hashes_differ(&[text_hash, hash_rating(998), hash_rating(999)]);
+    }
+
+    #[test]
+    fn add_ordered_lookup_values_skips_unspecified_and_counts_unknown_numbers() {
+        let hash_ratings = |numbers: &[i32]| {
+            hash_fields(|fields| {
+                fields.add_ordered_lookup_values::<AnimeRating>("ratings", numbers);
+            })
+        };
+        let known_rating = AnimeRating::Rplus as i32;
+
+        assert_eq!(
+            hash_ratings(&[known_rating, 0]),
+            hash_ratings(&[known_rating])
+        );
+        assert_all_hashes_differ(&[
+            hash_ratings(&[known_rating]),
+            hash_ratings(&[known_rating, 998]),
+            hash_ratings(&[known_rating, 999]),
+            hash_ratings(&[998, known_rating]),
+        ]);
     }
 
     #[test]
