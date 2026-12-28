@@ -1,4 +1,20 @@
-//! PostgreSQL connection pool and `sqlx` schema migrations for Echora.
+//! PostgreSQL schema, queries and write rules of the Echora catalogue.
+//!
+//! Callers connect with [`connect_pool`], apply the schema with [`run_migrations`], and pass
+//! the [`sqlx::PgPool`] to one function per use case, such as [`save_anime`]. They get typed
+//! records back and never see SQL. The crate also keeps these rules:
+//!
+//! - **Transactions.** Each write is one transaction, and each read of an entity sees one
+//!   snapshot.
+//! - **Locking.** Every write takes its advisory and row locks in one fixed order, so writes
+//!   running at once wait for each other and never deadlock.
+//! - **Versions.** A save names the version it loaded and fails when another save came first.
+//!   A save that changes nothing raises no version.
+//! - **Outbox.** A change and the event that reports it commit together. A relay claims the
+//!   stored events with [`claim_outbox_rows`] and publishes them.
+//! - **Page ownership.** Fetched provider pages are stored as received, each work page belongs
+//!   to at most one work, and moving a page notifies every entity built from it.
+//! - **Refresh scheduling.** The crate records when each entity is due and lists what is.
 
 mod anime;
 mod anime_details;

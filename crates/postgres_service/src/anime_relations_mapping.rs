@@ -3,9 +3,7 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use echora_domain::{
-    EntityType as DbEntityType, PageKey, Provider, build_proto_entity_type_choices,
-};
+use echora_domain::{EntityType as DbEntityType, PageKey, Provider};
 use postgres_db::{
     AnimeCompanyInput, AnimeRelationInput, AnimeRelationsAndGraphInput, AnimeSourceMaterialInput,
     CompanyXrefInput, PageSource, SourceMaterialXrefInput,
@@ -20,7 +18,7 @@ use crate::service::shared_proto::v1::{
     AnimeRelationType, AnimeStatus, CompanyEntry, CompanyRole, PageKey as ProtoPageKey,
     RelatedSourceMaterial, RelatedSourceMaterialList, RelationClaim,
 };
-use crate::service::{map_key_error, parse_page_title, parse_page_url};
+use crate::service::{map_entity_type_error, map_key_error, parse_page_title, parse_page_url};
 use postgres_db::LookupText as _;
 
 /// Collects a work's relations, source material and companies for the save.
@@ -84,7 +82,7 @@ fn map_relation_claim(
         source,
         title,
     } = claim;
-    let claiming_provider: Provider = provider.parse().map_err(map_key_error)?;
+    let claiming_provider: Provider = provider.parse().map_err(|err| map_key_error(&err))?;
     let relation_type_text = map_anime_relation_type(*relation_type)?.to_owned();
     let ProtoPageKey {
         provider: target_provider,
@@ -95,8 +93,10 @@ fn map_relation_claim(
             "relation_claim from {claiming_provider} requires target_page"
         ))
     })?;
-    let parsed_target_provider: Provider = target_provider.parse().map_err(map_key_error)?;
-    let mapped_entity_type = map_entity_type(*entity_type)?;
+    let parsed_target_provider: Provider =
+        target_provider.parse().map_err(|err| map_key_error(&err))?;
+    let mapped_entity_type =
+        map_entity_type(*entity_type, "relation_claim.target_page.entity_type")?;
     let page_key = match PageKey::new(parsed_target_provider, mapped_entity_type, address.as_str())
     {
         Ok(page_key) => page_key,
@@ -276,23 +276,14 @@ pub(crate) fn map_anime_relation_type(enum_number: i32) -> Result<&'static str, 
     }
 }
 
-/// Converts a `shared_proto.v1.EntityType` enum number into an entity type.
+/// Converts the `shared_proto.v1.EntityType` number of the request field `field_name`.
 ///
 /// # Errors
 ///
 /// Returns `INVALID_ARGUMENT` for an unspecified or unknown value, listing the values that are
 /// accepted.
-pub(crate) fn map_entity_type(enum_number: i32) -> Result<DbEntityType, Status> {
-    DbEntityType::try_from(enum_number).map_err(|err| {
-        if err.is_unspecified_entity_type() {
-            Status::invalid_argument(format!(
-                "relation_claim.target_page.entity_type must be specified; expected {}",
-                build_proto_entity_type_choices()
-            ))
-        } else {
-            Status::invalid_argument(err.to_string())
-        }
-    })
+pub(crate) fn map_entity_type(enum_number: i32, field_name: &str) -> Result<DbEntityType, Status> {
+    DbEntityType::try_from(enum_number).map_err(|err| map_entity_type_error(&err, field_name))
 }
 
 /// Converts a `CompanyRole` enum number into its lookup text, if it has one.
@@ -729,29 +720,27 @@ mod tests {
     #[test]
     fn map_entity_type_proto_numbers_return_entity_types() {
         assert_eq!(
-            map_entity_type(EntityType::Anime as i32).ok(),
+            map_entity_type(EntityType::Anime as i32, "entity_type").ok(),
             Some(DbEntityType::Anime)
         );
         assert_eq!(
-            map_entity_type(EntityType::Episode as i32).ok(),
+            map_entity_type(EntityType::Episode as i32, "entity_type").ok(),
             Some(DbEntityType::Episode)
         );
         assert_eq!(
-            map_entity_type(EntityType::Character as i32).ok(),
+            map_entity_type(EntityType::Character as i32, "entity_type").ok(),
             Some(DbEntityType::Character)
         );
         let accepted_entity_types =
             "ENTITY_TYPE_ANIME (1), ENTITY_TYPE_CHARACTER (2) or ENTITY_TYPE_EPISODE (3)";
         assert_eq!(
-            map_entity_type(EntityType::Unspecified as i32)
+            map_entity_type(EntityType::Unspecified as i32, "entity_type")
                 .unwrap_err()
                 .message(),
-            format!(
-                "relation_claim.target_page.entity_type must be specified; expected {accepted_entity_types}"
-            )
+            format!("entity_type must be specified; expected {accepted_entity_types}")
         );
         assert_eq!(
-            map_entity_type(99).unwrap_err().message(),
+            map_entity_type(99, "entity_type").unwrap_err().message(),
             format!("unknown EntityType number 99; expected {accepted_entity_types}")
         );
     }
@@ -870,6 +859,21 @@ mod tests {
 
             assert_eq!(status.code(), tonic::Code::InvalidArgument);
         }
+
+        let mut untyped_claim = valid_claim;
+        untyped_claim
+            .target_page
+            .as_mut()
+            .expect("valid target page")
+            .entity_type = EntityType::Unspecified as i32;
+        let untyped_status = map_relation_claims(Uuid::nil(), vec![untyped_claim])
+            .expect_err("a target page needs an entity type");
+        assert!(
+            untyped_status
+                .message()
+                .starts_with("relation_claim.target_page.entity_type must be specified; expected "),
+            "{untyped_status:?}"
+        );
     }
 
     fn build_sequel_claim(provider: &str, address: &str) -> RelationClaim {

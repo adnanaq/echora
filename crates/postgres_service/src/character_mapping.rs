@@ -13,7 +13,6 @@ use postgres_db::{
 use prost::Message as _;
 use sha2::{Digest as _, Sha256};
 use tonic::Status;
-use uuid::Uuid;
 
 use crate::anime_mapping::{build_defined_term_inputs, sort_defined_terms};
 use crate::anime_relations_mapping::{
@@ -22,7 +21,9 @@ use crate::anime_relations_mapping::{
 use crate::episode_mapping::map_character_role;
 use crate::service::postgres_service_proto::v1::SaveCharacterRequest;
 use crate::service::shared_proto::v1::{Character, Ography};
-use crate::service::{parse_page_sources, validate_body_entity_id, validate_merge_version};
+use crate::service::{
+    parse_page_sources, parse_uuid_arg, validate_body_entity_id, validate_merge_version,
+};
 
 /// Current canonical hash format prefix embedded in `character.merged_record_hash`.
 const CHARACTER_HASH_FORMAT: u16 = 1;
@@ -48,8 +49,7 @@ pub fn build_save_character_input(
         merge_version,
         page_sources,
     } = request;
-    let character_id = Uuid::parse_str(&character_id_text)
-        .map_err(|err| Status::invalid_argument(format!("invalid character_id UUID: {err}")))?;
+    let character_id = parse_uuid_arg(&character_id_text, "character_id")?;
     let merge_version = validate_merge_version(merge_version)?;
     let character =
         character.ok_or_else(|| Status::invalid_argument("character must be provided"))?;
@@ -261,6 +261,7 @@ mod tests {
 
     use super::*;
     use crate::service::shared_proto::v1::CharacterRole;
+    use uuid::Uuid;
 
     fn build_ography(title: &str, role: CharacterRole, sources: &[&str]) -> Ography {
         Ography {

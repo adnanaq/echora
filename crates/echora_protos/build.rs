@@ -1,11 +1,8 @@
 //! Compiles shared protobuf and gRPC service definitions once for the Rust workspace.
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    println!("cargo:rerun-if-changed=../../protos/postgres_service/v1/postgres_service.proto");
-    println!("cargo:rerun-if-changed=../../protos/enrichment_service/v1/enrichment_service.proto");
-    println!("cargo:rerun-if-changed=../../protos/shared_proto/v1/anime.proto");
-    println!("cargo:rerun-if-changed=../../protos/shared_proto/v1/merge.proto");
-    println!("cargo:rerun-if-changed=../../protos/events/v1/events.proto");
+    // Cargo scans the whole directory, so a proto that another one imports is watched too.
+    println!("cargo:rerun-if-changed=../../protos");
 
     let protoc_path = protoc_bin_vendored::protoc_bin_path()?;
     let mut prost_config = prost_build::Config::new();

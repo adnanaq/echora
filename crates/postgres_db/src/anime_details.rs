@@ -194,8 +194,8 @@ pub(crate) async fn sync_anime_details(
     Ok(())
 }
 
-/// Returns the distinct values of `values` in sorted order.
-fn sort_unique_strings(values: &[String]) -> Vec<String> {
+/// Returns the distinct values of `values` in sorted order, ready for an `UNNEST` insert.
+pub(crate) fn sort_unique_strings(values: &[String]) -> Vec<String> {
     values
         .iter()
         .map(String::as_str)

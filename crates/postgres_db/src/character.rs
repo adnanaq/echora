@@ -20,6 +20,7 @@ use tracing::Level;
 use uuid::Uuid;
 
 use crate::anime::{FieldCorrectionRecord, LoadedSourcePage, decompress_body};
+use crate::anime_details::sort_unique_strings;
 use crate::anime_relations::{
     PageLockMode, SourceMaterialXrefInput, lock_anime_pages_shared, lock_source_material_xrefs,
 };
@@ -741,8 +742,8 @@ async fn sync_character_names(
     tx: &mut Transaction<'_, Postgres>,
     input: &SaveCharacterInput,
 ) -> Result<(), Error> {
-    let name_variations = sort_unique(&input.name_variations);
-    let nicknames = sort_unique(&input.nicknames);
+    let name_variations = sort_unique_strings(&input.name_variations);
+    let nicknames = sort_unique_strings(&input.nicknames);
     sqlx::query!(
         "WITH removed AS (
              DELETE FROM character_name_variation
@@ -781,7 +782,7 @@ async fn sync_character_traits_and_images(
     input: &SaveCharacterInput,
 ) -> Result<(), Error> {
     let trait_keys = build_defined_term_columns(&input.traits).keys;
-    let images = sort_unique(&input.images);
+    let images = sort_unique_strings(&input.images);
     sqlx::query!(
         "WITH removed AS (
              DELETE FROM character_trait
@@ -1198,26 +1199,4 @@ pub async fn list_character_anime(
             role: row.role,
         })
         .collect())
-}
-
-/// Returns `values` sorted with repeats removed, ready for an `UNNEST` insert.
-fn sort_unique(values: &[String]) -> Vec<String> {
-    values
-        .iter()
-        .map(String::as_str)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .map(str::to_owned)
-        .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn sort_unique_returns_sorted_values_once() {
-        let values = vec!["b".to_owned(), "a".to_owned(), "b".to_owned()];
-        assert_eq!(sort_unique(&values), vec!["a".to_owned(), "b".to_owned()]);
-    }
 }

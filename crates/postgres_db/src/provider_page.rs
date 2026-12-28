@@ -1,7 +1,6 @@
 //! Provider page storage, response compression, and dead-page tracking.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fmt::Write as _;
 use std::io::Write as _;
 
 use chrono::{DateTime, TimeDelta, Utc};
@@ -472,12 +471,7 @@ pub fn compute_responses_hash(responses: &[PageResponse]) -> String {
         hasher.update(&response.body);
     }
 
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    hex
+    format!("{:x}", hasher.finalize())
 }
 
 /// Compresses a response body with gzip for storage.
