@@ -130,7 +130,7 @@ A field change then fails in this order: the contract script, if `anime.proto` w
 
 > **Linear:** ECHO-202, ECHO-207, ECHO-210
 
-- `echora_protos` compiles every `.proto` once with prost 0.14 and tonic 0.14. Map fields are `BTreeMap` (`btree_map(["."])`), so encoding is deterministic, which the record hashes rely on. `bytes` fields are the default `Vec<u8>`.
+- `echora_protos` compiles every `.proto` once with prost 0.14 and tonic 0.14. Map fields are `BTreeMap` (`btree_map(["."])`), so a map is always read and encoded in key order. `bytes` fields are the default `Vec<u8>`.
 - `echora_domain` converts `PageKey` and `EntityType` to and from their proto messages with `From` and `TryFrom`, behind an optional `proto` feature. This is the pattern the rest of the workspace should follow.
 - `postgres_service` and `update_service::grpc_clients` are gRPC boundaries, so Protobuf belongs there. `update_service` passes `LoadAnimeResponse` fields straight into `MergeAnimeRequest` and the merged record straight into `SaveAnimeRequest`, with no remapping.
 - `temporal_workflows` and `event_bus` use no Protobuf types, apart from `event_bus` naming the event messages in its docs.
@@ -178,9 +178,9 @@ Two of these stop being stored as Protobuf. A corrected value becomes plain text
 
 #### Encoded bytes are not an identity
 
-Protobuf's own guidance says [serialization is not canonical](https://protobuf.dev/programming-guides/serialization-not-canonical/) and that hashes of serialized messages are fragile. Nothing is in production, so new stored formats, record hashes (ECHO-213) and ~~lock keys (ECHO-203)~~ are cheap today and expensive after launch, and these changes happen first:
+Protobuf's own guidance says [serialization is not canonical](https://protobuf.dev/programming-guides/serialization-not-canonical/) and that hashes of serialized messages are fragile. Nothing is in production, so new stored formats, ~~record hashes (ECHO-213)~~ and ~~lock keys (ECHO-203)~~ are cheap today and expensive after launch, and these changes happen first:
 
-- **Record hashes** (M8). Ordered map fields (`btree_map`) and a format version in each hash lower the risk today. A prost upgrade that changed the bytes would save every record again, not corrupt it. ECHO-213 replaces these hashes.
+- ~~**Record hashes** (M8). Each hash is computed from the record's named fields, never from encoded messages, so a prost upgrade or a renumbered enum leaves it the same. (ECHO-213)~~
 - **Approval proposals** (M2). Here a byte change would be worse. An open request would no longer match, so it could be duplicated or never closed. ECHO-200 stores the page as columns instead.
 - **Corrections** (C8). Their values are stored Protobuf too, and unlike the others cannot be rebuilt from provider pages. ECHO-132 stores them as text instead.
 

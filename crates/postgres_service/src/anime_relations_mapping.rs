@@ -14,9 +14,10 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::anime_mapping::map_source_material_type;
+use crate::record_hash::{HashedRecord, RecordFields, find_enum_lookup_text};
 use crate::service::shared_proto::v1::{
     AnimeRelationType, AnimeStatus, CompanyEntry, CompanyRole, PageKey as ProtoPageKey,
-    RelatedSourceMaterial, RelatedSourceMaterialList, RelationClaim,
+    RelatedSourceMaterial, RelatedSourceMaterialList, RelationClaim, SourceMaterialType,
 };
 use crate::service::{map_entity_type, parse_page_title, parse_page_url, parse_provider};
 use postgres_db::LookupText as _;
@@ -441,6 +442,106 @@ fn parse_provider_target_with_path_segments(
     // Page keys hold lowercase addresses, as work matching builds them, so a slug written
     // with capitals still names the same stored page.
     Some((provider, id.to_lowercase()))
+}
+
+/// Counts the target page by its key alone, and whether the claim gives a title at all.
+///
+/// The save stores a target page's URL and title only while the page has none, so a changed URL
+/// or title changes nothing stored. The first title known for a page that no work holds is still
+/// stored.
+impl HashedRecord for RelationClaim {
+    fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
+        let Self {
+            provider,
+            relation_type,
+            target_page,
+            source: _,
+            title,
+        } = self;
+        fields.add_text("provider", provider);
+        fields.add_enum_text(
+            "relation_type",
+            *relation_type,
+            map_anime_relation_type(*relation_type).ok(),
+        );
+        fields.add_optional_record("target_page", target_page.as_ref());
+        fields.add_flag("has_title", !title.is_empty());
+    }
+}
+
+impl HashedRecord for ProtoPageKey {
+    fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
+        let Self {
+            provider,
+            entity_type,
+            address,
+        } = self;
+        fields.add_text("provider", provider);
+        fields.add_enum_text(
+            "entity_type",
+            *entity_type,
+            find_entity_type_text(*entity_type),
+        );
+        fields.add_text("address", address);
+    }
+}
+
+impl HashedRecord for RelatedSourceMaterialList {
+    fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
+        let Self { items } = self;
+        fields.add_ordered_records("items", items);
+    }
+}
+
+impl HashedRecord for RelatedSourceMaterial {
+    fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
+        let Self {
+            title,
+            r#type,
+            sources,
+            status,
+            score,
+            images,
+            chapters,
+            volumes,
+        } = self;
+        fields.add_text("title", title);
+        fields.add_lookup_value::<SourceMaterialType>("type", *r#type);
+        fields.add_ordered_texts("sources", sources.iter().map(String::as_str));
+        fields.add_optional_lookup_value::<AnimeStatus>("status", *status);
+        fields.add_optional_decimal("score", *score);
+        fields.add_ordered_texts("images", images.iter().map(String::as_str));
+        fields.add_optional_number("chapters", *chapters);
+        fields.add_optional_number("volumes", *volumes);
+    }
+}
+
+impl HashedRecord for CompanyEntry {
+    fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
+        let Self {
+            name,
+            description,
+            sources,
+            roles,
+        } = self;
+        fields.add_text("name", name);
+        fields.add_optional_text("description", description.as_deref());
+        fields.add_ordered_texts("sources", sources.iter().map(String::as_str));
+        fields.add_ordered_texts(
+            "roles",
+            roles
+                .iter()
+                .copied()
+                .filter_map(find_enum_lookup_text::<CompanyRole>),
+        );
+    }
+}
+
+/// Finds the text of an entity type number, or `None` when it is unspecified or unknown.
+pub(crate) fn find_entity_type_text(enum_number: i32) -> Option<&'static str> {
+    DbEntityType::try_from(enum_number)
+        .ok()
+        .map(DbEntityType::as_str)
 }
 
 #[cfg(test)]

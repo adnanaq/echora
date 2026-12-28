@@ -10,23 +10,23 @@ use postgres_db::{
     CharacterAppearanceInput, CharacterMangaographyInput, SaveCharacterInput,
     SourceMaterialXrefInput,
 };
-use prost::Message as _;
-use sha2::{Digest as _, Sha256};
 use tonic::Status;
 
-use crate::anime_mapping::{build_defined_term_inputs, sort_defined_terms};
+use crate::anime_mapping::build_defined_term_inputs;
 use crate::anime_relations_mapping::{
-    build_page_source_from_url, build_source_material_xref_from_url, parse_anime_target_from_url,
+    build_page_source_from_url, build_source_material_xref_from_url, find_entity_type_text,
+    parse_anime_target_from_url,
 };
 use crate::episode_mapping::map_character_role;
+use crate::record_hash::{HashedRecord, RecordFields, compute_record_hash};
 use crate::service::postgres_service_proto::v1::SaveCharacterRequest;
-use crate::service::shared_proto::v1::{Character, Ography};
+use crate::service::shared_proto::v1::{Character, CharacterRole, Ography, VoiceActor};
 use crate::service::{
     parse_page_sources, parse_uuid_arg, validate_body_entity_id, validate_merge_version,
 };
 
 /// Current canonical hash format prefix embedded in `character.merged_record_hash`.
-const CHARACTER_HASH_FORMAT: u16 = 1;
+const CHARACTER_HASH_FORMAT: u16 = 2;
 
 /// Maps a `SaveCharacterRequest` payload into [`SaveCharacterInput`].
 ///
@@ -178,75 +178,99 @@ fn map_character_mangaography(
     Ok(entries)
 }
 
-/// Computes a deterministic SHA-256 hex digest over a canonicalized [`Character`].
-///
-/// Lists are sorted, so the same record hashes the same whatever order the merge gave.
-/// `roles` and `anime_ids` are cleared, since the save reads them from the works the
-/// character's pages name and never stores them. The AI-only `description` and `spoilers`
-/// are cleared too, since the save never writes them.
+/// Computes the change hash of a character save from its named fields.
 #[must_use]
 pub fn compute_save_character_hash(character: &Character) -> String {
-    let mut canonical_character = character.clone();
-    canonical_character.roles.clear();
-    canonical_character.anime_ids.clear();
-    canonical_character.description = None;
-    canonical_character.spoilers = None;
-    sort_defined_terms(&mut canonical_character.traits);
-    for list in [
-        &mut canonical_character.images,
-        &mut canonical_character.name_variations,
-        &mut canonical_character.nicknames,
-        &mut canonical_character.sources,
-    ] {
-        list.sort();
-    }
-    for ography_list in [
-        &mut canonical_character.animeography,
-        &mut canonical_character.mangaography,
-    ] {
-        for entry in ography_list.iter_mut() {
-            entry.sources.sort();
-        }
-        ography_list.sort_by(|left, right| {
-            (&left.title, left.role, &left.sources).cmp(&(&right.title, right.role, &right.sources))
-        });
-    }
-    for voice_actor in &mut canonical_character.voice_actors {
-        voice_actor.sources.sort();
-        voice_actor.character_assignments.sort();
-    }
-    canonical_character.voice_actors.sort_by(|left, right| {
-        (
-            &left.name,
-            &left.language,
-            &left.native_name,
-            &left.id,
-            &left.image,
-            &left.biography,
-            &left.birth_date,
-            &left.blood_type,
-            &left.character_assignments,
-            &left.sources,
-        )
-            .cmp(&(
-                &right.name,
-                &right.language,
-                &right.native_name,
-                &right.id,
-                &right.image,
-                &right.biography,
-                &right.birth_date,
-                &right.blood_type,
-                &right.character_assignments,
-                &right.sources,
-            ))
-    });
+    compute_record_hash(CHARACTER_HASH_FORMAT, |fields| {
+        character.add_hashed_fields(fields);
+    })
+}
 
-    let encoded_bytes = canonical_character.encode_to_vec();
-    let mut hasher = Sha256::new();
-    hasher.update(encoded_bytes.len().to_be_bytes());
-    hasher.update(&encoded_bytes);
-    format!("{CHARACTER_HASH_FORMAT}:{:x}", hasher.finalize())
+/// Leaves out `roles` and `anime_ids`, which are read from the works the character's pages name
+/// and never stored, and the AI-only `description` and `spoilers`, which the save never writes.
+impl HashedRecord for Character {
+    fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
+        let Self {
+            description: _,
+            favorites,
+            id,
+            entity_type,
+            name,
+            name_native,
+            roles: _,
+            anime_ids: _,
+            animeography,
+            traits,
+            images,
+            mangaography,
+            name_variations,
+            nicknames,
+            sources,
+            voice_actors,
+            attributes,
+            spoiler_attributes,
+            spoilers: _,
+        } = self;
+        fields.add_optional_number("favorites", *favorites);
+        fields.add_optional_text("id", id.as_deref());
+        fields.add_enum_text(
+            "entity_type",
+            *entity_type,
+            find_entity_type_text(*entity_type),
+        );
+        fields.add_text("name", name);
+        fields.add_optional_text("name_native", name_native.as_deref());
+        fields.add_unordered_records("animeography", animeography);
+        fields.add_unordered_records("traits", traits);
+        fields.add_unordered_texts("images", images);
+        fields.add_unordered_records("mangaography", mangaography);
+        fields.add_unordered_texts("name_variations", name_variations);
+        fields.add_unordered_texts("nicknames", nicknames);
+        fields.add_unordered_texts("sources", sources);
+        fields.add_unordered_records("voice_actors", voice_actors);
+        fields.add_text_map("attributes", attributes);
+        fields.add_text_map("spoiler_attributes", spoiler_attributes);
+    }
+}
+
+impl HashedRecord for Ography {
+    fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
+        let Self {
+            title,
+            role,
+            sources,
+        } = self;
+        fields.add_text("title", title);
+        fields.add_lookup_value::<CharacterRole>("role", *role);
+        fields.add_unordered_texts("sources", sources);
+    }
+}
+
+impl HashedRecord for VoiceActor {
+    fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
+        let Self {
+            name,
+            native_name,
+            id,
+            language,
+            image,
+            biography,
+            birth_date,
+            blood_type,
+            character_assignments,
+            sources,
+        } = self;
+        fields.add_text("name", name);
+        fields.add_optional_text("native_name", native_name.as_deref());
+        fields.add_optional_text("id", id.as_deref());
+        fields.add_optional_text("language", language.as_deref());
+        fields.add_optional_text("image", image.as_deref());
+        fields.add_optional_text("biography", biography.as_deref());
+        fields.add_optional_text("birth_date", birth_date.as_deref());
+        fields.add_optional_text("blood_type", blood_type.as_deref());
+        fields.add_unordered_texts("character_assignments", character_assignments);
+        fields.add_unordered_texts("sources", sources);
+    }
 }
 
 #[cfg(test)]
@@ -260,6 +284,7 @@ mod tests {
     use url::Url;
 
     use super::*;
+    use crate::record_hash::{assert_each_field_changes_hash, clear};
     use crate::service::shared_proto::v1::CharacterRole;
     use uuid::Uuid;
 
@@ -325,11 +350,10 @@ mod tests {
     }
 
     #[test]
-    fn compute_save_character_hash_empty_character_is_version_and_padded_lowercase_hex() {
-        // SHA-256 of the eight zero bytes that give an empty record's length.
+    fn compute_save_character_hash_empty_character_keeps_fixed_hash() {
         assert_eq!(
             compute_save_character_hash(&Character::default()),
-            "1:af5570f5a1810b7af78caf4bc70a660f0df51e42baf91d4de5b2328de0e83dfc"
+            "2:fef322b1367028d118531953b6cf4828642a1c4d9219f5d996692abba204ad1e"
         );
     }
 
@@ -352,7 +376,7 @@ mod tests {
         assert_eq!(input.character_id, character_id);
         assert_eq!((input.expected_version, input.merge_version), (3, 2));
         assert_eq!(input.favorites, Some(150_000));
-        assert!(input.merged_record_hash.starts_with("1:"));
+        assert!(input.merged_record_hash.starts_with("2:"));
         assert_eq!(input.traceparent.as_deref(), Some("00-trace"));
         assert_eq!(
             input.attributes,
@@ -508,7 +532,7 @@ mod tests {
 
         let character_hash = compute_save_character_hash(&character);
 
-        assert!(character_hash.starts_with("1:"));
+        assert!(character_hash.starts_with("2:"));
         assert_eq!(character_hash.len(), 66);
         assert_eq!(
             character_hash,
@@ -574,11 +598,10 @@ mod tests {
         );
     }
 
-    #[test]
-    fn compute_save_character_hash_filled_character_keeps_fixed_hash() {
+    fn build_filled_character() -> Character {
         use crate::service::shared_proto::v1::{EntityType, VoiceActor};
 
-        let character = Character {
+        Character {
             id: Some("0190e4c2-0000-7000-8000-000000000002".to_owned()),
             entity_type: EntityType::Character as i32,
             voice_actors: vec![VoiceActor {
@@ -595,11 +618,106 @@ mod tests {
             }],
             spoilers: Some("Awakens Gear 5".to_owned()),
             ..build_character()
-        };
+        }
+    }
 
+    #[test]
+    fn compute_save_character_hash_filled_character_keeps_fixed_hash() {
         assert_eq!(
-            compute_save_character_hash(&character),
-            "1:117ec62f769f71d71210efd929826107db4630ca37c46b4bfce2d17019485486"
+            compute_save_character_hash(&build_filled_character()),
+            "2:bb32d35b96ceb469f36f946c48ba42b8527e4ec01cf04558bd64d527e1b5fba3"
+        );
+    }
+
+    #[test]
+    fn compute_save_character_hash_each_cleared_field_changes_hash() {
+        assert_each_field_changes_hash(
+            &build_filled_character(),
+            compute_save_character_hash,
+            &[
+                ("favorites", |character| clear(&mut character.favorites)),
+                ("id", |character| clear(&mut character.id)),
+                ("entity_type", |character| clear(&mut character.entity_type)),
+                ("name", |character| clear(&mut character.name)),
+                ("name_native", |character| clear(&mut character.name_native)),
+                ("animeography", |character| {
+                    clear(&mut character.animeography);
+                }),
+                ("traits", |character| clear(&mut character.traits)),
+                ("images", |character| clear(&mut character.images)),
+                ("mangaography", |character| {
+                    clear(&mut character.mangaography);
+                }),
+                ("name_variations", |character| {
+                    clear(&mut character.name_variations);
+                }),
+                ("nicknames", |character| clear(&mut character.nicknames)),
+                ("sources", |character| clear(&mut character.sources)),
+                ("voice_actors", |character| {
+                    clear(&mut character.voice_actors);
+                }),
+                ("attributes", |character| clear(&mut character.attributes)),
+                ("spoiler_attributes", |character| {
+                    clear(&mut character.spoiler_attributes);
+                }),
+                ("animeography.title", |character| {
+                    clear(&mut character.animeography[0].title);
+                }),
+                ("animeography.role", |character| {
+                    clear(&mut character.animeography[0].role);
+                }),
+                ("animeography.sources", |character| {
+                    clear(&mut character.animeography[0].sources);
+                }),
+                ("mangaography.title", |character| {
+                    clear(&mut character.mangaography[0].title);
+                }),
+                ("mangaography.role", |character| {
+                    clear(&mut character.mangaography[0].role);
+                }),
+                ("mangaography.sources", |character| {
+                    clear(&mut character.mangaography[0].sources);
+                }),
+                ("traits.name", |character| {
+                    clear(&mut character.traits[0].name);
+                }),
+                ("traits.key", |character| {
+                    clear(&mut character.traits[0].key);
+                }),
+                ("traits.provider_rank", |character| {
+                    clear(&mut character.traits[0].provider_rank);
+                }),
+                ("voice_actors.name", |character| {
+                    clear(&mut character.voice_actors[0].name);
+                }),
+                ("voice_actors.native_name", |character| {
+                    clear(&mut character.voice_actors[0].native_name);
+                }),
+                ("voice_actors.id", |character| {
+                    clear(&mut character.voice_actors[0].id);
+                }),
+                ("voice_actors.language", |character| {
+                    clear(&mut character.voice_actors[0].language);
+                }),
+                ("voice_actors.image", |character| {
+                    clear(&mut character.voice_actors[0].image);
+                }),
+                ("voice_actors.biography", |character| {
+                    clear(&mut character.voice_actors[0].biography);
+                }),
+                ("voice_actors.birth_date", |character| {
+                    clear(&mut character.voice_actors[0].birth_date);
+                }),
+                ("voice_actors.blood_type", |character| {
+                    clear(&mut character.voice_actors[0].blood_type);
+                }),
+                ("voice_actors.character_assignments", |character| {
+                    clear(&mut character.voice_actors[0].character_assignments);
+                }),
+                ("voice_actors.sources", |character| {
+                    clear(&mut character.voice_actors[0].sources);
+                }),
+            ],
         );
     }
 }

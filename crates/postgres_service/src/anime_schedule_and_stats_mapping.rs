@@ -12,6 +12,7 @@ use postgres_db::{
 use tonic::Status;
 
 use crate::anime_mapping::parse_proto_timestamp;
+use crate::record_hash::{HashedRecord, RecordFields};
 use crate::service::shared_proto::v1::{
     AnimeHiatus, Broadcast, ContextualRank, EpisodeRange, ExternalLink, Statistics, StreamingEntry,
     ThemeSong, TrailerEntry,
@@ -376,6 +377,166 @@ fn opt_i64_to_i32(value: Option<i64>, field_name: &str) -> Result<Option<i32>, S
                 .map_err(|_| Status::invalid_argument(format!("{field_name} overflows i32")))
         })
         .transpose()
+}
+
+impl HashedRecord for ThemeSong {
+    fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
+        let Self {
+            title,
+            artist,
+            episodes,
+        } = self;
+        fields.add_text("title", title);
+        fields.add_optional_text("artist", artist.as_deref());
+        fields.add_ordered_records("episodes", episodes);
+    }
+}
+
+impl HashedRecord for EpisodeRange {
+    fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
+        let Self {
+            range_start,
+            range_end,
+        } = self;
+        fields.add_number("range_start", *range_start);
+        fields.add_optional_number("range_end", *range_end);
+    }
+}
+
+impl HashedRecord for TrailerEntry {
+    fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
+        let Self {
+            source,
+            title,
+            thumbnail_source,
+        } = self;
+        fields.add_optional_text("source", source.as_deref());
+        fields.add_optional_text("title", title.as_deref());
+        fields.add_optional_text("thumbnail_source", thumbnail_source.as_deref());
+    }
+}
+
+impl HashedRecord for ExternalLink {
+    fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
+        let Self {
+            platform,
+            source,
+            label,
+            language,
+        } = self;
+        fields.add_text("platform", platform);
+        fields.add_text("source", source);
+        fields.add_optional_text("label", label.as_deref());
+        fields.add_optional_text("language", language.as_deref());
+    }
+}
+
+impl HashedRecord for StreamingEntry {
+    fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
+        let Self {
+            platform,
+            source,
+            region,
+            is_free,
+            is_premium_required,
+            has_dub,
+            subtitle_languages,
+        } = self;
+        fields.add_text("platform", platform);
+        fields.add_text("source", source);
+        fields.add_optional_text("region", region.as_deref());
+        fields.add_optional_flag("is_free", *is_free);
+        fields.add_optional_flag("is_premium_required", *is_premium_required);
+        fields.add_optional_flag("has_dub", *has_dub);
+        fields.add_ordered_texts(
+            "subtitle_languages",
+            subtitle_languages.iter().map(String::as_str),
+        );
+    }
+}
+
+impl HashedRecord for Statistics {
+    fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
+        let Self {
+            score,
+            scored_by,
+            rank,
+            popularity,
+            members,
+            favorites,
+            contextual_ranks,
+        } = self;
+        fields.add_optional_decimal("score", *score);
+        fields.add_optional_number("scored_by", *scored_by);
+        fields.add_optional_number("rank", *rank);
+        fields.add_optional_number("popularity", *popularity);
+        fields.add_optional_number("members", *members);
+        fields.add_optional_number("favorites", *favorites);
+        fields.add_ordered_records("contextual_ranks", contextual_ranks);
+    }
+}
+
+impl HashedRecord for ContextualRank {
+    fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
+        let Self {
+            rank,
+            context,
+            format,
+            year,
+            season,
+            is_all_time,
+        } = self;
+        fields.add_number("rank", *rank);
+        fields.add_text("context", context);
+        fields.add_optional_text("format", format.as_deref());
+        fields.add_optional_number("year", *year);
+        fields.add_optional_text("season", season.as_deref());
+        fields.add_optional_flag("is_all_time", *is_all_time);
+    }
+}
+
+impl HashedRecord for Broadcast {
+    fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
+        let Self {
+            day,
+            timezone,
+            jp_time,
+            sub_time,
+            dub_time,
+            sub_delay_days,
+            dub_delay_days,
+            premiere_jp,
+            premiere_sub,
+            premiere_dub,
+            next_episode_at,
+            next_episode_number,
+        } = self;
+        fields.add_optional_number("day", *day);
+        fields.add_optional_text("timezone", timezone.as_deref());
+        fields.add_optional_text("jp_time", jp_time.as_deref());
+        fields.add_optional_text("sub_time", sub_time.as_deref());
+        fields.add_optional_text("dub_time", dub_time.as_deref());
+        fields.add_optional_number("sub_delay_days", *sub_delay_days);
+        fields.add_optional_number("dub_delay_days", *dub_delay_days);
+        fields.add_optional_timestamp("premiere_jp", premiere_jp.as_ref());
+        fields.add_optional_timestamp("premiere_sub", premiere_sub.as_ref());
+        fields.add_optional_timestamp("premiere_dub", premiere_dub.as_ref());
+        fields.add_optional_timestamp("next_episode_at", next_episode_at.as_ref());
+        fields.add_optional_number("next_episode_number", *next_episode_number);
+    }
+}
+
+impl HashedRecord for AnimeHiatus {
+    fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
+        let Self {
+            reason,
+            hiatus_from,
+            hiatus_until,
+        } = self;
+        fields.add_optional_text("reason", reason.as_deref());
+        fields.add_optional_text("hiatus_from", hiatus_from.as_deref());
+        fields.add_optional_text("hiatus_until", hiatus_until.as_deref());
+    }
 }
 
 #[cfg(test)]
