@@ -6,62 +6,134 @@
       {
         "ordinal": 0,
         "name": "weekday",
-        "type_info": "Int2"
+        "type_info": "Int2",
+        "origin": {
+          "Table": {
+            "table": "anime_broadcast",
+            "name": "weekday"
+          }
+        }
       },
       {
         "ordinal": 1,
         "name": "timezone",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "anime_broadcast",
+            "name": "timezone"
+          }
+        }
       },
       {
         "ordinal": 2,
         "name": "jp_time",
-        "type_info": "Time"
+        "type_info": "Time",
+        "origin": {
+          "Table": {
+            "table": "anime_broadcast",
+            "name": "jp_time"
+          }
+        }
       },
       {
         "ordinal": 3,
         "name": "sub_time",
-        "type_info": "Time"
+        "type_info": "Time",
+        "origin": {
+          "Table": {
+            "table": "anime_broadcast",
+            "name": "sub_time"
+          }
+        }
       },
       {
         "ordinal": 4,
         "name": "dub_time",
-        "type_info": "Time"
+        "type_info": "Time",
+        "origin": {
+          "Table": {
+            "table": "anime_broadcast",
+            "name": "dub_time"
+          }
+        }
       },
       {
         "ordinal": 5,
         "name": "sub_delay_days",
-        "type_info": "Int4"
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "anime_broadcast",
+            "name": "sub_delay_days"
+          }
+        }
       },
       {
         "ordinal": 6,
         "name": "dub_delay_days",
-        "type_info": "Int4"
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "anime_broadcast",
+            "name": "dub_delay_days"
+          }
+        }
       },
       {
         "ordinal": 7,
         "name": "premiere_jp",
-        "type_info": "Timestamptz"
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "anime_broadcast",
+            "name": "premiere_jp"
+          }
+        }
       },
       {
         "ordinal": 8,
         "name": "premiere_sub",
-        "type_info": "Timestamptz"
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "anime_broadcast",
+            "name": "premiere_sub"
+          }
+        }
       },
       {
         "ordinal": 9,
         "name": "premiere_dub",
-        "type_info": "Timestamptz"
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "anime_broadcast",
+            "name": "premiere_dub"
+          }
+        }
       },
       {
         "ordinal": 10,
         "name": "next_episode_at",
-        "type_info": "Timestamptz"
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "anime_broadcast",
+            "name": "next_episode_at"
+          }
+        }
       },
       {
         "ordinal": 11,
         "name": "next_episode_number",
-        "type_info": "Int4"
+        "type_info": "Int4",
+        "origin": {
+          "Table": {
+            "table": "anime_broadcast",
+            "name": "next_episode_number"
+          }
+        }
       }
     ],
     "parameters": {

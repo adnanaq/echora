@@ -18,7 +18,7 @@ use postgres_db::{
     save_anime,
 };
 use prost::Message as _;
-use sqlx::PgPool;
+use sqlx::{AssertSqlSafe, PgPool};
 use url::Url;
 use uuid::Uuid;
 
@@ -210,7 +210,7 @@ const NON_CANONICAL_LANGUAGE_CODES: [&str; 13] = [
 
 async fn cast_to_domain(pool: &PgPool, domain: &str, code: &str) -> Result<String, Error> {
     let cast_statement = format!("SELECT $1::text::{domain}::text");
-    Ok(sqlx::query_scalar(&cast_statement)
+    Ok(sqlx::query_scalar(AssertSqlSafe(cast_statement.as_str()))
         .bind(code)
         .fetch_one(pool)
         .await?)
@@ -2295,7 +2295,7 @@ async fn assert_entity_ai_foreign_keys(
     let insert_attempt_sql = tables.build_insert_attempt_sql();
 
     assert_foreign_key_violation(
-        sqlx::query(&insert_value_sql)
+        sqlx::query(AssertSqlSafe(insert_value_sql.as_str()))
             .bind(missing_entity_id)
             .bind("spoilers")
             .bind("google.protobuf.StringValue")
@@ -2306,7 +2306,7 @@ async fn assert_entity_ai_foreign_keys(
         "missing entity FK on AI value table",
     );
     assert_foreign_key_violation(
-        sqlx::query(&insert_value_sql)
+        sqlx::query(AssertSqlSafe(insert_value_sql.as_str()))
             .bind(entity_id)
             .bind("spoilers")
             .bind("google.protobuf.StringValue")
@@ -2317,7 +2317,7 @@ async fn assert_entity_ai_foreign_keys(
         "missing approval_request FK on AI value table",
     );
     assert_foreign_key_violation(
-        sqlx::query(&insert_value_sql)
+        sqlx::query(AssertSqlSafe(insert_value_sql.as_str()))
             .bind(entity_id)
             .bind("spoilers")
             .bind("google.protobuf.StringValue")
@@ -2328,7 +2328,7 @@ async fn assert_entity_ai_foreign_keys(
         "non-ai_draft approval_request FK on AI value table",
     );
     assert_foreign_key_violation(
-        sqlx::query(&insert_source_sql)
+        sqlx::query(AssertSqlSafe(insert_source_sql.as_str()))
             .bind(999_999_i64)
             .bind("https://example.invalid/source")
             .execute(pool)
@@ -2336,7 +2336,7 @@ async fn assert_entity_ai_foreign_keys(
         "missing ai_value FK on source table",
     );
     assert_foreign_key_violation(
-        sqlx::query(&insert_draft_sql)
+        sqlx::query(AssertSqlSafe(insert_draft_sql.as_str()))
             .bind(999_999_i64)
             .bind(entity_id)
             .bind("spoilers")
@@ -2345,7 +2345,7 @@ async fn assert_entity_ai_foreign_keys(
         "missing approval_request FK on draft table",
     );
     assert_foreign_key_violation(
-        sqlx::query(&insert_draft_sql)
+        sqlx::query(AssertSqlSafe(insert_draft_sql.as_str()))
             .bind(dead_page_approval_id)
             .bind(entity_id)
             .bind("spoilers")
@@ -2354,7 +2354,7 @@ async fn assert_entity_ai_foreign_keys(
         "non-ai_draft approval_request FK on draft table",
     );
     assert_foreign_key_violation(
-        sqlx::query(&insert_draft_sql)
+        sqlx::query(AssertSqlSafe(insert_draft_sql.as_str()))
             .bind(ai_draft_approval_id)
             .bind(missing_entity_id)
             .bind("spoilers")
@@ -2363,7 +2363,7 @@ async fn assert_entity_ai_foreign_keys(
         "missing entity FK on draft table",
     );
     assert_foreign_key_violation(
-        sqlx::query(&insert_attempt_sql)
+        sqlx::query(AssertSqlSafe(insert_attempt_sql.as_str()))
             .bind(missing_entity_id)
             .bind("spoilers")
             .bind(attempted_at)
@@ -2373,7 +2373,7 @@ async fn assert_entity_ai_foreign_keys(
         "missing entity FK on attempt table",
     );
     assert_foreign_key_violation(
-        sqlx::query(&insert_attempt_sql)
+        sqlx::query(AssertSqlSafe(insert_attempt_sql.as_str()))
             .bind(entity_id)
             .bind("spoilers")
             .bind(attempted_at)
@@ -2424,7 +2424,7 @@ async fn assert_entity_ai_check_constraints(
         ),
     ] {
         assert_check_violation(
-            sqlx::query(&insert_value_sql)
+            sqlx::query(AssertSqlSafe(insert_value_sql.as_str()))
                 .bind(entity_id)
                 .bind(field_name)
                 .bind(value_message)
@@ -2443,7 +2443,7 @@ async fn assert_entity_ai_check_constraints(
         tables.value_table, tables.entity_id_column
     );
     assert_check_violation(
-        sqlx::query(&insert_value_with_kind_sql)
+        sqlx::query(AssertSqlSafe(insert_value_with_kind_sql.as_str()))
             .bind(entity_id)
             .bind(b"v".as_slice())
             .bind(dead_page_approval_id)
@@ -2459,7 +2459,7 @@ async fn assert_entity_ai_check_constraints(
         tables.draft_table, tables.entity_id_column
     );
     assert_check_violation(
-        sqlx::query(&insert_draft_with_kind_sql)
+        sqlx::query(AssertSqlSafe(insert_draft_with_kind_sql.as_str()))
             .bind(dead_page_approval_id)
             .bind(ApprovalKind::DeadPage.as_str())
             .bind(entity_id)
@@ -2469,7 +2469,7 @@ async fn assert_entity_ai_check_constraints(
     );
 
     assert_check_violation(
-        sqlx::query(&tables.build_insert_source_sql())
+        sqlx::query(AssertSqlSafe(tables.build_insert_source_sql()))
             .bind(ai_value_id)
             .bind("")
             .execute(pool)
@@ -2477,7 +2477,7 @@ async fn assert_entity_ai_check_constraints(
         "empty source url",
     );
     assert_check_violation(
-        sqlx::query(&tables.build_insert_draft_sql())
+        sqlx::query(AssertSqlSafe(tables.build_insert_draft_sql()))
             .bind(ai_draft_approval_id)
             .bind(entity_id)
             .bind("")
@@ -2486,7 +2486,7 @@ async fn assert_entity_ai_check_constraints(
         "empty draft field_name",
     );
     assert_check_violation(
-        sqlx::query(&tables.build_insert_attempt_sql())
+        sqlx::query(AssertSqlSafe(tables.build_insert_attempt_sql()))
             .bind(entity_id)
             .bind("")
             .bind(attempted_at)
@@ -2513,7 +2513,7 @@ async fn seed_ai_values_and_sources(
     let insert_value_sql = tables.build_insert_value_sql();
     let insert_source_sql = tables.build_insert_source_sql();
 
-    let primary_field: i64 = sqlx::query_scalar(&insert_value_sql)
+    let primary_field: i64 = sqlx::query_scalar(AssertSqlSafe(insert_value_sql.as_str()))
         .bind(first_entity_id)
         .bind("spoilers")
         .bind("google.protobuf.StringValue")
@@ -2522,7 +2522,7 @@ async fn seed_ai_values_and_sources(
         .fetch_one(pool)
         .await?;
     assert_unique_violation(
-        sqlx::query(&insert_value_sql)
+        sqlx::query(AssertSqlSafe(insert_value_sql.as_str()))
             .bind(first_entity_id)
             .bind("spoilers")
             .bind("google.protobuf.StringValue")
@@ -2533,7 +2533,7 @@ async fn seed_ai_values_and_sources(
         "second AI value for the same entity and field",
     );
 
-    let distinct_field: i64 = sqlx::query_scalar(&insert_value_sql)
+    let distinct_field: i64 = sqlx::query_scalar(AssertSqlSafe(insert_value_sql.as_str()))
         .bind(first_entity_id)
         .bind("other_field")
         .bind("google.protobuf.StringValue")
@@ -2541,7 +2541,7 @@ async fn seed_ai_values_and_sources(
         .bind(Option::<i64>::None)
         .fetch_one(pool)
         .await?;
-    let second_entity: i64 = sqlx::query_scalar(&insert_value_sql)
+    let second_entity: i64 = sqlx::query_scalar(AssertSqlSafe(insert_value_sql.as_str()))
         .bind(second_entity_id)
         .bind("spoilers")
         .bind("google.protobuf.StringValue")
@@ -2555,14 +2555,14 @@ async fn seed_ai_values_and_sources(
         (distinct_field, "https://example.invalid/page-2"),
         (second_entity, "https://example.invalid/page-3"),
     ] {
-        sqlx::query(&insert_source_sql)
+        sqlx::query(AssertSqlSafe(insert_source_sql.as_str()))
             .bind(ai_value_id)
             .bind(url)
             .execute(pool)
             .await?;
     }
     assert_unique_violation(
-        sqlx::query(&insert_source_sql)
+        sqlx::query(AssertSqlSafe(insert_source_sql.as_str()))
             .bind(primary_field)
             .bind("https://example.invalid/page-1")
             .execute(pool)
@@ -2593,7 +2593,7 @@ async fn seed_ai_drafts_and_attempts(
         (approval_ids[1], first_entity_id),
         (approval_ids[2], second_entity_id),
     ] {
-        sqlx::query(&insert_draft_sql)
+        sqlx::query(AssertSqlSafe(insert_draft_sql.as_str()))
             .bind(approval_id)
             .bind(entity_id)
             .bind("spoilers")
@@ -2601,7 +2601,7 @@ async fn seed_ai_drafts_and_attempts(
             .await?;
     }
     assert_unique_violation(
-        sqlx::query(&insert_draft_sql)
+        sqlx::query(AssertSqlSafe(insert_draft_sql.as_str()))
             .bind(approval_ids[0])
             .bind(first_entity_id)
             .bind("other_field")
@@ -2611,7 +2611,7 @@ async fn seed_ai_drafts_and_attempts(
     );
 
     for (entity_id, status) in [(first_entity_id, "ONGOING"), (second_entity_id, "UPCOMING")] {
-        sqlx::query(&insert_attempt_sql)
+        sqlx::query(AssertSqlSafe(insert_attempt_sql.as_str()))
             .bind(entity_id)
             .bind("blank_field")
             .bind(attempted_at)
@@ -2620,7 +2620,7 @@ async fn seed_ai_drafts_and_attempts(
             .await?;
     }
     assert_unique_violation(
-        sqlx::query(&insert_attempt_sql)
+        sqlx::query(AssertSqlSafe(insert_attempt_sql.as_str()))
             .bind(first_entity_id)
             .bind("blank_field")
             .bind(attempted_at)
@@ -2638,7 +2638,7 @@ async fn count_entity_ai_rows(
     entity_id: Uuid,
     ai_value_id: i64,
 ) -> Result<(i64, i64, i64, i64), Error> {
-    let counts = sqlx::query_as(&format!(
+    let counts = sqlx::query_as(AssertSqlSafe(format!(
         "SELECT
              (SELECT COUNT(*) FROM {} WHERE {} = $1),
              (SELECT COUNT(*) FROM {} WHERE ai_value_id = $2),
@@ -2651,7 +2651,7 @@ async fn count_entity_ai_rows(
         tables.entity_id_column,
         tables.attempt_table,
         tables.entity_id_column,
-    ))
+    )))
     .bind(entity_id)
     .bind(ai_value_id)
     .fetch_one(pool)
@@ -2719,41 +2719,42 @@ async fn assert_entity_ai_tables_enforce_constraints(
         .execute(pool)
         .await?;
     let (cleared_approval_id, preserved_kind): (Option<i64>, ApprovalKind) =
-        sqlx::query_as(&format!(
+        sqlx::query_as(AssertSqlSafe(format!(
             "SELECT approval_request_id, approval_kind FROM {} WHERE id = $1",
             tables.value_table
-        ))
+        )))
         .bind(seeded.primary_field)
         .fetch_one(pool)
         .await?;
     assert_eq!(cleared_approval_id, None);
     assert_eq!(preserved_kind, ApprovalKind::AiDraft);
-    let deleted_draft_count: i64 = sqlx::query_scalar(&format!(
+    let deleted_draft_count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM {} WHERE approval_request_id = $1",
         tables.draft_table
-    ))
+    )))
     .bind(approval_ids[0])
     .fetch_one(pool)
     .await?;
     assert_eq!(deleted_draft_count, 0);
 
-    sqlx::query(&format!("DELETE FROM {} WHERE id = $1", tables.value_table))
+    let delete_value_sql = format!("DELETE FROM {} WHERE id = $1", tables.value_table);
+    sqlx::query(AssertSqlSafe(delete_value_sql))
         .bind(seeded.distinct_field)
         .execute(pool)
         .await?;
-    let deleted_value_source_count: i64 = sqlx::query_scalar(&format!(
+    let deleted_value_source_count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
         "SELECT COUNT(*) FROM {} WHERE ai_value_id = $1",
         tables.source_table
-    ))
+    )))
     .bind(seeded.distinct_field)
     .fetch_one(pool)
     .await?;
     assert_eq!(deleted_value_source_count, 0);
 
-    sqlx::query(&format!(
+    sqlx::query(AssertSqlSafe(format!(
         "DELETE FROM {} WHERE id = $1",
         tables.entity_table
-    ))
+    )))
     .bind(first_entity_id)
     .execute(pool)
     .await?;

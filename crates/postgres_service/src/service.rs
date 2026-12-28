@@ -1318,10 +1318,10 @@ mod tests {
     }
 
     async fn insert_correction(pool: &PgPool, table: &str, owner_column: &str, owner_id: Uuid) {
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "INSERT INTO {table} ({owner_column}, field_name, value_message, value, approved_by)
              VALUES ($1, 'title', 'google.protobuf.StringValue', $2, 'reviewer')"
-        ))
+        )))
         .bind(owner_id)
         .bind(b"\x0a\x0bPlaceholder".as_slice())
         .execute(pool)

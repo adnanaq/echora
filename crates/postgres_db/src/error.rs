@@ -509,7 +509,7 @@ mod tests {
             "DO $$ BEGIN RAISE EXCEPTION 'raised by test' USING ERRCODE = '{sqlstate}'; END $$"
         );
         Error::from(
-            sqlx::query(&raise_statement)
+            sqlx::query(sqlx::AssertSqlSafe(raise_statement.as_str()))
                 .execute(pool)
                 .await
                 .expect_err("the statement raises"),

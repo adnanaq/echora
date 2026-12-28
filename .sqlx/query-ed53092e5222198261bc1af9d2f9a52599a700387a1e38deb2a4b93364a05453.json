@@ -6,17 +6,35 @@
       {
         "ordinal": 0,
         "name": "provider",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "anime_partial_source",
+            "name": "provider"
+          }
+        }
       },
       {
         "ordinal": 1,
         "name": "entity_type",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "anime_partial_source",
+            "name": "entity_type"
+          }
+        }
       },
       {
         "ordinal": 2,
         "name": "address",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "anime_partial_source",
+            "name": "address"
+          }
+        }
       }
     ],
     "parameters": {

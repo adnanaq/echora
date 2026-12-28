@@ -6,17 +6,35 @@
       {
         "ordinal": 0,
         "name": "episode_id",
-        "type_info": "Uuid"
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "episode_streaming",
+            "name": "episode_id"
+          }
+        }
       },
       {
         "ordinal": 1,
         "name": "platform",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "external_source",
+            "name": "platform"
+          }
+        }
       },
       {
         "ordinal": 2,
         "name": "source",
-        "type_info": "Text"
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "episode_streaming",
+            "name": "source"
+          }
+        }
       }
     ],
     "parameters": {

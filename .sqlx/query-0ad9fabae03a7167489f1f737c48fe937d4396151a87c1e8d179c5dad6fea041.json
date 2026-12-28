@@ -6,12 +6,24 @@
       {
         "ordinal": 0,
         "name": "version",
-        "type_info": "Int8"
+        "type_info": "Int8",
+        "origin": {
+          "Table": {
+            "table": "episode",
+            "name": "version"
+          }
+        }
       },
       {
         "ordinal": 1,
         "name": "merge_requested_at",
-        "type_info": "Timestamptz"
+        "type_info": "Timestamptz",
+        "origin": {
+          "Table": {
+            "table": "episode",
+            "name": "merge_requested_at"
+          }
+        }
       }
     ],
     "parameters": {

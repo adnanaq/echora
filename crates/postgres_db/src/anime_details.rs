@@ -714,8 +714,8 @@ mod tests {
     async fn read_term_labels(pool: &PgPool) -> Vec<(String, String, i16)> {
         let mut term_labels = Vec::new();
         for term_table in ["genre", "tag", "demographic", "content_warning"] {
-            let table_labels: Vec<(String, String, i16)> = sqlx::query_as(&format!(
-                "SELECT key, name, provider_rank FROM {term_table} ORDER BY key"
+            let table_labels: Vec<(String, String, i16)> = sqlx::query_as(sqlx::AssertSqlSafe(
+                format!("SELECT key, name, provider_rank FROM {term_table} ORDER BY key"),
             ))
             .fetch_all(pool)
             .await
