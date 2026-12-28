@@ -2591,14 +2591,10 @@ FROM anime a
 JOIN anime_broadcast b ON b.anime_id = a.id
 WHERE a.status = 'ONGOING' AND a.deleted_at IS NULL AND b.weekday = 7;
 
--- The current hiatus of a work
-SELECT reason, hiatus_from, hiatus_until FROM anime_hiatus
-WHERE anime_id = $1 AND ended_at IS NULL;  -- ~~(ECHO-224)~~
-
--- The past hiatuses of a work, newest first
-SELECT reason, hiatus_from, hiatus_until FROM anime_hiatus
-WHERE anime_id = $1 AND ended_at IS NOT NULL
-  AND (hiatus_from IS NULL OR hiatus_from <= (ended_at AT TIME ZONE 'UTC')::date)
+-- The current hiatus of a work and its past ones, newest first
+SELECT reason, hiatus_from, hiatus_until, ended_at IS NULL AS is_current FROM anime_hiatus
+WHERE anime_id = $1
+  AND (ended_at IS NULL OR hiatus_from IS NULL OR hiatus_from <= (ended_at AT TIME ZONE 'UTC')::date)
 ORDER BY hiatus_from DESC NULLS LAST;  -- ~~(ECHO-224)~~
 ```
 
