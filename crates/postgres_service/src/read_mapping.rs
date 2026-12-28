@@ -115,10 +115,10 @@ pub(crate) fn build_visible_anime(record: VisibleAnimeRecord) -> Result<VisibleA
             .themes
             .into_iter()
             .map(|theme| ThemeEntry {
-                name: theme.term.name,
+                name: theme.defined_term.name,
                 description: theme.description,
-                key: Some(theme.term.key),
-                provider_rank: Some(i32::from(theme.term.provider_rank)),
+                key: Some(theme.defined_term.key),
+                provider_rank: Some(i32::from(theme.defined_term.provider_rank)),
             })
             .collect(),
         demographics: build_defined_term_entries(record.demographics),
@@ -1007,7 +1007,7 @@ mod tests {
             title: "カウボーイビバップ".to_owned(),
         }];
         record.themes = vec![postgres_db::AnimeThemeInput {
-            term: DefinedTermInput {
+            defined_term: DefinedTermInput {
                 key: "space".to_owned(),
                 name: "Space".to_owned(),
                 provider_rank: 2,

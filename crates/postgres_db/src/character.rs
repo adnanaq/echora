@@ -782,7 +782,12 @@ async fn sync_character_traits_and_images(
     tx: &mut Transaction<'_, Postgres>,
     input: &SaveCharacterInput,
 ) -> Result<(), Error> {
-    let trait_keys = build_defined_term_columns(&input.traits).keys;
+    let trait_keys = sort_unique_strings(
+        input
+            .traits
+            .iter()
+            .map(|character_trait| &character_trait.key),
+    );
     let images = sort_unique_strings(&input.images);
     sqlx::query!(
         "WITH removed AS (
@@ -793,7 +798,7 @@ async fn sync_character_traits_and_images(
          SELECT $1, key FROM UNNEST($2::text[]) AS entry(key)
          ON CONFLICT DO NOTHING",
         input.character_id,
-        &trait_keys,
+        &trait_keys as &[&str],
     )
     .execute(&mut **tx)
     .await?;

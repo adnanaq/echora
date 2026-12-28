@@ -927,7 +927,7 @@ async fn save_anime_replaces_names_classification_themes_and_images(
             demographics: vec![build_defined_term("seinen", "Seinen", 1)],
             content_warnings: vec![build_defined_term("violence", "Violence", 2)],
             themes: vec![AnimeThemeInput {
-                term: build_defined_term("psychological", "Psychological", 1),
+                defined_term: build_defined_term("psychological", "Psychological", 1),
                 description: Some("Cat and mouse".to_owned()),
             }],
             images: vec![
@@ -997,7 +997,7 @@ async fn save_anime_replaces_names_classification_themes_and_images(
             demographics: Vec::new(),
             content_warnings: Vec::new(),
             themes: vec![AnimeThemeInput {
-                term: build_defined_term("medical", "Medical", 1),
+                defined_term: build_defined_term("medical", "Medical", 1),
                 description: None,
             }],
             images: vec![AnimeImageInput {

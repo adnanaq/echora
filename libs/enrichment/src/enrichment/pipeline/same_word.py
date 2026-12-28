@@ -65,7 +65,8 @@ def _find_singular_form(word_part: str) -> str:
     """Find the form of one part of a word that its singular and plural share.
 
     ``inflect`` shortens ``viruses`` to ``virus``, and ``virus`` itself to ``viru``.
-    Repeating the step until nothing changes gives both the same form.
+    Repeating the step until nothing changes gives both the same form. A form already
+    seen ends the search, so no ``inflect`` rule can make it run forever.
 
     Args:
         word_part: One folded part of a word, such as ``robots``.
@@ -74,10 +75,12 @@ def _find_singular_form(word_part: str) -> str:
         The shared form, or ``word_part`` when ``inflect`` finds nothing to shorten.
     """
     singular_form = word_part
+    seen_forms = {word_part}
     while singular_form not in _PLURAL_PRONOUNS:
         shorter_form = _inflect_engine.singular_noun(singular_form)
-        if not shorter_form or shorter_form == singular_form:
+        if not shorter_form or shorter_form in seen_forms:
             break
+        seen_forms.add(shorter_form)
         singular_form = shorter_form
     return singular_form
 

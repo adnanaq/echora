@@ -323,7 +323,7 @@ async fn read_anime_classification(
         anime_id
     )
     .map(|theme_row| AnimeThemeInput {
-        term: DefinedTermInput {
+        defined_term: DefinedTermInput {
             key: theme_row.key,
             name: theme_row.name,
             provider_rank: theme_row.provider_rank,

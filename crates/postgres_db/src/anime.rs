@@ -905,7 +905,7 @@ mod tests {
                     "violence", "Violence", 2,
                 )],
                 themes: vec![AnimeThemeInput {
-                    term: crate::defined_term::build_test_defined_term(
+                    defined_term: crate::defined_term::build_test_defined_term(
                         "psychological",
                         "Psychological",
                         1,

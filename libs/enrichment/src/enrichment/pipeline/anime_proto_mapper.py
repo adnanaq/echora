@@ -335,6 +335,23 @@ def _populate_related_source_material(
             target_list.items.append(item)
 
 
+def _fill_defined_term(
+    defined_term: anime_pb2.DefinedTerm | anime_pb2.ThemeEntry,
+    merged_defined_term: dict[str, Any],
+) -> None:
+    """Fill the name, key and rank of one word, leaving a key or rank the merge did not set unset.
+
+    Args:
+        defined_term: Target message mutated in place.
+        merged_defined_term: ``{"name", "key", "provider_rank"}`` entry from the merge.
+    """
+    defined_term.name = str(merged_defined_term["name"])
+    if merged_defined_term.get("key"):
+        defined_term.key = str(merged_defined_term["key"])
+    if merged_defined_term.get("provider_rank") is not None:
+        defined_term.provider_rank = int(merged_defined_term["provider_rank"])
+
+
 def build_defined_term_entries(
     merged_terms: Sequence[Any],
 ) -> list[anime_pb2.DefinedTerm]:
@@ -350,11 +367,8 @@ def build_defined_term_entries(
     for merged_term in merged_terms:
         if not merged_term.get("name"):
             continue
-        defined_term = anime_pb2.DefinedTerm(name=str(merged_term["name"]))
-        if merged_term.get("key"):
-            defined_term.key = str(merged_term["key"])
-        if merged_term.get("provider_rank") is not None:
-            defined_term.provider_rank = int(merged_term["provider_rank"])
+        defined_term = anime_pb2.DefinedTerm()
+        _fill_defined_term(defined_term, merged_term)
         defined_terms.append(defined_term)
     return defined_terms
 
@@ -371,16 +385,16 @@ def _build_theme_entries(
     Returns:
         One ``ThemeEntry`` per theme that has a name.
     """
-    return [
-        anime_pb2.ThemeEntry(
-            name=str(merged_theme["name"]),
-            key=merged_theme.get("key"),
-            provider_rank=merged_theme.get("provider_rank"),
-            description=merged_theme.get("description") or None,
-        )
-        for merged_theme in merged_themes
-        if merged_theme.get("name")
-    ]
+    theme_entries: list[anime_pb2.ThemeEntry] = []
+    for merged_theme in merged_themes:
+        if not merged_theme.get("name"):
+            continue
+        theme_entry = anime_pb2.ThemeEntry()
+        _fill_defined_term(theme_entry, merged_theme)
+        if merged_theme.get("description"):
+            theme_entry.description = str(merged_theme["description"])
+        theme_entries.append(theme_entry)
+    return theme_entries
 
 
 def _populate_media_and_links(msg: anime_pb2.Anime, record: dict[str, Any]) -> None:

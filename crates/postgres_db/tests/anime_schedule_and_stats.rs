@@ -88,7 +88,7 @@ fn build_shared_details_save(
             title: "Ein Stück".to_owned(),
         }],
         themes: vec![AnimeThemeInput {
-            term: build_defined_term("timetravel", "Time Travel", 1),
+            defined_term: build_defined_term("timetravel", "Time Travel", 1),
             description: Some("Characters move through time.".to_owned()),
         }],
         ..AnimeDetailsInput::default()
@@ -350,7 +350,7 @@ fn build_many_shared_links_save(anime_id: Uuid, reverse_order: bool) -> SaveAnim
     anime_save.details.themes = link_numbers
         .iter()
         .map(|link_number| AnimeThemeInput {
-            term: build_defined_term(
+            defined_term: build_defined_term(
                 &format!("theme{link_number}"),
                 &format!("Theme {link_number}"),
                 if reverse_order { 1 } else { 2 },
@@ -570,8 +570,8 @@ async fn read_visible_anime_text_lists_sort_by_code_point(pool: PgPool) {
         build_defined_term("supernatural", "Supernatural", 1),
         build_defined_term("superpower", "Super Power", 1),
     ]
-    .map(|term| AnimeThemeInput {
-        term,
+    .map(|defined_term| AnimeThemeInput {
+        defined_term,
         description: None,
     })
     .into();
@@ -596,7 +596,7 @@ async fn read_visible_anime_text_lists_sort_by_code_point(pool: PgPool) {
         visible_anime
             .themes
             .iter()
-            .map(|theme| theme.term.key.as_str())
+            .map(|theme| theme.defined_term.key.as_str())
             .collect::<Vec<_>>(),
         ["supernatural", "superpower"]
     );
@@ -756,7 +756,7 @@ async fn save_anime_theme_shared_by_works_keeps_best_name_and_known_description(
         let anime_id = insert_unmerged_anime(&pool).await;
         let mut anime_save = build_anime_save(anime_id, 1, "theme-v1", Vec::new());
         anime_save.details.themes = vec![AnimeThemeInput {
-            term: build_defined_term("viru", name, provider_rank),
+            defined_term: build_defined_term("viru", name, provider_rank),
             description: description.map(str::to_owned),
         }];
         save_anime(&pool, &anime_save)
@@ -788,7 +788,7 @@ async fn save_anime_two_works_improving_stored_themes_at_once_keep_both_improvem
             theme_keys
                 .iter()
                 .map(|theme_key| AnimeThemeInput {
-                    term: build_defined_term(
+                    defined_term: build_defined_term(
                         theme_key,
                         &format!("rank {provider_rank}"),
                         provider_rank,
@@ -847,7 +847,7 @@ async fn save_anime_theme_listed_twice_keeps_best_name_and_first_description(poo
         ("Virus", 2, Some("Epidemics.")),
     ]
     .map(|(name, provider_rank, description)| AnimeThemeInput {
-        term: build_defined_term("viru", name, provider_rank),
+        defined_term: build_defined_term("viru", name, provider_rank),
         description: description.map(str::to_owned),
     })
     .into();
@@ -861,7 +861,7 @@ async fn save_anime_theme_listed_twice_keeps_best_name_and_first_description(poo
             .expect("the work reads back")
             .themes,
         [AnimeThemeInput {
-            term: build_defined_term("viru", "Virus", 2),
+            defined_term: build_defined_term("viru", "Virus", 2),
             description: Some("Outbreaks.".to_owned()),
         }]
     );

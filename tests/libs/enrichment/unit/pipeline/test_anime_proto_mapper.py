@@ -325,6 +325,25 @@ def test_build_anime_proto_populates_all_fields_and_sorts() -> None:
     assert len(proto.related_anime) == 0
 
 
+@pytest.mark.parametrize("field", ["genres", "themes"])
+@pytest.mark.parametrize("unset_values", [{}, {"key": "", "provider_rank": None}])
+def test_build_anime_proto_word_without_key_or_rank_leaves_both_unset(
+    field: str, unset_values: dict[str, object]
+) -> None:
+    anime = build_anime_proto(
+        {
+            "id": "work-1",
+            "title": "Words",
+            field: [{"name": "School", **unset_values}, {"name": ""}],
+        }
+    )
+
+    (entry,) = getattr(anime, field)
+    assert entry.name == "School"
+    assert not entry.HasField("key")
+    assert not entry.HasField("provider_rank")
+
+
 def test_apply_field_corrections_handles_nested_enum_message_and_invalid_paths() -> (
     None
 ):

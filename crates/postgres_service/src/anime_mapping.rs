@@ -298,7 +298,7 @@ fn build_defined_term_input(
     })?;
     let provider_rank = i16::try_from(provider_rank).map_err(|_| {
         Status::invalid_argument(format!(
-            "{field_name} {key:?} has provider_rank {provider_rank}; it must be at most {}",
+            "{field_name} {key:?} has provider_rank {provider_rank}; it must be between 1 and {}",
             i16::MAX
         ))
     })?;
@@ -324,7 +324,7 @@ fn build_theme_inputs(themes: Vec<ThemeEntry>) -> Result<Vec<AnimeThemeInput>, S
                  key,
                  provider_rank,
              }| {
-                let term = build_defined_term_input(
+                let defined_term = build_defined_term_input(
                     "theme",
                     DefinedTerm {
                         name,
@@ -332,7 +332,10 @@ fn build_theme_inputs(themes: Vec<ThemeEntry>) -> Result<Vec<AnimeThemeInput>, S
                         provider_rank,
                     },
                 )?;
-                Ok(AnimeThemeInput { term, description })
+                Ok(AnimeThemeInput {
+                    defined_term,
+                    description,
+                })
             },
         )
         .collect()
@@ -435,6 +438,9 @@ pub fn compute_save_record_hash(
     ] {
         sort_defined_terms(terms);
     }
+    canonical_anime
+        .themes
+        .sort_by(|left, right| (&left.key, &left.name).cmp(&(&right.key, &right.name)));
     canonical_anime.sources.sort();
     canonical_anime.partial_sources.sort();
     canonical_anime.synonyms.sort();
@@ -679,7 +685,11 @@ mod tests {
             ),
             (
                 build_test_defined_term("scifi", "Sci-Fi", 40_000),
-                "genre \"scifi\" has provider_rank 40000; it must be at most 32767",
+                "genre \"scifi\" has provider_rank 40000; it must be between 1 and 32767",
+            ),
+            (
+                build_test_defined_term("scifi", "Sci-Fi", -40_000),
+                "genre \"scifi\" has provider_rank -40000; it must be between 1 and 32767",
             ),
         ] {
             let status =
@@ -739,10 +749,19 @@ mod tests {
                 build_test_defined_term("thriller", "Thriller", 1),
                 build_test_defined_term("drama", "Drama", 1),
             ],
+            themes: ["travel", "school"]
+                .map(|theme_key| ThemeEntry {
+                    name: theme_key.to_owned(),
+                    key: Some(theme_key.to_owned()),
+                    provider_rank: Some(1),
+                    description: None,
+                })
+                .into(),
             ..Anime::default()
         };
         let mut second_anime = first_anime.clone();
         second_anime.genres.reverse();
+        second_anime.themes.reverse();
 
         let first_episodes = vec![EpisodeReference {
             episode_id: "01950000-0000-7000-8000-000000000001".to_owned(),
@@ -1120,7 +1139,7 @@ mod tests {
         assert_eq!(
             input.details.themes,
             [AnimeThemeInput {
-                term: DefinedTermInput {
+                defined_term: DefinedTermInput {
                     key: "psychological".to_owned(),
                     name: "Psychological".to_owned(),
                     provider_rank: 2,

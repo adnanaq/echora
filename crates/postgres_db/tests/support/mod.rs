@@ -302,7 +302,7 @@ pub fn build_full_anime_details() -> AnimeDetailsInput {
         demographics: vec![build_defined_term("shounen", "Shounen", 1)],
         content_warnings: vec![build_defined_term("violence", "Violence", 2)],
         themes: vec![AnimeThemeInput {
-            term: build_defined_term("space", "Space", 1),
+            defined_term: build_defined_term("space", "Space", 1),
             description: Some("Outer space setting".to_owned()),
         }],
         images: vec![

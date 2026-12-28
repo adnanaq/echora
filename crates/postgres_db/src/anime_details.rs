@@ -1,6 +1,6 @@
 //! Persistence helpers for work names, classification, themes, and images.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
@@ -24,7 +24,7 @@ pub struct AnimeTitleInput {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnimeThemeInput {
     /// The theme's key, name and rank.
-    pub term: DefinedTermInput,
+    pub defined_term: DefinedTermInput,
     /// Optional theme description, shared by every work with the theme.
     pub description: Option<String>,
 }
@@ -80,7 +80,10 @@ pub(crate) fn validate_anime_details(details: &AnimeDetailsInput) -> Result<(), 
     validate_defined_terms(&details.demographics, "demographic")?;
     validate_defined_terms(&details.content_warnings, "content_warning")?;
 
-    validate_defined_terms(details.themes.iter().map(|theme| &theme.term), "theme")?;
+    validate_defined_terms(
+        details.themes.iter().map(|theme| &theme.defined_term),
+        "theme",
+    )?;
 
     for image_entry in &details.images {
         if !matches!(
@@ -161,31 +164,41 @@ pub(crate) async fn sync_anime_details(
     sync_anime_genres(
         tx,
         anime_id,
-        &build_defined_term_columns(&details.genres).keys,
+        &sort_unique_strings(details.genres.iter().map(|genre| &genre.key)),
     )
     .await?;
     sync_anime_tags(
         tx,
         anime_id,
-        &build_defined_term_columns(&details.tags).keys,
+        &sort_unique_strings(details.tags.iter().map(|tag| &tag.key)),
     )
     .await?;
     sync_anime_demographics(
         tx,
         anime_id,
-        &build_defined_term_columns(&details.demographics).keys,
+        &sort_unique_strings(
+            details
+                .demographics
+                .iter()
+                .map(|demographic| &demographic.key),
+        ),
     )
     .await?;
     sync_anime_content_warnings(
         tx,
         anime_id,
-        &build_defined_term_columns(&details.content_warnings).keys,
+        &sort_unique_strings(
+            details
+                .content_warnings
+                .iter()
+                .map(|content_warning| &content_warning.key),
+        ),
     )
     .await?;
     sync_anime_themes(
         tx,
         anime_id,
-        &build_defined_term_columns(details.themes.iter().map(|theme| &theme.term)).keys,
+        &sort_unique_strings(details.themes.iter().map(|theme| &theme.defined_term.key)),
     )
     .await?;
     sync_anime_images(tx, anime_id, &details.images).await?;
@@ -194,8 +207,10 @@ pub(crate) async fn sync_anime_details(
 }
 
 /// Returns the distinct values of `values` in sorted order, ready for an `UNNEST` insert.
-pub(crate) fn sort_unique_strings(values: &[String]) -> Vec<&str> {
-    let mut unique_values: Vec<&str> = values.iter().map(String::as_str).collect();
+pub(crate) fn sort_unique_strings<'values>(
+    values: impl IntoIterator<Item = &'values String>,
+) -> Vec<&'values str> {
+    let mut unique_values: Vec<&str> = values.into_iter().map(String::as_str).collect();
     unique_values.sort_unstable();
     unique_values.dedup();
     unique_values
@@ -273,7 +288,7 @@ async fn sync_anime_synonyms(
 async fn sync_anime_genres(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-    genres: &[String],
+    genres: &[&str],
 ) -> Result<(), Error> {
     sqlx::query!(
         "WITH removed AS (
@@ -283,7 +298,7 @@ async fn sync_anime_genres(
          SELECT $1, key FROM UNNEST($2::text[]) AS entry(key)
          ON CONFLICT DO NOTHING",
         anime_id,
-        genres,
+        genres as &[&str],
     )
     .execute(&mut **tx)
     .await?;
@@ -298,7 +313,7 @@ async fn sync_anime_genres(
 async fn sync_anime_tags(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-    tags: &[String],
+    tags: &[&str],
 ) -> Result<(), Error> {
     sqlx::query!(
         "WITH removed AS (
@@ -308,7 +323,7 @@ async fn sync_anime_tags(
          SELECT $1, key FROM UNNEST($2::text[]) AS entry(key)
          ON CONFLICT DO NOTHING",
         anime_id,
-        tags,
+        tags as &[&str],
     )
     .execute(&mut **tx)
     .await?;
@@ -323,7 +338,7 @@ async fn sync_anime_tags(
 async fn sync_anime_demographics(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-    demographics: &[String],
+    demographics: &[&str],
 ) -> Result<(), Error> {
     sqlx::query!(
         "WITH removed AS (
@@ -334,7 +349,7 @@ async fn sync_anime_demographics(
          SELECT $1, key FROM UNNEST($2::text[]) AS entry(key)
          ON CONFLICT DO NOTHING",
         anime_id,
-        demographics,
+        demographics as &[&str],
     )
     .execute(&mut **tx)
     .await?;
@@ -349,7 +364,7 @@ async fn sync_anime_demographics(
 async fn sync_anime_content_warnings(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-    content_warnings: &[String],
+    content_warnings: &[&str],
 ) -> Result<(), Error> {
     sqlx::query!(
         "WITH removed AS (
@@ -360,7 +375,7 @@ async fn sync_anime_content_warnings(
          SELECT $1, key FROM UNNEST($2::text[]) AS entry(key)
          ON CONFLICT DO NOTHING",
         anime_id,
-        content_warnings,
+        content_warnings as &[&str],
     )
     .execute(&mut **tx)
     .await?;
@@ -372,6 +387,7 @@ async fn sync_anime_content_warnings(
 /// - A lower-ranked spelling replaces a stored name, as for the other defined terms.
 /// - A description describes the theme, not the work, so it is stored once per key. A save
 ///   that brings one fills or replaces it, and a save without one keeps the stored one.
+///   When a list repeats a key, its first description counts.
 ///
 /// New themes are written in key order and the rows to update are locked in key order by the
 /// same statement, so two saves sharing themes cannot deadlock. A theme a concurrent save
@@ -387,8 +403,20 @@ async fn upsert_shared_themes(
     if themes.is_empty() {
         return Ok(());
     }
-    let term_columns = build_defined_term_columns(themes.iter().map(|theme| &theme.term));
-    let descriptions: Vec<Option<&str>> = find_theme_descriptions(themes).into_values().collect();
+    let term_columns = build_defined_term_columns(themes.iter().map(|theme| &theme.defined_term));
+    let mut description_by_key: HashMap<&str, &str> = HashMap::with_capacity(themes.len());
+    for theme in themes {
+        if let Some(description) = &theme.description {
+            description_by_key
+                .entry(&theme.defined_term.key)
+                .or_insert(description);
+        }
+    }
+    let descriptions: Vec<Option<&str>> = term_columns
+        .keys
+        .iter()
+        .map(|theme_key| description_by_key.get(theme_key).copied())
+        .collect();
     sqlx::query!(
         "WITH proposed AS (
              SELECT * FROM UNNEST($1::text[], $2::text[], $3::int2[], $4::text[])
@@ -414,29 +442,14 @@ async fn upsert_shared_themes(
              description = COALESCE(proposed.description, stored.description)
          FROM proposed JOIN improved ON improved.key = proposed.key
          WHERE stored.key = proposed.key",
-        &term_columns.keys,
-        &term_columns.names,
+        &term_columns.keys as &[&str],
+        &term_columns.names as &[&str],
         &term_columns.provider_ranks,
         &descriptions as &[Option<&str>],
     )
     .execute(&mut **tx)
     .await?;
     Ok(())
-}
-
-/// Finds the first description listed for each theme key, in key order.
-///
-/// The keys and their order match [`build_defined_term_columns`], so the values line up with
-/// its columns.
-fn find_theme_descriptions(themes: &[AnimeThemeInput]) -> BTreeMap<&str, Option<&str>> {
-    let mut description_by_key: BTreeMap<&str, Option<&str>> = BTreeMap::new();
-    for theme in themes {
-        let description = description_by_key
-            .entry(theme.term.key.as_str())
-            .or_default();
-        *description = description.or(theme.description.as_deref());
-    }
-    description_by_key
 }
 
 /// Syncs a work's theme links in place.
@@ -447,7 +460,7 @@ fn find_theme_descriptions(themes: &[AnimeThemeInput]) -> BTreeMap<&str, Option<
 async fn sync_anime_themes(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-    themes: &[String],
+    themes: &[&str],
 ) -> Result<(), Error> {
     sqlx::query!(
         "WITH removed AS (
@@ -457,7 +470,7 @@ async fn sync_anime_themes(
          SELECT $1, key FROM UNNEST($2::text[]) AS entry(key)
          ON CONFLICT DO NOTHING",
         anime_id,
-        themes,
+        themes as &[&str],
     )
     .execute(&mut **tx)
     .await?;
@@ -540,7 +553,7 @@ mod tests {
             demographics: vec![build_test_defined_term("seinen", "Seinen", 1)],
             content_warnings: vec![build_test_defined_term("violence", "Violence", 2)],
             themes: vec![AnimeThemeInput {
-                term: build_test_defined_term("spacewestern", "Space Western", 1),
+                defined_term: build_test_defined_term("spacewestern", "Space Western", 1),
                 description: Some("Jazz and bounty hunting.".to_owned()),
             }],
             images: vec![
@@ -589,11 +602,11 @@ mod tests {
         }
 
         let mut blank_theme = valid.clone();
-        blank_theme.themes[0].term.name = " ".to_owned();
+        blank_theme.themes[0].defined_term.name = " ".to_owned();
         assert!(matches!(validate_anime_details(&blank_theme), Err(e) if e.is_invalid_argument()));
 
         let mut keyless_theme = valid.clone();
-        keyless_theme.themes[0].term.key = " ".to_owned();
+        keyless_theme.themes[0].defined_term.key = " ".to_owned();
         assert!(
             matches!(validate_anime_details(&keyless_theme), Err(e) if e.is_invalid_argument())
         );
@@ -657,7 +670,7 @@ mod tests {
             demographics: vec![build_test_defined_term("seinen", "Seinen", 1)],
             content_warnings: vec![build_test_defined_term("violence", "Violence", 2)],
             themes: vec![AnimeThemeInput {
-                term: build_test_defined_term("bountyhunter", "Bounty Hunters", 1),
+                defined_term: build_test_defined_term("bountyhunter", "Bounty Hunters", 1),
                 description: Some("2071 solar system.".to_owned()),
             }],
             images: vec![
