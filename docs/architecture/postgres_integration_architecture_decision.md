@@ -399,7 +399,7 @@ Many long functions are mostly SQL text or field lists. Split where responsibili
 | L13 | Three rules for `merge_version`: above 0, at least 0, and unchecked | `svc/service.rs:1100-1105`; `db/episode.rs:633`, `db/character.rs:542`; anime save | ECHO-210 |
 | L14 | The outbox relay polls every second, so an event waits up to a second | `svc/outbox_relay.rs` | ECHO-215 |
 | L15 | `service.rs` and the mapping modules import each other | `svc/service.rs`, `svc/*_mapping.rs` | ECHO-211 |
-| L16 | Health is registered under the health service's own name, and is not set to "not serving" on shutdown. The Docker probe checks only the empty name, so it works today | `svc/main.rs:92-95`, `docker/docker-compose.dev.yml:363` | ECHO-201 |
+| ~~L16~~ | ~~Health is registered under the health service's own name, and is not set to "not serving" on shutdown. The Docker probe checks only the empty name, so it works today~~ | ~~`svc/main.rs:92-95`, `docker/docker-compose.dev.yml:363`~~ | ~~ECHO-201~~ |
 | L17 | Page bodies are decompressed for the reply and then gzip-compressed again by tonic | `db/anime.rs:346`, `svc/main.rs:103-104` | ECHO-212 |
 
 ### Still open
@@ -442,7 +442,7 @@ Each row was checked against documentation or source for the pinned version.
 | Where | Today | Built-in | Reference |
 | --- | --- | --- | --- |
 | ~~`svc/main.rs:113`~~ | ~~No request limit~~ | ~~`Server::timeout`. In 0.14.9 an expired request returns `CANCELLED`, which `update_service` treats as retryable. Set it below the caller's 30 s~~ | ~~[`Server`](https://docs.rs/tonic/0.14.9/tonic/transport/server/struct.Server.html)~~ |
-| `svc/main.rs:92-95` | Health registered for the health service | `set_serving::<PostgresServiceServer<PostgresGrpcService>>()`, and `set_not_serving` on shutdown | [`HealthReporter`](https://docs.rs/tonic-health/0.14.9/tonic_health/server/struct.HealthReporter.html), [gRPC health checking](https://grpc.io/docs/guides/health-checking/) |
+| ~~`svc/main.rs:92-95`~~ | ~~Health registered for the health service~~ | ~~`set_serving::<PostgresServiceServer<PostgresGrpcService>>()`, and `set_service_status` with `NotServing` on shutdown, then `clear_service_status`, since an open health watch keeps the server from stopping~~ | ~~[`HealthReporter`](https://docs.rs/tonic-health/0.14.9/tonic_health/server/struct.HealthReporter.html), [gRPC health checking](https://grpc.io/docs/guides/health-checking/)~~ |
 | `svc/service.rs:80-93` | Error details only as text | `tonic_types::StatusExt` for typed details. **Optional:** needs a new direct dependency, and no caller reads details today | [`StatusExt`](https://docs.rs/tonic-types/0.14.9/tonic_types/trait.StatusExt.html) |
 | `crates/echora_protos/build.rs:4-8` | Five `rerun-if-changed` lines | One line for the `../../protos` directory, which Cargo scans. It would also rerun for unrelated protos | [Build scripts](https://doc.rust-lang.org/cargo/reference/build-scripts.html) |
 | `crates/echora_protos/build.rs:13` | `bytes` fields become `Vec<u8>` | `prost_build::Config::bytes` for `PageResponse.body` | [`Config`](https://docs.rs/prost-build/0.14.6/prost_build/struct.Config.html) |
@@ -557,7 +557,7 @@ These pin behaviour that a planned fix changes. A failure here is expected; a fa
 | Error mapping (M3, M4) | Medium | Well covered here; the effect on Temporal retries is in another crate. The deadlock tests accept only success or a version conflict, so do not hide `40P01` behind a retry |
 | Character fields as rows (ECHO-217) | Medium | Corrections to `attributes.<name>` work today because each name has one value. As a list they would be ignored (C1), so corrections must change in the same issue |
 | Moving rules to `echora_domain` (M7) | Medium | Broad coverage, but the scheduling rules live in SQL and are tested only through the database |
-| Server settings (L16, L17) | Medium | No test covers health, compression or message limits in `main.rs` |
+| Server settings (L17) | Medium | No test covers compression or message limits in `main.rs` |
 | Hiding test helpers (M10) | Low | `create_anime`, `relink_pages` and `delete_anime` have their own link and deadlock tests |
 
 ### Missing tests
@@ -570,7 +570,7 @@ The struck-through ones are built. The others come with the change they protect.
 4. The database refuses a second open review for one page, without relying on the advisory lock. Today's test repeats the answer one at a time. (ECHO-200)
 5. ~~A fixed hash for a filled-in anime, episode and character. (ECHO-195)~~
 6. An oversized gzip body is refused. (ECHO-204)
-7. Health status by service name, and on shutdown. (ECHO-201)
+7. ~~Health status by service name, and on shutdown. (ECHO-201)~~
 8. ~~A failed save leaves no outbox row. Existing rollback tests check entity rows only. (ECHO-195)~~
 9. Two concurrent saves sharing several companies and source materials, listed in opposite orders, both succeed and create each shared row once. (ECHO-134)
 10. ~~One save that notifies several dependents writes its events in a fixed order. (ECHO-195)~~
