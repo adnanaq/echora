@@ -1106,7 +1106,7 @@ pub(crate) async fn notify_characters_naming_anime_pages(
         return Ok(0);
     }
 
-    let updated_characters = sqlx::query!(
+    let mut updated_characters = sqlx::query!(
         r#"
         UPDATE character
         SET version = version + 1
@@ -1117,6 +1117,7 @@ pub(crate) async fn notify_characters_naming_anime_pages(
     )
     .fetch_all(&mut **tx)
     .await?;
+    updated_characters.sort_unstable_by_key(|updated_character| updated_character.id);
 
     recompute_characters_graph_edges(tx, &character_ids).await?;
 
