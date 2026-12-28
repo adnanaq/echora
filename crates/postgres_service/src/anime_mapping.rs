@@ -1085,4 +1085,250 @@ mod tests {
             assert_eq!(err.code(), tonic::Code::InvalidArgument);
         }
     }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one record fills every hashed field of a work, its relations and its episodes"
+    )]
+    fn compute_save_record_hash_filled_work_keeps_fixed_hash() {
+        use std::collections::BTreeMap;
+
+        use crate::service::shared_proto::v1::{
+            AiredDates, AnimeHiatus, AnimeRelationType, Broadcast, CompanyEntry, CompanyRole,
+            ContextualRank, EpisodeListEntry, EpisodeRange, ExternalLink, PageKey as ProtoPageKey,
+            PageSource as ProtoPageSource, ProductionStaff, RelatedAnime, RelatedAnimeList,
+            RelatedSourceMaterial, RelatedSourceMaterialList, ScoreCalculations, StaffMember,
+            StaffMemberList, Statistics, StreamingEntry, ThemeSong, TrailerEntry,
+        };
+
+        let premiere = prost_types::Timestamp {
+            seconds: 1_081_267_200,
+            nanos: 0,
+        };
+        let finale = prost_types::Timestamp {
+            seconds: 1_127_836_800,
+            nanos: 0,
+        };
+        let anime = Anime {
+            country_of_origin: Some("JP".to_owned()),
+            duration_seconds: Some(1440),
+            episode_count: 74,
+            id: "01950000-0000-7000-8000-000000000001".to_owned(),
+            entity_type: EntityType::Anime as i32,
+            month: Some(4),
+            is_nsfw: Some(true),
+            rating: Some(AnimeRating::Rplus as i32),
+            season: Some(AnimeSeason::Spring as i32),
+            source_material: Some(SourceMaterialType::Manga as i32),
+            status: AnimeStatus::Finished as i32,
+            synopsis: Some("A surgeon hunts a killer he once saved.".to_owned()),
+            title: "Monster".to_owned(),
+            title_english: Some("Naoki Urasawa's Monster".to_owned()),
+            title_japanese: Some("モンスター".to_owned()),
+            r#type: AnimeType::Tv as i32,
+            year: Some(2004),
+            content_warnings: vec![build_test_defined_term("violence", "Violence", 1)],
+            demographics: vec![build_test_defined_term("seinen", "Seinen", 1)],
+            ending_themes: vec![ThemeSong {
+                title: "For the Love of Life".to_owned(),
+                artist: Some("David Sylvian".to_owned()),
+                episodes: vec![EpisodeRange {
+                    range_start: 1,
+                    range_end: Some(32),
+                }],
+            }],
+            genres: vec![build_test_defined_term("drama", "Drama", 1)],
+            opening_themes: vec![ThemeSong {
+                title: "Grain".to_owned(),
+                artist: Some("Kuniaki Haishima".to_owned()),
+                episodes: vec![EpisodeRange {
+                    range_start: 1,
+                    range_end: Some(74),
+                }],
+            }],
+            related_anime: BTreeMap::from([(
+                "OTHER".to_owned(),
+                RelatedAnimeList {
+                    items: vec![RelatedAnime {
+                        title: "Pluto".to_owned(),
+                        r#type: AnimeType::Ona as i32,
+                        sources: vec!["https://myanimelist.net/anime/35737".to_owned()],
+                        status: Some(AnimeStatus::Finished as i32),
+                        year: Some(2023),
+                        score: Some(8.5),
+                        images: vec!["https://example.com/pluto.jpg".to_owned()],
+                        episode_count: Some(8),
+                    }],
+                },
+            )]),
+            related_source_material: BTreeMap::from([(
+                "ADAPTATION".to_owned(),
+                RelatedSourceMaterialList {
+                    items: vec![RelatedSourceMaterial {
+                        title: "Monster".to_owned(),
+                        r#type: SourceMaterialType::Manga as i32,
+                        sources: vec!["https://myanimelist.net/manga/1".to_owned()],
+                        status: Some(AnimeStatus::Finished as i32),
+                        score: Some(9.25),
+                        images: vec!["https://example.com/manga.jpg".to_owned()],
+                        chapters: Some(162),
+                        volumes: Some(18),
+                    }],
+                },
+            )]),
+            sources: vec!["https://myanimelist.net/anime/19/Monster".to_owned()],
+            streaming_sources: vec![StreamingEntry {
+                platform: "netflix".to_owned(),
+                source: "https://www.netflix.com/title/1".to_owned(),
+                region: Some("US".to_owned()),
+                is_free: Some(true),
+                is_premium_required: Some(true),
+                has_dub: Some(true),
+                subtitle_languages: vec!["en".to_owned()],
+            }],
+            synonyms: vec!["MONSTER".to_owned()],
+            tags: vec![build_test_defined_term("medicine", "Medicine", 1)],
+            themes: vec![ThemeEntry {
+                name: "Psychological".to_owned(),
+                description: Some("Plays on the mind".to_owned()),
+            }],
+            trailers: vec![TrailerEntry {
+                source: Some("https://www.youtube.com/watch?v=1".to_owned()),
+                title: Some("Trailer".to_owned()),
+                thumbnail_source: Some("https://example.com/trailer.jpg".to_owned()),
+            }],
+            aired_dates: Some(AiredDates {
+                aired_from: Some(premiere),
+                aired_to: Some(finale),
+            }),
+            broadcast: Some(Broadcast {
+                day: Some(2),
+                timezone: Some("Asia/Tokyo".to_owned()),
+                jp_time: Some("00:26".to_owned()),
+                sub_time: Some("01:00".to_owned()),
+                dub_time: Some("02:00".to_owned()),
+                sub_delay_days: Some(1),
+                dub_delay_days: Some(14),
+                premiere_jp: Some(premiere),
+                premiere_sub: Some(premiere),
+                premiere_dub: Some(premiere),
+                next_episode_at: Some(finale),
+                next_episode_number: Some(74),
+            }),
+            external_sources: vec![ExternalLink {
+                platform: "official_site".to_owned(),
+                source: "https://www.ntv.co.jp/monster/".to_owned(),
+                label: Some("Official Site".to_owned()),
+                language: Some("ja".to_owned()),
+            }],
+            images: Some(AnimeImages {
+                covers: vec!["https://example.com/cover.jpg".to_owned()],
+                posters: vec!["https://example.com/poster.jpg".to_owned()],
+                banners: vec!["https://example.com/banner.jpg".to_owned()],
+            }),
+            score: Some(ScoreCalculations {
+                weighted: Some(8.75),
+                mean: Some(8.5),
+                median: Some(8.25),
+            }),
+            production_staff: Some(ProductionStaff {
+                roles: BTreeMap::from([(
+                    "director".to_owned(),
+                    StaffMemberList {
+                        items: vec![StaffMember {
+                            staff_ids: BTreeMap::from([("mal".to_owned(), 5112)]),
+                            name: "Masayuki Kojima".to_owned(),
+                            native_name: Some("小島 正幸".to_owned()),
+                            role: "Director".to_owned(),
+                            image: Some("https://example.com/kojima.jpg".to_owned()),
+                            biography: Some("Director from Yamanashi".to_owned()),
+                            birth_date: Some("1961-03-06".to_owned()),
+                            hometown: Some("Yamanashi".to_owned()),
+                            primary_occupations: vec!["Director".to_owned()],
+                            years_active: vec![1986],
+                            gender: Some("Male".to_owned()),
+                            blood_type: Some("A".to_owned()),
+                            community_favorites: Some(100),
+                        }],
+                    },
+                )]),
+            }),
+            statistics: BTreeMap::from([(
+                "mal".to_owned(),
+                Statistics {
+                    score: Some(8.75),
+                    scored_by: Some(300_000),
+                    rank: Some(25),
+                    popularity: Some(130),
+                    members: Some(1_000_000),
+                    favorites: Some(50_000),
+                    contextual_ranks: vec![ContextualRank {
+                        rank: 3,
+                        context: "highest rated".to_owned(),
+                        format: Some("TV".to_owned()),
+                        year: Some(2004),
+                        season: Some("SPRING".to_owned()),
+                        is_all_time: Some(true),
+                    }],
+                },
+            )]),
+            hiatus: Some(AnimeHiatus {
+                reason: Some("Broadcast break".to_owned()),
+                hiatus_from: Some("2004-08-01".to_owned()),
+                hiatus_until: Some("2004-09-01".to_owned()),
+            }),
+            titles: BTreeMap::from([("de".to_owned(), "Monster".to_owned())]),
+            companies: vec![CompanyEntry {
+                name: "Madhouse".to_owned(),
+                description: Some("Studio from Tokyo".to_owned()),
+                sources: vec!["https://myanimelist.net/anime/producer/11".to_owned()],
+                roles: vec![CompanyRole::Studio as i32],
+            }],
+            partial_sources: vec!["https://anidb.net/anime/1".to_owned()],
+            plot: Some("Tenma follows Johan across Germany.".to_owned()),
+            setting: Some("Germany after reunification".to_owned()),
+            spoilers: Some("Johan has a twin sister.".to_owned()),
+            atmosphere: vec!["tense".to_owned()],
+            mood: vec!["dark".to_owned()],
+        };
+        let relation_claims = [RelationClaim {
+            provider: "mal".to_owned(),
+            relation_type: AnimeRelationType::Other as i32,
+            target_page: Some(ProtoPageKey {
+                provider: "mal".to_owned(),
+                entity_type: EntityType::Anime as i32,
+                address: "35737".to_owned(),
+            }),
+            source: "https://myanimelist.net/anime/35737/Pluto".to_owned(),
+            title: "Pluto".to_owned(),
+        }];
+        let episodes = [EpisodeReference {
+            episode_id: "01950000-0000-7000-8000-000000000002".to_owned(),
+            episode_number: 1,
+            title: "Herr Dr. Tenma".to_owned(),
+            page_sources: vec![ProtoPageSource {
+                page_key: Some(ProtoPageKey {
+                    provider: "mal".to_owned(),
+                    entity_type: EntityType::Episode as i32,
+                    address: "19:1".to_owned(),
+                }),
+                source: "https://myanimelist.net/anime/19/Monster/episode/1".to_owned(),
+                title: "Herr Dr. Tenma".to_owned(),
+            }],
+            list_entries: vec![EpisodeListEntry {
+                provider: "mal".to_owned(),
+                title: Some("Herr Dr. Tenma".to_owned()),
+                aired_at: Some(premiere),
+                duration_seconds: Some(1440),
+                is_filler: Some(true),
+                is_recap: Some(true),
+            }],
+        }];
+
+        assert_eq!(
+            compute_save_record_hash(&anime, &relation_claims, &episodes),
+            "5:0e030abf4a79384c502fb5aad71dc17f57a2a4cf3648f7deea32b4b66953ce6c"
+        );
+    }
 }

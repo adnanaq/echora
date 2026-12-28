@@ -4243,3 +4243,107 @@ async fn relink_pages_rename_concurrent_with_saves_naming_old_page_never_deadloc
         );
     }
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn delete_anime_several_dependents_of_each_kind_writes_events_in_id_order(pool: PgPool) {
+    let removed_work_id = insert_unmerged_anime(&pool).await;
+    let removed_page = build_page_key(Provider::Mal, EntityType::Anime, "1201");
+    link_anime_source_page(&pool, removed_work_id, &removed_page)
+        .await
+        .expect("link the removed work's page");
+
+    // An UPDATE returns rows in stored order, which inserts and saves both set, so every
+    // dependent is inserted and saved last ID first.
+    let episodes: Vec<EpisodeReference> = (1..=3)
+        .rev()
+        .map(|episode_number| build_listed_episode(episode_number, &[]))
+        .collect();
+    save_work_episodes(&pool, removed_work_id, "removed-v1", episodes.clone()).await;
+
+    let relating_work_ids: Vec<Uuid> = (0..3).map(|_| Uuid::now_v7()).collect();
+    let character_ids: Vec<Uuid> = (0..3).map(|_| Uuid::now_v7()).collect();
+    for relating_work_id in relating_work_ids.iter().rev() {
+        sqlx::query("INSERT INTO anime (id) VALUES ($1)")
+            .bind(relating_work_id)
+            .execute(&pool)
+            .await
+            .expect("insert relating work");
+    }
+    for character_id in character_ids.iter().rev() {
+        sqlx::query("INSERT INTO character (id, name) VALUES ($1, 'Sanji')")
+            .bind(character_id)
+            .execute(&pool)
+            .await
+            .expect("insert character");
+    }
+
+    for episode in episodes.iter().rev() {
+        save_episode(
+            &pool,
+            &build_episode_save(episode.episode_id, episode.episode_number, &episode.title),
+        )
+        .await
+        .expect("save episode");
+    }
+    for relating_work_id in relating_work_ids.iter().rev() {
+        let mut relating_save = build_anime_save(*relating_work_id, 1, "relating-v1", Vec::new());
+        relating_save.relations_and_graph.relations =
+            vec![build_anime_relation("PREQUEL", Provider::Mal, "1201")];
+        save_anime(&pool, &relating_save)
+            .await
+            .expect("save relating work");
+    }
+    for character_id in character_ids.iter().rev() {
+        save_character(
+            &pool,
+            &build_character_save(
+                *character_id,
+                1,
+                "sanji-v1",
+                vec![build_character_appearance(Provider::Mal, "1201", "MAIN")],
+            ),
+        )
+        .await
+        .expect("save character");
+    }
+
+    // Without statistics PostgreSQL reads these small tables through an index, in ID order.
+    sqlx::query("ANALYZE anime, episode, character")
+        .execute(&pool)
+        .await
+        .expect("gather table statistics");
+
+    let (removed_work_version, _) = read_anime_version_and_merge_flag(&pool, removed_work_id).await;
+    let traceparent = "00-cccccccccccccccccccccccccccccccc-dddddddddddddddd-01";
+    delete_anime(
+        &pool,
+        &DeleteAnimeInput {
+            anime_id: removed_work_id,
+            expected_version: removed_work_version,
+            merged_into_anime_id: None,
+        },
+        Some(traceparent),
+    )
+    .await
+    .expect("delete the work");
+
+    let episode_ids = episodes
+        .iter()
+        .map(|episode| episode.episode_id)
+        .collect::<Vec<Uuid>>();
+    for (subject, expected_ids) in [
+        ("episode.deleted", episode_ids),
+        ("anime.updated", relating_work_ids),
+        ("character.updated", character_ids),
+    ] {
+        let notified_ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT entity_id FROM outbox WHERE subject = $1 AND traceparent = $2 ORDER BY id",
+        )
+        .bind(subject)
+        .bind(traceparent)
+        .fetch_all(&pool)
+        .await
+        .expect("read notified entities");
+        assert_eq!(notified_ids, expected_ids, "{subject}");
+    }
+}

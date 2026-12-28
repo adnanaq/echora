@@ -20,7 +20,7 @@ PostgreSQL schema of the catalogue, owned by the [[postgres_integration_architec
 > [!info] Design Approach
 > - **Provider pages are stored as fetched.** Each page keeps the raw responses its provider sent, so any entity can be merged again at any time without fetching anything.
 > - **Entities are built from pages.** A work, an episode and a character each link to their own provider pages, and each holds its merged record.
-> - **Every field is a column or a table.** No JSONB. Each list, map and nested object of the canonical models in `libs/common/src/common/models/anime.py` has its own table, and every table is normalized to fifth normal form.
+> - **Every field is a column or a table.** No JSONB. Each list, map and nested object of the canonical models in `libs/common/src/common/models/anime.py` has its own table, and every table is in third normal form or higher (ECHO-217), see [[#3. Normalization]].
 > - ~~**One vocabulary.** Every table and column is named after the model field it stores, by the rule in [[#Naming Rule]], so nothing has to be translated between the model and the database. (ECHO-133)~~
 
 Every stage of enrichment is stored, so nothing has to be fetched again to rebuild an entity:
@@ -119,7 +119,8 @@ erDiagram
     bigint id PK
     uuid anime_id FK
     text field_name
-    bytea value
+    text value
+    timestamptz ended_at
   }
   anime_field_ai_value {
     bigint id PK
@@ -138,7 +139,6 @@ erDiagram
     timestamptz attempted_at
     text anime_status_at_attempt
     int last_aired_episode_number_at_attempt
-    int attempt_count
   }
   approval_request {
     bigint id PK
@@ -177,7 +177,8 @@ erDiagram
     text title
   }
   theme {
-    text name PK
+    text key PK
+    text name
     text description
   }
   anime_title {
@@ -207,7 +208,7 @@ erDiagram
   }
   anime_theme {
     uuid anime_id PK
-    text theme PK
+    text theme_key PK
   }
   anime_image {
     uuid anime_id PK
@@ -352,6 +353,7 @@ erDiagram
     uuid anime_id FK
     date hiatus_from
     date hiatus_until
+    timestamptz ended_at
   }
 ```
 
@@ -406,7 +408,8 @@ erDiagram
     bigint id PK
     uuid episode_id FK
     text field_name
-    bytea value
+    text value
+    timestamptz ended_at
   }
 ```
 
@@ -423,8 +426,9 @@ erDiagram
   character ||--o{ character_nickname : "nicknamed"
   character ||--o{ character_trait : "has trait"
   character ||--o{ character_image : "has image"
-  character ||--o{ character_attribute : "described by"
-  character ||--o{ character_spoiler_attribute : "spoiled by"
+  character ||--o{ character_fact : "described by"
+  character_field ||--o{ character_fact : "names"
+  character ||--o{ character_section : "has section"
   character ||--o{ character_mangaography : "appears in"
   source_material_xref ||--o{ character_mangaography : "joined by identifier"
   character ||--o{ character_field_correction : "corrected by"
@@ -462,15 +466,23 @@ erDiagram
     uuid character_id PK
     text source PK
   }
-  character_attribute {
-    uuid character_id PK
-    text attribute_name PK
-    text attribute_value
+  character_field {
+    text key PK
+    text name
+    timestamptz reviewed_at
   }
-  character_spoiler_attribute {
+  character_fact {
     uuid character_id PK
-    text spoiler_name PK
-    text spoiler_value
+    text field_key PK
+    int position PK
+    text value
+    boolean is_spoiler
+  }
+  character_section {
+    uuid character_id PK
+    text heading_key PK
+    text body
+    boolean is_spoiler
   }
   character_mangaography {
     uuid character_id PK
@@ -487,7 +499,8 @@ erDiagram
     bigint id PK
     uuid character_id FK
     text field_name
-    bytea value
+    text value
+    timestamptz ended_at
   }
 ```
 
@@ -783,7 +796,9 @@ The workflow computes `refresh_after` and passes it with the call: `REFRESH_AFTE
 
 ### 3. Normalization
 
-Every table is in fifth normal form:
+**The goal is third normal form or higher, not fifth everywhere.** A table goes lower only for a stated gain, when the database keeps the copy correct or it can be rebuilt. There is still no JSONB. (ECHO-217)
+
+What each form means here:
 
 - **1NF.** No column holds a list or group. Titles, genres, streaming links and every other list become rows.
 - **2NF and 3NF.** Every column describes the whole key of its own table and nothing else. A related work's title is not copied onto the relation, a theme song's episodes are not copied onto the song, and nothing that belongs to another entity is stored twice.
@@ -798,18 +813,22 @@ Every table is in fifth normal form:
 | **No JSONB** | Every field of the canonical models has a column or a table, so every value is typed, constrained and queryable. |
 | **No denormalized copies of other entities** | A related work's title, type and year are read from its own row through the link. An unresolved link shows only the link until the target is stored. |
 | ~~**Lookup tables instead of CHECK constraints**~~ | ~~Enum-like columns use single-column lookup tables seeded from the enums in `anime.py`, so valid values are visible in SQL and new ones need no DDL change. (ECHO-93)~~ |
-| **One label per word** | Genres, tags, demographics, content warnings and character traits are rows in `genre`, `tag`, `demographic`, `content_warning` and `trait`, one per word: the key every spelling shares, the word's label and the rank of the spelling it came from. The Enrichment Service decides which spellings are one word (the key) and ranks each spelling (the most trusted provider first, a lowercase spelling after every capitalized one). A save adds a word the first time it appears and relabels it only with a lower-ranked spelling, so every entity shows one spelling and nothing recounts labels later. Entities link to the key (~~ECHO-191~~). A relabel does not yet reach the Qdrant points of the other works that use the word, so their payload label and embedding keep the old spelling until each work is next saved (ECHO-194). |
+| **One label per word** | Genres, tags, demographics, content warnings and character traits are rows in `genre`, `tag`, `demographic`, `content_warning` and `trait`, one per word: the key every spelling shares, the word's label and the rank of the spelling it came from. The Enrichment Service decides which spellings are one word (the key) and ranks each spelling (the most trusted provider first, a lowercase spelling after every capitalized one). A save adds a word the first time it appears and relabels it only with a lower-ranked spelling, so every entity shows one spelling and nothing recounts labels later. Entities link to the key (~~ECHO-191~~). A relabel does not yet reach the Qdrant points of the other works that use the word, so their payload label and embedding keep the old spelling until each work is next saved (ECHO-194). Themes get a key and a rank by the same rule (ECHO-225). |
+| **Provider words stay in separate tables** | `genre`, `tag`, `theme`, `demographic`, `content_warning` and `trait` are not joined into one table. Every word has a key, themes included (ECHO-225), so the tables can still be joined later without breaking edits or filters. |
+| **Works keep strict columns, characters get rows** | A character field that varies by series is a row, unless our code depends on it. Everything else gets a real column or table. See [[#Characters get rows, works stay strict]]. (ECHO-217) |
 | **`episode_count` is the provider's total** | It is the number of episodes providers report for the work, which can be ahead of the episodes stored. It is not a count of `episode` rows. |
 | **`score_weighted`, `score_mean`, `score_median` are columns** | `ScoreCalculations` has exactly three values, each depending only on the work, so the work's row holds them as three typed columns. A table of three name and value rows would lose the typed columns and their checks, and gains nothing, since the number of values never varies. |
 | **Language and country codes are column types** | The model standardizes each code before it is saved, so each column only checks the code's shape through the `language_code` or `country_code` domain, and no table holds the codes. A save pays no extra upsert or lock for them. Reads need no join, since the code is the value shown; a display name in any language comes from the code when read (~~ECHO-191~~). |
-| **Shared tables keyed by URL or name** | `external_source`, `trailer` and `theme` hold what depends on the URL or name alone, written in sorted key order like `genre`, so concurrent saves cannot deadlock. Rows no work uses any more are removed by the cleanup job. (ECHO-133) (ECHO-116) |
+| **Shared tables keyed by URL or name** | `external_source`, `trailer` and `theme` hold what depends on the URL or name alone, written in sorted key order like `genre`, so concurrent saves cannot deadlock. Rows no work uses any more are removed by the cleanup job. (ECHO-133) (ECHO-116) `theme` moves to a key, like `genre`. (ECHO-225) |
 | ~~**`graph_edge` is the one stored projection**~~ | ~~It exists for the recursive graph reads. Everything else that could be derived, such as a relation's target work, is found by a join when read. (ECHO-133)~~ |
-| ~~**Hiatus history**~~ | ~~Each change of the hiatus snapshot adds a row to `anime_hiatus`, so the frontend can show a work's pauses. The current hiatus is the latest row. (ECHO-101)~~ |
+| ~~**Hiatus history**~~ | ~~Each change of the hiatus snapshot adds a row to `anime_hiatus`, so the frontend can show a work's pauses. The current hiatus is the latest row. (ECHO-101)~~ The current hiatus is the one row whose `ended_at` is empty. A save ends it when the provider removes or changes it, and past ones can be read. (ECHO-224) |
 | ~~**Source material and companies deduplicate through cross-references**~~ | ~~A source URL already in `source_material_xref` or `company_xref` reuses its row. Names are never used to merge two rows, since similar names belong to different companies and works. (ECHO-102)~~ |
 | ~~**Corrections are stored per entity table**~~ | ~~`anime_field_correction` has a real foreign key to its work, instead of one table with an untyped entity reference (ECHO-98)~~ |
 | ~~**Corrections are stored per entity table**~~ | ~~`episode_field_correction` has a real foreign key to its episode (ECHO-103)~~ |
 | ~~**Corrections are stored per entity table**~~ | ~~`character_field_correction` has a real foreign key to its character (ECHO-104)~~ |
 | ~~**Typed values as protobuf bytes**~~ | ~~A correction or approval value can be any field, nested ones included. It is stored as the protobuf message of that field, with the message name beside it, and only the merge and the approval queue read it. (ECHO-98)~~ |
+| **Corrected values as plain text** | A corrected value is stored as text, such as `2009` or `FINISHED`, so SQL can read it and it does not depend on Protobuf field numbers. JSONB was compared too, and it would still need the same checks in code. Lists get rows in their own table. (ECHO-132) |
+| **A dead-page review stores its page as columns** | The database can then guarantee one open review per page, and `postgres_db` does not decode Protobuf for it. (ECHO-200) |
 
 ### Naming Rule
 
@@ -835,6 +854,112 @@ The canonical model in `anime.py` and `anime.proto` is the only vocabulary. Ever
 - Bookkeeping columns the database needs are not model fields: `version`, `merged_record_hash`, `merge_version`, `merge_requested_at`, `merged_at`, `refreshed_at`, `next_refresh_at`, `refresh_failures`, `refreshed_version`, `deleted_at`, `merged_into_*_id`, `created_at` and `updated_at`.
 - ~~`scripts/check_postgres_schema.py` reads the model in `anime.py`, which `anime.proto` mirrors, and the migrations, applies the rule, and fails on a stored model field with no matching table or column. Its short list of exceptions, each with its reason, holds the fields not stored yet, such as `voice_actors`, and the fields stored where the rule cannot derive, such as a company's roles. An exception naming a field that no longer exists fails the check too. The same script checks the lookup tables against their enums. (ECHO-133)~~
 - ~~Every index is named explicitly, and so is every constraint whose generated name would pass 63 bytes, since PostgreSQL silently truncates longer names. A test in `postgres_db` fails on any table, index or constraint name PostgreSQL would cut. (ECHO-133)~~
+
+### 5. Corrections and Member Edits
+
+> **Linear:** ECHO-132, ECHO-217, ECHO-219, ECHO-221, ECHO-222, ECHO-223
+
+Member edits are built later, and the database is made ready for them now. The edits to come are single values (ECHO-132), character fields (ECHO-217), an anime's words and synonyms (ECHO-219), a character's names and traits (ECHO-222), sections of text (ECHO-217, ECHO-221), and story arcs (ECHO-223).
+
+- **Every member edit is reviewed first.** The page changes only after approval. (ECHO-132)
+- **An approved correction stays**, whatever a provider sends later. A field nobody corrected keeps following the providers. (ECHO-132)
+- **Who made a change is stored as a kind and an ID.** The kinds are `user`, `operator` and `system`, so a workflow is never mistaken for a person. An operator is someone who decides a review before accounts exist. The ID of a user or an operator is opaque, never a name or an email, and the ID of `system` is the name of the service or workflow. (ECHO-132)
+
+#### Ready now, built later
+
+The test is simple. **Do it now if waiting means changing existing tables, stored data or keys. Let it wait if it only adds something new.**
+
+| Now | Before what | Why it cannot wait | Issue |
+| --- | --- | --- | --- |
+| AniList's tag rank and spoiler flags | The full seed load | Every AniList page would have to be fetched again | ECHO-216 |
+| The word key rule, for words such as `virus` | The full seed load | It changes keys that would already be stored | ECHO-225 |
+| A key for themes | The full seed load, and so before search (ECHO-114) and public filters | Edits, search and filters all find a word by its key | ECHO-225 |
+| Character fields and sections as rows | The character load (ECHO-135), and so before launch, since the anime page shows its cast | Every loaded character would have to be moved | ECHO-217 |
+| Correction and suggestion tables: text values, history, and who made the change | The first real correction | Corrections cannot be rebuilt from provider pages | ECHO-132, tables only |
+
+The hiatus fix (ECHO-224) also comes before launch, because episode tracking is wrong without it.
+
+**Later, since they only add something new:**
+
+- Sending, reviewing and undoing edits (ECHO-132, the rest).
+- Tables for edits to words and synonyms (ECHO-219) and to a character's names and traits (ECHO-222).
+- Sections and arcs for works (ECHO-221, ECHO-223).
+- The column that remembers which provider value a reviewer last saw.
+- Accounts, the public edit API, votes, and other names for words.
+
+**What a new field needs afterwards.** A new field with one value needs its own column and an entry in the list of correctable fields, but no new correction table. A new kind of list needs one new table for its edits. Neither changes stored data.
+
+The order of all this work is in [[Architecture Index#PostgreSQL Service, words and member edits|Architecture Index]].
+
+#### Known gaps
+
+Nothing writes corrections yet. C1 to C3 would lose edits once ECHO-132 ships, so they are settled first.
+
+| ID | Severity | What is wrong | Where | Issue |
+| --- | --- | --- | --- | --- |
+| C1 | Medium | A correction to a list, such as `tags`, is skipped with only a log warning | `_assign_leaf_field` in `anime_field_corrections.py` | ECHO-132, ECHO-208 |
+| C2 | Medium | The merge applies a correction to `episode_number`, and the save then refuses the episode | `_PROTECTED_FIELD_NAMES` in `anime_field_corrections.py`; `crates/postgres_db/src/episode.rs:531` | ECHO-132, ECHO-208 |
+| C3 | Medium | Only one correction per field can be stored, so a second one erases the first | `UNIQUE (anime_id, field_name)`, and the same for episodes and characters | ECHO-132 |
+| C4 | Low | Nothing records which value an editor saw, so a later change by the provider goes unnoticed | Correction tables | ECHO-132 |
+| C5 | Medium | Which work and field a suggested edit is about is only inside encoded bytes, so it cannot be queried | `approval_request` | ECHO-132 |
+| C6 | High | AniList's tag `rank` and spoiler flags are never requested. After the full seed load, adding them means fetching every AniList page again. [[frontend_plan]] needs `rank` to train the `Grounded` ⟷ `Fantastical` slider, and rules out using provider tags directly as slider values. How to use the spoiler flags is still open | `anilist_fetcher.py`, `_MEDIA_FIELDS` | ECHO-216 |
+| C7 | Low | A provider with a better rank replaces a word's label, even one a person chose | `crates/postgres_db/src/defined_term.rs` | Later, with renaming words |
+| C8 | Low | Correction values are stored as Protobuf bytes, which SQL cannot read and provider pages cannot rebuild. Single values sit in standard wrappers, so our own field numbers matter only for whole messages | `value` in the correction tables | ECHO-132, stored as text |
+| C9 | Medium | A hiatus the provider removes stays the current one. It is still shown, and episode tracking can give up on a new episode. Past hiatuses are stored but cannot be read. Of 19,540 cached AnimeSchedule works, 265 have a hiatus and 7 have no end date | `record_hiatus_if_changed` in `crates/postgres_db/src/anime_schedule_and_stats.rs` | ECHO-224 |
+| C10 | Low | Themes have no key, only a name, so two works whose providers spell a theme differently, such as `Bakumatsu - Meiji Period` and `Bakumatsu Meiji Period`, store it twice | `theme` table | ECHO-225 |
+| C11 | Low | The word key rule cuts words that only look plural. `virus` becomes `viru`, while `viruses` becomes `virus`. Nothing in the dev cache is split by this | `_find_singular_form` in `same_word.py` | ECHO-225 |
+
+#### How corrections work
+
+The tables change first, and the rules for sending, approving and undoing edits are built later. (ECHO-132)
+
+- **A value is plain text**, such as `2009` or `FINISHED`, and the code checks it against the field's type. An enum is stored by its name, never its number. An empty value means "this should be empty".
+- **A list gets rows in its own table**, such as the heights of a character. The same goes for a section or an arc, which has more than one part.
+- **Each correction records who approved it and who ended it**, each as a kind and an ID. The database refuses half of a pair.
+- **A suggested edit is stored in columns**: the work, the field, the value the member saw and the value they propose. Anime, episodes and characters each have their own table.
+- **Refuse what the merge cannot apply** (C1, C2). One list of correctable fields lives in `echora_domain`, and a check keeps it equal to what the Python merge accepts. (ECHO-208)
+- **End a correction instead of replacing it** (C3), with `ended_at` and `ended_by`. Every reader must then ask for current rows only, including two checks: `crates/postgres_db/src/episode_sync_writes.rs:97`, which decides whether an unlisted episode is deleted, and `crates/postgres_db/src/episode_sync.rs:229`, which decides whether it is merged again.
+- **The correction row is the mark that a person fixed the field.** Each corrected field of an anime, episode or character has one current row, holding the field's name and value. No row means the provider's value is used.
+- **Each correctable field has a kind, kept in code** (ECHO-208), since it is the same for every work. "Stays" is for fields such as title and source material. "Can go out of date" is for fields such as episode count, status and end date, until the work has finished. Character fields all count as "stays".
+- **Which value is right is a separate question, left for later.** Providers can differ because they count differently, not because one is wrong. For *Fate/stay night: Unlimited Blade Works*, AniDB and AniList give 13 episodes and five others give 12.
+- **A correction to a character field replaces the whole list for that field**, such as all heights.
+- **The merge cannot empty a field today**, so it has to learn this before such a correction can work.
+- **When a provider changes a corrected field that can go out of date**, such as the episode count of a work still airing, the correction stays and a reviewer is asked to look. The correction then remembers the provider's value the reviewer saw, so the same value is not flagged again. The merge must also return the provider's value of each corrected field, which it does not do today. The column can be added with the edit features.
+- **Undo takes effect right away.** It ends the correction, raises the version and requests a merge. For a field only AI writes, it puts the AI value back, or empties the field when there is none.
+- **Bad values are refused twice**, when an edit is sent and again when it is approved, with the same rules as a save. Otherwise one approved value, such as month 13, would block every later save of that anime.
+- **A reviewer is warned only when the edited field itself changed.** The suggestion stores the value the member saw. The version is not enough, since it also rises when only a score changes.
+- **Field names must match the list exactly**, and the list holds only the smallest parts, such as `aired_dates.aired_to`. Otherwise two corrections could cover one field.
+- **Approving an edit closes the other open ones for the same field.** The exception is a character field that holds a list. The others stay open, and the reviewer sees that the list has changed.
+- **One suggestion can change several fields**, such as a start and an end date, and is approved or rejected as a whole. The frontend checks that such values agree with each other. The backend checks only what would block a save.
+- **When two anime are merged, the losing one's edits go back to review** on the surviving one. Edits of its episodes go to the episode with the same number, and those without a match are closed.
+- **Hiatus fields cannot be edited until ECHO-224 is done**, since an undone hiatus would stay on the page.
+
+#### Editing lists
+
+| List | Where the edit is stored | Issue |
+| --- | --- | --- |
+| Tags, genres, themes and demographics of an anime | One row per word, in one new table for all four | ECHO-219 |
+| Synonyms of an anime | One row per synonym, in its own table | ECHO-219 |
+| Nicknames, name variations and traits of a character | One row per item | ECHO-222 |
+
+- **Removing a word only disconnects it from that anime.** The word and its links to other anime stay. It is hidden whether providers call it a tag, genre, theme or demographic, until the edit is undone.
+- **The table stores the word's key without a link to `tag`**, because the word may exist only as a genre or theme.
+- **A word added by a member becomes a tag.** A new word gets the best rank, so no provider replaces its spelling. A word that exists keeps its stored name, or one edit would change it on every anime.
+- **Adding a word the anime already has saves nothing.** The member is told where it is listed.
+- **Content warnings cannot be edited here**, so removing the tag "Gore" never hides a "Gore" warning. When a provider sends an added word as a content warning, only the warning is shown.
+- **Pages never read corrections.** Only a refresh does, on the connection it already uses.
+- **The Enrichment Service builds the key of a word a member types**, and the backend calls it for that. It is the one exception to the rule in [[backend_service]] that the backend never calls that service. (ECHO-219)
+
+#### What member edits still need
+
+- **User accounts**, planned for Milestone 5 in [[backend_service]].
+- **Calls to send, list and undo edits.** ECHO-132 adds them to the PostgreSQL Service. The public API still needs its own, which has no issue yet.
+
+#### Later
+
+Tag weight and spoiler columns, a table that joins all provider words, a type for each character field, concept pages, other names for words, votes, and members' own fields for works. Most are new tables or empty columns, and joined word tables can keep today's keys, so nothing blocks them. Members' fields for characters use `character_field`.
+
+**Still open: spoiler tags in search.** Whether tags that AniList marks as spoilers stay out of the search text. If so, the mark must be stored before search is filled (ECHO-114), and no issue covers that yet. ECHO-216 only fetches the flags.
 
 ---
 
@@ -925,6 +1050,10 @@ INSERT INTO approval_kind VALUES ('review_case'), ('risky_change'), ('suggested_
 
 CREATE TABLE approval_status (value text PRIMARY KEY);
 INSERT INTO approval_status VALUES ('open'), ('approved'), ('rejected');
+
+-- Who made or decided a change. An operator decides a review before accounts exist. (ECHO-132)
+CREATE TABLE actor_kind (value text PRIMARY KEY);
+INSERT INTO actor_kind VALUES ('user'), ('operator'), ('system');
 
 CREATE TABLE graph_node_type (value text PRIMARY KEY);
 INSERT INTO graph_node_type VALUES
@@ -1172,19 +1301,23 @@ CREATE TABLE anime_content_warning (  -- (ECHO-100) (ECHO-191)
 -- Works by content warning
 CREATE INDEX anime_content_warning_content_warning_key_idx ON anime_content_warning(content_warning_key, anime_id);  -- (ECHO-191)
 
--- One row per theme, shared by every work that has it, like genre (ECHO-133)
+-- One row per theme, shared by every work that has it, like genre. Every spelling shares the key,
+-- and the name is replaced only by a spelling with a lower rank. A description is kept when a
+-- later save has none. (ECHO-225)
 CREATE TABLE theme (
-  name         text PRIMARY KEY,               -- ThemeEntry.name
-  description  text                            -- ThemeEntry.description; describes the theme, not the work
+  key            text PRIMARY KEY CHECK (key <> ''),
+  name           text NOT NULL CHECK (name <> ''),              -- ThemeEntry.name
+  provider_rank  smallint NOT NULL CHECK (provider_rank > 0),
+  description    text                          -- ThemeEntry.description; describes the theme, not the work
 );
 
-CREATE TABLE anime_theme (  -- (ECHO-100) (ECHO-133)
-  anime_id  uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
-  theme     text NOT NULL REFERENCES theme(name),
-  CONSTRAINT anime_theme_pkey PRIMARY KEY (anime_id, theme)
+CREATE TABLE anime_theme (  -- (ECHO-100) (ECHO-133) (ECHO-225)
+  anime_id   uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+  theme_key  text NOT NULL REFERENCES theme(key),
+  CONSTRAINT anime_theme_pkey PRIMARY KEY (anime_id, theme_key)
 );
 
-CREATE INDEX anime_theme_theme_idx ON anime_theme(theme, anime_id);  -- (ECHO-133)
+CREATE INDEX anime_theme_theme_key_idx ON anime_theme(theme_key, anime_id);  -- (ECHO-225)
 
 -- Which list of a work a song belongs to: Anime.opening_themes or Anime.ending_themes (~~ECHO-190~~)
 CREATE TABLE theme_song_kind (value text PRIMARY KEY);
@@ -1326,18 +1459,26 @@ CREATE INDEX anime_broadcast_next_episode_idx  -- ~~(ECHO-108)~~
   ON anime_broadcast(next_episode_at)
   WHERE next_episode_at IS NOT NULL;
 
--- Every hiatus snapshot a work has had; a row is added when the snapshot changes
+-- Every hiatus snapshot a work has had. When the provider changes or removes it, the save ends the
+-- current row and, for a change, adds the new one. A hiatus that comes back adds a new row. A failed
+-- fetch ends nothing, since the merge reads the stored page. (ECHO-224)
 CREATE TABLE anime_hiatus (  -- (ECHO-101)
   id            bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   anime_id      uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
   reason        text,
   hiatus_from   date,
   hiatus_until  date,                          -- NULL while the hiatus lasts
-  recorded_at   timestamptz NOT NULL DEFAULT now()
+  recorded_at   timestamptz NOT NULL DEFAULT now(),
+  ended_at      timestamptz                    -- empty while this is the current hiatus (ECHO-224)
 );
 
 CREATE INDEX anime_hiatus_latest_idx ON anime_hiatus(anime_id, recorded_at DESC);  -- (ECHO-101)
+
+-- One current hiatus per work
+CREATE UNIQUE INDEX anime_hiatus_current_key ON anime_hiatus(anime_id) WHERE ended_at IS NULL;  -- (ECHO-224)
 ```
+
+Past hiatuses are read newest first. Several rows with the same start date are one hiatus whose details changed, so only the latest of them is returned. (ECHO-224)
 
 ---
 
@@ -1544,22 +1685,42 @@ CREATE TABLE character_image (
   PRIMARY KEY (character_id, source)
 );
 
--- Character.attributes
-CREATE TABLE character_attribute (
-  character_id     uuid NOT NULL REFERENCES character(id) ON DELETE CASCADE,
-  attribute_name   text NOT NULL,              -- e.g. 'Age', 'Height'
-  attribute_value  text NOT NULL,
-  PRIMARY KEY (character_id, attribute_name)
+-- Every field name a character can have, such as 'Age' or 'Height'. A new name from a provider is
+-- saved but hidden until reviewed. (ECHO-217)
+CREATE TABLE character_field (
+  key            text PRIMARY KEY CHECK (key <> ''),
+  name           text NOT NULL CHECK (name <> ''),
+  provider_rank  smallint NOT NULL CHECK (provider_rank > 0),
+  reviewed_at    timestamptz                   -- empty while the name waits for review
 );
 
--- Structured spoiler facts for Character.spoiler_attributes, such as a bounty. The prose description
--- spoiler becomes provider text for the judge, and the AI-written text goes to character.spoilers.
--- See [[agent_service#Spoilers|Agent Service]]. (ECHO-159)
-CREATE TABLE character_spoiler_attribute (
-  character_id   uuid NOT NULL REFERENCES character(id) ON DELETE CASCADE,
-  spoiler_name   text NOT NULL,
-  spoiler_value  text NOT NULL,
-  PRIMARY KEY (character_id, spoiler_name)
+-- The ordered values of each field, structured spoiler facts such as a bounty included. The prose
+-- description spoiler becomes provider text for the judge, and the AI-written text goes to
+-- character.spoilers. See [[agent_service#Spoilers|Agent Service]]. (ECHO-159) (ECHO-217)
+CREATE TABLE character_fact (
+  character_id  uuid NOT NULL REFERENCES character(id) ON DELETE CASCADE,
+  field_key     text NOT NULL REFERENCES character_field(key),
+  position      int NOT NULL CHECK (position > 0),
+  value         text NOT NULL CHECK (value <> ''),
+  number_from   numeric,                       -- a single number has the same value in both
+  number_to     numeric,
+  note          text CHECK (note <> ''),       -- e.g. 'former', 'after the time skip'
+  is_spoiler    boolean NOT NULL DEFAULT false,
+  PRIMARY KEY (character_id, field_key, position),
+  CHECK ((number_from IS NULL) = (number_to IS NULL)),
+  CHECK (number_from <= number_to)
+);
+
+CREATE INDEX character_fact_field_number_idx ON character_fact(field_key, number_from);  -- (ECHO-217)
+
+-- Longer text under a heading, such as 'Personality' or 'In Fate/Zero'. (ECHO-217)
+CREATE TABLE character_section (
+  character_id  uuid NOT NULL REFERENCES character(id) ON DELETE CASCADE,
+  heading_key   text NOT NULL CHECK (heading_key <> ''),
+  heading       text NOT NULL CHECK (heading <> ''),
+  body          text NOT NULL CHECK (body <> ''),
+  is_spoiler    boolean NOT NULL DEFAULT false,
+  PRIMARY KEY (character_id, heading_key)
 );
 
 -- Character.mangaography: each manga or novel the character's pages list, held by its
@@ -1588,6 +1749,101 @@ CREATE INDEX character_mangaography_source_material_idx
 - A character no stored work's pages reach any more keeps its row until the cleanup job removes it. (ECHO-116)
 - ~~`StorePage` raises the version and sets `merge_requested_at` on the character that owns a changed character page, as it does for work and episode pages. (ECHO-104)~~
 - ~~`mangaography` is written to `character_mangaography`, each manga or novel held by the provider identifier its URL gives. The source material is found by joining that identifier to `source_material_xref`, so a character saved before its source material still reaches it once the source material is stored. An identifier given twice keeps its strongest role. (ECHO-104)~~
+
+#### Characters get rows, works stay strict
+
+> **Linear:** ECHO-217, ECHO-218
+
+A work's fields are mostly the same everywhere: studio, source, rating, dates. They keep real columns and tables. A character's fields are not, as a check of 613 character pages showed. In a sample of 109 AniList characters from 55 anime, **38 of 47 field names appeared in only one anime**, such as `zanpakutou`, `quirk` and `boxing style`.
+
+| Provider | Characters checked | What it sends |
+| --- | --- | --- |
+| AniList | 109 from 55 anime | Free-form fields inside the description |
+| MAL | 100 from 51 anime | Free-form fields, with some junk such as `source` |
+| Kitsu | 104 from 53 anime | Mostly plain text |
+| aniSearch | 100 at random | The same basic fields for almost everyone |
+| Anime-Planet | 100 from 50 anime | Five basic fields, and tags |
+| AniDB | 100 at random | Grouped words, and 553 links to other characters on 84 of the 100 pages |
+
+The rule for new information is that **a character field that varies by series is a row, unless our code depends on it. Everything else gets a real column or table.**
+
+`character_field`, `character_fact` and `character_section` replace today's `character_attribute` and `character_spoiler_attribute`, which hold one text value per name. (ECHO-217)
+
+- **Every field is a list.** Age, height, team and rank all change over a story. Naruto's height is `145–147 cm (I)`, `166 cm (II)` and more.
+- **In the models, a field holds a list of values.** One field "Age" has the values 17 and 19, not two facts with the same name.
+- **Values keep a position**, which is the order given by the provider or the editor. The note says "former" or "after the time skip". An edit replaces a field's whole list, so nothing is ever shifted.
+- **Spoilers are marked per value.** This replaces only the `spoiler_attributes` map. The `spoilers` text stays. When all values of a field are spoilers, the field's name is hidden too.
+- **No character type and no trait groups.** Nothing uses them, and editing does not need them.
+- **Groups need no table of their own.** A group is plain text in the affiliation field.
+- **New names from providers are saved but hidden until reviewed.** New names from members need approval first.
+- **AI values use the same fields.** The planned "Character attributes by AI" project (P-ECHO-19) can fill them. How AI and provider values combine is decided there.
+- **The planned GraphQL types change too.** [[backend_service]] has one text value per attribute.
+
+**Fields to start with.** (ECHO-218)
+
+| Group | Fields |
+| --- | --- |
+| Collected today | gender, age, height, blood type, eye colour, hair colour |
+| Names to merge | `birthday`, `birthdate`, `d.o.b` into **date of birth** (partly done); `affiliations`, `affliation`, `team`, `allegiance` into **affiliation**; `occupations` into **occupation**; `race`, `classification`, AniDB `entity` into **species**; `sizes`, `bwh`, `body-dimensions` into **measurements**; `origin` into **birthplace** |
+| Add from AniDB pages | weight, nationality, date of death, weapons, clothing, accessories, habits, disability |
+| Dropped | `source` lines and stray sentences, zodiac signs, loved and hated ranks |
+
+AniDB character pages are not fetched for now, because they share AniDB's daily limit with works (ECHO-188). The AniDB fields arrive only once those pages are fetched.
+
+**Still open: whether this starting list is right.** Two choices need a second opinion, merging `team` and `allegiance` into `affiliation`, and dropping zodiac signs and the loved and hated ranks. (ECHO-218)
+
+---
+
+### Sections and Story Arcs
+
+> **Linear:** ECHO-217, ECHO-221, ECHO-223
+
+`character_section` comes with the character fields (ECHO-217). The tables below come later.
+
+```sql
+-- Later. episode_section has the same columns, with episode_id in place of anime_id. (ECHO-221)
+CREATE TABLE anime_section (
+  anime_id     uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+  heading_key  text NOT NULL CHECK (heading_key <> ''),
+  heading      text NOT NULL CHECK (heading <> ''),
+  body         text NOT NULL CHECK (body <> ''),
+  is_spoiler   boolean NOT NULL DEFAULT false,
+  PRIMARY KEY (anime_id, heading_key)
+);
+
+-- Later. Needed to refuse arcs of one anime that overlap. (ECHO-223)
+CREATE EXTENSION btree_gist;
+
+CREATE TABLE anime_arc (
+  anime_id  uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+  name      text NOT NULL CHECK (name <> ''),
+  episodes  int4multirange NOT NULL CHECK (
+    NOT isempty(episodes) AND NOT lower_inf(episodes) AND lower(episodes) >= 0
+  ),
+  PRIMARY KEY (anime_id, name),
+  CONSTRAINT anime_arc_episodes_excl
+    EXCLUDE USING gist (anime_id WITH =, episodes WITH &&) DEFERRABLE
+);
+```
+
+#### Sections of text
+
+Characters, anime and episodes can each have sections: a heading, a text and a spoiler mark. All use one `Section` model, and a new heading needs no database change. (ECHO-217, ECHO-221)
+
+- **One table per entity.** Four designs were compared on a throwaway PostgreSQL 19 with 600,000 made-up sections. One shared table with a type and an ID accepted sections for characters that do not exist, and left 500 behind after 100 characters were deleted. JSONB did the same, and wrote 8.6 KB per edit instead of 1.9 KB. Read speed was close for all four.
+- **The merge never writes a work's sections or arcs.** No provider sends them, so an approved edit writes them directly, as it does for `synopsis`. They are part of the `Anime` and `Episode` models, so pages and search can read them. Undo brings back the previous approved version, or removes the section or arc when there is none.
+- **The heading identifies a section**, and sections are read in heading order. There is no position column. Each section is edited on its own, and a position would make one edit change other rows. `anime_theme_song` avoids a list index for the same reason.
+- **A heading that has its own field is refused**, such as "Plot" on an anime.
+
+#### Story arcs
+
+An anime lists its arcs, and an episode shows the one it belongs to. No provider we read today is known to send arcs, so members add them. (ECHO-223)
+
+- **One new table, `anime_arc`**, with the anime, the arc's name and its episodes, such as 11–20. The `anime` and `episode` tables do not change.
+- **An episode's arc is found by its number** when it is read, and is not stored. A new episode joins an open arc, such as "31 onwards", by itself.
+- **An episode has at most one arc.** The database refuses arcs that overlap, which needs the `btree_gist` extension. An arc can have several ranges when filler interrupts it.
+- **The database does not check that the episodes exist.** A range past the known episode count gives a warning, and a renumbering flags the anime's arcs for review.
+- **Later:** groups of arcs such as sagas.
 
 ---
 
@@ -1810,39 +2066,134 @@ CREATE TABLE character_source (
 CREATE TABLE approval_request (  -- (P-ECHO-15)
   id                bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   kind              text NOT NULL REFERENCES approval_kind(value),
-  proposal_message  text NOT NULL,             -- protobuf message name of the proposal
-  proposal          bytea NOT NULL,
+  proposal_message  text,                      -- protobuf message name of the proposal
+  proposal          bytea,                     -- empty for a kind that stores its request in columns (ECHO-200) (ECHO-132)
   status            text NOT NULL DEFAULT 'open' REFERENCES approval_status(value),
-  created_by        text NOT NULL,             -- a workflow name or a user ID
+  created_by_kind   text NOT NULL REFERENCES actor_kind(value),    -- (ECHO-132)
+  created_by_id     text NOT NULL CHECK (created_by_id <> ''),     -- a workflow name, or an opaque user or operator ID
   created_at        timestamptz NOT NULL DEFAULT now(),
-  decided_by        text,
+  decided_by_kind   text REFERENCES actor_kind(value),             -- (ECHO-132)
+  decided_by_id     text CHECK (decided_by_id <> ''),
   decided_at        timestamptz,
   decision_message  text,
   decision          bytea,                     -- the answer given, kept as history; empty when status says it all, as for dead_page
-  UNIQUE (id, kind)
+  UNIQUE (id, kind),
+  CONSTRAINT approval_request_id_kind_status_key UNIQUE (id, kind, status),  -- target of dead_page_review (ECHO-200)
+  CHECK ((decided_by_kind IS NULL) = (decided_by_id IS NULL)),
+  CONSTRAINT approval_request_proposal_check CHECK (
+    (kind IN ('dead_page', 'suggested_edit')) = (proposal IS NULL)
+    AND (proposal IS NULL) = (proposal_message IS NULL)
+  )
 );
 
 CREATE INDEX approval_request_open_idx ON approval_request(created_at) WHERE status = 'open';  -- (P-ECHO-15)
 
--- Approved corrections, applied after every merge. One table per entity, each with a real foreign key.
-CREATE TABLE anime_field_correction (  -- (ECHO-98)
-  id                bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-  anime_id          uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
-  field_name        text NOT NULL,             -- e.g. 'episode_count', 'broadcast.jp_time'
-  value_message     text NOT NULL,             -- protobuf message name of the value
-  value             bytea NOT NULL,            -- the value as that protobuf message
-  approval_request_id  bigint REFERENCES approval_request(id) ON DELETE SET NULL,
-  approved_by       text NOT NULL,
-  approved_at       timestamptz NOT NULL DEFAULT now(),
-  UNIQUE (anime_id, field_name)
+-- Which page a dead_page request is about. The status is a copy of the request's, which the foreign
+-- key keeps equal, so the unique index can allow one open review per page. The check under the page's
+-- advisory lock stays, and the index is the safety net behind it. (ECHO-200)
+CREATE TABLE dead_page_review (
+  approval_request_id  bigint PRIMARY KEY,
+  approval_kind        text NOT NULL DEFAULT 'dead_page' CHECK (approval_kind = 'dead_page'),
+  status               text NOT NULL,
+  provider             text NOT NULL,
+  entity_type          text NOT NULL,
+  address              text NOT NULL,
+  CONSTRAINT dead_page_review_approval_fkey
+    FOREIGN KEY (approval_request_id, approval_kind, status)
+    REFERENCES approval_request(id, kind, status) ON UPDATE CASCADE ON DELETE CASCADE,
+  CONSTRAINT dead_page_review_page_fkey
+    FOREIGN KEY (provider, entity_type, address)
+    REFERENCES provider_page(provider, entity_type, address) ON DELETE CASCADE
 );
+
+CREATE UNIQUE INDEX dead_page_review_open_page_key
+  ON dead_page_review(provider, entity_type, address) WHERE status = 'open';
+CREATE INDEX dead_page_review_page_idx
+  ON dead_page_review(provider, entity_type, address);
+
+-- Approved corrections, applied after every merge. One table per entity, each with a real foreign key.
+-- A new correction ends the current one instead of replacing it, so a field keeps its history and has
+-- one current row. (ECHO-98) (ECHO-132)
+CREATE TABLE anime_field_correction (
+  id                   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  anime_id             uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+  field_name           text NOT NULL CHECK (field_name <> ''),  -- e.g. 'episode_count', 'broadcast.jp_time'
+  value                text CHECK (value <> ''),                -- NULL means "this should be empty"
+  approval_request_id  bigint REFERENCES approval_request(id) ON DELETE SET NULL,
+  approved_by_kind     text NOT NULL REFERENCES actor_kind(value),
+  approved_by_id       text NOT NULL CHECK (approved_by_id <> ''),
+  approved_at          timestamptz NOT NULL DEFAULT now(),
+  ended_at             timestamptz,
+  ended_by_kind        text REFERENCES actor_kind(value),
+  ended_by_id          text CHECK (ended_by_id <> ''),
+  CHECK ((ended_at IS NULL) = (ended_by_kind IS NULL)),
+  CHECK ((ended_by_kind IS NULL) = (ended_by_id IS NULL))
+);
+
+CREATE UNIQUE INDEX anime_field_correction_current_key  -- (ECHO-132)
+  ON anime_field_correction(anime_id, field_name) WHERE ended_at IS NULL;
 
 CREATE INDEX anime_field_correction_approval_idx  -- (ECHO-98)
   ON anime_field_correction(approval_request_id)
   WHERE approval_request_id IS NOT NULL;
 
+-- What a member proposes, one row per field, so one suggestion can change several fields. (ECHO-132)
+CREATE TABLE anime_suggested_edit (
+  approval_request_id  bigint NOT NULL,
+  approval_kind        text NOT NULL DEFAULT 'suggested_edit' CHECK (approval_kind = 'suggested_edit'),
+  anime_id             uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+  field_name           text NOT NULL CHECK (field_name <> ''),
+  seen_value           text CHECK (seen_value <> ''),      -- NULL when the field had no value
+  proposed_value       text CHECK (proposed_value <> ''),  -- NULL means "this should be empty"
+  PRIMARY KEY (approval_request_id, field_name),
+  FOREIGN KEY (approval_request_id, approval_kind)
+    REFERENCES approval_request(id, kind) ON DELETE CASCADE
+);
+
+CREATE INDEX anime_suggested_edit_anime_idx ON anime_suggested_edit(anime_id, field_name);
+
 -- episode_field_correction (ECHO-103) and character_field_correction (ECHO-104) have the same columns and
--- approval index, with episode_id and character_id in place of anime_id.
+-- indexes, with episode_id and character_id in place of anime_id. So do episode_suggested_edit and
+-- character_suggested_edit. (ECHO-132)
+
+-- Later, with the edit features: a corrected character field's whole list of values. (ECHO-217)
+CREATE TABLE character_field_correction_value (
+  correction_id  bigint NOT NULL REFERENCES character_field_correction(id) ON DELETE CASCADE,
+  position       int NOT NULL CHECK (position > 0),
+  value          text NOT NULL CHECK (value <> ''),
+  number_from    numeric,
+  number_to      numeric,
+  note           text CHECK (note <> ''),
+  is_spoiler     boolean NOT NULL DEFAULT false,
+  PRIMARY KEY (correction_id, position),
+  CHECK ((number_from IS NULL) = (number_to IS NULL)),
+  CHECK (number_from <= number_to)
+);
+
+-- Later, with the edit features: one word a member added to or removed from an anime. The key has no
+-- link to tag, since the word may exist only as a genre or theme. Synonyms get their own table,
+-- matched by their text, and a character's names and traits follow the same shape. (ECHO-219) (ECHO-222)
+CREATE TABLE anime_word_correction (
+  id                   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  anime_id             uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+  word_key             text NOT NULL CHECK (word_key <> ''),
+  name                 text NOT NULL CHECK (name <> ''),  -- the word as the member saw or wrote it
+  is_present           boolean NOT NULL,                  -- true adds the word, false disconnects it
+  approval_request_id  bigint REFERENCES approval_request(id) ON DELETE SET NULL,
+  approved_by_kind     text NOT NULL REFERENCES actor_kind(value),
+  approved_by_id       text NOT NULL CHECK (approved_by_id <> ''),
+  approved_at          timestamptz NOT NULL DEFAULT now(),
+  ended_at             timestamptz,
+  ended_by_kind        text REFERENCES actor_kind(value),
+  ended_by_id          text CHECK (ended_by_id <> ''),
+  CHECK ((ended_at IS NULL) = (ended_by_kind IS NULL)),
+  CHECK ((ended_by_kind IS NULL) = (ended_by_id IS NULL))
+);
+
+CREATE UNIQUE INDEX anime_word_correction_current_key  -- (ECHO-219)
+  ON anime_word_correction(anime_id, word_key) WHERE ended_at IS NULL;
+CREATE INDEX anime_word_correction_approval_idx  -- (ECHO-219)
+  ON anime_word_correction(approval_request_id) WHERE approval_request_id IS NOT NULL;
 
 -- A correction to one link between works. Keyed on page keys, never on work IDs or titles, so it
 -- survives refreshes, and merges or splits of works.
@@ -1895,9 +2246,9 @@ CREATE INDEX confirmed_franchise_link_approval_idx  -- (P-ECHO-22)
   ON confirmed_franchise_link(approval_request_id) WHERE approval_request_id IS NOT NULL;
 
 -- A value the Agent Service wrote for one field, shaped like a correction. Written per
--- lifecycle milestone (with compare-and-swap replacements on episode milestones or opt-in
--- version upgrades). Before ECHO-162 writes its first value, edit the CREATE TABLE migrations
--- in place with the traceability and milestone columns below. (ECHO-160)
+-- lifecycle milestone (with compare-and-swap replacements on episode-driven anime rewrites).
+-- Before ECHO-162 writes its first value, edit the CREATE TABLE migrations in place with the
+-- 18 new columns across the three entities (15 shared + 3 anime-only). (ECHO-160)
 CREATE TABLE anime_field_ai_value (  -- (ECHO-160)
   id                                  bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   anime_id                            uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
@@ -1905,15 +2256,16 @@ CREATE TABLE anime_field_ai_value (  -- (ECHO-160)
   value_message                       text NOT NULL CHECK (value_message <> ''),       -- protobuf message name of the value
   value                               bytea NOT NULL,         -- the value as that protobuf message; a StringList for atmosphere and mood
   model_name                          text NOT NULL CHECK (model_name <> ''),          -- locked canonical writer model name (stored_model_name; includes quantization when self-hosted)
-  judge_model_name                    text NOT NULL CHECK (judge_model_name <> ''),    -- locked canonical judge model name (stored_model_name; includes quantization when self-hosted)
+  judge_model_name                    text CHECK (judge_model_name <> ''),             -- nullable canonical judge model name (NULL when approved without a judge run)
   prompt_version                      text NOT NULL CHECK (prompt_version <> ''),      -- per-field writer prompt hash (excluding dynamic feel-term enum list)
-  judge_prompt_version                text NOT NULL CHECK (judge_prompt_version <> ''), -- per-field judge prompt hash
-  anime_status_at_write               text NOT NULL REFERENCES anime_status(value),    -- work status when written (for episode-driven rewrites)
-  last_aired_episode_number_at_write  int NOT NULL CHECK (last_aired_episode_number_at_write >= 0),  -- no DEFAULT; episodes and characters pass 0 explicitly
+  judge_prompt_version                text CHECK (judge_prompt_version <> ''),         -- nullable per-field judge prompt hash (paired with judge_model_name)
+  anime_status_at_write               text NOT NULL REFERENCES anime_status(value),    -- anime-only: work status when written (for rewrites)
+  last_aired_episode_number_at_write  int NOT NULL CHECK (last_aired_episode_number_at_write >= 0),  -- anime-only (no DEFAULT): aired episode count when written (for Every 25 episodes rewrites)
   approval_request_id                 bigint,                 -- empty for a direct save
   approval_kind                       text NOT NULL DEFAULT 'ai_draft' CHECK (approval_kind = 'ai_draft'),  -- fixes the FK to ai_draft items only
   written_at                          timestamptz NOT NULL DEFAULT now(),
   UNIQUE (anime_id, field_name),
+  CHECK ((judge_model_name IS NULL) = (judge_prompt_version IS NULL)),
   FOREIGN KEY (approval_request_id, approval_kind)
     REFERENCES approval_request(id, kind) ON DELETE SET NULL (approval_request_id)
 );
@@ -1921,18 +2273,17 @@ CREATE TABLE anime_field_ai_value (  -- (ECHO-160)
 CREATE INDEX anime_field_ai_value_approval_idx  -- (ECHO-160)
   ON anime_field_ai_value(approval_request_id) WHERE approval_request_id IS NOT NULL;
 
--- Web pages an AI value was written from (read_at captured when read_page fetched the page)
+-- Web pages an AI value was written from
 CREATE TABLE anime_field_ai_value_source (  -- (ECHO-160)
   ai_value_id  bigint NOT NULL REFERENCES anime_field_ai_value(id) ON DELETE CASCADE,
   url          text NOT NULL CHECK (url <> ''),
-  read_at      timestamptz NOT NULL,
   PRIMARY KEY (ai_value_id, url)
 );
 
 -- Which work and field each ai_draft approval item is about. The item itself holds the drafts,
--- verdicts, sources (with read_at), all 6 run-time metadata values, optional expected_ai_value_id,
--- status and the reviewer's reason; this row only places it. Every draft is kept, so the rows of
--- one field are its review history. (ECHO-160)
+-- verdicts, cited source URLs, writer versions, optional judge versions, optional anime-only
+-- status/episode snapshot fields, optional expected_ai_value_id, status and the reviewer's reason;
+-- this row only places it. Every draft is kept, so the rows of one field are its review history. (ECHO-160)
 CREATE TABLE anime_field_ai_draft (  -- (ECHO-160)
   approval_request_id  bigint PRIMARY KEY,
   approval_kind        text NOT NULL DEFAULT 'ai_draft' CHECK (approval_kind = 'ai_draft'),  -- fixes the FK to ai_draft items only
@@ -1949,29 +2300,29 @@ CREATE INDEX anime_field_ai_draft_field_idx  -- (ECHO-160)
 
 -- The last attempt on a blank field or failed/rejected rewrite (coexists with anime_field_ai_value
 -- during a failed rewrite), kept even when nothing was written, so the retry rules know when it
--- was tried, how many times on which milestone and 4 versions, and whether status, episode
--- milestone, or versions changed since. Deleted in the transaction that gives or replaces the
--- field's value: an AI value saved directly or approved, or a correction.
+-- was tried and whether the phase, episode interval, or writer versions changed since (no judge
+-- columns and no attempt_count). Deleted in the transaction that gives or replaces the field's
+-- value: an AI value saved directly or approved, or a correction.
 CREATE TABLE anime_field_ai_value_attempt (  -- (ECHO-160)
   anime_id                             uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
   field_name                           text NOT NULL CHECK (field_name <> ''),
   attempted_at                         timestamptz NOT NULL,
   anime_status_at_attempt              text NOT NULL REFERENCES anime_status(value),
-  last_aired_episode_number_at_attempt int NOT NULL CHECK (last_aired_episode_number_at_attempt >= 0),  -- no DEFAULT; episodes and characters pass 0 explicitly
-  attempt_count                        int NOT NULL DEFAULT 1 CHECK (attempt_count >= 1),  -- computed and sent by Python
+  last_aired_episode_number_at_attempt int NOT NULL CHECK (last_aired_episode_number_at_attempt >= 0),  -- anime-only (no DEFAULT)
   model_name                           text NOT NULL CHECK (model_name <> ''),
-  judge_model_name                     text NOT NULL CHECK (judge_model_name <> ''),
   prompt_version                       text NOT NULL CHECK (prompt_version <> ''),
-  judge_prompt_version                 text NOT NULL CHECK (judge_prompt_version <> ''),
   PRIMARY KEY (anime_id, field_name)
 );
 
 -- episode_field_ai_value, episode_field_ai_value_source, episode_field_ai_draft and
--- episode_field_ai_value_attempt, and the four character_ tables, have the same columns and
--- indexes, with episode_id and character_id in place of anime_id (with explicit constraint names
--- on episode and character tables where PostgreSQL's generated name would reach 63 bytes). Their
--- attempt tables keep the status of the episode's or character's work, since the retry rules
--- follow the work. (ECHO-160)
+-- episode_field_ai_value_attempt, and the four character_ tables, share the 5 universal new
+-- columns (nullable paired judge_model_name/judge_prompt_version on *_field_ai_value, is_refused
+-- on *_field_ai_draft, and writer model_name/prompt_version on *_field_ai_value_attempt) and
+-- indexes with episode_id/character_id in place of anime_id (with explicit constraint names where
+-- PostgreSQL's generated name would reach 63 bytes), while omitting the 3 anime-only rewrite
+-- columns (anime_status_at_write, last_aired_episode_number_at_write, and
+-- last_aired_episode_number_at_attempt). Their attempt tables keep the status of the episode's or
+-- character's work, since the retry rules follow the work. (ECHO-160)
 
 -- Every NATS event, written in the transaction of the change it reports
 CREATE TABLE outbox (  -- (ECHO-98)
@@ -1991,15 +2342,17 @@ CREATE TABLE outbox (  -- (ECHO-98)
 CREATE INDEX outbox_unpublished_idx ON outbox(id) WHERE published_at IS NULL AND parked_at IS NULL;  -- ~~(ECHO-106)~~
 ```
 
+- The rules for sending, approving and undoing a correction are in [[#5. Corrections and Member Edits]]. (ECHO-132)
 - ~~A correction holds one field's approved value. The load methods return an entity's corrections with its pages. (ECHO-98)~~
 - ~~The merge applies them after merging, so a refresh never overwrites them. (ECHO-105)~~
 - ~~`anime.synopsis` is set only from an approved correction or the latest `anime_generated_text` row, never from a provider. (ECHO-105)~~ In the agent design, `anime_generated_text` is replaced by `anime_field_ai_value`, and every AI-only field follows the same order: a correction, then the AI value, then nothing. See [[agent_service#Who writes an AI-only field|Agent Service]].
 - Provider synopses, episode summaries and character descriptions stay in the stored page responses as input for the copy check and the judge, read by the Enrichment Service's read methods. See [[agent_service#Reading provider text|Agent Service]]. (ECHO-164)
-- **Each table holds one fact.** `anime_field_ai_value` holds a field's accepted value (with its 4 version columns, `anime_status_at_write`, and `last_aired_episode_number_at_write`), `anime_field_ai_draft` which field an `ai_draft` item is about, and `anime_field_ai_value_attempt` when a blank field or failed rewrite was last tried (with `attempt_count`, `anime_status_at_attempt`, `last_aired_episode_number_at_attempt`, and the 4 version columns). The outcome of an attempt is not stored, since a value row or a draft row already shows it. (ECHO-160)
-- **One `ai_draft` per field.** A run that writes two fields makes two items, so a reviewer can approve one and reject the other. Its proposal holds the drafts, the judge's verdicts, the sources (with `read_at`), all 6 run-time metadata values, and optional `expected_ai_value_id`, not the work or field, which `anime_field_ai_draft` holds. (ECHO-162)
+- **Each table holds one fact.** `anime_field_ai_value` holds a field's accepted value (with its writer version pair, nullable paired judge version pair, and anime-only `anime_status_at_write` and `last_aired_episode_number_at_write`), `anime_field_ai_draft` which field an `ai_draft` item is about (`is_refused`), and `anime_field_ai_value_attempt` when a blank field or failed rewrite was last tried (with `anime_status_at_attempt`, anime-only `last_aired_episode_number_at_attempt`, and writer `model_name`/`prompt_version` only). The outcome of an attempt is not stored, since a value row or a draft row already shows it. (ECHO-160)
+- **One `ai_draft` per field.** A run that writes two fields makes two items, so a reviewer can approve one and reject the other. Its proposal holds the drafts, the judge's verdicts, the cited source URLs, the snapshot metadata (writer versions, optional judge versions, optional anime-only status/episode fields), and optional `expected_ai_value_id`, not the work or field, which `anime_field_ai_draft` holds. (ECHO-162)
 - **The rejection reason** is the item's `decision_message`. The next run of the field reads the latest rejected item's reason through `anime_field_ai_draft`. (ECHO-162)
 - The protobuf messages of proposals and decisions per approval kind are defined with the multi-user review page. (P-ECHO-15)
-- A correction can be made without review: `approval_request_id` stays empty and `approved_by` names who made it. (P-ECHO-15)
+- A correction can be made without review: `approval_request_id` stays empty and `approved_by_kind` and `approved_by_id` say who made it. (P-ECHO-15) (ECHO-132)
+- The tables for corrections, suggested edits, dead-page reviews, character fields, sections and arcs ran on a throwaway PostgreSQL 19 on top of the current migrations and refused bad rows. No service code was written against them. The new `theme` table was not run. (ECHO-132, ECHO-200, ECHO-217, ECHO-219, ECHO-221, ECHO-223, ECHO-225)
 - `LoadAnime` returns the work's relation corrections with its other corrections. `MergeAnime` drops the ignored claims before it picks each link's type, then applies `set_type`, so a refresh never brings a corrected link back. (P-ECHO-22)
 - The daily cleanup job reports a relation correction whose pages no longer give that link, and sends one back to review when the provider's claim changed type since `seen_relation_type`. (P-ECHO-22)
 - `ExportCorrections` writes every correction, crossover mark and confirmed link to a file in the repository, and `ImportCorrections` loads that file into a rebuilt database. The decisions are then kept in git history as well as in backups. (P-ECHO-15)
@@ -2192,7 +2545,8 @@ LEFT JOIN episode_visible v ON v.id = e.id
 LEFT JOIN anime_broadcast b ON b.anime_id = a.id
 LEFT JOIN LATERAL (                                     -- the latest hiatus, through anime_hiatus_latest_idx
   SELECT hiatus_from, hiatus_until FROM anime_hiatus
-  WHERE anime_id = a.id ORDER BY recorded_at DESC, id DESC LIMIT 1
+  WHERE anime_id = a.id AND ended_at IS NULL            -- an ended hiatus is ignored (ECHO-224)
+  ORDER BY recorded_at DESC, id DESC LIMIT 1
 ) h ON true
 LEFT JOIN LATERAL (                                     -- latest live source fetch, proving fresh data arrived
   SELECT max(pp.fetched_at) AS latest_fetched_at
@@ -2241,9 +2595,7 @@ WHERE a.status = 'ONGOING' AND a.deleted_at IS NULL AND b.weekday = 7;
 
 -- The current hiatus of a work
 SELECT reason, hiatus_from, hiatus_until FROM anime_hiatus
-WHERE anime_id = $1
-ORDER BY recorded_at DESC
-LIMIT 1;
+WHERE anime_id = $1 AND ended_at IS NULL;  -- (ECHO-224)
 ```
 
 ### Common Relationship Queries
@@ -2739,7 +3091,7 @@ For works, shared genres, tags and themes come from the category tables by the s
 
 ### Open questions
 
-- **Character-to-character relations.** Rivals, siblings, mentor and student. Providers barely supply them (AniList has a few types, MAL none), so they would be extracted by AI from character descriptions, and they change over a story. Whether to store one canonical relation per pair or relations per arc is undecided, so `character_relation` is not in the DDL yet.
+- **Character-to-character relations.** Rivals, siblings, mentor and student. Providers barely supply them (AniList has a few types, MAL none), so they would be extracted by AI from character descriptions, and they change over a story. Whether to store one canonical relation per pair or relations per arc is undecided, so `character_relation` is not in the DDL yet. In a sample of 100 characters per provider, 84 on AniDB and 19 on aniSearch had relationships, and no list of them was found on the other four providers. AniDB has the most data, but its strict limits make it unreliable as the main source. This comes later, once these questions are settled. (ECHO-220)
 - **People.** `person`, `anime_staff`, `character_voice` and `source_material_creator`, with staff and voice actors from MAL, AniList and AniDB (P-ECHO-20). A producer can be a person (`anime_staff`) or a company (`anime_company`); both are kept.
 - **Episodes as nodes.** `episode_character` already links episodes to characters; episodes join the graph when an episode-level question needs them.
 - **Series inside a franchise.** Community detection finds sub-series such as Gundam's Universal Century and SEED lines. Whether they become a stored level below the franchise is decided with the franchise tables.
@@ -2765,7 +3117,7 @@ Every field of the canonical models in `libs/common/src/common/models/anime.py` 
 - `titles` → `anime_title`, keyed by a `language_code`. `synonyms` → `anime_synonym`.
 - `country_of_origin` → `anime.country_of_origin`, a `country_code`.
 - `genres`, `tags`, `demographics`, `content_warnings` → `anime_genre`, `anime_tag`, `anime_demographic`, `anime_content_warning`, each holding the key, with the word's label and rank in `genre`, `tag`, `demographic` and `content_warning`.
-- `themes` → `anime_theme`, with each theme's description in `theme`.
+- `themes` → `anime_theme`, holding the key, with each theme's label, rank and description in `theme`. (ECHO-225)
 - `opening_themes` and `ending_themes` → `anime_theme_song`, with `song_kind` `opening` or `ending`, and each song's ranges in `episodes`. (~~ECHO-190~~)
 - `trailers` → `anime_trailer`, with each video's title and thumbnail in `trailer`.
 - `external_sources` → `anime_external_source`, with each URL's platform and language in `external_source`.
@@ -2773,7 +3125,8 @@ Every field of the canonical models in `libs/common/src/common/models/anime.py` 
 - `images` → `anime_image` (types `cover`, `poster`, `banner`).
 - `statistics` → `anime_statistics`, one row per provider, and `anime_statistics_contextual_rank`, one row per ranking that provider gives. (~~ECHO-189~~)
 - `companies` → `company`, `company_xref`, `anime_company`, one row per role.
-- `broadcast` → `anime_broadcast`. `hiatus` → `anime_hiatus`, a row per change.
+- `broadcast` → `anime_broadcast`. `hiatus` → `anime_hiatus`, a row per change, the current one having no `ended_at` (ECHO-224).
+- `sections` → `anime_section`, later. (ECHO-221) Arcs → `anime_arc`, later. (ECHO-223)
 - `related_anime` → `anime_related_anime`, by the target's page; the target work is found by the join.
 - `related_source_material` → `source_material`, `source_material_xref`, `source_material_image`, `anime_related_source_material`.
 - `production_staff` → people tables, planned last.
@@ -2787,6 +3140,7 @@ Every field of the canonical models in `libs/common/src/common/models/anime.py` 
 - `synopsis`, `spoilers` → `episode.synopsis` ~~(ECHO-161)~~, `episode.spoilers` (ECHO-159), from a correction or `episode_field_ai_value` only.
 - `characters` → `episode_character`, by the character's page; the character is found by the join. Their voice actors → people tables, planned last.
 - `staff` → people tables, planned last.
+- `sections` → `episode_section`, later. (ECHO-221) The episode's arc → *read* from `anime_arc` by its number, later. (ECHO-223)
 
 **`Character`**
 - Scalars → columns of `character`.
@@ -2797,7 +3151,7 @@ Every field of the canonical models in `libs/common/src/common/models/anime.py` 
 - `animeography` → `character_animeography`, each work held by its page.
 - `mangaography` → `character_mangaography`, each manga or novel held by its provider identifier.
 - `traits` → `character_trait`, holding the key, with the label and rank in `trait`. `name_variations` → `character_name_variation`. `nicknames` → `character_nickname`. `images` → `character_image`.
-- `attributes` → `character_attribute`. `spoiler_attributes` → `character_spoiler_attribute`, structured spoiler facts only. `spoilers` → `character.spoilers`, from a correction or `character_field_ai_value` only; see [[agent_service#Spoilers|Agent Service]]. (ECHO-159)
+- `attributes` and `spoiler_attributes` become one list of fields → `character_fact`, with each field's name in `character_field` and spoilers marked per value. Sections → `character_section`. (ECHO-217) `spoilers` → `character.spoilers`, from a correction or `character_field_ai_value` only; see [[agent_service#Spoilers|Agent Service]]. (ECHO-159)
 - `voice_actors` → people tables, planned last.
 
 ### Model changes this schema needs
@@ -2806,6 +3160,12 @@ Every field of the canonical models in `libs/common/src/common/models/anime.py` 
 - ~~**`AnimeHiatus`**: `hiatus_from` and `hiatus_until` become dates. (ECHO-88)~~
 - ~~**Language and country codes**: every language field (`Anime.titles` and `Episode.titles` keys, `ExternalLink.language`, `StreamingEntry.subtitle_languages`, `VoiceActor.language`) holds a BCP 47 code, and `country_of_origin` an ISO 3166-1 alpha-2 code. The shared types `LanguageCode` and `CountryCode` in `libs/common` check and standardize the value with `langcodes`: a provider's `"Japanese"`, `ja_jp` or `jpn` becomes `ja`, and a word no code matches becomes `und` with a warning, as unmapped enum words fall back to `UNKNOWN`. (ECHO-133)~~
 - **Genres, tags, demographics, content warnings and traits**: each is a `DefinedTerm` (`name`, `key`, `provider_rank`). A provider's record holds only the name; the merge adds the key every spelling of the word shares (`build_word_key`: case and punctuation folded, each part singular with `inflect`, spaces ignored, plus a short hand-checked list for abbreviations and romanizations) and the rank of the spelling it kept. A content warning never joins another word only by ignoring spaces (`Watersports` and `Water Sports`). Reads give the word's one label as the name. Qdrant indexes `genres[].key` and the others, and embeds the names (~~ECHO-191~~).
+  - **One rule, in one place.** `build_word_key` in the Enrichment Service joins spellings such as `Robot`, `Robots` and `robot`. Of the 2,789 different words in the dev cache, from all seven providers, 74 groups are joined only by its plural rule.
+  - **Words that only look plural stay as they are** (C11). These are words that end in `us`, `is` or `ss`, plus `chaos` and `lens`. In the cache this keeps every group and changes 46 keys. A few words such as `kamis` and `taxis` then have to be listed by hand. (ECHO-225)
+  - **A test pins the keys of known words**, so that a new version of the plural library cannot change them unnoticed. (ECHO-225)
+  - **Themes get a key and a rank** (C10), like the other kinds of word. (ECHO-225)
+  - **Other names for a word come later**, such as `shonen` for `shounen`. They help people find a word and never decide its key.
+- **Character fields**: `Character` holds a list of `CharacterFact` (`field`, a `DefinedTerm`, and `values`). Each `CharacterFactValue` has `value`, `number_from`, `number_to`, `note` and `is_spoiler`. `Section` has `heading`, `body` and `is_spoiler`. (ECHO-217)
 - **Codes in canonical form**: `LanguageCode` gives a canonical tag, so an extended form such as `zh-nan` becomes `nan` (RFC 5646 section 4.5), and `CountryCode` keeps only the 249 assigned ISO 3166-1 codes, which are the regions the IANA subtag registry assigns that CLDR gives an ISO numeric code and does not mark as a group of countries. So `ZZ`, `EU`, `UN` and `AC` are refused, and `UK` becomes `GB`. A provider that labels languages with country flags converts them in its own model through `standardize_flag_language`, which takes a country's main language from CLDR: aniSearch's `tw` becomes `zh-Hant` and Anime-Planet's `br` becomes `pt`. A Latin-letter title for a country (Kitsu's `en_cn`) becomes the romanized language, `zh-Latn`, as AniDB's `x-zht` does (~~ECHO-191~~).
 - ~~**IDs**: `generate_entity_id` uses `uuid.uuid7()`. (ECHO-88)~~
 - **IDs**: a merge must receive the existing ID and keep it; `merge_provider_records` currently derives `merged["id"]` from `merged_anime_id(merged["sources"])`.

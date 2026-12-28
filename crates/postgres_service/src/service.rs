@@ -2994,6 +2994,12 @@ mod tests {
                 .await
                 .map(|_| ()),
             service
+                .list_anime_source_pages(Request::new(ListAnimeSourcePagesRequest {
+                    anime_ids: vec![entity_id.clone()],
+                }))
+                .await
+                .map(|_| ()),
+            service
                 .create_anime(Request::new(CreateAnimeRequest {
                     new_works: vec![postgres_service_proto::v1::NewAnime {
                         anime_id: entity_id.clone(),
@@ -3032,7 +3038,7 @@ mod tests {
             .into_iter()
             .map(|rpc_result| rpc_result.map_or_else(|status| status.code(), |()| tonic::Code::Ok))
             .collect();
-        assert_eq!(status_codes, vec![tonic::Code::Internal; 27]);
+        assert_eq!(status_codes, vec![tonic::Code::Internal; 28]);
     }
 
     #[test]

@@ -667,4 +667,56 @@ mod tests {
 
         assert_eq!(mapped_references, vec![known_episode]);
     }
+
+    #[test]
+    fn compute_save_episode_hash_filled_episode_keeps_fixed_hash() {
+        use crate::service::shared_proto::v1::{EpisodeStaff, VoiceActor};
+
+        let episode = Episode {
+            aired_at: Some(prost_types::Timestamp {
+                seconds: 1_081_267_200,
+                nanos: 0,
+            }),
+            anime_id: Some("01950000-0000-7000-8000-000000000001".to_owned()),
+            duration_seconds: Some(1440),
+            episode_number: 1,
+            is_filler: true,
+            id: Some("01950000-0000-7000-8000-000000000002".to_owned()),
+            entity_type: EntityType::Episode as i32,
+            is_recap: true,
+            score: Some(8.5),
+            season_number: Some(1),
+            synopsis: Some("Tenma operates on a shot boy.".to_owned()),
+            title: "Herr Dr. Tenma".to_owned(),
+            title_japanese: Some("ヘル・ドクター・テンマ".to_owned()),
+            title_romaji: Some("Heru Dokutaa Tenma".to_owned()),
+            images: vec!["https://example.com/a.jpg".to_owned()],
+            streaming: BTreeMap::from([(
+                "crunchyroll".to_owned(),
+                "https://crunchyroll.com/watch/1".to_owned(),
+            )]),
+            sources: vec!["https://myanimelist.net/anime/19/Monster/episode/1".to_owned()],
+            characters: vec![EpisodeCharacter {
+                name: "Kenzo Tenma".to_owned(),
+                role: CharacterRole::Main as i32,
+                sources: vec!["https://myanimelist.net/character/42/Kenzo_Tenma".to_owned()],
+                voice_actors: vec![VoiceActor {
+                    name: "Hidenobu Kiuchi".to_owned(),
+                    ..VoiceActor::default()
+                }],
+            }],
+            staff: vec![EpisodeStaff {
+                name: "Masayuki Kojima".to_owned(),
+                role: "Director".to_owned(),
+                sources: vec!["https://myanimelist.net/people/5112".to_owned()],
+            }],
+            titles: BTreeMap::from([("en".to_owned(), "Herr Dr. Tenma".to_owned())]),
+            spoilers: Some("Tenma chooses to save the boy.".to_owned()),
+        };
+
+        assert_eq!(
+            compute_save_episode_hash(&episode),
+            "1:d61bec802169be93fd07cf0b4589dcc4e57338a5d650d44665e03f1ee981a628"
+        );
+    }
 }

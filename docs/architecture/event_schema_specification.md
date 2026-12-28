@@ -184,29 +184,25 @@ message StringList {  // (ECHO-160)
   repeated string values = 1;
 }
 
-// One cited web page and when read_page fetched it (carried through drafts so approval delays never alter it).
-message CitedSource {  // (ECHO-162)
-  string url = 1;
-  google.protobuf.Timestamp read_at = 2;
-}
-
 // What an ai_draft approval item shows the reviewer: every attempt of one field plus the exact
-// 6 run-time metadata values (status/episode from prepare; writer/judge pairs from the activities
-// that actually ran) copied verbatim on DecideApproval.
+// run-time snapshot metadata for the candidate draft being approved (writer versions, optional
+// judge versions — set iff that candidate draft ran through run_judge, unset if it failed before
+// judging even when an earlier attempt was judged — and anime-only status/episode fields from
+// prepare), copied verbatim on DecideApproval.
 message AiDraftProposal {  // (ECHO-162)
   repeated AiDraftAttempt attempts = 1;      // the last only when the review policy sent it; every one when refused
-  string model_name = 2;                     // checked returned writer model name
-  string judge_model_name = 3;               // checked returned judge model name
+  string model_name = 2;                     // canonical writer stored_model_name
+  optional string judge_model_name = 3;      // canonical judge stored_model_name for the approved draft (paired with judge_prompt_version; unset if that draft was not judged)
   string prompt_version = 4;                 // per-field writer prompt hash
-  string judge_prompt_version = 5;           // per-field judge prompt hash
-  shared_proto.v1.AnimeStatus anime_status_at_write = 6;
-  int32 last_aired_episode_number_at_write = 7;  // 0 for episodes/characters or pre-air works
+  optional string judge_prompt_version = 5;  // per-field judge prompt hash for the approved draft (paired with judge_model_name; unset if that draft was not judged)
+  optional shared_proto.v1.AnimeStatus anime_status_at_write = 6;  // anime only
+  optional int32 last_aired_episode_number_at_write = 7;           // anime only
   optional int64 expected_ai_value_id = 8;   // set on rewrites; DecideApproval fails with FAILED_PRECONDITION on mismatch
 }
 
 message AiDraftAttempt {  // (ECHO-162)
   google.protobuf.Any value = 1;
-  repeated CitedSource sources = 2;
+  repeated string source_urls = 2;
   repeated string proposed_terms = 3;       // atmosphere and mood only
   repeated CriterionFailure criterion_failures = 4;  // the judge's failures in this attempt
 }
@@ -251,6 +247,8 @@ message RelationClaim {  // (ECHO-102) (~~ECHO-187~~)
 ~~`PageKey` holds the same three parts as the page key string `libs/work_matching` uses, `provider:kind:id` such as `mal:anime:21`, with `kind` named `entity_type` and `id` named `address`. Manga pages (`mal:manga:13`) are not fetched as provider pages; they identify source material through `source_material_xref`. (ECHO-97)~~
 
 ~~`FieldCorrection.value` is a `google.protobuf.Any`: the type URL names the value's message and the bytes hold it. PostgreSQL stores the two as `value_message` and `value` (see [[Database Schema#Approval, Corrections, AI Values and Outbox|Database Schema]]). (ECHO-98)~~
+
+PostgreSQL will store a corrected value as plain text, such as `2009` or `FINISHED`, and who approved it as a kind and an ID. The merge needs typed values, so the text is turned into the field's type before it is applied, in the PostgreSQL Service or in the merge. The loads return current corrections only. (ECHO-132) A word and synonym edit is carried in `LoadAnimeResponse` and `MergeAnimeRequest` beside the corrections, and the `Anime` message does not change. (ECHO-219)
 
 ### EnrichmentService (planned methods)
 
@@ -764,16 +762,20 @@ message EntityFieldStates {  // (ECHO-162)
   shared_proto.v1.AnimeStatus entity_status = 2;  // an episode's or a character's as agent_service.md derives it
   optional google.protobuf.Timestamp aired_from = 3;
   optional google.protobuf.Timestamp aired_to = 4;
-  optional int32 episode_count = 5;          // work's known episode count (0 or unset when unknown)
-  int32 last_aired_episode_number = 6;       // COALESCE(max(episode_number), 0) over aired/notified non-deleted episodes; 0 for episodes/characters
-  repeated FieldState field_states = 7;
+  optional int32 last_aired_episode_number = 5;   // anime only: COALESCE(max(episode_number), 0) over aired/notified non-deleted episodes
+  repeated FieldState field_states = 6;
 }
 
-message FieldVersionTuple {  // (ECHO-162)
+message WriterVersionTuple {  // (ECHO-162)
   string model_name = 1;
-  string judge_model_name = 2;
+  string prompt_version = 2;
+}
+
+message ValueVersionTuple {  // (ECHO-162)
+  string model_name = 1;
+  optional string judge_model_name = 2;      // paired with judge_prompt_version; unset if not judged
   string prompt_version = 3;
-  string judge_prompt_version = 4;
+  optional string judge_prompt_version = 4;  // paired with judge_model_name; unset if not judged
 }
 
 message FieldState {  // (ECHO-162)
@@ -782,18 +784,17 @@ message FieldState {  // (ECHO-162)
   bool has_correction = 3;                   // true when a human correction holds the field (rewrites never overwrite)
   bool is_approved_value = 4;                // true when *_field_ai_value.approval_request_id IS NOT NULL (distinguishes approved values from saved_direct)
   optional int64 ai_value_id = 5;            // current *_field_ai_value.id when present (for expected_ai_value_id CAS)
-  optional shared_proto.v1.AnimeStatus anime_status_at_write = 6;
-  optional int32 last_aired_episode_number_at_write = 7;
-  optional FieldVersionTuple value_versions = 8;
+  optional shared_proto.v1.AnimeStatus anime_status_at_write = 6;  // anime only
+  optional int32 last_aired_episode_number_at_write = 7;           // anime only
+  optional ValueVersionTuple value_versions = 8;
   bool has_open_ai_draft = 9;
   optional bool open_ai_draft_is_refused = 10;  // set when has_open_ai_draft is true; distinguishes in_review_refused from in_review_sampled
   optional google.protobuf.Timestamp last_attempt_at = 11;
-  optional int32 attempt_count = 12;
-  optional shared_proto.v1.AnimeStatus entity_status_at_attempt = 13;
-  optional int32 last_aired_episode_number_at_attempt = 14;
-  optional FieldVersionTuple attempt_versions = 15;
-  optional string latest_rejection_reason = 16;  // from latest rejected ai_draft even when decision_message IS NULL (unset if NULL)
-  optional google.protobuf.Timestamp latest_rejection_decided_at = 17;
+  optional shared_proto.v1.AnimeStatus entity_status_at_attempt = 12;
+  optional int32 last_aired_episode_number_at_attempt = 13;        // anime only
+  optional WriterVersionTuple attempt_versions = 14;
+  optional string latest_rejection_reason = 15;  // from latest rejected ai_draft even when decision_message IS NULL (unset if NULL)
+  optional google.protobuf.Timestamp latest_rejection_decided_at = 16;
 }
 
 message ListEntityPageResponsesRequest {  // (ECHO-162)
@@ -840,31 +841,30 @@ message SaveAiFieldOutcomesRequest {  // (ECHO-162)
   string entity_id = 2;
   repeated SavedAiValue saved_values = 3;    // saved directly
   repeated AiDraft ai_drafts = 4;            // sent to review, or refused
-  repeated AttemptedField attempted_fields = 5;  // blank or failed rewrite; Python computes attempt_count
+  repeated AttemptedField attempted_fields = 5;  // blank or failed rewrite
   repeated EmptyPrelistFeelProposal empty_prelist_feel_proposals = 6;  // stored directly when feel list is empty (no AI value row, attempt kept)
 }
 
 message SavedAiValue {  // (ECHO-162)
   string field_name = 1;
   google.protobuf.Any value = 2;             // the value as its own protobuf message
-  repeated shared_proto.v1.CitedSource sources = 3;
+  repeated string source_urls = 3;
   string model_name = 4;
-  string judge_model_name = 5;
+  optional string judge_model_name = 5;      // paired with judge_prompt_version; unset if not judged
   string prompt_version = 6;
-  string judge_prompt_version = 7;
-  shared_proto.v1.AnimeStatus anime_status_at_write = 8;
-  int32 last_aired_episode_number_at_write = 9;
-  bool allow_replace = 10;                   // true on episode-driven or rewrite_outdated rewrites
+  optional string judge_prompt_version = 7;  // paired with judge_model_name; unset if not judged
+  optional shared_proto.v1.AnimeStatus anime_status_at_write = 8;  // anime only
+  optional int32 last_aired_episode_number_at_write = 9;           // anime only
+  bool allow_replace = 10;                   // true on episode-driven anime rewrites
   optional int64 expected_ai_value_id = 11;  // CAS guard when allow_replace is true; skipped if current ID differs
   repeated string proposed_terms = 12;       // atmosphere and mood: stored in anime_feel_proposal for the feel pass
 }
 
 message AttemptedField {  // (ECHO-162)
   string field_name = 1;
-  int32 attempt_count = 2;                   // computed by Python (reset to 1 on new milestone or 4-version change)
-  shared_proto.v1.AnimeStatus entity_status_at_attempt = 3;
-  int32 last_aired_episode_number_at_attempt = 4;
-  FieldVersionTuple versions = 5;
+  shared_proto.v1.AnimeStatus entity_status_at_attempt = 2;
+  optional int32 last_aired_episode_number_at_attempt = 3;  // anime only
+  WriterVersionTuple versions = 4;
 }
 
 message EmptyPrelistFeelProposal {  // (ECHO-162)
@@ -875,7 +875,7 @@ message EmptyPrelistFeelProposal {  // (ECHO-162)
 
 message AiDraft {  // (ECHO-162)
   string field_name = 1;
-  shared_proto.v1.AiDraftProposal proposal = 2;  // stored as the approval item's proposal (carries 6 metadata values + optional expected_ai_value_id)
+  shared_proto.v1.AiDraftProposal proposal = 2;  // stored as the approval item's proposal (carries snapshot metadata + optional expected_ai_value_id)
   AttemptedField attempt = 3;                // attempt row upserted alongside the open draft
   bool is_refused = 4;                       // stored on *_field_ai_draft.is_refused (true if refused, false if review-sampled)
 }
@@ -945,21 +945,15 @@ message AddFeelTermsRequest {  // (ECHO-163)
 
 message AddFeelTermsResponse {}  // (ECHO-163)
 
-message FieldVersionFilter {  // (ECHO-162)
-  string field_name = 1;
-  FieldVersionTuple current_versions = 2;
-}
-
 message ListEntitiesForAgentFillRequest {  // (ECHO-162)
   shared_proto.v1.EntityType entity_type = 1;
   repeated string field_names = 2;           // the fields the entity type's agent branch fills
-  repeated FieldVersionFilter outdated_for_versions = 3;  // optional (rewrite_outdated): also match non-corrected AI values whose stored 4 versions differ
-  optional string after_entity_id = 4;       // the last ID of the previous page; unset for the first
-  int32 page_size = 5;
+  optional string after_entity_id = 3;       // the last ID of the previous page; unset for the first
+  int32 page_size = 4;
 }
 
 message ListEntitiesForAgentFillResponse {  // (ECHO-162)
-  repeated string entity_ids = 1;            // in ID order, each matching at least one blank (or outdated) field
+  repeated string entity_ids = 1;            // in ID order, each matching at least one blank field
 }
 
 message PagePair {  // (ECHO-169)
@@ -1125,6 +1119,7 @@ message DecideApprovalResponse {  // ~~(ECHO-131)~~
 - **A page view writes nothing.** The backend decides from `next_refresh_at` in the `Get*` response whether an opened entity is due, so a view costs one read, and a cached one none. (ECHO-108)
 - **`ListRequestedMerges`** returns the entities whose `merge_requested_at` is set, through a partial index. The sweep starts their refreshes before paging the due queries. (ECHO-108) ~~An entity whose last refresh loaded its current version (`version = refreshed_version`) waits until its `next_refresh_at`.~~ (~~ECHO-117~~)
 - ~~**`DecideApproval`** decides `dead_page` requests and returns the entities it requested a merge of, so the caller can signal their refreshes at once. An unknown request is `NOT_FOUND`, and one that is not open or of another kind is `FAILED_PRECONDITION`, with the earlier decision in the message. (ECHO-131)~~ For the other kinds it records a reviewer's decision and, when approved, applies it in the same transaction: a correction, a page move or a character merge. It sets `merge_requested_at` on every entity it touched, except for an AI-only field, which it writes into the visible field itself with the entity's version and outbox row, see [[agent_service#Who writes an AI-only field|Agent Service]]. It refuses a correction whose field name the model does not have. An approved `ai_draft` saves its AI value, and an approved feel term joins its list and is given to the works that proposed it by the same rule as `AssignFeelTerms`: only a work with that field's AI value, no correction of that field, and fewer than 7 terms in `anime_atmosphere` or `anime_mood`, in chunks of about 100 works, each its own transaction. (P-ECHO-15; ECHO-167 for AI drafts and feel terms, ECHO-132 for corrections)
+- **Member edits** get calls to send a suggestion, list the open ones for an entity, and undo a correction. `decided_by` becomes a kind (`user`, `operator` or `system`) and an ID. The rules each call follows are in [[Database Schema#5. Corrections and Member Edits|Database Schema]]. (ECHO-132)
 - **`ListDueEntities`** pages one entity type's due entities by `(next_refresh_at, id)` from a fixed cutoff, through a `DueCursor` holding the previous page's last row. `RecordRefresh` sets `next_refresh_at` past the cutoff for every refresh that finishes, so a sweep never picks the same entity twice. (ECHO-108) ~~(ECHO-176)~~
 - ~~**Paged lists are bounded.** Every `page_size`, and the `limit` of `ListRequestedMerges`, is 1 to 1,000, so one call never returns everything at once. A larger value is `INVALID_ARGUMENT`. (ECHO-176)~~
 - ~~**A save keeps its entity's ID.** `SaveAnime`, `SaveEpisode` and `SaveCharacter` refuse with `INVALID_ARGUMENT` an entity whose `id` is set and differs from the request's, since an ID is assigned once and never changes. (ECHO-176)~~

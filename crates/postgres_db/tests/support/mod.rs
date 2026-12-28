@@ -517,3 +517,28 @@ pub fn build_full_schedule_and_stats() -> AnimeScheduleAndStatsInput {
         }),
     }
 }
+
+/// Makes every transaction that updates a row of `entity_table` fail when it commits.
+///
+/// The check waits for the commit, so all statements of the transaction, its outbox event
+/// included, have run by the time it fails.
+pub async fn refuse_commits_after_update(pool: &PgPool, entity_table: &str) {
+    sqlx::raw_sql(&format!(
+        "CREATE FUNCTION refuse_commit() RETURNS trigger LANGUAGE plpgsql
+         AS $$ BEGIN RAISE EXCEPTION 'refused at commit'; END $$;
+         CREATE CONSTRAINT TRIGGER refuse_commit AFTER UPDATE ON {entity_table}
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_commit();"
+    ))
+    .execute(pool)
+    .await
+    .expect("make commits fail");
+}
+
+/// Counts the outbox events of one work, episode or character.
+pub async fn count_outbox_events(pool: &PgPool, entity_id: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM outbox WHERE entity_id = $1")
+        .bind(entity_id)
+        .fetch_one(pool)
+        .await
+        .expect("count outbox events")
+}

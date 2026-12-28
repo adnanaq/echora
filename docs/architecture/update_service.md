@@ -204,6 +204,31 @@ The same workflow serves two other cases:
   - ~~The links change in PostgreSQL. (ECHO-107)~~
   - Each affected work is merged again from its stored pages, and only a page new to the catalogue is fetched. (~~ECHO-111~~)
 
+### How page bodies travel
+
+> **Linear:** ECHO-212
+
+In one refresh of one work:
+
+1. PostgreSQL stores each response body gzip-compressed.
+2. `load_anime` decompresses every body into a `Vec<u8>`, and tonic gzip-compresses the whole response again.
+3. `update_service` decompresses, decodes the bodies into new `Vec<u8>` (a copy), encodes them into `MergeAnimeRequest` (another copy) and gzip-compresses again.
+4. The Enrichment Service decompresses and parses.
+
+Measured on the dev database (63 works, 2,737 stored responses), bodies compress about 5.9 times. A work's decompressed pages are 1.6 MB at the median, 3.1 MB at p95 and 6.6 MB at most. So one load runs about five compression passes over a few megabytes, plus two body copies in `update_service`. A long-running work can be far larger, see [[#Still open]].
+
+- **Message size.** Production services commonly send single gRPC messages of 1 to 20 MB, and streaming in chunks is advised above that ([grpc-io](https://groups.google.com/g/grpc-io/c/VJkC62deAZw/m/84FagIbQBgAJ)). Unary calls are the default for one round trip, even with a large response ([guide](https://alivedise.github.io/backend-engineering-essentials/distributed-systems/grpc-streaming-patterns)). The largest load in this sample is 6.6 MB, so unary calls with the 64 MB limit are fine for it and streaming is not needed.
+- **`bytes::Bytes` fields.** `prost_build::Config::bytes` generates `bytes::Bytes` instead of `Vec<u8>` for chosen fields ([docs](https://docs.rs/prost-build/latest/prost_build/struct.Config.html)). Decoding then slices the receive buffer without copying, checked in the source: tonic 0.14.9's `DecodeBuf::copy_to_bytes` calls `BytesMut::copy_to_bytes`, which is `split_to(len).freeze()` in bytes 1.12.2. Encoding still copies once into the send buffer.
+- **Compression.** tonic supports gzip, deflate and zstd ([docs](https://docs.rs/tonic/latest/tonic/codec/enum.CompressionEncoding.html)). Python grpcio 1.84 supports only gzip and deflate (checked locally), so every hop to the Enrichment Service stays gzip.
+
+Three changes are measured before any is made (ECHO-212):
+
+| Option | What is known |
+| --- | --- |
+| `bytes::Bytes` for `PageResponse.body` | It cannot cover `FieldCorrection.value`, a `google.protobuf.Any` whose Rust type comes precompiled from `prost-types` |
+| Send stored gzip bodies as they are | It removes about four compression passes per load, but saves only milliseconds per refresh at the measured sizes |
+| zstd between `update_service` and `postgres_service` | Only these two can use it, since the Enrichment Service cannot |
+
 ### One door per entity
 
 > **Linear:** ~~ECHO-111~~
@@ -306,6 +331,15 @@ Starting values, tuned once real runs are measured:
 - **Bans fail fast.** After a block, `polite_http` sends nothing more to that site from the process. `EnrichmentService.FetchPage` returns `UNAVAILABLE` with trailing metadata `x-echora-fetch-error: provider_blocked`, which `refresh_page` maps to a non-retryable failure on attempt 1; the workflow then records the page failure with backoff via `record_page_failure`, so a ban is never pressed further. (~~ECHO-111~~) Workers also set their own `max_task_queue_activities_per_second` from `resolve_provider_worker_policy`, which applies when a queue has no server-side limit set yet, such as in a new environment before `update_service configure-queues` runs. (~~ECHO-113~~)
 - **Permanent errors are not retried.** An activity returns `ApplicationFailure::non_retryable` for a gRPC status that a retry cannot fix: `INVALID_ARGUMENT`, `NOT_FOUND`, `FAILED_PRECONDITION`, `PERMISSION_DENIED`, `UNIMPLEMENTED`, and `RESOURCE_EXHAUSTED`, which our services return only for a message over the 64 MB limit. `UNAVAILABLE`, `DEADLINE_EXCEEDED` and `INTERNAL` stay retryable, and a provider's throttling arrives as `UNAVAILABLE`. (~~ECHO-111~~)
 
+### gRPC status codes are the retry contract
+
+> **Linear:** ECHO-196, ECHO-198, ECHO-199
+
+- Temporal owns retries: `RetryPolicy` with 5 attempts in `temporal_workflows` ([retry policies](https://docs.temporal.io/encyclopedia/retry-policies)). Neither `postgres_db` nor `postgres_service` retries requests. The outbox relay's own retry loop is separate and appropriate.
+- `map_grpc_status` (`crates/update_service/src/grpc_clients.rs`) turns status codes into retryable or non-retryable failures, and `temporal_workflows` turns those into `ApplicationFailure` ([Rust activities](https://docs.temporal.io/develop/rust/activities/basics)). A change to which status the PostgreSQL Service returns for temporary failures (ECHO-198) or unreadable stored data (ECHO-199) therefore changes the server and this client together. `DATA_LOSS`, if it is used, becomes non-retryable here in the same change.
+- The status message becomes the activity's failure message. Until internal errors get a fixed message (ECHO-196), database text can also end up in workflow history.
+- The backoff in `crates/postgres_db/src/scheduling.rs` decides when an entity is next due, over days. It is not a request retry and does not duplicate Temporal.
+
 ---
 
 ## What Triggers a Refresh
@@ -365,7 +399,7 @@ An episode has little information before it airs, so it is not refreshed until t
 
    Only a missing episode raises an alert, since nothing explains it. A tracker that ends quietly, moved beyond the window, on hiatus or with no expected time, writes a log event naming the work, the episode and the reason instead. A delay or a hiatus is a normal state no one can fix, so alerting on each would fire for every postponed work, while a fault such as a merge dropping dates shows as many such events at once. (~~ECHO-118~~)
 
-   Aired and moved come before the hiatus, so a hiatus the record still shows after it ended cannot hold back an episode that airs or gets a new time. Today a hiatus with no end date stays open in the record once the sources stop reporting it, so at worst such a work ends its trackers quietly instead of raising an alert. Keeping the hiatus current belongs to the agent, see [[agent_service#Later: the agent fills every field|Agent Service]].
+   Aired and moved come before the hiatus, so a hiatus the record still shows after it ended cannot hold back an episode that airs or gets a new time. Today a hiatus with no end date stays open in the record once the sources stop reporting it, so such a work ends its trackers quietly instead of raising an alert, and a tracker can give up on a new episode. Before launch, a save ends the hiatus when the provider removes it (ECHO-224), see [[Database Schema#Known gaps|Database Schema]]. Keeping the hiatus current belongs to the agent, see [[agent_service#Later: the agent fills every field|Agent Service]].
 4. **Tried again on the following days.** The next daily run lists the episode again while its expected air time is within `EPISODE_RETRY_DAYS` and its aired notification is not written. Its new tracker finds the air time passed and tries at once, so a missing episode gets one round of tries a day for those days. After that only the daily sweep refreshes it, on its weekly cadence, and no aired notification is written for it. (~~ECHO-118~~)
 5. **After airing.** Providers fill in titles, synopses and scores over the following days, so 1, 3 and 7 days after the episode's `aired_at` it sends the episode's refresh the same `fetch_requested` update, naming no providers, with a `max_age` of 0, then ends. A follow-up whose time has already passed when the episode is confirmed, as when it is found on a later retry day, is skipped, since the fetch that confirmed it is newer. The tracker keeps reading the record at least once a day until its last follow-up, because only one tracker can run per number. When the number then belongs to a later episode that is not notified, such as after a provider removed the notified one, the tracker waits for that episode's air time instead. (~~ECHO-118~~)
 
@@ -422,7 +456,7 @@ Each field is written once, and a blank field is tried again on the daily sweep 
 
 The rules for the written text, the review of each kind of output, and what search embeds are decided in [[agent_service|Agent Service]], and its open items are listed in [[agent_service#Still Open|Agent Service]].
 
-Character attributes are planned the same way: the Agent Service extracts typed values from provider descriptions and web results, a disagreement it cannot settle becomes an approval item, and a value is extracted again only when its sources change. (P-ECHO-19)
+Character attributes are planned the same way: the Agent Service extracts typed values from provider descriptions and web results, a disagreement it cannot settle becomes an approval item, and a value is extracted again only when its sources change. The values use the same fields as provider values, and how the two combine is decided in that project, see [[Database Schema#Characters get rows, works stay strict|Database Schema]]. (P-ECHO-19)
 
 ---
 

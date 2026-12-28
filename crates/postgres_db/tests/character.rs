@@ -23,8 +23,9 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::support::{
-    build_anime_save, build_defined_term, insert_unmerged_anime, insert_unmerged_character,
-    link_character_page, link_mal_anime_pages, read_row_versions,
+    build_anime_save, build_defined_term, count_outbox_events, insert_unmerged_anime,
+    insert_unmerged_character, link_character_page, link_mal_anime_pages, read_row_versions,
+    refuse_commits_after_update,
 };
 
 fn build_character_save(
@@ -1317,4 +1318,20 @@ async fn save_character_trait_shared_by_two_characters_reads_one_label(pool: PgP
                 .collect();
         assert_eq!(traits, vec![("vampire".to_owned(), "Vampire".to_owned())]);
     }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_character_failed_commit_leaves_no_outbox_event(pool: PgPool) {
+    let character_id = insert_unmerged_character(&pool, "Monkey D. Luffy").await;
+    refuse_commits_after_update(&pool, "character").await;
+
+    let save_error = save_character(&pool, &build_character_save(character_id, 1, "luffy-v1"))
+        .await
+        .expect_err("the commit fails");
+
+    assert!(
+        save_error.to_string().contains("refused at commit"),
+        "{save_error}"
+    );
+    assert_eq!(count_outbox_events(&pool, character_id).await, 0);
 }

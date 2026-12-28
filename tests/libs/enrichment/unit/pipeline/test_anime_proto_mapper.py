@@ -419,9 +419,9 @@ def test_enum_proto_maps_cover_every_canonical_enum_member() -> None:
     assert pg13_anime.rating == anime_pb2.ANIME_RATING_PG13
 
 
-def test_apply_field_corrections_guards_invalid_paths_types_and_protected_fields() -> (
-    None
-):
+def test_apply_field_corrections_guards_invalid_paths_types_and_protected_fields(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     anime = build_anime_proto(
         {
             "id": "anime-safe",
@@ -504,6 +504,7 @@ def test_apply_field_corrections_guards_invalid_paths_types_and_protected_fields
     assert anime.title == "Original"
     assert anime.episode_count == 12
     assert [genre.name for genre in anime.genres] == ["Action"]
+    assert "Ignoring correction for repeated or map field 'genres'" in caplog.messages
     assert anime.status == anime_pb2.ANIME_STATUS_ONGOING
     assert anime.titles["en"] == "English Title"
     assert "ja" not in anime.titles
@@ -527,12 +528,17 @@ def test_apply_field_corrections_guards_invalid_paths_types_and_protected_fields
                 field_name="streaming.crunchyroll",
                 value=_pack(wrappers_pb2.StringValue(value="https://cr.example/1")),
             ),
+            FieldCorrection(
+                field_name="episode_number",
+                value=_pack(wrappers_pb2.Int32Value(value=2)),
+            ),
         ],
     )
     assert episode.id == "ep-safe"
     assert episode.anime_id == "anime-safe"
     assert episode.entity_type == anime_pb2.ENTITY_TYPE_EPISODE
     assert episode.streaming["crunchyroll"] == "https://cr.example/1"
+    assert episode.episode_number == 2
 
     apply_field_corrections(
         character,

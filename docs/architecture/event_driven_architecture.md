@@ -262,6 +262,10 @@ fn map_db_error(error: &postgres_db::Error) -> Status {
 }
 ```
 
+The `INTERNAL` branch sends the driver's text to the caller and logs nothing. It becomes a logged error with a fixed message. (ECHO-196)
+
+**Where the event is built.** Today `postgres_db` builds and encodes the event and picks its subject, as above. `postgres_service` will hand the save an encoder that returns the subject and the encoded payload, and `postgres_db` only stores them. The encoder still runs inside the save's transaction, since the event holds values read under lock (version, database time). (ECHO-202) A save that notifies several entities writes its outbox rows in one statement and keeps their order, since the relay publishes in that order. (ECHO-205) See [[postgres_integration_architecture_decision#Where Each Rule Lives|PostgreSQL Service]].
+
 `write_anime_tables` writes everything the save stores, in one transaction:
 
 - ~~the work's columns, `updated_at`, and on a work's first merge `merged_at`, which makes its outbox row `anime.created` (ECHO-98);~~
@@ -361,6 +365,7 @@ async fn relay_batch(&self) -> anyhow::Result<usize> {
 - ~~**Shutdown needs no step of its own.** When the service stops, the relay stops wherever it is. A row published but not yet marked is claimed again after its claim runs out and dropped by JetStream as a duplicate, and a row not yet published is simply sent later. (ECHO-106)~~
 - ~~**Order.** Rows are published in `id` order within a batch, but a retried row can arrive after newer ones. Consumers do not rely on order, since every event carries a version. (ECHO-106)~~
 - Published rows older than the stream's retention are deleted by a daily job. (ECHO-116)
+- **Waking the relay on commit.** The relay polls every second, so an event waits up to a second. A save can wake it with `pg_notify`, read through `PgListener`, with polling kept as a slower fallback, since notifications are lost while disconnected. Whether this is worth it is still open, since it saves at most about a second per event. (ECHO-215)
 
 ### 3. The vector service reacts
 

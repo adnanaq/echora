@@ -134,6 +134,460 @@ echora/
 - ~~**Build.** Cargo builds and tests the Rust crates. Pants has no supported Rust backend, so Pants only wraps the Cargo builds to produce the Docker images, and Python targets stay as they are. (ECHO-87)~~
   - ~~`.sqlx/` holds the prepared query data, so builds without a database still check queries. (ECHO-93)~~
 
+### Pinned versions
+
+Edition 2024, `rust-version = "1.92"`, PostgreSQL 19 in CI.
+
+| Area | Versions from `Cargo.lock` |
+| --- | --- |
+| Database | `sqlx`, `sqlx-core`, `sqlx-postgres`, `sqlx-macros` 0.8.6 |
+| gRPC | `tonic`, `tonic-build`, `tonic-prost`, `tonic-prost-build`, `tonic-health`, `tonic-types` 0.14.9 |
+| Protobuf | `prost`, `prost-build`, `prost-types` 0.14.6; `protoc-bin-vendored` 3.3.0 |
+| Temporal | `temporalio-sdk`, `-client`, `-common`, `-macros`, `-workflow` 1.3.0; `-sdk-core`, `-protos` 0.12.0 |
+| Runtime and types | `tokio` 1.54.1, `chrono` 0.4.45, `uuid` 1.29.3, `bytes` 1.12.2, `sha2` 0.10.9, `flate2` 1.1.11 |
+| Messaging | `async-nats` 0.53.0 |
+
+`postgres_db` depends on `echora_protos`, `prost`, `prost-types` and `event_bus`. `postgres_service` depends on `sqlx`, only to name `PgPool`. **Neither crate depends on Temporal.** `tonic-types` is in the lockfile but is not a direct dependency of either crate.
+
+## Where Each Rule Lives
+
+> **Linear:** ECHO-202, ECHO-207, ECHO-208
+
+`postgres_db` does its database job well: locking, versions, writing only what changed, and saving events in the same transaction. Today it also holds business rules, builds Protobuf events and picks where they are sent. `postgres_service` is mostly a clean gRPC layer. The plan:
+
+- **Protobuf leaves `postgres_db`** (ECHO-202), after the tests and smaller changes it depends on: ECHO-195, ECHO-213, ECHO-200, ECHO-205, ECHO-207, then ECHO-202. The gRPC API, the NATS events and the Temporal workflows stay the same. The cost is separate database types and the code that maps them. ECHO-177 planned the opposite and is canceled.
+- **Business rules move to `echora_domain`** as plain functions (ECHO-208). Transactions stay in `postgres_db`.
+
+The order of the work is in [[Architecture Index#PostgreSQL Service, words and member edits|Architecture Index]].
+
+In this section and the ones below, `db/` means `crates/postgres_db/src/`, `svc/` means `crates/postgres_service/src/`, and line numbers refer to commit `ee93fb3e`.
+
+### The principle
+
+- A **Data Mapper** "moves data between objects and a database while keeping them independent of each other" ([Fowler](https://martinfowler.com/eaaCatalog/dataMapper.html)). A **Repository** is where "query construction code is concentrated" ([Fowler](https://martinfowler.com/eaaCatalog/repository.html)). This is the database crate's job.
+- A **Service Layer** "encapsulates the application's business logic, controlling transactions and coordinating responses" ([Fowler and Stafford](https://martinfowler.com/eaaCatalog/serviceLayer.html)).
+- In the **transactional outbox**, the sending service builds the message, and the database stores it in the same transaction as the change ([microservices.io](https://microservices.io/patterns/data/transactional-outbox.html)).
+- `crates/AGENTS.md` describes `postgres_db` as "PostgreSQL schema (`sqlx` migrations) and catalogue queries".
+
+### What `postgres_db` does beyond SQL
+
+ECHO-208 goes through the rules one by one, and ECHO-202 moves the events.
+
+#### Business rules in Rust
+
+- `anime_relation_type.rs` decides the relation type between two works by type specificity, provider trust and agreement count, with inverses. `RELATION_PROVIDER_PRIORITY` copies the Enrichment Service's provider order, and `scripts/check_postgres_schema.py` keeps the two in step.
+- `anime_links.rs` holds the page ownership rules. `plan_source_moves`, `plan_partial_moves`, `check_page_rename_ownership` and the `validate_*` functions decide who owns a page, when a page is promoted or demoted, and when a request was already applied.
+- `episode_sync.rs` decides how a work's episode list maps onto stored episodes: new, restored, renumbered, conflicting, and episodes that lost a page. It also keeps one page per provider.
+- `anime_relations.rs` decides when two cross-references name the same company or source material. Two cross-references naming different rows are refused, and an unknown one creates a row.
+- `provider_page.rs` runs the dead-page lifecycle. Two "not found" answers a day apart mark a page dead or open a review, a success clears the missing state and rejects an open review, and a death without review approves an open one. It also refuses a fetch time more than 5 minutes ahead of the database clock and ignores a fetch no newer than the stored answers.
+- `approval.rs` decides what approving or rejecting a dead page does, and that only `dead_page` requests can be decided.
+- `save_anime`, `save_episode` and `save_character` decide that an unchanged hash writes nothing and that a first merge counts as created.
+
+#### Business rules inside SQL statements
+
+- `scheduling.rs` holds the refresh policy.
+  - Works are due when ongoing, upcoming, or newer than `on_demand_refresh_age_years`.
+  - Episodes are due only for ongoing and upcoming works, and not before they air.
+  - Characters are due only through an ongoing or upcoming work.
+  - An entity merged by older merge code is due once per sweep, after its backoff, and only with a fetched source page.
+  - The backoff is `2^failures` hours with a one-week limit, for refreshes and for page fetches.
+- `episode_airing.rs` decides which episodes are tracked, when a work counts as refreshed (`refresh_failures = 0` and both times present), and whether a hiatus covers today.
+- Episode rules:
+  - An air time moved more than a day after the notification clears `aired_notified_at`.
+  - An unlisted episode with no pages, no list entries and no corrections is deleted.
+  - A restored episode starts over as new.
+  - A work that loses a source page frees that provider's episode pages and list entries, and the episodes that keep anything get a merge request.
+  - An episode's number must match the one its work's list assigned.
+  - A renumbered episode, or one whose list entries changed, is due at once.
+- Shared-row rules:
+  - A genre, tag or trait is relabeled only by a lower-ranked spelling.
+  - A theme description, trailer title or thumbnail, and external source language are kept when a later save leaves them out.
+  - A link's platform wins over a streaming entry's for the same URL.
+  - The last work saved sets a source material's or company's title, type and status.
+  - A cross-reference keeps the first source material it was given.
+  - A hiatus row is added only when it differs from the latest one.
+  - A character or page given twice keeps its strongest role.
+  - The entity holding a page sets its URL and title, and a save that only names the page fills them while they are empty. The longest URL and the first title win.
+- Read rules:
+  - A character's most prominent role, and the title or name fallback to the page's title.
+  - A relation to a page no visible work holds takes the type `rank_provider_relation` ranks first, which uses the provider trust order.
+  - Dead pages are left out of the sources a read shows.
+
+#### Building events
+
+- The crate builds `CatalogueEvent`, `AnimeStatusChangedNotification` and `EpisodeAiredNotification`, picks the NATS subjects from `event_bus`, and decides which events fire, such as `anime.updated` only for merged works.
+
+#### Wire format and page content
+
+- The crate depends on `echora_protos`, `prost` and `event_bus`.
+- Its public API includes `to_proto_timestamp`, `encode_page_key_proto` and `compute_responses_hash`.
+- `LookupText` is implemented on proto enums, so storage text is keyed on gRPC types.
+- `approval_request.proposal` stores proto bytes, which `approval.rs` decodes.
+- Page bodies are gzip-compressed and SHA-256 hashed here.
+
+#### Input validation
+
+- 26 `validate_*` functions check saves before any write.
+- A few guard storage limits and belong in the crate: touching episode ranges in a multirange, the `i32::MAX` range end, `numeric(4,2)` and `numeric(5,2)` overflow, and `INTERVAL` precision.
+- Most are domain rules: a non-empty title, year at least 1900, month, weekday 1 to 7, score 0 to 10, the country code shape, image types, UUIDv7 IDs and one platform per URL.
+
+#### What fits the database crate
+
+- The delete-missing-and-upsert statements.
+- Lock ordering, advisory lock keys and version checks under `FOR UPDATE`.
+- The outbox table and the relay's claim, publish, failure and release statements.
+- Read snapshots, child-row assembly, column buffers, migrations and SQL error mapping.
+
+### What `postgres_service` does
+
+#### Transport, which fits
+
+- Request parsing, proto mapping, `map_db_error` and the outbox relay to NATS.
+
+#### Business rules, which fit a service layer
+
+- `compute_save_record_hash`, `compute_save_episode_hash` and `compute_save_character_hash` decide which fields count as a change. AI-only fields and claim URLs are left out.
+- `read_providers_without_review` reads which providers need a dead-page review.
+- `build_page_observation` refuses a fetch that sets `is_dead` and treats a fetch with no responses as failed.
+
+#### Provider knowledge, which belongs to the Enrichment Service or `echora_domain`
+
+- `find_url_provider` and `parse_provider_target_with_path_segments` turn provider URLs into page keys with their own host table.
+- Companies with no role or no cross-reference are dropped, without a log line.
+- Source material relation words and season names are normalized.
+
+### How the rules move
+
+Most of these rules run on rows read under lock in the same transaction. Page moves, the episode diff and a pair's relation type all depend on locked state. There are two known ways to move them.
+
+- **The service owns the transaction.** `postgres_db` exposes functions that take a transaction, and the service reads, decides and writes. The service then handles `sqlx` transaction types ([discussion](https://redlib.hbubli.cc/r/rust/comments/1g78uo7/web_service_with_actix_sqlx_how_to_abstract_the/lsply87)), and the lock order is spread over two crates.
+- **The rules become plain functions in `echora_domain`. This is the choice.** `postgres_db` keeps the transaction and the lock order and calls the rules. They can move one at a time.
+
+Rules written inside SQL are harder to move. Those that filter rows usually stay in SQL and take their limits as query parameters.
+
+Event building does not have to wait for this. The service can pass an encoder into the save, which runs inside the save's transaction (ECHO-202).
+
+### Rules the two crates follow
+
+| # | Rule | Today |
+| --- | --- | --- |
+| R1 | Dependencies point inward and have no cycles | Partial (H1, L15) |
+| R2 | SQL and driver types stay in the persistence crate | Partial (L1) |
+| R3 | tonic, prost and Temporal stay out of persistence | tonic and Temporal pass; prost fails (H1) |
+| R4 | Errors are translated once per boundary and leak no driver text | Translated once, but text leaks (H2) |
+| R5 | One clear transaction owner per use case | Pass |
+| R6 | The public surface is minimal | Partial (M10) |
+| R7 | Protos have one owner and one codegen site, and convert fallibly at the edge | Codegen passes; ownership is mixed (H1) |
+| R8 | Wire and stored formats can change independently | Fails (M2, M8) |
+| R9 | One layer owns retries and idempotency | Pass |
+| R10 | Tests exercise contracts, not internals | Mostly pass, see [[#Tests]] |
+
+Sources: [Rust API Guidelines checklist](https://rust-lang.github.io/api-guidelines/checklist.html) (C-CONV-TRAITS, C-GOOD-ERR, C-NEWTYPE, C-CUSTOM-TYPE, C-STRUCT-PRIVATE, C-STABLE), [Protobuf best practices](https://protobuf.dev/best-practices/dos-donts/), [gRPC status codes](https://grpc.io/docs/guides/status-codes/), [Temporal activities](https://docs.temporal.io/activities), and the repository's `AGENTS.md`, `crates/AGENTS.md` and `docs/rust-guidelines.txt`.
+
+**Every change to these crates** passes `cargo fmt`, `cargo clippy` with warnings as errors, and all tests. `.sqlx/` is regenerated when a query changes, and `scripts/check_postgres_schema.py` runs when a schema, lookup value or provider order changes.
+
+## Planned Fixes
+
+None of these loses or corrupts data today. The issue that fixes each one is in brackets, or in the last column. Three come first: the missing regression tests (ECHO-195), since most of the refactors wait for them, then database errors that reach callers and are not logged (ECHO-196), then time limits (ECHO-197), since a blocked request can hold a connection indefinitely. Fixes to corrections, words and character fields have IDs that start with C and are in [[Database Schema#Known gaps|Database Schema]].
+
+### High
+
+**H1. `postgres_db` owns Protobuf types and event routing.** (ECHO-202, ECHO-207)
+
+- Event messages are built and encoded in persistence: `CatalogueEvent` (`db/outbox.rs:15-16`, `413-424`), `AnimeStatusChangedNotification` (`db/anime.rs:694-731`), `EpisodeAiredNotification` (`db/episode.rs:1012-1031`).
+- NATS subjects are chosen there too: `db/anime_relations.rs:388`, `db/episode.rs:1148`, `db/anime_links.rs:1023`, `db/character.rs:1128`.
+- The public API exposes Protobuf: `to_proto_timestamp` (`db/anime.rs:844`), `encode_page_key_proto` (`db/provider_page.rs:325`), and the `LookupText` trait on proto enums (`db/lookup_text.rs:9-30`).
+- *Effect:* a wire change forces a persistence change, and the storage crate pulls in `prost` and, through `event_bus`, `async-nats`.
+- *Fix:* give `insert_outbox_row` an already encoded subject and payload, produced by an encoder the caller supplies. Key `LookupText` on domain enums in `echora_domain`.
+- *Constraint:* the outbox row must still be written in the save's transaction. The event contains values read under lock (version, database time), so the encoder has to run inside that transaction. Moving the insert to after the commit would be a regression.
+
+**H2. Internal error text goes to callers and is never logged.** (ECHO-196)
+
+- `map_db_error` (`svc/service.rs:80-93`) sends `err.to_string()` for every class, including `INTERNAL`. For database errors that is raw driver text (`db/error.rs:326`).
+- `Display` also appends the backtrace when one was captured (`db/error.rs:328-334`). Capture depends on `RUST_BACKTRACE` or `RUST_LIB_BACKTRACE` ([std::backtrace](https://doc.rust-lang.org/std/backtrace/index.html)). No Dockerfile or Compose file sets them, so this part is latent.
+- No RPC path logs an internal error, so the server has no record of it.
+- *Fix:* change `map_db_error`, not `Display`. `docs/rust-guidelines.txt` requires `Display` to print the backtrace. In the `INTERNAL` branch, log the full error and return a fixed message. Client-fault messages can keep the library's summary, without the backtrace.
+- ECHO-182 sends the Rust logs to Loki, where these errors become searchable.
+
+### Medium
+
+**M1. The service proto has no breaking-change check.** (ECHO-210) `.github/workflows/proto-stubs-check.yml:66-69` checks only `anime.proto`, `merge.proto` and `events.proto`. The step is named "Check wire compatibility of stored protos", so leaving out `postgres_service.proto` and `enrichment_service.proto` is deliberate. It still matters if callers and the server are deployed separately. *Fix:* decide which applies. If deployments can overlap, add both paths.
+
+**M2. Open approval requests are matched by encoded Protobuf bytes, with no database guarantee of uniqueness.** (ECHO-200)
+
+- `db/provider_page.rs:919-951` runs `SELECT EXISTS` and then `INSERT`; `963-985` closes requests by comparing the same bytes.
+- The table has only `UNIQUE (id, kind)` and a non-unique partial index on `created_at` (migration `20261118000002`). Only the page's advisory lock prevents duplicates.
+- *Fix:* store the page as columns in a side table, `dead_page_review`, with a unique index on the open rows. `approval_request.proposal` becomes empty for this kind. AI drafts already use a side table, and suggested edits get one too (ECHO-132). A unique index on the encoded bytes would stop duplicates but still depend on the byte encoding. The tables are in [[Database Schema#Approval, Corrections, AI Values and Outbox|Database Schema]].
+
+**M3. Temporary database failures look like bugs.** (ECHO-198)
+
+- `db/error.rs:353-385` classifies `40001` but not `40P01` (deadlock). `PoolTimedOut`, `PoolClosed` and `Io` also become `INTERNAL`. `23502` and `23P01` are unclassified.
+- *Effect today is small:* `update_service` retries `INTERNAL` and `UNAVAILABLE` alike, and `crates/postgres_service/README.md:56` documents "anything else" as `INTERNAL` and retried. The cost is in alerting and for any future caller.
+- *Fix:* add an `is_unavailable()` class that maps to `UNAVAILABLE`, and update the README table and the tests that pin the old mapping.
+
+**M4. Corrupt stored data is reported in three different ways.** (ECHO-199)
+
+- As `INVALID_ARGUMENT`, which blames the caller: `db/anime.rs:275-277`, `304-306`, `806-812`, `819-826`; `db/episode.rs:269-271`, `404`; `db/character.rs:216-218`; `db/episode_sync.rs:577-596`; `db/scheduling.rs:952`.
+- As a decode error, which becomes `INTERNAL`: `db/approval.rs:172-176`, `db/anime_reads.rs:497-524`.
+- As a skipped row with a warning: `db/scheduling.rs:233-248`.
+- *Fix:* add one `corrupt_data` kind.
+- *Trade-off:* `INVALID_ARGUMENT` is non-retryable for `update_service`, while `INTERNAL` and `DATA_LOSS` are retried up to 5 times. Make `DATA_LOSS` non-retryable in the client in the same change. [[#Tests that must be changed on purpose]] lists the tests that pin today's behaviour.
+
+**M5. Nothing has a time limit.** (ECHO-197)
+
+- The server sets no request timeout (`svc/main.rs:113-121`), and `connect_pool` sets only the connection count (`db/lib.rs:128-134`). PostgreSQL's `statement_timeout` and `lock_timeout` default to off.
+- The caller gives up after about 60 seconds, but a blocked statement can hold one of 10 connections (`svc/main.rs:73`) for longer. The outbox relay shares that pool.
+- *Fix:* set a lock limit, a statement limit and a request limit, each shorter than the next and all below 60 seconds. Migrations need their own connection without a statement limit, or a long one is cancelled at startup.
+
+**M6. Compression and hashing run on async worker threads.** (ECHO-204)
+
+- Decompression runs while the read snapshot is open: `db/anime.rs:346`, `db/episode.rs:319`, `db/character.rs:265`.
+- Compression and SHA-256 run in `db/provider_page.rs:532-540`.
+- `decompress_body` (`db/anime.rs:819-826`) has no output limit.
+- A work's pages measured 1.6 MB at the median and 6.6 MB at most, so a stall is short, see [[update_service#How page bodies travel|Update Service]]. *Fix:* fetch the rows, end the transaction, then decompress in `spawn_blocking` with a size limit.
+
+**M7. Domain rules live in the wrong crates.** (ECHO-208)
+
+- In `postgres_db`: relation ranking (`db/anime_relation_type.rs`), page ownership planning (`db/anime_links.rs:1067-1407`, `1971-2181`), dead-page thresholds (`db/provider_page.rs:24-35`), refresh backoff (`db/scheduling.rs:30-38`), and policies written inside SQL (`db/scheduling.rs:642-736`, `db/episode_airing.rs:201-209`, `db/episode.rs:717-719`). [[#What `postgres_db` does beyond SQL]] has the full list.
+- In `postgres_service`: provider URL parsing (`svc/anime_relations_mapping.rs:329-464`).
+- *Fix:* move pure decisions to `echora_domain` as functions over plain values. Keep locking, reading and writing in `postgres_db`.
+
+**M8. Change detection hashes Protobuf bytes.** (ECHO-213) `svc/anime_mapping.rs:382-473`, `svc/character_mapping.rs:188-250`, `svc/episode_mapping.rs:295-313`. Protobuf does not promise stable bytes, so a prost upgrade could make every record look changed. *Fix:* hash named fields in a fixed order. The switch itself saves every record again once, which is why it happens before launch. See [[echora_contracts#Encoded bytes are not an identity|Schema Ownership & Contracts]].
+
+**M9. Saving companies runs one query per cross-reference, three times.** (ECHO-134) Locks (`db/anime_relations.rs:1123-1131`), lookups (`1214-1231`) and upserts (`1280-1291`). Source materials in the same file already take their locks in one statement (`818-829`).
+
+**M10. Functions are public only for tests.** (ECHO-206) `link_anime_source_page` (`db/anime_relations.rs:240`), `delete_episode` (`db/episode.rs:1062`), `list_character_anime` (`db/character.rs:1170`), `encode_page_key_proto` (`db/provider_page.rs:325`) and `compute_responses_hash` (`db/provider_page.rs:461`) have no production caller outside the crate. *Fix:* put them behind the existing `test-util` feature, which `postgres_service` already enables for its tests. Do not simply make `compute_responses_hash` `pub(crate)`: its doctest holds the only fixed value for the page hash, and doctests reach only public items. Move that value to a unit test first.
+
+**M11. Eleven files and about 58 functions exceed the project's size limits** (ECHO-211) (500 code lines per file, 50 per function).
+
+| File | Code lines | | Function | Code lines |
+| --- | --- | --- | --- | --- |
+| `db/anime_links.rs` | 1,854 | | `build_save_anime_input` (`svc/anime_mapping.rs:58`) | 186 |
+| `db/anime_relations.rs` | 960 | | `sync_anime_streaming_sources` (`db/anime_schedule_and_stats.rs:830`) | 103 |
+| `db/anime_schedule_and_stats.rs` | 939 | | `read_related_anime` (`db/anime_reads.rs:698`) | 101 |
+| `db/character.rs` | 867 | | `record_page_sources` (`db/provider_page.rs:70`) | 100 |
+| `svc/service.rs` | 827 | | `save_anime_in_tx` (`db/anime.rs:472`) | 98 |
+| `db/episode.rs` | 804 | | `load_refresh_state` (`db/scheduling.rs:169`) | 96 |
+| `db/anime_reads.rs` | 782 | | `build_visible_anime` (`svc/read_mapping.rs:53`) | 94 |
+| `db/provider_page.rs` | 775 | | `plan_partial_moves` (`db/anime_links.rs:2086`) | 92 |
+| `db/scheduling.rs` | 621 | | `execute_anime_soft_delete` (`db/anime_links.rs:935`) | 91 |
+| `db/anime.rs` | 566 | | | |
+| `db/episode_sync_writes.rs` | 560 | | | |
+
+Many long functions are mostly SQL text or field lists. Split where responsibilities differ, not to meet a number.
+
+**M12. Closed value sets are passed as strings.** (ECHO-207) `db/anime.rs:109-117`, `db/episode.rs:89`, `db/anime_relations.rs:29-99`, `db/anime_details.rs:91-100`. Providers are read as text and then parsed (`db/anime.rs:275`, `db/episode.rs:269`, `db/character.rs:216`), although other queries already decode straight into `Provider`.
+
+**M13. Write models double as read models.** (ECHO-209) `*Input` types are returned from reads (`db/anime_reads.rs:15-21`, `60-159`; `db/episode_reads.rs:47-51`; `svc/read_mapping.rs:5-11`). One field is always empty on that path: `title: None` at `db/anime_reads.rs:918`.
+
+### Low
+
+| ID | What is wrong | Where | Issue |
+| --- | --- | --- | --- |
+| L1 | The service names `sqlx::PgPool` | `svc/service.rs:22`, `98`, `110`; `svc/outbox_relay.rs:41`, `210` | ECHO-203 |
+| L2 | The crate documentation understates what `postgres_db` does | `db/lib.rs:1` | ECHO-203 |
+| L3 | A shared entity-type mapper always reports a `relation_claim` error, even for other RPCs | `svc/anime_relations_mapping.rs:285-296`; used at `svc/service.rs:483`, `524`, `556`, `636`, `735` | ECHO-203 |
+| L4 | UUID parsing is repeated although `parse_uuid_arg` exists, and `map_key_error` detours through a database error | `svc/service.rs:173`, `250`, `308`, `330`, `606`, `824`, `980-982` | ECHO-203 |
+| L5 | `sort_unique` and `sort_unique_strings` are the same function; near-identical per-entity SQL is repeated (the SQL stays, since sqlx checks each query at build time) | `db/character.rs:1203`, `db/anime_details.rs:198`; `db/provider_page.rs:684-748`; `db/scheduling.rs:386-525` | ECHO-203 |
+| L6 | Hand-written FNV-1a lock key, and one lock query per pair | `db/graph_projection.rs:12-32`, `64-68` | ECHO-203 |
+| L7 | Hand-written hex encoding | `db/provider_page.rs:475-480` | ECHO-203 |
+| L8 | Outbox rows are inserted one at a time in loops | `db/anime_relations.rs:385-396`, `db/character.rs:1124-1137`, `db/episode.rs:1145-1156` | ECHO-205 |
+| L9 | Three near-identical lock statements | `db/anime_relations.rs:596-607`, `633-643`, `818-829` | ECHO-203 |
+| L10 | The proto list is written twice in the build script | `crates/echora_protos/build.rs:4-8`, `17-19` | ECHO-203 |
+| L11 | Weak wire types: provider, season and IDs as strings; no `reserved` statements | `protos/postgres_service/v1/postgres_service.proto`, `protos/shared_proto/v1/*.proto` | ECHO-210 |
+| L12 | Several RPCs return lists with no page limit | `ListEpisodes`, `ListUpcomingEpisodes`; batch size also unbounded in `CreateAnime`, `RelinkPages`, `FindEntitiesByPages` | ECHO-210 |
+| L13 | Three rules for `merge_version`: above 0, at least 0, and unchecked | `svc/service.rs:1100-1105`; `db/episode.rs:633`, `db/character.rs:542`; anime save | ECHO-210 |
+| L14 | The outbox relay polls every second, so an event waits up to a second | `svc/outbox_relay.rs` | ECHO-215 |
+| L15 | `service.rs` and the mapping modules import each other | `svc/service.rs`, `svc/*_mapping.rs` | ECHO-211 |
+| L16 | Health is registered under the health service's own name, and is not set to "not serving" on shutdown. The Docker probe checks only the empty name, so it works today | `svc/main.rs:92-95`, `docker/docker-compose.dev.yml:363` | ECHO-201 |
+| L17 | Page bodies are decompressed for the reply and then gzip-compressed again by tonic | `db/anime.rs:346`, `svc/main.rs:103-104` | ECHO-212 |
+
+### Still open
+
+- **Time limits.** Which values the lock, statement and request limits have. They must stay below the Update Service's 60 seconds and still allow the largest saves. (ECHO-197)
+- **Unreadable stored data.** Whether it returns `DATA_LOSS`, and whether a refresh keeps skipping such rows. (ECHO-199)
+- **Contract checks and request limits.** Which of them are wanted before launch. (ECHO-210)
+- **Dropped companies.** A company with no role or no link is dropped silently today. Whether that is logged, or intended. (ECHO-208)
+
+## Built-in Features to Use
+
+Each row was checked against documentation or source for the pinned version.
+
+### Rust `std` and utility crates
+
+| Where | Today | Built-in | Reference |
+| --- | --- | --- | --- |
+| `db/provider_page.rs:475-480` | Loop writing `{byte:02x}` | `format!("{digest:x}")`, from `LowerHex` on the digest's `GenericArray`. The three hash functions in `svc/` already do this | [`LowerHex`](https://doc.rust-lang.org/std/fmt/trait.LowerHex.html), `generic-array` 0.14 |
+| `db/anime.rs:819-826` | `read_to_end` with no limit | `std::io::Read::take(limit)`, with an error when the limit is reached | [`Read::take`](https://doc.rust-lang.org/std/io/trait.Read.html#method.take) |
+| `db/anime.rs:346`, `db/provider_page.rs:532-540` | CPU work on async workers | `tokio::task::spawn_blocking`, with a semaphore to limit parallel work | [tokio 1.54.1](https://docs.rs/tokio/1.54.1/tokio/task/fn.spawn_blocking.html) |
+
+### SQL and PostgreSQL
+
+| Where | Today | Built-in | Reference |
+| --- | --- | --- | --- |
+| `db/provider_page.rs:919-951` | `SELECT EXISTS`, then `INSERT`, comparing encoded bytes | A side table with the page's columns and a unique index `WHERE status = 'open'`. A foreign key with `ON UPDATE CASCADE` keeps its status equal to the request's | [Partial indexes](https://www.postgresql.org/docs/19/indexes-partial.html), [foreign keys](https://www.postgresql.org/docs/19/ddl-constraints.html#DDL-CONSTRAINTS-FK) |
+| `db/lib.rs:128-134` | No time limits | `PgConnectOptions::options` with `statement_timeout` and `lock_timeout`; `PoolOptions::acquire_timeout` (30 s by default) | [`PgConnectOptions`](https://docs.rs/sqlx/0.8.6/sqlx/postgres/struct.PgConnectOptions.html), [`PoolOptions`](https://docs.rs/sqlx/0.8.6/sqlx/pool/struct.PoolOptions.html), [PostgreSQL timeouts](https://www.postgresql.org/docs/19/runtime-config-client.html) |
+| `db/error.rs:353-385` | Two hand-checked codes | `DatabaseError::kind()` covers unique, foreign key, not-null and check. It has no exclusion variant, so `23P01`, `40P01`, `55P03` and `57014` still need `code()` | [`DatabaseError`](https://docs.rs/sqlx/0.8.6/sqlx/error/trait.DatabaseError.html), [error codes](https://www.postgresql.org/docs/19/errcodes-appendix.html) |
+| `db/anime_relations.rs:1123-1131`, `1214-1231`, `1280-1291` | Query per cross-reference | One statement over `UNNEST($1::text[], $2::text[])`. The upserts can keep `ON CONFLICT DO SELECT` (new in PostgreSQL 19, already used here) | [`INSERT`](https://www.postgresql.org/docs/19/sql-insert.html), [array functions](https://www.postgresql.org/docs/19/functions-array.html) |
+| `db/anime.rs:275`, `db/episode.rs:269`, `db/character.rs:216` | Read text, then `.parse()` | Column override `AS "provider!: Provider"`, using the `Type` and `Decode` already in `echora_domain/src/sql.rs` | [`sqlx::Type`](https://docs.rs/sqlx/0.8.6/sqlx/trait.Type.html) |
+| `db/graph_projection.rs:12-32` | Hand-written FNV-1a | `hashtextextended`, already used for the crate's other locks. It changes the lock keys, so old and new servers would not exclude each other during a rolling deployment. That is safe before launch, so it is part of ECHO-203 | [Advisory lock functions](https://www.postgresql.org/docs/19/functions-admin.html) |
+| `svc/outbox_relay.rs` | Polling every second | `PgListener` with `pg_notify`. Polling stays as a slower fallback, since notifications are lost while disconnected (ECHO-215) | [`PgListener`](https://docs.rs/sqlx/0.8.6/sqlx/postgres/struct.PgListener.html), [`NOTIFY`](https://www.postgresql.org/docs/19/sql-notify.html) |
+
+**Checked and left alone:**
+
+- `pg_advisory_xact_lock` is correct. sqlx's `PgAdvisoryLock` holds only session-level locks, which outlive a rollback ([explicit locking](https://www.postgresql.org/docs/current/explicit-locking.html)).
+- The source material cross-reference statement (`db/anime_relations.rs:1034-1057`) updates conditionally, which `DO SELECT` cannot do.
+
+### gRPC and Protobuf
+
+| Where | Today | Built-in | Reference |
+| --- | --- | --- | --- |
+| `svc/main.rs:113` | No request limit | `Server::timeout`. In 0.14.9 an expired request returns `CANCELLED`, which `update_service` treats as retryable. Set it below the caller's 60 s | [`Server`](https://docs.rs/tonic/0.14.9/tonic/transport/server/struct.Server.html) |
+| `svc/main.rs:92-95` | Health registered for the health service | `set_serving::<PostgresServiceServer<PostgresGrpcService>>()`, and `set_not_serving` on shutdown | [`HealthReporter`](https://docs.rs/tonic-health/0.14.9/tonic_health/server/struct.HealthReporter.html), [gRPC health checking](https://grpc.io/docs/guides/health-checking/) |
+| `svc/service.rs:80-93` | Error details only as text | `tonic_types::StatusExt` for typed details. **Optional:** needs a new direct dependency, and no caller reads details today | [`StatusExt`](https://docs.rs/tonic-types/0.14.9/tonic_types/trait.StatusExt.html) |
+| `crates/echora_protos/build.rs:4-8` | Five `rerun-if-changed` lines | One line for the `../../protos` directory, which Cargo scans. It would also rerun for unrelated protos | [Build scripts](https://doc.rust-lang.org/cargo/reference/build-scripts.html) |
+| `crates/echora_protos/build.rs:13` | `bytes` fields become `Vec<u8>` | `prost_build::Config::bytes` for `PageResponse.body` | [`Config`](https://docs.rs/prost-build/0.14.6/prost_build/struct.Config.html) |
+
+**Two built-ins that do not do what their names suggest:**
+
+- `emit_rerun_if_changed` in `tonic-prost-build` 0.14.9 is stored but never read, so the manual `rerun-if-changed` output is still needed.
+- The `chrono` feature of `prost-types` 0.14.6 converts only `Duration`, not `Timestamp`. `to_proto_timestamp` already uses the best available route, [`Timestamp: From<SystemTime>`](https://docs.rs/prost-types/0.14.6/prost_types/struct.Timestamp.html). `parse_proto_timestamp` (`svc/anime_mapping.rs:480-488`) has no direct replacement that keeps its range checks.
+
+No Temporal built-in is missing, because neither crate uses Temporal and neither should. The contract with the Update Service is in [[update_service#gRPC status codes are the retry contract|Update Service]].
+
+## Performance Options
+
+None of these were benchmarked. Measure before doing any of them for speed. ECHO-212 decides which are worth making, with the benchmark of ECHO-136 (`docs/postgres_service_benchmark_plan.md`).
+
+| Option | Gain | Trade-off |
+| --- | --- | --- |
+| Batch the company statements (M9, ECHO-134) | Three round trips instead of three per cross-reference | Must keep the sorted lock order, or saves can deadlock. No test covers two saves sharing a company at once, see [[#Regression risk]] |
+| Batch outbox inserts (L8, ECHO-205) | One round trip per save | Must keep insertion order, since the relay publishes in that order |
+| Decompress after the snapshot ends (M6, ECHO-204) | Shorter transactions, no stalled workers | Holds compressed rows in memory briefly |
+| `Bytes` for page bodies (ECHO-212) | No body copy when decoding | Field type changes for every Rust caller |
+| Combine reads in `read_visible_anime` (about 17 to 23 queries in sequence, ECHO-212) | Fewer round trips | Larger queries that are harder to read; a snapshot uses one connection, so they cannot run in parallel |
+| Replace correlated subqueries (`db/anime_reads.rs:878-886`, `934-939`) with a join (ECHO-212) | Fewer index lookups | Check with `EXPLAIN ANALYZE` first |
+| Separate pool for the relay (ECHO-197, ECHO-212) | A busy service cannot starve the relay | More connections |
+
+**Strengths to keep:** one owned transaction per use case with a documented lock order, read-only repeatable-read snapshots, a lease-fenced outbox using `FOR UPDATE SKIP LOCKED`, no open transaction during NATS calls, compile-checked SQL, and writes that touch only changed rows.
+
+## Tests
+
+> **Linear:** ECHO-195, ECHO-214
+
+The two crates have 399 tests, all against real PostgreSQL and NATS, with no mocks: 223 in `crates/postgres_db/tests`, 60 inline in `postgres_db`, 111 inline in `postgres_service`, and 5 in `crates/postgres_service/tests/server.rs`. A further 55 doctests run with them.
+
+The baseline for the refactors, at commit `ee93fb3e`, against throwaway PostgreSQL 19 and NATS 2.15.3 containers with `SQLX_OFFLINE=true`:
+
+| Check | Result |
+| --- | --- |
+| `cargo fmt --all --check` | Pass |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Pass |
+| `cargo test -p postgres_db -p postgres_service --locked` | 454 passed, 0 failed, 0 ignored (399 tests and 55 doctests) |
+
+Coverage was not measured for this baseline. CI requires at least 99% line coverage.
+
+### What the suite pins, by area
+
+| Area | Behaviour that must survive |
+| --- | --- |
+| Anime save | An unchanged hash writes no content, but records `merge_version` and clears the merge request. A refused save writes no child rows. Changed saves touch only changed rows. AI-only fields survive a save |
+| Episodes | An episode missing from a save is deleted only when nothing else holds it, and a returning one is restored. Unchanged episodes stay unlocked. Differences below a microsecond are not changes. "Aired" is notified once, never for a future or unset date |
+| Characters | A save that names a page waits for a link in progress on it. Graph edges follow page ownership. Unmerged characters get version bumps but no events |
+| Page links | Create, relink and delete are safe to retry: a retry reports no change and sends no second event. Swaps work in one request. Refusals name the page and the rule |
+| Provider pages | Page rows locked by others are skipped where the page is not owned. Older observations do not overwrite newer ones. Repeated "not found" answers open one review, and a successful fetch closes it |
+| Scheduling | Backoff doubles from two hours up to 168 hours and resets on success. Due rules depend on status, age and merge version. A merge request is cleared only when the refresh saw it. Paging uses a cursor with sub-second times |
+| Airing | Hiatus, rerun, episode 0, undated, finished, retry window and already-notified cases are each fixed |
+| Relay | Nothing is claimed while NATS is down. A missing stream releases rows without counting a failure. A refused row is parked at 10 failures and counted in a metric. The relay restarts after a panic |
+| gRPC mapping | An unknown stored value gives `INTERNAL`. A related link with an invalid address is skipped with a warning, but the work's own invalid page is refused. Companies and source materials without a usable link are dropped |
+| Reads | Lists sort by code point, not by locale. A work that was never merged, or was deleted, is not found |
+| Schema | Migrations can run twice. Every identifier is under 63 bytes, which also applies to any new index |
+
+### Behaviour that must not change
+
+| Contract | Guard tests |
+| --- | --- |
+| Stored event bytes | `generated_event_types_read_and_write_stored_outbox_bytes`, `generated_episode_aired_notification_reads_and_writes_stored_outbox_bytes` |
+| Event order, version and ID | `load_and_save_anime_enforce_versions_hashes_visibility_and_outbox`, `load_and_save_anime_full_lifecycle`, `save_episode_handles_create_noop_update_and_version_conflict` |
+| Event and save share one transaction time | `save_anime_timestamps_share_transaction_time`, `save_episode_timestamps_share_transaction_time` |
+| Events for dependent works and characters | `create_anime_links_source_pages_notifies_relating_works_and_characters`, `delete_anime_cleans_links_relations_edges_notifies_dependents_and_supports_retry` |
+| Page key bytes and timestamps | `encode_page_key_proto_matches_protobuf_wire_format`, `to_proto_timestamp_keeps_seconds_and_nanos_before_and_after_epoch` |
+| Enum text matches the lookup tables | `lookup_text_every_proto_enum_value_exists_in_lookup_table`, `lookup_text_every_relation_enum_value_exists_in_lookup_table`, `graph_edge_shape_lists_relations_inverses_company_roles_and_fixed_links_both_ways` |
+| Lock order | All `*_never_deadlocks` tests, `save_anime_related_works_saved_together_never_deadlock`, `save_anime_two_anime_sharing_rows_saved_at_once_both_succeed`. **None shares a company or source material** |
+| Lock key text | Tests take the same locks with raw SQL, such as `mal:anime:21` and `source_material_xref:mal:N`. `pair_advisory_lock_key_is_symmetric` checks only symmetry and distinctness |
+| Only changed rows are written | `save_anime_changed_values_rewrite_only_their_rows_and_read_back`, `save_anime_removed_entries_delete_only_their_rows`, `save_anime_changed_member_count_rewrites_only_its_statistics_row`, `sync_anime_episodes_bulk_diff_skips_locks_on_unchanged_and_handles_restore_and_conflicts` |
+| Relay claims | `claim_outbox_rows_concurrent_relays_never_claim_same_row`, and the outbox relay suite |
+| Approval lifecycle | `decide_approval_*`, `store_page_tracks_failures_and_dead_page_reviews`, `store_page_closes_open_dead_page_approval_on_recovery` |
+| Company and source material identity, one save at a time | `save_anime_shared_xrefs_reuse_stored_source_material_and_company`, `save_anime_xrefs_naming_two_stored_rows_returns_invalid_argument`, `save_anime_and_link_page_persist_relations_xrefs_and_graph_edges` |
+| Real merge output reads back unchanged | `save_anime_recorded_merge_of_real_pages_reads_back_as_merged`, using a recorded enrichment result |
+| What a record hash ignores and tracks | `compute_save_record_hash_*`, `compute_save_character_hash_ignores_order_and_read_fields_and_tracks_content` |
+| Fixed hash values | `compute_save_character_hash_empty_character_is_version_and_padded_lowercase_hex`, and the doctest on `compute_responses_hash` |
+| Query plan | `read_episode_airing_reads_only_rows_of_its_episode_and_work`. No other query has one |
+
+### Tests that must be changed on purpose
+
+These pin behaviour that a planned fix changes. A failure here is expected; a failure elsewhere is a regression.
+
+| Fix | Tests |
+| --- | --- |
+| H1 | The two stored-byte tests move with the encoder. Their bytes must not change |
+| H2 | None. `every_rpc_database_failure_returns_internal` checks only codes. `display_captured_backtrace_follows_summary` must **not** change. `map_db_error_unique_violation_returns_failed_precondition` needs the constraint name in the message, and `map_db_error_maps_precondition_failed_to_failed_precondition` needs the refusal text, so only the `INTERNAL` message can become fixed text |
+| M2 | The two `store_page_*` approval tests, which compare proposal bytes, and `decide_approval_invalid_request_returns_error` |
+| M3 | `error_kind_predicates_match_variants` and `map_db_error_maps_error_kinds_to_expected_grpc_codes` (both pin `PoolTimedOut`), `every_rpc_database_failure_returns_internal`, and `relay_batch_closed_pool_names_claim_step` if the error text changes. `from_database_error_classifies_sqlstate` needs new cases, not changed ones |
+| M4, reported as `INVALID_ARGUMENT` | `load_anime_stored_invalid_episode_address_returns_invalid_argument`, `load_anime_stored_episode_page_url_not_url_returns_invalid_argument`, `helpers_reject_unknown_values_and_corrupt_gzip` |
+| M4, reported as a database or decode error | `decide_approval_invalid_request_returns_error`, `build_episode_range_input_non_canonical_range_returns_decode_error_naming_song`, `approval_kind_decode_rejects_unknown_stored_value` |
+| M4, skipped | `load_refresh_state_and_record_refresh_cover_all_entities_and_outcomes`, only if the malformed page key is no longer skipped |
+| M7 | Inline tests move with their rule. Many check exact message text, such as `relink_pages_rename_refused_requests_return_meaningful_errors` |
+| M8 | The empty-character hash, and the character tests that check the `1:` prefix |
+| M10 | Tests that exercise only a test helper: `link_anime_source_page_*`, `concurrent_link_anime_source_page_on_mutually_related_works_never_deadlocks`, `delete_episode_soft_deletes_cleans_links_and_writes_outbox` |
+| M12 | `build_visible_*_unknown_*_returns_internal`, `read_enum_number_*`. With typed records these states cannot be built, so the check moves to decoding |
+| M13 | Read tests that compare results with `*Input` values, such as `read_visible_anime_returns_every_saved_field` |
+| L3 | `map_entity_type_proto_numbers_return_entity_types`, which pins the `relation_claim` text |
+| L4 | `build_page_observation_unset_or_unknown_key_value_lists_accepted_values`, which pins the `invalid argument: ` prefix added by the detour |
+| L5 | `sort_unique_strings_deduplicates_and_sorts` and `sort_unique_returns_sorted_values_once` become one test |
+
+### Regression risk
+
+| Area | Risk | Reason |
+| --- | --- | --- |
+| Company batching (M9) | High | Sequential behaviour is well covered. Two saves sharing a company or source material at once are not covered at all, and that is where a wrong lock order would show |
+| Moving event encoding (H1) | High | Bytes, order and shared transaction time are covered. A failed save leaving no event is not |
+| Time limits (M5) | High | No coverage, and most tests cannot give any: `#[sqlx::test]` builds its own pool, so settings made in `connect_pool` reach only the server binary tests |
+| Record hash changes (M8) | High | Hashes are compared only with each other, apart from the empty character. A format change that rewrites every record could pass |
+| Outbox batching (L8) | Medium | Event order is covered for a single entity, but not across several dependents. `tests/outbox.rs` covers the relay, not saving |
+| Error mapping (M3, M4) | Medium | Well covered here; the effect on Temporal retries is in another crate. The deadlock tests accept only success or a version conflict, so do not hide `40P01` behind a retry |
+| Character fields as rows (ECHO-217) | Medium | Corrections to `attributes.<name>` work today because each name has one value. As a list they would be ignored (C1), so corrections must change in the same issue |
+| Moving rules to `echora_domain` (M7) | Medium | Broad coverage, but the scheduling rules live in SQL and are tested only through the database |
+| Server settings (L16, L17) | Medium | No test covers health, compression or message limits in `main.rs` |
+| Hiding test helpers (M10) | Low | `create_anime`, `relink_pages` and `delete_anime` have their own link and deadlock tests |
+
+### Missing tests
+
+The struck-through ones are built (ECHO-195). The others come with the change they protect.
+
+1. An `INTERNAL` status contains no driver text, and the server logs the error. (ECHO-196)
+2. `40P01`, `23502`, `23P01`, `55P03` and `57014` are classified as intended. (ECHO-198)
+3. A blocked statement ends at the configured limit and its connection returns to the pool. The test must use `connect_pool`, not the pool from `#[sqlx::test]`. (ECHO-197)
+4. The database refuses a second open review for one page, without relying on the advisory lock. Today's test repeats the answer one at a time. (ECHO-200)
+5. ~~A fixed hash for a filled-in anime, episode and character. (ECHO-195)~~
+6. An oversized gzip body is refused. (ECHO-204)
+7. Health status by service name, and on shutdown. (ECHO-201)
+8. ~~A failed save leaves no outbox row. Existing rollback tests check entity rows only. (ECHO-195)~~
+9. Two concurrent saves sharing several companies and source materials, listed in opposite orders, both succeed and create each shared row once. (ECHO-134)
+10. ~~One save that notifies several dependents writes its events in a fixed order. (ECHO-195)~~
+11. ~~`ListAnimeSourcePages` during a database failure. It is the only one of 26 RPCs missing from `every_rpc_database_failure_returns_internal`. (ECHO-195)~~
+12. ~~Corrections in the Enrichment Service: a list field, a map key, a single value and `episode_number`. The first and last pin behaviour that ECHO-132 changes on purpose. (ECHO-195)~~
+
+### Problems in the tests themselves
+
+ECHO-214 fixes these, apart from the test-only functions, which are ECHO-206.
+
+- `svc/service.rs` holds about 2,600 lines of inline tests, some with raw SQL that repeats schema knowledge. Moving them to `crates/postgres_service/tests/` would help navigation, but tests of private functions must stay inline.
+- `scheduling_and_read_rpcs_cover_success_and_error_paths` calls most of the RPCs in one test, so one early failure hides the rest. Split it before changing scheduling.
+- Test-only public functions (M10) act as fixtures in most integration files and in `svc/service.rs`. `test-util` is the right home.
+- `save_character_named_page_being_linked_waits_for_link` relies on a 300 ms sleep. On a slow machine it can pass without proving the wait.
+- Using real services instead of mocks is a strength and should stay.
+
 ## Security
 
 Nothing is authenticated in local development. Before any shared deployment:

@@ -572,4 +572,33 @@ mod tests {
             compute_save_character_hash(&edited)
         );
     }
+
+    #[test]
+    fn compute_save_character_hash_filled_character_keeps_fixed_hash() {
+        use crate::service::shared_proto::v1::{EntityType, VoiceActor};
+
+        let character = Character {
+            id: Some("0190e4c2-0000-7000-8000-000000000002".to_owned()),
+            entity_type: EntityType::Character as i32,
+            voice_actors: vec![VoiceActor {
+                name: "Mayumi Tanaka".to_owned(),
+                native_name: Some("田中 真弓".to_owned()),
+                id: Some("0190e4c2-0000-7000-8000-000000000003".to_owned()),
+                language: Some("ja".to_owned()),
+                image: Some("https://cdn.example/tanaka.jpg".to_owned()),
+                biography: Some("Voice actor from Tokyo".to_owned()),
+                birth_date: Some("1955-01-15".to_owned()),
+                blood_type: Some("B".to_owned()),
+                character_assignments: vec!["Monkey D. Luffy".to_owned()],
+                sources: vec!["https://myanimelist.net/people/75".to_owned()],
+            }],
+            spoilers: Some("Awakens Gear 5".to_owned()),
+            ..build_character()
+        };
+
+        assert_eq!(
+            compute_save_character_hash(&character),
+            "1:117ec62f769f71d71210efd929826107db4630ca37c46b4bfce2d17019485486"
+        );
+    }
 }
