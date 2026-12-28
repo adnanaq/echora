@@ -68,13 +68,13 @@ A blocked or slow request ends at a known limit and gives its connection back. E
 | Statement (`statement_timeout`) | 10 s | PostgreSQL cancels the statement, `INTERNAL` | Far above any statement of the largest work's save, and low enough to free a connection soon |
 | Request (`Server::timeout`) | 20 s | The request is dropped and its transaction rolled back, `CANCELLED` | Leaves room for a connection wait and a full statement. The Update Service gives up on its shortest calls after 30 s |
 
-Neither PostgreSQL nor `sqlx` runs a canceled statement again. The caller does, since a save is one transaction and has to run from its start. The Update Service retries both statuses. A caller that sends a shorter `grpc-timeout` gets its own limit instead of the 20 seconds.
+Neither PostgreSQL nor `sqlx` runs a canceled statement again. The caller does, since a save is one transaction and has to run from its start. The Update Service retries both statuses. A caller that sends a shorter `grpc-timeout` gets its own limit instead of the 20 seconds. PostgreSQL does not notice that a request was dropped, so a statement still running keeps its connection until it finishes or reaches its own limit.
 
 `postgres_db::connect_pool` sets the first three on every connection, and `src/main.rs` sets the request limit. A build fails when a changed value breaks their order.
 
 Requests share 10 connections, and the outbox relay has one of its own, so blocked requests never stop events from being published.
 
-Migrations run on a connection without limits, since building an index can take minutes and a second service starting at the same time waits for the first. A migration that changes a table in use sets its own `lock_timeout`, so it does not hold up every other query while it waits.
+Migrations run on a connection that turns both PostgreSQL limits off, whatever the role or database sets, since building an index can take minutes and a second service starting at the same time waits for the first. A migration that changes a table in use sets its own `lock_timeout`, so it does not hold up every other query while it waits.
 
 ## Traces
 

@@ -1,4 +1,4 @@
-//! Integration tests for the time limits `connect_pool` sets and `run_migrations` leaves out.
+//! Integration tests for the time limits `connect_pool` sets and `run_migrations` turns off.
 //!
 //! `#[sqlx::test]` builds its own pool without any limit, so every test here opens the pool it
 //! checks with `connect_pool`.
@@ -155,6 +155,15 @@ async fn connect_pool_transaction_dropped_while_beginning_keeps_next_write(pool:
 
 #[sqlx::test(migrations = false)]
 async fn run_migrations_waiting_past_every_limit_still_applies_schema(pool: PgPool) {
+    sqlx::raw_sql(
+        "DO $$ BEGIN
+             EXECUTE format('ALTER DATABASE %I SET lock_timeout = 1000', current_database());
+             EXECUTE format('ALTER DATABASE %I SET statement_timeout = 1000', current_database());
+         END $$",
+    )
+    .execute(&pool)
+    .await
+    .expect("set the database's own limits");
     let database_url = pool.connect_options().to_url_lossy();
     let mut other_service = pool.acquire().await.expect("connect");
     other_service.lock().await.expect("take the migration lock");
