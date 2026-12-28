@@ -20,7 +20,8 @@ use postgres_db::{
 };
 use prost::Message as _;
 use sqlx::PgPool;
-use tonic::{Request, Response, Status};
+use tonic::{Code, Request, Response, Status};
+use tracing::Level;
 use url::Url;
 use uuid::Uuid;
 
@@ -69,6 +70,9 @@ use shared_proto::v1::{
 /// Maximum gRPC message size (64 MiB) for RPCs carrying raw provider page bodies.
 pub const MAX_PAGE_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
+/// Message of every `INTERNAL` status that [`map_db_error`] returns.
+const INTERNAL_ERROR_MESSAGE: &str = "internal database error";
+
 /// Maps a `postgres_db::Error` into a `tonic::Status` in one place.
 ///
 /// A rule violation is the caller's to fix, so it never maps to `INTERNAL`, which callers retry.
@@ -77,19 +81,30 @@ pub const MAX_PAGE_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 ///   such as an undeleted episode with the same number.
 /// - A foreign-key violation is `INVALID_ARGUMENT`, since the request names a value the
 ///   lookup tables do not have.
+///
+/// These statuses keep the error's message, without its backtrace. Every other error is the
+/// service's own failure. It is logged here in full, and the caller gets `INTERNAL` with a
+/// fixed message, so database details stay on the server.
 #[must_use]
 pub fn map_db_error(err: &postgres_db::Error) -> Status {
-    if err.is_version_conflict() {
-        Status::aborted(err.to_string())
+    let code = if err.is_version_conflict() {
+        Code::Aborted
     } else if err.is_not_found() {
-        Status::not_found(err.to_string())
+        Code::NotFound
     } else if err.is_invalid_argument() || err.is_foreign_key_violation() {
-        Status::invalid_argument(err.to_string())
+        Code::InvalidArgument
     } else if err.is_unique_violation() || err.is_precondition_failed() {
-        Status::failed_precondition(err.to_string())
+        Code::FailedPrecondition
     } else {
-        Status::internal(err.to_string())
-    }
+        tracing::event!(
+            name: "postgres_service.database.failed",
+            Level::ERROR,
+            error.message = %err,
+            "a database operation failed: {{error.message}}",
+        );
+        return Status::internal(INTERNAL_ERROR_MESSAGE);
+    };
+    Status::new(code, err.format_without_backtrace())
 }
 
 /// Implements `PostgresService` gRPC RPCs backed by `postgres_db`.
@@ -1178,6 +1193,7 @@ mod tests {
     use std::collections::HashMap;
 
     use tonic::metadata::MetadataValue;
+    use tracing_test::traced_test;
 
     use echora_domain::EntityType;
 
@@ -2095,6 +2111,66 @@ mod tests {
             map_db_error(&postgres_db::Error::from(sqlx::Error::PoolTimedOut)).code(),
             tonic::Code::Internal
         );
+    }
+
+    #[traced_test]
+    #[test]
+    fn map_db_error_database_failure_logs_error_and_returns_fixed_message() {
+        let database_failure = postgres_db::Error::from(sqlx::Error::PoolTimedOut);
+
+        let status = map_db_error(&database_failure);
+
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert_eq!(status.message(), "internal database error");
+        logs_assert(|log_lines: &[&str]| {
+            let [error_line] = log_lines else {
+                return Err(format!("expected one log line, found {log_lines:?}"));
+            };
+            if error_line.contains("ERROR")
+                && error_line.contains(&sqlx::Error::PoolTimedOut.to_string())
+            {
+                Ok(())
+            } else {
+                Err(format!("the log line misses the real error: {error_line}"))
+            }
+        });
+    }
+
+    #[traced_test]
+    #[test]
+    fn map_db_error_caller_mistakes_keep_message_and_log_nothing() {
+        for (caller_mistake, expected_message) in [
+            (
+                postgres_db::Error::version_conflict("stale"),
+                "version conflict: stale",
+            ),
+            (postgres_db::Error::not_found(), "record not found"),
+            (
+                postgres_db::Error::invalid_argument("bad address"),
+                "invalid argument: bad address",
+            ),
+            (
+                postgres_db::Error::foreign_key_violation("unknown provider"),
+                "foreign key constraint violation: unknown provider",
+            ),
+            (
+                postgres_db::Error::unique_violation("episode_number_uniq"),
+                "unique constraint violation: episode_number_uniq",
+            ),
+            (
+                postgres_db::Error::precondition_failed("page already owned"),
+                "precondition failed: page already owned",
+            ),
+        ] {
+            assert_eq!(map_db_error(&caller_mistake).message(), expected_message);
+        }
+        logs_assert(|log_lines: &[&str]| {
+            if log_lines.is_empty() {
+                Ok(())
+            } else {
+                Err(format!("expected no log lines, found {log_lines:?}"))
+            }
+        });
     }
 
     #[test]
