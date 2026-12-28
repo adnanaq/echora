@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT reason, hiatus_from, hiatus_until\n         FROM anime_hiatus WHERE anime_id = $1\n         ORDER BY recorded_at DESC, id DESC LIMIT 1",
+  "query": "SELECT reason, hiatus_from, hiatus_until\n         FROM anime_hiatus\n         WHERE anime_id = $1\n           AND ended_at IS NOT NULL\n           AND (hiatus_from IS NULL OR hiatus_from <= (ended_at AT TIME ZONE 'UTC')::date)\n         ORDER BY hiatus_from DESC NULLS LAST",
   "describe": {
     "columns": [
       {
@@ -48,5 +48,5 @@
       true
     ]
   },
-  "hash": "8810a915c6f42cdf0ecd2ba36e89069ab1f441cc3842dd10b51baf0d2e93fec7"
+  "hash": "59a29cf6aa31dda397251c6281a978cffb0c7cf517fd15ceae62ade211f9e033"
 }

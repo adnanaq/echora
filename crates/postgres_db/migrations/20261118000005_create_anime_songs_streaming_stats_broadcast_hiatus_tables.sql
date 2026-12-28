@@ -127,13 +127,19 @@ CREATE INDEX anime_broadcast_next_episode_idx
   ON anime_broadcast(next_episode_at)
   WHERE next_episode_at IS NOT NULL;
 
+-- One row per hiatus of a work, told apart by its start date. hiatus_until is the end date the
+-- provider gave. ended_at is when a save found the hiatus removed or replaced by another one, and
+-- it is empty while this is the work's current hiatus.
 CREATE TABLE anime_hiatus (
   id            bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   anime_id      uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
   reason        text,
   hiatus_from   date,
   hiatus_until  date,
-  recorded_at   timestamptz NOT NULL DEFAULT now()
+  recorded_at   timestamptz NOT NULL DEFAULT now(),
+  ended_at      timestamptz,
+  CONSTRAINT anime_hiatus_start_key UNIQUE NULLS NOT DISTINCT (anime_id, hiatus_from)
 );
 
-CREATE INDEX anime_hiatus_latest_idx ON anime_hiatus(anime_id, recorded_at DESC);
+-- A work has at most one current hiatus.
+CREATE UNIQUE INDEX anime_hiatus_current_key ON anime_hiatus(anime_id) WHERE ended_at IS NULL;

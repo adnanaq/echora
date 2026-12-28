@@ -147,6 +147,7 @@ pub(crate) fn build_visible_anime(record: VisibleAnimeRecord) -> Result<VisibleA
         anime: Some(anime),
         version: record.version,
         next_refresh_at: record.next_refresh_at.map(to_proto_timestamp),
+        past_hiatuses: record.past_hiatuses.into_iter().map(build_hiatus).collect(),
     })
 }
 
@@ -443,7 +444,7 @@ fn build_broadcast(broadcast: AnimeBroadcastInput) -> Broadcast {
     }
 }
 
-/// Converts a stored hiatus snapshot into a protobuf [`AnimeHiatus`].
+/// Converts a stored hiatus into a protobuf [`AnimeHiatus`].
 fn build_hiatus(hiatus: AnimeHiatusInput) -> AnimeHiatus {
     AnimeHiatus {
         reason: hiatus.reason,
@@ -648,6 +649,7 @@ mod tests {
             statistics: Vec::new(),
             broadcast: None,
             hiatus: None,
+            past_hiatuses: Vec::new(),
             related_anime: Vec::new(),
             related_source_material: Vec::new(),
             companies: Vec::new(),
@@ -1082,11 +1084,22 @@ mod tests {
             hiatus_from: chrono::NaiveDate::from_ymd_opt(1998, 6, 1),
             hiatus_until: chrono::NaiveDate::from_ymd_opt(1998, 6, 8),
         });
+        record.past_hiatuses = vec![AnimeHiatusInput {
+            reason: None,
+            hiatus_from: chrono::NaiveDate::from_ymd_opt(1998, 4, 10),
+            hiatus_until: None,
+        }];
 
-        let anime = build_visible_anime(record)
-            .expect("map anime")
-            .anime
-            .expect("anime");
+        let visible_anime = build_visible_anime(record).expect("map anime");
+        assert_eq!(
+            visible_anime.past_hiatuses,
+            vec![AnimeHiatus {
+                reason: None,
+                hiatus_from: Some("1998-04-10".to_owned()),
+                hiatus_until: None,
+            }]
+        );
+        let anime = visible_anime.anime.expect("anime");
         assert_eq!(
             anime.aired_dates,
             Some(AiredDates {

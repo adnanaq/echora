@@ -2177,43 +2177,10 @@ async fn read_episode_airing_reports_hiatus_rollover_and_verified_refresh(pool: 
         .await
         .expect("clear refresh_failures");
 
-    // An older ended hiatus is superseded by an open-ended active one. A latest hiatus
-    // that starts later or has ended does not count.
+    // Only the current hiatus counts, and only while its dates cover today.
     sqlx::query(
-        "INSERT INTO anime_hiatus (anime_id, reason, hiatus_from, hiatus_until, recorded_at)
-         VALUES ($1, 'old', (now() AT TIME ZONE 'UTC')::date - 20, (now() AT TIME ZONE 'UTC')::date - 10, now() - interval '2 days'),
-                ($1, 'active', (now() AT TIME ZONE 'UTC')::date - 1, NULL, now() - interval '1 day')",
-    )
-    .bind(work)
-    .execute(&pool)
-    .await
-    .expect("insert hiatuses");
-    assert!(
-        read_episode_airing(&pool, work, 4)
-            .await
-            .expect("on hiatus")
-            .is_on_hiatus
-    );
-
-    sqlx::query(
-        "INSERT INTO anime_hiatus (anime_id, reason, hiatus_from, hiatus_until, recorded_at)
-         VALUES ($1, 'future', (now() AT TIME ZONE 'UTC')::date + 5, NULL, now())",
-    )
-    .bind(work)
-    .execute(&pool)
-    .await
-    .expect("insert future hiatus");
-    assert!(
-        !read_episode_airing(&pool, work, 4)
-            .await
-            .expect("future hiatus not active yet")
-            .is_on_hiatus
-    );
-
-    sqlx::query(
-        "INSERT INTO anime_hiatus (anime_id, reason, hiatus_from, hiatus_until, recorded_at)
-         VALUES ($1, 'ended', (now() AT TIME ZONE 'UTC')::date - 9,
-                 (now() AT TIME ZONE 'UTC')::date - 1, now() + interval '1 second')",
+        "INSERT INTO anime_hiatus (anime_id, reason, hiatus_from, ended_at)
+         VALUES ($1, 'removed', (now() AT TIME ZONE 'UTC')::date - 20, now())",
     )
     .bind(work)
     .execute(&pool)
@@ -2222,9 +2189,42 @@ async fn read_episode_airing_reports_hiatus_rollover_and_verified_refresh(pool: 
     assert!(
         !read_episode_airing(&pool, work, 4)
             .await
-            .expect("ended hiatus")
+            .expect("ended open hiatus")
             .is_on_hiatus
     );
+    sqlx::query("INSERT INTO anime_hiatus (anime_id, reason) VALUES ($1, 'current')")
+        .bind(work)
+        .execute(&pool)
+        .await
+        .expect("insert current hiatus");
+    for (days_to_start, days_to_end, expected_on_hiatus) in [
+        (Some(-1), None, true),
+        (Some(0), Some(0), true),
+        (Some(-9), Some(-1), false),
+        (Some(5), None, false),
+        (None, None, false),
+    ] {
+        sqlx::query(
+            "UPDATE anime_hiatus
+             SET hiatus_from = (now() AT TIME ZONE 'UTC')::date + $2::int,
+                 hiatus_until = (now() AT TIME ZONE 'UTC')::date + $3::int
+             WHERE anime_id = $1 AND ended_at IS NULL",
+        )
+        .bind(work)
+        .bind(days_to_start)
+        .bind(days_to_end)
+        .execute(&pool)
+        .await
+        .expect("move current hiatus");
+        assert_eq!(
+            read_episode_airing(&pool, work, 4)
+                .await
+                .expect("current hiatus")
+                .is_on_hiatus,
+            expected_on_hiatus,
+            "start {days_to_start:?}, end {days_to_end:?}"
+        );
+    }
 
     // A merged episode's own time wins over the broadcast time, and its written
     // notification is reported.
@@ -2282,6 +2282,8 @@ async fn read_episode_airing_reads_only_rows_of_its_episode_and_work(
         "INSERT INTO anime_broadcast (anime_id, next_episode_number, next_episode_at)
          SELECT id, 11, now() FROM anime",
         "INSERT INTO anime_hiatus (anime_id, hiatus_from) SELECT id, current_date FROM anime",
+        "INSERT INTO anime_hiatus (anime_id, hiatus_from, ended_at)
+         SELECT id, current_date - days, now() FROM anime, generate_series(1, 20) AS days",
         "INSERT INTO provider_page (provider, entity_type, address)
          SELECT 'mal', 'anime', number::text FROM generate_series(1, 2001) AS number",
         "INSERT INTO anime_source (anime_id, provider, address)
