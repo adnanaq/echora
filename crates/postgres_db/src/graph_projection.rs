@@ -1,4 +1,4 @@
-//! Bidirectional `graph_edge` projection and deadlock-free pairwise advisory locks.
+//! Bidirectional `graph_edge` projection, recomputed under one advisory lock per work pair.
 
 use std::collections::BTreeSet;
 
@@ -6,34 +6,21 @@ use echora_domain::Provider;
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::advisory_locks::{LockMode, lock_advisory_keys};
 use crate::anime_relation_type::resolve_pair_relation_types;
 use crate::error::Error;
 
-/// 64-bit FNV-1a offset basis used for deterministic cross-process advisory lock keys.
-const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
-
-/// 64-bit FNV-1a prime multiplier.
-const FNV_PRIME: u64 = 0x0100_0000_01b3;
-
-/// Computes a deterministic 64-bit advisory lock key for an unordered work pair.
-#[must_use]
-pub(crate) fn pair_advisory_lock_key(first_id: Uuid, second_id: Uuid) -> i64 {
-    let (left_id, right_id) = if first_id <= second_id {
-        (first_id, second_id)
-    } else {
-        (second_id, first_id)
-    };
-    let mut hash = FNV_OFFSET_BASIS;
-    for byte in left_id.as_bytes().iter().chain(right_id.as_bytes().iter()) {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    i64::from_ne_bytes(hash.to_ne_bytes())
+/// Builds the advisory lock key of a work pair, the same whichever work comes first.
+fn build_pair_lock_key(first_id: Uuid, second_id: Uuid) -> String {
+    let (lower_id, higher_id) = (first_id.min(second_id), first_id.max(second_id));
+    format!("anime_pair:{lower_id}:{higher_id}")
 }
 
 /// Recomputes bidirectional `graph_edge` rows for the given work pairs.
 ///
-/// Acquires pairwise advisory locks in ascending hash order to prevent deadlocks.
+/// Every pair is locked before the first one is read, so of two related works saved together,
+/// the second reads the first one's committed relations. A pair is recomputed once, whichever
+/// work comes first in it, and a work paired with itself is left out.
 ///
 /// # Errors
 ///
@@ -43,31 +30,18 @@ pub(crate) async fn recompute_anime_pair_graph_edges(
     tx: &mut Transaction<'_, Postgres>,
     affected_pairs: BTreeSet<(Uuid, Uuid)>,
 ) -> Result<(), Error> {
-    let mut locked_pairs: Vec<(i64, Uuid, Uuid)> = affected_pairs
+    let unique_pairs: BTreeSet<(Uuid, Uuid)> = affected_pairs
         .into_iter()
         .filter(|(first_id, second_id)| first_id != second_id)
-        .map(|(first_id, second_id)| {
-            let (left_id, right_id) = if first_id <= second_id {
-                (first_id, second_id)
-            } else {
-                (second_id, first_id)
-            };
-            (pair_advisory_lock_key(left_id, right_id), left_id, right_id)
-        })
+        .map(|(first_id, second_id)| (first_id.min(second_id), first_id.max(second_id)))
         .collect();
+    let lock_keys: Vec<String> = unique_pairs
+        .iter()
+        .map(|(left_id, right_id)| build_pair_lock_key(*left_id, *right_id))
+        .collect();
+    lock_advisory_keys(tx, &lock_keys, LockMode::Exclusive).await?;
 
-    // Acquire advisory locks in ascending order of hashed keys so concurrent
-    // saves of related works cannot deadlock.
-    locked_pairs.sort_unstable();
-    locked_pairs.dedup();
-
-    for (lock_key, _, _) in &locked_pairs {
-        sqlx::query!("SELECT pg_advisory_xact_lock($1)", lock_key)
-            .execute(&mut **tx)
-            .await?;
-    }
-
-    for (_, left_id, right_id) in locked_pairs {
+    for (left_id, right_id) in unique_pairs {
         recompute_single_anime_pair(tx, left_id, right_id).await?;
     }
 
@@ -275,17 +249,49 @@ mod tests {
     use sqlx::PgPool;
 
     #[test]
-    fn pair_advisory_lock_key_is_symmetric() {
+    fn build_pair_lock_key_is_symmetric() {
         let first_id = Uuid::from_u128(10);
         let second_id = Uuid::from_u128(20);
         assert_eq!(
-            pair_advisory_lock_key(first_id, second_id),
-            pair_advisory_lock_key(second_id, first_id)
+            build_pair_lock_key(first_id, second_id),
+            build_pair_lock_key(second_id, first_id)
         );
         assert_ne!(
-            pair_advisory_lock_key(first_id, second_id),
-            pair_advisory_lock_key(first_id, Uuid::from_u128(30))
+            build_pair_lock_key(first_id, second_id),
+            build_pair_lock_key(first_id, Uuid::from_u128(30))
         );
+    }
+
+    #[sqlx::test]
+    async fn recompute_anime_pair_graph_edges_waits_only_for_locks_of_given_pairs(pool: PgPool) {
+        let [lower_id, higher_id, unrelated_id] = [10, 20, 30].map(Uuid::from_u128);
+        let mut holding_tx = pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+            .bind(format!("anime_pair:{lower_id}:{higher_id}"))
+            .execute(&mut *holding_tx)
+            .await
+            .unwrap();
+
+        for (work_pair, is_blocked) in [
+            ((lower_id, higher_id), true),
+            ((higher_id, lower_id), true),
+            ((lower_id, unrelated_id), false),
+        ] {
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("SET LOCAL lock_timeout = '200ms'")
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let outcome =
+                recompute_anime_pair_graph_edges(&mut tx, BTreeSet::from([work_pair])).await;
+            match outcome {
+                Ok(()) => assert!(!is_blocked, "{work_pair:?} must wait for its lock"),
+                Err(error) => {
+                    assert!(is_blocked, "{work_pair:?}: {error}");
+                    assert!(error.to_string().contains("lock timeout"), "{error}");
+                }
+            }
+        }
     }
 
     #[sqlx::test]
