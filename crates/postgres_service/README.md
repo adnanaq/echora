@@ -27,7 +27,7 @@ The service is defined in `protos/postgres_service/v1/postgres_service.proto`.
 
 Every paged list takes a `page_size` from 1 to 1,000, and `ListRequestedMerges` a `limit` in the same range. Each save refuses an entity whose `id` is set and differs from the request's.
 
-The server also answers `grpc.health.v1.Health`.
+The server also answers `grpc.health.v1.Health`, for the name `postgres_service.v1.PostgresService` and for the empty name, which stands for the whole server. Both report `SERVING` while the service runs. When it stops, clients watching either name get `NOT_SERVING` and their watch ends, since an open watch would keep the service from stopping.
 
 ## Mapping
 
