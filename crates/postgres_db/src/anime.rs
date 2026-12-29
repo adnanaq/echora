@@ -24,7 +24,7 @@ use crate::anime_schedule_and_stats::{sync_schedule_and_stats, validate_schedule
 use crate::episode_sync::{
     load_known_episodes, sync_anime_episodes, validate_anime_episode_references,
 };
-use crate::outbox::{insert_catalogue_outbox_event, insert_outbox_row};
+use crate::outbox::{OutboxRow, insert_catalogue_outbox_events, insert_outbox_rows};
 use crate::provider_page::{parse_page_key, record_page_sources, record_referenced_page_sources};
 use crate::{
     AnimeDetailsInput, AnimeRelationsAndGraphInput, AnimeScheduleAndStatsInput, EpisodeReference,
@@ -707,11 +707,10 @@ async fn emit_anime_outbox_events(
     } else {
         CatalogueChange::Updated
     };
-    insert_catalogue_outbox_event(
+    insert_catalogue_outbox_events(
         tx,
         catalogue_subject(EntityType::Anime, catalogue_change),
-        input.anime_id,
-        next_version,
+        &[(input.anime_id, next_version)],
         None,
         now,
         input.traceparent.as_deref(),
@@ -743,13 +742,16 @@ async fn emit_anime_outbox_events(
             previous_status: prev_status.into(),
             current_status: curr_status.into(),
         };
-        insert_outbox_row(
+        let outbox_row = OutboxRow {
+            event_id: notif_event_id,
+            entity_id: input.anime_id,
+            version: next_version,
+            payload: notification.encode_to_vec(),
+        };
+        insert_outbox_rows(
             tx,
-            notif_event_id,
             ANIME_STATUS_CHANGED_SUBJECT,
-            input.anime_id,
-            next_version,
-            &notification.encode_to_vec(),
+            &[outbox_row],
             input.traceparent.as_deref(),
         )
         .await?;

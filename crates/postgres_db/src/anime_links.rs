@@ -27,7 +27,7 @@ use crate::character::notify_characters_naming_anime_pages;
 use crate::episode::soft_delete_episodes;
 use crate::episode_sync::release_lost_source_episodes;
 use crate::graph_projection::recompute_anime_pair_graph_edges;
-use crate::outbox::insert_catalogue_outbox_event;
+use crate::outbox::insert_catalogue_outbox_events;
 use crate::provider_page::parse_page_key;
 use crate::{Error, begin_read_snapshot, read_transaction_time};
 
@@ -1030,11 +1030,10 @@ async fn execute_anime_soft_delete(
     .execute(&mut **transaction)
     .await?;
 
-    insert_catalogue_outbox_event(
+    insert_catalogue_outbox_events(
         transaction,
         catalogue_subject(EntityType::Anime, CatalogueChange::Deleted),
-        anime_id,
-        next_version,
+        &[(anime_id, next_version)],
         None,
         transaction_time,
         traceparent,
@@ -2317,6 +2316,7 @@ async fn apply_source_owner_changes(
     notify_characters_naming_anime_pages(
         transaction,
         &changed_source_pages,
+        notification.transaction_time,
         notification.traceparent,
     )
     .await?;

@@ -10,8 +10,9 @@ mod support;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, Utc};
 use echora_domain::{EntityType, PageKey, Provider};
+use echora_protos::events_proto::v1::CatalogueEvent;
 use postgres_db::{
     AnimeCompanyInput, AnimeRelationInput, AnimeRelationsAndGraphInput, AnimeSourceMaterialInput,
     AnimeSourcePageRecord, CharacterAppearanceInput, CompanyXrefInput, DeleteAnimeInput,
@@ -21,10 +22,12 @@ use postgres_db::{
     create_anime, delete_anime, delete_episode, find_entities_by_pages, link_anime_source_page,
     list_anime_source_pages, list_character_anime, list_due_entities, list_requested_merges,
     load_anime, read_visible_anime, read_visible_episode, record_page_observation, relink_pages,
-    save_anime, save_character, save_episode,
+    save_anime, save_character, save_episode, to_proto_timestamp,
 };
+use prost::Message;
 use sqlx::PgPool;
 use tokio::sync::Barrier;
+use tracing_test::traced_test;
 use url::Url;
 use uuid::Uuid;
 
@@ -4345,5 +4348,107 @@ async fn delete_anime_several_dependents_of_each_kind_writes_events_in_id_order(
         .await
         .expect("read notified entities");
         assert_eq!(notified_ids, expected_ids, "{subject}");
+
+        // Rows written by one statement of a transaction share its command ID, `cmin`.
+        let statement_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(DISTINCT cmin::text) FROM outbox
+             WHERE subject = $1 AND traceparent = $2",
+        )
+        .bind(subject)
+        .bind(traceparent)
+        .fetch_one(&pool)
+        .await
+        .expect("count insert statements");
+        assert_eq!(statement_count, 1, "{subject}");
+    }
+
+    let total_statement_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(DISTINCT cmin::text) FROM outbox WHERE traceparent = $1")
+            .bind(traceparent)
+            .fetch_one(&pool)
+            .await
+            .expect("count all insert statements");
+    assert_eq!(
+        total_statement_count, 4,
+        "one insert each for episodes, related works, characters and the deleted work"
+    );
+}
+
+#[traced_test]
+#[sqlx::test(migrations = "./migrations")]
+async fn source_page_change_naming_character_reads_transaction_time_once(pool: PgPool) {
+    let character_id = insert_unmerged_character(&pool, "Sanji").await;
+    save_character(
+        &pool,
+        &build_character_save(
+            character_id,
+            1,
+            "sanji-v1",
+            vec![build_character_appearance(Provider::Mal, "1301", "MAIN")],
+        ),
+    )
+    .await
+    .expect("save character");
+    let work_id = insert_unmerged_anime(&pool).await;
+    let assert_time_reads = |change: &str, expected_reads: usize| {
+        logs_assert(|log_lines: &[&str]| {
+            let time_reads = log_lines
+                .iter()
+                .filter(|log_line| {
+                    log_line.contains("sqlx::query:")
+                        && log_line.contains("summary=\"SELECT now() AS")
+                })
+                .count();
+            if time_reads == expected_reads {
+                Ok(())
+            } else {
+                Err(format!(
+                    "{change}: expected {expected_reads} time reads so far, found {time_reads}"
+                ))
+            }
+        });
+    };
+    assert_time_reads("save", 1);
+
+    link_anime_source_page(
+        &pool,
+        work_id,
+        &build_page_key(Provider::Mal, EntityType::Anime, "1301"),
+    )
+    .await
+    .expect("link the page the character names");
+    assert_time_reads("link", 2);
+
+    let (work_version, _) = read_anime_version_and_merge_flag(&pool, work_id).await;
+    delete_anime(
+        &pool,
+        &DeleteAnimeInput {
+            anime_id: work_id,
+            expected_version: work_version,
+            merged_into_anime_id: None,
+        },
+        None,
+    )
+    .await
+    .expect("delete the work");
+    assert_time_reads("delete", 3);
+
+    let character_events: Vec<(Vec<u8>, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT payload, created_at FROM outbox
+         WHERE entity_id = $1 AND subject = 'character.updated'
+         ORDER BY id",
+    )
+    .bind(character_id)
+    .fetch_all(&pool)
+    .await
+    .expect("read character events");
+    assert_eq!(character_events.len(), 2, "one event per change");
+    for (payload, transaction_time) in character_events {
+        let catalogue_event =
+            CatalogueEvent::decode(payload.as_slice()).expect("decode the character event");
+        assert_eq!(
+            catalogue_event.saved_at,
+            Some(to_proto_timestamp(transaction_time))
+        );
     }
 }

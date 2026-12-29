@@ -311,17 +311,14 @@ pub async fn insert_test_outbox_row(
     traceparent: Option<&str>,
 ) -> Result<Uuid, Error> {
     let outbox_id = Uuid::now_v7();
+    let outbox_row = OutboxRow {
+        event_id: outbox_id,
+        entity_id: Uuid::now_v7(),
+        version: 1,
+        payload: payload.to_vec(),
+    };
     let mut transaction = pool.begin().await?;
-    insert_outbox_row(
-        &mut transaction,
-        outbox_id,
-        subject,
-        Uuid::now_v7(),
-        1,
-        payload,
-        traceparent,
-    )
-    .await?;
+    insert_outbox_rows(&mut transaction, subject, &[outbox_row], traceparent).await?;
     transaction.commit().await?;
     Ok(outbox_id)
 }
@@ -366,70 +363,214 @@ pub async fn read_outbox_row_state(
     Ok(row_state)
 }
 
-/// Inserts one outbox row with its payload and trace context.
+/// One event to write to the outbox.
+#[derive(Debug)]
+pub(crate) struct OutboxRow {
+    /// Row ID (`UUIDv7`), which the payload repeats as its `event_id`.
+    pub(crate) event_id: Uuid,
+    /// The work, episode or character the event is about.
+    pub(crate) entity_id: Uuid,
+    /// The entity's version after the change.
+    pub(crate) version: i64,
+    /// The serialized protobuf event.
+    pub(crate) payload: Vec<u8>,
+}
+
+/// Inserts `outbox_rows` on `subject` in one statement.
+///
+/// The relay publishes rows by ID, so the caller creates each `event_id` in the order the
+/// events are meant to go out. Nothing runs when `outbox_rows` is empty.
 ///
 /// # Errors
 ///
-/// Returns a database error when a query fails.
-pub(crate) async fn insert_outbox_row(
+/// Returns a database error when the insert fails.
+pub(crate) async fn insert_outbox_rows(
     tx: &mut Transaction<'_, Postgres>,
-    event_id: Uuid,
     subject: &str,
-    entity_id: Uuid,
-    version: i64,
-    payload: &[u8],
+    outbox_rows: &[OutboxRow],
     traceparent: Option<&str>,
 ) -> Result<(), Error> {
+    if outbox_rows.is_empty() {
+        return Ok(());
+    }
+    let event_ids: Vec<Uuid> = outbox_rows.iter().map(|row| row.event_id).collect();
+    let entity_ids: Vec<Uuid> = outbox_rows.iter().map(|row| row.entity_id).collect();
+    let versions: Vec<i64> = outbox_rows.iter().map(|row| row.version).collect();
+    let payloads: Vec<&[u8]> = outbox_rows
+        .iter()
+        .map(|row| row.payload.as_slice())
+        .collect();
     sqlx::query!(
         r#"
         INSERT INTO outbox (id, subject, entity_id, version, payload, traceparent)
-        VALUES ($1, $2, $3, $4, $5, $6)
+        SELECT event.id, $1, event.entity_id, event.version, event.payload, $2
+        FROM UNNEST($3::uuid[], $4::uuid[], $5::int8[], $6::bytea[])
+          AS event(id, entity_id, version, payload)
         "#,
-        event_id,
         subject,
-        entity_id,
-        version,
-        payload,
         traceparent,
+        &event_ids,
+        &entity_ids,
+        &versions,
+        &payloads as &[&[u8]],
     )
     .execute(&mut **tx)
     .await?;
     Ok(())
 }
 
-/// Writes a `CatalogueEvent` outbox row for a work, an episode or a character.
+/// Writes a `CatalogueEvent` for each entity of `entity_versions`, in one statement.
 ///
-/// Episode events carry their work's ID in `anime_id`.
+/// Each entry holds the ID of a work, an episode or a character and its new version. The
+/// events are published in the order of `entity_versions`. Episode events carry their
+/// work's ID in `anime_id`.
 ///
 /// # Errors
 ///
-/// Returns a database error when a query fails.
-pub(crate) async fn insert_catalogue_outbox_event(
+/// Returns a database error when the insert fails.
+pub(crate) async fn insert_catalogue_outbox_events(
     tx: &mut Transaction<'_, Postgres>,
     subject: &str,
-    entity_id: Uuid,
-    version: i64,
+    entity_versions: &[(Uuid, i64)],
     anime_id: Option<Uuid>,
     saved_at: DateTime<Utc>,
     traceparent: Option<&str>,
 ) -> Result<(), Error> {
-    let event_id = Uuid::now_v7();
-    let payload = CatalogueEvent {
-        event_id: event_id.to_string(),
-        saved_at: Some(to_proto_timestamp(saved_at)),
-        entity_id: entity_id.to_string(),
-        version,
-        anime_id: anime_id.map(|id| id.to_string()),
+    let outbox_rows: Vec<OutboxRow> = entity_versions
+        .iter()
+        .map(|&(entity_id, version)| {
+            let event_id = Uuid::now_v7();
+            let catalogue_event = CatalogueEvent {
+                event_id: event_id.to_string(),
+                saved_at: Some(to_proto_timestamp(saved_at)),
+                entity_id: entity_id.to_string(),
+                version,
+                anime_id: anime_id.map(|id| id.to_string()),
+            };
+            OutboxRow {
+                event_id,
+                entity_id,
+                version,
+                payload: catalogue_event.encode_to_vec(),
+            }
+        })
+        .collect();
+    insert_outbox_rows(tx, subject, &outbox_rows, traceparent).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The columns a save writes to one outbox row.
+    #[derive(sqlx::FromRow)]
+    struct StoredOutboxRow {
+        id: Uuid,
+        entity_id: Uuid,
+        version: i64,
+        payload: Vec<u8>,
+        traceparent: Option<String>,
     }
-    .encode_to_vec();
-    insert_outbox_row(
-        tx,
-        event_id,
-        subject,
-        entity_id,
-        version,
-        &payload,
-        traceparent,
-    )
-    .await
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn insert_catalogue_outbox_events_several_entities_writes_one_statement_in_given_order(
+        pool: PgPool,
+    ) {
+        let saved_at = DateTime::from_timestamp(1_700_000_000, 123_456_000).expect("valid time");
+        let work_id = Uuid::now_v7();
+        let traceparent = "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01";
+        // Descending IDs, so neither the insert nor the read can restore the order by entity ID.
+        let mut entity_versions: Vec<(Uuid, i64)> =
+            (1..=50).map(|version| (Uuid::now_v7(), version)).collect();
+        entity_versions.reverse();
+
+        for (subject, anime_id, row_traceparent) in [
+            ("episode.deleted", Some(work_id), Some(traceparent)),
+            ("character.updated", None, None),
+        ] {
+            let mut transaction = pool.begin().await.expect("begin transaction");
+            insert_catalogue_outbox_events(
+                &mut transaction,
+                subject,
+                &entity_versions,
+                anime_id,
+                saved_at,
+                row_traceparent,
+            )
+            .await
+            .expect("insert events");
+            transaction.commit().await.expect("commit events");
+
+            // Rows written by one statement of a transaction share its command ID, `cmin`.
+            let statement_count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(DISTINCT cmin::text) FROM outbox WHERE subject = $1",
+            )
+            .bind(subject)
+            .fetch_one(&pool)
+            .await
+            .expect("count insert statements");
+            assert_eq!(statement_count, 1, "{subject}");
+
+            let stored_rows: Vec<StoredOutboxRow> = sqlx::query_as(
+                "SELECT id, entity_id, version, payload, traceparent
+                 FROM outbox WHERE subject = $1 ORDER BY id",
+            )
+            .bind(subject)
+            .fetch_all(&pool)
+            .await
+            .expect("read stored rows");
+            let stored_versions: Vec<(Uuid, i64)> = stored_rows
+                .iter()
+                .map(|row| (row.entity_id, row.version))
+                .collect();
+            assert_eq!(stored_versions, entity_versions, "{subject}");
+            for row in stored_rows {
+                assert_eq!(
+                    CatalogueEvent::decode(row.payload.as_slice()).expect("decode stored event"),
+                    CatalogueEvent {
+                        event_id: row.id.to_string(),
+                        saved_at: Some(to_proto_timestamp(saved_at)),
+                        entity_id: row.entity_id.to_string(),
+                        version: row.version,
+                        anime_id: anime_id.map(|id| id.to_string()),
+                    },
+                    "{subject}"
+                );
+                assert_eq!(row.traceparent.as_deref(), row_traceparent, "{subject}");
+            }
+        }
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn insert_catalogue_outbox_events_no_entities_runs_no_statement(pool: PgPool) {
+        let mut transaction = pool.begin().await.expect("begin transaction");
+        // PostgreSQL refuses every statement after a failed one, so only a call that runs
+        // none succeeds here.
+        sqlx::query("SELECT 1 / 0")
+            .execute(&mut *transaction)
+            .await
+            .expect_err("the division fails");
+
+        insert_catalogue_outbox_events(
+            &mut transaction,
+            "anime.updated",
+            &[],
+            None,
+            DateTime::UNIX_EPOCH,
+            None,
+        )
+        .await
+        .expect("no events need no statement");
+
+        insert_catalogue_outbox_events(
+            &mut transaction,
+            "anime.updated",
+            &[(Uuid::now_v7(), 1)],
+            None,
+            DateTime::UNIX_EPOCH,
+            None,
+        )
+        .await
+        .expect_err("an event needs a statement");
+    }
 }

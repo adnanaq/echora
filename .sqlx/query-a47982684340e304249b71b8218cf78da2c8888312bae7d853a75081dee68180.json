@@ -1,0 +1,19 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        INSERT INTO outbox (id, subject, entity_id, version, payload, traceparent)\n        SELECT event.id, $1, event.entity_id, event.version, event.payload, $2\n        FROM UNNEST($3::uuid[], $4::uuid[], $5::int8[], $6::bytea[])\n          AS event(id, entity_id, version, payload)\n        ",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "UuidArray",
+        "UuidArray",
+        "Int8Array",
+        "ByteaArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "a47982684340e304249b71b8218cf78da2c8888312bae7d853a75081dee68180"
+}

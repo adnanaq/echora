@@ -175,7 +175,7 @@ Edition 2024, `rust-version = "1.94"`, PostgreSQL 19 in CI.
 
 `postgres_db` does its database job well: locking, versions, writing only what changed, and saving events in the same transaction. Today it also holds business rules, builds Protobuf events and picks where they are sent. `postgres_service` is mostly a clean gRPC layer. The plan:
 
-- **Protobuf leaves `postgres_db`** (ECHO-202), after the tests and smaller changes it depends on: ECHO-195, ~~ECHO-213~~, ~~ECHO-200~~, ECHO-205, ECHO-207, then ECHO-202. The gRPC API, the NATS events and the Temporal workflows stay the same. The cost is separate database types and the code that maps them. ECHO-177 planned the opposite and is canceled.
+- **Protobuf leaves `postgres_db`** (ECHO-202), after the tests and smaller changes it depends on: ECHO-195, ~~ECHO-213~~, ~~ECHO-200~~, ~~ECHO-205~~, ECHO-207, then ECHO-202. The gRPC API, the NATS events and the Temporal workflows stay the same. The cost is separate database types and the code that maps them. ECHO-177 planned the opposite and is canceled.
 - **Business rules move to `echora_domain`** as plain functions (ECHO-208). Transactions stay in `postgres_db`.
 
 The order of the work is in [[Architecture Index#PostgreSQL Service, words and member edits|Architecture Index]].
@@ -334,7 +334,7 @@ None of these loses or corrupts data today. The issue that fixes each one is in 
 - NATS subjects are chosen there too: `db/anime_relations.rs:388`, `db/episode.rs:1148`, `db/anime_links.rs:1023`, `db/character.rs:1128`.
 - The public API exposes Protobuf: `to_proto_timestamp` (`db/anime.rs:844`) and the `LookupText` trait on proto enums (`db/lookup_text.rs:9-30`).
 - *Effect:* a wire change forces a persistence change, and the storage crate pulls in `prost` and, through `event_bus`, `async-nats`.
-- *Fix:* give `insert_outbox_row` an already encoded subject and payload, produced by an encoder the caller supplies. Key `LookupText` on domain enums in `echora_domain`.
+- *Fix:* give `insert_outbox_rows` an already encoded subject and payload, produced by an encoder the caller supplies. Key `LookupText` on domain enums in `echora_domain`.
 - *Constraint:* the outbox row must still be written in the save's transaction. The event contains values read under lock (version, database time), so the encoder has to run inside that transaction. Moving the insert to after the commit would be a regression.
 
 ~~**H2. Internal error text goes to callers and is never logged.** (ECHO-196)~~
@@ -427,7 +427,7 @@ Many long functions are mostly SQL text or field lists. Split where responsibili
 | ~~L5~~ | ~~`sort_unique` and `sort_unique_strings` are the same function; near-identical per-entity SQL is repeated (the SQL stays, since sqlx checks each query at build time)~~ | ~~`db/character.rs:1203`, `db/anime_details.rs:198`; `db/provider_page.rs:684-748`; `db/scheduling.rs:386-525`~~ | ~~ECHO-203~~ |
 | ~~L6~~ | ~~Hand-written FNV-1a lock key, and one lock query per pair~~ | ~~`db/graph_projection.rs:12-32`, `64-68`~~ | ~~ECHO-203~~ |
 | ~~L7~~ | ~~Hand-written hex encoding~~ | ~~`db/provider_page.rs:475-480`~~ | ~~ECHO-203~~ |
-| L8 | Outbox rows are inserted one at a time in loops | `db/anime_relations.rs:385-396`, `db/character.rs:1124-1137`, `db/episode.rs:1145-1156` | ECHO-205 |
+| ~~L8~~ | ~~Outbox rows are inserted one at a time in loops~~ | ~~`db/anime_relations.rs:385-396`, `db/character.rs:1124-1137`, `db/episode.rs:1145-1156`~~ | ~~ECHO-205~~ |
 | ~~L9~~ | ~~Three near-identical lock statements~~ | ~~`db/anime_relations.rs:596-607`, `633-643`, `818-829`~~ | ~~ECHO-203~~ |
 | ~~L10~~ | ~~The proto list is written twice in the build script~~ | ~~`crates/echora_protos/build.rs:4-8`, `17-19`~~ | ~~ECHO-203~~ |
 | L11 | Weak wire types: provider, season and IDs as strings; no `reserved` statements | `protos/postgres_service/v1/postgres_service.proto`, `protos/shared_proto/v1/*.proto` | ECHO-210 |
@@ -500,7 +500,7 @@ None of these were benchmarked. Measure before doing any of them for speed. ECHO
 | Option | Gain | Trade-off |
 | --- | --- | --- |
 | Batch the company statements (M9, ECHO-134) | Three round trips instead of three per cross-reference | Must keep the sorted lock order, or saves can deadlock. No test covers two saves sharing a company at once, see [[#Regression risk]] |
-| Batch outbox inserts (L8, ECHO-205) | One round trip per save | Must keep insertion order, since the relay publishes in that order |
+| ~~Batch outbox inserts (L8, ECHO-205)~~ | ~~One round trip per kind of entity a change notifies~~ | ~~Must keep insertion order, since the relay publishes in that order~~ |
 | Decompress after the snapshot ends (M6, ECHO-204) | Shorter transactions, no stalled workers | Holds compressed rows in memory briefly |
 | `Bytes` for page bodies (ECHO-212) | No body copy when decoding | Field type changes for every Rust caller |
 | Combine reads in `read_visible_anime` (about 17 to 23 queries in sequence, ECHO-212) | Fewer round trips | Larger queries that are harder to read; a snapshot uses one connection, so they cannot run in parallel |
@@ -592,7 +592,7 @@ These pin behaviour that a planned fix changes. A failure here is expected; a fa
 | Moving event encoding (H1) | High | Bytes, order and shared transaction time are covered. A failed save leaving no event is not |
 | ~~Time limits (M5)~~ | ~~High~~ | ~~No coverage, and most tests cannot give any: `#[sqlx::test]` builds its own pool, so settings made in `connect_pool` reach only the server binary tests~~ |
 | ~~Record hash changes (M8)~~ | ~~High~~ | ~~Hashes are compared only with each other, apart from the empty character. A format change that rewrites every record could pass~~ |
-| Outbox batching (L8) | Medium | Event order is covered for a single entity, but not across several dependents. `tests/outbox.rs` covers the relay, not saving |
+| ~~Outbox batching (L8)~~ | ~~Medium~~ | ~~Event order is covered for a single entity, but not across several dependents. `tests/outbox.rs` covers the relay, not saving~~ |
 | Error mapping (M3, M4) | Medium | Well covered here; the effect on Temporal retries is in another crate. The deadlock tests accept only success or a version conflict, so do not hide `40P01` behind a retry |
 | Character fields as rows (ECHO-217) | Medium | Corrections to `attributes.<name>` work today because each name has one value. As a list they would be ignored (C1), so corrections must change in the same issue |
 | Moving rules to `echora_domain` (M7) | Medium | Broad coverage, but the scheduling rules live in SQL and are tested only through the database |

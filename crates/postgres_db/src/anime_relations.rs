@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::advisory_locks::{LockMode, lock_advisory_keys};
 use crate::anime_details::sort_unique_strings;
 use crate::anime_relation_type::invert_anime_relation_type;
+use crate::character::notify_characters_naming_anime_pages;
 use crate::error::Error;
 use crate::graph_projection::{
     recompute_anime_pair_graph_edges, sync_company_graph_edges, sync_source_material_graph_edges,
@@ -385,19 +386,15 @@ pub(crate) async fn bump_anime_versions_and_notify(
         .collect();
     outbox_events.sort_unstable_by_key(|(anime_id, _)| *anime_id);
 
-    for (anime_id, version) in outbox_events {
-        crate::outbox::insert_catalogue_outbox_event(
-            tx,
-            catalogue_subject(EntityType::Anime, CatalogueChange::Updated),
-            anime_id,
-            version,
-            None,
-            transaction_time,
-            traceparent,
-        )
-        .await?;
-    }
-    Ok(())
+    crate::outbox::insert_catalogue_outbox_events(
+        tx,
+        catalogue_subject(EntityType::Anime, CatalogueChange::Updated),
+        &outbox_events,
+        None,
+        transaction_time,
+        traceparent,
+    )
+    .await
 }
 
 /// Links `page_key` to a work as a source page, so relations pointing at the page now reach the work.
@@ -511,7 +508,7 @@ pub(crate) async fn link_anime_source_page_in_tx(
     )
     .await?;
 
-    crate::character::notify_characters_naming_anime_pages(tx, &locked_pages, None).await?;
+    notify_characters_naming_anime_pages(tx, &locked_pages, transaction_time, None).await?;
     let relating_count = u64::try_from(relating_anime_ids.len()).unwrap_or(u64::MAX);
     let affected_pairs: BTreeSet<(Uuid, Uuid)> = relating_anime_ids
         .into_iter()
