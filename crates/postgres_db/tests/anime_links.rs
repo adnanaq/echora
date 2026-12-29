@@ -25,7 +25,7 @@ use postgres_db::{
     create_anime, delete_anime, delete_episode, find_entities_by_pages, link_anime_source_page,
     list_anime_source_pages, list_character_anime, list_due_entities, list_requested_merges,
     load_anime, read_visible_anime, read_visible_episode, record_page_observation, relink_pages,
-    save_anime, save_character, save_episode, to_proto_timestamp,
+    save_anime, save_character, save_episode,
 };
 use prost::Message;
 use sqlx::PgPool;
@@ -34,9 +34,10 @@ use tracing_test::traced_test;
 use url::Url;
 use uuid::Uuid;
 
+use crate::support::event_encoder::build_proto_timestamp;
 use crate::support::{
-    build_anime_save, build_episode_save, build_mal_page_source, insert_unmerged_anime,
-    insert_unmerged_character, link_character_page,
+    TestEventEncoder, build_anime_save, build_episode_save, build_mal_page_source,
+    insert_unmerged_anime, insert_unmerged_character, link_character_page,
 };
 
 fn build_page_key(provider: Provider, entity_type: EntityType, address: &str) -> PageKey {
@@ -179,6 +180,7 @@ async fn save_work_episodes(
     save_anime(
         pool,
         &build_anime_save(anime_id, version, merged_record_hash, episodes),
+        &TestEventEncoder,
     )
     .await
     .expect("save the work's episodes")
@@ -271,6 +273,7 @@ async fn find_entities_by_pages_returns_anime_episode_and_character_owners_with_
             },
         ],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("create initial works");
@@ -305,10 +308,10 @@ async fn find_entities_by_pages_returns_anime_episode_and_character_owners_with_
             list_entries: Vec::new(),
         },
     ];
-    save_anime(&pool, &first_work_save)
+    save_anime(&pool, &first_work_save, &TestEventEncoder)
         .await
         .expect("save first work with episodes");
-    delete_episode(&pool, removed_episode_id, 1, None)
+    delete_episode(&pool, removed_episode_id, 1, None, &TestEventEncoder)
         .await
         .expect("delete second episode");
 
@@ -326,7 +329,7 @@ async fn find_entities_by_pages_returns_anime_episode_and_character_owners_with_
         )],
         list_entries: Vec::new(),
     }];
-    save_anime(&pool, &deleted_work_save)
+    save_anime(&pool, &deleted_work_save, &TestEventEncoder)
         .await
         .expect("save work to delete");
     delete_anime(
@@ -337,6 +340,7 @@ async fn find_entities_by_pages_returns_anime_episode_and_character_owners_with_
             merged_into_anime_id: None,
         },
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("delete third work");
@@ -433,6 +437,7 @@ async fn list_anime_source_pages_returns_undeleted_works_source_pages_only(pool:
             },
         ],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("create works");
@@ -444,6 +449,7 @@ async fn list_anime_source_pages_returns_undeleted_works_source_pages_only(pool:
             merged_into_anime_id: None,
         },
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("delete work");
@@ -491,7 +497,9 @@ async fn list_anime_source_pages_returns_undeleted_works_source_pages_only(pool:
 #[sqlx::test(migrations = "./migrations")]
 async fn create_anime_empty_and_idempotent_retry_skips_existing_works(pool: PgPool) {
     assert_eq!(
-        create_anime(&pool, &[], None).await.expect("empty batch"),
+        create_anime(&pool, &[], None, &TestEventEncoder)
+            .await
+            .expect("empty batch"),
         Vec::<Uuid>::new()
     );
 
@@ -506,9 +514,14 @@ async fn create_anime_empty_and_idempotent_retry_skips_existing_works(pool: PgPo
         source_pages: vec![first_mal_page.clone()],
         partial_source_pages: vec![shared_partial_page.clone()],
     };
-    let created_first = create_anime(&pool, std::slice::from_ref(&first_work), None)
-        .await
-        .expect("first create succeeds");
+    let created_first = create_anime(
+        &pool,
+        std::slice::from_ref(&first_work),
+        None,
+        &TestEventEncoder,
+    )
+    .await
+    .expect("first create succeeds");
     assert_eq!(created_first, vec![first_work_id]);
 
     assert_eq!(
@@ -556,10 +569,14 @@ async fn create_anime_empty_and_idempotent_retry_skips_existing_works(pool: PgPo
         source_pages: vec![second_mal_page],
         partial_source_pages: vec![shared_partial_page],
     };
-    let created_retry_with_new =
-        create_anime(&pool, &[first_work.clone(), second_work.clone()], None)
-            .await
-            .expect("mixed retry skips existing work");
+    let created_retry_with_new = create_anime(
+        &pool,
+        &[first_work.clone(), second_work.clone()],
+        None,
+        &TestEventEncoder,
+    )
+    .await
+    .expect("mixed retry skips existing work");
     assert_eq!(created_retry_with_new, vec![second_work_id]);
 
     let empty_work_id = Uuid::now_v7();
@@ -571,14 +588,16 @@ async fn create_anime_empty_and_idempotent_retry_skips_existing_works(pool: PgPo
             partial_source_pages: Vec::new(),
         }],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("create work without pages");
     assert_eq!(created_empty, vec![empty_work_id]);
 
-    let created_all_existing = create_anime(&pool, &[first_work, second_work], None)
-        .await
-        .expect("full retry skips all works");
+    let created_all_existing =
+        create_anime(&pool, &[first_work, second_work], None, &TestEventEncoder)
+            .await
+            .expect("full retry skips all works");
     assert_eq!(created_all_existing, Vec::<Uuid>::new());
 }
 
@@ -595,7 +614,7 @@ async fn create_anime_links_source_pages_notifies_relating_works_and_characters(
         )],
         ..AnimeRelationsAndGraphInput::default()
     };
-    save_anime(&pool, &merged_relating_save)
+    save_anime(&pool, &merged_relating_save, &TestEventEncoder)
         .await
         .expect("save merged relating work");
     sqlx::query(
@@ -618,7 +637,7 @@ async fn create_anime_links_source_pages_notifies_relating_works_and_characters(
             build_character_appearance(Provider::AniList, "500", CharacterRole::Supporting),
         ],
     );
-    save_character(&pool, &character_save)
+    save_character(&pool, &character_save, &TestEventEncoder)
         .await
         .expect("save merged character");
     sqlx::query(
@@ -643,6 +662,7 @@ async fn create_anime_links_source_pages_notifies_relating_works_and_characters(
             partial_source_pages: Vec::new(),
         }],
         Some(traceparent),
+        &TestEventEncoder,
     )
     .await
     .expect("create new work");
@@ -723,6 +743,7 @@ async fn create_anime_existing_source_owner_returns_precondition_failed(pool: Pg
             partial_source_pages: Vec::new(),
         }],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("first create succeeds");
@@ -735,6 +756,7 @@ async fn create_anime_existing_source_owner_returns_precondition_failed(pool: Pg
             partial_source_pages: Vec::new(),
         }],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect_err("duplicate source owner fails");
@@ -787,6 +809,7 @@ async fn relink_pages_moves_source_page_updates_relations_and_graph_edges(pool: 
             },
         ],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("create works");
@@ -800,7 +823,7 @@ async fn relink_pages_moves_source_page_updates_relations_and_graph_edges(pool: 
         )],
         ..AnimeRelationsAndGraphInput::default()
     };
-    save_anime(&pool, &single_rel_save)
+    save_anime(&pool, &single_rel_save, &TestEventEncoder)
         .await
         .expect("save single-relation work");
 
@@ -812,7 +835,7 @@ async fn relink_pages_moves_source_page_updates_relations_and_graph_edges(pool: 
         ],
         ..AnimeRelationsAndGraphInput::default()
     };
-    save_anime(&pool, &multi_rel_save)
+    save_anime(&pool, &multi_rel_save, &TestEventEncoder)
         .await
         .expect("save multi-relation work");
 
@@ -826,7 +849,7 @@ async fn relink_pages_moves_source_page_updates_relations_and_graph_edges(pool: 
         )],
         ..AnimeRelationsAndGraphInput::default()
     };
-    save_anime(&pool, &old_owner_save)
+    save_anime(&pool, &old_owner_save, &TestEventEncoder)
         .await
         .expect("save old owner");
     let mut new_owner_save = build_anime_save(new_owner_id, 1, "new-v1", Vec::new());
@@ -838,7 +861,7 @@ async fn relink_pages_moves_source_page_updates_relations_and_graph_edges(pool: 
         )],
         ..AnimeRelationsAndGraphInput::default()
     };
-    save_anime(&pool, &new_owner_save)
+    save_anime(&pool, &new_owner_save, &TestEventEncoder)
         .await
         .expect("save new owner");
 
@@ -863,6 +886,7 @@ async fn relink_pages_moves_source_page_updates_relations_and_graph_edges(pool: 
         &[],
         &[],
         Some(traceparent),
+        &TestEventEncoder,
     )
     .await
     .expect("relink page");
@@ -943,6 +967,7 @@ async fn relink_pages_moves_source_page_updates_character_edges_version_and_even
             },
         ],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("create works");
@@ -960,6 +985,7 @@ async fn relink_pages_moves_source_page_updates_character_edges_version_and_even
                 build_character_appearance(Provider::AniList, "801", CharacterRole::Supporting),
             ],
         ),
+        &TestEventEncoder,
     )
     .await
     .expect("save merged character");
@@ -992,6 +1018,7 @@ async fn relink_pages_moves_source_page_updates_character_edges_version_and_even
         &[],
         &[],
         Some(traceparent),
+        &TestEventEncoder,
     )
     .await
     .expect("move both pages");
@@ -1037,7 +1064,7 @@ async fn relink_pages_moves_source_page_updates_character_edges_version_and_even
 #[sqlx::test(migrations = "./migrations")]
 async fn relink_pages_promotes_partial_source_handles_moves_demotion_and_retries(pool: PgPool) {
     assert_eq!(
-        relink_pages(&pool, &[], &[], &[], None)
+        relink_pages(&pool, &[], &[], &[], None, &TestEventEncoder)
             .await
             .expect("empty moves"),
         Vec::<Uuid>::new()
@@ -1076,6 +1103,7 @@ async fn relink_pages_promotes_partial_source_handles_moves_demotion_and_retries
             },
         ],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("create works");
@@ -1114,7 +1142,7 @@ async fn relink_pages_promotes_partial_source_handles_moves_demotion_and_retries
             is_partial_source: true,
         },
     ];
-    let affected = relink_pages(&pool, &moves, &[], &[], None)
+    let affected = relink_pages(&pool, &moves, &[], &[], None, &TestEventEncoder)
         .await
         .expect("apply moves");
     let mut expected = vec![first_work_id, second_work_id, third_work_id];
@@ -1123,7 +1151,7 @@ async fn relink_pages_promotes_partial_source_handles_moves_demotion_and_retries
 
     // Repeating the same moves is an idempotent no-op.
     assert_eq!(
-        relink_pages(&pool, &moves, &[], &[], None)
+        relink_pages(&pool, &moves, &[], &[], None, &TestEventEncoder)
             .await
             .expect("retry moves"),
         Vec::<Uuid>::new()
@@ -1150,6 +1178,7 @@ async fn relink_pages_promotes_partial_source_handles_moves_demotion_and_retries
         &[],
         &[],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("swap source and partial roles across two works");
@@ -1177,6 +1206,7 @@ async fn relink_pages_promotes_partial_source_handles_moves_demotion_and_retries
         &[],
         &[],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("demote source to partial");
@@ -1198,6 +1228,7 @@ async fn relink_pages_promotes_partial_source_handles_moves_demotion_and_retries
         &[],
         &[],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("re-promote on second_work");
@@ -1212,6 +1243,7 @@ async fn relink_pages_promotes_partial_source_handles_moves_demotion_and_retries
         &[],
         &[],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("demote source to work already holding partial link");
@@ -1238,6 +1270,7 @@ async fn relink_pages_promotes_partial_source_handles_moves_demotion_and_retries
         &[],
         &[],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("link self-targeted page");
@@ -1265,6 +1298,7 @@ async fn relink_pages_swaps_same_provider_pages_between_works(pool: PgPool) {
             },
         ],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("create both works");
@@ -1306,6 +1340,7 @@ async fn relink_pages_swaps_same_provider_pages_between_works(pool: PgPool) {
         &[],
         &[],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("two-phase swap avoids unique provider violation");
@@ -1387,6 +1422,7 @@ async fn relink_pages_moved_source_page_releases_episodes_and_moving_back_restor
             },
         ],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("create both works");
@@ -1405,7 +1441,7 @@ async fn relink_pages_moved_source_page_releases_episodes_and_moving_back_restor
     .await;
     let mut kitsu_only_merge = build_episode_save(kitsu_only_episode.episode_id, 2, "Episode 2");
     kitsu_only_merge.page_sources = kitsu_only_episode.page_sources.clone();
-    save_episode(&pool, &kitsu_only_merge)
+    save_episode(&pool, &kitsu_only_merge, &TestEventEncoder)
         .await
         .expect("merge the Kitsu-only episode");
     let move_to_gaining = PageMoveInput {
@@ -1421,6 +1457,7 @@ async fn relink_pages_moved_source_page_releases_episodes_and_moving_back_restor
         &[],
         &[],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("move the Kitsu page");
@@ -1442,7 +1479,7 @@ async fn relink_pages_moved_source_page_releases_episodes_and_moving_back_restor
         (3, false, false)
     );
 
-    let retried_ids = relink_pages(&pool, &[move_to_gaining], &[], &[], None)
+    let retried_ids = relink_pages(&pool, &[move_to_gaining], &[], &[], None, &TestEventEncoder)
         .await
         .expect("retry the move");
     assert_eq!(retried_ids, Vec::<Uuid>::new());
@@ -1495,6 +1532,7 @@ async fn relink_pages_moved_source_page_releases_episodes_and_moving_back_restor
         &[],
         &[],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("move the Kitsu page back");
@@ -1558,6 +1596,7 @@ async fn relink_pages_moved_source_page_releases_episodes_and_moving_back_restor
             expected_version: 5,
             ..kitsu_only_merge
         },
+        &TestEventEncoder,
     )
     .await
     .expect("merge the brought-back episode");
@@ -1602,6 +1641,7 @@ async fn relink_pages_partial_move_keeps_episodes_and_demotion_releases_them(poo
             },
         ],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("create both works");
@@ -1640,6 +1680,7 @@ async fn relink_pages_partial_move_keeps_episodes_and_demotion_releases_them(poo
         &[],
         &[],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("move the partial-source page");
@@ -1659,10 +1700,17 @@ async fn relink_pages_partial_move_keeps_episodes_and_demotion_releases_them(poo
         to_anime_id: work_id,
         is_partial_source: true,
     };
-    relink_pages(&pool, std::slice::from_ref(&demotion), &[], &[], None)
-        .await
-        .expect("demote the Kitsu page to a partial source");
-    relink_pages(&pool, &[demotion], &[], &[], None)
+    relink_pages(
+        &pool,
+        std::slice::from_ref(&demotion),
+        &[],
+        &[],
+        None,
+        &TestEventEncoder,
+    )
+    .await
+    .expect("demote the Kitsu page to a partial source");
+    relink_pages(&pool, &[demotion], &[], &[], None, &TestEventEncoder)
         .await
         .expect("retry the demotion");
 
@@ -1715,6 +1763,7 @@ async fn relink_pages_errors_on_missing_deleted_and_ownership_conflicts(pool: Pg
             },
         ],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("create works");
@@ -1726,6 +1775,7 @@ async fn relink_pages_errors_on_missing_deleted_and_ownership_conflicts(pool: Pg
             merged_into_anime_id: None,
         },
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("delete fourth work");
@@ -1741,6 +1791,7 @@ async fn relink_pages_errors_on_missing_deleted_and_ownership_conflicts(pool: Pg
         &[],
         &[],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect_err("missing work rejected");
@@ -1757,6 +1808,7 @@ async fn relink_pages_errors_on_missing_deleted_and_ownership_conflicts(pool: Pg
         &[],
         &[],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect_err("deleted work rejected");
@@ -1773,6 +1825,7 @@ async fn relink_pages_errors_on_missing_deleted_and_ownership_conflicts(pool: Pg
         &[],
         &[],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect_err("wrong source owner rejected");
@@ -1789,6 +1842,7 @@ async fn relink_pages_errors_on_missing_deleted_and_ownership_conflicts(pool: Pg
         &[],
         &[],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect_err("claiming owned page without from_anime_id rejected");
@@ -1805,6 +1859,7 @@ async fn relink_pages_errors_on_missing_deleted_and_ownership_conflicts(pool: Pg
         &[],
         &[],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect_err("moving unowned page with from_anime_id rejected");
@@ -1821,6 +1876,7 @@ async fn relink_pages_errors_on_missing_deleted_and_ownership_conflicts(pool: Pg
         &[],
         &[],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect_err("moving absent partial link rejected");
@@ -1837,6 +1893,7 @@ async fn relink_pages_errors_on_missing_deleted_and_ownership_conflicts(pool: Pg
         &[],
         &[],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect_err("linking own source as partial rejected");
@@ -1853,6 +1910,7 @@ async fn relink_pages_errors_on_missing_deleted_and_ownership_conflicts(pool: Pg
         &[],
         &[],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect_err("two MAL source pages on one work violate unique constraint");
@@ -1897,6 +1955,7 @@ async fn delete_anime_cleans_links_relations_edges_notifies_dependents_and_suppo
             },
         ],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("create works");
@@ -1945,7 +2004,7 @@ async fn delete_anime_cleans_links_relations_edges_notifies_dependents_and_suppo
             }],
         }],
     };
-    save_anime(&pool, &removed_save)
+    save_anime(&pool, &removed_save, &TestEventEncoder)
         .await
         .expect("save removed work with relations, source material, and studio");
 
@@ -1958,7 +2017,7 @@ async fn delete_anime_cleans_links_relations_edges_notifies_dependents_and_suppo
         )],
         ..AnimeRelationsAndGraphInput::default()
     };
-    save_anime(&pool, &relating_save)
+    save_anime(&pool, &relating_save, &TestEventEncoder)
         .await
         .expect("save relating work");
 
@@ -1974,6 +2033,7 @@ async fn delete_anime_cleans_links_relations_edges_notifies_dependents_and_suppo
                 build_character_appearance(Provider::AniList, "1201", CharacterRole::Supporting),
             ],
         ),
+        &TestEventEncoder,
     )
     .await
     .expect("save character");
@@ -1987,6 +2047,7 @@ async fn delete_anime_cleans_links_relations_edges_notifies_dependents_and_suppo
             merged_into_anime_id: Some(survivor_work_id),
         },
         Some(traceparent),
+        &TestEventEncoder,
     )
     .await
     .expect("delete anime succeeds");
@@ -2092,6 +2153,7 @@ async fn delete_anime_cleans_links_relations_edges_notifies_dependents_and_suppo
             merged_into_anime_id: Some(survivor_work_id),
         },
         Some(traceparent),
+        &TestEventEncoder,
     )
     .await
     .expect("idempotent retry succeeds");
@@ -2116,6 +2178,7 @@ async fn delete_anime_cleans_links_relations_edges_notifies_dependents_and_suppo
         &[],
         &[],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("survivor claims freed page");
@@ -2139,6 +2202,7 @@ async fn delete_anime_errors_on_invalid_merge_target_missing_stale_and_conflict(
             merged_into_anime_id: None,
         },
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("delete target work");
@@ -2151,6 +2215,7 @@ async fn delete_anime_errors_on_invalid_merge_target_missing_stale_and_conflict(
             merged_into_anime_id: Some(active_work_id),
         },
         None,
+        &TestEventEncoder,
     )
     .await
     .expect_err("self-merge rejected");
@@ -2164,6 +2229,7 @@ async fn delete_anime_errors_on_invalid_merge_target_missing_stale_and_conflict(
             merged_into_anime_id: None,
         },
         None,
+        &TestEventEncoder,
     )
     .await
     .expect_err("missing work rejected");
@@ -2177,6 +2243,7 @@ async fn delete_anime_errors_on_invalid_merge_target_missing_stale_and_conflict(
             merged_into_anime_id: None,
         },
         None,
+        &TestEventEncoder,
     )
     .await
     .expect_err("stale version rejected");
@@ -2190,6 +2257,7 @@ async fn delete_anime_errors_on_invalid_merge_target_missing_stale_and_conflict(
             merged_into_anime_id: Some(Uuid::now_v7()),
         },
         None,
+        &TestEventEncoder,
     )
     .await
     .expect_err("missing merge target rejected");
@@ -2203,6 +2271,7 @@ async fn delete_anime_errors_on_invalid_merge_target_missing_stale_and_conflict(
             merged_into_anime_id: Some(deleted_survivor_id),
         },
         None,
+        &TestEventEncoder,
     )
     .await
     .expect_err("deleted merge target rejected");
@@ -2216,6 +2285,7 @@ async fn delete_anime_errors_on_invalid_merge_target_missing_stale_and_conflict(
             merged_into_anime_id: Some(first_survivor_id),
         },
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("valid delete succeeds");
@@ -2228,6 +2298,7 @@ async fn delete_anime_errors_on_invalid_merge_target_missing_stale_and_conflict(
             merged_into_anime_id: Some(second_survivor_id),
         },
         None,
+        &TestEventEncoder,
     )
     .await
     .expect_err("different merge target on deleted work rejected");
@@ -2241,6 +2312,7 @@ async fn delete_anime_errors_on_invalid_merge_target_missing_stale_and_conflict(
             merged_into_anime_id: Some(first_survivor_id),
         },
         None,
+        &TestEventEncoder,
     )
     .await
     .expect_err("wrong version on already-deleted work rejected");
@@ -2277,6 +2349,7 @@ async fn relink_pages_concurrent_with_saves_and_page_observation_never_deadlocks
                 },
             ],
             None,
+            &TestEventEncoder,
         )
         .await
         .expect("create concurrent test works");
@@ -2290,7 +2363,7 @@ async fn relink_pages_concurrent_with_saves_and_page_observation_never_deadlocks
             )],
             ..AnimeRelationsAndGraphInput::default()
         };
-        save_anime(&pool, &relating_save)
+        save_anime(&pool, &relating_save, &TestEventEncoder)
             .await
             .expect("initial relating save");
         save_character(
@@ -2305,6 +2378,7 @@ async fn relink_pages_concurrent_with_saves_and_page_observation_never_deadlocks
                     CharacterRole::Main,
                 )],
             ),
+            &TestEventEncoder,
         )
         .await
         .expect("initial character save");
@@ -2340,9 +2414,9 @@ async fn relink_pages_concurrent_with_saves_and_page_observation_never_deadlocks
             is_partial_source: false,
         }];
         let (relink_outcome, anime_save_outcome, char_save_outcome, observe_outcome) = tokio::join!(
-            relink_pages(&pool, &move_batch, &[], &[], None),
-            save_anime(&pool, &second_relating_save),
-            save_character(&pool, &second_character_save),
+            relink_pages(&pool, &move_batch, &[], &[], None, &TestEventEncoder),
+            save_anime(&pool, &second_relating_save, &TestEventEncoder),
+            save_character(&pool, &second_character_save, &TestEventEncoder),
             record_page_observation(&pool, page_observation),
         );
 
@@ -2419,7 +2493,7 @@ async fn relink_pages_concurrent_with_save_of_moved_pages_never_deadlocks(pool: 
             source_pages,
             partial_source_pages: Vec::new(),
         });
-        create_anime(&pool, &new_works, None)
+        create_anime(&pool, &new_works, None, &TestEventEncoder)
             .await
             .expect("create the works");
         let mut page_moves: Vec<PageMoveInput> = moved_pages
@@ -2440,8 +2514,8 @@ async fn relink_pages_concurrent_with_save_of_moved_pages_never_deadlocks(pool: 
         let anime_save = build_save_with_page_urls(source_anime_id, &moved_pages);
 
         let (save_outcome, move_outcome) = tokio::join!(
-            save_anime(&pool, &anime_save),
-            relink_pages(&pool, &page_moves, &[], &[], None)
+            save_anime(&pool, &anime_save, &TestEventEncoder),
+            relink_pages(&pool, &page_moves, &[], &[], None, &TestEventEncoder)
         );
 
         move_outcome.unwrap_or_else(|error| panic!("attempt {attempt}: move failed: {error}"));
@@ -2475,14 +2549,15 @@ async fn link_anime_source_page_concurrent_with_save_of_page_never_deadlocks(poo
                 partial_source_pages: Vec::new(),
             }],
             None,
+            &TestEventEncoder,
         )
         .await
         .expect("create the work");
         let anime_save = build_save_with_page_urls(anime_id, std::slice::from_ref(&page_key));
 
         let (save_outcome, link_outcome) = tokio::join!(
-            save_anime(&pool, &anime_save),
-            link_anime_source_page(&pool, anime_id, &page_key)
+            save_anime(&pool, &anime_save, &TestEventEncoder),
+            link_anime_source_page(&pool, anime_id, &page_key, &TestEventEncoder)
         );
 
         save_outcome.unwrap_or_else(|error| panic!("attempt {attempt}: save failed: {error}"));
@@ -2514,6 +2589,7 @@ async fn delete_anime_concurrent_with_saves_never_deadlocks(pool: PgPool) {
                 },
             ],
             None,
+            &TestEventEncoder,
         )
         .await
         .expect("create works");
@@ -2527,7 +2603,7 @@ async fn delete_anime_concurrent_with_saves_never_deadlocks(pool: PgPool) {
             )],
             ..AnimeRelationsAndGraphInput::default()
         };
-        save_anime(&pool, &relating_save)
+        save_anime(&pool, &relating_save, &TestEventEncoder)
             .await
             .expect("initial relating save");
         save_character(
@@ -2542,6 +2618,7 @@ async fn delete_anime_concurrent_with_saves_never_deadlocks(pool: PgPool) {
                     CharacterRole::Main,
                 )],
             ),
+            &TestEventEncoder,
         )
         .await
         .expect("initial character save");
@@ -2565,9 +2642,9 @@ async fn delete_anime_concurrent_with_saves_never_deadlocks(pool: PgPool) {
             merged_into_anime_id: None,
         };
         let (delete_outcome, anime_save_outcome, char_save_outcome) = tokio::join!(
-            delete_anime(&pool, &delete_input, None),
-            save_anime(&pool, &second_relating_save),
-            save_character(&pool, &second_character_save),
+            delete_anime(&pool, &delete_input, None, &TestEventEncoder),
+            save_anime(&pool, &second_relating_save, &TestEventEncoder),
+            save_character(&pool, &second_character_save, &TestEventEncoder),
         );
 
         delete_outcome.unwrap_or_else(|error| panic!("attempt {attempt}: delete failed: {error}"));
@@ -2623,6 +2700,7 @@ async fn concurrent_delete_anime_on_mutually_related_works_never_deadlocks(pool:
                 },
             ],
             None,
+            &TestEventEncoder,
         )
         .await
         .expect("create mutually related works");
@@ -2647,8 +2725,12 @@ async fn concurrent_delete_anime_on_mutually_related_works_never_deadlocks(pool:
             )],
             ..AnimeRelationsAndGraphInput::default()
         };
-        save_anime(&pool, &first_save).await.expect("save first");
-        save_anime(&pool, &second_save).await.expect("save second");
+        save_anime(&pool, &first_save, &TestEventEncoder)
+            .await
+            .expect("save first");
+        save_anime(&pool, &second_save, &TestEventEncoder)
+            .await
+            .expect("save second");
 
         let barrier = Arc::new(Barrier::new(2));
         let first_pool = pool.clone();
@@ -2666,6 +2748,7 @@ async fn concurrent_delete_anime_on_mutually_related_works_never_deadlocks(pool:
                     merged_into_anime_id: None,
                 },
                 None,
+                &TestEventEncoder,
             )
             .await
         });
@@ -2679,6 +2762,7 @@ async fn concurrent_delete_anime_on_mutually_related_works_never_deadlocks(pool:
                     merged_into_anime_id: None,
                 },
                 None,
+                &TestEventEncoder,
             )
             .await
         });
@@ -2746,6 +2830,7 @@ async fn concurrent_relink_pages_on_mutually_related_works_never_deadlocks(pool:
                 },
             ],
             None,
+            &TestEventEncoder,
         )
         .await
         .expect("create works");
@@ -2770,8 +2855,12 @@ async fn concurrent_relink_pages_on_mutually_related_works_never_deadlocks(pool:
             )],
             ..AnimeRelationsAndGraphInput::default()
         };
-        save_anime(&pool, &first_save).await.expect("save first");
-        save_anime(&pool, &second_save).await.expect("save second");
+        save_anime(&pool, &first_save, &TestEventEncoder)
+            .await
+            .expect("save first");
+        save_anime(&pool, &second_save, &TestEventEncoder)
+            .await
+            .expect("save second");
 
         let barrier = Arc::new(Barrier::new(2));
         let first_pool = pool.clone();
@@ -2794,6 +2883,7 @@ async fn concurrent_relink_pages_on_mutually_related_works_never_deadlocks(pool:
                 &[],
                 &[],
                 None,
+                &TestEventEncoder,
             )
             .await
         });
@@ -2810,6 +2900,7 @@ async fn concurrent_relink_pages_on_mutually_related_works_never_deadlocks(pool:
                 &[],
                 &[],
                 None,
+                &TestEventEncoder,
             )
             .await
         });
@@ -2856,6 +2947,7 @@ async fn concurrent_link_anime_source_page_on_mutually_related_works_never_deadl
                 },
             ],
             None,
+            &TestEventEncoder,
         )
         .await
         .expect("create works");
@@ -2884,8 +2976,12 @@ async fn concurrent_link_anime_source_page_on_mutually_related_works_never_deadl
             )],
             ..AnimeRelationsAndGraphInput::default()
         };
-        save_anime(&pool, &first_save).await.expect("save first");
-        save_anime(&pool, &second_save).await.expect("save second");
+        save_anime(&pool, &first_save, &TestEventEncoder)
+            .await
+            .expect("save first");
+        save_anime(&pool, &second_save, &TestEventEncoder)
+            .await
+            .expect("save second");
 
         let barrier = Arc::new(Barrier::new(2));
         let first_pool = pool.clone();
@@ -2895,11 +2991,17 @@ async fn concurrent_link_anime_source_page_on_mutually_related_works_never_deadl
 
         let first_task = tokio::spawn(async move {
             first_barrier.wait().await;
-            link_anime_source_page(&first_pool, first_work_id, &first_page).await
+            link_anime_source_page(&first_pool, first_work_id, &first_page, &TestEventEncoder).await
         });
         let second_task = tokio::spawn(async move {
             second_barrier.wait().await;
-            link_anime_source_page(&second_pool, second_work_id, &second_page).await
+            link_anime_source_page(
+                &second_pool,
+                second_work_id,
+                &second_page,
+                &TestEventEncoder,
+            )
+            .await
         });
 
         let (first_outcome, second_outcome) = tokio::join!(first_task, second_task);
@@ -2951,6 +3053,7 @@ async fn delete_anime_soft_deletes_child_episodes_and_allows_survivor_to_reclaim
             },
         ],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("create works");
@@ -2988,7 +3091,7 @@ async fn delete_anime_soft_deletes_child_episodes_and_allows_survivor_to_reclaim
             },
         ],
     );
-    save_anime(&pool, &save_removed)
+    save_anime(&pool, &save_removed, &TestEventEncoder)
         .await
         .expect("save removed work");
 
@@ -3016,6 +3119,7 @@ async fn delete_anime_soft_deletes_child_episodes_and_allows_survivor_to_reclaim
             traceparent: None,
             page_sources: Vec::new(),
         },
+        &TestEventEncoder,
     )
     .await
     .expect("merge first episode");
@@ -3029,6 +3133,7 @@ async fn delete_anime_soft_deletes_child_episodes_and_allows_survivor_to_reclaim
             merged_into_anime_id: Some(survivor_work_id),
         },
         Some(traceparent),
+        &TestEventEncoder,
     )
     .await
     .expect("delete removed work");
@@ -3082,6 +3187,7 @@ async fn delete_anime_soft_deletes_child_episodes_and_allows_survivor_to_reclaim
         &[],
         &[],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("relink anime page to survivor");
@@ -3104,7 +3210,7 @@ async fn delete_anime_soft_deletes_child_episodes_and_allows_survivor_to_reclaim
             list_entries: Vec::new(),
         }],
     );
-    let survivor_outcome = save_anime(&pool, &save_survivor)
+    let survivor_outcome = save_anime(&pool, &save_survivor, &TestEventEncoder)
         .await
         .expect("survivor work must reclaim freed episode page");
     assert!(survivor_outcome.has_changed);
@@ -3140,6 +3246,7 @@ async fn delete_anime_rechecks_source_pages_under_concurrent_relink(pool: PgPool
                 },
             ],
             None,
+            &TestEventEncoder,
         )
         .await
         .expect("create works");
@@ -3158,7 +3265,7 @@ async fn delete_anime_rechecks_source_pages_under_concurrent_relink(pool: PgPool
             )],
             ..AnimeRelationsAndGraphInput::default()
         };
-        save_anime(&pool, &relating_save)
+        save_anime(&pool, &relating_save, &TestEventEncoder)
             .await
             .expect("save relating work");
         save_character(
@@ -3173,6 +3280,7 @@ async fn delete_anime_rechecks_source_pages_under_concurrent_relink(pool: PgPool
                     CharacterRole::Main,
                 )],
             ),
+            &TestEventEncoder,
         )
         .await
         .expect("save character");
@@ -3197,6 +3305,7 @@ async fn delete_anime_rechecks_source_pages_under_concurrent_relink(pool: PgPool
                 &[],
                 &[],
                 None,
+                &TestEventEncoder,
             )
             .await
         });
@@ -3210,6 +3319,7 @@ async fn delete_anime_rechecks_source_pages_under_concurrent_relink(pool: PgPool
                     merged_into_anime_id: None,
                 },
                 None,
+                &TestEventEncoder,
             )
             .await
         });
@@ -3280,6 +3390,7 @@ async fn relink_pages_enforces_from_ownership_when_from_equals_to_and_rejects_pa
             },
         ],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("create works");
@@ -3296,6 +3407,7 @@ async fn relink_pages_enforces_from_ownership_when_from_equals_to_and_rejects_pa
         &[],
         &[],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect_err("from == to demote on unowned page must fail");
@@ -3313,6 +3425,7 @@ async fn relink_pages_enforces_from_ownership_when_from_equals_to_and_rejects_pa
         &[],
         &[],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect_err("from == to promote on unowned page must fail");
@@ -3330,6 +3443,7 @@ async fn relink_pages_enforces_from_ownership_when_from_equals_to_and_rejects_pa
         &[],
         &[],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("link partial to work_c");
@@ -3345,6 +3459,7 @@ async fn relink_pages_enforces_from_ownership_when_from_equals_to_and_rejects_pa
             &[],
             &[],
             None,
+            &TestEventEncoder,
         )
         .await
         .expect("in-place promote"),
@@ -3362,6 +3477,7 @@ async fn relink_pages_enforces_from_ownership_when_from_equals_to_and_rejects_pa
             &[],
             &[],
             None,
+            &TestEventEncoder,
         )
         .await
         .expect("idempotent retry of in-place promote"),
@@ -3381,6 +3497,7 @@ async fn relink_pages_enforces_from_ownership_when_from_equals_to_and_rejects_pa
             &[],
             &[],
             None,
+            &TestEventEncoder,
         )
         .await
         .expect("in-place demote"),
@@ -3398,6 +3515,7 @@ async fn relink_pages_enforces_from_ownership_when_from_equals_to_and_rejects_pa
             &[],
             &[],
             None,
+            &TestEventEncoder,
         )
         .await
         .expect("idempotent retry of in-place demote"),
@@ -3424,6 +3542,7 @@ async fn relink_pages_enforces_from_ownership_when_from_equals_to_and_rejects_pa
         &[],
         &[],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect_err("partial link cloning must be rejected");
@@ -3456,6 +3575,7 @@ async fn relink_pages_enforces_from_ownership_when_from_equals_to_and_rejects_pa
         &[],
         &[],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect_err("duplicate provider source move rejected up front");
@@ -3491,6 +3611,7 @@ async fn delete_anime_handles_i64_max_version_and_inbound_one_way_graph_edges(po
             merged_into_anime_id: None,
         },
         None,
+        &TestEventEncoder,
     )
     .await
     .expect_err("i64::MAX expected_version must not falsely match i64::MAX stored version");
@@ -3515,6 +3636,7 @@ async fn delete_anime_handles_i64_max_version_and_inbound_one_way_graph_edges(po
             },
         ],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("create works");
@@ -3528,7 +3650,7 @@ async fn delete_anime_handles_i64_max_version_and_inbound_one_way_graph_edges(po
         )],
         ..AnimeRelationsAndGraphInput::default()
     };
-    save_anime(&pool, &other_save)
+    save_anime(&pool, &other_save, &TestEventEncoder)
         .await
         .expect("save work with one-way ADAPTATION relation");
     assert_eq!(
@@ -3544,6 +3666,7 @@ async fn delete_anime_handles_i64_max_version_and_inbound_one_way_graph_edges(po
             merged_into_anime_id: None,
         },
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("delete target work");
@@ -3612,6 +3735,7 @@ async fn relink_pages_rename_moves_every_row_to_new_key_and_retry_is_noop(pool: 
             },
         ],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("create works");
@@ -3625,7 +3749,7 @@ async fn relink_pages_rename_moves_every_row_to_new_key_and_retry_is_noop(pool: 
         )],
         ..AnimeRelationsAndGraphInput::default()
     };
-    save_anime(&pool, &relating_save)
+    save_anime(&pool, &relating_save, &TestEventEncoder)
         .await
         .expect("save relating work");
     let mut doubly_relating_save =
@@ -3641,7 +3765,7 @@ async fn relink_pages_rename_moves_every_row_to_new_key_and_retry_is_noop(pool: 
         ],
         ..AnimeRelationsAndGraphInput::default()
     };
-    save_anime(&pool, &doubly_relating_save)
+    save_anime(&pool, &doubly_relating_save, &TestEventEncoder)
         .await
         .expect("save doubly relating work");
 
@@ -3659,6 +3783,7 @@ async fn relink_pages_rename_moves_every_row_to_new_key_and_retry_is_noop(pool: 
                 CharacterRole::Main,
             )],
         ),
+        &TestEventEncoder,
     )
     .await
     .expect("save character");
@@ -3673,6 +3798,7 @@ async fn relink_pages_rename_moves_every_row_to_new_key_and_retry_is_noop(pool: 
                 build_character_appearance(Provider::AnimePlanet, "new-slug", CharacterRole::Main),
             ],
         ),
+        &TestEventEncoder,
     )
     .await
     .expect("save doubly appearing character");
@@ -3691,9 +3817,16 @@ async fn relink_pages_rename_moves_every_row_to_new_key_and_retry_is_noop(pool: 
         old_page_key: old_page.clone(),
         new_page_key: new_page.clone(),
     };
-    let affected = relink_pages(&pool, &[], std::slice::from_ref(&page_rename), &[], None)
-        .await
-        .expect("rename page");
+    let affected = relink_pages(
+        &pool,
+        &[],
+        std::slice::from_ref(&page_rename),
+        &[],
+        None,
+        &TestEventEncoder,
+    )
+    .await
+    .expect("rename page");
 
     let mut expected_affected = vec![renamed_work_id, partial_holder_id];
     expected_affected.sort_unstable();
@@ -3754,7 +3887,7 @@ async fn relink_pages_rename_moves_every_row_to_new_key_and_retry_is_noop(pool: 
         Vec::<PageOwnerRecord>::new()
     );
 
-    let retried_affected = relink_pages(&pool, &[], &[page_rename], &[], None)
+    let retried_affected = relink_pages(&pool, &[], &[page_rename], &[], None, &TestEventEncoder)
         .await
         .expect("retry rename");
     assert_eq!(retried_affected, Vec::<Uuid>::new());
@@ -3777,6 +3910,7 @@ async fn relink_pages_rename_onto_partial_source_of_same_work_keeps_one_source_l
             partial_source_pages: vec![new_page.clone()],
         }],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("create work");
@@ -3790,6 +3924,7 @@ async fn relink_pages_rename_onto_partial_source_of_same_work_keeps_one_source_l
         }],
         &[],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("rename page");
@@ -3832,6 +3967,7 @@ async fn relink_pages_rename_refused_requests_return_meaningful_errors(pool: PgP
             },
         ],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("create works");
@@ -3841,10 +3977,16 @@ async fn relink_pages_rename_refused_requests_return_meaningful_errors(pool: PgP
     };
     let third_page = build_page_key(Provider::AnimePlanet, EntityType::Anime, "third-slug");
 
-    let both_sources_error =
-        relink_pages(&pool, &[], &[rename(&first_page, &second_page)], &[], None)
-            .await
-            .expect_err("both pages are sources");
+    let both_sources_error = relink_pages(
+        &pool,
+        &[],
+        &[rename(&first_page, &second_page)],
+        &[],
+        None,
+        &TestEventEncoder,
+    )
+    .await
+    .expect_err("both pages are sources");
     assert!(both_sources_error.is_precondition_failed());
     assert_eq!(
         both_sources_error.to_string(),
@@ -3864,6 +4006,7 @@ async fn relink_pages_rename_refused_requests_return_meaningful_errors(pool: PgP
         )],
         &[],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect_err("provider change");
@@ -3874,9 +4017,16 @@ async fn relink_pages_rename_refused_requests_return_meaningful_errors(pool: PgP
             .contains("changes provider from anime_planet to kitsu")
     );
 
-    let same_page_error = relink_pages(&pool, &[], &[rename(&first_page, &first_page)], &[], None)
-        .await
-        .expect_err("same page");
+    let same_page_error = relink_pages(
+        &pool,
+        &[],
+        &[rename(&first_page, &first_page)],
+        &[],
+        None,
+        &TestEventEncoder,
+    )
+    .await
+    .expect_err("same page");
     assert!(same_page_error.is_invalid_argument());
     assert!(
         same_page_error
@@ -3897,6 +4047,7 @@ async fn relink_pages_rename_refused_requests_return_meaningful_errors(pool: PgP
         )],
         &[],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect_err("character page");
@@ -3916,6 +4067,7 @@ async fn relink_pages_rename_refused_requests_return_meaningful_errors(pool: PgP
         ],
         &[],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect_err("chained renames");
@@ -3937,6 +4089,7 @@ async fn relink_pages_rename_refused_requests_return_meaningful_errors(pool: PgP
         &[rename(&first_page, &third_page)],
         &[],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect_err("moved and renamed page");
@@ -3951,6 +4104,7 @@ async fn relink_pages_rename_refused_requests_return_meaningful_errors(pool: PgP
         )],
         &[],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect_err("unowned rename refused");
@@ -3997,6 +4151,7 @@ async fn relink_pages_rename_of_partial_only_page_renames_holders_and_runs_with_
             },
         ],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("create works");
@@ -4015,6 +4170,7 @@ async fn relink_pages_rename_of_partial_only_page_renames_holders_and_runs_with_
         }],
         &[],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("rename partial page and move a source page");
@@ -4049,6 +4205,7 @@ async fn relink_pages_rename_of_partial_only_page_renames_holders_and_runs_with_
         }],
         &[],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("retry partial-only rename");
@@ -4072,6 +4229,7 @@ async fn relink_pages_create_anime_ids_creates_split_work_atomically_and_rolls_b
             partial_source_pages: Vec::new(),
         }],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("create original work");
@@ -4090,9 +4248,16 @@ async fn relink_pages_create_anime_ids_creates_split_work_atomically_and_rolls_b
             is_partial_source: true,
         },
     ];
-    let affected = relink_pages(&pool, &moves, &[], &[split_work_id], None)
-        .await
-        .expect("atomic split relink succeeds");
+    let affected = relink_pages(
+        &pool,
+        &moves,
+        &[],
+        &[split_work_id],
+        None,
+        &TestEventEncoder,
+    )
+    .await
+    .expect("atomic split relink succeeds");
     let mut expected_affected = vec![original_work_id, split_work_id];
     expected_affected.sort_unstable();
     assert_eq!(affected, expected_affected);
@@ -4105,9 +4270,16 @@ async fn relink_pages_create_anime_ids_creates_split_work_atomically_and_rolls_b
         (2, true)
     );
 
-    let retried = relink_pages(&pool, &moves, &[], &[split_work_id], None)
-        .await
-        .expect("retrying atomic split relink is a no-op");
+    let retried = relink_pages(
+        &pool,
+        &moves,
+        &[],
+        &[split_work_id],
+        None,
+        &TestEventEncoder,
+    )
+    .await
+    .expect("retrying atomic split relink is a no-op");
     assert_eq!(retried, Vec::<Uuid>::new());
     let requested_merges = list_requested_merges(&pool, EntityType::Anime, 10)
         .await
@@ -4128,6 +4300,7 @@ async fn relink_pages_create_anime_ids_creates_split_work_atomically_and_rolls_b
         &[],
         &[failed_split_id],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect_err("wrong owner rolls back split creation");
@@ -4151,6 +4324,7 @@ async fn relink_pages_create_anime_ids_creates_split_work_atomically_and_rolls_b
         &[],
         &[failed_split_id],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect_err("split work without a source move rejected");
@@ -4167,6 +4341,7 @@ async fn relink_pages_create_anime_ids_creates_split_work_atomically_and_rolls_b
         &[],
         &[failed_split_id, failed_split_id],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect_err("duplicate create_anime_ids rejected");
@@ -4184,6 +4359,7 @@ async fn relink_pages_create_anime_ids_creates_split_work_atomically_and_rolls_b
         &[],
         &[non_v7_id],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect_err("non-UUIDv7 create_anime_ids rejected");
@@ -4208,6 +4384,7 @@ async fn relink_pages_create_anime_ids_creates_split_work_atomically_and_rolls_b
         &[],
         &[failed_split_id],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect_err("create_anime_ids used as from_anime_id rejected");
@@ -4239,6 +4416,7 @@ async fn relink_pages_rename_concurrent_with_saves_naming_old_page_never_deadloc
                 },
             ],
             None,
+            &TestEventEncoder,
         )
         .await
         .expect("create works");
@@ -4251,7 +4429,7 @@ async fn relink_pages_rename_concurrent_with_saves_naming_old_page_never_deadloc
             )],
             ..AnimeRelationsAndGraphInput::default()
         };
-        save_anime(&pool, &relating_save)
+        save_anime(&pool, &relating_save, &TestEventEncoder)
             .await
             .expect("initial relating save");
         let mut second_relating_save = build_anime_save(relating_work_id, 2, "rel-v2", Vec::new());
@@ -4272,9 +4450,9 @@ async fn relink_pages_rename_concurrent_with_saves_naming_old_page_never_deadloc
             new_page_key: new_page.clone(),
         }];
         let (rename_outcome, anime_save_outcome, char_save_outcome) = tokio::join!(
-            relink_pages(&pool, &[], &page_renames, &[], None),
-            save_anime(&pool, &second_relating_save),
-            save_character(&pool, &character_save),
+            relink_pages(&pool, &[], &page_renames, &[], None, &TestEventEncoder),
+            save_anime(&pool, &second_relating_save, &TestEventEncoder),
+            save_character(&pool, &character_save, &TestEventEncoder),
         );
 
         rename_outcome.unwrap_or_else(|error| panic!("attempt {attempt}: rename failed: {error}"));
@@ -4306,7 +4484,7 @@ async fn relink_pages_rename_concurrent_with_saves_naming_old_page_never_deadloc
 async fn delete_anime_several_dependents_of_each_kind_writes_events_in_id_order(pool: PgPool) {
     let removed_work_id = insert_unmerged_anime(&pool).await;
     let removed_page = build_page_key(Provider::Mal, EntityType::Anime, "1201");
-    link_anime_source_page(&pool, removed_work_id, &removed_page)
+    link_anime_source_page(&pool, removed_work_id, &removed_page, &TestEventEncoder)
         .await
         .expect("link the removed work's page");
 
@@ -4339,6 +4517,7 @@ async fn delete_anime_several_dependents_of_each_kind_writes_events_in_id_order(
         save_episode(
             &pool,
             &build_episode_save(episode.episode_id, episode.episode_number, &episode.title),
+            &TestEventEncoder,
         )
         .await
         .expect("save episode");
@@ -4350,7 +4529,7 @@ async fn delete_anime_several_dependents_of_each_kind_writes_events_in_id_order(
             Provider::Mal,
             "1201",
         )];
-        save_anime(&pool, &relating_save)
+        save_anime(&pool, &relating_save, &TestEventEncoder)
             .await
             .expect("save relating work");
     }
@@ -4367,6 +4546,7 @@ async fn delete_anime_several_dependents_of_each_kind_writes_events_in_id_order(
                     CharacterRole::Main,
                 )],
             ),
+            &TestEventEncoder,
         )
         .await
         .expect("save character");
@@ -4388,6 +4568,7 @@ async fn delete_anime_several_dependents_of_each_kind_writes_events_in_id_order(
             merged_into_anime_id: None,
         },
         Some(traceparent),
+        &TestEventEncoder,
     )
     .await
     .expect("delete the work");
@@ -4452,6 +4633,7 @@ async fn source_page_change_naming_character_reads_transaction_time_once(pool: P
                 CharacterRole::Main,
             )],
         ),
+        &TestEventEncoder,
     )
     .await
     .expect("save character");
@@ -4480,6 +4662,7 @@ async fn source_page_change_naming_character_reads_transaction_time_once(pool: P
         &pool,
         work_id,
         &build_page_key(Provider::Mal, EntityType::Anime, "1301"),
+        &TestEventEncoder,
     )
     .await
     .expect("link the page the character names");
@@ -4494,6 +4677,7 @@ async fn source_page_change_naming_character_reads_transaction_time_once(pool: P
             merged_into_anime_id: None,
         },
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("delete the work");
@@ -4514,7 +4698,7 @@ async fn source_page_change_naming_character_reads_transaction_time_once(pool: P
             CatalogueEvent::decode(payload.as_slice()).expect("decode the character event");
         assert_eq!(
             catalogue_event.saved_at,
-            Some(to_proto_timestamp(transaction_time))
+            Some(build_proto_timestamp(transaction_time))
         );
     }
 }

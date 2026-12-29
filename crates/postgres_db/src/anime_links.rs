@@ -12,8 +12,7 @@ use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
-use echora_domain::{EntityType, MAX_PAGE_SIZE, PageKey, Provider};
-use event_bus::{CatalogueChange, catalogue_subject};
+use echora_domain::{CatalogueChange, EntityType, MAX_PAGE_SIZE, PageKey, Provider};
 use sqlx::{PgPool, Postgres, Transaction};
 use tracing::Level;
 use uuid::{Uuid, Version};
@@ -27,7 +26,7 @@ use crate::character::notify_characters_naming_anime_pages;
 use crate::episode::soft_delete_episodes;
 use crate::episode_sync::release_lost_source_episodes;
 use crate::graph_projection::recompute_anime_pair_graph_edges;
-use crate::outbox::insert_catalogue_outbox_events;
+use crate::outbox::{EventEncoder, OutboxEvent, insert_outbox_event};
 use crate::provider_page::parse_page_key;
 use crate::{Error, begin_read_snapshot, read_transaction_time};
 
@@ -438,18 +437,18 @@ async fn query_page_owner_records(
 /// # use sqlx::PgPool;
 /// # use uuid::Uuid;
 /// # use echora_domain::{EntityType, PageKey, Provider};
-/// # use postgres_db::{NewAnimeInput, create_anime};
-/// # async fn example(pool: &PgPool) -> Result<(), Box<dyn std::error::Error>> {
+/// # use postgres_db::{EventEncoder, NewAnimeInput, create_anime};
+/// # async fn example(pool: &PgPool, event_encoder: &impl EventEncoder) -> Result<(), Box<dyn std::error::Error>> {
 /// let new_work = NewAnimeInput {
 ///     anime_id: Uuid::now_v7(),
 ///     source_pages: vec![PageKey::new(Provider::Mal, EntityType::Anime, "21")?],
 ///     partial_source_pages: Vec::new(),
 /// };
-/// let created_ids = create_anime(pool, &[new_work.clone()], None).await?;
+/// let created_ids = create_anime(pool, &[new_work.clone()], None, event_encoder).await?;
 /// assert_eq!(created_ids, vec![new_work.anime_id]);
 ///
 /// // Retrying the same creation skips already-created works.
-/// let retried_ids = create_anime(pool, &[new_work], None).await?;
+/// let retried_ids = create_anime(pool, &[new_work], None, event_encoder).await?;
 /// assert!(retried_ids.is_empty());
 /// # Ok(())
 /// # }
@@ -465,6 +464,7 @@ pub async fn create_anime(
     pool: &PgPool,
     new_works: &[NewAnimeInput],
     traceparent: Option<&str>,
+    event_encoder: &impl EventEncoder,
 ) -> Result<Vec<Uuid>, Error> {
     if new_works.is_empty() {
         return Ok(Vec::new());
@@ -522,6 +522,7 @@ pub async fn create_anime(
             transaction_time,
             traceparent,
         },
+        event_encoder,
     )
     .await?;
 
@@ -575,15 +576,15 @@ pub async fn create_anime(
 /// # use sqlx::PgPool;
 /// # use uuid::Uuid;
 /// # use echora_domain::{EntityType, PageKey, Provider};
-/// # use postgres_db::{PageMoveInput, relink_pages};
-/// # async fn example(pool: &PgPool, from_id: Uuid, to_id: Uuid) -> Result<(), Box<dyn std::error::Error>> {
+/// # use postgres_db::{EventEncoder, PageMoveInput, relink_pages};
+/// # async fn example(pool: &PgPool, from_id: Uuid, to_id: Uuid, event_encoder: &impl EventEncoder) -> Result<(), Box<dyn std::error::Error>> {
 /// let page_move = PageMoveInput {
 ///     page_key: PageKey::new(Provider::Mal, EntityType::Anime, "21")?,
 ///     from_anime_id: Some(from_id),
 ///     to_anime_id: to_id,
 ///     is_partial_source: false,
 /// };
-/// let affected_ids = relink_pages(pool, &[page_move], &[], &[], None).await?;
+/// let affected_ids = relink_pages(pool, &[page_move], &[], &[], None, event_encoder).await?;
 /// assert!(affected_ids.contains(&from_id));
 /// assert!(affected_ids.contains(&to_id));
 /// # Ok(())
@@ -606,6 +607,7 @@ pub async fn relink_pages(
     page_renames: &[PageRenameInput],
     create_anime_ids: &[Uuid],
     traceparent: Option<&str>,
+    event_encoder: &impl EventEncoder,
 ) -> Result<Vec<Uuid>, Error> {
     if page_moves.is_empty() && page_renames.is_empty() && create_anime_ids.is_empty() {
         return Ok(Vec::new());
@@ -686,6 +688,7 @@ pub async fn relink_pages(
             transaction_time,
             traceparent,
         },
+        event_encoder,
     )
     .await?;
 
@@ -718,18 +721,18 @@ pub async fn relink_pages(
 /// ```no_run
 /// # use sqlx::PgPool;
 /// # use uuid::Uuid;
-/// # use postgres_db::{DeleteAnimeInput, DeleteAnimeOutcome, delete_anime};
-/// # async fn example(pool: &PgPool, removed_id: Uuid, survivor_id: Uuid) -> Result<(), postgres_db::Error> {
+/// # use postgres_db::{DeleteAnimeInput, DeleteAnimeOutcome, EventEncoder, delete_anime};
+/// # async fn example(pool: &PgPool, removed_id: Uuid, survivor_id: Uuid, event_encoder: &impl EventEncoder) -> Result<(), postgres_db::Error> {
 /// let input = DeleteAnimeInput {
 ///     anime_id: removed_id,
 ///     expected_version: 1,
 ///     merged_into_anime_id: Some(survivor_id),
 /// };
-/// let first_delete = delete_anime(pool, &input, None).await?;
+/// let first_delete = delete_anime(pool, &input, None, event_encoder).await?;
 /// assert_eq!(first_delete, DeleteAnimeOutcome { has_changed: true, version: 2 });
 ///
 /// // Retrying the exact same delete is an idempotent no-op.
-/// let retried_delete = delete_anime(pool, &input, None).await?;
+/// let retried_delete = delete_anime(pool, &input, None, event_encoder).await?;
 /// assert_eq!(retried_delete, DeleteAnimeOutcome { has_changed: false, version: 2 });
 /// # Ok(())
 /// # }
@@ -747,6 +750,7 @@ pub async fn delete_anime(
     pool: &PgPool,
     input: &DeleteAnimeInput,
     traceparent: Option<&str>,
+    event_encoder: &impl EventEncoder,
 ) -> Result<DeleteAnimeOutcome, Error> {
     let DeleteAnimeInput {
         anime_id,
@@ -819,6 +823,7 @@ pub async fn delete_anime(
             &active_locked_anime_ids,
             transaction_time,
             traceparent,
+            event_encoder,
         )
         .await?;
 
@@ -954,6 +959,7 @@ async fn execute_anime_soft_delete(
     active_locked_anime_ids: &HashSet<Uuid>,
     transaction_time: DateTime<Utc>,
     traceparent: Option<&str>,
+    event_encoder: &impl EventEncoder,
 ) -> Result<(), Error> {
     sqlx::query!(
         r#"
@@ -973,7 +979,14 @@ async fn execute_anime_soft_delete(
     .execute(&mut **transaction)
     .await?;
 
-    soft_delete_child_episodes(transaction, anime_id, transaction_time, traceparent).await?;
+    soft_delete_child_episodes(
+        transaction,
+        anime_id,
+        transaction_time,
+        traceparent,
+        event_encoder,
+    )
+    .await?;
 
     let existing_graph_neighbors = read_graph_neighbor_anime_ids(transaction, anime_id).await?;
 
@@ -1020,6 +1033,7 @@ async fn execute_anime_soft_delete(
             transaction_time,
             traceparent,
         },
+        event_encoder,
     )
     .await?;
 
@@ -1030,15 +1044,21 @@ async fn execute_anime_soft_delete(
     .execute(&mut **transaction)
     .await?;
 
-    insert_catalogue_outbox_events(
+    insert_outbox_event(
         transaction,
-        catalogue_subject(EntityType::Anime, CatalogueChange::Deleted),
-        &[(anime_id, next_version)],
-        None,
+        OutboxEvent::EntityChanged {
+            entity_type: EntityType::Anime,
+            catalogue_change: CatalogueChange::Deleted,
+            entity_id: anime_id,
+            version: next_version,
+            anime_id: None,
+        },
         transaction_time,
         traceparent,
+        event_encoder,
     )
-    .await
+    .await?;
+    Ok(())
 }
 
 /// Soft-deletes every undeleted child episode of `anime_id`, frees its `episode_source` rows, and writes `episode.deleted`.
@@ -1047,6 +1067,7 @@ async fn soft_delete_child_episodes(
     anime_id: Uuid,
     transaction_time: DateTime<Utc>,
     traceparent: Option<&str>,
+    event_encoder: &impl EventEncoder,
 ) -> Result<(), Error> {
     let locked_episode_ids: Vec<Uuid> = sqlx::query_scalar!(
         "SELECT id
@@ -1065,6 +1086,7 @@ async fn soft_delete_child_episodes(
         &locked_episode_ids,
         transaction_time,
         traceparent,
+        event_encoder,
     )
     .await?;
     Ok(())
@@ -2253,6 +2275,7 @@ async fn insert_relinked_rows(
 async fn apply_source_owner_changes(
     transaction: &mut Transaction<'_, Postgres>,
     notification: SourceChangeNotification<'_>,
+    event_encoder: &impl EventEncoder,
 ) -> Result<(), Error> {
     let mut relating_anime_ids = BTreeSet::new();
     let mut affected_pairs = notification.extra_graph_pairs;
@@ -2308,6 +2331,7 @@ async fn apply_source_owner_changes(
         &relating_anime_ids,
         notification.transaction_time,
         notification.traceparent,
+        event_encoder,
     )
     .await?;
 
@@ -2318,6 +2342,7 @@ async fn apply_source_owner_changes(
         &changed_source_pages,
         notification.transaction_time,
         notification.traceparent,
+        event_encoder,
     )
     .await?;
 

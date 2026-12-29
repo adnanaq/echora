@@ -13,8 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
-use echora_domain::{CharacterRole, EntityType, PageKey, Provider};
-use event_bus::{CatalogueChange, catalogue_subject};
+use echora_domain::{CatalogueChange, CharacterRole, EntityType, PageKey, Provider};
 use sqlx::{PgPool, Postgres, Transaction};
 use tracing::Level;
 use uuid::Uuid;
@@ -30,7 +29,7 @@ use crate::defined_term::{
     DefinedTermInput, DefinedTermTable, build_defined_term_columns, upsert_defined_terms,
     validate_defined_terms,
 };
-use crate::outbox::insert_catalogue_outbox_events;
+use crate::outbox::{EventEncoder, OutboxEvent, insert_outbox_event, insert_outbox_events};
 use crate::provider_page::{
     NamedPageDetails, collect_named_page_details, record_page_sources,
     record_referenced_page_sources,
@@ -393,10 +392,10 @@ async fn record_character_save_pages(
 /// # use uuid::Uuid;
 /// # use echora_domain::{CharacterRole, EntityType, PageKey, Provider};
 /// # use postgres_db::{
-/// #     CharacterAppearanceInput, PageSource, SaveCharacterInput,
-/// #     SaveCharacterOutcome, DefinedTermInput, save_character,
+/// #     CharacterAppearanceInput, DefinedTermInput, EventEncoder, PageSource,
+/// #     SaveCharacterInput, SaveCharacterOutcome, save_character,
 /// # };
-/// # async fn example(pool: &PgPool, character_id: Uuid) -> Result<(), Box<dyn std::error::Error>> {
+/// # async fn example(pool: &PgPool, character_id: Uuid, event_encoder: &impl EventEncoder) -> Result<(), Box<dyn std::error::Error>> {
 /// let input = SaveCharacterInput {
 ///     character_id,
 ///     expected_version: 1,
@@ -427,12 +426,12 @@ async fn record_character_save_pages(
 ///     traceparent: None,
 ///     page_sources: Vec::new(),
 /// };
-/// let first_save = save_character(pool, &input).await?;
+/// let first_save = save_character(pool, &input, event_encoder).await?;
 /// assert_eq!(first_save, SaveCharacterOutcome { has_changed: true, version: 2 });
 ///
 /// // The same merged record saved again writes nothing and keeps the version.
 /// let repeated_input = SaveCharacterInput { expected_version: 2, ..input };
-/// let repeated_save = save_character(pool, &repeated_input).await?;
+/// let repeated_save = save_character(pool, &repeated_input, event_encoder).await?;
 /// assert_eq!(repeated_save, SaveCharacterOutcome { has_changed: false, version: 2 });
 /// # Ok(())
 /// # }
@@ -447,6 +446,7 @@ async fn record_character_save_pages(
 pub async fn save_character(
     pool: &PgPool,
     input: &SaveCharacterInput,
+    event_encoder: &impl EventEncoder,
 ) -> Result<SaveCharacterOutcome, Error> {
     validate_save_character_input(input)?;
 
@@ -516,14 +516,18 @@ pub async fn save_character(
     } else {
         CatalogueChange::Updated
     };
-    let subject = catalogue_subject(EntityType::Character, catalogue_change);
-    insert_catalogue_outbox_events(
+    let subject = insert_outbox_event(
         &mut tx,
-        subject,
-        &[(input.character_id, next_version)],
-        None,
+        OutboxEvent::EntityChanged {
+            entity_type: EntityType::Character,
+            catalogue_change,
+            entity_id: input.character_id,
+            version: next_version,
+            anime_id: None,
+        },
         now,
         input.traceparent.as_deref(),
+        event_encoder,
     )
     .await?;
     tx.commit().await?;
@@ -1095,6 +1099,7 @@ pub(crate) async fn notify_characters_naming_anime_pages(
     anime_pages: &BTreeSet<(Provider, &str)>,
     transaction_time: DateTime<Utc>,
     traceparent: Option<&str>,
+    event_encoder: &impl EventEncoder,
 ) -> Result<u64, Error> {
     if anime_pages.is_empty() {
         return Ok(0);
@@ -1142,20 +1147,18 @@ pub(crate) async fn notify_characters_naming_anime_pages(
 
     recompute_characters_graph_edges(tx, &character_ids).await?;
 
-    let outbox_events: Vec<(Uuid, i64)> = updated_characters
+    let events: Vec<OutboxEvent<'_>> = updated_characters
         .iter()
         .filter(|updated_character| updated_character.is_merged)
-        .map(|updated_character| (updated_character.id, updated_character.version))
+        .map(|updated_character| OutboxEvent::EntityChanged {
+            entity_type: EntityType::Character,
+            catalogue_change: CatalogueChange::Updated,
+            entity_id: updated_character.id,
+            version: updated_character.version,
+            anime_id: None,
+        })
         .collect();
-    insert_catalogue_outbox_events(
-        tx,
-        catalogue_subject(EntityType::Character, CatalogueChange::Updated),
-        &outbox_events,
-        None,
-        transaction_time,
-        traceparent,
-    )
-    .await?;
+    insert_outbox_events(tx, &events, transaction_time, traceparent, event_encoder).await?;
     Ok(u64::try_from(updated_characters.len()).unwrap_or(u64::MAX))
 }
 

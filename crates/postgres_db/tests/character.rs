@@ -25,9 +25,9 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::support::{
-    build_anime_save, build_defined_term, count_outbox_events, insert_unmerged_anime,
-    insert_unmerged_character, link_character_page, link_mal_anime_pages, read_row_versions,
-    refuse_commits_after_update,
+    TestEventEncoder, build_anime_save, build_defined_term, count_outbox_events,
+    insert_unmerged_anime, insert_unmerged_character, link_character_page, link_mal_anime_pages,
+    read_row_versions, refuse_commits_after_update,
 };
 
 fn build_character_save(
@@ -98,7 +98,7 @@ async fn insert_anime_with_source_page(
 ) -> Result<Uuid, postgres_db::Error> {
     let anime_id = insert_unmerged_anime(pool).await;
     let page_key = PageKey::new(provider, EntityType::Anime, address).expect("valid page key");
-    link_anime_source_page(pool, anime_id, &page_key).await?;
+    link_anime_source_page(pool, anime_id, &page_key, &TestEventEncoder).await?;
     Ok(anime_id)
 }
 
@@ -254,7 +254,7 @@ async fn save_character_first_save_stores_every_field_and_sends_created(pool: Pg
     ]);
     input.animeography = vec![build_appearance(Provider::Mal, "21", CharacterRole::Main)];
 
-    let saved = save_character(&pool, &input)
+    let saved = save_character(&pool, &input, &TestEventEncoder)
         .await
         .expect("save the character");
 
@@ -365,7 +365,7 @@ async fn save_character_first_save_stores_every_field_and_sends_created(pool: Pg
 async fn save_character_unchanged_hash_writes_nothing_and_clears_merge_request(pool: PgPool) {
     let character_id = insert_unmerged_character(&pool, "Luffy").await;
     let first_input = build_character_save(character_id, 1, "same-hash");
-    save_character(&pool, &first_input)
+    save_character(&pool, &first_input, &TestEventEncoder)
         .await
         .expect("first save");
     sqlx::query("UPDATE character SET merge_requested_at = now() WHERE id = $1")
@@ -377,7 +377,7 @@ async fn save_character_unchanged_hash_writes_nothing_and_clears_merge_request(p
     let mut repeated_input = build_character_save(character_id, 2, "same-hash");
     repeated_input.name = "Changed name with the same hash".to_owned();
     repeated_input.merge_version = 2;
-    let repeated = save_character(&pool, &repeated_input)
+    let repeated = save_character(&pool, &repeated_input, &TestEventEncoder)
         .await
         .expect("repeated save");
 
@@ -422,7 +422,7 @@ async fn save_character_changed_save_replaces_details_and_sends_updated(pool: Pg
     first_input.traits = vec![build_defined_term("rubber", "Rubber", 1)];
     first_input.nicknames = vec!["Straw Hat".to_owned()];
     first_input.animeography = vec![build_appearance(Provider::Mal, "21", CharacterRole::Main)];
-    save_character(&pool, &first_input)
+    save_character(&pool, &first_input, &TestEventEncoder)
         .await
         .expect("first save");
     sqlx::query("UPDATE character SET description = $1, spoilers = $2 WHERE id = $3")
@@ -440,7 +440,7 @@ async fn save_character_changed_save_replaces_details_and_sends_updated(pool: Pg
         "459",
         CharacterRole::Supporting,
     )];
-    let second = save_character(&pool, &second_input)
+    let second = save_character(&pool, &second_input, &TestEventEncoder)
         .await
         .expect("second save");
 
@@ -512,15 +512,24 @@ async fn save_character_stale_version_missing_or_deleted_character_is_refused(po
         .await
         .expect("delete the character");
 
-    let stale_error = save_character(&pool, &build_character_save(character_id, 5, "hash"))
-        .await
-        .expect_err("a stale version is refused");
-    let missing_error = save_character(&pool, &build_character_save(Uuid::now_v7(), 1, "hash"))
-        .await
-        .expect_err("an unknown character is refused");
+    let stale_error = save_character(
+        &pool,
+        &build_character_save(character_id, 5, "hash"),
+        &TestEventEncoder,
+    )
+    .await
+    .expect_err("a stale version is refused");
+    let missing_error = save_character(
+        &pool,
+        &build_character_save(Uuid::now_v7(), 1, "hash"),
+        &TestEventEncoder,
+    )
+    .await
+    .expect_err("an unknown character is refused");
     let deleted_error = save_character(
         &pool,
         &build_character_save(deleted_character_id, 1, "hash"),
+        &TestEventEncoder,
     )
     .await
     .expect_err("a deleted character is refused");
@@ -642,7 +651,7 @@ async fn save_character_invalid_fields_return_invalid_argument(pool: PgPool) {
     ];
 
     for (case_name, invalid_input) in invalid_inputs {
-        let save_error = save_character(&pool, &invalid_input)
+        let save_error = save_character(&pool, &invalid_input, &TestEventEncoder)
             .await
             .expect_err(case_name);
         assert!(
@@ -656,6 +665,7 @@ async fn save_character_invalid_fields_return_invalid_argument(pool: PgPool) {
             name_native: Some("before\0after".to_owned()),
             ..valid_input.clone()
         },
+        &TestEventEncoder,
     )
     .await
     .expect_err("text PostgreSQL cannot store is refused");
@@ -675,7 +685,7 @@ async fn save_character_two_pages_of_one_anime_show_strongest_role_and_one_edge_
         .expect("store the work with its source page");
     let anilist_page =
         PageKey::new(Provider::AniList, EntityType::Anime, "21").expect("valid page key");
-    link_anime_source_page(&pool, anime_id, &anilist_page)
+    link_anime_source_page(&pool, anime_id, &anilist_page, &TestEventEncoder)
         .await
         .expect("link the work's AniList page");
     let character_id = insert_unmerged_character(&pool, "Luffy").await;
@@ -687,7 +697,7 @@ async fn save_character_two_pages_of_one_anime_show_strongest_role_and_one_edge_
         build_appearance(Provider::Mal, "21", CharacterRole::Unknown),
     ];
 
-    save_character(&pool, &input)
+    save_character(&pool, &input, &TestEventEncoder)
         .await
         .expect("save the character");
 
@@ -749,7 +759,7 @@ async fn list_character_anime_orders_by_role_then_id_and_skips_deleted_anime(poo
         build_appearance(Provider::Mal, "999", CharacterRole::Main),
     ];
 
-    save_character(&pool, &input)
+    save_character(&pool, &input, &TestEventEncoder)
         .await
         .expect("save the character");
 
@@ -786,7 +796,7 @@ async fn link_anime_source_page_named_by_characters_updates_them_and_their_edges
         "52991",
         CharacterRole::Main,
     )];
-    save_character(&pool, &merged_input)
+    save_character(&pool, &merged_input, &TestEventEncoder)
         .await
         .expect("save the merged character");
     let unmerged_character_id = insert_unmerged_character(&pool, "Zoro").await;
@@ -877,7 +887,7 @@ async fn save_character_mangaography_before_source_material_stored_reaches_it_th
         build_mangaography_entry(CharacterRole::Unknown, &[(Provider::Mal, "999999")]),
     ];
 
-    save_character(&pool, &input)
+    save_character(&pool, &input, &TestEventEncoder)
         .await
         .expect("save the character");
 
@@ -954,8 +964,8 @@ async fn save_character_and_link_page_at_once_both_succeed(pool: PgPool) {
         )];
 
         let (save_outcome, link_outcome) = tokio::join!(
-            save_character(&pool, &input),
-            link_anime_source_page(&pool, anime_id, &page_key),
+            save_character(&pool, &input, &TestEventEncoder),
+            link_anime_source_page(&pool, anime_id, &page_key, &TestEventEncoder),
         );
 
         save_outcome.expect("the character save succeeds");
@@ -1000,8 +1010,8 @@ async fn save_character_two_characters_adding_crossed_new_traits_at_once_both_su
         second_input.traits = shared_traits.into_iter().rev().collect();
 
         let (first_outcome, second_outcome) = tokio::join!(
-            save_character(&pool, &first_input),
-            save_character(&pool, &second_input),
+            save_character(&pool, &first_input, &TestEventEncoder),
+            save_character(&pool, &second_input, &TestEventEncoder),
         );
 
         first_outcome.expect("the first save succeeds");
@@ -1022,7 +1032,7 @@ async fn save_character_named_page_shared_by_other_save_does_not_wait(pool: PgPo
 
     let saved = tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        save_character(&pool, &input),
+        save_character(&pool, &input, &TestEventEncoder),
     )
     .await;
 
@@ -1049,7 +1059,7 @@ async fn save_character_named_page_being_linked_waits_for_link(pool: PgPool) {
 
     let save_task = tokio::spawn({
         let pool = pool.clone();
-        async move { save_character(&pool, &input).await }
+        async move { save_character(&pool, &input, &TestEventEncoder).await }
     });
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     let was_waiting = !save_task.is_finished();
@@ -1075,7 +1085,7 @@ async fn save_character_mangaography_records_pages_a_work_save_attaches(pool: Pg
         build_mangaography_entry(CharacterRole::Main, &[(Provider::Mal, "881")]),
     ];
     input.mangaography[0].xrefs[0].title = Some("CROSS EPOCH".to_owned());
-    save_character(&pool, &input)
+    save_character(&pool, &input, &TestEventEncoder)
         .await
         .expect("save the character");
 
@@ -1135,7 +1145,7 @@ async fn save_character_mangaography_records_pages_a_work_save_attaches(pool: Pg
         }],
         ..AnimeRelationsAndGraphInput::default()
     };
-    save_anime(&pool, &work_save)
+    save_anime(&pool, &work_save, &TestEventEncoder)
         .await
         .expect("the work's save attaches the recorded pages");
 
@@ -1211,7 +1221,7 @@ async fn save_character_with_every_detail(pool: &PgPool) -> SaveCharacterInput {
         build_mangaography_entry(CharacterRole::Main, &[(Provider::Mal, "100")]),
         build_mangaography_entry(CharacterRole::Supporting, &[(Provider::Mal, "101")]),
     ];
-    save_character(pool, &character_save)
+    save_character(pool, &character_save, &TestEventEncoder)
         .await
         .expect("the character saves");
     character_save.expected_version += 1;
@@ -1235,7 +1245,7 @@ async fn save_character_changed_attribute_and_role_rewrite_only_their_rows(pool:
         .insert("Height".to_owned(), "186 cm".to_owned());
     character_save.animeography[1].role = CharacterRole::Main;
     character_save.mangaography[1].role = CharacterRole::Main;
-    save_character(&pool, &character_save)
+    save_character(&pool, &character_save, &TestEventEncoder)
         .await
         .expect("the changed character saves");
 
@@ -1264,7 +1274,7 @@ async fn save_character_removed_entries_delete_only_their_rows(pool: PgPool) {
     character_save.spoiler_attributes.clear();
     character_save.animeography.pop();
     character_save.mangaography.pop();
-    save_character(&pool, &character_save)
+    save_character(&pool, &character_save, &TestEventEncoder)
         .await
         .expect("the changed character saves");
 
@@ -1286,12 +1296,12 @@ async fn save_character_trait_shared_by_two_characters_reads_one_label(pool: PgP
     let second_character_id = insert_unmerged_character(&pool, "Seras").await;
     let mut first_input = build_character_save(first_character_id, 1, "first-hash");
     first_input.traits = vec![build_defined_term("vampire", "vampire", 103)];
-    save_character(&pool, &first_input)
+    save_character(&pool, &first_input, &TestEventEncoder)
         .await
         .expect("the first character saves");
     let mut second_input = build_character_save(second_character_id, 1, "second-hash");
     second_input.traits = vec![build_defined_term("vampire", "Vampire", 5)];
-    save_character(&pool, &second_input)
+    save_character(&pool, &second_input, &TestEventEncoder)
         .await
         .expect("the second character saves");
 
@@ -1313,9 +1323,13 @@ async fn save_character_failed_commit_leaves_no_outbox_event(pool: PgPool) {
     let character_id = insert_unmerged_character(&pool, "Monkey D. Luffy").await;
     refuse_commits_after_update(&pool, "character").await;
 
-    let save_error = save_character(&pool, &build_character_save(character_id, 1, "luffy-v1"))
-        .await
-        .expect_err("the commit fails");
+    let save_error = save_character(
+        &pool,
+        &build_character_save(character_id, 1, "luffy-v1"),
+        &TestEventEncoder,
+    )
+    .await
+    .expect_err("the commit fails");
 
     assert!(
         save_error.to_string().contains("refused at commit"),

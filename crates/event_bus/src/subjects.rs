@@ -4,7 +4,7 @@
 //! consumer filters one entity with `anime.*`. Every catalogue subject carries a
 //! `CatalogueEvent`. Each notification subject carries its own message.
 
-use echora_domain::EntityType;
+use echora_domain::{CatalogueChange, EntityType};
 
 /// First token of every notification subject, which `NOTIFICATION_EVENTS` captures.
 pub(crate) const NOTIFICATION_SUBJECT_ROOT: &str = "notification";
@@ -18,44 +18,20 @@ pub const EPISODE_AIRED_SUBJECT: &str = "notification.episode.aired";
 /// Every notification subject, in the order of the list above.
 pub const NOTIFICATION_SUBJECTS: [&str; 2] = [ANIME_STATUS_CHANGED_SUBJECT, EPISODE_AIRED_SUBJECT];
 
-/// Change a catalogue event reports about a work, an episode or a character.
-///
-/// # Examples
-///
-/// ```
-/// use echora_domain::EntityType;
-/// use event_bus::{CatalogueChange, catalogue_subject};
-///
-/// assert_eq!(
-///     catalogue_subject(EntityType::Character, CatalogueChange::Updated),
-///     "character.updated"
-/// );
-/// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CatalogueChange {
-    /// The entity's first merge was saved.
-    Created,
-    /// An existing entity was saved with changes.
-    Updated,
-    /// The entity was removed, and its row keeps `deleted_at`.
-    Deleted,
-}
-
-impl CatalogueChange {
-    /// Every change kind, in the order the variants are declared.
-    pub const ALL: [Self; 3] = [Self::Created, Self::Updated, Self::Deleted];
-}
-
 /// Returns the subject of the catalogue event for one change to one entity type.
 ///
 /// # Examples
 ///
 /// ```
-/// use echora_domain::EntityType;
-/// use event_bus::{CatalogueChange, catalogue_subject};
+/// use echora_domain::{CatalogueChange, EntityType};
+/// use event_bus::catalogue_subject;
 ///
 /// assert_eq!(catalogue_subject(EntityType::Anime, CatalogueChange::Created), "anime.created");
 /// assert_eq!(catalogue_subject(EntityType::Episode, CatalogueChange::Deleted), "episode.deleted");
+/// assert_eq!(
+///     catalogue_subject(EntityType::Character, CatalogueChange::Updated),
+///     "character.updated"
+/// );
 /// ```
 #[must_use]
 pub const fn catalogue_subject(

@@ -18,10 +18,10 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::support::{
-    build_anime_save, build_defined_term, build_full_anime_details, build_full_company,
-    build_full_schedule_and_stats, build_full_source_material, build_mal_relation,
-    count_outbox_events, insert_unmerged_anime, link_mal_anime_pages, read_row_versions,
-    refuse_commits_after_update,
+    TestEventEncoder, build_anime_save, build_defined_term, build_full_anime_details,
+    build_full_company, build_full_schedule_and_stats, build_full_source_material,
+    build_mal_relation, count_outbox_events, insert_unmerged_anime, link_mal_anime_pages,
+    read_row_versions, refuse_commits_after_update,
 };
 
 #[sqlx::test(migrations = "./migrations")]
@@ -60,12 +60,19 @@ async fn load_anime_returns_undeleted_then_deleted_known_episodes(pool: PgPool) 
             "work-v1",
             vec![listed_episode.clone(), removed_episode.clone()],
         ),
+        &TestEventEncoder,
     )
     .await
     .expect("work save creates both episodes");
-    delete_episode(&pool, removed_episode.episode_id, 1, None)
-        .await
-        .expect("delete episode 2");
+    delete_episode(
+        &pool,
+        removed_episode.episode_id,
+        1,
+        None,
+        &TestEventEncoder,
+    )
+    .await
+    .expect("delete episode 2");
 
     let loaded_anime = load_anime(&pool, anime_id).await.expect("load the work");
 
@@ -153,6 +160,7 @@ async fn save_anime_timestamps_share_transaction_time(pool: PgPool) {
     save_anime(
         &pool,
         &build_anime_save(anime_id, 1, "work-v1", vec![new_episode.clone()]),
+        &TestEventEncoder,
     )
     .await
     .expect("the work saves");
@@ -183,13 +191,17 @@ async fn save_anime_timestamps_share_transaction_time(pool: PgPool) {
 #[sqlx::test(migrations = "./migrations")]
 async fn save_anime_unchanged_hash_from_newer_merge_records_merge_version(pool: PgPool) {
     let anime_id = insert_unmerged_anime(&pool).await;
-    save_anime(&pool, &build_anime_save(anime_id, 1, "work-v1", Vec::new()))
-        .await
-        .expect("the first merge saves");
+    save_anime(
+        &pool,
+        &build_anime_save(anime_id, 1, "work-v1", Vec::new()),
+        &TestEventEncoder,
+    )
+    .await
+    .expect("the first merge saves");
     let mut newer_merge_save = build_anime_save(anime_id, 2, "work-v1", Vec::new());
     newer_merge_save.merge_version = 2;
 
-    let save_outcome = save_anime(&pool, &newer_merge_save)
+    let save_outcome = save_anime(&pool, &newer_merge_save, &TestEventEncoder)
         .await
         .expect("the unchanged save succeeds");
     let (stored_version, stored_merge_version, event_count): (i64, Option<i32>, i64) =
@@ -268,6 +280,7 @@ async fn save_anime_removes_only_unlisted_episodes_without_pages_entries_or_corr
                 paged_episode.clone(),
             ],
         ),
+        &TestEventEncoder,
     )
     .await
     .expect("save all four episodes");
@@ -283,6 +296,7 @@ async fn save_anime_removes_only_unlisted_episodes_without_pages_entries_or_corr
     save_anime(
         &pool,
         &build_anime_save(anime_id, 2, "work-v2", vec![listed_episode.clone()]),
+        &TestEventEncoder,
     )
     .await
     .expect("save only the first episode");
@@ -307,16 +321,24 @@ async fn save_anime_lists_deleted_episode_again_brings_it_back(pool: PgPool) {
     save_anime(
         &pool,
         &build_anime_save(anime_id, 1, "work-v1", vec![removed_episode.clone()]),
+        &TestEventEncoder,
     )
     .await
     .expect("save the episode");
-    delete_episode(&pool, removed_episode.episode_id, 1, None)
-        .await
-        .expect("delete the episode");
+    delete_episode(
+        &pool,
+        removed_episode.episode_id,
+        1,
+        None,
+        &TestEventEncoder,
+    )
+    .await
+    .expect("delete the episode");
 
     let restored_outcome = save_anime(
         &pool,
         &build_anime_save(anime_id, 2, "work-v2", vec![removed_episode.clone()]),
+        &TestEventEncoder,
     )
     .await
     .expect("list the deleted episode again");
@@ -349,12 +371,14 @@ async fn load_anime_lists_deleted_episodes_after_undeleted_ones_and_refuses_numb
             "work-v1",
             vec![first_episode.clone(), unlisted_episode.clone()],
         ),
+        &TestEventEncoder,
     )
     .await
     .expect("save both episodes");
     save_anime(
         &pool,
         &build_anime_save(anime_id, 2, "work-v2", vec![first_episode.clone()]),
+        &TestEventEncoder,
     )
     .await
     .expect("stop listing the third episode");
@@ -367,6 +391,7 @@ async fn load_anime_lists_deleted_episodes_after_undeleted_ones_and_refuses_numb
             "work-v3",
             vec![first_episode.clone(), replacing_episode.clone()],
         ),
+        &TestEventEncoder,
     )
     .await
     .expect("list a new third episode");
@@ -395,6 +420,7 @@ async fn load_anime_lists_deleted_episodes_after_undeleted_ones_and_refuses_numb
             "work-v4",
             vec![first_episode, replacing_episode, unlisted_episode],
         ),
+        &TestEventEncoder,
     )
     .await
     .expect_err("two undeleted episodes cannot share a number");
@@ -482,7 +508,9 @@ async fn save_work_with_every_detail(pool: &PgPool) -> SaveAnimeInput {
         source_materials: vec![build_full_source_material()],
         companies: vec![build_full_company()],
     };
-    save_anime(pool, &anime_save).await.expect("the work saves");
+    save_anime(pool, &anime_save, &TestEventEncoder)
+        .await
+        .expect("the work saves");
     anime_save.expected_version += 1;
     anime_save
 }
@@ -500,7 +528,7 @@ async fn save_anime_changed_member_count_rewrites_only_its_statistics_row(pool: 
 
     "every-detail-v2".clone_into(&mut anime_save.merged_record_hash);
     anime_save.schedule_and_stats.statistics[0].members = Some(5001);
-    let outcome = save_anime(&pool, &anime_save)
+    let outcome = save_anime(&pool, &anime_save, &TestEventEncoder)
         .await
         .expect("the changed work saves");
     assert!(outcome.has_changed);
@@ -544,7 +572,7 @@ async fn save_anime_changed_values_rewrite_only_their_rows_and_read_back(pool: P
     "https://myanimelist.net/manga/100/Cowboy_Bebop"
         .clone_into(&mut relations.source_materials[0].xrefs[1].url);
     anime_save.episodes[0].list_entries[0].duration_seconds = Some(1441);
-    save_anime(&pool, &anime_save)
+    save_anime(&pool, &anime_save, &TestEventEncoder)
         .await
         .expect("the changed work saves");
 
@@ -636,7 +664,7 @@ async fn save_anime_removed_entries_delete_only_their_rows(pool: PgPool) {
     anime_save.episodes[0]
         .list_entries
         .retain(|entry| entry.provider != Provider::AniList);
-    save_anime(&pool, &anime_save)
+    save_anime(&pool, &anime_save, &TestEventEncoder)
         .await
         .expect("the changed work saves");
 
@@ -667,9 +695,13 @@ async fn save_anime_failed_commit_leaves_no_outbox_event(pool: PgPool) {
     let anime_id = insert_unmerged_anime(&pool).await;
     refuse_commits_after_update(&pool, "anime").await;
 
-    let save_error = save_anime(&pool, &build_anime_save(anime_id, 1, "work-v1", Vec::new()))
-        .await
-        .expect_err("the commit fails");
+    let save_error = save_anime(
+        &pool,
+        &build_anime_save(anime_id, 1, "work-v1", Vec::new()),
+        &TestEventEncoder,
+    )
+    .await
+    .expect_err("the commit fails");
 
     assert!(
         save_error.to_string().contains("refused at commit"),

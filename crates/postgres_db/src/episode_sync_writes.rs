@@ -13,6 +13,7 @@ use crate::episode::{EpisodeReference, soft_delete_episodes};
 use crate::episode_sync::{
     ChangedEpisode, SyncPlan, normalize_list_entries, select_desired_page_keys,
 };
+use crate::outbox::EventEncoder;
 
 /// Locks the pages and episodes the plan writes, then applies its writes.
 ///
@@ -34,6 +35,7 @@ pub(crate) async fn apply_episode_sync_plan(
     plan: &SyncPlan<'_>,
     now: DateTime<Utc>,
     traceparent: Option<&str>,
+    event_encoder: &impl EventEncoder,
 ) -> Result<(Vec<Uuid>, Vec<Uuid>), Error> {
     let page_links = collect_batch_page_links(plan);
     lock_linked_pages(tx, &page_links).await?;
@@ -45,6 +47,7 @@ pub(crate) async fn apply_episode_sync_plan(
         &plan.conflicting_unlisted_ids,
         now,
         traceparent,
+        event_encoder,
     )
     .await?;
     renumber_episodes_batch(tx, &plan.changed_episodes).await?;

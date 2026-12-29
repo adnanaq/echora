@@ -11,6 +11,7 @@ use postgres_db::{
     VisibleEpisodeCharacter, VisibleEpisodeRecord, VisibleOgraphyEntry,
 };
 
+use crate::anime_mapping::to_proto_timestamp;
 use crate::service::postgres_service_proto::v1::{VisibleAnime, VisibleCharacter, VisibleEpisode};
 use crate::service::shared_proto::v1::{
     AiredDates, Anime, AnimeHiatus, AnimeImages, AnimeRating, AnimeSeason, AnimeStatus, AnimeType,
@@ -20,7 +21,6 @@ use crate::service::shared_proto::v1::{
     ScoreCalculations, SourceMaterialType, Statistics, StreamingEntry, ThemeEntry, ThemeSong,
     TrailerEntry,
 };
-use postgres_db::to_proto_timestamp;
 
 /// Converts stored defined terms to proto defined terms: the key, the word's one label and its rank.
 pub(crate) fn build_defined_term_entries(defined_terms: Vec<DefinedTermInput>) -> Vec<DefinedTerm> {

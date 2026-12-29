@@ -20,8 +20,8 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::support::{
-    build_anime_save, count_outbox_events, insert_episode_with_mal_page, insert_unmerged_anime,
-    read_row_versions, refuse_commits_after_update,
+    TestEventEncoder, build_anime_save, count_outbox_events, insert_episode_with_mal_page,
+    insert_unmerged_anime, read_row_versions, refuse_commits_after_update,
 };
 
 fn build_episode_reference(episode_id: Uuid, episode_number: i32) -> EpisodeReference {
@@ -72,6 +72,7 @@ async fn create_listed_episode(
     save_anime(
         pool,
         &build_anime_save(anime_id, 1, "work-v1", vec![episode_reference]),
+        &TestEventEncoder,
     )
     .await?;
     Ok(episode_id)
@@ -99,6 +100,7 @@ async fn save_anime_new_episode_id_for_listed_number_returns_unique_violation(po
             "work-v1",
             vec![build_episode_reference(first_episode_id, 5)],
         ),
+        &TestEventEncoder,
     )
     .await
     .expect("first save creates episode 5");
@@ -109,7 +111,7 @@ async fn save_anime_new_episode_id_for_listed_number_returns_unique_violation(po
         "work-v2",
         vec![build_episode_reference(Uuid::now_v7(), 5)],
     );
-    let save_error = save_anime(&pool, &renamed_episode_save)
+    let save_error = save_anime(&pool, &renamed_episode_save, &TestEventEncoder)
         .await
         .expect_err("second episode 5 must be refused");
 
@@ -130,7 +132,7 @@ async fn save_episode_score_rounding_to_one_thousand_returns_invalid_argument(po
     let mut episode_save = build_episode_save(episode_id, 1, "episode-v1");
     episode_save.score = Some(999.996);
 
-    let save_error = save_episode(&pool, &episode_save)
+    let save_error = save_episode(&pool, &episode_save, &TestEventEncoder)
         .await
         .expect_err("score that rounds to 1000.00 must be refused");
 
@@ -203,7 +205,7 @@ async fn save_episode_title_language_not_in_canonical_form_is_refused_and_writes
         title: "アステロイド・ブルース".to_owned(),
     }];
 
-    let error = save_episode(&pool, &episode_save)
+    let error = save_episode(&pool, &episode_save, &TestEventEncoder)
         .await
         .expect_err("a non-canonical episode title language must be refused");
 
@@ -240,7 +242,7 @@ async fn save_episode_empty_lists_removes_previous_rows(pool: PgPool) {
         },
         role: CharacterRole::Main,
     }];
-    save_episode(&pool, &filled_save)
+    save_episode(&pool, &filled_save, &TestEventEncoder)
         .await
         .expect("first merge stores the lists");
     let stored_platform: String = sqlx::query_scalar(
@@ -265,9 +267,13 @@ async fn save_episode_empty_lists_removes_previous_rows(pool: PgPool) {
         .await
         .expect("set episode AI-only fields");
 
-    save_episode(&pool, &build_episode_save(episode_id, 2, "episode-v2"))
-        .await
-        .expect("second merge clears the lists");
+    save_episode(
+        &pool,
+        &build_episode_save(episode_id, 2, "episode-v2"),
+        &TestEventEncoder,
+    )
+    .await
+    .expect("second merge clears the lists");
 
     for table in [
         "episode_title",
@@ -296,7 +302,7 @@ async fn save_episode_empty_lists_removes_previous_rows(pool: PgPool) {
 
 #[sqlx::test(migrations = "./migrations")]
 async fn mark_episode_aired_missing_episode_returns_not_found(pool: PgPool) {
-    let mark_error = mark_episode_aired(&pool, Uuid::now_v7(), None)
+    let mark_error = mark_episode_aired(&pool, Uuid::now_v7(), None, &TestEventEncoder)
         .await
         .expect_err("missing episode must be refused");
 
@@ -317,7 +323,7 @@ async fn mark_episode_aired_deleted_anime_returns_not_found(pool: PgPool) {
     .await
     .expect("delete the work");
 
-    let mark_error = mark_episode_aired(&pool, episode_id, None)
+    let mark_error = mark_episode_aired(&pool, episode_id, None, &TestEventEncoder)
         .await
         .expect_err("episode of a deleted work must be refused");
 
@@ -331,9 +337,13 @@ async fn save_episode_first_merge_logs_saved_event(pool: PgPool) {
         .await
         .expect("work save creates the episode");
 
-    save_episode(&pool, &build_episode_save(episode_id, 1, "episode-v1"))
-        .await
-        .expect("first merge saves the episode");
+    save_episode(
+        &pool,
+        &build_episode_save(episode_id, 1, "episode-v1"),
+        &TestEventEncoder,
+    )
+    .await
+    .expect("first merge saves the episode");
 
     let episode_marker = format!("episode.id={episode_id}");
     logs_assert(|log_lines: &[&str]| {
@@ -358,7 +368,7 @@ async fn save_episode_missing_title_stores_none_until_merge_finds_one(pool: PgPo
     let mut untitled_save = build_episode_save(episode_id, 1, "episode-v1");
     untitled_save.title = "  ".to_owned();
 
-    save_episode(&pool, &untitled_save)
+    save_episode(&pool, &untitled_save, &TestEventEncoder)
         .await
         .expect("an untitled episode saves");
     let untitled_title: Option<String> =
@@ -367,9 +377,13 @@ async fn save_episode_missing_title_stores_none_until_merge_finds_one(pool: PgPo
             .fetch_one(&pool)
             .await
             .expect("read the title");
-    save_episode(&pool, &build_episode_save(episode_id, 2, "episode-v2"))
-        .await
-        .expect("a later merge adds the title");
+    save_episode(
+        &pool,
+        &build_episode_save(episode_id, 2, "episode-v2"),
+        &TestEventEncoder,
+    )
+    .await
+    .expect("a later merge adds the title");
     let later_title: Option<String> = sqlx::query_scalar("SELECT title FROM episode WHERE id = $1")
         .bind(episode_id)
         .fetch_one(&pool)
@@ -385,9 +399,13 @@ async fn save_episode_timestamps_share_transaction_time(pool: PgPool) {
     let episode_id = create_listed_episode(&pool, build_episode_reference(Uuid::now_v7(), 1))
         .await
         .expect("the work creates the episode");
-    save_episode(&pool, &build_episode_save(episode_id, 1, "episode-v1"))
-        .await
-        .expect("the episode saves");
+    save_episode(
+        &pool,
+        &build_episode_save(episode_id, 1, "episode-v1"),
+        &TestEventEncoder,
+    )
+    .await
+    .expect("the episode saves");
 
     let (episode_updated_at, episode_merged_at, event_created_at): (
         chrono::DateTime<chrono::Utc>,
@@ -413,13 +431,17 @@ async fn save_episode_unchanged_hash_from_newer_merge_records_merge_version(pool
     let episode_id = create_listed_episode(&pool, build_episode_reference(Uuid::now_v7(), 1))
         .await
         .expect("the work creates the episode");
-    save_episode(&pool, &build_episode_save(episode_id, 1, "episode-v1"))
-        .await
-        .expect("the first merge saves");
+    save_episode(
+        &pool,
+        &build_episode_save(episode_id, 1, "episode-v1"),
+        &TestEventEncoder,
+    )
+    .await
+    .expect("the first merge saves");
     let mut newer_merge_save = build_episode_save(episode_id, 2, "episode-v1");
     newer_merge_save.merge_version = 2;
 
-    let save_outcome = save_episode(&pool, &newer_merge_save)
+    let save_outcome = save_episode(&pool, &newer_merge_save, &TestEventEncoder)
         .await
         .expect("the unchanged save succeeds");
     let (stored_version, stored_merge_version, event_count): (i64, Option<i32>, i64) =
@@ -455,6 +477,7 @@ async fn save_episode_number_other_than_listed_number_returns_invalid_argument(p
                 build_episode_reference(second_episode_id, 2),
             ],
         ),
+        &TestEventEncoder,
     )
     .await
     .expect("the work creates both episodes");
@@ -463,7 +486,7 @@ async fn save_episode_number_other_than_listed_number_returns_invalid_argument(p
         let mut renumbered_save = build_episode_save(second_episode_id, 1, "episode-v1");
         renumbered_save.episode_number = other_number;
 
-        let save_error = save_episode(&pool, &renumbered_save)
+        let save_error = save_episode(&pool, &renumbered_save, &TestEventEncoder)
             .await
             .expect_err("the work's list owns the number");
 
@@ -482,13 +505,17 @@ async fn save_episode_deleted_episode_returns_not_found(pool: PgPool) {
     let episode_id = create_listed_episode(&pool, build_episode_reference(Uuid::now_v7(), 1))
         .await
         .expect("the work creates the episode");
-    delete_episode(&pool, episode_id, 1, None)
+    delete_episode(&pool, episode_id, 1, None, &TestEventEncoder)
         .await
         .expect("delete the episode");
 
-    let save_error = save_episode(&pool, &build_episode_save(episode_id, 2, "episode-v1"))
-        .await
-        .expect_err("a deleted episode cannot be saved");
+    let save_error = save_episode(
+        &pool,
+        &build_episode_save(episode_id, 2, "episode-v1"),
+        &TestEventEncoder,
+    )
+    .await
+    .expect_err("a deleted episode cannot be saved");
 
     assert!(save_error.is_not_found());
 }
@@ -507,6 +534,7 @@ async fn save_anime_and_save_episode_sharing_new_language_at_once_both_succeed(p
                 "work-v1",
                 vec![build_episode_reference(episode_id, 1)],
             ),
+            &TestEventEncoder,
         )
         .await
         .unwrap_or_else(|error| panic!("attempt {attempt}: first work save: {error}"));
@@ -532,8 +560,8 @@ async fn save_anime_and_save_episode_sharing_new_language_at_once_both_succeed(p
         }];
 
         let (anime_outcome, episode_outcome) = tokio::join!(
-            save_anime(&pool, &anime_save),
-            save_episode(&pool, &episode_save)
+            save_anime(&pool, &anime_save, &TestEventEncoder),
+            save_episode(&pool, &episode_save, &TestEventEncoder)
         );
 
         anime_outcome.unwrap_or_else(|error| panic!("attempt {attempt}: work save: {error}"));
@@ -571,6 +599,7 @@ async fn load_anime_stored_episode_page_url_not_url_returns_corrupt_data(pool: P
     save_anime(
         &pool,
         &build_anime_save(anime_id, 1, "work-v1", vec![episode_reference]),
+        &TestEventEncoder,
     )
     .await
     .expect("the work lists the episode");
@@ -610,6 +639,7 @@ async fn save_anime_listed_episode_page_url_waits_for_episode_url(pool: PgPool) 
     let first_work_save = save_anime(
         &pool,
         &build_anime_save(anime_id, 1, "work-v1", vec![episode_reference.clone()]),
+        &TestEventEncoder,
     )
     .await
     .expect("the work lists the episode");
@@ -631,7 +661,7 @@ async fn save_anime_listed_episode_page_url_waits_for_episode_url(pool: PgPool) 
     episode_save.page_sources = vec![listed_page(
         "https://myanimelist.net/anime/21/One_Piece_Renamed/episode/1",
     )];
-    save_episode(&pool, &episode_save)
+    save_episode(&pool, &episode_save, &TestEventEncoder)
         .await
         .expect("the episode's merge chooses its URL");
     episode_reference.page_sources = vec![listed_page(
@@ -645,6 +675,7 @@ async fn save_anime_listed_episode_page_url_waits_for_episode_url(pool: PgPool) 
             "work-v2",
             vec![episode_reference],
         ),
+        &TestEventEncoder,
     )
     .await
     .expect("the work lists the episode again");
@@ -703,9 +734,15 @@ async fn save_two_episode_lists(
     save_anime(
         pool,
         &build_anime_save(anime_id, 1, "1:work-v1", first_list),
+        &TestEventEncoder,
     )
     .await?;
-    save_anime(pool, &build_anime_save(anime_id, 2, "1:work-v2", next_list)).await
+    save_anime(
+        pool,
+        &build_anime_save(anime_id, 2, "1:work-v2", next_list),
+        &TestEventEncoder,
+    )
+    .await
 }
 
 /// Providers that key an episode page by their own ID, which stays when the number shifts.
@@ -850,6 +887,7 @@ async fn save_anime_episode_whose_number_is_taken_returns_with_its_correction(po
     save_anime(
         &pool,
         &build_anime_save(anime_id, 1, "1:work-v1", first_list.clone()),
+        &TestEventEncoder,
     )
     .await
     .expect("save the first list");
@@ -875,6 +913,7 @@ async fn save_anime_episode_whose_number_is_taken_returns_with_its_correction(po
                 &[(Provider::Kitsu, "102")],
             )],
         ),
+        &TestEventEncoder,
     )
     .await
     .expect("save the list without its first episode");
@@ -890,6 +929,7 @@ async fn save_anime_episode_whose_number_is_taken_returns_with_its_correction(po
     save_anime(
         &pool,
         &build_anime_save(anime_id, 3, "1:work-v3", first_list),
+        &TestEventEncoder,
     )
     .await
     .expect("save the first list again");
@@ -1073,6 +1113,7 @@ async fn save_anime_page_of_another_work_stays_refused(pool: PgPool) {
             "1:owner",
             vec![build_paged_reference(owner, 1, &[(Provider::Kitsu, "101")])],
         ),
+        &TestEventEncoder,
     )
     .await
     .expect("save the owning work");
@@ -1090,6 +1131,7 @@ async fn save_anime_page_of_another_work_stays_refused(pool: PgPool) {
                 &[(Provider::Kitsu, "101")],
             )],
         ),
+        &TestEventEncoder,
     )
     .await
     .expect_err("another work's page must be refused");
@@ -1111,17 +1153,17 @@ async fn change_air_time_after_notification(
 ) -> bool {
     let mut first_save = build_episode_save(episode_id, 1, "1:aired");
     first_save.aired_at = Some(Utc::now() - Duration::hours(1));
-    save_episode(pool, &first_save)
+    save_episode(pool, &first_save, &TestEventEncoder)
         .await
         .expect("save the aired episode");
-    let mark_outcome = mark_episode_aired(pool, episode_id, None)
+    let mark_outcome = mark_episode_aired(pool, episode_id, None, &TestEventEncoder)
         .await
         .expect("notify the aired episode");
     assert!(mark_outcome.has_notified);
 
     let mut moved_save = build_episode_save(episode_id, 2, "1:moved");
     moved_save.aired_at = next_aired_at;
-    save_episode(pool, &moved_save)
+    save_episode(pool, &moved_save, &TestEventEncoder)
         .await
         .expect("save the moved episode");
     sqlx::query_scalar("SELECT aired_notified_at IS NOT NULL FROM episode WHERE id = $1")
@@ -1142,7 +1184,7 @@ async fn save_episode_air_time_moved_days_past_notification_clears_notified_mark
         vec![build_episode_reference(episode_id, 1)],
     );
     work_save.status = AnimeStatus::Ongoing;
-    save_anime(&pool, &work_save)
+    save_anime(&pool, &work_save, &TestEventEncoder)
         .await
         .expect("save an ongoing work");
 
@@ -1159,10 +1201,10 @@ async fn save_episode_air_time_moved_days_past_notification_clears_notified_mark
 
     let mut aired_save = build_episode_save(episode_id, 3, "1:aired-again");
     aired_save.aired_at = Some(Utc::now() - Duration::minutes(1));
-    save_episode(&pool, &aired_save)
+    save_episode(&pool, &aired_save, &TestEventEncoder)
         .await
         .expect("save the episode once it aired");
-    let second_mark = mark_episode_aired(&pool, episode_id, None)
+    let second_mark = mark_episode_aired(&pool, episode_id, None, &TestEventEncoder)
         .await
         .expect("notify at the new air time");
     assert!(second_mark.has_notified);
@@ -1238,7 +1280,7 @@ async fn save_episode_with_every_detail(pool: &PgPool) -> SaveEpisodeInput {
         build_character_appearance("1", CharacterRole::Main),
         build_character_appearance("2", CharacterRole::Supporting),
     ];
-    save_episode(pool, &episode_save)
+    save_episode(pool, &episode_save, &TestEventEncoder)
         .await
         .expect("the episode saves");
     episode_save.expected_version += 1;
@@ -1253,7 +1295,7 @@ async fn save_episode_changed_title_and_role_rewrite_only_their_rows(pool: PgPoo
 
     episode_save.titles[0].title = "Asteroid Blues (Remastered)".to_owned();
     episode_save.characters[1].role = CharacterRole::Main;
-    save_episode(&pool, &episode_save)
+    save_episode(&pool, &episode_save, &TestEventEncoder)
         .await
         .expect("the changed episode saves");
 
@@ -1274,7 +1316,7 @@ async fn save_episode_removed_entries_delete_only_their_rows(pool: PgPool) {
     episode_save.images.pop();
     episode_save.streaming.pop();
     episode_save.characters.pop();
-    save_episode(&pool, &episode_save)
+    save_episode(&pool, &episode_save, &TestEventEncoder)
         .await
         .expect("the changed episode saves");
 
@@ -1298,9 +1340,13 @@ async fn save_episode_failed_commit_leaves_no_outbox_event(pool: PgPool) {
     let (_, episode_id) = insert_episode_with_mal_page(&pool, 1, "21:1").await;
     refuse_commits_after_update(&pool, "episode").await;
 
-    let save_error = save_episode(&pool, &build_episode_save(episode_id, 1, "episode-v1"))
-        .await
-        .expect_err("the commit fails");
+    let save_error = save_episode(
+        &pool,
+        &build_episode_save(episode_id, 1, "episode-v1"),
+        &TestEventEncoder,
+    )
+    .await
+    .expect_err("the commit fails");
 
     assert!(
         save_error.to_string().contains("refused at commit"),

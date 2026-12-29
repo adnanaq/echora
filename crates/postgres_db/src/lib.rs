@@ -10,7 +10,8 @@
 //!   running at once wait for each other and never deadlock.
 //! - **Versions.** A save names the version it loaded and fails when another save came first.
 //!   A save that changes nothing raises no version.
-//! - **Outbox.** A change and the event that reports it commit together. A relay claims the
+//! - **Outbox.** A change and the event that reports it commit together. The caller's
+//!   [`EventEncoder`] turns each event into its subject and message, and a relay claims the
 //!   stored events with [`claim_outbox_rows`] and publishes them.
 //! - **Page ownership.** Fetched provider pages are stored as received, each work page belongs
 //!   to at most one work, and moving a page notifies every entity built from it.
@@ -38,6 +39,9 @@ mod graph_projection;
 mod outbox;
 mod provider_page;
 mod scheduling;
+#[cfg(test)]
+#[path = "../tests/support/event_encoder.rs"]
+mod test_event_encoder;
 
 use std::time::Duration;
 
@@ -50,7 +54,7 @@ use tracing::Level;
 #[doc(inline)]
 pub use anime::{
     FieldCorrectionRecord, LoadAnimeOutcome, LoadedSourcePage, SaveAnimeInput, SaveAnimeOutcome,
-    load_anime, save_anime, to_proto_timestamp,
+    load_anime, save_anime,
 };
 #[doc(inline)]
 pub use anime_details::{AnimeDetailsInput, AnimeImageInput, AnimeThemeInput, AnimeTitleInput};
@@ -104,8 +108,8 @@ pub use episode_reads::{
 pub use error::Error;
 #[doc(inline)]
 pub use outbox::{
-    ClaimedOutboxRow, ParkedOutboxRow, claim_outbox_rows, mark_outbox_rows_published,
-    record_outbox_publish_failures, release_outbox_claims,
+    ClaimedOutboxRow, EncodedEvent, EventEncoder, OutboxEvent, ParkedOutboxRow, claim_outbox_rows,
+    mark_outbox_rows_published, record_outbox_publish_failures, release_outbox_claims,
 };
 #[cfg(feature = "test-util")]
 #[doc(inline)]

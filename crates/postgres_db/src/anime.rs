@@ -3,19 +3,13 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io::Read as _;
-use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
 use echora_domain::{
-    AnimeRating, AnimeSeason, AnimeStatus, AnimeType, EntityType, PageKey, Provider,
-    SourceMaterialType,
+    AnimeRating, AnimeSeason, AnimeStatus, AnimeType, CatalogueChange, EntityType, PageKey,
+    Provider, SourceMaterialType,
 };
-use echora_protos::events_proto::v1::AnimeStatusChangedNotification;
-use echora_protos::shared_proto::v1::AnimeStatus as ProtoAnimeStatus;
-use event_bus::{ANIME_STATUS_CHANGED_SUBJECT, CatalogueChange, catalogue_subject};
 use flate2::read::GzDecoder;
-use prost::Message as _;
-use prost_types::Timestamp;
 use sqlx::{PgPool, Postgres, Transaction};
 use tracing::Level;
 use uuid::Uuid;
@@ -26,7 +20,7 @@ use crate::anime_schedule_and_stats::{sync_schedule_and_stats, validate_schedule
 use crate::episode_sync::{
     load_known_episodes, sync_anime_episodes, validate_anime_episode_references,
 };
-use crate::outbox::{OutboxRow, insert_catalogue_outbox_events, insert_outbox_rows};
+use crate::outbox::{EventEncoder, OutboxEvent, insert_outbox_events};
 use crate::provider_page::{record_page_sources, record_referenced_page_sources};
 use crate::{
     AnimeDetailsInput, AnimeRelationsAndGraphInput, AnimeScheduleAndStatsInput, EpisodeReference,
@@ -423,14 +417,15 @@ async fn load_anime_corrections(
 /// ```no_run
 /// # use sqlx::PgPool;
 /// # use uuid::Uuid;
-/// # use postgres_db::{save_anime, SaveAnimeInput, SaveAnimeOutcome};
+/// # use postgres_db::{EventEncoder, save_anime, SaveAnimeInput, SaveAnimeOutcome};
 /// # async fn example(
 /// #     pool: &PgPool,
 /// #     input: &SaveAnimeInput,
 /// #     new_episode_id: Uuid,
+/// #     event_encoder: &impl EventEncoder,
 /// # ) -> Result<(), postgres_db::Error> {
 /// // The work's first merge, at the version its load returned, listing one new episode.
-/// let first_save = save_anime(pool, input).await?;
+/// let first_save = save_anime(pool, input, event_encoder).await?;
 /// assert_eq!(
 ///     first_save,
 ///     SaveAnimeOutcome {
@@ -444,7 +439,7 @@ async fn load_anime_corrections(
 /// // The same merged record saved again writes nothing and keeps the version.
 /// let mut repeated_input = input.clone();
 /// repeated_input.expected_version = first_save.version;
-/// let repeated_save = save_anime(pool, &repeated_input).await?;
+/// let repeated_save = save_anime(pool, &repeated_input, event_encoder).await?;
 /// assert_eq!(
 ///     repeated_save,
 ///     SaveAnimeOutcome {
@@ -465,11 +460,15 @@ async fn load_anime_corrections(
 /// [`Error::is_version_conflict`] when the stored version differs from
 /// `expected_version`, or [`Error::is_corrupt_data`] when the stored status or a stored
 /// relation cannot be read.
-pub async fn save_anime(pool: &PgPool, input: &SaveAnimeInput) -> Result<SaveAnimeOutcome, Error> {
+pub async fn save_anime(
+    pool: &PgPool,
+    input: &SaveAnimeInput,
+    event_encoder: &impl EventEncoder,
+) -> Result<SaveAnimeOutcome, Error> {
     validate_save_input(input)?;
 
     let mut tx = pool.begin().await?;
-    let outcome = save_anime_in_tx(&mut tx, input).await?;
+    let outcome = save_anime_in_tx(&mut tx, input, event_encoder).await?;
     tx.commit().await?;
 
     tracing::event!(
@@ -498,6 +497,7 @@ pub async fn save_anime(pool: &PgPool, input: &SaveAnimeInput) -> Result<SaveAni
 async fn save_anime_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     input: &SaveAnimeInput,
+    event_encoder: &impl EventEncoder,
 ) -> Result<SaveAnimeOutcome, Error> {
     // Every path takes the locks of the work pages it names, then shared rows, then entity rows,
     // so two writers always lock in the same order; see lock_relation_target_pages. The manga and
@@ -582,6 +582,7 @@ async fn save_anime_in_tx(
         &input.episodes,
         now,
         input.traceparent.as_deref(),
+        event_encoder,
     )
     .await?;
     // The sync locks the pages it links. Filling a page's URL earlier would hold its row while
@@ -594,6 +595,7 @@ async fn save_anime_in_tx(
         now,
         is_first_merge,
         existing_anime.status.as_deref(),
+        event_encoder,
     )
     .await?;
 
@@ -713,21 +715,21 @@ async fn emit_anime_outbox_events(
     now: DateTime<Utc>,
     is_first_merge: bool,
     previous_status: Option<&str>,
+    event_encoder: &impl EventEncoder,
 ) -> Result<(), Error> {
     let catalogue_change = if is_first_merge {
         CatalogueChange::Created
     } else {
         CatalogueChange::Updated
     };
-    insert_catalogue_outbox_events(
-        tx,
-        catalogue_subject(EntityType::Anime, catalogue_change),
-        &[(input.anime_id, next_version)],
-        None,
-        now,
-        input.traceparent.as_deref(),
-    )
-    .await?;
+    let mut events = Vec::with_capacity(2);
+    events.push(OutboxEvent::EntityChanged {
+        entity_type: EntityType::Anime,
+        catalogue_change,
+        entity_id: input.anime_id,
+        version: next_version,
+        anime_id: None,
+    });
 
     if !is_first_merge
         && let Some(stored_status) = previous_status
@@ -736,30 +738,22 @@ async fn emit_anime_outbox_events(
         let previous_status: AnimeStatus = stored_status.parse().map_err(|err| {
             Error::corrupt_data_with_source(format!("status of anime {}", input.anime_id), err)
         })?;
-        let notif_event_id = Uuid::now_v7();
-        let notification = AnimeStatusChangedNotification {
-            event_id: notif_event_id.to_string(),
-            saved_at: Some(to_proto_timestamp(now)),
-            anime_id: input.anime_id.to_string(),
-            anime_title: input.title.clone(),
-            previous_status: ProtoAnimeStatus::from(previous_status).into(),
-            current_status: ProtoAnimeStatus::from(input.status).into(),
-        };
-        let outbox_row = OutboxRow {
-            event_id: notif_event_id,
-            entity_id: input.anime_id,
+        events.push(OutboxEvent::AnimeStatusChanged {
+            anime_id: input.anime_id,
             version: next_version,
-            payload: notification.encode_to_vec(),
-        };
-        insert_outbox_rows(
-            tx,
-            ANIME_STATUS_CHANGED_SUBJECT,
-            &[outbox_row],
-            input.traceparent.as_deref(),
-        )
-        .await?;
+            anime_title: &input.title,
+            previous_status,
+            current_status: input.status,
+        });
     }
-    Ok(())
+    insert_outbox_events(
+        tx,
+        &events,
+        now,
+        input.traceparent.as_deref(),
+        event_encoder,
+    )
+    .await
 }
 
 /// Checks that `country` is an ISO 3166-1 alpha-2 code.
@@ -850,25 +844,6 @@ pub(crate) fn decompress_body(
     Ok(body)
 }
 
-/// Converts a UTC timestamp into a protobuf `Timestamp`.
-///
-/// Uses prost's own conversion from `SystemTime`, which keeps nanoseconds and handles
-/// times before 1970.
-///
-/// # Examples
-///
-/// ```
-/// use chrono::DateTime;
-///
-/// let saved_at = DateTime::from_timestamp(1_700_000_000, 123_456_789).unwrap();
-/// let proto_timestamp = postgres_db::to_proto_timestamp(saved_at);
-/// assert_eq!((proto_timestamp.seconds, proto_timestamp.nanos), (1_700_000_000, 123_456_789));
-/// ```
-#[must_use]
-pub fn to_proto_timestamp(timestamp: DateTime<Utc>) -> Timestamp {
-    Timestamp::from(SystemTime::from(timestamp))
-}
-
 #[cfg(test)]
 mod tests {
     use std::io::Write as _;
@@ -877,11 +852,14 @@ mod tests {
     use crate::provider_page::{
         FetchOutcome, PageObservation, PageResponse, record_page_observation,
     };
+    use crate::test_event_encoder::TestEventEncoder;
     use crate::{AnimeImageInput, AnimeThemeInput, AnimeTitleInput};
     use echora_domain::AnimeImageType;
-    use echora_protos::events_proto::v1::CatalogueEvent;
+    use echora_protos::events_proto::v1::{AnimeStatusChangedNotification, CatalogueEvent};
+    use echora_protos::shared_proto::v1::AnimeStatus as ProtoAnimeStatus;
     use flate2::Compression;
     use flate2::write::GzEncoder;
+    use prost::Message as _;
 
     fn sample_save_input(anime_id: Uuid, expected_version: i64) -> SaveAnimeInput {
         SaveAnimeInput {
@@ -1077,99 +1055,12 @@ mod tests {
         }
     }
 
-    /// `CatalogueEvent` bytes written to the outbox by the encoder this crate used before
-    /// it switched to the generated types.
-    const STORED_CATALOGUE_EVENT: [u8; 129] = [
-        10, 36, 48, 49, 57, 48, 97, 49, 98, 50, 45, 99, 51, 100, 52, 45, 55, 101, 53, 102, 45, 56,
-        97, 57, 98, 45, 48, 99, 49, 100, 50, 101, 51, 102, 52, 97, 53, 98, 18, 11, 8, 128, 226,
-        207, 170, 6, 16, 149, 154, 239, 58, 26, 36, 48, 49, 57, 48, 97, 49, 98, 50, 45, 99, 51,
-        100, 52, 45, 55, 101, 53, 102, 45, 56, 97, 57, 98, 45, 48, 99, 49, 100, 50, 101, 51, 102,
-        52, 97, 53, 99, 32, 7, 42, 36, 48, 49, 57, 48, 97, 49, 98, 50, 45, 99, 51, 100, 52, 45, 55,
-        101, 53, 102, 45, 56, 97, 57, 98, 45, 48, 99, 49, 100, 50, 101, 51, 102, 52, 97, 53, 100,
-    ];
-
-    /// `AnimeStatusChangedNotification` bytes written by the same earlier encoder.
-    const STORED_STATUS_CHANGED_NOTIFICATION: [u8; 32] = [
-        10, 1, 101, 18, 11, 8, 128, 226, 207, 170, 6, 16, 149, 154, 239, 58, 26, 1, 97, 34, 7, 77,
-        111, 110, 115, 116, 101, 114, 40, 3, 48, 1,
-    ];
-
-    #[test]
-    fn generated_event_types_read_and_write_stored_outbox_bytes() {
-        let saved_at = DateTime::from_timestamp(1_700_000_000, 123_456_789).unwrap();
-        let expected_catalogue_event = CatalogueEvent {
-            event_id: "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b".to_owned(),
-            saved_at: Some(to_proto_timestamp(saved_at)),
-            entity_id: "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5c".to_owned(),
-            version: 7,
-            anime_id: Some("0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d".to_owned()),
-        };
-        assert_eq!(
-            CatalogueEvent::decode(STORED_CATALOGUE_EVENT.as_slice()).unwrap(),
-            expected_catalogue_event
-        );
-        assert_eq!(
-            expected_catalogue_event.encode_to_vec(),
-            STORED_CATALOGUE_EVENT
-        );
-
-        let expected_notification = AnimeStatusChangedNotification {
-            event_id: "e".to_owned(),
-            saved_at: Some(to_proto_timestamp(saved_at)),
-            anime_id: "a".to_owned(),
-            anime_title: "Monster".to_owned(),
-            previous_status: ProtoAnimeStatus::Ongoing.into(),
-            current_status: ProtoAnimeStatus::Finished.into(),
-        };
-        assert_eq!(
-            expected_notification.encode_to_vec(),
-            STORED_STATUS_CHANGED_NOTIFICATION
-        );
-        let stored_notification =
-            AnimeStatusChangedNotification::decode(STORED_STATUS_CHANGED_NOTIFICATION.as_slice())
-                .unwrap();
-        assert_eq!(
-            stored_notification.saved_at,
-            Some(to_proto_timestamp(saved_at))
-        );
-        assert_eq!(stored_notification.anime_title, "Monster");
-        assert_eq!(
-            stored_notification.previous_status(),
-            ProtoAnimeStatus::Ongoing
-        );
-        assert_eq!(
-            stored_notification.current_status(),
-            ProtoAnimeStatus::Finished
-        );
-    }
-
-    #[test]
-    fn to_proto_timestamp_keeps_seconds_and_nanos_before_and_after_epoch() {
-        let after_epoch = DateTime::from_timestamp(1_700_000_000, 123_456_789).unwrap();
-        let before_epoch = DateTime::from_timestamp(-86_400, 500_000_000).unwrap();
-
-        assert_eq!(
-            to_proto_timestamp(after_epoch),
-            Timestamp {
-                seconds: 1_700_000_000,
-                nanos: 123_456_789
-            }
-        );
-        assert_eq!(
-            to_proto_timestamp(before_epoch),
-            Timestamp {
-                seconds: -86_400,
-                nanos: 500_000_000
-            }
-        );
-    }
-
     #[sqlx::test]
     async fn load_and_save_anime_full_lifecycle(pool: PgPool) {
         let missing_id = Uuid::now_v7();
         assert!(matches!(load_anime(&pool, missing_id).await, Err(e) if e.is_not_found()));
         assert!(matches!(
-            save_anime(&pool, &sample_save_input(missing_id, 1)).await,
+            save_anime(&pool, &sample_save_input(missing_id, 1), &TestEventEncoder).await,
             Err(e) if e.is_not_found()
         ));
 
@@ -1264,11 +1155,13 @@ mod tests {
         assert_eq!(loaded.corrections.len(), 1);
         assert_eq!(loaded.corrections[0].field_name, "episode_count");
 
-        let conflict = save_anime(&pool, &sample_save_input(anime_id, 99)).await;
+        let conflict = save_anime(&pool, &sample_save_input(anime_id, 99), &TestEventEncoder).await;
         assert!(matches!(conflict, Err(e) if e.is_version_conflict()));
 
         let first_input = sample_save_input(anime_id, 1);
-        let first_save = save_anime(&pool, &first_input).await.unwrap();
+        let first_save = save_anime(&pool, &first_input, &TestEventEncoder)
+            .await
+            .unwrap();
         assert!(first_save.has_changed);
         assert_eq!(first_save.version, 2);
 
@@ -1302,7 +1195,9 @@ mod tests {
         .unwrap();
 
         let unchanged_input = sample_save_input(anime_id, 2);
-        let unchanged_save = save_anime(&pool, &unchanged_input).await.unwrap();
+        let unchanged_save = save_anime(&pool, &unchanged_input, &TestEventEncoder)
+            .await
+            .unwrap();
         assert!(!unchanged_save.has_changed);
         assert_eq!(unchanged_save.version, 2);
 
@@ -1348,7 +1243,9 @@ mod tests {
         let mut second_input = sample_save_input(anime_id, 2);
         second_input.merged_record_hash = "hash_v2".to_owned();
         second_input.status = AnimeStatus::Cancelled;
-        let second_save = save_anime(&pool, &second_input).await.unwrap();
+        let second_save = save_anime(&pool, &second_input, &TestEventEncoder)
+            .await
+            .unwrap();
         assert!(second_save.has_changed);
         assert_eq!(second_save.version, 3);
 

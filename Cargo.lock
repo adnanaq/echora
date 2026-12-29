@@ -2115,7 +2115,6 @@ dependencies = [
  "chrono",
  "echora_domain",
  "echora_protos",
- "event_bus",
  "flate2",
  "postgres_db",
  "prost",

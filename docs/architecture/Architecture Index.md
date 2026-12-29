@@ -247,7 +247,7 @@ The order of the refactor of `postgres_db` and `postgres_service`, and of the ta
 | 16 | ECHO-215 | Wake the outbox relay when a save commits | Low | ~~ECHO-205~~ | L14 |
 | 17 | ECHO-206 | Hide functions that only tests use | Low |  | M10 |
 | ~~18~~ | ~~ECHO-207~~ | ~~Domain enums instead of strings and proto enums~~ | ~~Medium~~ |  | M12, part of H1 |
-| 19 | ECHO-202 | Take Protobuf and event routing out of `postgres_db` | High | ~~ECHO-205~~, ~~ECHO-207~~ | H1 |
+| ~~19~~ | ~~ECHO-202~~ | ~~Take Protobuf and event routing out of `postgres_db`~~ | ~~High~~ | ~~ECHO-205~~, ~~ECHO-207~~ | H1 |
 | 20 | ECHO-217 | Character fields and sections as rows. **Before characters are loaded (ECHO-135).** Editing them comes with the rest of ECHO-132. No character type or trait groups | Medium |  | Character fields |
 | 21 | ECHO-218 | Collect the character data we drop today, and clean up field names | Medium | ECHO-217 | Character fields |
 | 22 | ECHO-214 | Clearer tests that depend less on timing | Low |  | Problems in the tests |
@@ -255,7 +255,7 @@ The order of the refactor of `postgres_db` and `postgres_service`, and of the ta
 | 24 | ECHO-209 | Reads get their own types | Low | ~~ECHO-207~~ | M13 |
 | 25 | ECHO-210 | Research: contract checks and request limits | Low |  | M1, L11, L12, L13 |
 | 26 | ECHO-212 | Research: which speed changes are worth making | Low | ECHO-136 | L17, performance options |
-| 27 | ECHO-211 | Split the oversized files | Low | ECHO-202, ECHO-208 | M11, L15 |
+| 27 | ECHO-211 | Split the oversized files | Low | ~~ECHO-202~~, ECHO-208 | M11, L15 |
 | 28 | ECHO-132 | **Later.** The rest: write corrections, and refuse those the merge cannot apply | Not set | ECHO-208, for the shared field list | C1, C2, C4 |
 | 29 | ECHO-219 | **Later.** Approved edits can add and remove an anime's words (tags, genres, themes, demographics) and synonyms | Medium | ECHO-132 | C1 |
 | 30 | ECHO-222 | **Later.** Approved edits can add and remove a character's nicknames, name variations and traits. Can start as soon as ECHO-219 is done | Medium | ECHO-219 | C1 |
@@ -271,7 +271,7 @@ Other issues that touch this work:
 | ECHO-114 | Fills search from the database. Word keys must be settled before it |
 | ECHO-135 | Loads the characters. ECHO-217 comes before it |
 | ECHO-136 | The benchmark that ECHO-212 needs |
-| ECHO-162, ECHO-163, ECHO-167 | Add methods that would be written in the new shape if ECHO-202 lands first |
+| ECHO-162, ECHO-163, ECHO-167 | Add methods, written in the new shape of ~~ECHO-202~~ |
 | ECHO-179 | How contracts are checked once services live in separate repositories |
 | ECHO-188 | Fills characters from the AniDB data stored with works |
 | ECHO-194 | Updates search when a shared word changes. Joining or renaming words can reuse it. Works that use the word are updated in small background batches, never inside one approval |

@@ -26,7 +26,7 @@ use sqlx::{AssertSqlSafe, ConnectOptions as _, PgPool};
 use url::Url;
 use uuid::Uuid;
 
-use crate::support::build_defined_term;
+use crate::support::{TestEventEncoder, build_defined_term};
 
 #[sqlx::test(migrations = false)]
 async fn lookup_and_name_tables_migrate_and_seed_expected_rows(pool: PgPool) -> Result<(), Error> {
@@ -741,7 +741,7 @@ async fn load_and_save_anime_enforce_versions_hashes_visibility_and_outbox(
         episodes: Vec::new(),
     };
 
-    let first_save = save_anime(&pool, &first_input).await?;
+    let first_save = save_anime(&pool, &first_input, &TestEventEncoder).await?;
     assert!(first_save.has_changed);
     assert_eq!(first_save.version, 2);
 
@@ -780,7 +780,7 @@ async fn load_and_save_anime_enforce_versions_hashes_visibility_and_outbox(
         expected_version: 2,
         ..first_input.clone()
     };
-    let noop_save = save_anime(&pool, &noop_input).await?;
+    let noop_save = save_anime(&pool, &noop_input, &TestEventEncoder).await?;
     assert!(!noop_save.has_changed);
     assert_eq!(noop_save.version, 2);
 
@@ -792,7 +792,7 @@ async fn load_and_save_anime_enforce_versions_hashes_visibility_and_outbox(
     .await?;
     assert!(merge_requested_after_noop.is_none());
 
-    let conflict_err = save_anime(&pool, &first_input)
+    let conflict_err = save_anime(&pool, &first_input, &TestEventEncoder)
         .await
         .expect_err("stale expected_version must fail");
     assert!(conflict_err.is_version_conflict());
@@ -803,7 +803,7 @@ async fn load_and_save_anime_enforce_versions_hashes_visibility_and_outbox(
         merged_record_hash: "hash-v2".to_owned(),
         ..first_input
     };
-    let second_save = save_anime(&pool, &status_change_input).await?;
+    let second_save = save_anime(&pool, &status_change_input, &TestEventEncoder).await?;
     assert!(second_save.has_changed);
     assert_eq!(second_save.version, 3);
 
@@ -926,6 +926,7 @@ async fn store_page_bumps_linked_anime_version_and_blocks_stale_save(
             relations_and_graph: AnimeRelationsAndGraphInput::default(),
             episodes: Vec::new(),
         },
+        &TestEventEncoder,
     )
     .await
     .expect_err("stale save after concurrent store_page must fail");
@@ -1014,7 +1015,7 @@ async fn save_anime_replaces_names_classification_themes_and_images(
         episodes: Vec::new(),
     };
 
-    let first_save = save_anime(&pool, &first_input).await?;
+    let first_save = save_anime(&pool, &first_input, &TestEventEncoder).await?;
     assert!(first_save.has_changed);
     assert_eq!(first_save.version, 2);
 
@@ -1076,7 +1077,7 @@ async fn save_anime_replaces_names_classification_themes_and_images(
         ..first_input
     };
 
-    let second_save = save_anime(&pool, &second_input).await?;
+    let second_save = save_anime(&pool, &second_input, &TestEventEncoder).await?;
     assert!(second_save.has_changed);
     assert_eq!(second_save.version, 3);
 
@@ -1261,7 +1262,7 @@ async fn save_anime_stores_songs_links_streaming_stats_broadcast_and_hiatus(
         episodes: Vec::new(),
     };
 
-    let first_save = save_anime(&pool, &first_input).await?;
+    let first_save = save_anime(&pool, &first_input, &TestEventEncoder).await?;
     assert!(first_save.has_changed);
     assert_eq!(first_save.version, 2);
 
@@ -1270,7 +1271,7 @@ async fn save_anime_stores_songs_links_streaming_stats_broadcast_and_hiatus(
         merged_record_hash: "extended-v2".to_owned(),
         ..first_input.clone()
     };
-    let second_save = save_anime(&pool, &second_input).await?;
+    let second_save = save_anime(&pool, &second_input, &TestEventEncoder).await?;
     assert_eq!(second_save.version, 3);
 
     let hiatus_count_after_same: i64 = sqlx::query_scalar!(
@@ -1295,7 +1296,7 @@ async fn save_anime_stores_songs_links_streaming_stats_broadcast_and_hiatus(
         schedule_and_stats: third_schedule,
         ..first_input
     };
-    let third_save = save_anime(&pool, &third_input).await?;
+    let third_save = save_anime(&pool, &third_input, &TestEventEncoder).await?;
     assert_eq!(third_save.version, 4);
 
     let hiatus_count_after_change: i64 = sqlx::query_scalar!(
@@ -1480,7 +1481,7 @@ async fn save_anime_and_link_page_persist_relations_xrefs_and_graph_edges(
         },
         episodes: Vec::new(),
     };
-    save_anime(&pool, &first_anime_input).await?;
+    save_anime(&pool, &first_anime_input, &TestEventEncoder).await?;
 
     let target_before_link: Option<Uuid> = sqlx::query_scalar!(
         "SELECT target.anime_id
@@ -1500,6 +1501,7 @@ async fn save_anime_and_link_page_persist_relations_xrefs_and_graph_edges(
         anime_b,
         &PageKey::new(Provider::Mal, EntityType::Anime, target_address.clone())
             .expect("valid page key"),
+        &TestEventEncoder,
     )
     .await?;
     assert_eq!(resolved_count, 1);
@@ -1562,7 +1564,7 @@ async fn save_anime_and_link_page_persist_relations_xrefs_and_graph_edges(
         },
         ..first_anime_input
     };
-    save_anime(&pool, &second_anime_input).await?;
+    save_anime(&pool, &second_anime_input, &TestEventEncoder).await?;
 
     let matching_companies: i64 = sqlx::query_scalar!(
         "SELECT COUNT(*) FROM company_xref WHERE provider = 'mal' AND source = $1",
@@ -1664,7 +1666,7 @@ async fn save_anime_and_episode_lifecycle_load_save_mark_aired_and_delete(
             }],
         }],
     };
-    let created_outcome = save_anime(&pool, &first_anime_save).await?;
+    let created_outcome = save_anime(&pool, &first_anime_save, &TestEventEncoder).await?;
     assert_eq!(created_outcome.created_episode_ids, vec![episode_id]);
     assert_eq!(created_outcome.updated_episode_ids, Vec::<Uuid>::new());
 
@@ -1706,7 +1708,7 @@ async fn save_anime_and_episode_lifecycle_load_save_mark_aired_and_delete(
         }],
         ..first_anime_save
     };
-    let changed_outcome = save_anime(&pool, &second_anime_save).await?;
+    let changed_outcome = save_anime(&pool, &second_anime_save, &TestEventEncoder).await?;
     assert_eq!(changed_outcome.created_episode_ids, Vec::<Uuid>::new());
     assert_eq!(changed_outcome.updated_episode_ids, vec![episode_id]);
 
@@ -1789,6 +1791,7 @@ async fn save_anime_and_episode_lifecycle_load_save_mark_aired_and_delete(
             score: Some(1000.0),
             ..episode_input.clone()
         },
+        &TestEventEncoder,
     )
     .await;
     assert!(matches!(overflow_score_result, Err(err) if err.is_invalid_argument()));
@@ -1799,11 +1802,12 @@ async fn save_anime_and_episode_lifecycle_load_save_mark_aired_and_delete(
             expected_version: 2,
             ..episode_input.clone()
         },
+        &TestEventEncoder,
     )
     .await;
     assert!(matches!(stale_result, Err(err) if err.is_version_conflict()));
 
-    let first_ep_save = save_episode(&pool, &episode_input).await?;
+    let first_ep_save = save_episode(&pool, &episode_input, &TestEventEncoder).await?;
     assert!(first_ep_save.has_changed);
     assert_eq!(first_ep_save.version, 4);
 
@@ -1821,6 +1825,7 @@ async fn save_anime_and_episode_lifecycle_load_save_mark_aired_and_delete(
             expected_version: 4,
             ..episode_input.clone()
         },
+        &TestEventEncoder,
     )
     .await?;
     assert!(!unchanged_ep_save.has_changed);
@@ -1834,14 +1839,15 @@ async fn save_anime_and_episode_lifecycle_load_save_mark_aired_and_delete(
             duration_seconds: Some(1500),
             ..episode_input
         },
+        &TestEventEncoder,
     )
     .await?;
     assert!(updated_ep_save.has_changed);
     assert_eq!(updated_ep_save.version, 5);
 
-    let first_aired = mark_episode_aired(&pool, episode_id, None).await?;
+    let first_aired = mark_episode_aired(&pool, episode_id, None, &TestEventEncoder).await?;
     assert!(first_aired.has_notified);
-    let second_aired = mark_episode_aired(&pool, episode_id, None).await?;
+    let second_aired = mark_episode_aired(&pool, episode_id, None, &TestEventEncoder).await?;
     assert!(!second_aired.has_notified);
 
     let outbox_subjects: Vec<String> = sqlx::query_scalar!(
@@ -1859,7 +1865,7 @@ async fn save_anime_and_episode_lifecycle_load_save_mark_aired_and_delete(
         ]
     );
 
-    let deleted_version = delete_episode(&pool, episode_id, 5, None).await?;
+    let deleted_version = delete_episode(&pool, episode_id, 5, None, &TestEventEncoder).await?;
     assert_eq!(deleted_version, 6);
 
     let remaining_page_links: i64 = sqlx::query_scalar!(
@@ -1955,7 +1961,7 @@ async fn sync_anime_episodes_validates_page_ownership_replacement_and_timestamp_
             }],
         }],
     };
-    save_anime(&pool, &base_save).await?;
+    save_anime(&pool, &base_save, &TestEventEncoder).await?;
 
     let replace_page_save = SaveAnimeInput {
         expected_version: 2,
@@ -1981,7 +1987,7 @@ async fn sync_anime_episodes_validates_page_ownership_replacement_and_timestamp_
         }],
         ..base_save.clone()
     };
-    let replace_outcome = save_anime(&pool, &replace_page_save).await?;
+    let replace_outcome = save_anime(&pool, &replace_page_save, &TestEventEncoder).await?;
     assert_eq!(replace_outcome.updated_episode_ids, Vec::<Uuid>::new());
 
     let replaced_episode_state = sqlx::query!(
@@ -2017,7 +2023,7 @@ async fn sync_anime_episodes_validates_page_ownership_replacement_and_timestamp_
         ],
         ..base_save
     };
-    let conflict_result = save_anime(&pool, &conflict_save).await;
+    let conflict_result = save_anime(&pool, &conflict_save, &TestEventEncoder).await;
     assert!(matches!(conflict_result, Err(err) if err.is_invalid_argument()));
 
     Ok(())

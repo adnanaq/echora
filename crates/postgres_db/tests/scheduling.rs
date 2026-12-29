@@ -22,7 +22,8 @@ use tracing_test::traced_test;
 use uuid::Uuid;
 
 use crate::support::{
-    build_anime_save, insert_unmerged_anime, insert_unmerged_character, link_character_page,
+    TestEventEncoder, build_anime_save, insert_unmerged_anime, insert_unmerged_character,
+    link_character_page,
 };
 
 #[expect(
@@ -1024,6 +1025,7 @@ async fn list_upcoming_requested_versions_and_due_pages_cover_all_rules(pool: Pg
     let saved = save_anime(
         &pool,
         &build_anime_save(finished_old_id, 1, "h1", Vec::new()),
+        &TestEventEncoder,
     )
     .await
     .expect("save anime");
