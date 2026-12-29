@@ -270,7 +270,7 @@ fn map_db_error(error: &postgres_db::Error) -> Status {
 
 The `INTERNAL` branch logs the full error inside the request's trace and sends the caller a fixed message. (~~ECHO-196~~)
 
-**Where the event is built.** Today `postgres_db` builds and encodes the event and picks its subject, as above. `postgres_service` will hand the save an encoder that returns the subject and the encoded payload, and `postgres_db` only stores them. The encoder still runs inside the save's transaction, since the event holds values read under lock (version, database time). (ECHO-202) A save that notifies several entities writes its outbox rows in one statement and keeps their order, since the relay publishes in that order. (ECHO-205) See [[postgres_integration_architecture_decision#Where Each Rule Lives|PostgreSQL Service]].
+**Where the event is built.** Today `postgres_db` builds and encodes the event and picks its subject, as above. `postgres_service` will hand the save an encoder that returns the subject and the encoded payload, and `postgres_db` only stores them. The encoder still runs inside the save's transaction, since the event holds values read under lock (version, database time). (ECHO-202) ~~A change that notifies several works, characters or episodes writes the events of each kind in one statement and keeps their order, since the relay publishes in that order. (ECHO-205)~~ See [[postgres_integration_architecture_decision#Where Each Rule Lives|PostgreSQL Service]].
 
 `write_anime_tables` writes everything the save stores, in one transaction:
 
