@@ -65,6 +65,8 @@ erDiagram
   anime ||--o{ anime_field_ai_draft : "drafted by AI"
   anime ||--o{ anime_field_ai_value_attempt : "tried by AI"
   approval_request ||--o| anime_field_ai_draft : "reviews"
+  approval_request ||--o| dead_page_review : "asks about"
+  provider_page ||--o{ dead_page_review : "reviewed in"
   approval_request ||--o{ anime_field_correction : "approved"
 
   provider_page {
@@ -145,6 +147,13 @@ erDiagram
     text kind FK
     text status FK
     bytea proposal
+  }
+  dead_page_review {
+    bigint approval_request_id PK
+    text approval_status FK
+    text provider FK
+    text entity_type FK
+    text address FK
   }
 ```
 
@@ -869,7 +878,7 @@ What each form means here:
 | ~~**Corrections are stored per entity table**~~ | ~~`character_field_correction` has a real foreign key to its character (ECHO-104)~~ |
 | ~~**Typed values as protobuf bytes**~~ | ~~A correction or approval value can be any field, nested ones included. It is stored as the protobuf message of that field, with the message name beside it, and only the merge and the approval queue read it. (ECHO-98)~~ |
 | **Corrected values as plain text** | A corrected value is stored as text, such as `2009` or `FINISHED`, so SQL can read it and it does not depend on Protobuf field numbers. JSONB was compared too, and it would still need the same checks in code. Lists get rows in their own table. (ECHO-132) |
-| **A dead-page review stores its page as columns** | The database can then guarantee one open review per page, and `postgres_db` does not decode Protobuf for it. (ECHO-200) |
+| ~~**A dead-page review stores its page as columns**~~ | ~~The database guarantees one open review per page, and `postgres_db` does not decode Protobuf for it. (ECHO-200)~~ |
 
 ### Naming Rule
 
@@ -2264,28 +2273,59 @@ CREATE TABLE approval_request (  -- (P-ECHO-15)
 
 CREATE INDEX approval_request_open_idx ON approval_request(created_at) WHERE status = 'open';  -- (P-ECHO-15)
 
--- Which page a dead_page request is about. The status is a copy of the request's, which the foreign
--- key keeps equal, so the unique index can allow one open review per page. The check under the page's
+-- Which page a dead_page request is about. approval_status is a copy of the request's status, which the
+-- foreign key keeps equal, so the unique index can allow one open review per page. The check under the page's
 -- advisory lock stays, and the index is the safety net behind it. (ECHO-200)
 CREATE TABLE dead_page_review (
   approval_request_id  bigint PRIMARY KEY,
   approval_kind        text NOT NULL DEFAULT 'dead_page' CHECK (approval_kind = 'dead_page'),
-  status               text NOT NULL,
+  approval_status      text NOT NULL,
   provider             text NOT NULL,
   entity_type          text NOT NULL,
   address              text NOT NULL,
   CONSTRAINT dead_page_review_approval_fkey
-    FOREIGN KEY (approval_request_id, approval_kind, status)
+    FOREIGN KEY (approval_request_id, approval_kind, approval_status)
     REFERENCES approval_request(id, kind, status) ON UPDATE CASCADE ON DELETE CASCADE,
   CONSTRAINT dead_page_review_page_fkey
     FOREIGN KEY (provider, entity_type, address)
-    REFERENCES provider_page(provider, entity_type, address) ON DELETE CASCADE
+    REFERENCES provider_page(provider, entity_type, address) ON DELETE RESTRICT
 );
 
 CREATE UNIQUE INDEX dead_page_review_open_page_key
-  ON dead_page_review(provider, entity_type, address) WHERE status = 'open';
+  ON dead_page_review(provider, entity_type, address) WHERE approval_status = 'open';
 CREATE INDEX dead_page_review_page_idx
   ON dead_page_review(provider, entity_type, address);
+
+-- Refuses to delete a page while an approval request, open or decided, is about it, and names the
+-- requests to delete first. The foreign key refuses it too, but its message does not say what to do.
+CREATE FUNCTION refuse_reviewed_page_delete() RETURNS trigger
+LANGUAGE plpgsql AS $$
+DECLARE
+  request_ids text;
+BEGIN
+  SELECT string_agg(approval_request_id::text, ', ' ORDER BY approval_request_id)
+  INTO request_ids
+  FROM dead_page_review
+  WHERE provider = OLD.provider AND entity_type = OLD.entity_type AND address = OLD.address;
+
+  IF request_ids IS NOT NULL THEN
+    RAISE EXCEPTION USING
+      ERRCODE = 'restrict_violation',
+      MESSAGE = format(
+        'cannot delete provider page %s:%s:%s while approval requests are about it: %s',
+        OLD.provider, OLD.entity_type, OLD.address, request_ids
+      ),
+      HINT = 'Delete these rows of approval_request first, then the page.',
+      TABLE = 'dead_page_review',
+      CONSTRAINT = 'dead_page_review_page_fkey';
+  END IF;
+  RETURN OLD;
+END;
+$$;
+
+CREATE TRIGGER provider_page_refuse_reviewed_delete
+  BEFORE DELETE ON provider_page
+  FOR EACH ROW EXECUTE FUNCTION refuse_reviewed_page_delete();  -- (ECHO-200)
 
 -- Approved corrections, applied after every merge. One table per entity, each with a real foreign key.
 -- A new correction ends the current one instead of replacing it, so a field keeps its history and has
@@ -2528,7 +2568,7 @@ CREATE INDEX outbox_unpublished_idx ON outbox(id) WHERE published_at IS NULL AND
 - **The rejection reason** is the item's `decision_message`. The next run of the field reads the latest rejected item's reason through `anime_field_ai_draft`. (ECHO-162)
 - The protobuf messages of proposals and decisions per approval kind are defined with the multi-user review page. (P-ECHO-15)
 - A correction can be made without review: `approval_request_id` stays empty and `approved_by_kind` and `approved_by_id` say who made it. (P-ECHO-15) (ECHO-132)
-- The tables for corrections, suggested edits, dead-page reviews, character fields, sections and arcs ran on a throwaway PostgreSQL 19 on top of the current migrations and refused bad rows. No service code was written against them. (ECHO-132, ECHO-200, ECHO-217, ECHO-219, ECHO-221, ECHO-223)
+- The tables for corrections, suggested edits, character fields, sections and arcs ran on a throwaway PostgreSQL 19 on top of the current migrations and refused bad rows. No service code was written against them. (ECHO-132, ECHO-217, ECHO-219, ECHO-221, ECHO-223)
 - `LoadAnime` returns the work's relation corrections with its other corrections. `MergeAnime` drops the ignored claims before it picks each link's type, then applies `set_type`, so a refresh never brings a corrected link back. (P-ECHO-22)
 - The daily cleanup job reports a relation correction whose pages no longer give that link, and sends one back to review when the provider's claim changed type since `seen_relation_type`. (P-ECHO-22)
 - `ExportCorrections` writes every correction, crossover mark and confirmed link to a file in the repository, and `ImportCorrections` loads that file into a rebuilt database. The decisions are then kept in git history as well as in backups. (P-ECHO-15)
