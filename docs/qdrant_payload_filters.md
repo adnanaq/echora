@@ -5,9 +5,9 @@ This document is a reference for all filterable payload fields and the filter AP
 There are two layers that use filters:
 
 - **Backend → gRPC** — construct typed `FilterCondition` proto objects (see `vector_search.proto`)
-- **Internal (qdrant_db)** — `SearchFilterCondition` from `qdrant_db.contracts` (used inside the gRPC service itself)
+- **Internal (qdrant_db)** — `SearchFilterCondition` from `qdrant_db.qdrant_models` (used inside the gRPC service itself)
 
-The JSON shapes below reflect what a backend would send to a REST gateway, which maps them to proto.
+The backend sends each condition as a typed `FilterCondition` in `SearchRequest.filters`. The JSON below shows the same four values in a short form, `field`, `operator`, `value` and `clause`. In the proto, `value` is a `google.protobuf.Value`, and the operator and the clause are enums, so `"eq"` is `FILTER_OPERATOR_EQ` and `"must_not"` is `FILTER_CLAUSE_MUST_NOT`.
 
 ---
 
@@ -44,7 +44,7 @@ Every condition has an optional `clause` field (default: `"must"`):
 
 ---
 
-### Examples (JSON — backend → REST gateway)
+### Examples
 
 ```json
 // Finished TV series from 2020 or newer
@@ -83,16 +83,19 @@ Every condition has an optional `clause` field (default: `"must"`):
 
 | Field | Index type | Values / notes |
 |---|---|---|
+| `id` | keyword | The entity's own UUID |
 | `entity_type` | keyword | `anime`, `character`, `episode` |
 | `anime_id` | keyword | Internal anime UUID |
 | `anime_ids` | keyword | Related anime UUIDs (array) |
 | `title` | keyword | Exact title match — partial/semantic title search handled by vector search itself |
-| `type` | keyword | `TV`, `MOVIE`, `OVA`, `ONA`, `SPECIAL`, `MUSIC`, `CM`, `PV`, `TV_SHORT` |
-| `status` | keyword | `FINISHED`, `RELEASING`, `NOT_YET_RELEASED`, `CANCELLED`, `HIATUS` |
-| `rating` | keyword | `G - All Ages`, `PG - Children`, `PG-13`, `R - 17+`, `R+ - Mild Nudity`, `Rx - Hentai` |
-| `source_material` | keyword | `MANGA`, `LIGHT_NOVEL`, `VISUAL_NOVEL`, `GAME`, `ORIGINAL`, `OTHER`, … |
-| `nsfw` | bool | `true` / `false` |
-| `sources` | keyword | Data source platforms (e.g. `myanimelist`, `anilist`) |
+| `type` | keyword | `TV`, `MOVIE`, `OVA`, `ONA`, `SPECIAL`, `MUSIC`, `CM`, `PV`, `TV SHORT`, `TV SPECIAL`, `OTHER`, `UNKNOWN` |
+| `status` | keyword | `FINISHED`, `ONGOING`, `UPCOMING`, `CANCELLED`, `UNKNOWN` |
+| `rating` | keyword | `G - All Ages`, `PG - Children`, `PG-13 - Teens 13 or older`, `R - 17+ (violence & profanity)`, `R+ - Mild Nudity`, `Rx - Hentai`, `UNKNOWN` |
+| `source_material` | keyword | `MANGA`, `LIGHT NOVEL`, `VISUAL NOVEL`, `GAME`, `ORIGINAL`, `OTHER`, … |
+| `is_nsfw` | bool | `true` / `false` |
+| `sources` | keyword | The full page addresses of the entity, e.g. `https://myanimelist.net/anime/21`, so a provider's name matches nothing |
+
+The values are the ones the models in `common/models/anime.py` hold, spaces included, so `TV SHORT` matches and `TV_SHORT` matches nothing and returns no error.
 
 ### 2. Temporal
 
@@ -100,7 +103,7 @@ Every condition has an optional `clause` field (default: `"must"`):
 |---|---|---|
 | `year` | integer | Release year — use `range` operator |
 | `season` | keyword | `WINTER`, `SPRING`, `SUMMER`, `FALL` |
-| `duration` | integer | Episode duration in seconds — use `range` operator |
+| `duration_seconds` | integer | Episode duration in seconds — use `range` operator |
 
 ### 3. Content
 
@@ -154,7 +157,7 @@ All statistics fields support `range` and `eq` operators.
 ```
 
 ```python
-from qdrant_db.contracts import SearchFilterCondition, SearchRange
+from qdrant_db.qdrant_models import SearchFilterCondition, SearchRange
 
 filters = [
     SearchFilterCondition(field="statistics.mal.score", operator="range", value=SearchRange(gte=8.0)),
@@ -189,14 +192,14 @@ filters = [
 
 ```json
 { "filters": [
-  { "field": "nsfw",   "operator": "eq", "value": false },
-  { "field": "rating", "operator": "in", "value": ["G - All Ages", "PG - Children"] }
+  { "field": "is_nsfw", "operator": "eq", "value": false },
+  { "field": "rating",  "operator": "in", "value": ["G - All Ages", "PG - Children"] }
 ]}
 ```
 
 ```python
 filters = [
-    SearchFilterCondition(field="nsfw", operator="eq", value=False),
+    SearchFilterCondition(field="is_nsfw", operator="eq", value=False),
     SearchFilterCondition(field="rating", operator="in", value=["G - All Ages", "PG - Children"]),
 ]
 ```

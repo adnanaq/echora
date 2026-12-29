@@ -1,12 +1,12 @@
 ---
 title: Event Schema Specification
-date: 2026-11-14
+date: 2026-12-29
 tags:
   - protobuf
   - events
   - schema
   - api
-status: planned
+status: active
 related:
   - "[[event_driven_architecture]]"
   - "[[update_service]]"
@@ -20,7 +20,7 @@ related:
 
 This page defines the messages the services exchange:
 
-- **Events** on NATS, which the PostgreSQL Service outbox sends after a commit. Every catalogue event is a thin notice holding an ID and a version, never the changed data.
+- **Events** on NATS, which the PostgreSQL Service outbox sends after a commit. Every catalogue event is a thin notice holding an ID and a version, never the changed data. An anime event also holds one flag, `derived_flags_changed`. (ECHO-246)
 - **gRPC methods** that Temporal activities, event consumers and the backend call. The data itself always travels over gRPC.
 
 The domain types (`Anime`, `Episode`, `Character` and their enums) are defined once in `protos/shared_proto/v1/anime.proto`. Events and services import them and never redefine them.
@@ -28,11 +28,18 @@ The domain types (`Anime`, `Episode`, `Character` and their enums) are defined o
 | File                                                    | Package                 | Status                                                                                                        |
 | ------------------------------------------------------- | ----------------------- | ------------------------------------------------------------------------------------------------------------- |
 | `protos/shared_proto/v1/anime.proto`                    | `shared_proto.v1`       | Exists                                                                                                        |
-| `protos/shared_proto/v1/merge.proto`                    | `shared_proto.v1`       | ~~Planned (ECHO-97)~~ Exists                                                                                  |
-| `protos/enrichment_service/v1/enrichment_service.proto` | `enrichment_service.v1` | Exists, new methods planned, see [[#EnrichmentService (planned methods)]]                                     |
-| `protos/events/v1/events.proto`                         | `events.v1`             | ~~Planned (ECHO-90)~~ Exists (`CatalogueEvent`, `AnimeStatusChangedNotification`, `EpisodeAiredNotification`) |
-| `protos/postgres_service/v1/postgres_service.proto`     | `postgres_service.v1`   | ~~Planned (ECHO-97)~~ Exists                                                                                  |
-| `protos/agent_service/v1/agent_service.proto`           | `agent_service.v1`      | Exists with the review answer suggestions (ECHO-137), more methods planned (ECHO-91)                          |
+| `protos/shared_proto/v1/merge.proto`                    | `shared_proto.v1`       | Exists                                                                                                        |
+| `protos/enrichment_service/v1/enrichment_service.proto` | `enrichment_service.v1` | Exists, more methods planned, see [[#EnrichmentService]]                                                      |
+| `protos/events/v1/events.proto`                         | `events.v1`             | Exists (`CatalogueEvent`, `AnimeStatusChangedNotification`, `EpisodeAiredNotification`)                       |
+| `protos/postgres_service/v1/postgres_service.proto`     | `postgres_service.v1`   | Exists, more methods planned, see [[#PostgresService]]                                                        |
+| `protos/agent_service/v1/agent_service.proto`           | `agent_service.v1`      | Exists with the review answer suggestions, natural-language search planned (ECHO-258)                         |
+| `protos/shared_proto/v1/review_cases.proto`             | `shared_proto.v1`       | Exists                                                                                                        |
+| `protos/vector_service/v1/vector_search.proto`          | `vector_service.v1`     | Exists, see [[vector_service\|Vector Service]] for the planned fields                                         |
+| `protos/vector_service/v1/vector_admin.proto`           | `vector_service.v1`     | Exists                                                                                                        |
+| `protos/update_service/v1/update_service.proto`         | `update_service.v1`     | Planned, see [[update_service\|Update Service]] (ECHO-238)                                                    |
+| `protos/users_service/v1/users_service.proto`           | `users_service.v1`      | Planned, see [[users_service\|Users Service]] (ECHO-245)                                                      |
+
+The planned changes are listed in [[echora_contracts#Planned Contract Changes|Schema Ownership & Contracts]].
 
 ## Catalogue Events
 
@@ -56,6 +63,7 @@ message CatalogueEvent {  // (ECHO-90)
   string entity_id = 3;                      // the anime, episode or character ID
   int64 version = 4;                         // the entity's version after this change
   optional string anime_id = 5;              // the episode's work, set on episode events only
+  bool derived_flags_changed = 6;            // set on anime events only (ECHO-246)
 }
 ```
 
@@ -73,6 +81,8 @@ message CatalogueEvent {  // (ECHO-90)
 | `character.deleted` | A character no work links to any more is removed    | Vector Service (ECHO-116)                                                    |
 
 - ~~**Version.** Each save that changes an entity increases its `version` in the same transaction. A consumer stores the version it last handled and skips any event whose version is not newer. (ECHO-98)~~
+- **`derived_flags_changed`.** Episodes and characters take their adult flag from their works, so a change to a work can change theirs without raising their versions. This flag tells the vector service to look at them. It is set when the work's adult flag changes, and always when the work is merged, deleted or restored. See [[event_driven_architecture#Adult flags of episodes and characters|Event-Driven Architecture]]. (ECHO-246)
+- **Undoing a merge** sends a notice for both works, the one that comes back and the one it was merged into. The subject the users service listens to for this is not chosen yet. (ECHO-243)
 - **Deletes.** A removed entity keeps its row with `deleted_at` set, and its `version` increases once more, so the delete event's version is newer than every update before it.
   - ~~`DeleteAnime` removes works this way. (ECHO-107)~~
   - ~~Episodes are removed this way. (ECHO-103)~~
@@ -125,7 +135,9 @@ Reminders before an episode airs are not catalogue changes and are not sent thro
 
 Every method called from a Temporal activity is safe to run twice, because Temporal retries a failed activity. See [[update_service#How a Refresh Runs|How a Refresh Runs]] for the order of the calls.
 
-### Shared messages (planned)
+A failed call answers with a gRPC status and a machine-readable reason, never with an error message inside a successful response. See [[echora_contracts#Errors|Schema Ownership & Contracts]]. (ECHO-250)
+
+### Shared messages
 
 ~~Several services exchange provider pages, corrections, generated text and entity references, the inputs and outputs of a merge, so these messages live in `shared_proto.v1`. No service proto imports another service's proto. (ECHO-97)~~
 
@@ -250,7 +262,7 @@ message RelationClaim {  // (ECHO-102) (~~ECHO-187~~)
 
 PostgreSQL will store a corrected value as plain text, such as `2009` or `FINISHED`, and who approved it as a kind and an ID. The merge needs typed values, so the text is turned into the field's type before it is applied, in the PostgreSQL Service or in the merge. The loads return current corrections only. (ECHO-132) A word and synonym edit is carried in `LoadAnimeResponse` and `MergeAnimeRequest` beside the corrections, and the `Anime` message does not change. (ECHO-219)
 
-### EnrichmentService (planned methods)
+### EnrichmentService
 
 The enrichment service owns everything enrichment does. It holds no data between calls. A caller passes in what a method needs and stores what it returns.
 
@@ -348,9 +360,9 @@ message ProviderText {  // (ECHO-164)
 - ~~**The merges write no AI-only field.** A work's, episode's and character's merge leaves `synopsis`, `plot`, `setting`, `spoilers`, the feel terms and a character's `description` empty, and `LoadAnime`, `LoadEpisode` and `LoadCharacter` leave out corrections of those fields. Each comes from a correction, else its AI value, written by the method that decides it, see [[agent_service#Who writes an AI-only field|Agent Service]]. (ECHO-161)~~
 - ~~The work's `sources` and `partial_sources` come from the page links, so the merge no longer reads the offline database entry. (ECHO-105)~~
 
-### AgentService (planned methods)
+### AgentService
 
-The Agent Service has no method for writing a field. A refresh starts `RunAgentBranchWorkflow` on the `agent-service` queue, and the workflows read their input and save their output through the PostgreSQL Service, so nothing calls the Agent Service to fill a field. It serves gRPC health, the review answer suggestions `JudgeOpenCases` and `SuggestPageAnswers` (ECHO-137), whose answers are saved through the PostgreSQL Service's `SavePagePairJudgments` and read with `ListPagePairJudgments` (ECHO-169), and natural-language search later. Character attributes come as more agent branches. See [[agent_service|Agent Service]]. (ECHO-91)
+The Agent Service has no method for writing a field. A refresh starts `RunAgentBranchWorkflow` on the `agent-service` queue, and the workflows read their input and save their output through the PostgreSQL Service, so nothing calls the Agent Service to fill a field. It serves gRPC health, the review answer suggestions `JudgeOpenCases` and `SuggestPageAnswers` (ECHO-137), whose answers are saved through the PostgreSQL Service's `SavePagePairJudgments` and read with `ListPagePairJudgments` (ECHO-169), and natural-language search through one method, `Discover`, whose `scope` says whether to look for works, characters or episodes (ECHO-258). Character attributes come as more agent branches. See [[agent_service|Agent Service]]. (ECHO-91)
 
 ```protobuf
 // protos/agent_service/v1/agent_service.proto
@@ -384,7 +396,7 @@ message JudgeOpenCasesResponse {  // (ECHO-137); input_token_count removed (ECHO
 }
 ```
 
-### PostgresService (planned)
+### PostgresService
 
 The PostgreSQL Service is the only owner of the database. It stores and returns data and never calls another service.
 
@@ -444,6 +456,25 @@ service PostgresService {
   rpc ListEpisodes(ListEpisodesRequest) returns (ListEpisodesResponse);  // ~~(ECHO-108)~~
   rpc GetCharacter(GetCharacterRequest) returns (GetCharacterResponse);  // ~~(ECHO-108)~~
   rpc ListEntityVersions(ListEntityVersionsRequest) returns (ListEntityVersionsResponse);  // ~~(ECHO-108)~~
+
+  // Reads for the pages the frontend shows; messages are in the PostgreSQL Service page
+  rpc GetAnimeDetail(GetAnimeDetailRequest) returns (GetAnimeDetailResponse);  // (ECHO-246)
+  rpc GetAnimeRedirect(GetAnimeRedirectRequest) returns (GetAnimeRedirectResponse);  // (ECHO-246)
+  rpc ListAnimeByIds(ListAnimeByIdsRequest) returns (ListAnimeByIdsResponse);  // (ECHO-246)
+  rpc ListAnimeEpisodes(ListAnimeEpisodesRequest) returns (ListAnimeEpisodesResponse);  // (ECHO-246)
+  rpc ListAnimeCharacters(ListAnimeCharactersRequest) returns (ListAnimeCharactersResponse);  // (ECHO-246)
+  rpc BrowseAnime(BrowseAnimeRequest) returns (BrowseAnimeResponse);  // (ECHO-244)
+  rpc ListFilterFacets(ListFilterFacetsRequest) returns (ListFilterFacetsResponse);  // (ECHO-244)
+  rpc ListAiringSchedule(ListAiringScheduleRequest) returns (ListAiringScheduleResponse);  // (ECHO-244)
+  rpc ResolveCompanyIds(ResolveCompanyIdsRequest) returns (ResolveCompanyIdsResponse);  // (ECHO-244)
+  rpc SuggestAnimeTitles(SuggestAnimeTitlesRequest) returns (SuggestAnimeTitlesResponse);  // (ECHO-284)
+  rpc SearchCompanies(SearchCompaniesRequest) returns (SearchCompaniesResponse);  // (ECHO-284)
+
+  // Undoing a merge of two works
+  rpc UnmergeAnime(UnmergeAnimeRequest) returns (UnmergeAnimeResponse);  // (ECHO-243)
+
+  // Mirrored images
+  rpc RecordMirroredImage(RecordMirroredImageRequest) returns (RecordMirroredImageResponse);  // (ECHO-248)
 
   // Budgeted providers
   rpc ListDuePages(ListDuePagesRequest) returns (ListDuePagesResponse);  // ~~(ECHO-108)~~
@@ -1037,6 +1068,7 @@ message ListEntityVersionsResponse {  // (ECHO-108)
 message EntityVersion {  // (ECHO-108)
   string entity_id = 1;
   int64 version = 2;
+  bool is_nsfw = 3;                          // the adult flag the entity has now (ECHO-246)
 }
 
 message ListDuePagesRequest {  // (ECHO-108)
@@ -1093,7 +1125,7 @@ message DecideApprovalResponse {  // ~~(ECHO-131)~~
 - **`RelinkPages` renames pages.** Each `PageRename` moves every row naming the old work page key to the new key, in the same transaction as the moves: the source link in `anime_source`, the partial-source links in `anime_partial_source`, the relations other works store by that page (`anime_related_anime`) and the appearances characters store by it (`character_animeography`). A row already naming the new key is kept once. The work keeps the page, so no graph edge changes and no relating work or character changes, but the work holding it as a source and every work holding it as a partial source get a new version, `merge_requested_at` and a place in `affected_anime_ids`, since the new page has never been fetched. The old `provider_page` row stays with no work, and a rename whose old page no work holds while the new one is already held (as a source or partial source) was already applied and is a no-op. A rename across providers, of a non-work page, or naming a page another move or rename in the request names is `INVALID_ARGUMENT`. A rename whose two pages are both works' source pages, or whose old and new pages belong to no work at all, is `FAILED_PRECONDITION`. (~~ECHO-120~~)
 - **`ListAnimeSourcePages`** returns every source page of up to 1,000 undeleted works from one read-only snapshot, ordered by work and page, along with `is_missing_or_dead` (`provider_page.is_dead OR missing_since IS NOT NULL`). The seed load reads it for each stored work a seed touches, so its plan sees the pages a release no longer lists and only renames an unlisted held page once the provider has confirmed it missing or dead. More than 1,000 works is `INVALID_ARGUMENT`. (~~ECHO-120~~)
 - **`Get*` answers `NOT_FOUND`** for an entity that is deleted or not merged yet, so consumers confirm deletes by reading back. Otherwise they return the entity with its version, which the vector service stores in the point. (ECHO-108)
-- **`ListEntityVersions`** pages through the visible entities of one kind with their versions, for the vector service's comparison job. (ECHO-108)
+- **`ListEntityVersions`** pages through the visible entities of one kind with their versions, for the vector service's comparison job. (ECHO-108) It also returns each entity's `is_nsfw`, because an episode or character can change its adult flag without a new version, and the job then still finds the wrong flag. (ECHO-246)
 - ~~**`StorePage` records a missing page instead of deleting it.** A fetch with `is_not_found` sets `missing_since` and counts the answer, and keeps the stored responses. Two answers a day apart create a `dead_page` review item, or, once the provider is trusted, set `is_dead`. Seed releases never remove pages. See [[Database Schema#4. Writes and Deletes|Database Schema]]. (ECHO-97)~~
 - **Addresses are checked.** An address that does not match its provider's pattern is refused with `INVALID_ARGUMENT`, before it reaches a URL. A relation claim in `SaveAnime` is the exception: providers mistype links to other works, so a claim with such an address is left out with a warning, and the rest of the work is saved.
   - `FetchPage` checks it. (ECHO-99)
@@ -1129,7 +1161,10 @@ message DecideApprovalResponse {  // ~~(ECHO-131)~~
 - **`ListEntityFieldStates` to `ListEntitiesForAgentFill`** (plus `ClearAiFieldValues`, designed now and built when first needed) serve the Agent Service's workflows (ECHO-162) and its feel pass (ECHO-163). What each reads and writes, and why, is in [[agent_service|Agent Service]]'s PostgreSQL Service methods. `SaveAiFieldOutcomes` writes a run's fields in one transaction, skips blank-fill fields that already hold a value or an open draft (and guards `allow_replace` rewrites with `expected_ai_value_id`), so a retried save writes nothing twice.
 - **`ListFranchiseLinks`** streams one row per pair of works joined by a franchise link, after the crossover rule, with whether a reviewer confirmed it. **`CreateLinkCheckApprovals`** writes a `link_check` approval request per candidate and skips a candidate that already has an open request. See [[Database Schema#Link check|Database Schema]]. (P-ECHO-22)
 - **`ExportCorrections`** streams every correction, crossover mark and confirmed link, for a file kept in the repository. **`ImportCorrections`** loads that file into a rebuilt database, skipping rows it already holds. (P-ECHO-15)
-- Approval-queue writes and the backend's reads are defined when those features are designed.
+- **The reads for the frontend's pages**, from `GetAnimeDetail` to `SearchCompanies`, are called by the backend. What each takes and returns, and the reads later milestones add, are in [[postgres_integration_architecture_decision#Public Read API, Typeahead, Redirects & Schema Contracts|PostgreSQL Service]]. (ECHO-244, ECHO-246, ECHO-284)
+- **`UnmergeAnime`** undoes a merge for 30 days after the merged-away work was deleted. See [[Database Schema#4. Writes and Deletes|Database Schema]]. (ECHO-243)
+- **`RecordMirroredImage`** stores where the copy of a provider's image is kept, and sends `anime.updated` for every work that uses it. The copying itself is in [[update_service|Update Service]]. (ECHO-248)
+- Calls that add requests to the approval queue are defined with the features that need them.
 
 ## Schema Evolution
 
@@ -1151,7 +1186,7 @@ Once services exchange these messages across versions in production:
 - **Removing a field** reserves its number and name, which are never reused.
 - **Renaming a field or changing its type** adds a new field beside the old one, and removes the old one once every consumer has moved.
 
-Thin events make this rarely matter for events. A domain field added to `Anime` changes no event message, since events carry only IDs and versions.
+Thin events make this rarely matter for events. A domain field added to `Anime` changes no event message, since events carry only an ID, a version and at most one flag.
 
 ~~Stored corrections, approval values and outbox events are protobuf messages too, which is why they follow the production rules from the start. (ECHO-98)~~
 
@@ -1167,4 +1202,4 @@ Thin events make this rarely matter for events. A domain field added to `Anime` 
 
 ---
 
-**Status**: Planned | **Last Updated**: 2026-11-14
+**Status**: Active | **Last Updated**: 2026-12-29

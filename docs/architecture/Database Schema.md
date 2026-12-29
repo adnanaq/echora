@@ -32,8 +32,8 @@ Every stage of enrichment is stored, so nothing has to be fetched again to rebui
 | Which pages make up a character | `character_source` | The character load, from the character list built from works' character lists (ECHO-135) |
 | ~~Which pages make up an entity~~ | ~~`anime_source`, `anime_partial_source`~~ | ~~Seed load and review answers, which create works and move pages (ECHO-107)~~ |
 | Approved corrections | `anime_field_correction` and the episode and character ones | Approval queue (P-ECHO-15) |
-| AI values, their drafts and attempts | `anime_field_ai_value`, `anime_field_ai_draft`, `anime_field_ai_value_attempt` and the episode and character ones | `RunAgentBranchWorkflow`; see [[agent_service#Storage|Agent Service]] (~~ECHO-160~~, ECHO-162) |
-| Jev's answers about pairs of provider pages | `page_pair_judgment` | `JudgeOpenCases`, through `SavePagePairJudgments`; see [[agent_service#Review Answer Suggestions|Agent Service]] (ECHO-169) |
+| AI values, their drafts and attempts | `anime_field_ai_value`, `anime_field_ai_draft`, `anime_field_ai_value_attempt` and the episode and character ones | `RunAgentBranchWorkflow`; see [[agent_service#Storage\|Agent Service]] (~~ECHO-160~~, ECHO-162) |
+| Jev's answers about pairs of provider pages | `page_pair_judgment` | `JudgeOpenCases`, through `SavePagePairJudgments`; see [[agent_service#Review Answer Suggestions\|Agent Service]] (ECHO-169) |
 | ~~The merged work, as users see it~~ | ~~`anime` and its detail tables~~ | ~~`SaveAnime` (ECHO-98)~~ |
 | ~~The merged episode~~ | ~~`episode` and its detail tables~~ | ~~`SaveEpisode` (ECHO-103)~~ |
 | ~~The merged character~~ | ~~`character` and its detail tables~~ | ~~`SaveCharacter` (ECHO-104)~~ |
@@ -171,10 +171,22 @@ erDiagram
   anime ||--o{ anime_feel_proposal : "proposed for"
   feel_type ||--o{ anime_feel_proposal : "for feel"
   approval_request ||--o{ feel_proposed_term_review : "reviews"
+  anime ||--o{ anime_search_name : "found by"
+  mirrored_image |o--o{ anime_image : "copy of"
 
   anime {
     uuid id PK
     text title
+  }
+  anime_search_name {
+    uuid anime_id
+    text name
+    boolean is_nsfw
+  }
+  mirrored_image {
+    text source_url PK
+    text sha256
+    text status FK
   }
   theme {
     text key PK
@@ -314,13 +326,14 @@ erDiagram
 
 ### Anime statistics and schedule
 
-Provider statistics with their contextual ranks, the broadcast slot and the hiatus history of `Anime`.
+Provider statistics with their contextual ranks and their history, the broadcast slot and the hiatus history of `Anime`.
 
 ```mermaid
 erDiagram
   direction LR
   anime ||--o{ anime_statistics : "rated on"
   anime_statistics ||--o{ anime_statistics_contextual_rank : "ranked as"
+  provider_page ||--o{ provider_page_statistics_history : "measured over time"
   anime ||--o| anime_broadcast : "airs"
   anime ||--o{ anime_hiatus : "paused"
 
@@ -342,6 +355,19 @@ erDiagram
     smallint year UK
     text season UK
     int rank
+  }
+  provider_page {
+    text provider PK
+    text entity_type PK
+    text address PK
+  }
+  provider_page_statistics_history {
+    text provider PK
+    text entity_type PK
+    text address PK
+    timestamptz fetched_at PK
+    numeric score
+    int members
   }
   anime_broadcast {
     uuid anime_id PK
@@ -715,7 +741,7 @@ The shared tables `external_source`, `trailer` and `theme` follow the same order
 **Episodes no provider lists.** A changed work's save soft-deletes each of the work's episodes it does not list that has no page links, no list entries and no corrections, and sends `episode.deleted`. Such an episode is left behind when its work loses a source page. An episode with corrections stays, since the corrections are data of its own. (~~ECHO-117~~)
 
 - A soft-deleted episode keeps its row, so it can come back. `LoadAnime` returns the work's deleted episodes after the undeleted ones in `known_episodes`, and the merge keeps the first known episode per number. When a provider lists the number again, for example after the page moves back, the merge gives it the old ID and the save brings the episode back: `deleted_at`, `merged_at`, `merge_version` and the stored hash are cleared, so the refresh the save starts merges it even when its pages were fetched recently, the version increases, and the episode is due and marked for a merge. Its next merge then writes `episode.created` again. Its ID, corrections and AI values stay. (~~ECHO-117~~)
-- An episode removed for good has its row deleted, so nothing is left to bring back. A deleted work's episodes stay deleted, since a deleted work is never saved again. (~~ECHO-117~~)
+- An episode removed for good has its row deleted, so nothing is left to bring back. A deleted work's episodes stay deleted, since a deleted work is never saved again (~~ECHO-117~~), unless its merge is undone (ECHO-243).
 - `delete_episode`, `DeleteAnime` and the save share one soft delete, which clears the episode's page links and graph edges and writes `episode.deleted`. (~~ECHO-117~~)
 
 **Reading an entity.** ~~`GetAnime`, `GetEpisode`, `ListEpisodes` and `GetCharacter` return the stored entity in the shape of its merged model. (ECHO-108)~~
@@ -793,6 +819,19 @@ The workflow computes `refresh_after` and passes it with the call: `REFRESH_AFTE
 - Nothing deletes an entity's row. `graph_edge` has no foreign key to its nodes, so a row deleted outside the service would leave its edges behind. Tests therefore run on databases of their own, which they drop afterwards: every database test is a Rust `#[sqlx::test]`. Python tests never touch a database, since only the PostgreSQL Service owns one (~~ECHO-192~~).
 
 ~~Every query that joins an entity filters out deleted rows. (ECHO-108)~~
+
+**Undoing a merge of two works.** A merge can be undone for 30 days, counted from the merged-away work's `deleted_at` and never from `merged_at`, which can be much older. `UnmergeAnime` must exist before launch, because merges made before launch need it too. (ECHO-243)
+
+- **What a merge records.** The first merge stores the page links it moved and the partial-source links it removed, so an undo knows what each work held. **Open point:** the tables that hold this.
+- **When it is refused.** `FAILED_PRECONDITION` when the work was not merged into another, when the 30 days have passed, or when a later merge has to be undone first.
+- **What it does, in one transaction:**
+  - It gives the pages and partial-source links back. Relations other works have to a returned page follow it.
+  - It clears `deleted_at` and `merged_into_anime_id` and keeps `merged_at` and the stored details, so the work is visible again at once.
+  - It clears `merged_record_hash` and sets `merge_requested_at` on both works. Their next saves rebuild relations and edges, and the episodes come back with their old IDs.
+  - On the work that had stayed, it removes what AI wrote since the merge and clears those fields unless a correction holds them, rejects open `ai_draft` items and deletes `anime_feel_proposal` rows from that time.
+  - It writes outbox events, so search and members' lists follow.
+- **Redirects.** An old ID leads to the work it was merged into, through several merges if needed. `GetAnimeRedirect` calls the redirect permanent only when every step is older than 30 days. (ECHO-246)
+- **The purge after 30 days** locks the works in ID order and checks the age again under the lock, so it never races with an undo.
 
 ---
 
@@ -966,7 +1005,9 @@ Tag weight and spoiler columns, a table that joins all provider words, a type fo
 ## Complete DDL
 
 > [!info] PostgreSQL Version Requirement
-> This schema requires **PostgreSQL 19+**: `company_xref` returns its company with `INSERT … ON CONFLICT DO SELECT`, which PostgreSQL 19 added, and `uuidv7()`, from 18, is the default ID of `source_material` and `company`. Work, episode and character IDs are assigned by the merge.
+> Development and CI run **PostgreSQL 19**. `company_xref` returns its company with `INSERT … ON CONFLICT DO SELECT`, which PostgreSQL 19 added, and `uuidv7()`, from 18, is the default ID of `source_material` and `company`. Work, episode and character IDs are assigned by the merge.
+>
+> **Production uses 19 only if OVHcloud offers it as `STABLE`**, with `pg_trgm` and a UTF-8 locale. This is checked before the pre-production database is created (ECHO-234). If it is not offered, everything moves to PostgreSQL 18 first, and the company write becomes `ON CONFLICT DO NOTHING` followed by a `SELECT` (ECHO-277). Until the check has run, new migrations and queries use no syntax that only 19 has. See [[platform_infrastructure|§11.2]].
 
 ### Lookup Tables
 
@@ -1039,6 +1080,10 @@ INSERT INTO provider VALUES
 
 CREATE TABLE anime_image_type (value text PRIMARY KEY);
 INSERT INTO anime_image_type VALUES ('cover'), ('poster'), ('banner');
+
+-- What became of an attempt to copy an image to our own storage (ECHO-248)
+CREATE TABLE mirrored_image_status (value text PRIMARY KEY);
+INSERT INTO mirrored_image_status VALUES ('mirrored'), ('failed_permanent');
 
 CREATE TABLE approval_kind (value text PRIMARY KEY);
 INSERT INTO approval_kind VALUES ('review_case'), ('risky_change'), ('suggested_edit'), ('dead_page'),
@@ -1174,6 +1219,8 @@ CREATE TABLE anime (  -- (ECHO-98)
   score_weighted      numeric(4,2) CHECK (score_weighted BETWEEN 0 AND 10),
   score_mean          numeric(4,2) CHECK (score_mean BETWEEN 0 AND 10),
   score_median        numeric(4,2) CHECK (score_median BETWEEN 0 AND 10),
+  popularity_members  int,                              -- the highest member count any provider reports, in practice MAL's; NULL when none does (ECHO-237)
+  total_scored_by     int,                              -- the providers' scorer counts added up (ECHO-237)
   version             bigint NOT NULL DEFAULT 1,        -- increased by every change to the work or its merge inputs; sent in events
   merged_record_hash  text,                             -- format-prefixed canonical hash (e.g. "1:<hash>") of the last saved merge; an unchanged merge is not saved
   merge_version       int,                              -- version of the mapping and merge code of the last merge
@@ -1187,7 +1234,8 @@ CREATE TABLE anime (  -- (ECHO-98)
   merged_into_anime_id uuid REFERENCES anime(id),       -- the work it was merged into, so its pages and links can redirect
   created_at          timestamptz NOT NULL DEFAULT now(),
   updated_at          timestamptz NOT NULL DEFAULT now(),  -- set by the save that changes the row
-  CHECK (merged_at IS NULL OR (title IS NOT NULL AND type IS NOT NULL AND status IS NOT NULL))
+  CHECK (merged_at IS NULL OR (title IS NOT NULL AND type IS NOT NULL AND status IS NOT NULL)),
+  CHECK (merged_at IS NULL OR is_nsfw IS NOT NULL)      -- every visible work is known to be adult or not (ECHO-237)
 );
 
 -- The daily sweep pages through active works in this order. A work due now (NULL) sorts
@@ -1209,6 +1257,39 @@ CREATE INDEX anime_refresh_order_idx  -- (ECHO-98)
 CREATE VIEW anime_visible AS  -- (ECHO-98)
   SELECT * FROM anime WHERE merged_at IS NOT NULL AND deleted_at IS NULL;
 
+-- One index per order the browse page offers, over the rows anime_visible shows. A missing value
+-- is replaced by one that sorts last, so the sort key has no NULL and keyset paging works on
+-- every page. A query's ORDER BY uses exactly the index's expression. (ECHO-244)
+CREATE INDEX anime_browse_popularity_idx
+  ON anime((coalesce(popularity_members, -1)) DESC, id DESC)
+  WHERE merged_at IS NOT NULL AND deleted_at IS NULL;
+CREATE INDEX anime_browse_score_idx  -- also Hidden Gems, which adds limits on score, votes and members
+  ON anime((coalesce(score_weighted, -1.0)) DESC, id DESC)
+  WHERE merged_at IS NOT NULL AND deleted_at IS NULL;
+CREATE INDEX anime_browse_newest_idx
+  ON anime((coalesce(aired_from, '-infinity'::timestamptz)) DESC, id DESC)
+  WHERE merged_at IS NOT NULL AND deleted_at IS NULL;
+CREATE INDEX anime_browse_upcoming_idx
+  ON anime((coalesce(aired_from, 'infinity'::timestamptz)) ASC, id ASC)
+  WHERE merged_at IS NOT NULL AND deleted_at IS NULL;
+
+-- Every name a visible work can be found by while typing: its main, English and Japanese titles,
+-- its other titles and its synonyms. See "Finding a work while typing" below. (ECHO-284)
+CREATE TABLE anime_search_name (
+  anime_id  uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+  name      text NOT NULL,
+  is_nsfw   boolean NOT NULL                    -- copied from the work, so a search reads one table
+);
+
+CREATE EXTENSION pg_trgm;
+
+-- One or two characters: names that start with them
+CREATE INDEX anime_search_name_prefix_idx
+  ON anime_search_name(lower(name) text_pattern_ops) WHERE NOT is_nsfw;
+-- Three or more: text inside a name, and small typos. fastupdate is off, so no search pays for
+-- index entries left pending by earlier saves.
+CREATE INDEX anime_search_name_trigram_idx
+  ON anime_search_name USING gin (lower(name) gin_trgm_ops) WITH (fastupdate = off) WHERE NOT is_nsfw;
 
 CREATE TABLE anime_title (  -- (ECHO-100) (ECHO-133)
   anime_id  uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
@@ -1406,6 +1487,20 @@ CREATE TABLE anime_image (  -- (ECHO-100)
   PRIMARY KEY (anime_id, image_type, source)
 );
 
+-- Our own copy of a provider's image, one row per image URL. A download that failed for good is
+-- recorded too, so the next image is tried instead. A failure that may pass is not recorded, so
+-- the next refresh tries again. (ECHO-248)
+CREATE TABLE mirrored_image (
+  source_url   text PRIMARY KEY,                -- the provider's URL, as in anime_image.source
+  sha256       text,                            -- set when mirrored, empty when it failed
+  ext          text,
+  byte_size    bigint,
+  width        int,
+  height       int,
+  status       text NOT NULL REFERENCES mirrored_image_status(value),
+  mirrored_at  timestamptz NOT NULL
+);
+
 -- Statistics as each provider reports them
 CREATE TABLE anime_statistics (  -- (ECHO-101)
   anime_id    uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
@@ -1417,6 +1512,22 @@ CREATE TABLE anime_statistics (  -- (ECHO-101)
   rank        int CHECK (rank > 0),
   popularity  int CHECK (popularity > 0),
   PRIMARY KEY (anime_id, provider)
+);
+
+-- How those numbers moved over time, one row per fetch that changed them. Keyed by the provider's
+-- page, so the history stays with the page when it moves to another work. (ECHO-226)
+CREATE TABLE provider_page_statistics_history (
+  provider     text NOT NULL,
+  entity_type  text NOT NULL,
+  address      text NOT NULL,
+  fetched_at   timestamptz NOT NULL,            -- the page's fetch time, from provider_page
+  score        numeric(4,2),
+  scored_by    int,
+  members      int,
+  favorites    int,
+  rank         int,
+  popularity   int,
+  PRIMARY KEY (provider, entity_type, address, fetched_at)
 );
 
 -- Statistics.contextual_ranks (ECHO-101) (ECHO-133). A provider can give one context for a
@@ -1481,6 +1592,27 @@ CREATE UNIQUE INDEX anime_hiatus_current_key ON anime_hiatus(anime_id) WHERE end
 ```
 
 `GetAnime` returns the current hiatus in `anime.hiatus` and the past ones in `past_hiatuses`, newest first. A past hiatus with no `hiatus_until` has an unknown end date. A hiatus that was ended before its start date never happened, so it is left out. (~~ECHO-224~~)
+
+**Finding a work while typing.** `anime_search_name` lets PostgreSQL answer each keystroke from one index instead of joining three tables. (ECHO-284)
+
+- The save writes it in the same transaction as the work's titles, as it does `graph_edge`. A work gets its rows with its first merge and loses them when it is deleted, so the table holds visible works only.
+- Company names need no such table. `company.name` gets the same two kinds of index.
+- Trigrams of Japanese text need a UTF-8 locale, checked with `SHOW lc_ctype`. A Japanese search of two characters, such as `進撃`, finds only names that start with it, since `pg_bigm` is not available on OVHcloud.
+- **Open points:** the table's key, and how a search that includes adult works is indexed, since both indexes above leave them out.
+
+**Popularity.** The merge computes both numbers and every save stores them. `popularity_members` stays empty when no provider reports members. The number of scorers never replaces it, so the column never mixes two units. (ECHO-230, ECHO-237)
+
+**Browse order.** Hidden Gems has no column of its own. Its limits on score, votes and members are settings, so they can change without rewriting any row. When a work was added to the catalogue is never offered as an order. (ECHO-244)
+
+**Mirrored images.** `RecordMirroredImage` writes the row. When an image is first mirrored, or its content changed, the same transaction raises the version of every work that uses it and writes `anime.updated`. Reads take a work's images by `image_type` and `position`, skip failed ones, and return the hash, extension and size, never the provider's URL. A work without a mirrored image returns none. The copying itself is in [[update_service|Update Service]]. (ECHO-248)
+
+**Statistics history.** (ECHO-226)
+
+- `SaveAnime` compares a provider's new numbers with the stored `anime_statistics` row before updating it, and adds a history row only when one of the six changed. It never reads the history table.
+- Merging the same fetch again adds nothing, through `ON CONFLICT DO NOTHING`.
+- A page that moves to another work can add one repeated row, which charts skip.
+- A week without a fetch stays a gap. No value is estimated.
+- Recording starts before the full seed load, since lost numbers cannot be recovered. The table is split by year on `fetched_at` once it reaches about 20 million rows, not before.
 
 ---
 
@@ -1600,7 +1732,7 @@ CREATE INDEX graph_edge_to_idx   ON graph_edge(to_id,   to_node_type,   edge_typ
 
 - **Orphans.** `character` and `company` rows are shared, so deleting a work never deletes them (`ON DELETE RESTRICT` on their links). A weekly job deletes characters and companies no work links to any more, and source material no work or character links to. (ECHO-116)
 - **Shared URL and name rows.** `external_source`, `trailer` and `theme` rows that nothing references any more are deleted by the same job. Each referencing column has its own index, so the foreign key check behind that delete never scans a table. (ECHO-116) (ECHO-133)
-- **One source work or company stored twice.** When one work names a manga only by its MAL page and another only by its AniList page, the two become two `source_material` rows. A later work naming both pages is then refused with `INVALID_ARGUMENT`, which no retry fixes, so that work can never be saved. Companies behave the same way. Two such rows need merging, through review as characters are, with the older ID kept and `merged_into_source_material_id` or `merged_into_company_id` set on the other. (ECHO-134)
+- **One source work or company stored twice.** When one work names a manga only by its MAL page and another only by its AniList page, the two become two `source_material` rows. A later work naming both pages is then refused with `FAILED_PRECONDITION`, since the conflict is in the stored data and not in the request (ECHO-237). No retry fixes it, so that work can never be saved. Companies behave the same way. Two such rows need merging, through review as characters are, with the older ID kept and `merged_into_source_material_id` or `merged_into_company_id` set on the other. This comes before the pre-production database is filled. A company filter naming a merged company follows `merged_into_company_id` to the one that stayed (ECHO-244). (ECHO-134)
 - **Source material details from several works.** Each save overwrites a source material's title, type, status, score, chapters and volumes with what that work's pages say, so two works whose pages disagree overwrite each other on every refresh. Each provider's details are to be kept in their own row, `source_material_provider_detail (source_material_id, provider, …)`, the way `anime_statistics` keeps each provider's scores, and the shown values chosen when read. (ECHO-134)
 - **`character_relation`** (direct character-to-character relations) is not part of the first migrations. Its design is still open, see [[#Open questions]]. (P-ECHO-22)
 
@@ -1751,6 +1883,48 @@ CREATE INDEX character_mangaography_source_material_idx
 - A character no stored work's pages reach any more keeps its row until the cleanup job removes it. (ECHO-116)
 - ~~`StorePage` raises the version and sets `merge_requested_at` on the character that owns a changed character page, as it does for work and episode pages. (ECHO-104)~~
 - ~~`mangaography` is written to `character_mangaography`, each manga or novel held by the provider identifier its URL gives. The source material is found by joining that identifier to `source_material_xref`, so a character saved before its source material still reaches it once the source material is stored. An identifier given twice keeps its strongest role. (ECHO-104)~~
+
+#### Character views
+
+Planned after launch. (ECHO-288)
+
+```sql
+-- All views of a character. A table of its own, so a view never rewrites the character's row or
+-- waits for SaveCharacter. It never resets.
+CREATE TABLE character_view_total (
+  character_id  uuid PRIMARY KEY REFERENCES character(id),
+  view_count    bigint NOT NULL DEFAULT 0
+);
+
+-- Views per UTC day, one partition per month, kept for 12 months
+CREATE TABLE character_daily_views (
+  character_id  uuid NOT NULL,
+  view_day      date NOT NULL,
+  view_count    bigint NOT NULL,
+  PRIMARY KEY (character_id, view_day)
+) PARTITION BY RANGE (view_day);
+
+-- Older months, added up and kept for good
+CREATE TABLE character_monthly_views (
+  character_id  uuid NOT NULL,
+  view_month    date NOT NULL,
+  view_count    bigint NOT NULL,
+  PRIMARY KEY (character_id, view_month)
+);
+
+-- Which visits were already counted on a day. Holds a hash only, never a user ID or an address.
+CREATE UNLOGGED TABLE character_view_daily_dedupe (
+  view_day     date NOT NULL,
+  dedupe_hash  bytea NOT NULL,
+  PRIMARY KEY (view_day, dedupe_hash)
+);
+```
+
+- Views arrive in batches. A view of an unknown or deleted character is dropped and counted, so it never fails a batch. New hashes are added up first, so each character gets one write per batch.
+- A monthly job adds the oldest month to `character_monthly_views` and drops its partition.
+- Hashes of earlier days are deleted at 01:00 UTC, so none lives longer than 25 hours. The table is left out of backups and is empty after a crash, so a visitor can then count once more that day.
+- A character merge adds all three counts to the character that stays, and records what it moved, so the merge can be undone for 30 days. (P-ECHO-23)
+- How a view is recognised and counted is in [[users_service|Users Service]].
 
 #### Characters get rows, works stay strict
 
@@ -2410,6 +2584,17 @@ Voice actors, production staff and episode staff are people shared across works.
 
 Until then, those model fields are not stored.
 
+### Feel Term Ratings (planned for Milestone 4)
+
+Reviewers rate the feel terms in `apps/review_page`, and each term gets a score from `-1` to `+1` on every slider it belongs to, see [[frontend_plan|Frontend & Backend Discovery Plan]] (Phase 4). The scores live in PostgreSQL, next to the `atmosphere` and `mood` lists they describe, in two tables. (ECHO-315)
+
+- **The picks.** Which four terms were shown, for which slider, which one was picked as the most and which as the least, and who picked them. They are kept so that scores can be calculated again when terms are added, and so that raters can be compared.
+- **The term scores.** The feel type, the term, the slider and the score, calculated from the picks.
+
+`VectorService` reads the term scores through `PostgresService` and stores each work's own score in its Qdrant payload, see [[vector_service|Vector Service]]. (ECHO-295, ECHO-315)
+
+**Open points:** the columns and names of both tables, how a term marked as off a slider is stored, the `PostgresService` methods, and how a changed term score reaches the works that hold the term. (ECHO-315)
+
 ---
 
 ## Deduplication Strategy
@@ -2580,16 +2765,16 @@ For episodes and characters, `ListDueEntities` returns only those of ongoing and
 
 ```sql
 -- Premiering this week
-SELECT title, aired_from FROM anime
-WHERE status = 'UPCOMING' AND deleted_at IS NULL
+SELECT title, aired_from FROM anime_visible
+WHERE status = 'UPCOMING'
   AND aired_from BETWEEN now() AND now() + interval '7 days'
 ORDER BY aired_from;
 
 -- What airs on Sundays (ongoing works)
 SELECT a.title, b.jp_time, b.sub_time, b.timezone
-FROM anime a
+FROM anime_visible a
 JOIN anime_broadcast b ON b.anime_id = a.id
-WHERE a.status = 'ONGOING' AND a.deleted_at IS NULL AND b.weekday = 7;
+WHERE a.status = 'ONGOING' AND b.weekday = 7;
 
 -- The current hiatus of a work and its past ones, newest first
 SELECT reason, hiatus_from, hiatus_until, ended_at IS NULL AS is_current FROM anime_hiatus
@@ -2629,7 +2814,7 @@ SELECT DISTINCT a.* FROM character_animeography appearance
 JOIN anime_source work_page
   ON work_page.provider = appearance.anime_page_provider
  AND work_page.address = appearance.anime_page_address
-JOIN anime a ON a.id = work_page.anime_id AND a.deleted_at IS NULL
+JOIN anime_visible a ON a.id = work_page.anime_id
 WHERE appearance.character_id = $1;
 
 -- Relations the work's own pages list, one per related visible work with every target page URL;
@@ -2654,9 +2839,9 @@ GROUP BY coalesce(pair_edge.edge_type, r.relation_type), t.id, t.title, t.type, 
          CASE WHEN t.id IS NULL THEN r.to_page_provider || ':' || r.to_page_address END;
 
 -- Works by genre
-SELECT a.* FROM anime a
+SELECT a.* FROM anime_visible a
 JOIN anime_genre g ON g.anime_id = a.id
-WHERE g.genre_key = $1 AND a.deleted_at IS NULL;
+WHERE g.genre_key = $1;
 ```
 
 ---
@@ -2795,7 +2980,7 @@ The check does not find a wrong link inside one franchise, such as a side story 
 -- A link counts when either direction carries a franchise type: a SPIN_OFF gets PARENT_STORY back,
 -- and only PARENT_STORY joins, so the pair is read from both directions and merged.
 WITH crossover_work AS (
-  SELECT anime_id FROM anime_tag WHERE tag = 'Crossover'
+  SELECT anime_id FROM anime_tag WHERE tag_key = 'crossover'
   UNION
   SELECT page.anime_id
   FROM anime_crossover_mark mark
@@ -3106,6 +3291,7 @@ Every field of the canonical models in `libs/common/src/common/models/anime.py` 
 
 **`Anime`**
 - Scalars → columns of `anime` with the same names, such as `is_nsfw` and `duration_seconds`. `month` → a month number.
+- `popularity_members`, `total_scored_by` → `anime.popularity_members`, `anime.total_scored_by`. (ECHO-230, ECHO-237)
 - `id` → `anime.id`, assigned when the work is first created.
 - `entity_type` → *read*, always `anime`.
 - `sources` → `anime_source`. `partial_sources` → `anime_partial_source`. ~~Each URL → `provider_page.source` of the linked page (ECHO-108).~~
@@ -3133,6 +3319,7 @@ Every field of the canonical models in `libs/common/src/common/models/anime.py` 
 
 **`Episode`**
 - Scalars → columns of `episode` with the same names, such as `aired_at`, `is_filler`, `is_recap` and `duration_seconds`.
+- `title` → `episode.title`. It becomes `optional` in `anime.proto`, so an episode without a title is sent as missing and not as an empty title. (ECHO-230)
 - `id` → `episode.id`, assigned when the episode is first created. `anime_id` → `episode.anime_id`.
 - `entity_type` → *read*, always `episode`.
 - `sources` → `episode_source`. ~~Each URL → `provider_page.source` of the linked page (ECHO-108).~~
@@ -3216,4 +3403,4 @@ CREATE INDEX CONCURRENTLY anime_year_idx ON anime(year);
 
 ---
 
-**Status**: Planned | **Last Updated**: 2026-12-10
+**Status**: Planned | **Last Updated**: 2026-12-29

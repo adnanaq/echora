@@ -137,6 +137,8 @@ A consumer reads the current state back from the PostgreSQL Service over gRPC an
 - **Stale writes are refused.** The vector service stores the version it indexed in each Qdrant point, and every write is conditional on the stored version being older, so a late or slow notice cannot overwrite a newer one. (ECHO-114)
 - **Events stay small.** An entity's merged record never travels through NATS, and the event schema does not repeat the data model.
 
+An anime event also carries one flag, `derived_flags_changed`. It says that something episodes and characters take from the work may have changed, and still holds none of the changed data. See [[#Adult flags of episodes and characters]]. (ECHO-246)
+
 The `version` is a counter on each entity that its save increases in the transaction that changes it:
 
 - ~~on each work (ECHO-98),~~
@@ -171,6 +173,8 @@ A page moving between works sends one event per affected work:
 - ~~**Two works merged into one** send `anime.updated` for the work that stays and `anime.deleted` for the one removed. (ECHO-107)~~
 - ~~**A page moving between two existing works** sends `anime.updated` for both. (ECHO-107)~~
 
+Undoing a merge makes the removed work visible again, and both works get a notice. The notice of the returning work carries a higher version than its tombstone in Qdrant, so its point is indexed again. Which subject tells the users service that a merge was undone is still open. (ECHO-243)
+
 Consumers that only index the current state, such as the vector service, handle `created` and `updated` the same way. Consumers that care about new entities, such as a "recently added" list, read `created` alone. Because every consumer reads the current state back, an `updated` that arrives before its `created` is still handled correctly, and the late `created` is skipped by its version. (ECHO-114)
 
 ## Event Flow
@@ -183,7 +187,7 @@ Each save stores the merged entity in its tables (see [[Database Schema]]) and w
 - ~~`SaveEpisode` for an episode (ECHO-103)~~,
 - ~~`SaveCharacter` for a character (ECHO-104).~~
 
-- **Version check.** The save writes only if the entity's version still equals `expected_version` from its load. Otherwise it returns `ABORTED`. Every save checks it, as listed under [[event_schema_specification#PostgresService (planned)|Event Schema Specification]].
+- **Version check.** The save writes only if the entity's version still equals `expected_version` from its load. Otherwise it returns `ABORTED`. Every save checks it, as listed under [[event_schema_specification#PostgresService|Event Schema Specification]].
   - The merge activity then loads, merges and saves again. (~~ECHO-111~~)
 - ~~**Change check.** The entity's `merged_record_hash` tells whether anything changed. When nothing did, the save writes nothing and sends nothing. (ECHO-98)~~
   - The refresh's last call, `RecordRefresh`, records that it finished either way. (ECHO-108)
@@ -422,8 +426,21 @@ The episode and character consumers work the same way with `GetEpisode` and `Get
 - **Tombstones.** A delete does not remove the point. It removes the point's vectors, so search can no longer find it, and keeps a payload with `deleted` and the version. A slow update that read the entity before it was deleted then finds the tombstone's newer version and is refused, where it would otherwise insert the point again. Tombstones older than 8 days, longer than the stream keeps any notice, are purged by the comparison job. That Qdrant keeps a point with no vectors is confirmed when the consumers are built. (ECHO-114)
 - **Reads skip tombstones.** Vector search cannot return a point without vectors, but `scroll` and `retrieve` in `libs/qdrant_db` read payloads and would. Every read therefore adds `must_not: deleted = true`, and `deleted` gets a payload index. (ECHO-114)
 - **The three write paths are tested separately.** A conditional write on a missing point inserts it, which is what `created` needs. On an existing point with an older version, it updates. On a tombstone with a newer version, it is refused. (ECHO-114)
-- **Embedding only what changed.** Most saves change only statistics, such as member counts, which the embedded text does not contain. Each point stores two hashes, each prefixed with the version of the model and of the text or image extraction that produced it: `text_embed_hash` over the embedded text, and `image_embed_hash` over the image URLs. The consumer runs BGE-M3 only when the text hash differs, downloads images and runs OpenCLIP only when the image hash differs, and otherwise updates the payload alone. A model or extraction upgrade changes the prefix, so every point is re-embedded on its next write without a separate migration. (ECHO-114)
+- **Embedding only what changed.** Most saves change only statistics, such as member counts, which the embedded text does not contain. Each point stores two hashes, each prefixed with the version of the model and of the text or image extraction that produced it: `text_embed_hash` over the embedded text, and `image_embed_hash` over the images. The consumer runs BGE-M3 only when the text hash differs, reads the images and runs OpenCLIP only when the image hash differs, and otherwise updates the payload alone. A model or extraction upgrade changes the prefix, so every point is re-embedded on its next write without a separate migration. (ECHO-114)
+- **Images come from Echora's own storage.** The vector service reads the mirrored copies in `echora-media` with a read-only key and never downloads from a provider. `image_embed_hash` is computed over the SHA-256 keys of those copies, so an image is embedded again only when the picture itself changes, not when a provider changes its URL. (ECHO-257)
 - **The comparison job.** A scheduled job in the vector service pages through `ListEntityVersions` and Qdrant side by side. It indexes every entity whose point is missing or holds a different version, older or newer, and tombstones every point whose entity is gone. It is how a missed delete, a dead-lettered notice or a database restore is repaired, and the same job rebuilds Qdrant from scratch. (ECHO-121)
+  - Equal versions are not enough to skip a point. A tombstone of a visible entity is indexed again, and a live point of an entity that is no longer visible becomes a tombstone. (ECHO-121)
+  - It also repairs a wrong adult flag, as described below. (ECHO-257)
+
+#### Adult flags of episodes and characters
+
+An episode is adult when its work is. A character is adult only when every visible work it appears in is adult, so a character from both kinds of work stays visible on safe pages. Both flags are worked out from the works, so a change to a work can change them while the versions of its episodes and characters stay the same.
+
+- **One event per change.** The PostgreSQL Service sets `derived_flags_changed` on the anime event, in the transaction that makes the change. It is set when the work's adult flag changes, and always when a work is merged, deleted or restored. Episodes and characters get no events of their own for this. (ECHO-246)
+- **What the vector service does with it.** Both steps run without the version check, since the versions did not change. They use the current state, so a repeated delivery gives the same result. (ECHO-257)
+  1. It updates all episode points of the work with one filtered `set_payload` call.
+  2. It asks the PostgreSQL Service for the current flag of each linked character and updates those points.
+- **Repair.** Each point stores a `derived_payload_hash`, whose recipe only the vector service knows. `ListEntityVersions` returns `is_nsfw` beside the version, so the comparison job finds and corrects a wrong flag even when the versions match. (ECHO-246, ECHO-257)
 
 ## Subjects
 
@@ -509,6 +526,9 @@ Stream: NOTIFICATION_EVENTS             # (ECHO-90)
   Dupe window:   1h
   Allow msg TTL: true   # publishers set Nats-TTL so a late notification expires
 
+Consumer of the users worker            # planned, notices of undone merges (ECHO-247)
+  Filter:        open until the subject is defined (ECHO-243)
+
 Consumer: notification-consumer         # planned, Notification Service (P-ECHO-18)
   Filter:        notification.>
   Max deliver:   3
@@ -557,7 +577,7 @@ After `max_deliver` attempts, the NATS server publishes an advisory to `$JS.EVEN
 
 - The original message stays in `ANIME_EVENTS` at its sequence number, which the advisory names in `stream_seq`.
 - `ANIME_DLQ` keeps advisories 30 days, longer than the 7 days of `ANIME_EVENTS`, so the advisory outlives the message. Inspect a failure within 7 days, or rely on the next notice for the same entity.
-- A missed notice is never lost data. The entity is current in PostgreSQL, and the next notice or a re-index from PostgreSQL brings Qdrant up to date.
+- A missed notice is never lost data. The entity is current in PostgreSQL, and the next notice or the comparison job brings Qdrant up to date.
 
 ```bash
 # Read the failed message named by an advisory
@@ -633,19 +653,25 @@ docker exec -it echora-dev-nats-box nats sub "anime.>"   # watch notices as they
 
 > **Linear:** P-ECHO-21
 
+**NATS starts as one server** with a persistent volume and `NATS_STREAM_REPLICAS=1`. The cluster has two CPU nodes at launch, and three NATS servers on two nodes would lose their majority whenever the node holding two of them fails. If the server is down, new notices wait in the outbox and search results are only updated later. It becomes a cluster of three, with `NATS_STREAM_REPLICAS=3`, once there are at least three CPU nodes. (ECHO-265, ECHO-272)
+
+**Qdrant is copied to object storage every day**, which brings it back in under 15 minutes. The comparison job then catches up on what changed since the copy. Without a copy, the same job rebuilds everything from PostgreSQL in about 2 to 4 hours. See [[platform_infrastructure|Platform Infrastructure]] §12. (ECHO-307, ECHO-121)
+
 > [!warning] Checklist
 > - [ ] TLS on NATS connections
-> - [ ] One NATS account per service; only the PostgreSQL Service may publish `anime.>`, `episode.>`, `character.>` and `notification.>`
+> - [ ] One NATS account per service; only the PostgreSQL Service may publish `anime.>`, `episode.>`, `character.>` and `notification.>`. The vector service, and later the users worker, may only read `ANIME_EVENTS`
 > - [ ] Mutual TLS between services, with each server's interceptor allowing each caller only its methods (see [[postgres_integration_architecture_decision#Security|PostgreSQL Service]])
-> - [ ] A NATS cluster of 3 nodes, with streams replicated 3 times (`NATS_STREAM_REPLICAS=3`)
+> - [ ] One NATS server with a persistent volume, and `NATS_STREAM_REPLICAS=1`
 > - [x] `ANIME_EVENTS` dupe window set to 10 minutes
 > - [ ] `prometheus-nats-exporter` runs beside every NATS server
-> - [ ] Each cluster node's health check also asks `/healthz?js-meta-only=true`, since `js-enabled-only` passes on a node of a cluster that lost quorum ([NATS docs](https://docs.nats.io/learn/monitoring/prometheus-and-dashboards))
+> - [ ] With three servers, streams are replicated 3 times (`NATS_STREAM_REPLICAS=3`), and each node's health check also asks `/healthz?js-meta-only=true`, since `js-enabled-only` passes on a node of a cluster that lost quorum ([NATS docs](https://docs.nats.io/learn/monitoring/prometheus-and-dashboards))
 > - [ ] `ANIME_DLQ` exists with 30-day retention, and `dlq-alert-consumer` is connected to alerting
 > - [x] Every publish sets `Nats-Msg-Id` and `Nats-Expected-Stream`
 > - [x] `NOTIFICATION_EVENTS` allows message TTL, and every notification sets `Nats-TTL`
 > - [ ] The oldest unpublished outbox row is monitored
 > - [ ] Structured logs carry the entity ID and outbox row ID
+
+The cluster of three, for later:
 
 ```yaml
 # Three-node cluster
@@ -670,10 +696,11 @@ services:
 - [[event_schema_specification|Event Schema Specification]] — Event and gRPC message definitions
 - [[Database Schema|Database Schema]] — Tables, including the outbox
 - [[postgres_integration_architecture_decision|PostgreSQL Architecture]] — The PostgreSQL Service
+- [[vector_service|Vector Service]] — Search and the Qdrant payload
 - [NATS JetStream](https://docs.nats.io/nats-concepts/jetstream)
 - [Transactional outbox](https://microservices.io/patterns/data/transactional-outbox.html)
 - [async-nats](https://docs.rs/async-nats/) and [nats-py](https://github.com/nats-io/nats.py)
 
 ---
 
-**Status**: Planned | **Last Updated**: 2026-11-14
+**Status**: Planned | **Last Updated**: 2026-12-29

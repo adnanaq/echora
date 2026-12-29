@@ -1,6 +1,6 @@
 ---
 title: PostgreSQL Service
-date: 2026-11-14
+date: 2026-12-29
 tags:
   - architecture
   - postgresql
@@ -45,7 +45,7 @@ The catalogue database is owned by one service, the **PostgreSQL Service**, writ
 
 ## API
 
-The service exposes gRPC only. The planned methods are listed in [[event_schema_specification#PostgresService (planned)|Event Schema Specification]].
+The service exposes gRPC only. The methods are listed in [[event_schema_specification#PostgresService|Event Schema Specification]].
 
 | Caller | Methods | Purpose |
 |---|---|---|
@@ -53,9 +53,11 @@ The service exposes gRPC only. The planned methods are listed in [[event_schema_
 | ~~Update Service activities (Temporal)~~ | ~~`LoadAnime`, `SaveAnime`~~ | ~~Load, merge and save a work (ECHO-98)~~ |
 | ~~Update Service activities (Temporal)~~ | ~~`ListDueEntities`~~ | ~~Find the works, episodes and characters the sweep refreshes (ECHO-108) (ECHO-176)~~ |
 | ~~Vector Service~~ | ~~`GetAnime`, `GetEpisode`, `GetCharacter`, `ListEntityVersions`~~ | ~~Read the current state after an event, and compare Qdrant with PostgreSQL (ECHO-108)~~ |
-| Backend | Reads for pages the frontend shows, defined with the backend | Serve the frontend (P-ECHO-16) |
+| Backend | The reads under [[#Public Read API, Typeahead, Redirects & Schema Contracts]] | Serve the pages the frontend shows (ECHO-244, ECHO-246, ECHO-284) |
 | Backend | Knowledge graph reads (`FindNeighbors`, `FindReachable`, `FindPath`, `CompareEntities`) | Franchise pages, related works, a studio's other works (P-ECHO-22) |
-| Agent Service | `SavePagePairJudgments`, `ListPagePairJudgments` | Keep and read Jev's answers about page pairs for review answer suggestions, see [[agent_service#Review Answer Suggestions|Agent Service]] (ECHO-169) |
+| Agent Service | `SavePagePairJudgments`, `ListPagePairJudgments` | Keep and read Jev's answers about page pairs for review answer suggestions, see [[agent_service#Review Answer Suggestions\|Agent Service]] (ECHO-169) |
+| Review Page (planned) | Review, approval and correction methods | Let a reviewer decide open requests (P-ECHO-15) |
+| Users Service (planned) | `ListAnimeByIds`, `GetAnimeRedirect`, `FindEntitiesByPages`, all read only | Show the works on a list, follow merged works, and match an imported list to works (P-ECHO-17) |
 | Agent Service (planned) | The same knowledge graph reads | Answer questions that follow links between works (P-ECHO-22) |
 
 The frontend talks only to the backend (GraphQL), and the backend calls this service over gRPC. (P-ECHO-16)
@@ -70,6 +72,21 @@ Temporal retries failed activities, and NATS delivers events at least once, so e
 - Every other write is safe to repeat.
   - ~~Pages are upserted on their page key. (ECHO-97)~~
   - ~~Entities are written by the ID the merge assigned, and detail rows are replaced per entity. (ECHO-98)~~
+
+### Read time limits
+
+A read a visitor waits for gets its own time limit in the database, so a slow query is stopped before the caller gives up. `begin_timed_read_snapshot(pool, timeout)` opens the usual read snapshot and sets `statement_timeout` for that transaction only. (ECHO-241)
+
+| Reads | Limit |
+|---|---|
+| Detail, redirect, lists by ID, a work's episodes and characters, typeahead, company lookup | 200 ms, to be checked in staging |
+| Browse, filter facets, airing schedule | 450 ms |
+| Knowledge graph | 2 seconds |
+
+- Background callers, such as the comparison job, keep `begin_read_snapshot` with the limits every connection has. (ECHO-241)
+- A read stopped by its limit answers `DEADLINE_EXCEEDED`, and one that got no connection in time answers `UNAVAILABLE`. (ECHO-241)
+
+**Reads from a replica (later).** At launch every read goes to the primary database. Once a read replica exists, browse, list, typeahead and graph reads may use it. Every `Get*` method, `GetAnimeRedirect` among them, and `ListEntityVersions` always read the primary, so a caller never sees a state older than the event it is handling. (ECHO-273)
 
 ### Knowledge graph
 
@@ -98,7 +115,7 @@ Nodes, edges, provenance, franchises and the SQL for each read are in [[Database
 | ~~Logs and traces~~ | ~~`tracing` with named events (`outbox.publish.failed`) and message templates, exported through OpenTelemetry like the other services (ECHO-87)~~ |
 | ~~Allocator of the PostgreSQL Service~~ | ~~`mimalloc` (ECHO-97)~~ |
 | ~~Allocator of the Update Service~~ | ~~`mimalloc` (ECHO-95)~~ |
-| ~~Generated gRPC code~~ | ~~`tonic-prost-build` in each crate's `build.rs` (ECHO-97)~~ |
+| ~~Generated gRPC code~~ | ~~`tonic-prost-build`, once for every crate, in `crates/echora_protos` (ECHO-97)~~ |
 
 ~~Rust code follows the Microsoft Pragmatic Rust Guidelines, through the `ms-rust` skill. (ECHO-87)~~
 
@@ -116,6 +133,8 @@ echora/
 ├── .cargo/config.toml               # target CPU for the production servers (ECHO-87)
 └── crates/                          # every Rust crate, side by side
     ├── common/                      # settings from env, then .env, then defaults; tracing and OpenTelemetry setup (ECHO-87)
+    ├── echora_domain/               # ~~providers, entity types, page keys and field names every crate shares~~
+    ├── echora_protos/               # ~~the only build of the protos, used by every crate that needs their types (ECHO-97)~~
     ├── event_bus/                   # NATS subjects, stream definitions and connecting, shared by every service (ECHO-90)
     ├── postgres_db/                 # all SQL: pages, works, episodes, characters, corrections, approvals (ECHO-93)
     │   ├── migrations/              # sqlx migrations, the only schema source (ECHO-93)
@@ -126,7 +145,8 @@ echora/
     └── update_service/              # ~~main.rs: Temporal worker running temporal_workflows (ECHO-95)~~
 ```
 
-- ~~**Generated gRPC code.** Each crate that needs gRPC types generates them from `protos/` in its own `build.rs`, the way `scripts/generate-proto.py` does for Python. The services exchange bytes, never Rust types, so no shared crate is needed. (ECHO-97)~~
+- ~~**Generated gRPC code.** `crates/echora_protos` generates the Rust types and the gRPC clients and servers from `protos/` in its `build.rs`, and every other crate depends on it. No other crate runs `tonic-prost-build`, so each message is one Rust type everywhere. (ECHO-97)~~
+  - It gains `vector_search.proto` (ECHO-250) and `agent_service.proto` (ECHO-258) with their first Rust caller.
 - ~~**Settings.** `common` reads the same environment variable names as the Python `EnvSettings`, and each app defines its own settings struct from it. (ECHO-87)~~
 - ~~**Ownership.** Only `postgres_service` depends on `postgres_db`, so no other crate reaches the database. (ECHO-87)~~
 - ~~**Workspace.** The root `Cargo.toml` lists every crate and declares every dependency version, the crates' own versions and the lints once, in `[workspace.dependencies]` and `[workspace.lints]`. Each crate takes them with `workspace = true`. The edition is 2024, and the minimum Rust version is 1.94, which `sqlx` needs. (ECHO-87)~~
@@ -286,6 +306,23 @@ Sources: [Rust API Guidelines checklist](https://rust-lang.github.io/api-guideli
 
 **Every change to these crates** passes `cargo fmt`, `cargo clippy` with warnings as errors, and all tests. `.sqlx/` is regenerated when a query changes, and `scripts/check_postgres_schema.py` runs when a schema, lookup value or provider order changes.
 
+### Patterns new crates reuse
+
+`crates/backend` and `crates/users_service` build on what the existing crates already do. (ECHO-233, ECHO-245)
+
+| Pattern | Where it exists | How to reuse it |
+| --- | --- | --- |
+| Thin binary over a library | `postgres_db` + `postgres_service`, `temporal_workflows` + `update_service` | `backend_core` + `backend`, and `users_db` + `users_workflows` + `users_service` |
+| Ports behind a `Clone` struct | `CatalogueDataPort`, `WorkflowStarterPort` and `SeedLoadDataPort` in `UpdateServicePorts`, with `NoopPort` behind `test-util`, and their clients in `update_service/src/grpc_clients.rs` | The same `BoxFuture` traits, struct and fakes for `BackendPorts` and the users ports |
+| Types that check their value | `Address` and `PageKey` in `echora_domain`, `StreamReplicas` in `event_bus` | `EntityUuid`, `CanonicalEmail`, `SessionTokenHash`, `OtpPurpose`, `SafeModePolicy`, `ChangeOrigin` |
+| Opaque errors, mapped once | `common`, `postgres_db` and `temporal_workflows` errors, mapped in `map_db_error` and `map_grpc_status` | Private kind, `Backtrace` and `is_*()` checks, with one mapper per transport |
+| Exhaustive proto mapping | `postgres_service/src/anime_mapping.rs`, with `wildcard_enum_match_arm = "deny"` | The mappers of both services |
+| Outbox with a supervised relay | `postgres_db/src/outbox.rs` and `postgres_service/src/outbox_relay.rs`, on a pool of one connection | A separate pool or worker for the job that folds watch counters |
+| One lock order, version checks | `postgres_db/src/advisory_locks.rs`, `expected_version`, `record_hash` | Any watchlist or merge change that locks several rows |
+| Settings from a lookup, telemetry flushed on drop | `from_env`, `from_sources` and `from_lookup` in `common/src/config.rs`, and `TelemetryGuard` | `BackendSettings` and `UsersSettings` |
+| Waking a task on an event | `Arc<Notify>` in `event_bus/src/connection.rs`, read by `keep_streams_ready` | The task that probes PostgreSQL while the backend's Core breaker is open |
+| One workflow engine for several entities | `run_entity_refresh` in `temporal_workflows`, with input decoded late from `RawValue` | The users workflows |
+
 ## Planned Fixes
 
 None of these loses or corrupts data today. The issue that fixes each one is in brackets, or in the last column. Three come first: ~~the missing regression tests (ECHO-195), since most of the refactors wait for them~~, ~~then database errors that reach callers and are not logged (ECHO-196)~~, ~~then time limits (ECHO-197), since a blocked request can hold a connection indefinitely~~. Fixes to corrections, words and character fields have IDs that start with C and are in [[Database Schema#Known gaps|Database Schema]].
@@ -374,7 +411,7 @@ None of these loses or corrupts data today. The issue that fixes each one is in 
 | `db/anime.rs` | 566 | | | |
 | `db/episode_sync_writes.rs` | 560 | | | |
 
-Many long functions are mostly SQL text or field lists. Split where responsibilities differ, not to meet a number.
+Many long functions are mostly SQL text or field lists. Split where responsibilities differ, not to meet a number. `service.rs` keeps the gRPC trait implementation as a thin dispatcher over handler modules for writes, detail reads, browsing, graph and approvals, since Milestone 1 adds more than ten read RPCs to it.
 
 **M12. Closed value sets are passed as strings.** (ECHO-207) `db/anime.rs:109-117`, `db/episode.rs:89`, `db/anime_relations.rs:29-99`, `db/anime_details.rs:91-100`. Providers are read as text and then parsed (`db/anime.rs:275`, `db/episode.rs:269`, `db/character.rs:216`), although other queries already decode straight into `Provider`.
 
@@ -401,6 +438,9 @@ Many long functions are mostly SQL text or field lists. Split where responsibili
 | L15 | `service.rs` and the mapping modules import each other | `svc/service.rs`, `svc/*_mapping.rs` | ECHO-211 |
 | ~~L16~~ | ~~Health is registered under the health service's own name, and is not set to "not serving" on shutdown. The Docker probe checks only the empty name, so it works today~~ | ~~`svc/main.rs:92-95`, `docker/docker-compose.dev.yml:363`~~ | ~~ECHO-201~~ |
 | L17 | Page bodies are decompressed for the reply and then gzip-compressed again by tonic | `db/anime.rs:346`, `svc/main.rs:103-104` | ECHO-212 |
+| L18 | `CommonSettings` holds PostgreSQL Service and NATS settings, so every service reads them, while `DATABASE_URL` and the providers without review are read straight from the environment. *Fix:* `CommonSettings` keeps the shared fields, `NatsSettings` is opt-in, and `PostgresServiceSettings` holds the rest | `crates/common/src/config.rs`, `svc/main.rs` | ECHO-317 |
+| L19 | No shared gRPC transport exists. Each service would write its own TLS loader, headless-DNS channel, `traceparent` interceptor and caller check. *Fix:* put them once in `crates/common` | `crates/update_service/src/grpc_clients.rs` | ECHO-232, ECHO-256 |
+| L20 | On shutdown the outbox relay and the stream setup task are cut off instead of finishing. An interrupted batch is published again once its claim runs out, so events arrive late but are not lost. *Fix:* stop both with a `CancellationToken` and wait for them with a `TaskTracker` | `svc/main.rs` | No issue yet |
 
 ### Still open
 
@@ -592,7 +632,7 @@ ECHO-214 fixes these, apart from the test-only functions, which are ECHO-206.
 Nothing is authenticated in local development. Before any shared deployment:
 
 - **Mutual TLS between services.** Each service has a certificate, so a server knows which service is calling. This is the standard identity for service-to-service gRPC. (P-ECHO-21)
-- **One service, permissions per method.** `PostgresService` stays one service. An interceptor checks the caller's identity against a table of the methods each caller may use, keyed by the full method name (`/postgres_service.v1.PostgresService/DeleteAnime`), and denies anything not in the table. A CI test compares the table with the proto, so a new method cannot ship without an entry. The backend, for example, gets reads only, and only the Update Service gets the saves, relinks and deletes. The Agent Service gets the page pair judgment methods (ECHO-169) and the agent methods it calls, from `ListEntityFieldStates` to `ListEntitiesForAgentFill` (and `ClearAiFieldValues` when built), and the feel pass script gets the feel methods, see [[agent_service#PostgreSQL Service methods|Agent Service]]. Splitting reads and writes into two services would give coarser rules for the same protection, at the cost of a second proto and client. (P-ECHO-21)
+- **One service, permissions per method.** (ECHO-232) `PostgresService` stays one service. An interceptor checks the caller's identity against a table of the methods each caller may use, keyed by the full method name (`/postgres_service.v1.PostgresService/DeleteAnime`), and denies anything not in the table. A CI test compares the table with the proto, so a new method cannot ship without an entry. The backend, for example, gets reads only, and only the Update Service gets the saves, relinks and deletes. The Agent Service gets the page pair judgment methods (ECHO-169) and the agent methods it calls, from `ListEntityFieldStates` to `ListEntitiesForAgentFill` (and `ClearAiFieldValues` when built), and the feel pass script gets the feel methods, see [[agent_service#PostgreSQL Service methods|Agent Service]]. The review page gets the review, approval and correction methods. The users service gets three reads, `ListAnimeByIds`, `GetAnimeRedirect` and `FindEntitiesByPages`, and no write. Splitting reads and writes into two services would give coarser rules for the same protection, at the cost of a second proto and client. (P-ECHO-21)
 - **NATS accounts.** One account per service, and only the PostgreSQL Service may publish catalogue and notification subjects. Consumers confirm a delete by reading back, so a forged delete changes nothing. (P-ECHO-21)
 - **`RunPipeline` is removed** from the Enrichment Service first. It accepts any file path from its caller. (ECHO-123)
 
@@ -600,7 +640,7 @@ Nothing is authenticated in local development. Before any shared deployment:
 
 PostgreSQL holds the only copy of what cannot be fetched again: entity IDs, review answers, approved corrections and AI-written text.
 
-- **PostgreSQL** gets point-in-time recovery: a base backup plus continuous archiving of its write-ahead log, so it can be restored to any moment. The tool is chosen with the deployment. (P-ECHO-21)
+- **PostgreSQL** gets point-in-time recovery: a base backup plus continuous archiving of its write-ahead log, so it can be restored to any moment. OVHcloud's managed PostgreSQL provides it for the last 14 days, and a nightly encrypted dump in Cloudflare R2 covers days 15 to 30. (ECHO-307)
 - **Qdrant needs no backup.** The vector service's comparison job rebuilds it from PostgreSQL (see [[event_driven_architecture#3. The vector service reacts|Event-Driven Architecture]]). (ECHO-121)
 - **NATS needs no backup.** It holds only notices, and PostgreSQL is current.
 - **Temporal's databases** can be lost.
@@ -608,9 +648,18 @@ PostgreSQL holds the only copy of what cannot be fetched again: entity IDs, revi
   - The Update Service creates its schedules at startup if they are missing. (~~ECHO-117~~, ~~ECHO-118~~)
   - The next sweep picks up refreshes that were in flight. (~~ECHO-117~~)
 
-Restore PostgreSQL first, then start the services, then run the vector comparison job. (P-ECHO-21)
+**Order of a restore.** The backup is restored into a new, empty database while the old one keeps answering reads. Then the services move over in this order. (ECHO-307)
 
-After a restore to an earlier moment, Qdrant may hold versions newer than PostgreSQL. The comparison job repairs every point whose version differs, not only older ones. (ECHO-121)
+1. Stop the services that write, `update_service` and `review_page`, and wait until their pods are gone. Until then one could still write to the old database.
+2. Restore into the new database.
+3. Note the names of the running `postgres_service` pods, then move `postgres_service` to the new database with one `helm upgrade --wait`. Its outbox relay stays on.
+4. Wait until the old `postgres_service` pods are gone. `helm upgrade --wait` returns as soon as the new pods are ready, which is earlier.
+5. Run the vector service's comparison job until it finishes. (ECHO-121)
+6. Start `update_service` and `review_page` again.
+
+The writers wait for the comparison job because of version numbers. After a restore to an earlier moment, Qdrant may hold versions newer than PostgreSQL. A save made too early could reach a version number Qdrant already has, with different content, and the comparison job would see equal versions and skip it. The job repairs every point whose version differs, not only older ones. (ECHO-121)
+
+The full steps, with checks and commands, are in [[platform_infrastructure|Platform Infrastructure]], section 12.2.
 
 ~~Outbox IDs are UUIDv7, so rows written after a restore never reuse an ID that NATS's deduplication would drop. (ECHO-106)~~
 
@@ -622,6 +671,115 @@ After a restore to an earlier moment, Qdrant may hold versions newer than Postgr
 - The users service gets its own database when it is built, so catalogue and user data never share an owner. (P-ECHO-17)
 - Tables are described in [[Database Schema|Database Schema]].
 
+---
+
+## Public Read API, Typeahead, Redirects & Schema Contracts
+
+> Planned under `P-ECHO-10` (*PostgreSQL Service*) and `P-ECHO-22` (*Knowledge graph*). Sections and decisions numbered 1–6 are in [[backend_service|Backend Service]], except the ones in this section.
+
+### Typeahead, Filter Facets & Merged-Anime Redirect Decisions — ECHO-243, ECHO-244, ECHO-284, ECHO-246
+
+##### Sub-Decision 1.1A — Instant Typeahead / Autocomplete Engine (`[Decided]` → Option 1) — ECHO-284, ECHO-297
+
+> **Decision (`[Decided]`):** Adopt **Option 1** — new PostgreSQL unified `anime_search_name` projection table (see [[Database Schema#Works|Database Schema]], maintained transactionally on save, delete, and first merge) with `is_nsfw boolean NOT NULL` stored directly on the table (partial indexes `WHERE NOT is_nsfw` for the 95%+ safe-mode default), indexed with `lower(name) text_pattern_ops` B-tree (for 1–2 char prefixes) + `gin_trgm_ops` GIN **`WITH (fastupdate = off)`** (for 3+ char infix/typos without pending-list flush spikes; plus `company.name` autocomplete) under a verified UTF-8/ICU locale (`SHOW lc_ctype` checked at OVHcloud provisioning; `#[sqlx::test]` covering `"進撃"`, `"フリーレン"`, `"86"`, `"aot"`), paired with a BFF hot-prefix cache in `crates/backend`. *Documented limit (`F-09`, `SDR-06`):* 2-character CJK queries match title starts only (`similarity('進撃の巨人','進撃') = 0.29 < 0.30` on dev PG 19; `pg_bigm` is confirmed unavailable on OVHcloud Managed PostgreSQL, which does not allow installing unsupported extensions). Rejected Options 2–4 (dedicated search engine adds a 5th datastore for ~40k rows; BGE-M3 wastes ML compute on partial keystrokes; deferring degrades day-one UX). Exact DTOs and GraphQL/gRPC contracts will be specified in Phases 4 and 5.
+
+| Option | Algorithmic & Infra Cost | System-Wide Trade-Offs & Ripple Effects |
+|---|---|---|
+| **Option 1 *(Selected)*: PostgreSQL unified projection table (`anime_search_name` maintained transactionally inside `SaveAnime`/`DeleteAnime`, matching `graph_edge`) with `lower(...) text_pattern_ops` B-tree + `gin_trgm_ops` GIN + BFF hot-prefix cache** | **1–15 ms** (single index scan; `<1 ms` on BFF cache hit), **zero ML/GPU compute**, zero extra datastore (40k anime fit in a few MB of Postgres `shared_buffers`). | **Pros:** Maximizes efficiency on *any* machine—never wastes a 568M-param BGE-M3 transformer pass on partial keystrokes (`"f"`, `"fr"`, `"fri"`) or 5–10× keystroke bursts; **single unified table avoids the 5-branch `UNION ALL` planner trap** (where Postgres scans `anime`, `anime_title`, `anime_synonym` separately and sorts in memory before `LIMIT`); `text_pattern_ops` handles 1–2 char prefixes & 2-char Kanji (`"86"`, `"進撃"`) while `gin_trgm_ops` handles 3+ char infix & typos; ACID-consistent with `anime_visible`; deterministic ranking (exact → prefix → trigram, tie-broken by popularity/`score_weighted`). **Cons:** Adds `anime_search_name` projection maintenance inside `postgres_db` (same transactional pattern as `graph_edge`), 2 `PostgresService` RPCs, and simpler typo-cost tuning than a dedicated search engine (no 2-char arbitrary Kanji *infix* matching unless `PGroonga` is added later). |
+| **Option 2 *(Rejected)*: Dedicated Search Engine (Meilisearch / Typesense)** | **<5 ms** queries, but adds a **5th stateful datastore** + sync pipeline. | **Pros:** Best-in-class typo tolerance, highlighting, and ranking tuning out of the box. **Cons:** Heavy operational tax for ~40k rows—requires a new NATS consumer, drift-reconciliation job, backups, and monitoring, with eventual consistency + split-brain failure modes. |
+| **Option 3 *(Rejected)*: Route Typeahead through `VectorService` (BGE-M3)** | Transformer forward pass on every keystroke (**O(model)** vs. **O(log N)**). | **Pros:** Zero new `PostgresService` RPCs/indexes. **Cons:** Algorithmically mismatched on *any* hardware—burns GPU/CPU inference & batching slots on 5–10× partial-prefix bursts, poor partial-word prefix recall (`"Stei"`, `"86"`), and eventual consistency lag with Qdrant. |
+| **Option 4 *(Rejected)*: Defer Typeahead in Milestone 1 (Submit-only Traditional Search)** | Zero Milestone 1 SQL/index work. | **Pros:** Smaller initial `PostgresService` scope. **Cons:** Worse UX on day one and pushes simple navigational lookups (*"go to Frieren"*) onto full BGE-M3 semantic searches anyway. |
+
+##### Sub-Decision 1.1B — Filter Facets (`ListFilterFacets`) — `[Decided]` → Option A — ECHO-244, ECHO-297
+
+> **Decision (`[Decided]`):** Adopt **Option A** — Global `PostgresService.ListFilterFacets` for dynamic open tables (`genre`, `tag`, `theme` + description, `demographic`, `content_warning`, approved `atmosphere`/`mood`, plus `min_year`/`max_year`), scoped to `anime_visible` with global visible-work counts. Fixed canonical enums (`anime_type`, `anime_status`, `anime_rating`, `anime_season`, `source_material_type`) come directly from GraphQL/TypeScript codegen. Rejected Option B (per-click cross-filtered counts) and Option C (hardcoded frontend lists). Exact caching layers, TTLs, and invalidation mechanics will be finalized in Phases 2–3.
+
+> `genre`, `tag`, `theme`, `demographic` and `content_warning` hold one row per word: the key every spelling shares, the word's one label and the rank of the spelling it came from. Works link to the key. So a facet groups by key and shows the label, a filter sends keys, and the same word never appears as two facets (`Aliens`/`alien`) (~~ECHO-191~~) (~~ECHO-225~~).
+
+Fixed enums (`anime_type`, `anime_status`, `anime_rating`, `anime_season`, `source_material_type`) are **already compiled into GraphQL enums** via `anime.py` → `anime.proto` → TypeScript codegen—no facet RPC is needed for them. Open data-driven tables (`genre`, `tag`, `theme` + description, `demographic`, `content_warning`, and later approved `atmosphere`/`mood` feel terms + `min_year`/`max_year`) cannot be static enums. All 7 junction tables already have covering indexes (`anime_genre_genre_key_idx`, `anime_tag_tag_key_idx`, `anime_theme_theme_key_idx`, `anime_demographic_demographic_key_idx`, `anime_content_warning_content_warning_key_idx`, `anime_atmosphere_atmosphere_idx`, `anime_mood_mood_idx`) in migration `0004`.
+
+| Option | Freshness & Load | System-Wide Trade-Offs & Ripple Effects |
+|---|---|---|
+| **Option A *(Selected)*: Global `PostgresService.ListFilterFacets` for dynamic tables only (scoped to values present on `anime_visible`, with global visible-work counts; cached in BFF—details in Phases 2–3)** | **~1 ms** on cache hit; ~1 lightweight DB query per cache window globally (single-flight coalesced). | Always stays in sync when enrichment discovers new tags/themes or the feel pass approves new `mood`/`atmosphere` terms (zero frontend redeploys); hides zero-result dead tags; global counts let the sidebar sort popular tags first and show theme descriptions + exact `min_year`/`max_year` slider bounds. **Explicitly avoids dynamic cross-filtered facet recalculation** (which would force uncacheable multi-table `GROUP BY` queries on every filter click). |
+| **Option B *(Rejected)*: Dynamic cross-filtered facet counts (recomputed per active filter combination)** | High DB load (multi-table `GROUP BY` per filter click; combinatorial cache explosion). | Shows exact remaining counts for every tag given active filters, but adds heavy PostgreSQL CPU pressure for marginal gain on a 40k catalogue. |
+| **Option C *(Rejected)*: Hardcoded facet JSON lists in Frontend** | Zero backend queries. | Immediately drifts from DB tables, breaks silently on typos/renames, and requires frontend redeploys whenever new feel terms or tags appear. |
+
+#### `Decision 1.2` — Merged-Anime Redirect Contract (`GAP-3`) — `[Decided]` → Option A — ECHO-243, ECHO-246, ECHO-297
+
+> **Decision (`[Decided]`):** Adopt **Option A** — keep `PostgresService.GetAnime` returning `NOT_FOUND` on deleted/merged works (preserving Google AIP uniformity and `VectorService`'s deletion-confirmation contract), and add a dedicated `PostgresService.GetAnimeRedirect(anime_id)` RPC encapsulating the bounded multi-hop `A → B → C` CTE against `anime_visible` and returning `(target_anime_id, is_permanent)` where `is_permanent = bool_and(deleted_at + interval '30 days' <= now())` across every walked hop (`H-03`, `H-05`). `crates/backend` caches redirects (`60 s` while temporary, `24 h` once permanent) and returns the GraphQL union `AnimeLookupResult = Anime | AnimeMoved | EntityNotFound`; the web frontend emits HTTP `307` (`Cache-Control: public, max-age=300`) during the 30-day unmerge window and `301`/`308` (`Cache-Control: public, max-age=86400`) after 30 days, or SPA route redirect. Rejected Option B (`ErrorInfo` metadata on every 404) and Option C (`oneof` / transparent server-side following).
+
+*Verified against:* Google API Improvement Proposals (**AIP-122**, **AIP-136**, **AIP-164**) and existing `GetAnime` callers (`VectorService` confirms deletion via `GetAnime` → `NOT_FOUND` per `docs/architecture/event_driven_architecture.md`).
+
+**Layer Separation for Redirects (No HTTP Leakage into gRPC):**
+- **`PostgresService.GetAnime(id)`:** Pure visible-entity lookup (`anime_visible` or `NOT_FOUND`). Knows nothing about redirects or HTTP. (ECHO-246)
+- **`PostgresService.GetAnimeRedirect(id)`:** Walks multi-hop `merged_into_anime_id` chains (`A → B → C`) via a bounded recursive CTE with cycle protection, verifying the final target is in `anime_visible`, and returns `optional string target_anime_id` (no HTTP concepts). (ECHO-243, ECHO-246)
+- **`crates/backend` (`Query.anime(id)`):** Checks BFF cache (`anime:<id>`, then `redirect:<id>`); on cache miss calls `PostgresService.GetAnimeDetail` over gRPC (never PostgreSQL directly), and only on `NOT_FOUND` calls `PostgresService.GetAnimeRedirect` over gRPC. Returns nullable `AnimeLookupResult` (`Anime | AnimeMoved { targetAnimeId, isPermanent } | EntityNotFound`); **`EntityNotFound` → SSR `404`**, **`AnimeMoved { isPermanent: false }` (`< 30 d`) → SSR `307` (`Cache-Control: public, max-age=300`)**, **`AnimeMoved { isPermanent: true }` (`>= 30 d`) → SSR `301`/`308` (`Cache-Control: public, max-age=86400`)**, and **`null` + non-empty `errors[]` → SSR `5xx` (never `404`)**. (ECHO-239, ECHO-297)
+- **Responsive Web Frontend (SSR / Router):** Receives `AnimeMoved { targetAnimeId, isPermanent }` and performs the actual browser redirect (`307` during the 30-day unmerge window, `301`/`308` once permanent during SSR with explicit `Cache-Control`, or client-side router replace in SPA mode). (ECHO-297)
+
+| Option | Round-Trips on Merged ID | Contract & Cross-Service Impact |
+|---|---|---|
+| **Option A *(Selected)*: Keep `GetAnime` returning `NOT_FOUND` + add `GetAnimeRedirect(anime_id)` RPC (cached in BFF)** | **0 gRPC calls** on `redirect:<id>` cache hit; **2 gRPC calls** (`GetAnime` → `GetAnimeRedirect`) on cold uncached 404/merged hit (<5 ms on internal LAN). | **Standard BFF/Gateway resolver convention (`ResolveResource` / `GetAnimeRedirect`).** Preserves `GetAnime`'s `NOT_FOUND` deletion-confirmation contract for `VectorService` without paying for redirect-chain SQL on every 404. Strongly typed proto message; clean isolation of multi-hop `A → B → C` CTE; **also directly reusable by Milestone 5 `UsersService`** to repair merged watchlist IDs without fetching full `VisibleAnime` payloads. *(Negative caching for unknown 404 UUIDs protects against bot scans in Phase 3.)* |
+| **Option B *(Rejected)*: Keep `GetAnime` returning `NOT_FOUND` + carry `merged_into_anime_id` in gRPC Rich Error Model (`google.rpc.ErrorInfo`, via `tonic-types`)** | **1 gRPC call** even on cold miss. | **Also an idiomatic gRPC convention** (Google Rich Error Model: `Code::NotFound` + `ErrorInfo { reason: "ANIME_MERGED", metadata: { "target_anime_id": "..." } }`). Preserves `VectorService`'s `NOT_FOUND` check without altering `GetAnimeResponse`. **Trade-off:** Runs redirect SQL on *every* `GetAnime` 404 (including `VectorService` delete confirmations), relies on `ErrorInfo` decoding instead of a typed RPC, and Milestone 5 `UsersService` still needs a lightweight redirect lookup without loading full `Anime` records. |
+| **Option C *(Rejected)*: `oneof` inside `GetAnimeResponse` or transparent server-side following (`GetAnime(A)` returning `OK` with `Anime B`)** | 1 gRPC call | **Rejected:** Both break `VectorService`'s deletion-confirmation rule (`event_driven_architecture.md`: `VectorService` only deletes Qdrant point `A` when `GetAnime(A)` returns `NOT_FOUND`—returning `OK` leaves stale duplicate point `A` in Qdrant forever!). Transparent following without canonical redirects also creates duplicate SEO URLs (`/anime/A` and `/anime/B`). |
+
+
+### Canonical Popularity, Browse Indexes, Adult-Content SQL Rules & Weekly Stats History
+
+- **Canonical Popularity, NULL-Safe Keyset Indexes & Hidden Gems (`R-14`, `F-09`):** (ECHO-230, ECHO-237, ECHO-244)
+  - **Computed in `MergeAnime` (Python, beside `merge_score`):** Computes `popularity_members` as **`MAX(members)`** across providers reporting `members` (MAL, AniList, Kitsu, AnimeSchedule — honestly documented as MAL-led, with `NULL` when no provider reports `members` and **no `scored_by` fallback** so units are never mixed) plus **`total_scored_by`** (`sum(scored_by)`). Both are added to `anime.proto` and stored as columns on `anime` inside `SaveAnime` on each weekly sweep/refresh. (ECHO-230, ECHO-237)
+  - **NULL-safe `BrowseAnime` keyset partial indexes (`WHERE merged_at IS NOT NULL AND deleted_at IS NULL`, matching `anime_visible` and `anime_refresh_order_idx`):** (ECHO-244)
+    - `POPULARITY_DESC` (default): `(coalesce(popularity_members, -1) DESC, id DESC)` (ECHO-244)
+    - `SCORE_DESC` & `HIDDEN_GEMS`: `(coalesce(score_weighted, -1.0) DESC, id DESC)` (ECHO-244)
+    - `RELEASE_DATE_DESC` ("Newest Releases" adds `aired_from <= now()`): `(coalesce(aired_from, '-infinity'::timestamptz) DESC, id DESC)` (ECHO-244)
+    - `RELEASE_DATE_ASC` ("Upcoming" adds `aired_from > now()`): `(coalesce(aired_from, 'infinity'::timestamptz) ASC, id ASC)` *(same sort direction on both tuple columns so single row-value keyset predicates `(coalesce(col, sentinel), id) > ($1, $2)` match index order cleanly with undated works last)* (ECHO-244)
+    - Every sort uses exact index expressions in `ORDER BY` and single row-value keyset predicates. **Split verification (`SDR-11` — supersedes tiny-table `EXPLAIN` assertions):** (1) `#[sqlx::test]` verifies keyset **correctness** per sort × `{unfiltered, common filter, rare filter, rare combination}` (every matching work returned once, in exact order, across `NULL` boundaries); (2) the realistic-data `ECHO-136` benchmark run (`docs/postgres_service_benchmark_plan.md` on a full ~40k catalogue copy, tracked in `X-13`) records `EXPLAIN (ANALYZE, BUFFERS)` per sort × filter class plus deep-cursor checks per sort and `includeNsfw = false | true` on each unfiltered sort, with latency judged strictly on **OVHcloud staging hardware** against the **§2.1 browse budget (`< 25 ms` P50, `< 150 ms` P99 at backend; `450 ms` is the abort ceiling)** as the trigger for escalating to a filter-first query shape (`SDR-11` Option B). (ECHO-244, ECHO-285, ECHO-271)
+  - **Hidden Gems (no baked-in column):** Implemented as a tunable filtered query over `(score_weighted, popularity_members, total_scored_by)` on `anime` — `score_weighted >= :min_score AND total_scored_by >= :min_votes AND popularity_members <= :max_members` ordered by `(coalesce(score_weighted, -1.0) DESC, id DESC)` — reusing the `SCORE_DESC` keyset cursor cleanly while keeping thresholds tunable without backfills. (ECHO-244)
+- **Schema & merge guarantee:** `Anime.isNsfw` and `AnimeCard.isNsfw` remain **`Boolean!`**, backed by PostgreSQL constraint **`CHECK (merged_at IS NULL OR is_nsfw IS NOT NULL)`** (see [[Database Schema#Works|Database Schema]]). In `libs/enrichment/src/enrichment/pipeline/metadata_rules.py`, **`merge_is_nsfw`** returns `true` if **any** provider sets `is_nsfw = true` (AniList, Kitsu, AniDB) **OR** **any** provider's own `rating` maps to `AnimeRating.RX` (checked across all providers before priority resolution so a higher-ranked provider's non-RX rating never hides a lower-ranked provider's `RX`), defaulting to `false` otherwise; update `merge_is_nsfw`'s docstring to match. (ECHO-230, ECHO-237, ECHO-259)
+- **Episode & Character `isNsfw` parity across PostgreSQL, GraphQL, Qdrant & UK Option (a) (`H-04`, `Q-05`):** (ECHO-249, ECHO-257, ECHO-264)
+  - **Episodes (`Episode.isNsfw`, `EpisodeCard.isNsfw`):** Computed on read by `PostgresService` directly from the parent `anime.is_nsfw` (`Boolean!`). (ECHO-249)
+  - **Characters (`Character.isNsfw`, `CharacterCard.isNsfw`):** Computed on read by `PostgresService` over the exact same `character_animeography` join to `anime_visible` that `Character.appearances` reads: **`COALESCE(bool_and(a.is_nsfw), false)`** — i.e., a character is adult **only when ALL** of their visible linked works are `is_nsfw = true` (`anime_visible` guarantees non-NULL `is_nsfw` via the `CHECK` constraint; `COALESCE(..., false)` handles only zero-linked-works without deciding character visibility). Crossover characters stay visible on safe pages while their adult works stay filtered out of `appearances(includeNsfw = false)`. Under `BACKEND_FORCE_SAFE_MODE = true`, `episode(id)` / `character(id)` checks `isNsfw` directly (returning `null` / `EntityNotFound`), and UK legal Option (a) uses the **exact same** `isNsfw == true` rule. (ECHO-249)
+- **Weekly Score & Popularity History (§3.2, `Q-11`):** (ECHO-226)
+  - Recorded from the seed load onwards in plain PostgreSQL table **`provider_page_statistics_history`** keyed by **`(provider, entity_type, address, fetched_at)`** (following pages cleanly across work merges/moves) storing `score`, `scored_by`, `members`, `favorites`, `rank`, and `popularity`. (ECHO-226)
+  - **Zero-extra-lookup `SaveAnime` write path:** Inside `SaveAnime`, read each provider's `fetched_at` from `provider_page` via `anime_source` (never via `MergeAnime`), compare incoming stats against the **existing `anime_statistics` rows before updating `anime_statistics`** (eliminating lookups into the history table!), and insert changed rows with **`ON CONFLICT (provider, entity_type, address, fetched_at) DO NOTHING`** so re-merges reusing the same `fetched_at` are idempotent. *Relink edge case:* when a page moves to another work, the new work has no prior row for that provider and may insert one harmless duplicate point; charts dedupe consecutive identical `(page, values)`. (ECHO-226)
+  - **Retention & partitioning trigger:** Retain raw weekly snapshots (no premature downsampling; charts deferred past Milestone 1); trigger declarative yearly range partitioning on `fetched_at` once table + index reaches **`~20M` rows** (`~3.6 GB` at the Round 1 measured `178 B/row`: `93 B` data + `85 B` PK index). (ECHO-226)
+  - **Gap contract:** Missing weeks remain explicit gaps and are **never** interpolated (older works refresh only on open, failing pages back off, and AniDB runs on an ~82-day budget). (ECHO-226)
+
+### `postgres_service.proto` & `anime.proto` Read/Redirect/Graph RPC Delta
+
+#### A. `protos/postgres_service/v1/postgres_service.proto` & `protos/shared_proto/v1/anime.proto` Additions
+
+- **Shared `MirroredImageRef` message (`postgres_service.proto`, `F-07`):** Every public card/detail projection (`AnimeCard`, `AnimeDetail`, `EpisodeCard`, `CharacterCard`, `AnimeSuggestion`, etc.) returns pure mirrored metadata **`MirroredImageRef { string sha256 = 1; string ext = 2; int32 width = 3; int32 height = 4; }`** (zero CDN hostnames, pixel presets, or HMAC keys in `PostgresService`; `crates/backend` signs `imgproxy` URLs). (ECHO-246, ECHO-248)
+- **Pre-production `anime.proto` cleanup (`F-01`, `Q-06`):** Change `Episode.title` to **`optional string title = 12`** before production (proto3 wire-compatible) so database `NULL` episode titles survive the wire instead of arriving as `""`. Leave `AnimeImages` in `anime.proto`, `merge.proto`, and `postgres_service.proto` **100% untouched** (`GAP-11`). (ECHO-230)
+
+| Milestone (First Caller) | New RPC | Request → Response Summary | Why Needed / Compatibility Note |
+|---|---|---|---|
+| **M1** (`/anime/:id`) | `GetAnimeDetail` | `string anime_id` → `AnimeDetail` (`REPEATABLE READ` snapshot: work fields, `version`, `next_refresh_at`, inline companies `(company_id, name, roles)` [omitting `animeCount`], inline source materials `(source_material_id, title, type, relation_type)`, resolved relations `(relation_type, target_anime_id)`, unresolved relations `(relation_type, optional title, sources)`, `partial_sources` `(provider, url, repeated shared_with_anime_ids)`) | **Replaces `GetAnime` for `Query.anime(id)` (`R-04`, `SDR-13`)**; inline company/source-material names keep `/anime/:id` at 1 snapshot read (persisted-documents CI check asserts no M1 document selects `Anime.companies.company.animeCount`); returns `NOT_FOUND` on deleted/merged works so redirects keep working; leaves `GetAnime` untouched for internal callers; BFF hydrates relation & sibling cards via `AnimeCardLoader` refreshed by time-based expiry (ECHO-246) |
+| **M1** (`/anime/:id`, `/search`) | `ListAnimeByIds` | `repeated string anime_ids` (max 100) → `repeated AnimeCard items` | Batch hydration for `VectorService`, `AgentService`, `GetAnimeDetail` relations/partial sources, and Graph (omits deleted/invisible IDs) — **the only batch loader required in M1** (ECHO-246) |
+| **M1** (`/`, `/anime`) | `BrowseAnime` | `BrowseAnimeFilter` (includes `bool include_nsfw` & `repeated string company_ids`), `AnimeSort`, `int32 page_size`, `optional string page_token` → `repeated AnimeCardEdge edges`, `optional string next_page_token`, `bool has_next_page`, `repeated string resolved_company_ids` | Keyset-paginated catalogue browse (`PostgresService` owns SQL filter/sort/cursor; resolves any merged `company_ids` via a bounded cycle-safe recursive walk to live targets and returns canonical `resolved_company_ids` so the frontend can rewrite `/anime?companyIds=<oldId>` cleanly, `H-02`) (ECHO-244) |
+| **M1** (`/anime/:id` Episodes tab) | `ListAnimeEpisodes` | `string anime_id`, `int32 page_size`, `optional string page_token` → `repeated EpisodeCardEdge edges`, `optional string next_page_token`, `bool has_next_page` | **New paginated slim RPC** — leaves existing unpaginated `ListEpisodes(anime_id)` untouched for internal `update_service` / `vector_service` callers (tab cards render without `/episode/:id` links until standalone episode pages ship) (ECHO-246) |
+| **M1** (`/anime/:id` Characters tab) | `ListAnimeCharacters` | `string anime_id`, `optional CharacterRole role`, `int32 page_size`, `optional string page_token` → paginated `AnimeCharacterEdge` | `/anime/:id` Characters tab (returns inline character card fields directly; tab cards render without `/character/:id` links until standalone character pages ship) (ECHO-246) |
+| **M1** (`/schedule`) | `ListAiringSchedule` | `Timestamp from_utc`, `Timestamp to_utc`, `bool include_nsfw` → `repeated AiringSlot slots` | `/schedule` UTC window query (ECHO-244) |
+| **M1** (`/anime/:id`) | `GetAnimeRedirect` | `string anime_id` → `optional string target_anime_id`, `bool is_permanent` *(and later `GetCharacterRedirect` in `P-ECHO-23`)* | Bounded multi-hop `A → B → C` CTE against `anime_visible` returning `is_permanent = bool_and(deleted_at + interval '30 days' <= now())` across all walked hops (`H-03`, `H-05`); keeps `GetAnime` pure `NOT_FOUND` (ECHO-243, ECHO-246) |
+| **M1** (`/search`, `M-08`) | `ResolveCompanyIds` | `repeated string company_ids` → `map<string, string> resolved_ids` | Reuses `BrowseAnime`'s bounded cycle-safe recursive walk over `merged_into_company_id`; called by `crates/backend` before `VectorService.Search` when `companyIds` is non-empty and cached in `moka` (`60 s` live / `24 h` permanently merged) (ECHO-244) |
+| **M1** (`/anime`, `/search`) | `ListFilterFacets` | `bool include_nsfw` → genres, tags, themes (+ desc), demographics, content warnings, approved atmosphere/mood, `min_year`/`max_year` with visible counts | Populates `/anime` & `/search` dynamic filter sidebars (cached under `facets:safe` / `facets:all`) (ECHO-244) |
+| **M1** (Header / Sidebar) | `SuggestAnimeTitles` & `SearchCompanies` | `string query`, `bool include_nsfw`, `int32 limit` → slim `AnimeSuggestion` / `CompanySuggestion` | Instant keystroke autocomplete (`anime_search_name` B-tree + `pg_trgm` GIN; studio chips link to `/anime` filtered by `companyIds` until `/company/:id` ships) (ECHO-284) |
+| **M1** (`ECHO-121`, `M-05`) | `ListEntityVersions` *(existing, additive `bool is_nsfw = 3`)* | `EntityVersion { string entity_id = 1; int64 version = 2; bool is_nsfw = 3; }` | Supplies derived `is_nsfw` alongside `version` so `VectorService` remains single owner of `derived_payload_hash` and `ECHO-121` repairs payload drift (ECHO-246, ECHO-257, ECHO-121) |
+| **Post-M1** (`/episode/:id`, `M-02`) | `GetEpisode` *(existing, additive `bool is_nsfw`)* | `string episode_id` → `VisibleEpisode` + `bool is_nsfw` (derived from parent `anime.is_nsfw`, `H-04`) | Canonical `/episode/:id` UUID lookup — immune to `renumber_episodes_batch`; `GetEpisodeByNumber` removed (ECHO-249) |
+| **Post-M1** (`/character/:id`) | `ListCharacterAnime` | `string character_id`, `bool include_nsfw`, `int32 page_size`, `optional string page_token` → paginated `CharacterAppearanceEdge` | `/character/:id` Appearances tab; contract specified now, additive if characters finish early (ECHO-249) |
+| **Post-M1** (`/company/:id`, gated on `ECHO-134`) | `GetCompany` & `ListCompanyAnime` | `company_id` → `Company` (carries `safe_anime_count` + `total_anime_count`); `company_id`, `optional CompanyRole`, `AnimeSort`, `bool include_nsfw`, `page_size`, `page_token` → paginated `AnimeCardEdge` | `/company/:id` Studio detail page; waits for `ECHO-134` company merges/redirects (`Q-08`) (ECHO-249, ECHO-134) |
+| **M2** (Knowledge Graph; also M3 character search) | `ListCharactersByIds` | `repeated string character_ids` (max 100) → `repeated CharacterCard items` | Batch hydration for M2 Graph character nodes & M3 character search (ECHO-252) |
+| **M2** (Knowledge Graph) | `ListCompaniesByIds` | `repeated string company_ids` (max 100) → `repeated CompanySummary items` (carries `safe_anime_count` + `total_anime_count`) | Batch hydration for M2 Graph studio nodes (and post-M1 `CompanySummary.animeCount` if selected) (ECHO-252) |
+| **M2** (Knowledge Graph) | `ListSourceMaterialsByIds` | `repeated string source_material_ids` (max 100) → `repeated SourceMaterialSummary items` | Batch hydration for M2 `source_material` Graph nodes (ECHO-252) |
+| **M2** (Knowledge Graph) | `FindNeighbors`, `FindReachable`, `FindPath`, `CompareEntities` | Graph traversal & structural comparison over `graph_edge` (`bool include_nsfw`) returning edge types, direction, and provenance counts | Knowledge Graph explorer & compare views (`P-ECHO-22`) (ECHO-252) |
+| **M4** (Episode search) | `ListEpisodesByIds` | `repeated string episode_ids` (max 100) → `repeated EpisodeCard items` | Batch hydration for M4 episode search (includes parent `anime_id` + `anime_title`) (ECHO-289) |
+
+
+#### `Decision 5.3` — Downstream gRPC Proto Delta (`ListAnimeEpisodes` vs. Modifying `ListEpisodes`) — `[Decided]` → Option A — ECHO-246
+
+> **Decision (`[Decided]`):** Adopt **Option A** — lock Section 5.3's **10 anime-first Milestone 1** `postgres_service.proto` additions (`GetAnimeDetail` with inline company & source-material names so `ListAnimeByIds` is the sole M1 batch loader, `GetAnimeRedirect`, `ListAnimeByIds`, `BrowseAnime`, dedicated paginated slim **`ListAnimeEpisodes`** leaving existing internal unpaginated `ListEpisodes` untouched, `ListAnimeCharacters`, `ListAiringSchedule`, `ListFilterFacets`, `SuggestAnimeTitles`, and `SearchCompanies`) while keeping all Post-M1 (`GetEpisode` + `is_nsfw`, `ListCharacterAnime`, `GetCompany` + `ListCompanyAnime`) and M2–M4 contracts fully specified and cleanly pullable as additive RPCs whenever their pipelines finish, and add `vector_search.proto` (M1) + `agent_service.proto` (M3) to `crates/echora_protos/build.rs`. Rejected Option B (modifying `ListEpisodes` mixes internal full-entity reads with UI pagination and over-fetches heavy `VisibleEpisode` payloads).
+
+---
+
 ## Related Documentation
 
 - [[Database Schema|Database Schema]] — Tables and queries
@@ -632,4 +790,4 @@ After a restore to an earlier moment, Qdrant may hold versions newer than Postgr
 
 ---
 
-**Status**: Planned | **Last Updated**: 2026-11-14
+**Status**: Planned | **Last Updated**: 2026-12-29
