@@ -3,6 +3,9 @@
 use std::backtrace::{Backtrace, BacktraceStatus};
 use std::fmt;
 
+use echora_domain::{ApprovalKindError, KeyError};
+use sqlx::error::BoxDynError;
+
 /// Represents failures from PostgreSQL connections, queries, and migrations.
 #[derive(Debug)]
 pub struct Error {
@@ -14,7 +17,10 @@ pub struct Error {
 enum ErrorKind {
     NotFound(Option<String>),
     InvalidArgument(String),
-    InvalidKey(Box<echora_domain::KeyError>),
+    CorruptData {
+        message: String,
+        source: Option<BoxDynError>,
+    },
     PreconditionFailed(String),
     VersionConflict(String),
     UniqueViolation(String),
@@ -94,6 +100,65 @@ impl Error {
     #[must_use]
     pub fn invalid_argument(message: impl Into<String>) -> Self {
         Self::from_kind(ErrorKind::InvalidArgument(message.into()))
+    }
+
+    /// Creates an error for a stored value that cannot be read, named by `message`.
+    ///
+    /// The request was correct and reading the row again fails the same way, so this is neither
+    /// the caller's mistake nor worth a retry. `message` names the entity and the field.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use postgres_db::Error;
+    ///
+    /// let err = Error::corrupt_data("status \"AIRING\" of anime 21 has no proto value");
+    /// assert!(err.is_corrupt_data());
+    /// assert!(!err.is_invalid_argument());
+    /// assert!(err.to_string().starts_with(
+    ///     "corrupt stored data: status \"AIRING\" of anime 21 has no proto value"
+    /// ));
+    /// ```
+    #[must_use]
+    pub fn corrupt_data(message: impl Into<String>) -> Self {
+        Self::from_kind(ErrorKind::CorruptData {
+            message: message.into(),
+            source: None,
+        })
+    }
+
+    /// Creates a corrupt-data error with `message`, keeping why the value was refused.
+    #[must_use]
+    pub(crate) fn corrupt_data_with_source(
+        message: impl Into<String>,
+        source: impl Into<BoxDynError>,
+    ) -> Self {
+        Self::from_kind(ErrorKind::CorruptData {
+            message: message.into(),
+            source: Some(source.into()),
+        })
+    }
+
+    /// Converts the error of a query that decodes `stored_value` into a domain type.
+    ///
+    /// Only a value the domain type itself refused is corrupt data. `sqlx` names its column by
+    /// number, so `stored_value` names the field and the entity instead. Every other failure,
+    /// such as an unexpected `NULL`, is a fault in the query and converts as it does through
+    /// `From`.
+    #[must_use]
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "`From` lists every variant, and each other failure converts through it"
+    )]
+    pub(crate) fn from_typed_query(err: sqlx::Error, stored_value: impl fmt::Display) -> Self {
+        match err {
+            sqlx::Error::ColumnDecode { source, .. } | sqlx::Error::Decode(source)
+                if source.is::<KeyError>() || source.is::<ApprovalKindError>() =>
+            {
+                Self::corrupt_data_with_source(stored_value.to_string(), source)
+            }
+            other => Self::from(other),
+        }
     }
 
     /// Creates an optimistic concurrency or version conflict error with `message`.
@@ -210,10 +275,27 @@ impl Error {
     /// ```
     #[must_use]
     pub fn is_invalid_argument(&self) -> bool {
-        matches!(
-            self.kind,
-            ErrorKind::InvalidArgument(_) | ErrorKind::InvalidKey(_)
-        )
+        matches!(self.kind, ErrorKind::InvalidArgument(_))
+    }
+
+    /// Returns `true` when a stored value cannot be read.
+    ///
+    /// The caller's request was correct, and the read keeps failing until the row is repaired.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use postgres_db::Error;
+    ///
+    /// let unreadable_row = Error::corrupt_data("status \"AIRING\" of anime 21");
+    /// assert!(unreadable_row.is_corrupt_data());
+    ///
+    /// let bad_input = Error::invalid_argument("unknown provider");
+    /// assert!(!bad_input.is_corrupt_data());
+    /// ```
+    #[must_use]
+    pub fn is_corrupt_data(&self) -> bool {
+        matches!(self.kind, ErrorKind::CorruptData { .. })
     }
 
     /// Returns `true` when an optimistic concurrency or serialization conflict occurred.
@@ -331,7 +413,14 @@ impl fmt::Display for ErrorKind {
             Self::NotFound(None) => write!(formatter, "record not found"),
             Self::NotFound(Some(message)) => write!(formatter, "record not found: {message}"),
             Self::InvalidArgument(message) => write!(formatter, "invalid argument: {message}"),
-            Self::InvalidKey(err) => write!(formatter, "invalid argument: {err}"),
+            Self::CorruptData {
+                message,
+                source: None,
+            } => write!(formatter, "corrupt stored data: {message}"),
+            Self::CorruptData {
+                message,
+                source: Some(source),
+            } => write!(formatter, "corrupt stored data: {message}: {source}"),
             Self::PreconditionFailed(message) => {
                 write!(formatter, "precondition failed: {message}")
             }
@@ -363,9 +452,13 @@ impl std::error::Error for Error {
         match &self.kind {
             ErrorKind::Migration(err) => Some(err),
             ErrorKind::Database(err) => Some(err),
-            ErrorKind::InvalidKey(err) => Some(err.as_ref()),
+            ErrorKind::CorruptData {
+                source: Some(source),
+                ..
+            } => Some(source.as_ref()),
             ErrorKind::NotFound(_)
             | ErrorKind::InvalidArgument(_)
+            | ErrorKind::CorruptData { source: None, .. }
             | ErrorKind::PreconditionFailed(_)
             | ErrorKind::VersionConflict(_)
             | ErrorKind::UniqueViolation(_)
@@ -416,8 +509,8 @@ impl From<sqlx::Error> for Error {
             | sqlx::Error::ColumnIndexOutOfBounds { .. }
             | sqlx::Error::ColumnNotFound(_)
             | sqlx::Error::ColumnDecode { .. }
-            | sqlx::Error::Encode(_)
             | sqlx::Error::Decode(_)
+            | sqlx::Error::Encode(_)
             | sqlx::Error::AnyDriverError(_)
             | sqlx::Error::PoolTimedOut
             | sqlx::Error::PoolClosed
@@ -433,13 +526,6 @@ impl From<sqlx::Error> for Error {
 impl From<sqlx::migrate::MigrateError> for Error {
     fn from(err: sqlx::migrate::MigrateError) -> Self {
         Self::from_kind(ErrorKind::Migration(err))
-    }
-}
-
-/// Treats a refused provider, entity type or page address as an invalid argument.
-impl From<echora_domain::KeyError> for Error {
-    fn from(err: echora_domain::KeyError) -> Self {
-        Self::from_kind(ErrorKind::InvalidKey(Box::new(err)))
     }
 }
 
@@ -485,23 +571,122 @@ mod tests {
         assert!(database.source().is_some());
         assert!(database.to_string().contains("database error"));
 
-        let invalid_key = Error::from(
+        let unknown_status = Error::corrupt_data("status \"AIRING\" of anime 21");
+        assert!(unknown_status.is_corrupt_data());
+        assert!(!unknown_status.is_invalid_argument());
+        assert!(!unknown_status.is_database());
+        assert!(unknown_status.source().is_none());
+        assert_eq!(
+            unknown_status.to_string(),
+            "corrupt stored data: status \"AIRING\" of anime 21"
+        );
+
+        let unknown_provider = Error::corrupt_data_with_source(
+            "list entry of episode 1",
             "myanimelist"
                 .parse::<echora_domain::Provider>()
                 .unwrap_err(),
         );
-        assert!(invalid_key.is_invalid_argument());
-        assert!(invalid_key.source().is_some());
+        assert!(unknown_provider.is_corrupt_data());
         assert!(
-            invalid_key
-                .to_string()
-                .starts_with("invalid argument: unknown provider \"myanimelist\"")
+            unknown_provider
+                .source()
+                .is_some_and(<dyn std::error::Error>::is::<KeyError>)
         );
+        assert!(unknown_provider.to_string().starts_with(
+            "corrupt stored data: list entry of episode 1: unknown provider \"myanimelist\""
+        ));
 
         let migration = Error::from(sqlx::migrate::MigrateError::VersionMissing(42));
         assert!(migration.is_migration());
         assert!(migration.source().is_some());
         assert!(migration.to_string().contains("migration failed"));
+    }
+
+    fn build_column_decode_error(source: impl Into<BoxDynError>) -> sqlx::Error {
+        sqlx::Error::ColumnDecode {
+            index: "0".to_owned(),
+            source: source.into(),
+        }
+    }
+
+    #[test]
+    fn from_undecodable_value_returns_corrupt_data() {
+        let build_provider_error = || {
+            "crunchyroll"
+                .parse::<echora_domain::Provider>()
+                .expect_err("unknown provider")
+        };
+        for provider_error in [
+            sqlx::Error::Decode(build_provider_error().into()),
+            build_column_decode_error(build_provider_error()),
+        ] {
+            let named_value = Error::from_typed_query(provider_error, "provider of anime 21");
+            assert!(named_value.is_corrupt_data());
+            assert_eq!(
+                named_value.format_without_backtrace(),
+                format!(
+                    "corrupt stored data: provider of anime 21: {}",
+                    build_provider_error()
+                )
+            );
+            assert!(
+                named_value
+                    .source()
+                    .is_some_and(<dyn std::error::Error>::is::<KeyError>)
+            );
+        }
+
+        let build_kind_error = || {
+            "page_split"
+                .parse::<echora_domain::ApprovalKind>()
+                .expect_err("unknown kind")
+        };
+        for kind_error in [
+            sqlx::Error::Decode(build_kind_error().into()),
+            build_column_decode_error(build_kind_error()),
+        ] {
+            let named_value = Error::from_typed_query(kind_error, "kind of approval request 5");
+            assert!(named_value.is_corrupt_data());
+            assert_eq!(
+                named_value.format_without_backtrace(),
+                format!(
+                    "corrupt stored data: kind of approval request 5: {}",
+                    build_kind_error()
+                )
+            );
+            assert!(
+                named_value
+                    .source()
+                    .is_some_and(<dyn std::error::Error>::is::<ApprovalKindError>)
+            );
+        }
+    }
+
+    #[test]
+    fn from_undecodable_column_returns_database_error() {
+        for build_decode_error in [
+            || sqlx::Error::Decode("unexpected null".into()),
+            || build_column_decode_error(sqlx::error::UnexpectedNullError),
+        ] {
+            for decode_error in [
+                Error::from(build_decode_error()),
+                Error::from_typed_query(build_decode_error(), "provider of anime 21"),
+            ] {
+                assert!(decode_error.is_database(), "{decode_error}");
+                assert!(!decode_error.is_corrupt_data());
+                assert!(decode_error.source().is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn from_typed_query_other_failure_keeps_class() {
+        let closed_pool = Error::from_typed_query(sqlx::Error::PoolClosed, "provider of anime 21");
+        assert!(closed_pool.is_database());
+
+        let missing_row = Error::from_typed_query(sqlx::Error::RowNotFound, "provider of anime 21");
+        assert!(missing_row.is_not_found());
     }
 
     async fn raise_database_error(pool: &sqlx::PgPool, sqlstate: &str) -> Error {

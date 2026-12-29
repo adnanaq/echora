@@ -325,13 +325,13 @@ None of these loses or corrupts data today. The issue that fixes each one is in 
 - *Effect today is small:* `update_service` retries `INTERNAL` and `UNAVAILABLE` alike, and `crates/postgres_service/README.md:56` documents "anything else" as `INTERNAL` and retried. The cost is in alerting and for any future caller.
 - *Fix:* add an `is_unavailable()` class that maps to `UNAVAILABLE`, and update the README table and the tests that pin the old mapping.
 
-**M4. Corrupt stored data is reported in three different ways.** (ECHO-199)
+~~**M4. Corrupt stored data is reported in three different ways.** (ECHO-199)~~
 
-- As `INVALID_ARGUMENT`, which blames the caller: `db/anime.rs:275-277`, `304-306`, `806-812`, `819-826`; `db/episode.rs:269-271`, `404`; `db/character.rs:216-218`; `db/episode_sync.rs:577-596`; `db/scheduling.rs:952`.
-- As a decode error, which becomes `INTERNAL`: `db/approval.rs:172-176`, `db/anime_reads.rs:497-524`.
-- As a skipped row with a warning: `db/scheduling.rs:233-248`.
-- *Fix:* add one `corrupt_data` kind.
-- *Trade-off:* `INVALID_ARGUMENT` is non-retryable for `update_service`, while `INTERNAL` and `DATA_LOSS` are retried up to 5 times. Make `DATA_LOSS` non-retryable in the client in the same change. [[#Tests that must be changed on purpose]] lists the tests that pin today's behaviour.
+- ~~As `INVALID_ARGUMENT`, which blames the caller: `db/anime.rs:275-277`, `304-306`, `806-812`, `819-826`; `db/episode.rs:269-271`, `404`; `db/character.rs:216-218`; `db/episode_sync.rs:577-596`; `db/scheduling.rs:952`.~~
+- ~~As a decode error, which becomes `INTERNAL`: `db/approval.rs:172-176`, `db/anime_reads.rs:497-524`.~~
+- ~~As a skipped row with a warning: `db/scheduling.rs:233-248`.~~
+- ~~*Fix:* add one `corrupt_data` kind.~~
+- ~~*Trade-off:* `INVALID_ARGUMENT` is non-retryable for `update_service`, while `INTERNAL` and `DATA_LOSS` are retried up to 5 times. Make `DATA_LOSS` non-retryable in the client in the same change. [[#Tests that must be changed on purpose]] lists the tests that pin today's behaviour.~~
 
 ~~**M5. Nothing has a time limit.** (ECHO-197)~~
 
@@ -404,7 +404,7 @@ Many long functions are mostly SQL text or field lists. Split where responsibili
 
 ### Still open
 
-- **Unreadable stored data.** Whether it returns `DATA_LOSS`, and whether a refresh keeps skipping such rows. (ECHO-199)
+- ~~**Unreadable stored data.** It returns `DATA_LOSS`, which is not retried. `LoadRefreshState` and `ListDuePages` skip a malformed page key with a warning, so the other pages are still fetched. (ECHO-199)~~
 - **Contract checks and request limits.** Which of them are wanted before launch. (ECHO-210)
 - **Dropped companies.** A company with no role or no link is dropped silently today. Whether that is logged, or intended. (ECHO-208)
 
@@ -533,9 +533,9 @@ These pin behaviour that a planned fix changes. A failure here is expected; a fa
 | ~~H2~~ | ~~None. `every_rpc_database_failure_returns_internal` checks only codes. `display_captured_backtrace_follows_summary` must **not** change. `map_db_error_unique_violation_returns_failed_precondition` needs the constraint name in the message, and `map_db_error_maps_precondition_failed_to_failed_precondition` needs the refusal text, so only the `INTERNAL` message can become fixed text~~ |
 | M2 | The two `store_page_*` approval tests, which compare proposal bytes, and `decide_approval_invalid_request_returns_error` |
 | M3 | `error_kind_predicates_match_variants` and `map_db_error_maps_error_kinds_to_expected_grpc_codes` (both pin `PoolTimedOut`), `every_rpc_database_failure_returns_internal`, and `relay_batch_closed_pool_names_claim_step` if the error text changes. `from_database_error_classifies_sqlstate` needs new cases, not changed ones |
-| M4, reported as `INVALID_ARGUMENT` | `load_anime_stored_invalid_episode_address_returns_invalid_argument`, `load_anime_stored_episode_page_url_not_url_returns_invalid_argument`, `helpers_reject_unknown_values_and_corrupt_gzip` |
-| M4, reported as a database or decode error | `decide_approval_invalid_request_returns_error`, `build_episode_range_input_non_canonical_range_returns_decode_error_naming_song`, `approval_kind_decode_rejects_unknown_stored_value` |
-| M4, skipped | `load_refresh_state_and_record_refresh_cover_all_entities_and_outcomes`, only if the malformed page key is no longer skipped |
+| ~~M4, reported as `INVALID_ARGUMENT`~~ | ~~`load_anime_stored_invalid_episode_address_returns_invalid_argument`, `load_anime_stored_episode_page_url_not_url_returns_invalid_argument`, `helpers_reject_unknown_values_and_corrupt_gzip`~~ |
+| ~~M4, reported as a database or decode error~~ | ~~`decide_approval_invalid_request_returns_error`, `build_episode_range_input_non_canonical_range_returns_decode_error_naming_song`, `approval_kind_decode_rejects_unknown_stored_value`~~ |
+| ~~M4, skipped~~ | ~~`load_refresh_state_and_record_refresh_cover_all_entities_and_outcomes`, only if the malformed page key is no longer skipped~~ |
 | M7 | Inline tests move with their rule. Many check exact message text, such as `relink_pages_rename_refused_requests_return_meaningful_errors` |
 | ~~M8~~ | ~~The empty-character hash, and the character tests that check the `1:` prefix~~ |
 | M10 | Tests that exercise only a test helper: `link_anime_source_page_*`, `concurrent_link_anime_source_page_on_mutually_related_works_never_deadlocks`, `delete_episode_soft_deletes_cleans_links_and_writes_outbox` |

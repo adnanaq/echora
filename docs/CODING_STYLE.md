@@ -1,15 +1,15 @@
 # Coding Style, Naming, and Docstring Standards
 
-The **Size & General Principles** and **Naming Conventions** sections apply to **both Python (`apps/`, `libs/`, `scripts/`) and Rust (`crates/`)**. The **Python Docstring and Documentation Rules**, **Python Class Member Ordering**, and **Python Test Conventions** sections apply to Python, where line limits and docstring rules are automatically enforced by `tests/test_docstrings.py`.
+The **Size & General Principles** and **Naming Conventions** sections apply to **both Python (`apps/`, `libs/`, `scripts/`) and Rust (`crates/`)**, except the line limits, which are Python only. The **Python Docstring and Documentation Rules**, **Python Class Member Ordering**, and **Python Test Conventions** sections apply to Python, where line limits and docstring rules are automatically enforced by `tests/test_docstrings.py`.
 
-## Size & General Principles (Python & Rust)
+## Size & General Principles
 
 - **Code quality:** Focus on making code expressive, cohesive, and efficient using appropriate data structures.
 - **Plain domain language:** Use plain language and established project glossary terms; avoid terse shorthands, complex jargon, metaphorical language, or made-up terminology.
 - **Zero legacy code:** Never introduce legacy aliases, dual keyword arguments, or backward-compatibility shims (`from_form_field = parse_form_field`, `page_list_rows = paginate_rows`). Refactor definitions, call sites, and test cases directly so the codebase stays up to date.
-- **500-line file cap / 50-line function cap:** Only executable lines of code count—blank lines, comments, and docstrings/doc comments are excluded.
-  - **Model files** (Python: `model_<concept>.py`, `<provider>_models.py`, `models.py`, and files in a `models/` package; Rust: dedicated domain model files under `models/`) are exempt from the 500-line file cap since a model's fields belong together, but their functions keep the 50-line cap.
-  - **Test files** (Python: `tests/` and `test_*.py`; Rust: `crates/*/tests/*.rs` and `#[cfg(test)]` modules) are exempt from both the 500-line file cap and the 50-line function cap.
+- **500-line file cap / 50-line function cap (Python only):** Rust has no line limits. Only executable lines of code count—blank lines, comments, and docstrings/doc comments are excluded.
+  - **Model files** (`model_<concept>.py`, `<provider>_models.py`, `models.py`, and files in a `models/` package) are exempt from the 500-line file cap since a model's fields belong together, but their functions keep the 50-line cap.
+  - **Test files** (`tests/` and `test_*.py`) are exempt from both the 500-line file cap and the 50-line function cap.
 
 ## Naming Conventions (Python & Rust)
 

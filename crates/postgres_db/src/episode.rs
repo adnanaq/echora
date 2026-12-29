@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
-use echora_domain::{EntityType, PageKey, Provider};
+use echora_domain::{EntityType, KeyError, Provider};
 use echora_protos::events_proto::v1::EpisodeAiredNotification;
 use event_bus::{CatalogueChange, EPISODE_AIRED_SUBJECT, catalogue_subject};
 use prost::Message as _;
@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::anime::{FieldCorrectionRecord, LoadedSourcePage, decompress_body, to_proto_timestamp};
 use crate::anime_details::sort_unique_strings;
 use crate::outbox::{insert_catalogue_outbox_event, insert_outbox_row};
-use crate::provider_page::{record_page_sources, record_referenced_page_sources};
+use crate::provider_page::{parse_page_key, record_page_sources, record_referenced_page_sources};
 use crate::{Error, PageResponse, PageSource};
 use crate::{begin_read_snapshot, read_transaction_time};
 
@@ -194,8 +194,9 @@ pub struct MarkEpisodeAiredOutcome {
 /// ```
 /// # Errors
 ///
-/// Returns [`Error::is_not_found`] when `episode_id` does not exist or is
-/// deleted, or a database error when any query or decompression fails.
+/// Returns [`Error::is_not_found`] when `episode_id` does not exist or is deleted,
+/// [`Error::is_corrupt_data`] when a stored page key, provider or body cannot be read, or a
+/// database error when a query fails.
 pub async fn load_episode(pool: &PgPool, episode_id: Uuid) -> Result<LoadEpisodeOutcome, Error> {
     let mut tx = begin_read_snapshot(pool).await?;
 
@@ -232,8 +233,8 @@ pub async fn load_episode(pool: &PgPool, episode_id: Uuid) -> Result<LoadEpisode
 ///
 /// # Errors
 ///
-/// Returns a database error when a query fails or a body cannot be decompressed, or an
-/// invalid-argument error when a stored page key no longer passes validation.
+/// Returns a database error when a query fails, or a corrupt-data error when a stored page
+/// key or body cannot be read.
 async fn load_episode_pages(
     tx: &mut Transaction<'_, Postgres>,
     episode_id: Uuid,
@@ -267,9 +268,10 @@ async fn load_episode_pages(
         let Some(fetched_at) = row.fetched_at else {
             continue;
         };
-        let provider: Provider = row.provider.parse()?;
-        let entity_type: EntityType = row.entity_type.parse()?;
-        let page_key = PageKey::new(provider, entity_type, &row.address)?;
+        let page_key =
+            parse_page_key(&row.provider, &row.entity_type, &row.address).map_err(|err| {
+                Error::corrupt_data_with_source(format!("source page of episode {episode_id}"), err)
+            })?;
         let responses = responses_by_page
             .remove(&(row.provider, row.address))
             .unwrap_or_default();
@@ -289,7 +291,8 @@ async fn load_episode_pages(
 ///
 /// # Errors
 ///
-/// Returns a database error when the query fails or a stored body cannot be decompressed.
+/// Returns a database error when the query fails, or a corrupt-data error when a stored body
+/// cannot be decompressed.
 async fn load_episode_responses_by_page(
     tx: &mut Transaction<'_, Postgres>,
     episode_id: Uuid,
@@ -317,7 +320,11 @@ async fn load_episode_responses_by_page(
 
     let mut responses_by_page: HashMap<(String, String), Vec<PageResponse>> = HashMap::new();
     for row in response_rows {
-        let body = decompress_body(&row.body)?;
+        let body = decompress_body(
+            &row.body,
+            &row.request_name,
+            format_args!("{}:episode:{}", row.provider, row.address),
+        )?;
         responses_by_page
             .entry((row.provider, row.address))
             .or_default()
@@ -375,8 +382,8 @@ async fn load_episode_corrections(
 ///
 /// # Errors
 ///
-/// Returns a database error when the query fails, or an invalid-argument error for a
-/// stored provider that is not a known provider.
+/// Returns a database error when the query fails, or a corrupt-data error for a stored
+/// provider that is not a known provider.
 async fn load_episode_list_entries(
     tx: &mut Transaction<'_, Postgres>,
     episode_id: Uuid,
@@ -402,7 +409,12 @@ async fn load_episode_list_entries(
     rows.into_iter()
         .map(|row| {
             Ok(EpisodeListEntry {
-                provider: row.provider.parse()?,
+                provider: row.provider.parse().map_err(|err: KeyError| {
+                    Error::corrupt_data_with_source(
+                        format!("provider of a list entry of episode {episode_id}"),
+                        err,
+                    )
+                })?,
                 title: row.title,
                 aired_at: row.aired_at,
                 duration_seconds: row.duration_seconds,
@@ -1156,6 +1168,7 @@ pub(crate) async fn soft_delete_episodes(
 #[cfg(test)]
 mod tests {
     use chrono::TimeDelta;
+    use echora_domain::PageKey;
     use sqlx::PgPool;
     use url::Url;
     use uuid::Uuid;

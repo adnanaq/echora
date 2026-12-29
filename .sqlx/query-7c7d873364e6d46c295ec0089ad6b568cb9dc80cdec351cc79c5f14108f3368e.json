@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT link.anime_id,\n               link.provider AS \"provider!: Provider\",\n               link.address,\n               (page.is_dead OR page.missing_since IS NOT NULL) AS \"is_missing_or_dead!\"\n        FROM anime_source link\n        JOIN anime work ON work.id = link.anime_id AND work.deleted_at IS NULL\n        JOIN provider_page page USING (provider, entity_type, address)\n        WHERE link.anime_id = ANY($1)\n          AND link.entity_type = 'anime'\n        ORDER BY link.anime_id, link.provider, link.address\n        ",
+  "query": "\n        SELECT link.anime_id,\n               link.provider,\n               link.entity_type,\n               link.address,\n               (page.is_dead OR page.missing_since IS NOT NULL) AS \"is_missing_or_dead!\"\n        FROM anime_source link\n        JOIN anime work ON work.id = link.anime_id AND work.deleted_at IS NULL\n        JOIN provider_page page USING (provider, entity_type, address)\n        WHERE link.anime_id = ANY($1)\n          AND link.entity_type = 'anime'\n        ORDER BY link.anime_id, link.provider, link.address\n        ",
   "describe": {
     "columns": [
       {
@@ -16,7 +16,7 @@
       },
       {
         "ordinal": 1,
-        "name": "provider!: Provider",
+        "name": "provider",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -27,6 +27,17 @@
       },
       {
         "ordinal": 2,
+        "name": "entity_type",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "anime_source",
+            "name": "entity_type"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
         "name": "address",
         "type_info": "Text",
         "origin": {
@@ -37,7 +48,7 @@
         }
       },
       {
-        "ordinal": 3,
+        "ordinal": 4,
         "name": "is_missing_or_dead!",
         "type_info": "Bool",
         "origin": "Expression"
@@ -52,8 +63,9 @@
       false,
       false,
       false,
+      false,
       null
     ]
   },
-  "hash": "2b15db3185d05344a8c4ac65ee77c45b4a8f04e3db381d132bec54dee15074e6"
+  "hash": "7c7d873364e6d46c295ec0089ad6b568cb9dc80cdec351cc79c5f14108f3368e"
 }

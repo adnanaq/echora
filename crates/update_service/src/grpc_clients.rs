@@ -147,7 +147,7 @@ pub fn build_enrichment_client(channel: Channel) -> EnrichmentServiceClient<Chan
 /// Maps a `tonic::Status` into a [`PortError`] preserving it as the error source.
 ///
 /// Permanent codes (`INVALID_ARGUMENT`, `NOT_FOUND`, `PERMISSION_DENIED`,
-/// `RESOURCE_EXHAUSTED`, `FAILED_PRECONDITION`, `UNIMPLEMENTED`) map to
+/// `RESOURCE_EXHAUSTED`, `FAILED_PRECONDITION`, `UNIMPLEMENTED`, `DATA_LOSS`) map to
 /// [`PortError::non_retryable`]. `UNAVAILABLE` with trailing metadata
 /// `x-echora-fetch-error: provider_blocked` maps to [`PortError::provider_blocked`].
 /// All other statuses remain retryable.
@@ -196,7 +196,8 @@ pub fn map_grpc_status(status: tonic::Status) -> PortError {
         | Code::PermissionDenied
         | Code::ResourceExhausted
         | Code::FailedPrecondition
-        | Code::Unimplemented => PortError::non_retryable(message).with_source(status),
+        | Code::Unimplemented
+        | Code::DataLoss => PortError::non_retryable(message).with_source(status),
         Code::Ok
         | Code::Cancelled
         | Code::Unknown
@@ -206,7 +207,6 @@ pub fn map_grpc_status(status: tonic::Status) -> PortError {
         | Code::OutOfRange
         | Code::Internal
         | Code::Unavailable
-        | Code::DataLoss
         | Code::Unauthenticated => PortError::retryable(message).with_source(status),
     }
 }

@@ -121,7 +121,8 @@ pub(crate) fn validate_relations_and_graph(
     input: &AnimeRelationsAndGraphInput,
 ) -> Result<(), Error> {
     for relation in &input.relations {
-        invert_anime_relation_type(&relation.relation_type)?;
+        invert_anime_relation_type(&relation.relation_type)
+            .map_err(|err| Error::invalid_argument(err.to_string()))?;
         let target_page_key = &relation.target_page_source.page_key;
         if target_page_key.entity_type() != EntityType::Anime {
             return Err(Error::invalid_argument(format!(
@@ -223,7 +224,7 @@ fn validate_companies(companies: &[AnimeCompanyInput]) -> Result<(), Error> {
 /// # use uuid::Uuid;
 /// # use echora_domain::{EntityType, PageKey, Provider};
 /// # use postgres_db::link_anime_source_page;
-/// # async fn example(pool: &PgPool, anime_id: Uuid) -> Result<(), postgres_db::Error> {
+/// # async fn example(pool: &PgPool, anime_id: Uuid) -> Result<(), Box<dyn std::error::Error>> {
 /// // One other work already lists MAL page 21 as its sequel.
 /// let key = PageKey::new(Provider::Mal, EntityType::Anime, "21")?;
 /// let relating_anime_count = link_anime_source_page(pool, anime_id, &key).await?;

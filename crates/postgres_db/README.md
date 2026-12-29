@@ -64,6 +64,7 @@ Every paged list takes a `page_size` from 1 to `echora_domain::MAX_PAGE_SIZE`, a
 - `is_not_found()` for a missing or deleted entity;
 - `is_version_conflict()` for a stale `expected_version`, or a serialization failure;
 - `is_invalid_argument()` for input that breaks a rule, or text PostgreSQL cannot store, such as a NUL byte;
+- `is_corrupt_data()` for a stored value that cannot be read, such as an unknown provider, an invalid page address or a damaged page body. The message names the entity and field. A column the query itself reads wrongly, such as an unexpected `NULL`, is `is_database()` instead;
 - `is_precondition_failed()` for stored state conflicts, such as a page already owned by another work or a work already deleted with a different merge target;
 - `is_unique_violation()` and `is_foreign_key_violation()` for constraints PostgreSQL enforced;
 - `is_migration()` and `is_database()` for everything else.
@@ -75,6 +76,7 @@ When `RUST_BACKTRACE` is set, the error also captures a backtrace and prints it 
 - `postgres_db.migrations.applied`
 - `postgres_db.provider_page.recorded`, with the page key and whether it changed
 - `postgres_db.anime.saved`, `postgres_db.episode.saved` and `postgres_db.character.saved`, with the ID, version and event subject
+- `postgres_db.scheduling.page_key_skipped`, a warning with the entity's ID, for a malformed page key left out by `load_refresh_state` or `list_due_pages`, so the other pages are still fetched
 - `postgres_db.anime.created`, `postgres_db.anime.pages_relinked` and `postgres_db.anime.deleted`, for work creation, page relinking and soft deletion
 
 ## Features

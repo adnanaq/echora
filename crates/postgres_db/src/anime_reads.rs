@@ -179,8 +179,9 @@ pub struct VisibleAnimeRecord {
 ///
 /// # Errors
 ///
-/// Returns [`Error::not_found`] when the work does not exist, is deleted, or has
-/// not been merged yet, or a database error if querying PostgreSQL fails.
+/// Returns [`Error::is_not_found`] when the work does not exist, is deleted, or has
+/// not been merged yet, [`Error::is_corrupt_data`] when a stored value cannot be read, or a
+/// database error if querying PostgreSQL fails.
 pub async fn read_visible_anime(
     pool: &PgPool,
     anime_id: Uuid,
@@ -451,7 +452,8 @@ async fn read_anime_page_sources(
 ///
 /// # Errors
 ///
-/// Returns a database error when the query fails or a stored range cannot be decoded.
+/// Returns a database error when the query fails, or a corrupt-data error when a stored range
+/// cannot be read or a song's kind is unknown.
 async fn read_theme_songs(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
@@ -483,11 +485,15 @@ async fn read_theme_songs(
             title: song_row.title,
             artist: song_row.artist,
         };
-        // The theme_song_kind foreign key admits only the opening and ending lists.
-        if song_row.song_kind == ThemeSongKind::Opening.as_lookup_text() {
-            opening_themes.push(theme_song);
-        } else {
-            ending_themes.push(theme_song);
+        match ThemeSongKind::find_by_lookup_text(&song_row.song_kind) {
+            Some(ThemeSongKind::Opening) => opening_themes.push(theme_song),
+            Some(ThemeSongKind::Ending) => ending_themes.push(theme_song),
+            None => {
+                return Err(Error::corrupt_data(format!(
+                    "song kind {:?} of anime {anime_id} names no theme song list",
+                    song_row.song_kind
+                )));
+            }
         }
     }
     Ok((opening_themes, ending_themes))
@@ -500,7 +506,7 @@ async fn read_theme_songs(
 ///
 /// # Errors
 ///
-/// Returns a decode error naming `song_label` and the range for a range without an inclusive
+/// Returns a corrupt-data error naming `song_label` and the range for a range without an inclusive
 /// start or with an inclusive end, which the column's check and PostgreSQL's canonical form
 /// rule out.
 fn build_episode_range_input(
@@ -508,12 +514,9 @@ fn build_episode_range_input(
     song_label: &str,
 ) -> Result<EpisodeRangeInput, Error> {
     let undecodable_range = || {
-        Error::from(sqlx::Error::Decode(
-            format!(
-                "{song_label} has stored episode range {range:?}; expected an inclusive start \
-                 and an exclusive or no end, as [start,end) or [start,)"
-            )
-            .into(),
+        Error::corrupt_data(format!(
+            "{song_label} has stored episode range {range:?}; expected an inclusive start and \
+             an exclusive or no end, as [start,end) or [start,)"
         ))
     };
     let Bound::Included(range_start) = range.start else {
@@ -769,7 +772,13 @@ async fn read_related_anime(
         anime_id
     )
     .fetch_all(&mut **tx)
-    .await?;
+    .await
+    .map_err(|err| {
+        Error::from_typed_query(
+            err,
+            format_args!("provider of a relation of anime {anime_id}"),
+        )
+    })?;
 
     let mut relations_by_target: BTreeMap<RelationTarget, RelatedAnimeRelations> = BTreeMap::new();
     for row in relation_rows {
@@ -824,15 +833,22 @@ async fn read_related_anime(
         }
     }
 
+    Ok(sort_related_anime(relations_by_target))
+}
+
+/// Lists one relation per target, in the order [`order_related_anime`] gives.
+fn sort_related_anime(
+    relations_by_target: BTreeMap<RelationTarget, RelatedAnimeRelations>,
+) -> Vec<VisibleAnimeRelation> {
     let mut related_anime: Vec<_> = relations_by_target
         .into_values()
         .map(RelatedAnimeRelations::into_relation)
         .collect();
     related_anime.sort_by(|left, right| order_related_anime(left).cmp(&order_related_anime(right)));
-    Ok(related_anime
+    related_anime
         .into_iter()
         .map(|(_, relation)| relation)
-        .collect())
+        .collect()
 }
 
 /// Orders related anime by type, then by the target work's title with untitled targets last,
@@ -1033,7 +1049,7 @@ mod tests {
     }
 
     #[test]
-    fn build_episode_range_input_non_canonical_range_returns_decode_error_naming_song() {
+    fn build_episode_range_input_non_canonical_range_returns_corrupt_data_naming_song() {
         let non_canonical_ranges = [
             PgRange {
                 start: Bound::Unbounded,
@@ -1049,9 +1065,10 @@ mod tests {
             },
         ];
         for range in non_canonical_ranges {
-            let decode_error = build_episode_range_input(&range, "opening song \"Tank!\"")
-                .expect_err("a non-canonical range must be refused")
-                .to_string();
+            let range_error = build_episode_range_input(&range, "opening song \"Tank!\"")
+                .expect_err("a non-canonical range must be refused");
+            assert!(range_error.is_corrupt_data());
+            let decode_error = range_error.to_string();
 
             assert!(
                 decode_error.contains("opening song \"Tank!\" has stored episode range"),

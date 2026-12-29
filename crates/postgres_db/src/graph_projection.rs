@@ -24,8 +24,8 @@ fn build_pair_lock_key(first_id: Uuid, second_id: Uuid) -> String {
 ///
 /// # Errors
 ///
-/// Returns an invalid-argument error on unknown relation types or a database
-/// error when any query fails.
+/// Returns a corrupt-data error when a stored relation names an unknown provider or relation
+/// type, or a database error when any query fails.
 pub(crate) async fn recompute_anime_pair_graph_edges(
     tx: &mut Transaction<'_, Postgres>,
     affected_pairs: BTreeSet<(Uuid, Uuid)>,
@@ -55,8 +55,8 @@ pub(crate) async fn recompute_anime_pair_graph_edges(
 ///
 /// # Errors
 ///
-/// Returns an invalid-argument error for an unknown relation type, or a database error
-/// when a query fails.
+/// Returns a corrupt-data error for an unknown stored provider or relation type, or a database
+/// error when a query fails.
 async fn recompute_single_anime_pair(
     tx: &mut Transaction<'_, Postgres>,
     left_id: Uuid,
@@ -77,7 +77,13 @@ async fn recompute_single_anime_pair(
         right_id,
     )
     .fetch_all(&mut **tx)
-    .await?;
+    .await
+    .map_err(|err| {
+        Error::from_typed_query(
+            err,
+            format_args!("provider of a relation between anime {left_id} and {right_id}"),
+        )
+    })?;
 
     let mut left_relations = BTreeSet::new();
     let mut right_relations = BTreeSet::new();
@@ -90,7 +96,12 @@ async fn recompute_single_anime_pair(
         work_relations.insert((relation.provider, relation.relation_type));
     }
     let (left_to_right_type, right_to_left_type) =
-        resolve_pair_relation_types(&left_relations, &right_relations)?;
+        resolve_pair_relation_types(&left_relations, &right_relations).map_err(|err| {
+            Error::corrupt_data_with_source(
+                format!("relation between anime {left_id} and {right_id}"),
+                err,
+            )
+        })?;
 
     let mut from_ids = Vec::with_capacity(2);
     let mut to_ids = Vec::with_capacity(2);

@@ -1,6 +1,6 @@
 # Rust Workspace Guidelines (`crates/`)
 
-Read the root `AGENTS.md` for repo-wide boundaries, zero-legacy policy, and security rules. All Rust code in this workspace must strictly follow `docs/rust-guidelines.txt` and the shared naming and size conventions in `docs/CODING_STYLE.md`.
+Read the root `AGENTS.md` for repo-wide boundaries, zero-legacy policy, and security rules. All Rust code in this workspace must strictly follow `docs/rust-guidelines.txt` and the shared naming conventions in `docs/CODING_STYLE.md`.
 
 ## Scope & Services
 
@@ -71,5 +71,5 @@ Whenever you add or modify compile-time checked SQLx queries:
 - **Authoritative Rust guide:** Strictly follow `docs/rust-guidelines.txt` for architecture, error handling, logging, safety, and idiomatic Rust patterns.
 - **Shared naming conventions (`docs/CODING_STYLE.md`):** Follow the exact same naming conventions as Python—domain-aligned names, verb-first 2+ word functions and methods, consistent verb prefixes (`get_`/`set_`, `find_`, `resolve_`, `build_`, `read_`/`load_`/`fetch_`, `is_`/`has_`), no bare adjectives, and no vague placeholders. Where naming rules overlap with generic Rust naming conventions (such as omitting `get_` prefixes), `docs/CODING_STYLE.md` takes precedence—except on required standard or external trait method signatures (such as `fmt`, `from`, `default`).
 - **Zero warnings:** All workspace targets must pass `cargo fmt --all --check` and `SQLX_OFFLINE=true cargo clippy --workspace --all-targets -- -D warnings`.
-- **Line limits:** Non-test production files stay within 500 lines of code and functions within 50 lines of code (blank lines, comments, and doc comments are excluded). Model files are exempt from the 500-line file cap; test files (`crates/*/tests/*.rs`) and `#[cfg(test)]` modules are exempt from both limits.
+- **No line limits:** The 500-line file and 50-line function limits apply to Python only. Split a Rust module or function where responsibilities differ, never for its length.
 - **Zero legacy code:** Do not retain deprecated aliases, fallback branches, or compatibility shims. Update all definitions, callers, and tests directly.

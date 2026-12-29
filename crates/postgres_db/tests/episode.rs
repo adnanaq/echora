@@ -558,7 +558,7 @@ async fn read_episode_page_source(pool: &PgPool, address: &str) -> Option<String
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn load_anime_stored_episode_page_url_not_url_returns_invalid_argument(pool: PgPool) {
+async fn load_anime_stored_episode_page_url_not_url_returns_corrupt_data(pool: PgPool) {
     let anime_id = insert_unmerged_anime(&pool).await;
     let mut episode_reference = build_episode_reference(Uuid::now_v7(), 1);
     episode_reference.page_sources = vec![PageSource {
@@ -586,11 +586,11 @@ async fn load_anime_stored_episode_page_url_not_url_returns_invalid_argument(poo
         .await
         .expect_err("a stored URL that is not a URL fails the load");
 
-    assert!(load_error.is_invalid_argument());
+    assert!(load_error.is_corrupt_data());
     assert!(
         load_error
             .to_string()
-            .contains("stored page URL \"not a url\" is not a URL")
+            .contains("URL \"not a url\" of page mal:episode:21:1")
     );
 }
 

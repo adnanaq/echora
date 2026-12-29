@@ -93,7 +93,7 @@ async fn insert_anime_with_source_page(
     address: &str,
 ) -> Result<Uuid, postgres_db::Error> {
     let anime_id = insert_unmerged_anime(pool).await;
-    let page_key = PageKey::new(provider, EntityType::Anime, address)?;
+    let page_key = PageKey::new(provider, EntityType::Anime, address).expect("valid page key");
     link_anime_source_page(pool, anime_id, &page_key).await?;
     Ok(anime_id)
 }

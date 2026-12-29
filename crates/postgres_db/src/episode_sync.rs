@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Timelike as _, Utc};
-use echora_domain::{EntityType, PageKey, Provider};
+use echora_domain::{EntityType, KeyError, PageKey, Provider};
 use sqlx::{Postgres, Transaction};
 use url::Url;
 use uuid::Uuid;
@@ -552,8 +552,8 @@ fn truncate_to_micros(timestamp: DateTime<Utc>) -> DateTime<Utc> {
 ///
 /// # Errors
 ///
-/// Returns a database error when the query fails, or an invalid-argument error when a
-/// stored provider, address or URL no longer passes validation.
+/// Returns a database error when the query fails, or a corrupt-data error when a stored
+/// provider, address or URL no longer passes validation.
 async fn load_page_sources_by_episode(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
@@ -574,26 +574,31 @@ async fn load_page_sources_by_episode(
 
     let mut page_sources_by_episode: HashMap<Uuid, Vec<PageSource>> = HashMap::new();
     for page_row in page_rows {
-        let page_key = PageKey::new(
-            page_row.provider.parse()?,
-            EntityType::Episode,
-            page_row.address,
-        )?;
+        let episode_id = page_row.episode_id;
+        let page_key = page_row
+            .provider
+            .parse()
+            .and_then(|provider| PageKey::new(provider, EntityType::Episode, page_row.address))
+            .map_err(|err: KeyError| {
+                Error::corrupt_data_with_source(format!("source page of episode {episode_id}"), err)
+            })?;
+        let source = page_row
+            .source
+            .map(|source| {
+                Url::parse(&source).map_err(|err| {
+                    Error::corrupt_data_with_source(
+                        format!("URL {source:?} of page {page_key}"),
+                        err,
+                    )
+                })
+            })
+            .transpose()?;
         page_sources_by_episode
-            .entry(page_row.episode_id)
+            .entry(episode_id)
             .or_default()
             .push(PageSource {
                 page_key,
-                source: page_row
-                    .source
-                    .map(|source| {
-                        Url::parse(&source).map_err(|err| {
-                            Error::invalid_argument(format!(
-                                "stored page URL {source:?} is not a URL: {err}"
-                            ))
-                        })
-                    })
-                    .transpose()?,
+                source,
                 title: page_row.title,
             });
     }
@@ -604,8 +609,8 @@ async fn load_page_sources_by_episode(
 ///
 /// # Errors
 ///
-/// Returns a database error when the query fails, or an invalid-argument error when a
-/// stored provider is not a known provider.
+/// Returns a database error when the query fails, or a corrupt-data error when a stored
+/// provider is not a known provider.
 async fn load_list_entries_by_episode(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
@@ -636,7 +641,15 @@ async fn load_list_entries_by_episode(
             .entry(entry_row.episode_id)
             .or_default()
             .push(EpisodeListEntry {
-                provider: entry_row.provider.parse()?,
+                provider: entry_row.provider.parse().map_err(|err: KeyError| {
+                    Error::corrupt_data_with_source(
+                        format!(
+                            "provider of a list entry of episode {}",
+                            entry_row.episode_id
+                        ),
+                        err,
+                    )
+                })?,
                 title: entry_row.title,
                 aired_at: entry_row.aired_at,
                 duration_seconds: entry_row.duration_seconds,

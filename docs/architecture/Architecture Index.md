@@ -221,7 +221,7 @@ The order of the refactor of `postgres_db` and `postgres_service`, and of the ta
 | ~~7~~ | ~~ECHO-203~~ | ~~Replace hand-written helpers, duplicated code and the pair lock key~~ | ~~Low~~ |  | L1 to L7, L9, L10 |
 | ~~8~~ | ~~ECHO-197~~ | ~~Time limits on requests, statements and lock waits~~ | ~~High~~ |  | M5 |
 | 9 | ECHO-198 | Temporary database failures return `UNAVAILABLE` | Medium |  | M3 |
-| 10 | ECHO-199 | One error for unreadable stored data | Medium |  | M4 |
+| ~~10~~ | ~~ECHO-199~~ | ~~One error for unreadable stored data~~ | ~~Medium~~ |  | M4 |
 | 11 | ECHO-200 | A dead-page review stores its page as columns, and the database allows one open review per page | Medium |  | M2 |
 | 12 | ECHO-132 | **Tables only:** text values, correction history, who made each change, and the columns of a suggested edit. **Before the first real correction.** The rest comes later | Not set |  | C3, C5, C8 |
 | 13 | ECHO-204 | Limit decompressed size, and move heavy work off the async threads | Medium |  | M6 |

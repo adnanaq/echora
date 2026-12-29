@@ -1,0 +1,46 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        WITH requested_pages AS (\n            SELECT provider, entity_type, address, page_position\n            FROM UNNEST($1::text[], $2::text[], $3::text[]) WITH ORDINALITY\n                 AS requested(provider, entity_type, address, page_position)\n        ),\n        matched_owners AS (\n            SELECT\n                requested.page_position,\n                link.anime_id AS entity_id, false AS is_partial_source, work.version\n            FROM anime_source link\n            JOIN requested_pages requested\n              ON requested.entity_type = 'anime'\n             AND requested.provider = link.provider\n             AND requested.address = link.address\n            JOIN anime work ON work.id = link.anime_id AND work.deleted_at IS NULL\n            WHERE link.entity_type = 'anime'\n            UNION ALL\n            SELECT\n                requested.page_position,\n                link.anime_id AS entity_id, true AS is_partial_source, work.version\n            FROM anime_partial_source link\n            JOIN requested_pages requested\n              ON requested.entity_type = 'anime'\n             AND requested.provider = link.provider\n             AND requested.address = link.address\n            JOIN anime work ON work.id = link.anime_id AND work.deleted_at IS NULL\n            WHERE link.entity_type = 'anime'\n            UNION ALL\n            SELECT\n                requested.page_position,\n                link.episode_id AS entity_id, false AS is_partial_source, episode.version\n            FROM episode_source link\n            JOIN requested_pages requested\n              ON requested.entity_type = 'episode'\n             AND requested.provider = link.provider\n             AND requested.address = link.address\n            JOIN episode ON episode.id = link.episode_id AND episode.deleted_at IS NULL\n            JOIN anime work ON work.id = episode.anime_id AND work.deleted_at IS NULL\n            WHERE link.entity_type = 'episode'\n            UNION ALL\n            SELECT\n                requested.page_position,\n                link.character_id AS entity_id, false AS is_partial_source, character.version\n            FROM character_source link\n            JOIN requested_pages requested\n              ON requested.entity_type = 'character'\n             AND requested.provider = link.provider\n             AND requested.address = link.address\n            JOIN character ON character.id = link.character_id AND character.deleted_at IS NULL\n            WHERE link.entity_type = 'character'\n        )\n        SELECT\n            page_position AS \"page_position!\",\n            entity_id AS \"entity_id!\",\n            is_partial_source AS \"is_partial_source!\",\n            version AS \"version!\"\n        FROM matched_owners\n        ORDER BY page_position, is_partial_source, entity_id\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "page_position!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 1,
+        "name": "entity_id!",
+        "type_info": "Uuid",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 2,
+        "name": "is_partial_source!",
+        "type_info": "Bool",
+        "origin": "Expression"
+      },
+      {
+        "ordinal": 3,
+        "name": "version!",
+        "type_info": "Int8",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": [
+      null,
+      null,
+      null,
+      null
+    ]
+  },
+  "hash": "20cf6fe0fd1e7711174911b00d779df430dd6cfba80f5b52afeb3562ea31f348"
+}
