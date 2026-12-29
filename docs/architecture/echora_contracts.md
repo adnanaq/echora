@@ -32,8 +32,9 @@ The hand-written Pydantic models in `libs/common/src/common/models/anime.py` are
 | PostgreSQL Service | Rust | Consumer. Stores the shape and checks its SQL against it at build time |
 | Update Service | Rust | Consumer. Passes the messages between services |
 | Vector Service | Python | Consumer |
-| Backend | Rust | Consumer |
-| Agent Service (planned) | Python | Consumer |
+| Agent Service | Python | Consumer |
+| Backend (planned) | Rust | Consumer. Turns the messages into its GraphQL types |
+| Users Service (planned) | Rust | Consumer. Stores only IDs of works |
 
 ## Proto Files
 
@@ -41,13 +42,21 @@ The hand-written Pydantic models in `libs/common/src/common/models/anime.py` are
 |-------|---------|
 | `protos/shared_proto/v1/anime.proto` | `Anime`, `Character`, `Episode`, `AnimeRecord` and their enums, mirroring `anime.py` |
 | `protos/shared_proto/v1/review_cases.proto` | Review cases and their answers, read by the review page |
-| `protos/shared_proto/v1/error.proto` | `ErrorDetails`, shared by every service's responses |
+| `protos/shared_proto/v1/error.proto` | `ErrorDetails`, still used in the Vector and Enrichment Service responses. Removed by ECHO-250, see [[#Errors]] |
 | `protos/vector_service/v1/*.proto` | Vector search and admin services |
 | `protos/enrichment_service/v1/enrichment_service.proto` | Enrichment service |
-| `protos/shared_proto/v1/merge.proto` | ~~Planned (ECHO-97).~~ Provider pages and corrections exist (ECHO-97, ECHO-98); entity references planned, see [[event_schema_specification]] |
-| `protos/events/v1/events.proto` | `CatalogueEvent`, `AnimeStatusChangedNotification` and `EpisodeAiredNotification`, sent on NATS (ECHO-98, ~~ECHO-90~~) |
-| `protos/postgres_service/v1/postgres_service.proto` | ~~Planned (ECHO-97).~~ Exists (`StorePage`, `LoadAnime`, `SaveAnime`); remaining RPCs planned |
-| `protos/agent_service/v1/agent_service.proto` | Planned. Agent Service, for every AI call (ECHO-91) |
+| `protos/shared_proto/v1/merge.proto` | Provider pages, corrections, relation claims and episode references, see [[event_schema_specification]] |
+| `protos/events/v1/events.proto` | `CatalogueEvent`, `AnimeStatusChangedNotification` and `EpisodeAiredNotification`, sent on NATS |
+| `protos/postgres_service/v1/postgres_service.proto` | PostgreSQL Service. Storing pages, loading and saving entities, refresh scheduling, reviews and internal reads. The reads for the website are planned, see [[#Planned Contract Changes]] |
+| `protos/agent_service/v1/agent_service.proto` | Agent Service. `SuggestPageAnswers` and `JudgeOpenCases` exist, and `Discover` is planned (ECHO-258) |
+| `protos/update_service/v1/update_service.proto` | Planned. `RequestRefresh`, which the backend calls when a page is opened (ECHO-238) |
+| `protos/users_service/v1/users_service.proto` | Planned. Accounts, sessions and watchlists (ECHO-245) |
+
+## Errors
+
+A service reports a failure only through the gRPC status code, with `google.rpc.ErrorInfo { reason, domain }` attached when the caller has to tell causes apart. A reply never carries an error field, so an outage cannot look like an empty result. The status code alone decides whether a caller may retry.
+
+The Vector and Enrichment Services still return `ErrorDetails` inside some replies. ECHO-250 moves them to statuses and deletes `error.proto`.
 
 ## How Services Get the Types
 
@@ -70,20 +79,29 @@ from shared_proto.v1 import anime_pb2
 
 ### Rust crates in this repository
 
-~~Each Rust crate that needs gRPC types generates them from `protos/` in its own `build.rs` with `tonic-prost-build`, at build time. Since tonic 0.14, code generation lives in `tonic-prost-build` and the runtime codec in `tonic-prost`, and `tonic-build` no longer has `configure()` or `compile_protos()`. Nothing is checked in or downloaded. (ECHO-97)~~
+`crates/echora_protos` compiles the protos once for the whole workspace, in its `build.rs` with `tonic-prost-build`, and every other crate imports the types from it. Nothing is checked in or downloaded. Cargo rebuilds the crate when any file under `protos/` changes, and `protoc` comes from `protoc-bin-vendored`, so no system install is needed.
 
 ```rust
-// crates/postgres_service/build.rs, the crate that serves the gRPC handlers
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    tonic_prost_build::configure()
-        .build_client(false)
-        .compile_protos(
-            &["../../protos/postgres_service/v1/postgres_service.proto"],
-            &["../../protos"],
-        )?;
-    Ok(())
-}
+// crates/echora_protos/build.rs, shortened
+prost_config.btree_map(["."]); // maps are read and encoded in key order
+
+tonic_prost_build::configure().compile_with_config(
+    prost_config,
+    &[
+        "../../protos/postgres_service/v1/postgres_service.proto",
+        "../../protos/enrichment_service/v1/enrichment_service.proto",
+        "../../protos/events/v1/events.proto",
+    ],
+    &["../../protos"],
+)?;
 ```
+
+A proto that a Rust service needs is added to this list and nowhere else:
+
+- `vector_search.proto`, for the backend's search calls (ECHO-250)
+- `update_service.proto`, for `RequestRefresh` (ECHO-238)
+- `agent_service.proto`, for `Discover` (ECHO-258)
+- `users_service.proto`, for accounts and watchlists (ECHO-245)
 
 ### Code outside this repository
 
@@ -96,7 +114,7 @@ libs/common/src/common/models/anime.py   source of truth, hand-written
         mirrored by hand to
 protos/shared_proto/v1/anime.proto
         generated from by
-Python stubs (checked in)  ·  Rust code (build.rs)  ·  PostgreSQL columns (checked by sqlx)
+Python stubs (checked in)  ·  Rust code (echora_protos)  ·  PostgreSQL columns (checked by sqlx)
                                                             PostgreSQL lookup rows (checked in CI)
 ```
 
@@ -117,7 +135,7 @@ Python stubs (checked in)  ·  Rust code (build.rs)  ·  PostgreSQL columns (che
 
 > **Linear:** ECHO-98
 
-The PostgreSQL Service turns each proto message into columns and rows, and back. `build.rs` regenerates the Rust types from the protos on every build, so the types are never stale, but nothing would notice a mapping that silently skips a new field. The mapping is therefore written so that the compiler notices:
+The PostgreSQL Service turns each proto message into columns and rows, and back. `echora_protos` regenerates the Rust types from the protos on every build, so the types are never stale, but nothing would notice a mapping that silently skips a new field. The mapping is therefore written so that the compiler notices:
 
 - **Every message is destructured in full.** The save takes each message apart with a pattern that names every field and has no `..`, such as `let Anime { title, status, … } = anime;`. A field added to the proto makes that pattern fail to compile until the save stores the field.
 - **Every enum is matched in full.** When saving, a proto enum is turned into its lookup text with one arm per value and no `_` arm. `UNKNOWN` and `OTHER` get their own arms like any other value. A new enum value makes the match fail to compile until it has its text, and the lookup check then requires the migration that inserts it. Clippy's `wildcard_enum_match_arm` lint is turned on so a `_` arm cannot creep in.
@@ -158,6 +176,25 @@ What needs attention:
 - prost 0.14 with tonic 0.14 is what the workspace uses.
 - Google's protobuf v4 crate is built on the upb C library, needs a C compiler and ships no RPC layer ([summary](https://www.prismnews.com/hobbies/rust-programming/anthropic-releases-buffa-a-rust-native-protobuf-with-zero)).
 - buffa (published by Anthropic, pre-1.0, version 0.2) generates zero-copy view types and pairs with ConnectRPC rather than tonic ([repository](https://github.com/anthropics/buffa)). Users report decoding 2.9 to 4.9 times faster than prost on byte-heavy data ([StreamingFast](https://www.streamingfast.io/blog/substreams-0-8-0-buffa-faster-backfills)), while its author reports about 4% more throughput for services that wait on a database ([write-up](https://medium.com/@iainmcgin/zero-copy-protobuf-and-connectrpc-for-rust-69bda8ac0f02)). Both figures come from the project and its users.
+
+## Planned Contract Changes
+
+The full request and response shapes are in [[postgres_integration_architecture_decision|PostgreSQL Service]], [[vector_service|Vector Service]] and [[agent_service|Agent Service]].
+
+| Proto | Change | Issue |
+|-------|--------|-------|
+| `anime.proto` | `Episode.title` becomes `optional string title = 12`, so a missing title stays apart from an empty one. The bytes stay readable, so `buf breaking` passes without a skip | ECHO-230 |
+| `anime.proto` | `popularity_members` and `total_scored_by` are added to works | ECHO-230 |
+| `postgres_service.proto` | Reads for a work's page: `GetAnimeDetail`, `GetAnimeRedirect`, `ListAnimeByIds`, `ListAnimeEpisodes` and `ListAnimeCharacters`, with `MirroredImageRef` for images | ECHO-246 |
+| `postgres_service.proto` | Reads for browsing: `BrowseAnime`, `ListFilterFacets`, `ListAiringSchedule`, and `ResolveCompanyIds`, which swaps the ID of a merged company for its current one | ECHO-244 |
+| `postgres_service.proto` | Name suggestions: `SuggestAnimeTitles` and `SearchCompanies` | ECHO-284 |
+| `postgres_service.proto` | `UnmergeAnime` undoes a merge within 30 days | ECHO-243 |
+| `postgres_service.proto` | `EntityVersion` gains `bool is_nsfw = 3`, so the comparison job also finds a wrong adult flag in Qdrant | ECHO-246 |
+| `vector_search.proto` | `SearchResponse.error` is removed | ECHO-250 |
+| `vector_search.proto` | `offset` is added for paging | ECHO-290 |
+| `agent_service.proto` | `Discover` for searches in plain language | ECHO-258 |
+
+`AnimeImages` stays as it is in every proto. The order of images is stored in PostgreSQL and needs no field.
 
 ## Changing a Field
 
@@ -229,4 +266,4 @@ Proto releases are tagged by hand as `proto-v<N>`.
 
 ---
 
-**Status**: Active | **Last Updated**: 2026-11-14
+**Status**: Active | **Last Updated**: 2026-12-29

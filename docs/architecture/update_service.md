@@ -5,7 +5,7 @@ tags:
   - services
   - update-service
   - temporal
-status: planned
+status: active
 related:
   - "[[temporal_infrastructure]]"
   - "[[event_driven_architecture]]"
@@ -26,6 +26,8 @@ The workflows own the order of the steps, and nothing else. Every step is a gRPC
 - **Enrichment Service** for anything enrichment does: fetching a page, and mapping and merging an entity's pages.
 - **Agent Service** for anything AI does, such as writing a synopsis.
 - **PostgreSQL Service** for storing and loading data. It never calls another service itself.
+
+It will also serve a small gRPC API on `:8006`, where the backend asks for the refresh of a page a visitor opened. The backend never connects to Temporal itself. See [[#Image Mirroring Pipeline & Refresh-on-Open Control (:8006)]]. (ECHO-238)
 
 Temporal retries a failed activity, so every gRPC method an activity calls must be safe to run twice. `StorePage` ignores a fetch older than the one it holds, and every save checks the entity's version and writes nothing when the entity did not change.
 
@@ -285,7 +287,7 @@ So budgeted providers are fetched apart from work refreshes:
   - The Enrichment Service also stops contacting AniDB for `ANIDB_BAN_COOLDOWN` (24 hours) after a ban, which covers seed cleaning.
 - **An even pace, not a burst.** The `provider-anidb` queue's rate limit is 200 a day (`ANIDB_DAILY_BUDGET / 86_400` ≈ `0.00231` RPS), one request about every 7 minutes. Pages beyond the budget wait in the queue for the next free slot, and a day of bursts is what gets an IP banned. (~~ECHO-113~~)
 - **Visits first.**
-  - The backend sends the work's refresh a `user_opened` signal with signal-with-start, so a visit reaches a refresh that is already running, such as one the sweep started, and starts one when none runs. (P-ECHO-16)
+  - When the backend reports that a visitor opened a due page (`RequestRefresh`), the Update Service sends the work's refresh a `user_opened` signal with signal-with-start, so a visit reaches a refresh that is already running, such as one the sweep started, and starts one when none runs. (ECHO-238)
   - On the signal, or when a user started it, the refresh sends each due budgeted page of the work to the fetcher as a `page_requested` signal, once per run. Nothing else about the refresh changes. A request that cannot be delivered is logged, a later visit during the run tries again, and it never fails the refresh. (~~ECHO-119~~)
   - The fetcher takes requested pages before due ones, in the order they were asked for. At most 1,000 wait at once, and a page beyond that is fetched in due order. (~~ECHO-119~~)
 
@@ -296,6 +298,8 @@ In practice each AniDB page refreshes about every 82 days, which is what the bud
 > **Linear:** ~~ECHO-113~~, ~~ECHO-99~~
 
 Request pacing in `libs/enrichment` (`polite_http.py`) holds requests to a site apart across one process, not across processes, and a queue's rate limit counts pages, while one MAL page can be several requests. So each provider's pages are fetched by exactly one Enrichment process, and the queue's limit is set from that provider's pace divided by its requests per page. Merging holds no provider pacing, so merge processes scale freely. Fetching and merging run as two deployments of the Enrichment image when load warrants it: `update_service` reads `ENRICHMENT_FETCH_SERVICE_ADDRESS` and `ENRICHMENT_MERGE_SERVICE_ADDRESS` (both defaulting to `ENRICHMENT_SERVICE_ADDRESS` so single-container deployments require no extra setup). The workers for browser-crawled and strict-pacing providers (`provider-mal`, `provider-anime_planet`, `provider-anisearch` at 2 slots; `provider-anidb` at 1 slot) cap how many activities they run at once via `WorkerTuner` / `FixedSizeSlotSupplier`, and the Enrichment Service calls `configure_browser_pool(enrichment_max_concurrent_browsers)` at startup, so slow crawls cannot pile up browsers until the process runs out of memory.
+
+In production the Enrichment Service that fetches pages runs as one replica with the `Recreate` deployment strategy. Kubernetes' default rolling update starts the new pod before it stops the old one, and for that time two processes would fetch from the same provider. With `Recreate` the old pod stops first, so fetching pauses during a deploy and Temporal retries what was interrupted. See [[platform_infrastructure|Platform Infrastructure]].
 
 #### Provider RPS derivation and Python intra-page pacing
 
@@ -311,6 +315,11 @@ Temporal limits **pages per second** (`refresh_page` activities), whereas a sing
 | `kitsu` | `kitsu_fetcher.py` (`_INTER_PAGE_SLEEP_S = 0.1s`, `Semaphore` for voices, `asyncio.gather` over 6 sub-endpoints) | No | HTTP error -> `ServiceNetworkError` | 1 main request + 6 concurrent paginated sub-endpoints (≥ 7 HTTP requests/page) -> conservative `0.50` pages/s (~3.5+ req/s, tunable live) | `0.50` RPS (uncapped slots) |
 | `animeschedule` | `animeschedule_fetcher.py` (no fixed sleep; Redis HTTP cache) | No | HTTP error -> `ServiceNetworkError` | Lightweight REST API, 1 request per page -> conservative `1.0` | `1.0` RPS (uncapped slots) |
 | `syoboi` | `syoboi_fetcher.py` (no fixed sleep; Redis HTTP cache) | No | HTTP error -> `ServiceNetworkError` | XML API (`db.php` `TitleLookup` + `ProgLookup` = 2 requests per page) -> conservative `1.0` | `1.0` RPS (uncapped slots) |
+
+**AniList gets a lower rate.** The `0.50` in the table assumes AniList's normal limit of 90 requests a minute, but AniList currently allows an address only 30. The queue limit goes down to `0.13` pages a second, about 23 requests a minute at 3 requests a page, and can go up again if AniList returns to 90. (ECHO-279)
+
+- **Room for list sync.** Syncing users' lists will use the same address later. The fetcher therefore pauses for 60 seconds once `X-RateLimit-Remaining` falls below a reserve, which becomes a setting with 10 as its default instead of the fixed 5. (ECHO-279, ECHO-293)
+- **Measured before list sync is built.** The number of AniList work and character pages fetched a day at the new rate shows how much room is left. (ECHO-279)
 
 ### Activity timeouts
 
@@ -352,10 +361,10 @@ A work is **older** when it first aired more than `ON_DEMAND_REFRESH_AGE_YEARS` 
 | ~~Work's merge~~ | ~~Episodes of finished works~~ | ~~The work's weekly merge changed what it says about them: a changed list entry (ECHO-103)~~ |
 | Character load | New characters | `CreateCharacter` created them from the character list (ECHO-135) |
 | Character discovery | Known characters a new or refreshed work lists | The work's character list names a character whose appearances do not include that work yet; its refresh gets `fetch_requested` (ECHO-135) |
-| Opened by a user | Any work, episode or character | The user opens its page and it is due. Bots never start a refresh, and the backend caps refresh starts per minute (P-ECHO-16) |
+| Opened by a user | Any work, episode or character | The user opens its page and it is due. Bots never start a refresh. The backend limits each visitor, and the Update Service caps all visitors' refreshes together at 3 a minute (ECHO-238, ECHO-261) |
 | Episode tracking | Episodes of ongoing and upcoming works | At each episode's expected air time, then 1, 3 and 7 days after it aired (~~ECHO-118~~) |
 
-An entity a user opens is served from PostgreSQL at once, and its refresh runs behind it with priority 1. The refreshed data shows on the next view. (P-ECHO-16)
+An entity a user opens is served from PostgreSQL at once, and its refresh runs behind it with priority 1. The refreshed data shows on a later view. (ECHO-238)
 
 ### Daily sweep
 
@@ -505,12 +514,12 @@ A scheduled `CheckFranchiseLinksWorkflow` looks for franchise links a reviewer s
 | Setting | Value |
 |---|---|
 | ~~Task queues~~ | ~~`update-service` for workflows, merges and `start_entity_workflows`, one `provider-<name>` queue per provider for `refresh_page`, `agent-service` for AI activities (ECHO-95)~~ |
-| ~~Workers~~ | ~~A Rust SDK worker polls one task queue, so `crates/update_service` runs one worker per queue in one process, sharing one client. Each registers only what its queue runs: the `update-service` worker the workflows and the merge and start activities, each provider worker `refresh_page`, and the `agent-service` worker `write_synopsis`. Every replica runs the same set, so all workers polling a queue register the same types. (ECHO-95)~~ In the agent design, the `agent-service` queue is polled only by the Agent Service's Python worker, which runs the agent workflows and their activities; see [[agent_service#Python workflows for AI work|Agent Service]]. |
+| ~~Workers~~ | ~~A Rust SDK worker polls one task queue, so `crates/update_service` runs one worker per queue in one process, sharing one client. Each registers only what its queue runs: the `update-service` worker the workflows and the merge and start activities, each provider worker `refresh_page`, and the `agent-service` worker `write_synopsis`. Every replica runs the same set, so all workers polling a queue register the same types. (ECHO-95)~~ In the agent design, the `agent-service` queue is polled only by the Agent Service's Python worker, which runs the agent workflows and their activities; see [[agent_service#Python workflows for AI work\|Agent Service]]. |
 | Schedules | Daily sweep (`sweep-catalogue`) and the 15-minute requested-merge pass (`requested-merges`), both with the `Skip` overlap policy and created at startup when missing (~~ECHO-117~~) |
 | Schedules | Daily episode tracking, with the `Skip` overlap policy (~~ECHO-118~~) |
 | Task queues | `episode-tracking` for `TrackEpisodesWorkflow` and the `track-episode` workflows, whose worker uses the auto-upgrade versioning behaviour while every other queue stays pinned (~~ECHO-118~~) |
 | Search attribute | `RefreshTrigger` (keyword: `user`, `episode`, `review`, `fanout`, `sweep`, `seed`, `remerge`), set on each refresh start, used to count the refreshes a sweep or seed load still has running (~~ECHO-111~~, ~~ECHO-112~~, ~~ECHO-117~~, ~~ECHO-120~~) |
-| Workflow types | `RefreshAnimeWorkflow`, `RefreshEpisodeWorkflow`, `RefreshCharacterWorkflow`, `SweepCatalogueWorkflow` (daily sweep), `RequestedMergesWorkflow` (every 15 minutes), `TrackEpisodesWorkflow` (daily) with one `track-episode` workflow per episode, `WriteSynopsisWorkflow` (a stub the refresh starts; the agent design replaces it with the Python `RunAgentBranchWorkflow`, see [[agent_service#Python workflows for AI work|Agent Service]]), `LoadSeedReleaseWorkflow` (loads a cleaned seed, see [[ingestion_pipeline|Ingestion Pipeline]]) (~~ECHO-120~~), `FetchBudgetedPagesWorkflow` (one per budgeted provider) (~~ECHO-111~~, ~~ECHO-112~~, ECHO-165, ~~ECHO-117~~ to ~~ECHO-119~~) |
+| Workflow types | `RefreshAnimeWorkflow`, `RefreshEpisodeWorkflow`, `RefreshCharacterWorkflow`, `SweepCatalogueWorkflow` (daily sweep), `RequestedMergesWorkflow` (every 15 minutes), `TrackEpisodesWorkflow` (daily) with one `track-episode` workflow per episode, `WriteSynopsisWorkflow` (a stub the refresh starts; the agent design replaces it with the Python `RunAgentBranchWorkflow`, see [[agent_service#Python workflows for AI work\|Agent Service]]), `LoadSeedReleaseWorkflow` (loads a cleaned seed, see [[ingestion_pipeline\|Ingestion Pipeline]]) (~~ECHO-120~~), `FetchBudgetedPagesWorkflow` (one per budgeted provider) (~~ECHO-111~~, ~~ECHO-112~~, ECHO-165, ~~ECHO-117~~ to ~~ECHO-119~~) |
 | Workflow IDs | `refresh-anime-<id>`, `refresh-episode-<id>`, `refresh-character-<id>`, `track-episode-<anime_id>-<episode_number>`, `synopsis-anime-<id>` (in the agent design, `agent-<entity_type>-<entity_id>`), `budgeted-fetch-<provider>`, all with conflict policy `USE_EXISTING`; `seed-release` with conflict policy `FAIL`, so a second seed load is refused while one runs (~~ECHO-120~~) (~~ECHO-111~~, ~~ECHO-112~~, ECHO-165, ~~ECHO-118~~, ~~ECHO-119~~) |
 | ~~Rate limit~~ | ~~A queue rate limit per provider queue, applied via `update_service configure-queues` (`UpdateTaskQueueConfig`, equivalent to `temporal task-queue config set`) from `resolve_provider_worker_policy`, with worker `max_task_queue_activities_per_second` fallback (ECHO-113)~~ |
 | ~~Priority and fairness~~ | ~~Priority keys 1 to 4 and fairness keys (`fanout`/`sweep`/`seed` weight 1.0) as in [[#Provider rate limits]] (ECHO-113)~~ |
@@ -549,6 +558,55 @@ A scheduled `CheckFranchiseLinksWorkflow` looks for franchise links a reviewer s
 
 ---
 
+---
+
+## Image Mirroring Pipeline & Refresh-on-Open Control (:8006)
+
+> Planned under `P-ECHO-12` (*Update Service*). Sections and decisions numbered 1–6 are in [[backend_service|Backend Service]] and those numbered 7–13 in [[platform_infrastructure|Platform Infrastructure]], except the ones in this section.
+
+### Centralized Refresh-on-Open Admission, `:8006` Control Server & AniDB Boundary — ECHO-238, ECHO-279, ECHO-119
+
+3. **Centralized admission & Temporal dispatch in `UpdateService` (`R-05` Option A start, `F-06`, `Q-09`):** (ECHO-238)
+   - **Global cap (`UPDATE_MAX_USER_REFRESHES_PER_MINUTE = 3`, env-configurable, `M-03`, `M-06`):** Kept strictly below the slowest shared provider queues (`MAL_QUEUE_RPS_LIMIT = 0.08` and `ANISEARCH_QUEUE_RPS_LIMIT = 0.08` = `4.8` pages/min = `48,384` pages/wk each; a saturated `3/min` cap is `30,240` pages/wk = `62.5%`). **Honest sweep capacity:** MAL is the higher-volume of the two `0.08` queues (`31,112` linked works = `64.3%` vs. AniSearch's `21,415` = `44.3%`; MAL's 30-year weekly sweep alone covers `~26,452` works = `55%`). Milestone 1 is safe because user refreshes and weekly sweeps overlap on the same works (a user-refreshed work is no longer due), **but Priority 1 user refreshes dispatch ahead of Priority 3 sweeps in Temporal — monitor `update_service.sweep.oldest_overdue_seconds` (no `provider` label, alerting `> 72 h` past `next_refresh_at`), `update_service.provider.last_success_timestamp_seconds{provider}` (loaded from PostgreSQL at start across all 8 providers: `anidb`, `anilist`, `anime_planet`, `animeschedule`, `anisearch`, `kitsu`, `mal`, `syoboi`; alerting on `time() - ... > 36 h` for `anidb` and `> 24 h` for the other 7, silenced when per-provider due count is `0`), and `update_service.provider.paused{provider}` (`0`/`1`, default `0`, alerting when `1` for `> 50%` of 7 days to catch flapping bans), and recalculate the cap (or add per-entity shares) for both queues before Post-M1 standalone character/episode pages ship**. Runs on **1 `update_service` pod** at launch; dropped hints only delay a refresh until a later visit or scheduled sweep and never fail page loads. (ECHO-238)
+   - **Per-entity coalescing (`UPDATE_USER_REFRESH_DEDUPE_SECS = 900` = `15 min`):** Bounded in-memory dedupe map in `UpdateService` so re-opening an already queued page never re-spends the `3/min` cap; Temporal's `USE_EXISTING` + `RefreshAnimeWorkflow::user_opened` signal-with-start (`ECHO-119`) remains the durable idempotency backstop across restarts. (ECHO-238)
+   - **Refusal metric & Month-1 trigger (`Q-09`):** `update_service` emits OTel counter **`update_service.refresh_hint.requests`** (`outcome = accepted | deduped | dropped_rate_limit`). If `dropped_rate_limit / (accepted + dropped_rate_limit)` exceeds **`15%` for 7 consecutive days** (reviewed after Month 1): **(1)** inspect `crates/backend`'s `client = browser | flagged_bot` breakdown first and tighten Cloudflare bot rules if JS-executing automated clients dominate; **(2)** if drops are genuine human visitors, revisit the `3 / min` global cap alongside per-provider RPS budgets and future provider-quota rebalancing across anime, episode tracking, and characters (owned by `update_service.md`). (ECHO-238, ECHO-279, ECHO-312)
+   - **Clean `:8006` shutdown separation during Worker Versioning rollouts (`F-06`):** On `SIGTERM`, `update_service` immediately flips its `:8006` readiness probe to `503` (removing the draining pod from K8s endpoints so only the new pod serves `RequestRefresh`) and closes the `:8006` gRPC listener after `preStop.sleep: 10s`, while the Temporal worker loop keeps draining in-flight pinned refreshes up to `WORKER_GRACEFUL_SHUTDOWN_SECONDS`. (ECHO-238)
+   - **Temporal security (`R-16`, refined in Topic 9):** Standard `networking.k8s.io/v1` `NetworkPolicy` (enforced by the cluster's CNI: Calico on MKS Free, Cilium on MKS Standard) allow-lists Temporal `:7233` strictly to `update-service`, `agent-service` workers, and optional private `temporal-ui`. Temporal enforces **frontend & internode mTLS (`requireClientAuth: true` + `clientCaFiles`)** trusting a **dedicated `cert-manager` CA (`echora-temporal-ca`)** separate from `echora-internal-ca` (certificates issued strictly to `update-service`, `agent-service`, and private `temporal-ui`, so `crates/backend`'s `echora-internal-ca` cert can never authenticate to Temporal `:7233`), alongside `USE_INTERNAL_FRONTEND=true`. Namespace JWT roles (`ClaimMapper`) are deferred until a token issuer or second trust boundary exists. (ECHO-238, ECHO-283, ECHO-296)
+   - **Measured escalation & multi-pod gate:** (ECHO-238)
+     - **Before adding a 2nd `update_service` pod:** Run a dev Temporal (1.32.3, `matching.enableFairness=true`) spike validating `--fairness-key-rps-limit-default` + per-key weights on `provider-mal` and `provider-anisearch` (cross-worker enforcement + backlog weight behavior). Once verified, Temporal enforces the slow-queue cap server-side and the in-memory cap becomes a crawler guard only. (ECHO-238)
+     - **Episode-tracking escalation:** Monitor `provider-mal` / `provider-anisearch` `schedule_to_start_latency` and refused refreshes. Episode tracking stays Priority 2 at launch; move to Option B (Priority 1 + separate Temporal Fairness Key) if episode alerts arrive late, or Option D (queue-depth admission inside `UpdateService`) if legitimate visitors are refused while queues are idle. (ECHO-238)
+4. **Character views (`RecordCharacterViews`, after launch):** (ECHO-254)
+   - The backend counts character page views and sends them in batches, one every 60 seconds and a last one when it shuts down. Each entry holds the character, the UTC day the view arrived and a hash that keeps one visitor from counting twice in a day. (ECHO-254, ECHO-301)
+   - The Update Service passes each batch to the PostgreSQL Service, so the backend itself keeps read-only access there. Views of unknown or deleted characters are left out and counted in `update_service.character_views_dropped_total`. (ECHO-254, ECHO-288)
+   - Batches still being handled finish before the `:8006` server closes. (ECHO-254)
+   - How views are stored and deduplicated is in [[users_service|Users Service]].
+5. **Budgeted-provider boundary (`AniDB`, `ECHO-119`):** (ECHO-238, ECHO-119)
+   - `UpdateService.RequestRefresh` sends `RefreshAnimeWorkflow::user_opened` (`RefreshTrigger::User`, Priority 1, signal-with-start), and `RefreshAnimeWorkflow` calls `request_budgeted_pages` to bump due AniDB pages. (ECHO-238, ECHO-119)
+   - **Documented limit:** Because `next_refresh_at` excludes budgeted pages, a work refreshed recently by the sweep whose AniDB page is overdue waits up to **7 days** until the work is next due (`Decision 1.3` Option A). (ECHO-238, ECHO-119)
+
+#### `Decision 1.3` — Budgeted-Provider Refresh-on-Open (`AniDB`, `ECHO-119`) — `[Decided]` → Option A — ECHO-238, ECHO-119
+
+> **Decision (`[Decided]`):** Adopt **Option A** — `crates/backend` calls `UpdateService.RequestRefresh(entity_type, entity_id)` (`:8006`) only when `next_refresh_at <= now` (and never while serving stale-on-error); `UpdateService` dispatches `Refresh*Workflow(RefreshTrigger::User)` with signal-with-start of `user_opened` (`ECHO-119`), and `Refresh*Workflow` signals `FetchBudgetedPagesWorkflow` (`request_budgeted_pages`). Neither `PostgresService` nor `crates/backend` knows about provider budgets or connects to Temporal (`R-16`). Accepted limit: an overdue AniDB page on an otherwise fresh work waits up to 7 days until the work is next due. Rejected Option B (leaking `has_due_budgeted_page` into `GetAnime` and coupling Backend to `FetchBudgetedPagesWorkflow`).
+
+*Verified against:* `crates/temporal_workflows/src/refresh_types.rs` (`DEFAULT_BUDGETED_PROVIDERS`, `RefreshTrigger::User`), `crates/temporal_workflows/src/refresh_workflow.rs` (budgeted pages never move `next_refresh_at`), and `docs/architecture/postgres_integration_architecture_decision.md` (`PostgresService` holds no refresh/enrichment policy).
+
+| Option | Boundary Cleanliness | Freshness & System Impact |
+|---|---|---|
+| **Option A *(Selected)*: Backend only asks for a refresh (`RequestRefresh`), and `UpdateService` starts `Refresh*Workflow(RefreshTrigger::User)`; `Refresh*Workflow` signals `FetchBudgetedPagesWorkflow`** | **Strict separation of concerns.** Neither `crates/backend` nor `PostgresService` knows `BUDGETED_PROVIDERS` (policy stays solely in `temporal_workflows`/`update_service`). Zero extra Temporal RPC from Backend. | When an entity's `next_refresh_at` is due and a user opens it, `Refresh*Workflow` runs at Priority 1 and signals `FetchBudgetedPagesWorkflow`. **Trade-off:** Because budgeted pages never advance `next_refresh_at`, if non-AniDB providers are fresh while *only* AniDB is stale, opening the page waits until the entity's regular due time (or background `FetchBudgetedPagesWorkflow` drain) to refresh AniDB. |
+| **Option B *(Rejected)*: `GetAnime` returns `has_due_budgeted_page: bool`; Backend signals `FetchBudgetedPagesWorkflow` directly** | **Leaky boundary.** Forces `PostgresService` to know `BUDGETED_PROVIDERS` and join `provider_page` on every `GetAnime` read, expands the cached entity, and couples Backend to `FetchBudgetedPagesWorkflow`'s signal contract. | Bumps a stale AniDB page immediately on user visits even when all 7 other providers are already fresh (marginal user benefit given AniDB's 200 req/day global cap across ~40k works). |
+
+
+### Image Mirroring Pipeline & Pre-Launch Backfill (`GAP-11`) — ECHO-248, ECHO-253, ECHO-257, ECHO-225
+
+2. **Mirroring Pipeline (`crates/update_service` + `PostgresService` + `VectorService` — `GAP-11`, Pass 2 `F-01`):** (ECHO-248, ECHO-253, ECHO-257, ECHO-225)
+   - **Zero-proto-change candidate ordering:** Leave `anime.proto`, `merge.proto`, and `postgres_service.proto` **100% untouched** for image candidates — remove the 3 alphabetical `sorted(anime.images.*)` lines in `libs/enrichment/src/enrichment/pipeline/anime_proto_mapper.py:635–637`, since `merge_images(ranked)` (`link_rules.py:96–115`) already emits `covers`, `posters`, and `banners` in exact deterministic provider-priority + page order. Add **only** `position smallint NOT NULL` (no `provider` column!) to `anime_image` in PostgreSQL; the table remains keyed by `(anime_id, image_type, source)` so reorders update `position` in place rather than delete+insert, and reads use `ORDER BY image_type, position`. Select the first **`1–2` non-failed URLs per category (`cover`, `poster`, `banner`) by `position`**, skipping `failed_permanent` rows and pacing downloads by URL hostname. (ECHO-225)
+   - **Downloader activity (`crates/update_service`):** `mirror_entity_images` runs after `SaveAnime` commits (and later after episode/character saves) on dedicated **`image-fetch` Temporal task queue(s)** with polite per-host limits (never competing with provider metadata queues). Streams download → validates magic bytes + `imagesize` (`<= 25 MB`, `<= 8192×8192`) → computes SHA-256 → uploads via `object_store` (`aws` feature) to **`masters/<sha256[0..2]>/<sha256>.<ext>`** (extension strictly from magic bytes; immutable forever; **masters are never deleted at launch**, `~20–35 GB` across `40k` anime). (ECHO-253)
+   - **Retries & lookup status:** `404`, `410`, non-image body, or over-limit images return a Temporal non-retryable failure → recorded as `failed_permanent` in `mirrored_image` (backed by lookup table `mirrored_image_status` covered by `check_postgres_schema.py`) and try the next candidate (unit-tested so wrapping never drops non-retryable). `5xx`, timeouts, and `429` retry via Temporal backoff; if retries exhaust, record **nothing permanent** so the next refresh retries cleanly. *(Open pre-launch check: test whether MAL, AniList, or Kitsu replace artwork at the same URL; only add conditional `ETag`/`Last-Modified` checks if one does.)* (ECHO-248, ECHO-253)
+   - **Storage, metadata boundary & `VectorService` unification (`F-07`):** `PostgresService` owns **`mirrored_image(source_url PK, sha256, ext, byte_size, width, height, status, mirrored_at)`** and `RecordMirroredImage` (bumping referring works' versions and writing `anime.updated` in the same transaction), and returns pure metadata **`MirroredImageRef { sha256, ext, width, height }`** on read RPCs (zero CDN hostnames, layout presets, or signing keys in `PostgresService`). `VectorService` drops `ImageDownloader` provider fetches and reads mirrored objects with **read-only** `echora-media` S3 credentials (`update_service` holds **read-write**; both in the secrets plan), and computes `image_embed_hash` over the mirrored keys (see [[event_driven_architecture|Event-Driven Architecture]]). (ECHO-248, ECHO-257)
+   - **Launch readiness gate (no placeholders at launch):** All Milestone 1 anime with available cover URLs complete mirroring before launch (`AnimeCard.cover: MediaImage` stays nullable in GraphQL for ongoing edge cases; provider URLs never reach browsers). (ECHO-253)
+
+---
+
 ## Related Documentation
 
 - [[temporal_infrastructure|Temporal Infrastructure]] — Temporal server setup, priority and fairness settings
@@ -558,4 +616,4 @@ A scheduled `CheckFranchiseLinksWorkflow` looks for franchise links a reviewer s
 
 ---
 
-**Status**: Planned | **Last Updated**: 2026-11-15
+**Status**: Active | **Last Updated**: 2026-12-28

@@ -69,7 +69,22 @@ The protobuf messages: catalogue and notification events, the shared merge messa
 ### Backend Service
 🌐 **[[backend_service|Backend Service]]**
 
-The Rust GraphQL BFF (`crates/backend_core` + `crates/backend`) behind a thin infrastructure edge, and the end-to-end read/discovery system design spine across Product Milestones 1–5: GraphQL schema & companion HTTP upload routes, service ownership matrix, downstream contract gap register, L1 `moka` + L2 Redis DB 3 caching with per-replica ephemeral NATS JetStream invalidation, 4-stage refresh-on-open gating, canonical error model, Milestone 5 multi-provider sync & hybrid recommendation pipeline, and Rust resilience/testing blueprint.
+The Rust GraphQL BFF (`crates/backend_core` + `crates/backend`) behind a thin infrastructure edge, and the end-to-end read/discovery system design spine across Product Milestones 1–5: GraphQL schema & companion HTTP upload routes, service ownership matrix, downstream contract gap register, in-process `moka` caching with time-based expiry (no Redis or NATS at launch), refresh on open through the Update Service, canonical error model, Milestone 5 multi-provider sync & hybrid recommendation pipeline, and Rust resilience/testing blueprint.
+
+### Platform Infrastructure
+☁️ **[[platform_infrastructure|Platform Infrastructure]]**
+
+Production cloud, edge, zero-trust security, deployment, disaster recovery, observability, launch validation gates, and cost/scale-tier roadmap (Phases 7–13): OVHcloud MKS & OpenTofu IaC, Managed PG HA + PgBouncer, Cloudflare/BunnyCDN/imgproxy, cert-manager PKI & NetworkPolicy, Golden Helm Chart & Envoy Gateways, self-hosted VictoriaMetrics/Loki/Tempo, 99.5% solo-ops SLOs, and Growth/Scale playbooks (`I-6` Infrastructure: `P-ECHO-21`, `P-ECHO-32`).
+
+### Users Service
+👤 **[[users_service|Users Service]]**
+
+Rust gRPC user-account domain (`crates/users_service`, `:8008`): `users_db` schema, passwordless email OTP, Google/Apple/Discord OAuth/OIDC, `auth_valkey` sessions, watchlists & global watch counters, multi-provider MAL/AniList/Kitsu two-way sync, Stage 1/2/4 multi-interest recommender pre-computation, and GDPR Article 17 `UserErasureWorkflow` (`P-ECHO-17`).
+
+### Vector Service
+🔎 **[[vector_service|Vector Service]]**
+
+`VectorSearchService` search API contract, Qdrant payload index expansion, derived `is_nsfw` / `derived_payload_hash` sync, strict `offset` paging & fixed `prefetch_limit >= 100`, `similar_to_entity_id`, and multi-dimensional Weighted RRF + Movie Tuner 3-axis direction sliders (`P-ECHO-24`, `P-ECHO-13`).
 
 ### Temporal Infrastructure
 ⚙️ **[[temporal_infrastructure|Temporal Infrastructure]]**
@@ -85,15 +100,15 @@ The Temporal server and its PostgreSQL databases, local development with the CLI
 | `apps/vector_service` | Python | Built, consumers planned | Vector search and Qdrant admin; indexes works, episodes and characters from catalogue events | gRPC |
 | `apps/enrichment_service` | Python | Built, methods planned | Fetching pages, and mapping and merging works, episodes and characters | gRPC |
 | `apps/review_page` | Python | Built, local | Answering seed-cleaning review cases | HTTP on `127.0.0.1` |
-| PostgreSQL Service | Rust | Planned | The catalogue database's only owner | gRPC |
-| Update Service | Rust | Planned | Temporal workers for refreshes, episode tracking, sweeps, synopses and seed loads | Temporal worker |
-| Backend | Rust | Planned | The frontend's single entry point | GraphQL |
-| Users Service | Not decided | Planned | Accounts, MAL and AniList logins, anime lists | gRPC |
-| Agent Service | Python | Planned | Every AI call: Jev's review answer suggestions for seed cleaning, writing the AI-only text fields as a Temporal worker on vLLM and SearXNG, and later natural-language search | Temporal (`agent-service`), gRPC for review suggestions and search |
+| `crates/postgres_service` | Rust | Built, public read methods planned | The catalogue database's only owner | gRPC |
+| `crates/update_service` | Rust | Built, refresh requests from the backend planned (ECHO-238) | Temporal workers for refreshes, episode tracking, sweeps, synopses and seed loads | Temporal worker, gRPC on `:8006` for refresh requests (planned) |
+| Backend | Rust | Planned | The frontend's single entry point | GraphQL, with a few HTTP routes such as image search |
+| Users Service | Rust | Planned | Accounts, sign-in, anime lists, and list sync with MAL, AniList and Kitsu | gRPC on `:8008` |
+| `apps/agent_service` | Python | Review suggestions built, the rest planned | Every AI call: Jev's review answer suggestions for seed cleaning, writing the AI-only text fields as a Temporal worker on vLLM and SearXNG, and later natural-language search | Temporal (`agent-service`), gRPC for review suggestions and search |
 | Notification Service | Not decided | Planned | Episode and status notifications | NATS consumer |
 | Frontend | Not decided | Planned | The website | Calls the backend |
 
-The Agent Service is built new in `apps/agent_service/`, with its logic in two libraries under `libs/`, `agent_orchestration` and `agent_workflows`, like the other services.
+The planned parts of the Agent Service keep their logic in two libraries under `libs/`, `agent_orchestration` and `agent_workflows`, like the other services.
 
 The review page moves to PostgreSQL once the approval queue is built. It then serves one multi-user queue for review cases, risky changes and edits users suggest, with reviewer roles and an approval history.
 
@@ -113,7 +128,7 @@ All published by the PostgreSQL Service outbox. See [[event_driven_architecture#
 
 | Subject | Sent when | Consumers |
 |---------|-----------|-----------|
-| `anime.created`, `episode.created`, `character.created` | The entity is saved for the first time | Vector Service, later "recently added" and new-anime notifications |
+| `anime.created`, `episode.created`, `character.created` | The entity is saved for the first time | Vector Service, later new-anime notifications |
 | `anime.updated`, `episode.updated`, `character.updated` | An existing entity is saved with changes | Vector Service |
 | `anime.deleted`, `episode.deleted`, `character.deleted` | The entity is removed, such as a work merged into another | Vector Service |
 | `notification.episode.aired` | Episode tracking confirmed an episode aired | Notification Service |
@@ -136,12 +151,14 @@ Frontend → Backend
 ### Opening a page
 ```
 Frontend → Backend
-  reads the entity from its cache, else PostgreSQL Service (GetAnime, GetEpisode or GetCharacter)
-  returns the stored entity at once; the view writes nothing
-  if due (next_refresh_at has passed), and the visitor is not a bot:
-    Backend starts its refresh workflow (USE_EXISTING, priority 1), under a cap per minute
-    the next view shows the refreshed data
-  the cache drops an entity when its catalogue event arrives, with a short expiry as a fallback
+  reads the entity from its in-memory cache, else PostgreSQL Service (GetAnimeDetail, GetEpisode or GetCharacter)
+  returns the stored entity at once; the read writes nothing and starts nothing
+  cached entities expire by time: refreshed in the background after 45 seconds, never fresh past 60 seconds
+  if due (next_refresh_at has passed), the reply carries a signed refreshHintToken
+Browser, after the page has loaded and only when it has a token
+  → Backend (POST /api/v1/refresh-hint) checks the token and the visitor's limit, and ignores known bots
+  → Update Service (RequestRefresh on :8006) applies the cap per minute and starts the refresh workflow (priority 1)
+  a later view shows the refreshed data
 ```
 
 ### Refresh
@@ -200,7 +217,7 @@ Tracked in the Linear initiative "Catalogue platform". Cleanup issues follow the
 3. **Update Service** refresh workflows, `SweepCatalogueWorkflow` and episode tracking, with queue rate limits, priority and fairness. ~~ECHO-95~~, ~~ECHO-111~~, ~~ECHO-112~~, ~~ECHO-113~~, ~~ECHO-117~~, ~~ECHO-118~~, ~~ECHO-119~~
 4. **Cleaned seed and seed load**: write `cleaned_seed.jsonl`, then `LoadSeedReleaseWorkflow`; then the character list, built from works' character lists, and its load. ~~ECHO-92~~, ~~ECHO-120~~, ECHO-135
 5. **Vector Service consumers** for the catalogue events, with the version stored in each point. ~~ECHO-90~~, ~~ECHO-106~~, ECHO-114, ECHO-121, ECHO-122
-6. **Backend**, once GraphQL or REST is decided. Backend project
+6. **Backend**, a GraphQL service in Rust. Backend project
 7. **Approval queue** in PostgreSQL, and the review page moved onto it. Approval queue project
 8. **Knowledge graph** reads and franchises, with the franchise link check sending its candidates to the approval queue. P-ECHO-22
 9. **Agent Service** for every AI-only field (P-ECHO-14), then the **Users Service** and **Notification Service**. ~~ECHO-154 (design)~~, ~~ECHO-156 (first spike)~~, ~~ECHO-157 to ECHO-161~~, ECHO-162 to ECHO-165, ~~ECHO-166~~, ~~ECHO-168~~ (schema, merges, PostgreSQL and Enrichment methods, the refresh's run start, alerts, proto stubs), ECHO-167 (approvals), ECHO-171 to ECHO-175 (vLLM/SearXNG infra, `libs/agent_orchestration`, `libs/agent_workflows`, `apps/agent_service` worker, feel pass), ECHO-91, ECHO-96, ECHO-115; Users Service and Notification Service projects
