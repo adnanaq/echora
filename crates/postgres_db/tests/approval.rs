@@ -692,10 +692,26 @@ async fn decide_approval_changes_only_request_of_its_page(pool: PgPool) {
     let work_page = build_mal_page_key(EntityType::Anime, "40");
     let character_page = build_mal_page_key(EntityType::Character, "40");
     let other_work_page = build_mal_page_key(EntityType::Anime, "41");
-    for page_key in [&work_page, &character_page, &other_work_page] {
+    let [anilist_work_page, anilist_character_page] = [EntityType::Anime, EntityType::Character]
+        .map(|entity_type| {
+            PageKey::new(Provider::AniList, entity_type, "40").expect("valid page key")
+        });
+    for page_key in [
+        &work_page,
+        &character_page,
+        &other_work_page,
+        &anilist_work_page,
+        &anilist_character_page,
+    ] {
         open_dead_page_request(&pool, page_key).await;
     }
-    let [work_id, character_id, other_work_id]: [i64; 3] = read_open_request_ids(&pool)
+    let [
+        work_id,
+        character_id,
+        other_work_id,
+        anilist_work_id,
+        anilist_character_id,
+    ]: [i64; 5] = read_open_request_ids(&pool)
         .await
         .try_into()
         .expect("one request per page");
@@ -705,18 +721,27 @@ async fn decide_approval_changes_only_request_of_its_page(pool: PgPool) {
         .expect("approve the work page's request");
     assert_eq!(
         read_open_request_ids(&pool).await,
-        [character_id, other_work_id]
+        [
+            character_id,
+            other_work_id,
+            anilist_work_id,
+            anilist_character_id
+        ]
     );
     assert!(read_missing_state(&pool, &work_page).await.0);
     assert!(!read_missing_state(&pool, &character_page).await.0);
     assert!(!read_missing_state(&pool, &other_work_page).await.0);
+    assert!(!read_missing_state(&pool, &anilist_work_page).await.0);
 
     record_found(&pool, &character_page, Utc::now()).await;
-    assert_eq!(read_open_request_ids(&pool).await, [other_work_id]);
+    assert_eq!(
+        read_open_request_ids(&pool).await,
+        [other_work_id, anilist_work_id, anilist_character_id]
+    );
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn decide_approval_concurrent_not_found_answers_open_one_request(pool: PgPool) {
+async fn record_page_observation_concurrent_not_found_answers_open_one_request(pool: PgPool) {
     for attempt in 1..=10 {
         let page_key = build_mal_page_key(EntityType::Anime, &attempt.to_string());
         record_not_found(&pool, &page_key, Utc::now() - Duration::days(10)).await;

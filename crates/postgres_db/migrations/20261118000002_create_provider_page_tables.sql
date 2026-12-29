@@ -98,7 +98,7 @@ DECLARE
 BEGIN
   SELECT string_agg(approval_request_id::text, ', ' ORDER BY approval_request_id)
   INTO request_ids
-  FROM dead_page_review
+  FROM public.dead_page_review
   WHERE provider = OLD.provider AND entity_type = OLD.entity_type AND address = OLD.address;
 
   IF request_ids IS NOT NULL THEN
@@ -108,7 +108,7 @@ BEGIN
         'cannot delete provider page %s:%s:%s while approval requests are about it: %s',
         OLD.provider, OLD.entity_type, OLD.address, request_ids
       ),
-      HINT = 'Delete these rows of approval_request first, then the page.',
+      HINT = 'Delete these rows of approval_request first.',
       TABLE = 'dead_page_review',
       CONSTRAINT = 'dead_page_review_page_fkey';
   END IF;

@@ -1988,7 +1988,15 @@ async fn migrations_every_identifier_fits_without_truncation(
            WHERE relnamespace = 'public'::regnamespace AND octet_length(relname::text) >= 63
            UNION ALL
            SELECT conname::text FROM pg_constraint
-           WHERE connamespace = 'public'::regnamespace AND octet_length(conname::text) >= 63"#
+           WHERE connamespace = 'public'::regnamespace AND octet_length(conname::text) >= 63
+           UNION ALL
+           SELECT proname::text FROM pg_proc
+           WHERE pronamespace = 'public'::regnamespace AND octet_length(proname::text) >= 63
+           UNION ALL
+           SELECT tgname::text FROM pg_trigger
+           JOIN pg_class ON pg_class.oid = tgrelid
+           WHERE relnamespace = 'public'::regnamespace AND NOT tgisinternal
+             AND octet_length(tgname::text) >= 63"#
     )
     .fetch_all(&pool)
     .await?;
@@ -2329,13 +2337,17 @@ async fn dead_page_review_second_open_review_without_lock_refused(
 ) -> Result<(), Error> {
     sqlx::query(
         "INSERT INTO provider_page (provider, entity_type, address)
-         VALUES ('mal', 'anime', '21'), ('mal', 'anime', '22'), ('mal', 'character', '21')",
+         VALUES ('mal', 'anime', '21'), ('mal', 'anime', '22'), ('mal', 'character', '21'),
+                ('anilist', 'anime', '21')",
     )
     .execute(&pool)
     .await?;
+    assert_index_exists(&pool, "dead_page_review", "dead_page_review_open_page_key").await?;
+    assert_index_exists(&pool, "dead_page_review", "dead_page_review_page_idx").await?;
     let first_request_id = insert_test_approval_request(&pool, ApprovalKind::DeadPage).await?;
     let second_request_id = insert_test_approval_request(&pool, ApprovalKind::DeadPage).await?;
     let character_request_id = insert_test_approval_request(&pool, ApprovalKind::DeadPage).await?;
+    let anilist_request_id = insert_test_approval_request(&pool, ApprovalKind::DeadPage).await?;
 
     insert_test_dead_page_review(&pool, first_request_id, "21").await?;
     assert_unique_violation(
@@ -2345,9 +2357,10 @@ async fn dead_page_review_second_open_review_without_lock_refused(
     insert_test_dead_page_review(&pool, second_request_id, "22").await?;
     sqlx::query(
         "INSERT INTO dead_page_review (approval_request_id, approval_status, provider, entity_type, address)
-         VALUES ($1, 'open', 'mal', 'character', '21')",
+         VALUES ($1, 'open', 'mal', 'character', '21'), ($2, 'open', 'anilist', 'anime', '21')",
     )
     .bind(character_request_id)
+    .bind(anilist_request_id)
     .execute(&pool)
     .await?;
 
@@ -2355,7 +2368,8 @@ async fn dead_page_review_second_open_review_without_lock_refused(
         sqlx::query(
             "UPDATE approval_request SET status = $1
              WHERE id = (SELECT approval_request_id FROM dead_page_review
-                         WHERE entity_type = 'anime' AND address = '21' AND approval_status = 'open')",
+                         WHERE provider = 'mal' AND entity_type = 'anime' AND address = '21'
+                           AND approval_status = 'open')",
         )
         .bind(decided_status)
         .execute(&pool)
@@ -2365,7 +2379,8 @@ async fn dead_page_review_second_open_review_without_lock_refused(
     }
     let page_review_statuses: Vec<String> = sqlx::query_scalar(
         "SELECT approval_status FROM dead_page_review
-         WHERE entity_type = 'anime' AND address = '21' ORDER BY approval_request_id",
+         WHERE provider = 'mal' AND entity_type = 'anime' AND address = '21'
+         ORDER BY approval_request_id",
     )
     .fetch_all(&pool)
     .await?;
@@ -2468,7 +2483,7 @@ async fn provider_page_delete_refused_until_its_approval_requests_are_deleted(
 ) -> Result<(), Error> {
     sqlx::query(
         "INSERT INTO provider_page (provider, entity_type, address)
-         VALUES ('mal', 'anime', '21'), ('mal', 'anime', '22')",
+         VALUES ('mal', 'anime', '21'), ('mal', 'anime', '22'), ('mal', 'anime', '23')",
     )
     .execute(&pool)
     .await?;
@@ -2498,7 +2513,7 @@ async fn provider_page_delete_refused_until_its_approval_requests_are_deleted(
         refusal
             .downcast_ref::<sqlx::postgres::PgDatabaseError>()
             .hint(),
-        Some("Delete these rows of approval_request first, then the page.")
+        Some("Delete these rows of approval_request first.")
     );
     assert_eq!(read_dead_page_review_states(&pool).await?, review_states);
 
@@ -2506,6 +2521,17 @@ async fn provider_page_delete_refused_until_its_approval_requests_are_deleted(
         .execute(&pool)
         .await?;
     assert_eq!(unreviewed_delete.rows_affected(), 1);
+
+    let mut transaction = pool.begin().await?;
+    sqlx::query("SET LOCAL search_path = ''")
+        .execute(&mut *transaction)
+        .await?;
+    let delete_without_search_path =
+        sqlx::query("DELETE FROM public.provider_page WHERE address = '23'")
+            .execute(&mut *transaction)
+            .await?;
+    assert_eq!(delete_without_search_path.rows_affected(), 1);
+    transaction.rollback().await?;
 
     // The foreign key refuses the delete by itself when the trigger did not see the review.
     let mut transaction = pool.begin().await?;
