@@ -116,7 +116,7 @@ pub use outbox::{OutboxRowState, insert_test_outbox_row, read_outbox_row_state};
 #[doc(inline)]
 pub use provider_page::{
     FetchOutcome, PageObservation, PageResponse, PageSource, compute_responses_hash,
-    encode_page_key_proto, record_page_observation,
+    record_page_observation,
 };
 #[doc(inline)]
 pub use scheduling::{

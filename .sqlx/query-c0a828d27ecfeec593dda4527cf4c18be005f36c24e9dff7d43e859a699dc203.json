@@ -1,0 +1,64 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT request.kind AS \"kind: ApprovalKind\",\n                  review.provider AS \"provider?\",\n                  review.entity_type AS \"entity_type?\",\n                  review.address AS \"address?\"\n           FROM approval_request request\n           LEFT JOIN dead_page_review review ON review.approval_request_id = request.id\n           WHERE request.id = $1",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "kind: ApprovalKind",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "approval_request",
+            "name": "kind"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "provider?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "dead_page_review",
+            "name": "provider"
+          }
+        }
+      },
+      {
+        "ordinal": 2,
+        "name": "entity_type?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "dead_page_review",
+            "name": "entity_type"
+          }
+        }
+      },
+      {
+        "ordinal": 3,
+        "name": "address?",
+        "type_info": "Text",
+        "origin": {
+          "Table": {
+            "table": "dead_page_review",
+            "name": "address"
+          }
+        }
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Int8"
+      ]
+    },
+    "nullable": [
+      false,
+      true,
+      true,
+      true
+    ]
+  },
+  "hash": "c0a828d27ecfeec593dda4527cf4c18be005f36c24e9dff7d43e859a699dc203"
+}

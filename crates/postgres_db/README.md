@@ -9,7 +9,7 @@ The migrations in `migrations/` are the only source of the schema, and are writt
 | Migration | Tables |
 | --- | --- |
 | `..._create_lookup_and_name_tables.sql` | Lookup tables for every enum, such as `anime_type`, `provider`, `approval_kind` and `feel_type`, the shared names `genre`, `tag`, `demographic`, `content_warning`, `trait`, `atmosphere` and `mood`, and the shared codes `language` and `country` |
-| `..._create_provider_page_tables.sql` | `provider_page` and `provider_page_response`, the pages as received, and `approval_request` |
+| `..._create_provider_page_tables.sql` | `provider_page` and `provider_page_response`, the pages as received, `approval_request`, and `dead_page_review`, which names the page a `dead_page` request is about and allows one open request per page |
 | `..._create_anime_and_outbox_tables.sql` | `anime`, `anime_visible`, `anime_source`, `anime_partial_source`, `anime_field_correction`, the work AI value tables (`anime_field_ai_value`, `anime_field_ai_value_source`, `anime_field_ai_draft`, `anime_field_ai_value_attempt`) and `outbox` |
 | `..._create_anime_names_classification_images_tables.sql` | Titles, synonyms, genres, feel terms and proposals (`anime_atmosphere`, `anime_mood`, `anime_feel_proposal`, `feel_proposed_term_review`), tags, demographics, content warnings, themes and images of a work, and the shared `theme` table |
 | `..._create_anime_songs_streaming_stats_broadcast_hiatus_tables.sql` | Opening and ending songs (one `anime_theme_song` row per song, its episode ranges as one multirange), trailers, external sources, streaming sources, statistics, broadcast and hiatus history, and the shared `trailer` and `external_source` tables |

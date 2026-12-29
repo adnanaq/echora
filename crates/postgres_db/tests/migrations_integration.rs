@@ -335,7 +335,6 @@ async fn store_page_tracks_failures_and_dead_page_reviews(pool: PgPool) -> Resul
     let t0 = Utc::now() - Duration::days(7);
     let page_key =
         PageKey::new(Provider::Mal, EntityType::Anime, test_address).expect("valid page key");
-    let expected_proposal = postgres_db::encode_page_key_proto(&page_key);
 
     let failed = record_page_observation(
         &pool,
@@ -391,12 +390,19 @@ async fn store_page_tracks_failures_and_dead_page_reviews(pool: PgPool) -> Resul
     .await?;
 
     let approval_count = sqlx::query_scalar!(
-        "SELECT COUNT(*) FROM approval_request WHERE kind = 'dead_page' AND status = 'open' AND proposal = $1",
-        expected_proposal.as_slice()
+        "SELECT COUNT(*) FROM approval_request request
+         JOIN dead_page_review review ON review.approval_request_id = request.id
+         WHERE request.kind = 'dead_page' AND request.status = 'open' AND review.approval_status = 'open'
+           AND review.provider = 'mal' AND review.entity_type = 'anime' AND review.address = $1",
+        test_address
     )
     .fetch_one(&pool)
     .await?;
     assert_eq!(approval_count, Some(1));
+    assert_eq!(
+        read_dead_page_review_states(&pool).await?,
+        [("open".to_owned(), "open".to_owned())]
+    );
 
     let direct = record_page_observation(
         &pool,
@@ -418,6 +424,10 @@ async fn store_page_tracks_failures_and_dead_page_reviews(pool: PgPool) -> Resul
     .fetch_one(&pool)
     .await?;
     assert!(is_dead);
+    assert_eq!(
+        read_dead_page_review_states(&pool).await?,
+        [("approved".to_owned(), "approved".to_owned())]
+    );
 
     Ok(())
 }
@@ -429,7 +439,6 @@ async fn store_page_closes_open_dead_page_approval_on_recovery(pool: PgPool) -> 
     let t0 = Utc::now() - Duration::days(7);
     let page_key =
         PageKey::new(Provider::Mal, EntityType::Anime, test_address).expect("valid page key");
-    let expected_proposal = postgres_db::encode_page_key_proto(&page_key);
 
     record_page_observation(
         &pool,
@@ -472,12 +481,19 @@ async fn store_page_closes_open_dead_page_approval_on_recovery(pool: PgPool) -> 
     assert!(recovered.has_changed);
 
     let open_approvals_after_recovery = sqlx::query_scalar!(
-        "SELECT COUNT(*) FROM approval_request WHERE kind = 'dead_page' AND status = 'open' AND proposal = $1",
-        expected_proposal.as_slice()
+        "SELECT COUNT(*) FROM approval_request request
+         JOIN dead_page_review review ON review.approval_request_id = request.id
+         WHERE request.kind = 'dead_page' AND request.status = 'open' AND review.approval_status = 'open'
+           AND review.provider = 'mal' AND review.entity_type = 'anime' AND review.address = $1",
+        test_address
     )
     .fetch_one(&pool)
     .await?;
     assert_eq!(open_approvals_after_recovery, Some(0));
+    assert_eq!(
+        read_dead_page_review_states(&pool).await?,
+        [("rejected".to_owned(), "rejected".to_owned())]
+    );
 
     Ok(())
 }
@@ -2259,15 +2275,304 @@ async fn insert_test_approval_request(
     pool: &sqlx::PgPool,
     kind: ApprovalKind,
 ) -> Result<i64, Error> {
+    let (proposal_message, proposal) = if kind == ApprovalKind::DeadPage {
+        (None, None)
+    } else {
+        (Some("shared_proto.v1.AiDraftProposal"), Some(b"\x00"))
+    };
     let approval_request_id: i64 = sqlx::query_scalar(
         "INSERT INTO approval_request (kind, proposal_message, proposal, created_by)
-         VALUES ($1, 'shared_proto.v1.AiDraftProposal', '\\x00'::bytea, 'agent_service')
+         VALUES ($1, $2, $3, 'agent_service')
          RETURNING id",
     )
     .bind(kind.as_str())
+    .bind(proposal_message)
+    .bind(proposal.map(<[u8; 1]>::as_slice))
     .fetch_one(pool)
     .await?;
     Ok(approval_request_id)
+}
+
+/// Reads every dead-page request's status beside its review's copy, oldest first.
+async fn read_dead_page_review_states(pool: &PgPool) -> Result<Vec<(String, String)>, Error> {
+    let review_states = sqlx::query_as(
+        "SELECT request.status, review.approval_status
+         FROM approval_request request
+         JOIN dead_page_review review ON review.approval_request_id = request.id
+         ORDER BY request.id",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(review_states)
+}
+
+/// Adds an open review of a MAL work page, without the page's advisory lock.
+async fn insert_test_dead_page_review(
+    pool: &PgPool,
+    approval_request_id: i64,
+    address: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO dead_page_review (approval_request_id, approval_status, provider, entity_type, address)
+         VALUES ($1, 'open', 'mal', 'anime', $2)",
+    )
+    .bind(approval_request_id)
+    .bind(address)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn dead_page_review_second_open_review_without_lock_refused(
+    pool: PgPool,
+) -> Result<(), Error> {
+    sqlx::query(
+        "INSERT INTO provider_page (provider, entity_type, address)
+         VALUES ('mal', 'anime', '21'), ('mal', 'anime', '22'), ('mal', 'character', '21')",
+    )
+    .execute(&pool)
+    .await?;
+    let first_request_id = insert_test_approval_request(&pool, ApprovalKind::DeadPage).await?;
+    let second_request_id = insert_test_approval_request(&pool, ApprovalKind::DeadPage).await?;
+    let character_request_id = insert_test_approval_request(&pool, ApprovalKind::DeadPage).await?;
+
+    insert_test_dead_page_review(&pool, first_request_id, "21").await?;
+    assert_unique_violation(
+        insert_test_dead_page_review(&pool, second_request_id, "21").await,
+        "second open review of one page",
+    );
+    insert_test_dead_page_review(&pool, second_request_id, "22").await?;
+    sqlx::query(
+        "INSERT INTO dead_page_review (approval_request_id, approval_status, provider, entity_type, address)
+         VALUES ($1, 'open', 'mal', 'character', '21')",
+    )
+    .bind(character_request_id)
+    .execute(&pool)
+    .await?;
+
+    for decided_status in ["rejected", "approved"] {
+        sqlx::query(
+            "UPDATE approval_request SET status = $1
+             WHERE id = (SELECT approval_request_id FROM dead_page_review
+                         WHERE entity_type = 'anime' AND address = '21' AND approval_status = 'open')",
+        )
+        .bind(decided_status)
+        .execute(&pool)
+        .await?;
+        let next_request_id = insert_test_approval_request(&pool, ApprovalKind::DeadPage).await?;
+        insert_test_dead_page_review(&pool, next_request_id, "21").await?;
+    }
+    let page_review_statuses: Vec<String> = sqlx::query_scalar(
+        "SELECT approval_status FROM dead_page_review
+         WHERE entity_type = 'anime' AND address = '21' ORDER BY approval_request_id",
+    )
+    .fetch_all(&pool)
+    .await?;
+    assert_eq!(page_review_statuses, ["rejected", "approved", "open"]);
+
+    assert_unique_violation(
+        sqlx::query("UPDATE approval_request SET status = 'open' WHERE id = $1")
+            .bind(first_request_id)
+            .execute(&pool)
+            .await,
+        "reopening a decided request beside an open one",
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn dead_page_review_row_not_matching_request_or_page_refused(
+    pool: PgPool,
+) -> Result<(), Error> {
+    sqlx::query(
+        "INSERT INTO provider_page (provider, entity_type, address) VALUES ('mal', 'anime', '21')",
+    )
+    .execute(&pool)
+    .await?;
+    let dead_page_id = insert_test_approval_request(&pool, ApprovalKind::DeadPage).await?;
+    let ai_draft_id = insert_test_approval_request(&pool, ApprovalKind::AiDraft).await?;
+
+    assert_foreign_key_violation(
+        insert_test_dead_page_review(&pool, dead_page_id, "404").await,
+        "review of a page that is not stored",
+    );
+    assert_foreign_key_violation(
+        insert_test_dead_page_review(&pool, i64::MAX, "21").await,
+        "review of an unknown request",
+    );
+    assert_foreign_key_violation(
+        insert_test_dead_page_review(&pool, ai_draft_id, "21").await,
+        "review of a request of another kind",
+    );
+    assert_check_violation(
+        sqlx::query(
+            "INSERT INTO dead_page_review
+                 (approval_request_id, approval_kind, approval_status, provider, entity_type, address)
+             VALUES ($1, 'ai_draft', 'open', 'mal', 'anime', '21')",
+        )
+        .bind(ai_draft_id)
+        .execute(&pool)
+        .await,
+        "review naming another kind",
+    );
+    assert_foreign_key_violation(
+        sqlx::query(
+            "INSERT INTO dead_page_review (approval_request_id, approval_status, provider, entity_type, address)
+             VALUES ($1, 'approved', 'mal', 'anime', '21')",
+        )
+        .bind(dead_page_id)
+        .execute(&pool)
+        .await,
+        "review status that differs from its open request",
+    );
+
+    insert_test_dead_page_review(&pool, dead_page_id, "21").await?;
+    assert_foreign_key_violation(
+        sqlx::query("UPDATE dead_page_review SET approval_status = 'rejected'")
+            .execute(&pool)
+            .await,
+        "review status changed without its request",
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn dead_page_review_deleted_with_its_request(pool: PgPool) -> Result<(), Error> {
+    sqlx::query(
+        "INSERT INTO provider_page (provider, entity_type, address)
+         VALUES ('mal', 'anime', '21'), ('mal', 'anime', '22')",
+    )
+    .execute(&pool)
+    .await?;
+    let deleted_request_id = insert_test_approval_request(&pool, ApprovalKind::DeadPage).await?;
+    let kept_request_id = insert_test_approval_request(&pool, ApprovalKind::DeadPage).await?;
+    insert_test_dead_page_review(&pool, deleted_request_id, "21").await?;
+    insert_test_dead_page_review(&pool, kept_request_id, "22").await?;
+
+    sqlx::query("DELETE FROM approval_request WHERE id = $1")
+        .bind(deleted_request_id)
+        .execute(&pool)
+        .await?;
+    let remaining_addresses: Vec<String> =
+        sqlx::query_scalar("SELECT address FROM dead_page_review")
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(remaining_addresses, ["22"]);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn provider_page_delete_refused_until_its_approval_requests_are_deleted(
+    pool: PgPool,
+) -> Result<(), Error> {
+    sqlx::query(
+        "INSERT INTO provider_page (provider, entity_type, address)
+         VALUES ('mal', 'anime', '21'), ('mal', 'anime', '22')",
+    )
+    .execute(&pool)
+    .await?;
+    let decided_request_id = insert_test_approval_request(&pool, ApprovalKind::DeadPage).await?;
+    insert_test_dead_page_review(&pool, decided_request_id, "21").await?;
+    sqlx::query("UPDATE approval_request SET status = 'rejected' WHERE id = $1")
+        .bind(decided_request_id)
+        .execute(&pool)
+        .await?;
+    let open_request_id = insert_test_approval_request(&pool, ApprovalKind::DeadPage).await?;
+    insert_test_dead_page_review(&pool, open_request_id, "21").await?;
+    let review_states = read_dead_page_review_states(&pool).await?;
+    let delete_page = "DELETE FROM provider_page WHERE address = '21'";
+
+    let refusal = sqlx::query(delete_page).execute(&pool).await.unwrap_err();
+    let refusal = refusal.as_database_error().unwrap();
+    assert_eq!(
+        refusal.message(),
+        format!(
+            "cannot delete provider page mal:anime:21 while approval requests are about it: \
+             {decided_request_id}, {open_request_id}"
+        )
+    );
+    assert_eq!(refusal.code().as_deref(), Some("23001"));
+    assert_eq!(refusal.constraint(), Some("dead_page_review_page_fkey"));
+    assert_eq!(
+        refusal
+            .downcast_ref::<sqlx::postgres::PgDatabaseError>()
+            .hint(),
+        Some("Delete these rows of approval_request first, then the page.")
+    );
+    assert_eq!(read_dead_page_review_states(&pool).await?, review_states);
+
+    let unreviewed_delete = sqlx::query("DELETE FROM provider_page WHERE address = '22'")
+        .execute(&pool)
+        .await?;
+    assert_eq!(unreviewed_delete.rows_affected(), 1);
+
+    // The foreign key refuses the delete by itself when the trigger did not see the review.
+    let mut transaction = pool.begin().await?;
+    sqlx::query("ALTER TABLE provider_page DISABLE TRIGGER provider_page_refuse_reviewed_delete")
+        .execute(&mut *transaction)
+        .await?;
+    let foreign_key_refusal = sqlx::query(delete_page)
+        .execute(&mut *transaction)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        foreign_key_refusal
+            .as_database_error()
+            .and_then(|error| error.constraint()),
+        Some("dead_page_review_page_fkey")
+    );
+    transaction.rollback().await?;
+
+    sqlx::query("DELETE FROM approval_request WHERE id = ANY($1)")
+        .bind([decided_request_id, open_request_id])
+        .execute(&pool)
+        .await?;
+    let page_delete = sqlx::query(delete_page).execute(&pool).await?;
+    assert_eq!(page_delete.rows_affected(), 1);
+    assert_eq!(read_dead_page_review_states(&pool).await?, []);
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn approval_request_proposal_required_for_every_kind_but_dead_page(
+    pool: PgPool,
+) -> Result<(), Error> {
+    for kind in ApprovalKind::ALL {
+        for (proposal_message, proposal) in [
+            (None, None),
+            (Some("shared_proto.v1.PageKey"), Some(b"\x00".as_slice())),
+            (Some("shared_proto.v1.PageKey"), Some(b"".as_slice())),
+            (Some("shared_proto.v1.PageKey"), None),
+            (None, Some(b"\x00".as_slice())),
+        ] {
+            let has_proposal = proposal_message.is_some() && proposal.is_some();
+            let has_no_proposal = proposal_message.is_none() && proposal.is_none();
+            let is_allowed = if kind == ApprovalKind::DeadPage {
+                has_no_proposal
+            } else {
+                has_proposal
+            };
+            let inserted_request = sqlx::query(
+                "INSERT INTO approval_request (kind, proposal_message, proposal, created_by)
+                 VALUES ($1, $2, $3, 'test')",
+            )
+            .bind(kind.as_str())
+            .bind(proposal_message)
+            .bind(proposal)
+            .execute(&pool)
+            .await;
+            if is_allowed {
+                inserted_request?;
+            } else {
+                assert_check_violation(
+                    inserted_request,
+                    &format!("{kind} with {proposal_message:?} and {proposal:?}"),
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn assert_index_exists(

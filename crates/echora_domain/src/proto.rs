@@ -119,6 +119,8 @@ impl TryFrom<ProtoPageKey> for PageKey {
 
 #[cfg(test)]
 mod tests {
+    use prost::Message as _;
+
     use super::*;
 
     #[test]
@@ -154,18 +156,49 @@ mod tests {
 
     #[test]
     fn page_key_proto_round_trips_every_entity_type() {
-        for (entity_type, address) in [
-            (EntityType::Anime, "40"),
-            (EntityType::Character, "40"),
-            (EntityType::Episode, "40:1"),
+        for (provider, entity_type, address, provider_name, entity_type_number) in [
+            (Provider::Mal, EntityType::Anime, "40", "mal", 1),
+            (Provider::Mal, EntityType::Character, "40", "mal", 2),
+            (Provider::Mal, EntityType::Episode, "40:1", "mal", 3),
+            (
+                Provider::Kitsu,
+                EntityType::Character,
+                "cowboy-bebop",
+                "kitsu",
+                2,
+            ),
+            (
+                Provider::Kitsu,
+                EntityType::Episode,
+                "cowboy-bebop",
+                "kitsu",
+                3,
+            ),
         ] {
-            let page_key = PageKey::new(Provider::Mal, entity_type, address).unwrap();
+            let page_key = PageKey::new(provider, entity_type, address).unwrap();
             let proto_page_key = ProtoPageKey::from(&page_key);
-            assert_eq!(proto_page_key.provider, "mal");
+            assert_eq!(proto_page_key.provider, provider_name);
+            assert_eq!(proto_page_key.entity_type, entity_type_number);
             assert_eq!(proto_page_key.address, address);
             assert_eq!(ProtoPageKey::from(page_key.clone()), proto_page_key);
             assert_eq!(PageKey::try_from(proto_page_key).unwrap(), page_key);
         }
+    }
+
+    #[test]
+    fn page_key_proto_keeps_wire_format() {
+        let page_key = PageKey::new(Provider::Mal, EntityType::Anime, "21").unwrap();
+        let encoded_page_key = ProtoPageKey::from(&page_key).encode_to_vec();
+        // provider "mal" (field 1), entity type ANIME = 1 (field 2), address "21" (field 3)
+        assert_eq!(encoded_page_key, b"\x0a\x03mal\x10\x01\x1a\x0221");
+        assert_eq!(
+            ProtoPageKey::decode(encoded_page_key.as_slice()),
+            Ok(ProtoPageKey {
+                provider: "mal".to_owned(),
+                entity_type: 1,
+                address: "21".to_owned(),
+            })
+        );
     }
 
     #[test]

@@ -549,18 +549,48 @@ async fn decide_approval_page_found_again_returns_precondition_failed(pool: PgPo
 async fn decide_approval_invalid_request_returns_error(pool: PgPool) {
     let page_key = build_mal_page_key(EntityType::Anime, "21");
     let approval_request_id = open_dead_page_request(&pool, &page_key).await;
-    let [other_kind_id, malformed_id, empty_key_id]: [i64; 3] = sqlx::query_scalar(
+    let [
+        other_kind_id,
+        malformed_id,
+        unknown_provider_id,
+        missing_review_id,
+    ]: [i64; 4] = sqlx::query_scalar(
         "INSERT INTO approval_request (kind, proposal_message, proposal, created_by)
          VALUES ('link_check', 'shared_proto.v1.PageKey', '\\x00', 'test'),
-                ('dead_page', 'shared_proto.v1.PageKey', '\\x00', 'test'),
-                ('dead_page', 'shared_proto.v1.PageKey', '', 'test')
+                ('dead_page', NULL, NULL, 'test'),
+                ('dead_page', NULL, NULL, 'test'),
+                ('dead_page', NULL, NULL, 'test')
          RETURNING id",
     )
     .fetch_all(&pool)
     .await
     .expect("insert the requests")
     .try_into()
-    .expect("three requests");
+    .expect("four requests");
+    sqlx::query("INSERT INTO provider (value) VALUES ('crunchyroll')")
+        .execute(&pool)
+        .await
+        .expect("add a provider the code does not know");
+    for (unreadable_id, provider, address) in [
+        (malformed_id, "mal", "bad"),
+        (unknown_provider_id, "crunchyroll", "21"),
+    ] {
+        sqlx::query(
+            "WITH page AS (
+                 INSERT INTO provider_page (provider, entity_type, address)
+                 VALUES ($2, 'anime', $3)
+             )
+             INSERT INTO dead_page_review
+                 (approval_request_id, approval_status, provider, entity_type, address)
+             VALUES ($1, 'open', $2, 'anime', $3)",
+        )
+        .bind(unreadable_id)
+        .bind(provider)
+        .bind(address)
+        .execute(&pool)
+        .await
+        .expect("insert the review of an unreadable page");
+    }
     let blank_reviewer = DecideApprovalInput {
         decided_by: "  ".to_owned(),
         ..build_decision(approval_request_id, ApprovalDecision::Approved)
@@ -571,7 +601,7 @@ async fn decide_approval_invalid_request_returns_error(pool: PgPool) {
         ..build_decision(approval_request_id, ApprovalDecision::Approved)
     };
 
-    let refused_decisions: [RefusedDecision; 6] = [
+    let refused_decisions: [RefusedDecision; 7] = [
         (unstorable_reviewer, Error::is_invalid_argument, ""),
         (blank_reviewer, Error::is_invalid_argument, "decided_by"),
         (
@@ -587,12 +617,17 @@ async fn decide_approval_invalid_request_returns_error(pool: PgPool) {
         (
             build_decision(malformed_id, ApprovalDecision::Approved),
             Error::is_corrupt_data,
-            "is not a page key",
+            "page mal:anime:bad of approval request",
         ),
         (
-            build_decision(empty_key_id, ApprovalDecision::Approved),
+            build_decision(unknown_provider_id, ApprovalDecision::Approved),
             Error::is_corrupt_data,
             "unknown provider",
+        ),
+        (
+            build_decision(missing_review_id, ApprovalDecision::Approved),
+            Error::is_corrupt_data,
+            "has no dead_page_review row",
         ),
     ];
     for (input, is_expected_kind, expected_message) in refused_decisions {
@@ -611,7 +646,8 @@ async fn decide_approval_invalid_request_returns_error(pool: PgPool) {
             approval_request_id,
             other_kind_id,
             malformed_id,
-            empty_key_id
+            unknown_provider_id,
+            missing_review_id
         ]
     );
     assert!(!read_missing_state(&pool, &page_key).await.0);
@@ -648,6 +684,56 @@ async fn decide_approval_concurrent_opposite_decisions_apply_one(pool: PgPool) {
             read_missing_state(&pool, &page_key).await.0,
             approve_outcome.is_ok()
         );
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn decide_approval_changes_only_request_of_its_page(pool: PgPool) {
+    let work_page = build_mal_page_key(EntityType::Anime, "40");
+    let character_page = build_mal_page_key(EntityType::Character, "40");
+    let other_work_page = build_mal_page_key(EntityType::Anime, "41");
+    for page_key in [&work_page, &character_page, &other_work_page] {
+        open_dead_page_request(&pool, page_key).await;
+    }
+    let [work_id, character_id, other_work_id]: [i64; 3] = read_open_request_ids(&pool)
+        .await
+        .try_into()
+        .expect("one request per page");
+
+    decide_approval(&pool, &build_decision(work_id, ApprovalDecision::Approved))
+        .await
+        .expect("approve the work page's request");
+    assert_eq!(
+        read_open_request_ids(&pool).await,
+        [character_id, other_work_id]
+    );
+    assert!(read_missing_state(&pool, &work_page).await.0);
+    assert!(!read_missing_state(&pool, &character_page).await.0);
+    assert!(!read_missing_state(&pool, &other_work_page).await.0);
+
+    record_found(&pool, &character_page, Utc::now()).await;
+    assert_eq!(read_open_request_ids(&pool).await, [other_work_id]);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn decide_approval_concurrent_not_found_answers_open_one_request(pool: PgPool) {
+    for attempt in 1..=10 {
+        let page_key = build_mal_page_key(EntityType::Anime, &attempt.to_string());
+        record_not_found(&pool, &page_key, Utc::now() - Duration::days(10)).await;
+
+        tokio::join!(
+            record_not_found(&pool, &page_key, Utc::now() - Duration::days(8)),
+            record_not_found(&pool, &page_key, Utc::now() - Duration::days(7)),
+            record_not_found(&pool, &page_key, Utc::now() - Duration::days(6))
+        );
+
+        assert_eq!(
+            read_open_request_ids(&pool).await.len(),
+            1,
+            "attempt {attempt}"
+        );
+        record_found(&pool, &page_key, Utc::now()).await;
+        assert_eq!(read_open_request_ids(&pool).await, Vec::<i64>::new());
     }
 }
 
