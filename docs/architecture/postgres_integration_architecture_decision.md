@@ -357,7 +357,7 @@ None of these loses or corrupts data today. The issue that fixes each one is in 
 
 **M3. Temporary database failures look like bugs.** (ECHO-198)
 
-- `db/error.rs:353-385` classifies `40001` but not `40P01` (deadlock). `PoolTimedOut`, `PoolClosed` and `Io` also become `INTERNAL`. `23502` and `23P01` are unclassified.
+- `db/error.rs:353-385` classifies `40001` but not `40P01` (deadlock). `PoolTimedOut`, `PoolClosed` and `Io` also become `INTERNAL`. `23001` (a delete that `ON DELETE RESTRICT` refuses), `23502` and `23P01` are unclassified.
 - *Effect today is small:* `update_service` retries `INTERNAL` and `UNAVAILABLE` alike, and `crates/postgres_service/README.md:56` documents "anything else" as `INTERNAL` and retried. The cost is in alerting and for any future caller.
 - *Fix:* add an `is_unavailable()` class that maps to `UNAVAILABLE`, and update the README table and the tests that pin the old mapping.
 
@@ -463,7 +463,7 @@ Each row was checked against documentation or source for the pinned version.
 
 | Where | Today | Built-in | Reference |
 | --- | --- | --- | --- |
-| `db/provider_page.rs:919-951` | `SELECT EXISTS`, then `INSERT`, comparing encoded bytes | A side table with the page's columns and a unique index `WHERE status = 'open'`. A foreign key with `ON UPDATE CASCADE` keeps its status equal to the request's | [Partial indexes](https://www.postgresql.org/docs/19/indexes-partial.html), [foreign keys](https://www.postgresql.org/docs/19/ddl-constraints.html#DDL-CONSTRAINTS-FK) |
+| ~~`db/provider_page.rs:919-951`~~ | ~~`SELECT EXISTS`, then `INSERT`, comparing encoded bytes~~ | ~~A side table with the page's columns and a unique index `WHERE approval_status = 'open'`. A foreign key with `ON UPDATE CASCADE` keeps its status equal to the request's~~ | ~~[Partial indexes](https://www.postgresql.org/docs/19/indexes-partial.html), [foreign keys](https://www.postgresql.org/docs/19/ddl-constraints.html#DDL-CONSTRAINTS-FK)~~ |
 | ~~`db/lib.rs:128-134`~~ | ~~No time limits~~ | ~~`PgConnectOptions::options` with `statement_timeout` and `lock_timeout`; `PoolOptions::acquire_timeout` (30 s by default)~~ | ~~[`PgConnectOptions`](https://docs.rs/sqlx/0.9.1/sqlx/postgres/struct.PgConnectOptions.html), [`PoolOptions`](https://docs.rs/sqlx/0.9.1/sqlx/pool/struct.PoolOptions.html), [PostgreSQL timeouts](https://www.postgresql.org/docs/19/runtime-config-client.html)~~ |
 | `db/error.rs:353-385` | Two hand-checked codes | `DatabaseError::kind()` covers unique, foreign key, not-null, check and exclusion. `40P01`, `55P03` and `57014` still need `code()` | [`DatabaseError`](https://docs.rs/sqlx/0.9.1/sqlx/error/trait.DatabaseError.html), [error codes](https://www.postgresql.org/docs/19/errcodes-appendix.html) |
 | `db/anime_relations.rs:1123-1131`, `1214-1231`, `1280-1291` | Query per cross-reference | One statement over `UNNEST($1::text[], $2::text[])`. The upserts can keep `ON CONFLICT DO SELECT` (new in PostgreSQL 19, already used here) | [`INSERT`](https://www.postgresql.org/docs/19/sql-insert.html), [array functions](https://www.postgresql.org/docs/19/functions-array.html) |
@@ -604,7 +604,7 @@ These pin behaviour that a planned fix changes. A failure here is expected; a fa
 The struck-through ones are built. The others come with the change they protect.
 
 1. ~~An `INTERNAL` status contains no driver text, and the server logs the error. (ECHO-196)~~
-2. `40P01`, `23502`, `23P01`, `55P03` and `57014` are classified as intended. (ECHO-198)
+2. `40P01`, `23001`, `23502`, `23P01`, `55P03` and `57014` are classified as intended. (ECHO-198)
 3. ~~A blocked statement ends at the configured limit and its connection returns to the pool. The test must use `connect_pool`, not the pool from `#[sqlx::test]`. (ECHO-197)~~
 4. ~~The database refuses a second open review for one page, without relying on the advisory lock. (ECHO-200)~~
 5. ~~A fixed hash for a filled-in anime, episode and character. (ECHO-195)~~
