@@ -1,11 +1,11 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT\n            provider,\n            title,\n            aired_at,\n            duration_seconds,\n            is_filler,\n            is_recap\n        FROM episode_list_entry\n        WHERE episode_id = $1\n        ORDER BY provider\n        ",
+  "query": "\n        SELECT\n            provider AS \"provider!: Provider\",\n            title,\n            aired_at,\n            duration_seconds,\n            is_filler,\n            is_recap\n        FROM episode_list_entry\n        WHERE episode_id = $1\n        ORDER BY provider\n        ",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "provider",
+        "name": "provider!: Provider",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -84,5 +84,5 @@
       true
     ]
   },
-  "hash": "ddb299f9a4a6b23331950e8816f8619334df3aa1c1aba0ef5ea5a217c0cb0234"
+  "hash": "84f2fef9f8e1fab7e125ef24cd047cd4bcdf3c8470440b29732ea7182e23051e"
 }

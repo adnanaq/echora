@@ -6,11 +6,12 @@ mod anime_relations_mapping;
 mod anime_schedule_and_stats_mapping;
 mod character_mapping;
 mod episode_mapping;
-mod lookup_text;
 mod outbox_relay;
 mod read_mapping;
 mod record_hash;
 mod service;
+#[cfg(test)]
+mod test_lookup;
 #[cfg(test)]
 mod test_nats;
 

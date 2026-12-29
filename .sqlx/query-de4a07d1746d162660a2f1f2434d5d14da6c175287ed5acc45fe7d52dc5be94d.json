@@ -1,11 +1,11 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT provider, entity_type, address\n        FROM anime_partial_source\n        WHERE anime_id = $1\n        ORDER BY provider, address\n        ",
+  "query": "\n        SELECT\n            provider AS \"provider!: Provider\",\n            entity_type AS \"entity_type!: EntityType\",\n            address\n        FROM anime_partial_source\n        WHERE anime_id = $1\n        ORDER BY provider, address\n        ",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "provider",
+        "name": "provider!: Provider",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -16,7 +16,7 @@
       },
       {
         "ordinal": 1,
-        "name": "entity_type",
+        "name": "entity_type!: EntityType",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -48,5 +48,5 @@
       false
     ]
   },
-  "hash": "ed53092e5222198261bc1af9d2f9a52599a700387a1e38deb2a4b93364a05453"
+  "hash": "de4a07d1746d162660a2f1f2434d5d14da6c175287ed5acc45fe7d52dc5be94d"
 }

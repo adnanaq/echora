@@ -3,7 +3,10 @@
 mod support;
 
 use chrono::{Duration, NaiveDate, Utc};
-use echora_domain::{EntityType, PageKey, Provider};
+use echora_domain::{
+    AnimeRating, AnimeRelationType, AnimeSeason, AnimeStatus, AnimeType, EntityType, PageKey,
+    Provider, SourceMaterialType,
+};
 use postgres_db::{
     AnimeHiatusInput, AnimeRelationInput, AnimeRelationsAndGraphInput, PageSource,
     RelatedAnimeSummary, VisibleAnimeRelation, link_anime_source_page, read_visible_anime,
@@ -30,11 +33,11 @@ async fn read_visible_anime_returns_every_saved_field(pool: PgPool) {
     let mut save_input = build_anime_save(anime_id, 1, "cb-v1", Vec::new());
     save_input.title = "Cowboy Bebop".to_owned();
     save_input.title_english = Some("Cowboy Bebop".to_owned());
-    save_input.anime_type = "TV SPECIAL".to_owned();
-    save_input.status = "FINISHED".to_owned();
-    save_input.rating = "PG-13 - Teens 13 or older".to_owned();
-    save_input.season = Some("SPRING".to_owned());
-    save_input.source_material = Some("ORIGINAL".to_owned());
+    save_input.anime_type = AnimeType::TvSpecial;
+    save_input.status = AnimeStatus::Finished;
+    save_input.rating = AnimeRating::Pg13;
+    save_input.season = Some(AnimeSeason::Spring);
+    save_input.source_material = Some(SourceMaterialType::Original);
     save_input.year = Some(1998);
     save_input.month = Some(4);
     save_input.episode_count = 26;
@@ -95,8 +98,8 @@ async fn read_visible_anime_returns_every_saved_field(pool: PgPool) {
     let visible_anime = read_visible_anime(&pool, anime_id)
         .await
         .expect("read visible anime");
-    assert_eq!(visible_anime.anime_type, "TV SPECIAL");
-    assert_eq!(visible_anime.rating, "PG-13 - Teens 13 or older");
+    assert_eq!(visible_anime.anime_type, AnimeType::TvSpecial);
+    assert_eq!(visible_anime.rating, AnimeRating::Pg13);
     assert_eq!(
         visible_anime.plot.as_deref(),
         Some("Episodic bounties tighten into a syndicate reckoning.")
@@ -236,8 +239,8 @@ async fn read_visible_anime_relations_resolve_only_other_visible_works(pool: PgP
 
     let mut sequel_save = build_anime_save(sequel_id, 1, "sequel-v1", Vec::new());
     sequel_save.title = "Sequel".to_owned();
-    sequel_save.anime_type = "MOVIE".to_owned();
-    sequel_save.status = "UPCOMING".to_owned();
+    sequel_save.anime_type = AnimeType::Movie;
+    sequel_save.status = AnimeStatus::Upcoming;
     sequel_save.year = Some(2027);
     sequel_save.episode_count = 1;
     sequel_save.page_sources = vec![
@@ -255,9 +258,9 @@ async fn read_visible_anime_relations_resolve_only_other_visible_works(pool: PgP
     ];
     save_anime(&pool, &sequel_save).await.expect("save sequel");
 
-    let relation = |relation_type: &str, address: &str| AnimeRelationInput {
+    let relation = |relation_type: AnimeRelationType, address: &str| AnimeRelationInput {
         provider: Provider::Mal,
-        relation_type: relation_type.to_owned(),
+        relation_type,
         target_page_source: PageSource {
             page_key: PageKey::new(Provider::Mal, EntityType::Anime, address)
                 .expect("valid page key"),
@@ -269,7 +272,7 @@ async fn read_visible_anime_relations_resolve_only_other_visible_works(pool: PgP
     };
     let anilist_relation = AnimeRelationInput {
         provider: Provider::AniList,
-        relation_type: "SIDE_STORY".to_owned(),
+        relation_type: AnimeRelationType::SideStory,
         target_page_source: PageSource {
             page_key: PageKey::new(Provider::AniList, EntityType::Anime, "22")
                 .expect("valid page key"),
@@ -280,12 +283,12 @@ async fn read_visible_anime_relations_resolve_only_other_visible_works(pool: PgP
     let mut save_input = build_anime_save(anime_id, 1, "work-v1", Vec::new());
     save_input.relations_and_graph = AnimeRelationsAndGraphInput {
         relations: vec![
-            relation("SEQUEL", "2"),
+            relation(AnimeRelationType::Sequel, "2"),
             anilist_relation,
-            relation("SIDE_STORY", "3"),
-            relation("SPIN_OFF", "4"),
-            relation("SPIN_OFF", "5"),
-            relation("SUMMARY", "1"),
+            relation(AnimeRelationType::SideStory, "3"),
+            relation(AnimeRelationType::SpinOff, "4"),
+            relation(AnimeRelationType::SpinOff, "5"),
+            relation(AnimeRelationType::Summary, "1"),
         ],
         ..AnimeRelationsAndGraphInput::default()
     };
@@ -298,7 +301,7 @@ async fn read_visible_anime_relations_resolve_only_other_visible_works(pool: PgP
         visible_anime.related_anime,
         vec![
             VisibleAnimeRelation {
-                relation_type: "SEQUEL".to_owned(),
+                relation_type: AnimeRelationType::Sequel,
                 target_page_sources: vec![
                     "https://anilist.co/anime/22".to_owned(),
                     "https://myanimelist.net/anime/2/Sequel".to_owned(),
@@ -307,32 +310,32 @@ async fn read_visible_anime_relations_resolve_only_other_visible_works(pool: PgP
                 target_anime: Some(RelatedAnimeSummary {
                     anime_id: sequel_id,
                     title: "Sequel".to_owned(),
-                    anime_type: "MOVIE".to_owned(),
-                    status: "UPCOMING".to_owned(),
+                    anime_type: AnimeType::Movie,
+                    status: AnimeStatus::Upcoming,
                     year: Some(2027),
                     episode_count: 1,
                 }),
             },
             VisibleAnimeRelation {
-                relation_type: "SIDE_STORY".to_owned(),
+                relation_type: AnimeRelationType::SideStory,
                 target_page_sources: vec!["https://myanimelist.net/anime/3".to_owned()],
                 target_page_title: Some("Work 3".to_owned()),
                 target_anime: None,
             },
             VisibleAnimeRelation {
-                relation_type: "SPIN_OFF".to_owned(),
+                relation_type: AnimeRelationType::SpinOff,
                 target_page_sources: vec!["https://myanimelist.net/anime/4".to_owned()],
                 target_page_title: Some("Work 4".to_owned()),
                 target_anime: None,
             },
             VisibleAnimeRelation {
-                relation_type: "SPIN_OFF".to_owned(),
+                relation_type: AnimeRelationType::SpinOff,
                 target_page_sources: vec!["https://myanimelist.net/anime/5".to_owned()],
                 target_page_title: Some("Work 5".to_owned()),
                 target_anime: None,
             },
             VisibleAnimeRelation {
-                relation_type: "SUMMARY".to_owned(),
+                relation_type: AnimeRelationType::Summary,
                 target_page_sources: vec!["https://myanimelist.net/anime/1".to_owned()],
                 target_page_title: Some("Work 1".to_owned()),
                 target_anime: None,
@@ -355,22 +358,22 @@ async fn read_visible_anime_unheld_target_pages_join_once_a_work_holds_them(pool
         relations: vec![
             AnimeRelationInput {
                 provider: Provider::AniList,
-                relation_type: "SIDE_STORY".to_owned(),
+                relation_type: AnimeRelationType::SideStory,
                 target_page_source: target_page(Provider::AniList, "AniList Movie"),
             },
             AnimeRelationInput {
                 provider: Provider::Mal,
-                relation_type: "SEQUEL".to_owned(),
+                relation_type: AnimeRelationType::Sequel,
                 target_page_source: target_page(Provider::Mal, "MAL Movie"),
             },
             AnimeRelationInput {
                 provider: Provider::AniDb,
-                relation_type: "OTHER".to_owned(),
+                relation_type: AnimeRelationType::Other,
                 target_page_source: target_page(Provider::Mal, "MAL Movie"),
             },
             AnimeRelationInput {
                 provider: Provider::AnimeSchedule,
-                relation_type: "SPIN_OFF".to_owned(),
+                relation_type: AnimeRelationType::SpinOff,
                 target_page_source: target_page(Provider::Mal, "MAL Movie"),
             },
         ],
@@ -386,13 +389,13 @@ async fn read_visible_anime_unheld_target_pages_join_once_a_work_holds_them(pool
         unheld_relations,
         vec![
             VisibleAnimeRelation {
-                relation_type: "SEQUEL".to_owned(),
+                relation_type: AnimeRelationType::Sequel,
                 target_page_sources: vec!["https://mal.test/anime/7".to_owned()],
                 target_page_title: Some("MAL Movie".to_owned()),
                 target_anime: None,
             },
             VisibleAnimeRelation {
-                relation_type: "SIDE_STORY".to_owned(),
+                relation_type: AnimeRelationType::SideStory,
                 target_page_sources: vec!["https://anilist.test/anime/7".to_owned()],
                 target_page_title: Some("AniList Movie".to_owned()),
                 target_anime: None,
@@ -412,7 +415,7 @@ async fn read_visible_anime_unheld_target_pages_join_once_a_work_holds_them(pool
     }
     let mut movie_save = build_anime_save(movie_id, 3, "movie-v1", Vec::new());
     movie_save.title = "The Movie".to_owned();
-    movie_save.anime_type = "MOVIE".to_owned();
+    movie_save.anime_type = AnimeType::Movie;
     save_anime(&pool, &movie_save)
         .await
         .expect("save the movie");
@@ -422,7 +425,7 @@ async fn read_visible_anime_unheld_target_pages_join_once_a_work_holds_them(pool
         .expect("read work again")
         .related_anime;
     assert_eq!(held_relations.len(), 1, "{held_relations:?}");
-    assert_eq!(held_relations[0].relation_type, "SEQUEL");
+    assert_eq!(held_relations[0].relation_type, AnimeRelationType::Sequel);
     assert_eq!(
         held_relations[0].target_page_sources,
         vec![
@@ -445,15 +448,16 @@ async fn read_visible_anime_related_types_match_graph_edges_from_both_works(pool
     let prototype_id = insert_unmerged_anime(&pool).await;
     link_mal_anime_pages(&pool, stay_night_id, &["1"]).await;
     link_mal_anime_pages(&pool, prototype_id, &["2"]).await;
-    let relation = |provider: Provider, relation_type: &str, address: &str| AnimeRelationInput {
-        provider,
-        relation_type: relation_type.to_owned(),
-        target_page_source: build_mal_page_source(
-            EntityType::Anime,
-            address,
-            &format!("https://myanimelist.net/anime/{address}"),
-        ),
-    };
+    let relation =
+        |provider: Provider, relation_type: AnimeRelationType, address: &str| AnimeRelationInput {
+            provider,
+            relation_type,
+            target_page_source: build_mal_page_source(
+                EntityType::Anime,
+                address,
+                &format!("https://myanimelist.net/anime/{address}"),
+            ),
+        };
     let read_types = async || {
         let mut shown_types = Vec::new();
         for anime_id in [stay_night_id, prototype_id] {
@@ -464,7 +468,7 @@ async fn read_visible_anime_related_types_match_graph_edges_from_both_works(pool
             shown_types.push(
                 related_anime
                     .into_iter()
-                    .map(|related| related.relation_type)
+                    .map(|related| related.relation_type.to_string())
                     .collect::<Vec<_>>(),
             );
         }
@@ -482,8 +486,12 @@ async fn read_visible_anime_related_types_match_graph_edges_from_both_works(pool
 
     let mut stay_night_save = build_anime_save(stay_night_id, 1, "stay-night-v1", Vec::new());
     stay_night_save.relations_and_graph.relations = vec![
-        relation(Provider::Mal, "OTHER", "2"),
-        relation(Provider::AniList, "ALTERNATIVE_VERSION", "2"),
+        relation(Provider::Mal, AnimeRelationType::Other, "2"),
+        relation(
+            Provider::AniList,
+            AnimeRelationType::AlternativeVersion,
+            "2",
+        ),
     ];
     save_anime(&pool, &stay_night_save)
         .await
@@ -505,7 +513,8 @@ async fn read_visible_anime_related_types_match_graph_edges_from_both_works(pool
     );
 
     let mut prototype_save = build_anime_save(prototype_id, 2, "prototype-v2", Vec::new());
-    prototype_save.relations_and_graph.relations = vec![relation(Provider::Mal, "PREQUEL", "1")];
+    prototype_save.relations_and_graph.relations =
+        vec![relation(Provider::Mal, AnimeRelationType::Prequel, "1")];
     save_anime(&pool, &prototype_save)
         .await
         .expect("save the second work's relation");

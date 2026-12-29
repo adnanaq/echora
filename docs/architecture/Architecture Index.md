@@ -246,13 +246,13 @@ The order of the refactor of `postgres_db` and `postgres_service`, and of the ta
 | ~~15~~ | ~~ECHO-205~~ | ~~Write a save's events in one statement per kind of entity~~ | ~~Low~~ |  | L8 |
 | 16 | ECHO-215 | Wake the outbox relay when a save commits | Low | ~~ECHO-205~~ | L14 |
 | 17 | ECHO-206 | Hide functions that only tests use | Low |  | M10 |
-| 18 | ECHO-207 | Domain enums instead of strings and proto enums | Medium |  | M12, part of H1 |
-| 19 | ECHO-202 | Take Protobuf and event routing out of `postgres_db` | High | ~~ECHO-205~~, ECHO-207 | H1 |
+| ~~18~~ | ~~ECHO-207~~ | ~~Domain enums instead of strings and proto enums~~ | ~~Medium~~ |  | M12, part of H1 |
+| 19 | ECHO-202 | Take Protobuf and event routing out of `postgres_db` | High | ~~ECHO-205~~, ~~ECHO-207~~ | H1 |
 | 20 | ECHO-217 | Character fields and sections as rows. **Before characters are loaded (ECHO-135).** Editing them comes with the rest of ECHO-132. No character type or trait groups | Medium |  | Character fields |
 | 21 | ECHO-218 | Collect the character data we drop today, and clean up field names | Medium | ECHO-217 | Character fields |
 | 22 | ECHO-214 | Clearer tests that depend less on timing | Low |  | Problems in the tests |
 | 23 | ECHO-208 | Move business rules to `echora_domain`, starting with the list of correctable fields | Medium |  | M7, C1, C2 |
-| 24 | ECHO-209 | Reads get their own types | Low | ECHO-207 | M13 |
+| 24 | ECHO-209 | Reads get their own types | Low | ~~ECHO-207~~ | M13 |
 | 25 | ECHO-210 | Research: contract checks and request limits | Low |  | M1, L11, L12, L13 |
 | 26 | ECHO-212 | Research: which speed changes are worth making | Low | ECHO-136 | L17, performance options |
 | 27 | ECHO-211 | Split the oversized files | Low | ECHO-202, ECHO-208 | M11, L15 |

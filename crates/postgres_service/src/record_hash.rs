@@ -19,7 +19,6 @@
 
 use std::collections::BTreeMap;
 
-use postgres_db::LookupText;
 use sha2::{Digest as _, Sha256};
 use udigest::Digestable;
 use udigest::encoding::{BufferDigest, EncodeList, EncodeStruct, EncodeValue};
@@ -132,7 +131,7 @@ impl RecordFields<'_, '_> {
     /// Adds a plain enum field as its lookup text, unless it is unspecified.
     pub(crate) fn add_lookup_value<E>(&mut self, name: &'static str, enum_number: i32)
     where
-        E: LookupText + TryFrom<i32>,
+        E: TryFrom<i32> + Into<&'static str>,
     {
         self.add_enum_text(name, enum_number, find_enum_lookup_text::<E>(enum_number));
     }
@@ -143,7 +142,7 @@ impl RecordFields<'_, '_> {
         name: &'static str,
         enum_number: Option<i32>,
     ) where
-        E: LookupText + TryFrom<i32>,
+        E: TryFrom<i32> + Into<&'static str>,
     {
         if let Some(enum_number) = enum_number {
             match find_enum_lookup_text::<E>(enum_number) {
@@ -186,7 +185,7 @@ impl RecordFields<'_, '_> {
     /// not know is written as it is.
     pub(crate) fn add_ordered_lookup_values<E>(&mut self, name: &'static str, enum_numbers: &[i32])
     where
-        E: LookupText + TryFrom<i32>,
+        E: TryFrom<i32> + Into<&'static str>,
     {
         let specified_numbers = enum_numbers.iter().filter(|enum_number| **enum_number != 0);
         self.add_list(
@@ -294,9 +293,9 @@ impl HashedRecord for prost_types::Timestamp {
 /// Finds the lookup text of an enum number, unless it is unspecified or unknown.
 fn find_enum_lookup_text<E>(enum_number: i32) -> Option<&'static str>
 where
-    E: LookupText + TryFrom<i32>,
+    E: TryFrom<i32> + Into<&'static str>,
 {
-    E::try_from(enum_number).ok()?.find_lookup_text()
+    E::try_from(enum_number).ok().map(Into::into)
 }
 
 /// Writes a message as its named fields.
@@ -335,8 +334,10 @@ pub(crate) fn reset_field<T: Default>(field: &mut T) {
 
 #[cfg(test)]
 mod tests {
+    use echora_domain::AnimeRating;
+
     use super::*;
-    use crate::service::shared_proto::v1::{AnimeRating, DefinedTerm};
+    use crate::service::shared_proto::v1::{AnimeRating as ProtoAnimeRating, DefinedTerm};
 
     fn hash_fields(add_fields: impl FnOnce(&mut RecordFields<'_, '_>)) -> String {
         compute_record_hash(1, add_fields)
@@ -527,11 +528,14 @@ mod tests {
                 fields.add_optional_lookup_value::<AnimeRating>("rating", Some(number));
             })
         };
-        let rating_text = AnimeRating::Rplus.find_lookup_text().unwrap();
+        let rating_text = AnimeRating::Rplus.as_str();
         let text_hash = hash_fields(|fields| fields.add_text("rating", rating_text));
 
-        assert_eq!(hash_rating(AnimeRating::Rplus as i32), text_hash);
-        assert_eq!(hash_optional_rating(AnimeRating::Rplus as i32), text_hash);
+        assert_eq!(hash_rating(ProtoAnimeRating::Rplus as i32), text_hash);
+        assert_eq!(
+            hash_optional_rating(ProtoAnimeRating::Rplus as i32),
+            text_hash
+        );
         assert_eq!(hash_rating(998), hash_optional_rating(998));
         assert_all_hashes_differ(&[text_hash, hash_rating(998), hash_rating(999)]);
     }
@@ -543,7 +547,7 @@ mod tests {
                 fields.add_ordered_lookup_values::<AnimeRating>("ratings", numbers);
             })
         };
-        let known_rating = AnimeRating::Rplus as i32;
+        let known_rating = ProtoAnimeRating::Rplus as i32;
 
         assert_eq!(
             hash_ratings(&[known_rating, 0]),

@@ -11,7 +11,7 @@ Read the root `AGENTS.md` for repo-wide boundaries, zero-legacy policy, and secu
   - `update_service`: Temporal workflow worker (requires `TEMPORAL_ADDRESS`, defaults to `:7233`).
 - **Libraries:**
   - `common`: Environment settings, shared error type, and OpenTelemetry/logging bootstrap.
-  - `echora_domain`: Shared domain types (`Provider`, `EntityType`, `PageKey`).
+  - `echora_domain`: Shared domain types (`Provider`, `EntityType`, `PageKey`, lookup enums such as `AnimeStatus`).
   - `echora_protos`: Rust protobuf/gRPC bindings generated from `protos/`.
   - `event_bus`: NATS JetStream client, event subjects, and stream definitions.
   - `postgres_db`: PostgreSQL schema (`sqlx` migrations) and catalogue queries.

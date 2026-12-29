@@ -3,9 +3,13 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
+use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
-use echora_domain::Provider;
+use echora_domain::{
+    AnimeImageType, AnimeRating, AnimeRelationType, AnimeSeason, AnimeStatus, AnimeType,
+    CompanyRole, LookupValueError, Provider, SourceMaterialRelationType, SourceMaterialType,
+};
 use sqlx::postgres::types::PgRange;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -26,8 +30,8 @@ use crate::{
 /// no visible work holds forms a relation of its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VisibleAnimeRelation {
-    /// Relation type (`SEQUEL`, `PREQUEL`, and so on).
-    pub relation_type: String,
+    /// How the target relates to the work.
+    pub relation_type: AnimeRelationType,
     /// URLs of the target pages, where a merge of each page's owner chose one.
     pub target_page_sources: Vec<String>,
     /// The title a target page's provider gives, first in page key order, when one is stored.
@@ -45,10 +49,10 @@ pub struct RelatedAnimeSummary {
     pub anime_id: Uuid,
     /// Primary title.
     pub title: String,
-    /// Work format type lookup text (`TV`, `MOVIE`, and so on).
-    pub anime_type: String,
-    /// Airing status lookup text.
-    pub status: String,
+    /// Work format.
+    pub anime_type: AnimeType,
+    /// Airing status.
+    pub status: AnimeStatus,
     /// Release year.
     pub year: Option<i16>,
     /// Total episode count.
@@ -70,16 +74,16 @@ pub struct VisibleAnimeRecord {
     pub title_english: Option<String>,
     /// Japanese title.
     pub title_japanese: Option<String>,
-    /// Work format type lookup text (`TV`, `TV SPECIAL`, and so on).
-    pub anime_type: String,
-    /// Airing status lookup text.
-    pub status: String,
-    /// Content rating lookup text.
-    pub rating: String,
-    /// Release season lookup text.
-    pub season: Option<String>,
-    /// Original source material lookup text.
-    pub source_material: Option<String>,
+    /// Work format.
+    pub anime_type: AnimeType,
+    /// Airing status.
+    pub status: AnimeStatus,
+    /// Age rating.
+    pub rating: AnimeRating,
+    /// Release season.
+    pub season: Option<AnimeSeason>,
+    /// Format of the material the work is based on.
+    pub source_material: Option<SourceMaterialType>,
     /// Release year.
     pub year: Option<i16>,
     /// Release month (`1..=12`).
@@ -191,8 +195,10 @@ pub async fn read_visible_anime(
         r#"
         SELECT id AS "id!", version AS "version!", next_refresh_at,
                title AS "title!", title_english, title_japanese,
-               type AS "anime_type!", status AS "status!", rating AS "rating!", season,
-               source_material, year, month, episode_count AS "episode_count!",
+               type AS "anime_type!: AnimeType", status AS "status!: AnimeStatus",
+               rating AS "rating!: AnimeRating", season AS "season: AnimeSeason",
+               source_material AS "source_material: SourceMaterialType", year, month,
+               episode_count AS "episode_count!",
                duration_seconds, is_nsfw, country_of_origin, synopsis,
                plot, setting, spoilers,
                aired_from, aired_to,
@@ -205,7 +211,8 @@ pub async fn read_visible_anime(
         anime_id
     )
     .fetch_optional(&mut *tx)
-    .await?
+    .await
+    .map_err(|err| Error::from_typed_query(err, format_args!("anime {anime_id}")))?
     .ok_or_else(Error::not_found)?;
 
     let classification = read_anime_classification(&mut tx, anime_id).await?;
@@ -366,12 +373,13 @@ async fn read_anime_classification(
     .await?;
     let images = sqlx::query_as!(
         AnimeImageInput,
-        r#"SELECT image_type, source AS url FROM anime_image
+        r#"SELECT image_type AS "image_type!: AnimeImageType", source AS url FROM anime_image
            WHERE anime_id = $1 ORDER BY image_type COLLATE "C", position"#,
         anime_id
     )
     .fetch_all(&mut **tx)
-    .await?;
+    .await
+    .map_err(|err| Error::from_typed_query(err, format_args!("image of anime {anime_id}")))?;
     Ok(AnimeClassification {
         titles,
         synonyms,
@@ -490,8 +498,11 @@ async fn read_theme_songs(
             Some(ThemeSongKind::Ending) => ending_themes.push(theme_song),
             None => {
                 return Err(Error::corrupt_data(format!(
-                    "song kind {:?} of anime {anime_id} names no theme song list",
-                    song_row.song_kind
+                    "song kind {:?} of anime {anime_id} names no theme song list; \
+                     expected {} or {}",
+                    song_row.song_kind,
+                    ThemeSongKind::Opening.as_lookup_text(),
+                    ThemeSongKind::Ending.as_lookup_text()
                 )));
             }
         }
@@ -622,7 +633,8 @@ async fn read_anime_statistics(
     anime_id: Uuid,
 ) -> Result<Vec<AnimeStatisticsInput>, Error> {
     let rank_rows = sqlx::query!(
-        r#"SELECT provider, context, rank, is_all_time, format, season, year
+        r#"SELECT provider AS "provider!: Provider", context, rank, is_all_time, format,
+                  season AS "season: AnimeSeason", year
            FROM anime_statistics_contextual_rank
            WHERE anime_id = $1
            ORDER BY provider, rank, context COLLATE "C", format COLLATE "C" NULLS FIRST,
@@ -630,8 +642,11 @@ async fn read_anime_statistics(
         anime_id
     )
     .fetch_all(&mut **tx)
-    .await?;
-    let mut ranks_by_provider: BTreeMap<String, Vec<AnimeContextualRankInput>> = BTreeMap::new();
+    .await
+    .map_err(|err| {
+        Error::from_typed_query(err, format_args!("contextual rank of anime {anime_id}"))
+    })?;
+    let mut ranks_by_provider: BTreeMap<Provider, Vec<AnimeContextualRankInput>> = BTreeMap::new();
     for rank_row in rank_rows {
         ranks_by_provider
             .entry(rank_row.provider)
@@ -647,12 +662,14 @@ async fn read_anime_statistics(
     }
 
     let statistics_rows = sqlx::query!(
-        r#"SELECT provider, score::float8 AS score, scored_by, members, favorites, rank, popularity
+        r#"SELECT provider AS "provider!: Provider", score::float8 AS score, scored_by, members,
+                  favorites, rank, popularity
          FROM anime_statistics WHERE anime_id = $1 ORDER BY provider COLLATE "C""#,
         anime_id
     )
     .fetch_all(&mut **tx)
-    .await?;
+    .await
+    .map_err(|err| Error::from_typed_query(err, format_args!("statistics of anime {anime_id}")))?;
     Ok(statistics_rows
         .into_iter()
         .map(|statistics_row| AnimeStatisticsInput {
@@ -741,15 +758,16 @@ async fn read_related_anime(
     let relation_rows = sqlx::query!(
         r#"
         SELECT relation.provider AS "provider!: Provider",
-               relation.relation_type AS "relation_type!",
-               relation.to_page_provider AS "to_page_provider!",
+               relation.relation_type AS "relation_type!: AnimeRelationType",
+               relation.to_page_provider AS "to_page_provider!: Provider",
                relation.to_page_address AS "to_page_address!",
                target_page.source AS "target_page_source?",
                target_page.title AS "target_page_title?",
                target.id AS "target_anime_id?", target.title AS "target_title?",
-               target.type AS "target_type?", target.status AS "target_status?",
+               target.type AS "target_type?",
+               target.status AS "target_status?",
                target.year AS "target_year?", target.episode_count AS "target_episode_count?",
-               pair_edge.edge_type AS "pair_edge_type?"
+               pair_edge.edge_type AS "pair_edge_type?: AnimeRelationType"
         FROM anime_related_anime relation
         LEFT JOIN provider_page target_page
           ON target_page.provider = relation.to_page_provider
@@ -773,12 +791,7 @@ async fn read_related_anime(
     )
     .fetch_all(&mut **tx)
     .await
-    .map_err(|err| {
-        Error::from_typed_query(
-            err,
-            format_args!("provider of a relation of anime {anime_id}"),
-        )
-    })?;
+    .map_err(|err| Error::from_typed_query(err, format_args!("relation of anime {anime_id}")))?;
 
     let mut relations_by_target: BTreeMap<RelationTarget, RelatedAnimeRelations> = BTreeMap::new();
     for row in relation_rows {
@@ -794,8 +807,8 @@ async fn read_related_anime(
                 Some(RelatedAnimeSummary {
                     anime_id,
                     title,
-                    anime_type,
-                    status,
+                    anime_type: parse_related_anime_value(&anime_type, anime_id)?,
+                    status: parse_related_anime_value(&status, anime_id)?,
                     year: row.target_year,
                     episode_count,
                 })
@@ -820,8 +833,8 @@ async fn read_related_anime(
             }
             Entry::Occupied(mut occupied) => {
                 let target_relations = occupied.get_mut();
-                if rank_provider_relation(&provider_relation)
-                    < rank_provider_relation(&target_relations.picked_relation)
+                if rank_provider_relation(provider_relation)
+                    < rank_provider_relation(target_relations.picked_relation)
                 {
                     target_relations.picked_relation = provider_relation;
                 }
@@ -834,6 +847,23 @@ async fn read_related_anime(
     }
 
     Ok(sort_related_anime(relations_by_target))
+}
+
+/// Reads the type or status stored for the related work `related_anime_id`.
+///
+/// The relations of one work are read with the rows of many others, so the value is parsed here
+/// rather than by the query, whose error could not tell which work to repair.
+///
+/// # Errors
+///
+/// Returns [`Error::is_corrupt_data`], naming the related work, for a text no value has.
+fn parse_related_anime_value<E>(stored_text: &str, related_anime_id: Uuid) -> Result<E, Error>
+where
+    E: FromStr<Err = LookupValueError>,
+{
+    stored_text
+        .parse()
+        .map_err(|err| Error::corrupt_data_with_source(format!("anime {related_anime_id}"), err))
 }
 
 /// Lists one relation per target, in the order [`order_related_anime`] gives.
@@ -886,9 +916,9 @@ struct RelatedAnimeRelations {
     /// The visible work holding the target pages, when one does.
     target_anime: Option<RelatedAnimeSummary>,
     /// The type of the graph edge to the visible work holding the target pages.
-    pair_edge_type: Option<String>,
+    pair_edge_type: Option<AnimeRelationType>,
     /// The provider and relation type picked so far among those this work's pages give.
-    picked_relation: (Provider, String),
+    picked_relation: (Provider, AnimeRelationType),
     /// The URLs of the target pages that have one, in URL order.
     page_sources: BTreeSet<String>,
     /// The first stored title of a target page, in page key order.
@@ -921,15 +951,19 @@ async fn read_related_source_material(
 ) -> Result<Vec<AnimeSourceMaterialInput>, Error> {
     let material_rows = sqlx::query!(
         r#"
-        SELECT relation.relation_type, material.id, material.title, material.title_english,
-               material.title_japanese, material.type AS source_material_type, material.status,
+        SELECT relation.relation_type AS "relation_type!: SourceMaterialRelationType",
+               material.id, material.title, material.title_english,
+               material.title_japanese,
+               material.type AS "source_material_type!: SourceMaterialType",
+               material.status AS "status: AnimeStatus",
                material.score::float8 AS score, material.chapters, material.volumes,
                coalesce((SELECT array_agg(image.source ORDER BY image.source COLLATE "C")
                          FROM source_material_image image
                          WHERE image.source_material_id = material.id), '{}') AS "images!",
                coalesce((SELECT array_agg(xref.provider ORDER BY xref.provider COLLATE "C")
                          FROM source_material_xref xref
-                         WHERE xref.source_material_id = material.id), '{}') AS "xref_providers!",
+                         WHERE xref.source_material_id = material.id), '{}')
+                   AS "xref_providers!: Vec<Provider>",
                coalesce((SELECT array_agg(xref.external_id ORDER BY xref.provider COLLATE "C")
                          FROM source_material_xref xref
                          WHERE xref.source_material_id = material.id), '{}') AS "xref_external_ids!",
@@ -944,7 +978,13 @@ async fn read_related_source_material(
         anime_id
     )
     .fetch_all(&mut **tx)
-    .await?;
+    .await
+    .map_err(|err| {
+        Error::from_typed_query(
+            err,
+            format_args!("related source material of anime {anime_id}"),
+        )
+    })?;
     Ok(material_rows
         .into_iter()
         .map(|material_row| AnimeSourceMaterialInput {
@@ -982,10 +1022,12 @@ async fn read_anime_companies(
     let company_rows = sqlx::query!(
         r#"
         SELECT company.name, company.description,
-               array_agg(credit.role ORDER BY credit.role COLLATE "C") AS "roles!",
+               array_agg(credit.role ORDER BY credit.role COLLATE "C")
+                   AS "roles!: Vec<CompanyRole>",
                coalesce((SELECT array_agg(xref.provider ORDER BY xref.provider COLLATE "C")
                          FROM company_xref xref
-                         WHERE xref.company_id = company.id), '{}') AS "xref_providers!",
+                         WHERE xref.company_id = company.id), '{}')
+                   AS "xref_providers!: Vec<Provider>",
                coalesce((SELECT array_agg(xref.source ORDER BY xref.provider COLLATE "C")
                          FROM company_xref xref
                          WHERE xref.company_id = company.id), '{}') AS "xref_sources!"
@@ -998,7 +1040,8 @@ async fn read_anime_companies(
         anime_id
     )
     .fetch_all(&mut **tx)
-    .await?;
+    .await
+    .map_err(|err| Error::from_typed_query(err, format_args!("company of anime {anime_id}")))?;
     Ok(company_rows
         .into_iter()
         .map(|company_row| AnimeCompanyInput {

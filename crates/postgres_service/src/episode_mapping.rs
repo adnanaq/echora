@@ -1,6 +1,6 @@
 //! Protobuf-to-SQL mapping and canonical hashing for `Episode` and `EpisodeReference`.
 
-use echora_domain::EntityType as DbEntityType;
+use echora_domain::{CharacterRole, EntityType as DbEntityType};
 use postgres_db::{
     EpisodeCharacterInput, EpisodeListEntry, EpisodeReference, EpisodeStreamingInput,
     EpisodeTitleInput, PageSource, SaveEpisodeInput,
@@ -14,15 +14,14 @@ use crate::anime_relations_mapping::{
 use crate::record_hash::{HashedRecord, RecordFields, compute_record_hash};
 use crate::service::postgres_service_proto::v1::SaveEpisodeRequest;
 use crate::service::shared_proto::v1::{
-    CharacterRole, Episode, EpisodeCharacter, EpisodeListEntry as ProtoEpisodeListEntry,
+    Episode, EpisodeCharacter, EpisodeListEntry as ProtoEpisodeListEntry,
     EpisodeReference as ProtoEpisodeReference, EpisodeStaff, PageKey as ProtoPageKey,
     PageSource as ProtoPageSource,
 };
 use crate::service::{
-    parse_page_sources, parse_provider, parse_uuid_arg, to_proto_episode_list_entry,
-    validate_body_entity_id, validate_merge_version,
+    map_enum_number, parse_page_sources, parse_provider, parse_uuid_arg,
+    to_proto_episode_list_entry, validate_body_entity_id, validate_merge_version,
 };
-use postgres_db::LookupText as _;
 
 /// Current canonical hash format prefix embedded in `episode.merged_record_hash`.
 const EPISODE_HASH_FORMAT: u16 = 2;
@@ -77,7 +76,10 @@ pub fn build_episode_references(
                                 })
                                 .transpose()?;
                             Ok(EpisodeListEntry {
-                                provider: parse_provider(&provider)?,
+                                provider: parse_provider(
+                                    &provider,
+                                    "episodes.list_entries.provider",
+                                )?,
                                 title: entry_title,
                                 aired_at: parsed_aired_at,
                                 duration_seconds,
@@ -253,7 +255,7 @@ fn map_episode_characters(
         voice_actors: _,
     } in characters
     {
-        let mapped_role = map_character_role(role)?.to_owned();
+        let mapped_role: CharacterRole = map_enum_number(role, "episode.characters.role")?;
         for source_url in sources {
             if let Some(character_page_source) = build_page_source_from_url(
                 &source_url,
@@ -263,27 +265,12 @@ fn map_episode_characters(
             ) {
                 mapped_characters.push(EpisodeCharacterInput {
                     character_page_source,
-                    role: mapped_role.clone(),
+                    role: mapped_role,
                 });
             }
         }
     }
     Ok(mapped_characters)
-}
-
-/// Converts a `CharacterRole` enum number into its lookup text.
-///
-/// # Errors
-///
-/// Returns `INVALID_ARGUMENT` for an unspecified or unknown value.
-pub(crate) fn map_character_role(enum_number: i32) -> Result<&'static str, Status> {
-    let Ok(role) = CharacterRole::try_from(enum_number) else {
-        return Err(Status::invalid_argument(format!(
-            "unknown CharacterRole number {enum_number}"
-        )));
-    };
-    role.find_lookup_text()
-        .ok_or_else(|| Status::invalid_argument("CharacterRole must be specified"))
 }
 
 /// Computes the change hash of an episode save from its named fields.
@@ -436,7 +423,7 @@ mod tests {
 
     use super::*;
     use crate::record_hash::{assert_each_field_changes_hash, reset_field};
-    use crate::service::shared_proto::v1::{EntityType, PageKey as ProtoPageKey};
+    use crate::service::shared_proto::v1::{CharacterRole, EntityType, PageKey as ProtoPageKey};
     use uuid::Uuid;
 
     #[test]

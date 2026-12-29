@@ -11,7 +11,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{NaiveDate, NaiveTime};
-use echora_domain::{EntityType, PageKey, Provider};
+use echora_domain::{
+    AnimeImageType, AnimeRating, AnimeRelationType, AnimeSeason, AnimeStatus, AnimeType,
+    CompanyRole, EntityType, PageKey, Provider, SourceMaterialRelationType, SourceMaterialType,
+};
 use postgres_db::{
     AnimeBroadcastInput, AnimeCompanyInput, AnimeContextualRankInput, AnimeDetailsInput,
     AnimeExternalSourceInput, AnimeHiatusInput, AnimeImageInput, AnimeRelationInput,
@@ -135,14 +138,14 @@ pub async fn link_mal_anime_pages(pool: &PgPool, anime_id: Uuid, source_addresse
 /// Builds MAL's claim that a work relates as `relation_type` to the work page at `address`,
 /// with the URL and title MAL gave for the page, if any.
 pub fn build_mal_relation(
-    relation_type: &str,
+    relation_type: AnimeRelationType,
     address: &str,
     source: Option<&str>,
     title: Option<&str>,
 ) -> AnimeRelationInput {
     AnimeRelationInput {
         provider: Provider::Mal,
-        relation_type: relation_type.to_owned(),
+        relation_type,
         target_page_source: PageSource {
             page_key: PageKey::new(Provider::Mal, EntityType::Anime, address)
                 .expect("valid page key"),
@@ -231,9 +234,9 @@ pub fn build_anime_save(
         title: "Placeholder Work".to_owned(),
         title_english: None,
         title_japanese: None,
-        anime_type: "TV".to_owned(),
-        status: "FINISHED".to_owned(),
-        rating: "PG-13 - Teens 13 or older".to_owned(),
+        anime_type: AnimeType::Tv,
+        status: AnimeStatus::Finished,
+        rating: AnimeRating::Pg13,
         season: None,
         source_material: None,
         year: Some(2020),
@@ -307,11 +310,11 @@ pub fn build_full_anime_details() -> AnimeDetailsInput {
         }],
         images: vec![
             AnimeImageInput {
-                image_type: "banner".to_owned(),
+                image_type: AnimeImageType::Banner,
                 url: "https://cdn.example/banner.jpg".to_owned(),
             },
             AnimeImageInput {
-                image_type: "cover".to_owned(),
+                image_type: AnimeImageType::Cover,
                 url: "https://cdn.example/cover.jpg".to_owned(),
             },
         ],
@@ -321,25 +324,25 @@ pub fn build_full_anime_details() -> AnimeDetailsInput {
 /// Builds a manga the work adapts, named by two providers, with an image.
 pub fn build_full_source_material() -> AnimeSourceMaterialInput {
     AnimeSourceMaterialInput {
-        relation_type: "ADAPTATION".to_owned(),
-        source_material_type: "4-KOMA".to_owned(),
+        relation_type: SourceMaterialRelationType::Adaptation,
+        source_material_type: SourceMaterialType::Koma4,
         title: "Cowboy Bebop Manga".to_owned(),
         title_english: Some("Cowboy Bebop (Manga)".to_owned()),
         title_japanese: None,
-        status: Some("FINISHED".to_owned()),
+        status: Some(AnimeStatus::Finished),
         score: Some(7.5),
         chapters: Some(20),
         volumes: Some(3),
         images: vec!["https://cdn.example/manga.jpg".to_owned()],
         xrefs: vec![
             SourceMaterialXrefInput {
-                provider: "anilist".to_owned(),
+                provider: Provider::AniList,
                 external_id: "30100".to_owned(),
                 url: "https://anilist.co/manga/30100".to_owned(),
                 title: None,
             },
             SourceMaterialXrefInput {
-                provider: "mal".to_owned(),
+                provider: Provider::Mal,
                 external_id: "100".to_owned(),
                 url: "https://myanimelist.net/manga/100".to_owned(),
                 title: None,
@@ -353,9 +356,9 @@ pub fn build_full_company() -> AnimeCompanyInput {
     AnimeCompanyInput {
         name: "Sunrise".to_owned(),
         description: Some("Studio".to_owned()),
-        roles: vec!["PRODUCER".to_owned(), "STUDIO".to_owned()],
+        roles: vec![CompanyRole::Producer, CompanyRole::Studio],
         xrefs: vec![CompanyXrefInput {
-            provider: "mal".to_owned(),
+            provider: Provider::Mal,
             url: "https://myanimelist.net/anime/producer/14".to_owned(),
         }],
     }
@@ -462,7 +465,7 @@ pub fn build_full_schedule_and_stats() -> AnimeScheduleAndStatsInput {
             },
         ],
         statistics: vec![AnimeStatisticsInput {
-            provider: "mal".to_owned(),
+            provider: Provider::Mal,
             score: Some(8.75),
             scored_by: Some(1000),
             members: Some(5000),
@@ -483,7 +486,7 @@ pub fn build_full_schedule_and_stats() -> AnimeScheduleAndStatsInput {
                     rank: 1,
                     is_all_time: Some(false),
                     format: Some("TV".to_owned()),
-                    season: Some("SPRING".to_owned()),
+                    season: Some(AnimeSeason::Spring),
                     year: Some(1998),
                 },
                 AnimeContextualRankInput {

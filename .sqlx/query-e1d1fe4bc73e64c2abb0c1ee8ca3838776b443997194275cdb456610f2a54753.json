@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT id AS \"id!\", version AS \"version!\", next_refresh_at,\n               title AS \"title!\", title_english, title_japanese,\n               type AS \"anime_type!\", status AS \"status!\", rating AS \"rating!\", season,\n               source_material, year, month, episode_count AS \"episode_count!\",\n               duration_seconds, is_nsfw, country_of_origin, synopsis,\n               plot, setting, spoilers,\n               aired_from, aired_to,\n               score_weighted::float8 AS score_weighted,\n               score_mean::float8 AS score_mean,\n               score_median::float8 AS score_median\n        FROM anime_visible\n        WHERE id = $1\n        ",
+  "query": "\n        SELECT id AS \"id!\", version AS \"version!\", next_refresh_at,\n               title AS \"title!\", title_english, title_japanese,\n               type AS \"anime_type!: AnimeType\", status AS \"status!: AnimeStatus\",\n               rating AS \"rating!: AnimeRating\", season AS \"season: AnimeSeason\",\n               source_material AS \"source_material: SourceMaterialType\", year, month,\n               episode_count AS \"episode_count!\",\n               duration_seconds, is_nsfw, country_of_origin, synopsis,\n               plot, setting, spoilers,\n               aired_from, aired_to,\n               score_weighted::float8 AS score_weighted,\n               score_mean::float8 AS score_mean,\n               score_median::float8 AS score_median\n        FROM anime_visible\n        WHERE id = $1\n        ",
   "describe": {
     "columns": [
       {
@@ -71,7 +71,7 @@
       },
       {
         "ordinal": 6,
-        "name": "anime_type!",
+        "name": "anime_type!: AnimeType",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -82,7 +82,7 @@
       },
       {
         "ordinal": 7,
-        "name": "status!",
+        "name": "status!: AnimeStatus",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -93,7 +93,7 @@
       },
       {
         "ordinal": 8,
-        "name": "rating!",
+        "name": "rating!: AnimeRating",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -104,7 +104,7 @@
       },
       {
         "ordinal": 9,
-        "name": "season",
+        "name": "season: AnimeSeason",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -115,7 +115,7 @@
       },
       {
         "ordinal": 10,
-        "name": "source_material",
+        "name": "source_material: SourceMaterialType",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -309,5 +309,5 @@
       null
     ]
   },
-  "hash": "8582259444e462796eae5181285d5c6980cf0800bbabe9f1d3e6bd4a9dbda6eb"
+  "hash": "e1d1fe4bc73e64c2abb0c1ee8ca3838776b443997194275cdb456610f2a54753"
 }

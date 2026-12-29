@@ -7,7 +7,10 @@
 
 mod support;
 
-use echora_domain::{EntityType, PageKey, Provider};
+use echora_domain::{
+    AnimeRelationType, CompanyRole, EntityType, PageKey, Provider, SourceMaterialRelationType,
+    SourceMaterialType,
+};
 use postgres_db::{
     AnimeCompanyInput, AnimeRelationsAndGraphInput, AnimeSourceMaterialInput, CompanyXrefInput,
     Error, SourceMaterialXrefInput, link_anime_source_page, save_anime,
@@ -19,13 +22,13 @@ use crate::support::{
     build_anime_save, build_mal_relation, build_relations, insert_unmerged_anime,
 };
 
-fn build_source_material(title: &str, xrefs: &[(&str, &str)]) -> AnimeSourceMaterialInput {
+fn build_source_material(title: &str, xrefs: &[(Provider, &str)]) -> AnimeSourceMaterialInput {
     AnimeSourceMaterialInput {
-        relation_type: "ADAPTATION".to_owned(),
+        relation_type: SourceMaterialRelationType::Adaptation,
         title: title.to_owned(),
         title_english: None,
         title_japanese: None,
-        source_material_type: "MANGA".to_owned(),
+        source_material_type: SourceMaterialType::Manga,
         status: None,
         score: None,
         chapters: None,
@@ -34,7 +37,7 @@ fn build_source_material(title: &str, xrefs: &[(&str, &str)]) -> AnimeSourceMate
         xrefs: xrefs
             .iter()
             .map(|(provider, external_id)| SourceMaterialXrefInput {
-                provider: (*provider).to_owned(),
+                provider: *provider,
                 external_id: (*external_id).to_owned(),
                 url: format!("https://example.com/{provider}/{external_id}"),
                 title: None,
@@ -43,15 +46,15 @@ fn build_source_material(title: &str, xrefs: &[(&str, &str)]) -> AnimeSourceMate
     }
 }
 
-fn build_company(name: &str, xref_urls: &[(&str, &str)]) -> AnimeCompanyInput {
+fn build_company(name: &str, xref_urls: &[(Provider, &str)]) -> AnimeCompanyInput {
     AnimeCompanyInput {
         name: name.to_owned(),
         description: None,
-        roles: vec!["STUDIO".to_owned()],
+        roles: vec![CompanyRole::Studio],
         xrefs: xref_urls
             .iter()
             .map(|(provider, url)| CompanyXrefInput {
-                provider: (*provider).to_owned(),
+                provider: *provider,
                 url: (*url).to_owned(),
             })
             .collect(),
@@ -196,14 +199,17 @@ async fn save_anime_relation_to_stored_anime_resolves_retypes_then_clears_graph_
 
     let saves = [
         (
-            "SEQUEL",
+            AnimeRelationType::Sequel,
             expected_edges(&[(true, "SEQUEL"), (false, "PREQUEL")]),
         ),
         (
-            "CROSSOVER",
+            AnimeRelationType::Crossover,
             expected_edges(&[(true, "CROSSOVER"), (false, "CROSSOVER")]),
         ),
-        ("ADAPTATION", expected_edges(&[(true, "ADAPTATION")])),
+        (
+            AnimeRelationType::Adaptation,
+            expected_edges(&[(true, "ADAPTATION")]),
+        ),
     ];
     for (version, (relation_type, edges)) in (1..).zip(saves) {
         save_anime_with_relations(
@@ -305,25 +311,28 @@ async fn save_anime_shared_xrefs_reuse_stored_source_material_and_company(pool: 
     let second_anime_id = insert_unmerged_anime(&pool).await;
     let first_relations = AnimeRelationsAndGraphInput {
         source_materials: vec![
-            build_source_material("Second Manga", &[("mal", "20")]),
-            build_source_material("First Manga", &[("mal", "13"), ("anilist", "7")]),
-            build_source_material("First Manga", &[("mal", "13")]),
+            build_source_material("Second Manga", &[(Provider::Mal, "20")]),
+            build_source_material(
+                "First Manga",
+                &[(Provider::Mal, "13"), (Provider::AniList, "7")],
+            ),
+            build_source_material("First Manga", &[(Provider::Mal, "13")]),
         ],
         companies: vec![
             build_company(
                 "Studio B",
-                &[("mal", "https://myanimelist.net/anime/producer/2")],
+                &[(Provider::Mal, "https://myanimelist.net/anime/producer/2")],
             ),
             build_company(
                 "Studio A",
                 &[
-                    ("mal", "https://myanimelist.net/anime/producer/1"),
-                    ("anilist", "https://anilist.co/studio/1"),
+                    (Provider::Mal, "https://myanimelist.net/anime/producer/1"),
+                    (Provider::AniList, "https://anilist.co/studio/1"),
                 ],
             ),
             build_company(
                 "Studio A",
-                &[("mal", "https://myanimelist.net/anime/producer/1")],
+                &[(Provider::Mal, "https://myanimelist.net/anime/producer/1")],
             ),
         ],
         ..AnimeRelationsAndGraphInput::default()
@@ -331,11 +340,11 @@ async fn save_anime_shared_xrefs_reuse_stored_source_material_and_company(pool: 
     let second_relations = AnimeRelationsAndGraphInput {
         source_materials: vec![build_source_material(
             "First Manga Renamed",
-            &[("mal", "13")],
+            &[(Provider::Mal, "13")],
         )],
         companies: vec![build_company(
             "Studio A Renamed",
-            &[("mal", "https://myanimelist.net/anime/producer/1")],
+            &[(Provider::Mal, "https://myanimelist.net/anime/producer/1")],
         )],
         ..AnimeRelationsAndGraphInput::default()
     };
@@ -380,15 +389,18 @@ async fn save_anime_xrefs_naming_two_stored_rows_returns_invalid_argument(pool: 
     let merging_anime_id = insert_unmerged_anime(&pool).await;
     let separate_relations = AnimeRelationsAndGraphInput {
         source_materials: vec![
-            build_source_material("Manga One", &[("mal", "13")]),
-            build_source_material("Manga Two", &[("anilist", "7")]),
+            build_source_material("Manga One", &[(Provider::Mal, "13")]),
+            build_source_material("Manga Two", &[(Provider::AniList, "7")]),
         ],
         companies: vec![
             build_company(
                 "Studio One",
-                &[("mal", "https://myanimelist.net/anime/producer/1")],
+                &[(Provider::Mal, "https://myanimelist.net/anime/producer/1")],
             ),
-            build_company("Studio Two", &[("anilist", "https://anilist.co/studio/1")]),
+            build_company(
+                "Studio Two",
+                &[(Provider::AniList, "https://anilist.co/studio/1")],
+            ),
         ],
         ..AnimeRelationsAndGraphInput::default()
     };
@@ -398,7 +410,7 @@ async fn save_anime_xrefs_naming_two_stored_rows_returns_invalid_argument(pool: 
     let merged_source_material = AnimeRelationsAndGraphInput {
         source_materials: vec![build_source_material(
             "Merged Manga",
-            &[("mal", "13"), ("anilist", "7")],
+            &[(Provider::Mal, "13"), (Provider::AniList, "7")],
         )],
         ..AnimeRelationsAndGraphInput::default()
     };
@@ -406,8 +418,8 @@ async fn save_anime_xrefs_naming_two_stored_rows_returns_invalid_argument(pool: 
         companies: vec![build_company(
             "Merged Studio",
             &[
-                ("mal", "https://myanimelist.net/anime/producer/1"),
-                ("anilist", "https://anilist.co/studio/1"),
+                (Provider::Mal, "https://myanimelist.net/anime/producer/1"),
+                (Provider::AniList, "https://anilist.co/studio/1"),
             ],
         )],
         ..AnimeRelationsAndGraphInput::default()
@@ -550,7 +562,7 @@ async fn link_anime_source_page_relating_anime_get_version_merge_request_and_eve
     let linked_anime_id = insert_unmerged_anime(&pool).await;
     let relations = AnimeRelationsAndGraphInput {
         relations: vec![build_mal_relation(
-            "SEQUEL",
+            AnimeRelationType::Sequel,
             "700",
             Some("https://myanimelist.net/anime/700"),
             None,
@@ -640,7 +652,7 @@ async fn save_anime_relation_after_target_page_moved_follows_page_and_clears_old
         .expect("the first owner holds the page");
     let relations = AnimeRelationsAndGraphInput {
         relations: vec![build_mal_relation(
-            "SEQUEL",
+            AnimeRelationType::Sequel,
             "701",
             Some("https://myanimelist.net/anime/701"),
             None,
@@ -706,7 +718,7 @@ async fn save_anime_relation_to_own_source_page_reaches_no_anime(pool: PgPool) {
         .0;
     let relations = AnimeRelationsAndGraphInput {
         relations: vec![build_mal_relation(
-            "SEQUEL",
+            AnimeRelationType::Sequel,
             "702",
             Some("https://myanimelist.net/anime/702"),
             None,
@@ -729,7 +741,7 @@ async fn link_anime_source_page_while_relating_anime_saves_both_succeed(pool: Pg
         let linked_anime_id = insert_unmerged_anime(&pool).await;
         let relations = AnimeRelationsAndGraphInput {
             relations: vec![build_mal_relation(
-                "SEQUEL",
+                AnimeRelationType::Sequel,
                 &page_address,
                 Some(&format!("https://myanimelist.net/anime/{page_address}")),
                 None,

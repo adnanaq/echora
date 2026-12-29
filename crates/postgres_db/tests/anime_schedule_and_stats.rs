@@ -3,6 +3,7 @@
 mod support;
 
 use chrono::NaiveDate;
+use echora_domain::{AnimeImageType, Provider};
 use postgres_db::{
     AnimeDetailsInput, AnimeExternalSourceInput, AnimeHiatusInput, AnimeImageInput,
     AnimeScheduleAndStatsInput, AnimeStatisticsInput, AnimeStreamingSourceInput, AnimeThemeInput,
@@ -44,7 +45,7 @@ async fn save_anime_entries_without_child_lists_store_no_child_rows(pool: PgPool
             subtitle_languages: Vec::new(),
         }],
         statistics: vec![AnimeStatisticsInput {
-            provider: "mal".to_owned(),
+            provider: Provider::Mal,
             score: Some(8.5),
             scored_by: None,
             members: None,
@@ -616,11 +617,11 @@ async fn read_stored_images(
     .await
 }
 
-fn build_images(images: &[(&str, &str)]) -> Vec<AnimeImageInput> {
+fn build_images(images: &[(AnimeImageType, &str)]) -> Vec<AnimeImageInput> {
     images
         .iter()
         .map(|(image_type, url)| AnimeImageInput {
-            image_type: (*image_type).to_owned(),
+            image_type: *image_type,
             url: (*url).to_owned(),
         })
         .collect()
@@ -633,11 +634,11 @@ async fn save_anime_images_read_back_in_listed_order_after_every_save(pool: PgPo
         (
             1,
             build_images(&[
-                ("cover", "z.jpg"),
-                ("poster", "a.jpg"),
-                ("cover", "a.jpg"),
-                ("cover", "z.jpg"),
-                ("cover", "m.jpg"),
+                (AnimeImageType::Cover, "z.jpg"),
+                (AnimeImageType::Poster, "a.jpg"),
+                (AnimeImageType::Cover, "a.jpg"),
+                (AnimeImageType::Cover, "z.jpg"),
+                (AnimeImageType::Cover, "m.jpg"),
             ]),
             vec![
                 ("cover", "z.jpg", 1),
@@ -649,10 +650,10 @@ async fn save_anime_images_read_back_in_listed_order_after_every_save(pool: PgPo
         (
             2,
             build_images(&[
-                ("cover", "m.jpg"),
-                ("cover", "a.jpg"),
-                ("cover", "z.jpg"),
-                ("poster", "a.jpg"),
+                (AnimeImageType::Cover, "m.jpg"),
+                (AnimeImageType::Cover, "a.jpg"),
+                (AnimeImageType::Cover, "z.jpg"),
+                (AnimeImageType::Poster, "a.jpg"),
             ]),
             vec![
                 ("cover", "m.jpg", 1),
@@ -663,7 +664,10 @@ async fn save_anime_images_read_back_in_listed_order_after_every_save(pool: PgPo
         ),
         (
             3,
-            build_images(&[("cover", "new.jpg"), ("cover", "z.jpg")]),
+            build_images(&[
+                (AnimeImageType::Cover, "new.jpg"),
+                (AnimeImageType::Cover, "z.jpg"),
+            ]),
             vec![("cover", "new.jpg", 1), ("cover", "z.jpg", 2)],
         ),
         (4, Vec::new(), Vec::new()),
@@ -696,7 +700,7 @@ async fn save_anime_images_read_back_in_listed_order_after_every_save(pool: PgPo
             .expect("the work reads back")
             .images
             .into_iter()
-            .map(|image| (image.image_type, image.url))
+            .map(|image| (image.image_type.to_string(), image.url))
             .collect();
         assert_eq!(
             read_images,
@@ -712,8 +716,11 @@ async fn save_anime_images_read_back_in_listed_order_after_every_save(pool: PgPo
 async fn save_anime_unmoved_images_are_not_rewritten(pool: PgPool) {
     let anime_id = insert_unmerged_anime(&pool).await;
     let mut anime_save = build_anime_save(anime_id, 1, "images-v1", Vec::new());
-    anime_save.details.images =
-        build_images(&[("cover", "a.jpg"), ("cover", "b.jpg"), ("cover", "c.jpg")]);
+    anime_save.details.images = build_images(&[
+        (AnimeImageType::Cover, "a.jpg"),
+        (AnimeImageType::Cover, "b.jpg"),
+        (AnimeImageType::Cover, "c.jpg"),
+    ]);
     save_anime(&pool, &anime_save)
         .await
         .expect("the work saves");

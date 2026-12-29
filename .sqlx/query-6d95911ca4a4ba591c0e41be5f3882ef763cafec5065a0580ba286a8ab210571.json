@@ -1,11 +1,11 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT\n            source.provider,\n            source.entity_type,\n            source.address,\n            pp.fetched_at,\n            pp.is_dead,\n            pp.missing_since\n        FROM character_source source\n        JOIN provider_page pp\n          ON pp.provider = source.provider\n         AND pp.entity_type = source.entity_type\n         AND pp.address = source.address\n        WHERE source.character_id = $1\n        ORDER BY source.provider, source.address\n        ",
+  "query": "\n        SELECT\n            source.provider AS \"provider!: Provider\",\n            source.entity_type AS \"entity_type!: EntityType\",\n            source.address,\n            pp.fetched_at,\n            pp.is_dead,\n            pp.missing_since\n        FROM character_source source\n        JOIN provider_page pp\n          ON pp.provider = source.provider\n         AND pp.entity_type = source.entity_type\n         AND pp.address = source.address\n        WHERE source.character_id = $1\n        ORDER BY source.provider, source.address\n        ",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "provider",
+        "name": "provider!: Provider",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -16,7 +16,7 @@
       },
       {
         "ordinal": 1,
-        "name": "entity_type",
+        "name": "entity_type!: EntityType",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -84,5 +84,5 @@
       true
     ]
   },
-  "hash": "8195ba3b86a52698cbb91034d94c6a5ba4547eb16622cc81f32a3aab63022b0d"
+  "hash": "6d95911ca4a4ba591c0e41be5f3882ef763cafec5065a0580ba286a8ab210571"
 }

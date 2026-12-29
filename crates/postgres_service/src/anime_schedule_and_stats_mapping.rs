@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, NaiveDate, NaiveTime};
+use echora_domain::AnimeSeason;
 use postgres_db::{
     AnimeBroadcastInput, AnimeContextualRankInput, AnimeExternalSourceInput, AnimeHiatusInput,
     AnimeScheduleAndStatsInput, AnimeStatisticsInput, AnimeStreamingSourceInput,
@@ -13,6 +14,7 @@ use tonic::Status;
 
 use crate::anime_mapping::parse_proto_timestamp;
 use crate::record_hash::{HashedRecord, RecordFields};
+use crate::service::parse_provider;
 use crate::service::shared_proto::v1::{
     AnimeHiatus, Broadcast, ContextualRank, EpisodeRange, ExternalLink, Statistics, StreamingEntry,
     ThemeSong, TrailerEntry,
@@ -158,8 +160,8 @@ fn map_streaming_sources(entries: Vec<StreamingEntry>) -> Vec<AnimeStreamingSour
 ///
 /// # Errors
 ///
-/// Returns `INVALID_ARGUMENT` for a count that does not fit in an `i32`, or a contextual rank
-/// with a year that does not fit in an `i16` or an unknown season.
+/// Returns `INVALID_ARGUMENT` for an unknown provider, a count that does not fit in an `i32`, or
+/// a contextual rank with a year that does not fit in an `i16` or an unknown season.
 fn map_statistics(
     statistics: BTreeMap<String, Statistics>,
 ) -> Result<Vec<AnimeStatisticsInput>, Status> {
@@ -183,7 +185,7 @@ fn map_statistics(
                     .map(map_contextual_rank)
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(AnimeStatisticsInput {
-                    provider,
+                    provider: parse_provider(&provider, "anime.statistics")?,
                     score: score.map(f64::from),
                     scored_by: opt_i64_to_i32(scored_by, "statistics.scored_by")?,
                     members: opt_i64_to_i32(members, "statistics.members")?,
@@ -217,11 +219,7 @@ fn map_contextual_rank(rank_entry: ContextualRank) -> Result<AnimeContextualRank
                 .map_err(|_| Status::invalid_argument("contextual_rank.year overflows i16"))
         })
         .transpose()?;
-    let rank_season = season
-        .as_deref()
-        .map(normalize_season)
-        .transpose()?
-        .map(str::to_owned);
+    let rank_season = season.as_deref().map(parse_rank_season).transpose()?;
 
     Ok(AnimeContextualRankInput {
         context,
@@ -233,20 +231,18 @@ fn map_contextual_rank(rank_entry: ContextualRank) -> Result<AnimeContextualRank
     })
 }
 
-/// Converts a season name into its lookup text.
+/// Reads a contextual rank's season name, in any case, with `AUTUMN` for `FALL`.
 ///
 /// # Errors
 ///
-/// Returns `INVALID_ARGUMENT` for a name that is not a season.
-fn normalize_season(season_text: &str) -> Result<&'static str, Status> {
+/// Returns `INVALID_ARGUMENT` for a name that is not a season, listing the ones that are
+/// accepted.
+fn parse_rank_season(season_text: &str) -> Result<AnimeSeason, Status> {
     match season_text.trim().to_ascii_uppercase().as_str() {
-        "SPRING" => Ok("SPRING"),
-        "SUMMER" => Ok("SUMMER"),
-        "FALL" | "AUTUMN" => Ok("FALL"),
-        "WINTER" => Ok("WINTER"),
-        _ => Err(Status::invalid_argument(format!(
-            "unknown contextual_rank season {season_text:?}"
-        ))),
+        "AUTUMN" => Ok(AnimeSeason::Fall),
+        season_name => season_name.parse().map_err(|err| {
+            Status::invalid_argument(format!("contextual_rank.season {season_text:?}: {err}"))
+        }),
     }
 }
 
@@ -630,8 +626,8 @@ mod tests {
         assert_eq!(mapped.external_sources.len(), 1);
         assert_eq!(mapped.streaming_sources.len(), 1);
         assert_eq!(
-            mapped.statistics[0].contextual_ranks[0].season.as_deref(),
-            Some("SPRING")
+            mapped.statistics[0].contextual_ranks[0].season,
+            Some(AnimeSeason::Spring)
         );
         let mapped_broadcast = mapped.broadcast.expect("broadcast maps");
         assert_eq!(mapped_broadcast.weekday, Some(3));
@@ -807,18 +803,39 @@ mod tests {
     }
 
     #[test]
-    fn normalize_season_season_names_return_lookup_text() {
-        for (season_name, lookup_text) in [
-            ("spring", "SPRING"),
-            ("Summer", "SUMMER"),
-            ("fall", "FALL"),
-            ("autumn", "FALL"),
-            ("WINTER", "WINTER"),
+    fn parse_rank_season_accepts_spellings_and_names_refused_one() {
+        for (season_name, season) in [
+            ("spring", AnimeSeason::Spring),
+            (" Summer ", AnimeSeason::Summer),
+            ("fall", AnimeSeason::Fall),
+            ("autumn", AnimeSeason::Fall),
+            ("WINTER", AnimeSeason::Winter),
         ] {
-            assert_eq!(
-                normalize_season(season_name).expect(season_name),
-                lookup_text
-            );
+            assert_eq!(parse_rank_season(season_name).expect(season_name), season);
         }
+        let status = parse_rank_season("monsoon").expect_err("not a season");
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert_eq!(
+            status.message(),
+            "contextual_rank.season \"monsoon\": unknown anime_season \"MONSOON\"; \
+             expected SPRING, SUMMER, FALL or WINTER"
+        );
+    }
+
+    #[test]
+    fn map_statistics_unknown_provider_returns_invalid_argument_listing_choices() {
+        let status = map_statistics(BTreeMap::from([(
+            "myanimelist".to_owned(),
+            build_statistics(None, None),
+        )]))
+        .expect_err("not a provider");
+
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
+        assert!(
+            status
+                .message()
+                .starts_with("anime.statistics: unknown provider \"myanimelist\"; expected mal, "),
+            "{status:?}"
+        );
     }
 }

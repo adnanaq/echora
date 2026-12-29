@@ -8,7 +8,7 @@
 mod support;
 
 use chrono::{DateTime, Duration, Utc};
-use echora_domain::{EntityType, PageKey, Provider};
+use echora_domain::{AnimeStatus, CharacterRole, EntityType, PageKey, Provider};
 use postgres_db::{
     AnimeTitleInput, EpisodeCharacterInput, EpisodeListEntry, EpisodeReference,
     EpisodeStreamingInput, EpisodeTitleInput, PageSource, SaveEpisodeInput, delete_episode,
@@ -238,7 +238,7 @@ async fn save_episode_empty_lists_removes_previous_rows(pool: PgPool) {
             source: Some(Url::parse("https://myanimelist.net/character/1").expect("valid URL")),
             title: None,
         },
-        role: "MAIN".to_owned(),
+        role: CharacterRole::Main,
     }];
     save_episode(&pool, &filled_save)
         .await
@@ -1141,7 +1141,7 @@ async fn save_episode_air_time_moved_days_past_notification_clears_notified_mark
         "1:work-v1",
         vec![build_episode_reference(episode_id, 1)],
     );
-    work_save.status = "ONGOING".to_owned();
+    work_save.status = AnimeStatus::Ongoing;
     save_anime(&pool, &work_save)
         .await
         .expect("save an ongoing work");
@@ -1195,7 +1195,7 @@ const EPISODE_SAVE_TABLES: [&str; 5] = [
     "external_source",
 ];
 
-fn build_character_appearance(address: &str, role: &str) -> EpisodeCharacterInput {
+fn build_character_appearance(address: &str, role: CharacterRole) -> EpisodeCharacterInput {
     EpisodeCharacterInput {
         character_page_source: PageSource {
             page_key: PageKey::new(Provider::Mal, EntityType::Character, address)
@@ -1203,7 +1203,7 @@ fn build_character_appearance(address: &str, role: &str) -> EpisodeCharacterInpu
             source: None,
             title: None,
         },
-        role: role.to_owned(),
+        role,
     }
 }
 
@@ -1235,8 +1235,8 @@ async fn save_episode_with_every_detail(pool: &PgPool) -> SaveEpisodeInput {
         },
     ];
     episode_save.characters = vec![
-        build_character_appearance("1", "MAIN"),
-        build_character_appearance("2", "SUPPORTING"),
+        build_character_appearance("1", CharacterRole::Main),
+        build_character_appearance("2", CharacterRole::Supporting),
     ];
     save_episode(pool, &episode_save)
         .await
@@ -1252,7 +1252,7 @@ async fn save_episode_changed_title_and_role_rewrite_only_their_rows(pool: PgPoo
     let before = read_row_versions(&pool, &EPISODE_SAVE_TABLES).await;
 
     episode_save.titles[0].title = "Asteroid Blues (Remastered)".to_owned();
-    episode_save.characters[1].role = "MAIN".to_owned();
+    episode_save.characters[1].role = CharacterRole::Main;
     save_episode(&pool, &episode_save)
         .await
         .expect("the changed episode saves");

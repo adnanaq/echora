@@ -1,0 +1,35 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "\n        SELECT anime_page.anime_id AS \"anime_id!\",\n               (array_agg(appearance.role ORDER BY role_order.rank))[1] AS \"role!: CharacterRole\"\n        FROM character_animeography appearance\n        JOIN character_role role_order ON role_order.value = appearance.role\n        JOIN anime_source anime_page\n          ON anime_page.provider = appearance.anime_page_provider\n         AND anime_page.entity_type = 'anime'\n         AND anime_page.address = appearance.anime_page_address\n        JOIN anime_visible anime ON anime.id = anime_page.anime_id\n        WHERE appearance.character_id = $1\n        GROUP BY anime_page.anime_id\n        ORDER BY min(role_order.rank), anime_page.anime_id\n        ",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "anime_id!",
+        "type_info": "Uuid",
+        "origin": {
+          "Table": {
+            "table": "anime_source",
+            "name": "anime_id"
+          }
+        }
+      },
+      {
+        "ordinal": 1,
+        "name": "role!: CharacterRole",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": [
+        "Uuid"
+      ]
+    },
+    "nullable": [
+      false,
+      null
+    ]
+  },
+  "hash": "1a748732f0155c672d33a700fcf171d1b08e8b84c406ab50024966fc687743bb"
+}

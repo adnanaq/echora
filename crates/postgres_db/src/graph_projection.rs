@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use echora_domain::Provider;
+use echora_domain::{AnimeRelationType, CompanyRole, Provider};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
@@ -65,7 +65,8 @@ async fn recompute_single_anime_pair(
     // A relation reaches the work that holds its target page as a source page.
     let stored_relations = sqlx::query!(
         r#"SELECT relation.from_anime_id, target.anime_id AS to_anime_id,
-                  relation.provider AS "provider: Provider", relation.relation_type
+                  relation.provider AS "provider!: Provider",
+                  relation.relation_type AS "relation_type!: AnimeRelationType"
          FROM anime_related_anime relation
          JOIN anime_source target
            ON target.provider = relation.to_page_provider
@@ -81,7 +82,7 @@ async fn recompute_single_anime_pair(
     .map_err(|err| {
         Error::from_typed_query(
             err,
-            format_args!("provider of a relation between anime {left_id} and {right_id}"),
+            format_args!("relation between anime {left_id} and {right_id}"),
         )
     })?;
 
@@ -96,12 +97,7 @@ async fn recompute_single_anime_pair(
         work_relations.insert((relation.provider, relation.relation_type));
     }
     let (left_to_right_type, right_to_left_type) =
-        resolve_pair_relation_types(&left_relations, &right_relations).map_err(|err| {
-            Error::corrupt_data_with_source(
-                format!("relation between anime {left_id} and {right_id}"),
-                err,
-            )
-        })?;
+        resolve_pair_relation_types(&left_relations, &right_relations);
 
     let mut from_ids = Vec::with_capacity(2);
     let mut to_ids = Vec::with_capacity(2);
@@ -113,7 +109,7 @@ async fn recompute_single_anime_pair(
         if let Some(edge_type) = resolved_type {
             from_ids.push(from_id);
             to_ids.push(to_id);
-            edge_types.push(edge_type);
+            edge_types.push(edge_type.as_str());
         }
     }
     // A pair holds at most one edge each way, so a direction no longer wanted is deleted and a
@@ -144,7 +140,7 @@ async fn recompute_single_anime_pair(
         right_id,
         &from_ids,
         &to_ids,
-        &edge_types,
+        &edge_types as &[&str],
     )
     .execute(&mut **tx)
     .await?;
@@ -180,7 +176,7 @@ pub(crate) async fn sync_source_material_graph_edges(
 pub(crate) async fn sync_company_graph_edges(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-    company_roles: &[(Uuid, String)],
+    company_roles: &[(Uuid, CompanyRole)],
 ) -> Result<(), Error> {
     let node_links: Vec<(Uuid, &str, &str)> = company_roles
         .iter()
@@ -489,7 +485,7 @@ mod tests {
                 .unwrap();
 
         let mut tx = pool.begin().await.unwrap();
-        sync_company_graph_edges(&mut tx, anime_a, &[(company_id, "STUDIO".to_owned())])
+        sync_company_graph_edges(&mut tx, anime_a, &[(company_id, CompanyRole::Studio)])
             .await
             .unwrap();
         tx.commit().await.unwrap();

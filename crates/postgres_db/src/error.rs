@@ -3,7 +3,7 @@
 use std::backtrace::{Backtrace, BacktraceStatus};
 use std::fmt;
 
-use echora_domain::{ApprovalKindError, KeyError};
+use echora_domain::{ApprovalKindError, KeyError, LookupValueError};
 use sqlx::error::BoxDynError;
 
 /// Represents failures from PostgreSQL connections, queries, and migrations.
@@ -153,7 +153,9 @@ impl Error {
     pub(crate) fn from_typed_query(err: sqlx::Error, stored_value: impl fmt::Display) -> Self {
         match err {
             sqlx::Error::ColumnDecode { source, .. } | sqlx::Error::Decode(source)
-                if source.is::<KeyError>() || source.is::<ApprovalKindError>() =>
+                if source.is::<KeyError>()
+                    || source.is::<LookupValueError>()
+                    || source.is::<ApprovalKindError>() =>
             {
                 Self::corrupt_data_with_source(stored_value.to_string(), source)
             }
@@ -612,6 +614,29 @@ mod tests {
 
     #[test]
     fn from_undecodable_value_returns_corrupt_data() {
+        let build_status_error = || {
+            "AIRING"
+                .parse::<echora_domain::AnimeStatus>()
+                .expect_err("unknown status")
+        };
+        for status_error in [
+            sqlx::Error::Decode(build_status_error().into()),
+            build_column_decode_error(build_status_error()),
+        ] {
+            let named_value = Error::from_typed_query(status_error, "anime 21");
+            assert!(named_value.is_corrupt_data());
+            assert_eq!(
+                named_value.format_without_backtrace(),
+                "corrupt stored data: anime 21: unknown anime_status \"AIRING\"; \
+                 expected FINISHED, UPCOMING, ONGOING, UNKNOWN or CANCELLED"
+            );
+            assert!(
+                named_value
+                    .source()
+                    .is_some_and(<dyn std::error::Error>::is::<LookupValueError>)
+            );
+        }
+
         let build_provider_error = || {
             "crunchyroll"
                 .parse::<echora_domain::Provider>()

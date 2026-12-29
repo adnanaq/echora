@@ -10,7 +10,9 @@ mod support;
 use std::collections::BTreeMap;
 
 use chrono::{Duration, Utc};
-use echora_domain::{EntityType, PageKey, Provider};
+use echora_domain::{
+    CharacterRole, EntityType, PageKey, Provider, SourceMaterialRelationType, SourceMaterialType,
+};
 use postgres_db::{
     AnimeRelationsAndGraphInput, AnimeSourceMaterialInput, CharacterAnime,
     CharacterAppearanceInput, CharacterMangaographyInput, FetchOutcome, PageObservation,
@@ -54,31 +56,33 @@ fn build_character_save(
     }
 }
 
-fn build_appearance(provider: &str, address: &str, role: &str) -> CharacterAppearanceInput {
+fn build_appearance(
+    provider: Provider,
+    address: &str,
+    role: CharacterRole,
+) -> CharacterAppearanceInput {
     CharacterAppearanceInput {
         anime_page_source: PageSource {
-            page_key: PageKey::new(
-                provider.parse().expect("known provider"),
-                EntityType::Anime,
-                address,
-            )
-            .expect("valid page key"),
+            page_key: PageKey::new(provider, EntityType::Anime, address).expect("valid page key"),
             source: Some(
                 Url::parse(&format!("https://{provider}.test/anime/{address}")).expect("valid URL"),
             ),
             title: None,
         },
-        role: role.to_owned(),
+        role,
     }
 }
 
-fn build_mangaography_entry(role: &str, pages: &[(&str, &str)]) -> CharacterMangaographyInput {
+fn build_mangaography_entry(
+    role: CharacterRole,
+    pages: &[(Provider, &str)],
+) -> CharacterMangaographyInput {
     CharacterMangaographyInput {
-        role: role.to_owned(),
+        role,
         xrefs: pages
             .iter()
             .map(|&(provider, external_id)| SourceMaterialXrefInput {
-                provider: provider.to_owned(),
+                provider,
                 external_id: external_id.to_owned(),
                 url: format!("https://{provider}.test/manga/{external_id}"),
                 title: None,
@@ -248,7 +252,7 @@ async fn save_character_first_save_stores_every_field_and_sends_created(pool: Pg
         ("bounty".to_owned(), "3,000,000,000".to_owned()),
         ("Age".to_owned(), "20".to_owned()),
     ]);
-    input.animeography = vec![build_appearance("mal", "21", "MAIN")];
+    input.animeography = vec![build_appearance(Provider::Mal, "21", CharacterRole::Main)];
 
     let saved = save_character(&pool, &input)
         .await
@@ -343,7 +347,7 @@ async fn save_character_first_save_stores_every_field_and_sends_created(pool: Pg
             .expect("list the works"),
         vec![CharacterAnime {
             anime_id,
-            role: "MAIN".to_owned(),
+            role: CharacterRole::Main,
         }]
     );
     assert_eq!(
@@ -417,7 +421,7 @@ async fn save_character_changed_save_replaces_details_and_sends_updated(pool: Pg
     let mut first_input = build_character_save(character_id, 1, "first-hash");
     first_input.traits = vec![build_defined_term("rubber", "Rubber", 1)];
     first_input.nicknames = vec!["Straw Hat".to_owned()];
-    first_input.animeography = vec![build_appearance("mal", "21", "MAIN")];
+    first_input.animeography = vec![build_appearance(Provider::Mal, "21", CharacterRole::Main)];
     save_character(&pool, &first_input)
         .await
         .expect("first save");
@@ -431,7 +435,11 @@ async fn save_character_changed_save_replaces_details_and_sends_updated(pool: Pg
 
     let mut second_input = build_character_save(character_id, 2, "second-hash");
     second_input.traits = vec![build_defined_term("captain", "Captain", 2)];
-    second_input.animeography = vec![build_appearance("mal", "459", "SUPPORTING")];
+    second_input.animeography = vec![build_appearance(
+        Provider::Mal,
+        "459",
+        CharacterRole::Supporting,
+    )];
     let second = save_character(&pool, &second_input)
         .await
         .expect("second save");
@@ -459,7 +467,7 @@ async fn save_character_changed_save_replaces_details_and_sends_updated(pool: Pg
             .expect("list the works"),
         vec![CharacterAnime {
             anime_id: second_anime_id,
-            role: "SUPPORTING".to_owned(),
+            role: CharacterRole::Supporting,
         }]
     );
     assert_eq!(
@@ -601,36 +609,18 @@ async fn save_character_invalid_fields_return_invalid_argument(pool: PgPool) {
                         ),
                         title: None,
                     },
-                    role: "MAIN".to_owned(),
+                    role: CharacterRole::Main,
                 }],
-                ..valid_input.clone()
-            },
-        ),
-        (
-            "blank appearance role",
-            SaveCharacterInput {
-                animeography: vec![build_appearance("mal", "21", "")],
-                ..valid_input.clone()
-            },
-        ),
-        (
-            "blank mangaography role",
-            SaveCharacterInput {
-                mangaography: vec![build_mangaography_entry("", &[("mal", "13")])],
-                ..valid_input.clone()
-            },
-        ),
-        (
-            "blank mangaography provider",
-            SaveCharacterInput {
-                mangaography: vec![build_mangaography_entry("MAIN", &[(" ", "13")])],
                 ..valid_input.clone()
             },
         ),
         (
             "blank mangaography external id",
             SaveCharacterInput {
-                mangaography: vec![build_mangaography_entry("MAIN", &[("mal", "")])],
+                mangaography: vec![build_mangaography_entry(
+                    CharacterRole::Main,
+                    &[(Provider::Mal, "")],
+                )],
                 ..valid_input.clone()
             },
         ),
@@ -638,9 +628,9 @@ async fn save_character_invalid_fields_return_invalid_argument(pool: PgPool) {
             "blank mangaography URL",
             SaveCharacterInput {
                 mangaography: vec![CharacterMangaographyInput {
-                    role: "MAIN".to_owned(),
+                    role: CharacterRole::Main,
                     xrefs: vec![SourceMaterialXrefInput {
-                        provider: "mal".to_owned(),
+                        provider: Provider::Mal,
                         external_id: "13".to_owned(),
                         url: " ".to_owned(),
                         title: None,
@@ -670,16 +660,6 @@ async fn save_character_invalid_fields_return_invalid_argument(pool: PgPool) {
     .await
     .expect_err("text PostgreSQL cannot store is refused");
     assert!(nul_byte_error.is_invalid_argument(), "{nul_byte_error}");
-    let unknown_role_error = save_character(
-        &pool,
-        &SaveCharacterInput {
-            animeography: vec![build_appearance("mal", "21", "HERO")],
-            ..valid_input
-        },
-    )
-    .await
-    .expect_err("an unknown role is refused by its lookup table");
-    assert!(unknown_role_error.is_foreign_key_violation());
     assert_eq!(
         read_character_state(&pool, character_id)
             .await
@@ -701,10 +681,10 @@ async fn save_character_two_pages_of_one_anime_show_strongest_role_and_one_edge_
     let character_id = insert_unmerged_character(&pool, "Luffy").await;
     let mut input = build_character_save(character_id, 1, "hash");
     input.animeography = vec![
-        build_appearance("anilist", "21", "SUPPORTING"),
-        build_appearance("mal", "21", "BACKGROUND"),
-        build_appearance("mal", "21", "MAIN"),
-        build_appearance("mal", "21", "UNKNOWN"),
+        build_appearance(Provider::AniList, "21", CharacterRole::Supporting),
+        build_appearance(Provider::Mal, "21", CharacterRole::Background),
+        build_appearance(Provider::Mal, "21", CharacterRole::Main),
+        build_appearance(Provider::Mal, "21", CharacterRole::Unknown),
     ];
 
     save_character(&pool, &input)
@@ -732,7 +712,7 @@ async fn save_character_two_pages_of_one_anime_show_strongest_role_and_one_edge_
             .expect("list the works"),
         vec![CharacterAnime {
             anime_id,
-            role: "MAIN".to_owned(),
+            role: CharacterRole::Main,
         }]
     );
     assert_eq!(
@@ -763,10 +743,10 @@ async fn list_character_anime_orders_by_role_then_id_and_skips_deleted_anime(poo
     let character_id = insert_unmerged_character(&pool, "Luffy").await;
     let mut input = build_character_save(character_id, 1, "hash");
     input.animeography = vec![
-        build_appearance("mal", "22", "BACKGROUND"),
-        build_appearance("mal", "23", "MAIN"),
-        build_appearance("mal", "21", "MAIN"),
-        build_appearance("mal", "999", "MAIN"),
+        build_appearance(Provider::Mal, "22", CharacterRole::Background),
+        build_appearance(Provider::Mal, "23", CharacterRole::Main),
+        build_appearance(Provider::Mal, "21", CharacterRole::Main),
+        build_appearance(Provider::Mal, "999", CharacterRole::Main),
     ];
 
     save_character(&pool, &input)
@@ -780,11 +760,11 @@ async fn list_character_anime_orders_by_role_then_id_and_skips_deleted_anime(poo
         vec![
             CharacterAnime {
                 anime_id: main_anime_id,
-                role: "MAIN".to_owned(),
+                role: CharacterRole::Main,
             },
             CharacterAnime {
                 anime_id: background_anime_id,
-                role: "BACKGROUND".to_owned(),
+                role: CharacterRole::Background,
             },
         ]
     );
@@ -801,7 +781,11 @@ async fn list_character_anime_orders_by_role_then_id_and_skips_deleted_anime(poo
 async fn link_anime_source_page_named_by_characters_updates_them_and_their_edges(pool: PgPool) {
     let merged_character_id = insert_unmerged_character(&pool, "Luffy").await;
     let mut merged_input = build_character_save(merged_character_id, 1, "hash");
-    merged_input.animeography = vec![build_appearance("mal", "52991", "MAIN")];
+    merged_input.animeography = vec![build_appearance(
+        Provider::Mal,
+        "52991",
+        CharacterRole::Main,
+    )];
     save_character(&pool, &merged_input)
         .await
         .expect("save the merged character");
@@ -832,7 +816,7 @@ async fn link_anime_source_page_named_by_characters_updates_them_and_their_edges
             .expect("list after the link"),
         vec![CharacterAnime {
             anime_id,
-            role: "MAIN".to_owned(),
+            role: CharacterRole::Main,
         }]
     );
     assert_eq!(
@@ -887,10 +871,10 @@ async fn save_character_mangaography_before_source_material_stored_reaches_it_th
     let character_id = insert_unmerged_character(&pool, "Luffy").await;
     let mut input = build_character_save(character_id, 1, "hash");
     input.mangaography = vec![
-        build_mangaography_entry("SUPPORTING", &[("anilist", "30013")]),
-        build_mangaography_entry("BACKGROUND", &[("mal", "13")]),
-        build_mangaography_entry("MAIN", &[("mal", "13")]),
-        build_mangaography_entry("UNKNOWN", &[("mal", "999999")]),
+        build_mangaography_entry(CharacterRole::Supporting, &[(Provider::AniList, "30013")]),
+        build_mangaography_entry(CharacterRole::Background, &[(Provider::Mal, "13")]),
+        build_mangaography_entry(CharacterRole::Main, &[(Provider::Mal, "13")]),
+        build_mangaography_entry(CharacterRole::Unknown, &[(Provider::Mal, "999999")]),
     ];
 
     save_character(&pool, &input)
@@ -963,7 +947,11 @@ async fn save_character_and_link_page_at_once_both_succeed(pool: PgPool) {
         let page_key =
             PageKey::new(Provider::Mal, EntityType::Anime, &page_address).expect("valid page key");
         let mut input = build_character_save(character_id, 1, "hash");
-        input.animeography = vec![build_appearance("mal", &page_address, "MAIN")];
+        input.animeography = vec![build_appearance(
+            Provider::Mal,
+            &page_address,
+            CharacterRole::Main,
+        )];
 
         let (save_outcome, link_outcome) = tokio::join!(
             save_character(&pool, &input),
@@ -978,7 +966,7 @@ async fn save_character_and_link_page_at_once_both_succeed(pool: PgPool) {
                 .expect("list the works"),
             vec![CharacterAnime {
                 anime_id,
-                role: "MAIN".to_owned(),
+                role: CharacterRole::Main,
             }],
             "attempt {attempt}"
         );
@@ -1025,7 +1013,7 @@ async fn save_character_two_characters_adding_crossed_new_traits_at_once_both_su
 async fn save_character_named_page_shared_by_other_save_does_not_wait(pool: PgPool) {
     let character_id = insert_unmerged_character(&pool, "Luffy").await;
     let mut input = build_character_save(character_id, 1, "hash");
-    input.animeography = vec![build_appearance("mal", "21", "MAIN")];
+    input.animeography = vec![build_appearance(Provider::Mal, "21", CharacterRole::Main)];
     let mut other_save = pool.begin().await.expect("begin the other save");
     sqlx::query("SELECT pg_advisory_xact_lock_shared(hashtextextended('mal:anime:21', 0))")
         .execute(&mut *other_save)
@@ -1052,7 +1040,7 @@ async fn save_character_named_page_shared_by_other_save_does_not_wait(pool: PgPo
 async fn save_character_named_page_being_linked_waits_for_link(pool: PgPool) {
     let character_id = insert_unmerged_character(&pool, "Luffy").await;
     let mut input = build_character_save(character_id, 1, "hash");
-    input.animeography = vec![build_appearance("mal", "21", "MAIN")];
+    input.animeography = vec![build_appearance(Provider::Mal, "21", CharacterRole::Main)];
     let mut page_link = pool.begin().await.expect("begin the page link");
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('mal:anime:21', 0))")
         .execute(&mut *page_link)
@@ -1083,8 +1071,8 @@ async fn save_character_mangaography_records_pages_a_work_save_attaches(pool: Pg
     let character_id = insert_unmerged_character(&pool, "Luffy").await;
     let mut input = build_character_save(character_id, 1, "hash");
     input.mangaography = vec![
-        build_mangaography_entry("MAIN", &[("anilist", "30881")]),
-        build_mangaography_entry("MAIN", &[("mal", "881")]),
+        build_mangaography_entry(CharacterRole::Main, &[(Provider::AniList, "30881")]),
+        build_mangaography_entry(CharacterRole::Main, &[(Provider::Mal, "881")]),
     ];
     input.mangaography[0].xrefs[0].title = Some("CROSS EPOCH".to_owned());
     save_character(&pool, &input)
@@ -1120,11 +1108,11 @@ async fn save_character_mangaography_records_pages_a_work_save_attaches(pool: Pg
     let mut work_save = build_anime_save(anime_id, 1, "work-v1", Vec::new());
     work_save.relations_and_graph = AnimeRelationsAndGraphInput {
         source_materials: vec![AnimeSourceMaterialInput {
-            relation_type: "OTHER".to_owned(),
+            relation_type: SourceMaterialRelationType::Other,
             title: "Cross Epoch".to_owned(),
             title_english: None,
             title_japanese: None,
-            source_material_type: "ONE SHOT".to_owned(),
+            source_material_type: SourceMaterialType::OneShot,
             status: None,
             score: None,
             chapters: None,
@@ -1132,13 +1120,13 @@ async fn save_character_mangaography_records_pages_a_work_save_attaches(pool: Pg
             images: Vec::new(),
             xrefs: vec![
                 SourceMaterialXrefInput {
-                    provider: "anilist".to_owned(),
+                    provider: Provider::AniList,
                     external_id: "30881".to_owned(),
                     url: "https://anilist.co/manga/30881".to_owned(),
                     title: None,
                 },
                 SourceMaterialXrefInput {
-                    provider: "mal".to_owned(),
+                    provider: Provider::Mal,
                     external_id: "881".to_owned(),
                     url: "https://myanimelist.net/manga/881/Cross_Epoch".to_owned(),
                     title: None,
@@ -1216,12 +1204,12 @@ async fn save_character_with_every_detail(pool: &PgPool) -> SaveCharacterInput {
     ]);
     character_save.spoiler_attributes = BTreeMap::from([("Fate".to_owned(), "Unknown".to_owned())]);
     character_save.animeography = vec![
-        build_appearance("mal", "1", "MAIN"),
-        build_appearance("mal", "5", "SUPPORTING"),
+        build_appearance(Provider::Mal, "1", CharacterRole::Main),
+        build_appearance(Provider::Mal, "5", CharacterRole::Supporting),
     ];
     character_save.mangaography = vec![
-        build_mangaography_entry("MAIN", &[("mal", "100")]),
-        build_mangaography_entry("SUPPORTING", &[("mal", "101")]),
+        build_mangaography_entry(CharacterRole::Main, &[(Provider::Mal, "100")]),
+        build_mangaography_entry(CharacterRole::Supporting, &[(Provider::Mal, "101")]),
     ];
     save_character(pool, &character_save)
         .await
@@ -1245,8 +1233,8 @@ async fn save_character_changed_attribute_and_role_rewrite_only_their_rows(pool:
     character_save
         .attributes
         .insert("Height".to_owned(), "186 cm".to_owned());
-    character_save.animeography[1].role = "MAIN".to_owned();
-    character_save.mangaography[1].role = "MAIN".to_owned();
+    character_save.animeography[1].role = CharacterRole::Main;
+    character_save.mangaography[1].role = CharacterRole::Main;
     save_character(&pool, &character_save)
         .await
         .expect("the changed character saves");

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
-use echora_domain::{EntityType, KeyError, Provider};
+use echora_domain::{CharacterRole, EntityType, PageKey, Provider};
 use echora_protos::events_proto::v1::EpisodeAiredNotification;
 use event_bus::{CatalogueChange, EPISODE_AIRED_SUBJECT, catalogue_subject};
 use prost::Message as _;
@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::anime::{FieldCorrectionRecord, LoadedSourcePage, decompress_body, to_proto_timestamp};
 use crate::anime_details::sort_unique_strings;
 use crate::outbox::{OutboxRow, insert_catalogue_outbox_events, insert_outbox_rows};
-use crate::provider_page::{parse_page_key, record_page_sources, record_referenced_page_sources};
+use crate::provider_page::{record_page_sources, record_referenced_page_sources};
 use crate::{Error, PageResponse, PageSource};
 use crate::{begin_read_snapshot, read_transaction_time};
 
@@ -86,8 +86,8 @@ pub struct EpisodeCharacterInput {
     ///
     /// The page keeps that URL until a character holds the page.
     pub character_page_source: PageSource,
-    /// Canonical `character_role` lookup value (for example `"MAIN"`).
-    pub role: String,
+    /// The character's role in the episode.
+    pub role: CharacterRole,
 }
 
 /// Merge inputs returned by [`load_episode`].
@@ -242,8 +242,8 @@ async fn load_episode_pages(
     let linked_rows = sqlx::query!(
         r#"
         SELECT
-            source.provider,
-            source.entity_type,
+            source.provider AS "provider!: Provider",
+            source.entity_type AS "entity_type!: EntityType",
             source.address,
             pp.fetched_at,
             pp.is_dead,
@@ -259,7 +259,10 @@ async fn load_episode_pages(
         episode_id
     )
     .fetch_all(&mut **tx)
-    .await?;
+    .await
+    .map_err(|err| {
+        Error::from_typed_query(err, format_args!("source page of episode {episode_id}"))
+    })?;
 
     let mut responses_by_page = load_episode_responses_by_page(tx, episode_id).await?;
     let mut pages = Vec::with_capacity(linked_rows.len());
@@ -269,7 +272,7 @@ async fn load_episode_pages(
             continue;
         };
         let page_key =
-            parse_page_key(&row.provider, &row.entity_type, &row.address).map_err(|err| {
+            PageKey::new(row.provider, row.entity_type, row.address.as_str()).map_err(|err| {
                 Error::corrupt_data_with_source(format!("source page of episode {episode_id}"), err)
             })?;
         let responses = responses_by_page
@@ -291,16 +294,16 @@ async fn load_episode_pages(
 ///
 /// # Errors
 ///
-/// Returns a database error when the query fails, or a corrupt-data error when a stored body
-/// cannot be decompressed.
+/// Returns a database error when the query fails, or a corrupt-data error when a stored page's
+/// provider or entity type is unknown or a stored body cannot be decompressed.
 async fn load_episode_responses_by_page(
     tx: &mut Transaction<'_, Postgres>,
     episode_id: Uuid,
-) -> Result<HashMap<(String, String), Vec<PageResponse>>, Error> {
+) -> Result<HashMap<(Provider, String), Vec<PageResponse>>, Error> {
     let response_rows = sqlx::query!(
         r#"
         SELECT
-            ppr.provider,
+            ppr.provider AS "provider!: Provider",
             ppr.address,
             ppr.request_name,
             ppr.content_type,
@@ -316,9 +319,15 @@ async fn load_episode_responses_by_page(
         episode_id
     )
     .fetch_all(&mut **tx)
-    .await?;
+    .await
+    .map_err(|err| {
+        Error::from_typed_query(
+            err,
+            format_args!("source page response of episode {episode_id}"),
+        )
+    })?;
 
-    let mut responses_by_page: HashMap<(String, String), Vec<PageResponse>> = HashMap::new();
+    let mut responses_by_page: HashMap<(Provider, String), Vec<PageResponse>> = HashMap::new();
     for row in response_rows {
         let body = decompress_body(
             &row.body,
@@ -388,10 +397,11 @@ async fn load_episode_list_entries(
     tx: &mut Transaction<'_, Postgres>,
     episode_id: Uuid,
 ) -> Result<Vec<EpisodeListEntry>, Error> {
-    let rows = sqlx::query!(
+    sqlx::query_as!(
+        EpisodeListEntry,
         r#"
         SELECT
-            provider,
+            provider AS "provider!: Provider",
             title,
             aired_at,
             duration_seconds,
@@ -404,25 +414,13 @@ async fn load_episode_list_entries(
         episode_id
     )
     .fetch_all(&mut **tx)
-    .await?;
-
-    rows.into_iter()
-        .map(|row| {
-            Ok(EpisodeListEntry {
-                provider: row.provider.parse().map_err(|err: KeyError| {
-                    Error::corrupt_data_with_source(
-                        format!("provider of a list entry of episode {episode_id}"),
-                        err,
-                    )
-                })?,
-                title: row.title,
-                aired_at: row.aired_at,
-                duration_seconds: row.duration_seconds,
-                is_filler: row.is_filler,
-                is_recap: row.is_recap,
-            })
-        })
-        .collect()
+    .await
+    .map_err(|err| {
+        Error::from_typed_query(
+            err,
+            format_args!("provider of a list entry of episode {episode_id}"),
+        )
+    })
 }
 
 /// Records an episode save's page URLs, before any row lock.
@@ -687,12 +685,11 @@ fn validate_save_episode_input(input: &SaveEpisodeInput) -> Result<(), Error> {
         }
     }
     for character_entry in &input.characters {
-        if character_entry.character_page_source.page_key.entity_type() != EntityType::Character
-            || character_entry.role.trim().is_empty()
-        {
-            return Err(Error::invalid_argument(
-                "episode_character must name a character page with a role",
-            ));
+        let character_page_key = &character_entry.character_page_source.page_key;
+        if character_page_key.entity_type() != EntityType::Character {
+            return Err(Error::invalid_argument(format!(
+                "episode_character must name a character page, not {character_page_key}"
+            )));
         }
     }
     Ok(())
@@ -1250,7 +1247,7 @@ mod tests {
                     ),
                     title: None,
                 },
-                role: "MAIN".to_owned(),
+                role: CharacterRole::Main,
             }],
             merged_record_hash: "1:hash-v1".to_owned(),
             merge_version: 1,
@@ -1388,7 +1385,7 @@ mod tests {
                 source: None,
                 title: None,
             },
-            role: "MAIN".to_owned(),
+            role: CharacterRole::Main,
         });
         assert!(
             validate_save_episode_input(&bad_char)
@@ -2085,5 +2082,49 @@ mod tests {
         .unwrap_err();
         assert!(conflict_err.is_invalid_argument());
         conflict_tx.rollback().await.unwrap();
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn load_episode_responses_by_page_unknown_provider_returns_corrupt_data(pool: PgPool) {
+        let anime_id = Uuid::now_v7();
+        let episode_id = Uuid::now_v7();
+        for damage in [
+            "INSERT INTO provider VALUES ('crunchyroll')".to_owned(),
+            format!("INSERT INTO anime (id) VALUES ('{anime_id}')"),
+            format!(
+                "INSERT INTO episode (id, anime_id, episode_number)
+                 VALUES ('{episode_id}', '{anime_id}', 1)"
+            ),
+            "INSERT INTO provider_page (provider, entity_type, address)
+             VALUES ('crunchyroll', 'episode', '21')"
+                .to_owned(),
+            "INSERT INTO provider_page_response
+                 (provider, entity_type, address, request_name, content_type, body)
+             VALUES ('crunchyroll', 'episode', '21', 'page', 'text/html', '')"
+                .to_owned(),
+            format!(
+                "INSERT INTO episode_source (episode_id, provider, entity_type, address)
+                 VALUES ('{episode_id}', 'crunchyroll', 'episode', '21')"
+            ),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(damage))
+                .execute(&pool)
+                .await
+                .expect("store a page of a provider the code does not know");
+        }
+
+        let mut tx = pool.begin().await.expect("begin");
+        let load_error = load_episode_responses_by_page(&mut tx, episode_id)
+            .await
+            .expect_err("unknown provider");
+
+        assert!(load_error.is_corrupt_data(), "{load_error}");
+        assert!(
+            load_error.to_string().starts_with(&format!(
+                "corrupt stored data: source page response of episode {episode_id}: \
+                 unknown provider \"crunchyroll\"; expected mal, "
+            )),
+            "{load_error}"
+        );
     }
 }

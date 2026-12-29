@@ -1,11 +1,11 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT relation.relation_type, material.id, material.title, material.title_english,\n               material.title_japanese, material.type AS source_material_type, material.status,\n               material.score::float8 AS score, material.chapters, material.volumes,\n               coalesce((SELECT array_agg(image.source ORDER BY image.source COLLATE \"C\")\n                         FROM source_material_image image\n                         WHERE image.source_material_id = material.id), '{}') AS \"images!\",\n               coalesce((SELECT array_agg(xref.provider ORDER BY xref.provider COLLATE \"C\")\n                         FROM source_material_xref xref\n                         WHERE xref.source_material_id = material.id), '{}') AS \"xref_providers!\",\n               coalesce((SELECT array_agg(xref.external_id ORDER BY xref.provider COLLATE \"C\")\n                         FROM source_material_xref xref\n                         WHERE xref.source_material_id = material.id), '{}') AS \"xref_external_ids!\",\n               coalesce((SELECT array_agg(xref.source ORDER BY xref.provider COLLATE \"C\")\n                         FROM source_material_xref xref\n                         WHERE xref.source_material_id = material.id), '{}') AS \"xref_sources!\"\n        FROM anime_related_source_material relation\n        JOIN source_material material ON material.id = relation.source_material_id\n        WHERE relation.anime_id = $1\n        ORDER BY relation.relation_type COLLATE \"C\", material.title COLLATE \"C\", material.id\n        ",
+  "query": "\n        SELECT relation.relation_type AS \"relation_type!: SourceMaterialRelationType\",\n               material.id, material.title, material.title_english,\n               material.title_japanese,\n               material.type AS \"source_material_type!: SourceMaterialType\",\n               material.status AS \"status: AnimeStatus\",\n               material.score::float8 AS score, material.chapters, material.volumes,\n               coalesce((SELECT array_agg(image.source ORDER BY image.source COLLATE \"C\")\n                         FROM source_material_image image\n                         WHERE image.source_material_id = material.id), '{}') AS \"images!\",\n               coalesce((SELECT array_agg(xref.provider ORDER BY xref.provider COLLATE \"C\")\n                         FROM source_material_xref xref\n                         WHERE xref.source_material_id = material.id), '{}')\n                   AS \"xref_providers!: Vec<Provider>\",\n               coalesce((SELECT array_agg(xref.external_id ORDER BY xref.provider COLLATE \"C\")\n                         FROM source_material_xref xref\n                         WHERE xref.source_material_id = material.id), '{}') AS \"xref_external_ids!\",\n               coalesce((SELECT array_agg(xref.source ORDER BY xref.provider COLLATE \"C\")\n                         FROM source_material_xref xref\n                         WHERE xref.source_material_id = material.id), '{}') AS \"xref_sources!\"\n        FROM anime_related_source_material relation\n        JOIN source_material material ON material.id = relation.source_material_id\n        WHERE relation.anime_id = $1\n        ORDER BY relation.relation_type COLLATE \"C\", material.title COLLATE \"C\", material.id\n        ",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "relation_type",
+        "name": "relation_type!: SourceMaterialRelationType",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -60,7 +60,7 @@
       },
       {
         "ordinal": 5,
-        "name": "source_material_type",
+        "name": "source_material_type!: SourceMaterialType",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -71,7 +71,7 @@
       },
       {
         "ordinal": 6,
-        "name": "status",
+        "name": "status: AnimeStatus",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -116,7 +116,7 @@
       },
       {
         "ordinal": 11,
-        "name": "xref_providers!",
+        "name": "xref_providers!: Vec<Provider>",
         "type_info": "TextArray",
         "origin": "Expression"
       },
@@ -155,5 +155,5 @@
       null
     ]
   },
-  "hash": "06a7d2d480d077e76ee39adc39fc943c224fdf3473209f1cc7ae5244d01ef1ae"
+  "hash": "29c4f6fc9e0e5a23e42338cdfed0c38614b15149efecdeb27b1e599763556fc1"
 }

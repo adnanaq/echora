@@ -7,27 +7,33 @@
 //! - [`EntityType`]: the kind of catalogue entity, a work, character or episode, which is
 //!   also what a provider page describes, and the names of its AI-only fields.
 //! - [`ApprovalKind`]: the category of an item queued in the approval workflow.
+//! - [`AnimeType`], [`AnimeStatus`], [`AnimeRating`], [`AnimeSeason`], [`SourceMaterialType`],
+//!   [`CharacterRole`], [`CompanyRole`], [`AnimeRelationType`], [`SourceMaterialRelationType`]
+//!   and [`AnimeImageType`]: the values of a record's closed lists, each with its stored text.
 //! - [`Address`] and [`PageKey`]: one provider page, whose address has passed its provider's
 //!   rules for that entity type.
-//! - [`KeyError`] and [`ApprovalKindError`]: why a provider name, entity type, page address
-//!   or approval kind was refused.
+//! - [`KeyError`], [`ApprovalKindError`] and [`LookupValueError`]: why a provider name, entity
+//!   type, page address, approval kind or closed list value was refused.
 //! - [`MAX_PAGE_SIZE`], [`MAX_ON_DEMAND_REFRESH_AGE_YEARS`] and [`MAX_WINDOW_DAYS`]: the bounds
 //!   of the scheduling lists, which the PostgreSQL Service enforces and the Update Service's
 //!   settings respect.
 //!
-//! Values are written everywhere by their lookup names (`mal`, `anime_planet`, `episode`),
-//! the same names the PostgreSQL lookup tables and the protos use.
+//! Providers, entity types and approval kinds are written everywhere by their lookup names
+//! (`mal`, `anime_planet`, `episode`), the same names the PostgreSQL lookup tables and the
+//! protos use. The closed lists are stored as the texts of their lookup tables (`TV SPECIAL`)
+//! and sent as proto enums.
 //!
 //! # Features
 //!
 //! Each feature adds conversions for one consumer and changes nothing else:
 //!
-//! - `proto`: conversions to and from the `shared_proto.v1` `EntityType` and `PageKey`
-//!   messages in `echora_protos`.
+//! - `proto`: conversions to and from the `shared_proto.v1` `PageKey` message and the enums of
+//!   the same names in `echora_protos`.
 //! - `serde`: `Serialize` and `Deserialize`, used for Temporal payloads. A page key is an
 //!   object with `provider`, `entity_type` and `address` fields, and reading one checks its
 //!   address.
-//! - `sqlx`: `sqlx` `Type` and `Decode` for reading PostgreSQL `text` lookup columns.
+//! - `sqlx`: `sqlx` `Type` and `Decode` for reading PostgreSQL `text` lookup columns and
+//!   arrays of them.
 //!
 //! # Examples
 //!
@@ -44,6 +50,7 @@ mod approval_kind;
 mod entity_type;
 mod error;
 mod list_limits;
+mod lookup_enum;
 mod page_key;
 #[cfg(feature = "proto")]
 mod proto;
@@ -59,6 +66,11 @@ pub use entity_type::EntityType;
 pub use error::KeyError;
 #[doc(inline)]
 pub use list_limits::{MAX_ON_DEMAND_REFRESH_AGE_YEARS, MAX_PAGE_SIZE, MAX_WINDOW_DAYS};
+#[doc(inline)]
+pub use lookup_enum::{
+    AnimeImageType, AnimeRating, AnimeRelationType, AnimeSeason, AnimeStatus, AnimeType,
+    CharacterRole, CompanyRole, LookupValueError, SourceMaterialRelationType, SourceMaterialType,
+};
 #[doc(inline)]
 pub use page_key::{Address, PageKey};
 #[cfg(feature = "proto")]

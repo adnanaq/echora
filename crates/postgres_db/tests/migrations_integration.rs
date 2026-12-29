@@ -5,7 +5,11 @@ mod support;
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, Duration, NaiveDate, NaiveTime, Utc};
-use echora_domain::{ApprovalKind, EntityType, PageKey, Provider};
+use echora_domain::{
+    AnimeImageType, AnimeRating, AnimeRelationType, AnimeSeason, AnimeStatus, AnimeType,
+    ApprovalKind, CharacterRole, CompanyRole, EntityType, PageKey, Provider,
+    SourceMaterialRelationType, SourceMaterialType,
+};
 use echora_protos::shared_proto::v1::StringList;
 use postgres_db::{
     AnimeBroadcastInput, AnimeCompanyInput, AnimeContextualRankInput, AnimeDetailsInput,
@@ -122,6 +126,47 @@ async fn lookup_and_name_tables_migrate_and_seed_expected_rows(pool: PgPool) -> 
     let duplicate_err = Error::from(duplicate_sqlx_err);
     assert!(duplicate_err.is_unique_violation());
 
+    Ok(())
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn lookup_enums_hold_exactly_the_values_of_their_tables(pool: PgPool) -> Result<(), Error> {
+    let lookup_enums: [(&str, Vec<&str>); 10] = [
+        ("anime_type", AnimeType::ALL.map(Into::into).to_vec()),
+        ("anime_status", AnimeStatus::ALL.map(Into::into).to_vec()),
+        ("anime_rating", AnimeRating::ALL.map(Into::into).to_vec()),
+        ("anime_season", AnimeSeason::ALL.map(Into::into).to_vec()),
+        (
+            "source_material_type",
+            SourceMaterialType::ALL.map(Into::into).to_vec(),
+        ),
+        (
+            "character_role",
+            CharacterRole::ALL.map(Into::into).to_vec(),
+        ),
+        ("company_role", CompanyRole::ALL.map(Into::into).to_vec()),
+        (
+            "anime_relation_type",
+            AnimeRelationType::ALL.map(Into::into).to_vec(),
+        ),
+        (
+            "source_material_relation_type",
+            SourceMaterialRelationType::ALL.map(Into::into).to_vec(),
+        ),
+        (
+            "anime_image_type",
+            AnimeImageType::ALL.map(Into::into).to_vec(),
+        ),
+    ];
+    for (lookup_table, mut lookup_texts) in lookup_enums {
+        let stored_texts: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT value FROM {lookup_table} ORDER BY value COLLATE \"C\""
+        )))
+        .fetch_all(&pool)
+        .await?;
+        lookup_texts.sort_unstable();
+        assert_eq!(stored_texts, lookup_texts, "{lookup_table}");
+    }
     Ok(())
 }
 
@@ -669,11 +714,11 @@ async fn load_and_save_anime_enforce_versions_hashes_visibility_and_outbox(
         title: "Monster".to_owned(),
         title_english: Some("Monster".to_owned()),
         title_japanese: Some("モンスター".to_owned()),
-        anime_type: "TV".to_owned(),
-        status: "ONGOING".to_owned(),
-        rating: "R - 17+ (violence & profanity)".to_owned(),
-        season: Some("SPRING".to_owned()),
-        source_material: Some("MANGA".to_owned()),
+        anime_type: AnimeType::Tv,
+        status: AnimeStatus::Ongoing,
+        rating: AnimeRating::R,
+        season: Some(AnimeSeason::Spring),
+        source_material: Some(SourceMaterialType::Manga),
         year: Some(2004),
         month: Some(4),
         episode_count: 74,
@@ -754,7 +799,7 @@ async fn load_and_save_anime_enforce_versions_hashes_visibility_and_outbox(
 
     let status_change_input = SaveAnimeInput {
         expected_version: 2,
-        status: "FINISHED".to_owned(),
+        status: AnimeStatus::Finished,
         merged_record_hash: "hash-v2".to_owned(),
         ..first_input
     };
@@ -855,9 +900,9 @@ async fn store_page_bumps_linked_anime_version_and_blocks_stale_save(
             title: "V1".to_owned(),
             title_english: None,
             title_japanese: None,
-            anime_type: "TV".to_owned(),
-            status: "FINISHED".to_owned(),
-            rating: "UNKNOWN".to_owned(),
+            anime_type: AnimeType::Tv,
+            status: AnimeStatus::Finished,
+            rating: AnimeRating::Unknown,
             season: None,
             year: None,
             month: None,
@@ -908,9 +953,9 @@ async fn save_anime_replaces_names_classification_themes_and_images(
         title: "Monster".to_owned(),
         title_english: None,
         title_japanese: None,
-        anime_type: "TV".to_owned(),
-        status: "FINISHED".to_owned(),
-        rating: "R - 17+ (violence & profanity)".to_owned(),
+        anime_type: AnimeType::Tv,
+        status: AnimeStatus::Finished,
+        rating: AnimeRating::R,
         season: None,
         source_material: None,
         year: Some(2004),
@@ -955,11 +1000,11 @@ async fn save_anime_replaces_names_classification_themes_and_images(
             }],
             images: vec![
                 AnimeImageInput {
-                    image_type: "cover".to_owned(),
+                    image_type: AnimeImageType::Cover,
                     url: "https://example.com/cover.jpg".to_owned(),
                 },
                 AnimeImageInput {
-                    image_type: "poster".to_owned(),
+                    image_type: AnimeImageType::Poster,
                     url: "https://example.com/poster.jpg".to_owned(),
                 },
             ],
@@ -1024,7 +1069,7 @@ async fn save_anime_replaces_names_classification_themes_and_images(
                 description: None,
             }],
             images: vec![AnimeImageInput {
-                image_type: "banner".to_owned(),
+                image_type: AnimeImageType::Banner,
                 url: "https://example.com/banner.jpg".to_owned(),
             }],
         },
@@ -1123,11 +1168,11 @@ async fn save_anime_stores_songs_links_streaming_stats_broadcast_and_hiatus(
         title: "Monster".to_owned(),
         title_english: None,
         title_japanese: None,
-        anime_type: "TV".to_owned(),
-        status: "ONGOING".to_owned(),
-        rating: "R - 17+ (violence & profanity)".to_owned(),
-        season: Some("SPRING".to_owned()),
-        source_material: Some("MANGA".to_owned()),
+        anime_type: AnimeType::Tv,
+        status: AnimeStatus::Ongoing,
+        rating: AnimeRating::R,
+        season: Some(AnimeSeason::Spring),
+        source_material: Some(SourceMaterialType::Manga),
         year: Some(2004),
         month: Some(4),
         episode_count: 74,
@@ -1176,7 +1221,7 @@ async fn save_anime_stores_songs_links_streaming_stats_broadcast_and_hiatus(
                 subtitle_languages: vec!["en".to_owned(), "es".to_owned()],
             }],
             statistics: vec![AnimeStatisticsInput {
-                provider: "mal".to_owned(),
+                provider: Provider::Mal,
                 score: Some(8.88),
                 scored_by: Some(400_000),
                 members: Some(1_100_000),
@@ -1188,7 +1233,7 @@ async fn save_anime_stores_songs_links_streaming_stats_broadcast_and_hiatus(
                     rank: 1,
                     is_all_time: Some(true),
                     format: Some("TV".to_owned()),
-                    season: Some("SPRING".to_owned()),
+                    season: Some(AnimeSeason::Spring),
                     year: Some(2004),
                 }],
             }],
@@ -1364,11 +1409,11 @@ async fn save_anime_and_link_page_persist_relations_xrefs_and_graph_edges(
         title: "Work A".to_owned(),
         title_english: None,
         title_japanese: None,
-        anime_type: "TV".to_owned(),
-        status: "FINISHED".to_owned(),
-        rating: "UNKNOWN".to_owned(),
+        anime_type: AnimeType::Tv,
+        status: AnimeStatus::Finished,
+        rating: AnimeRating::Unknown,
         season: None,
-        source_material: Some("MANGA".to_owned()),
+        source_material: Some(SourceMaterialType::Manga),
         year: Some(2004),
         month: Some(4),
         episode_count: 12,
@@ -1390,7 +1435,7 @@ async fn save_anime_and_link_page_persist_relations_xrefs_and_graph_edges(
         relations_and_graph: AnimeRelationsAndGraphInput {
             relations: vec![AnimeRelationInput {
                 provider: Provider::Mal,
-                relation_type: "SPIN_OFF".to_owned(),
+                relation_type: AnimeRelationType::SpinOff,
                 target_page_source: PageSource {
                     page_key: PageKey::new(
                         Provider::Mal,
@@ -1406,18 +1451,18 @@ async fn save_anime_and_link_page_persist_relations_xrefs_and_graph_edges(
                 },
             }],
             source_materials: vec![AnimeSourceMaterialInput {
-                relation_type: "ADAPTATION".to_owned(),
+                relation_type: SourceMaterialRelationType::Adaptation,
                 title: "Source Manga".to_owned(),
                 title_english: None,
                 title_japanese: None,
-                source_material_type: "MANGA".to_owned(),
-                status: Some("FINISHED".to_owned()),
+                source_material_type: SourceMaterialType::Manga,
+                status: Some(AnimeStatus::Finished),
                 score: Some(8.5),
                 chapters: Some(100),
                 volumes: Some(10),
                 images: vec!["https://example.com/manga.jpg".to_owned()],
                 xrefs: vec![SourceMaterialXrefInput {
-                    provider: "mal".to_owned(),
+                    provider: Provider::Mal,
                     external_id: manga_id_ext.clone(),
                     url: format!("https://myanimelist.net/manga/{manga_id_ext}"),
                     title: None,
@@ -1426,9 +1471,9 @@ async fn save_anime_and_link_page_persist_relations_xrefs_and_graph_edges(
             companies: vec![AnimeCompanyInput {
                 name: "Madhouse".to_owned(),
                 description: None,
-                roles: vec!["STUDIO".to_owned(), "PRODUCER".to_owned()],
+                roles: vec![CompanyRole::Studio, CompanyRole::Producer],
                 xrefs: vec![CompanyXrefInput {
-                    provider: "mal".to_owned(),
+                    provider: Provider::Mal,
                     url: company_url.clone(),
                 }],
             }],
@@ -1508,9 +1553,9 @@ async fn save_anime_and_link_page_persist_relations_xrefs_and_graph_edges(
             companies: vec![AnimeCompanyInput {
                 name: "Madhouse".to_owned(),
                 description: None,
-                roles: vec!["STUDIO".to_owned()],
+                roles: vec![CompanyRole::Studio],
                 xrefs: vec![CompanyXrefInput {
-                    provider: "mal".to_owned(),
+                    provider: Provider::Mal,
                     url: company_url.clone(),
                 }],
             }],
@@ -1576,9 +1621,9 @@ async fn save_anime_and_episode_lifecycle_load_save_mark_aired_and_delete(
         title: "Monster".to_owned(),
         title_english: None,
         title_japanese: None,
-        anime_type: "TV".to_owned(),
-        status: "FINISHED".to_owned(),
-        rating: "R - 17+ (violence & profanity)".to_owned(),
+        anime_type: AnimeType::Tv,
+        status: AnimeStatus::Finished,
+        rating: AnimeRating::R,
         season: None,
         source_material: None,
         year: Some(2004),
@@ -1730,7 +1775,7 @@ async fn save_anime_and_episode_lifecycle_load_save_mark_aired_and_delete(
                 ),
                 title: None,
             },
-            role: "MAIN".to_owned(),
+            role: CharacterRole::Main,
         }],
         merged_record_hash: "ep-hash-1".to_owned(),
         merge_version: 1,
@@ -1866,9 +1911,9 @@ async fn sync_anime_episodes_validates_page_ownership_replacement_and_timestamp_
         title: "Precision Work".to_owned(),
         title_english: None,
         title_japanese: None,
-        anime_type: "TV".to_owned(),
-        status: "FINISHED".to_owned(),
-        rating: "PG-13 - Teens 13 or older".to_owned(),
+        anime_type: AnimeType::Tv,
+        status: AnimeStatus::Finished,
+        rating: AnimeRating::Pg13,
         season: None,
         source_material: None,
         year: Some(2021),

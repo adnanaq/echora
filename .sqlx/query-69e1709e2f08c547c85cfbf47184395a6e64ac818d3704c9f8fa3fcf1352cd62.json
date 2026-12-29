@@ -1,11 +1,11 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT\n            ppr.provider,\n            ppr.address,\n            ppr.request_name,\n            ppr.content_type,\n            ppr.body\n        FROM character_source source\n        JOIN provider_page_response ppr\n          ON ppr.provider = source.provider\n         AND ppr.entity_type = source.entity_type\n         AND ppr.address = source.address\n        WHERE source.character_id = $1\n        ORDER BY ppr.provider, ppr.address, ppr.request_name\n        ",
+  "query": "\n        SELECT\n            ppr.provider AS \"provider!: Provider\",\n            ppr.address,\n            ppr.request_name,\n            ppr.content_type,\n            ppr.body\n        FROM episode_source source\n        JOIN provider_page_response ppr\n          ON ppr.provider = source.provider\n         AND ppr.entity_type = source.entity_type\n         AND ppr.address = source.address\n        WHERE source.episode_id = $1\n        ORDER BY ppr.provider, ppr.address, ppr.request_name\n        ",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "provider",
+        "name": "provider!: Provider",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -72,5 +72,5 @@
       false
     ]
   },
-  "hash": "33f78b2f84b2f3c7b4ea314411ccf560b4cdc38cf6f80887c0c06ce0e75aa7cd"
+  "hash": "69e1709e2f08c547c85cfbf47184395a6e64ac818d3704c9f8fa3fcf1352cd62"
 }

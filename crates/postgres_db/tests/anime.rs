@@ -9,7 +9,7 @@ mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use echora_domain::{EntityType, PageKey, Provider};
+use echora_domain::{AnimeRelationType, EntityType, PageKey, Provider};
 use postgres_db::{
     AnimeRelationsAndGraphInput, EpisodeListEntry, EpisodeReference, PageSource, SaveAnimeInput,
     delete_episode, load_anime, read_visible_anime, save_anime,
@@ -476,8 +476,8 @@ async fn save_work_with_every_detail(pool: &PgPool) -> SaveAnimeInput {
     anime_save.schedule_and_stats = build_full_schedule_and_stats();
     anime_save.relations_and_graph = AnimeRelationsAndGraphInput {
         relations: vec![
-            build_mal_relation("SEQUEL", "2", None, None),
-            build_mal_relation("SIDE_STORY", "3", None, None),
+            build_mal_relation(AnimeRelationType::Sequel, "2", None, None),
+            build_mal_relation(AnimeRelationType::SideStory, "3", None, None),
         ],
         source_materials: vec![build_full_source_material()],
         companies: vec![build_full_company()],
@@ -626,7 +626,7 @@ async fn save_anime_removed_entries_delete_only_their_rows(pool: PgPool) {
     anime_save
         .relations_and_graph
         .relations
-        .retain(|relation| relation.relation_type != "SIDE_STORY");
+        .retain(|relation| relation.relation_type != AnimeRelationType::SideStory);
     anime_save
         .schedule_and_stats
         .streaming_sources

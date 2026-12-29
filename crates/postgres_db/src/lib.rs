@@ -35,7 +35,6 @@ mod episode_sync;
 mod episode_sync_writes;
 mod error;
 mod graph_projection;
-mod lookup_text;
 mod outbox;
 mod provider_page;
 mod scheduling;
@@ -103,8 +102,6 @@ pub use episode_reads::{
 };
 #[doc(inline)]
 pub use error::Error;
-#[doc(inline)]
-pub use lookup_text::LookupText;
 #[doc(inline)]
 pub use outbox::{
     ClaimedOutboxRow, ParkedOutboxRow, claim_outbox_rows, mark_outbox_rows_published,

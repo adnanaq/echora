@@ -5,7 +5,7 @@
 //! after the character still reaches it. `mangaography` URLs become source material
 //! identifiers in the same way, which the database joins to `source_material_xref`.
 
-use echora_domain::EntityType as DbEntityType;
+use echora_domain::{CharacterRole, EntityType as DbEntityType};
 use postgres_db::{
     CharacterAppearanceInput, CharacterMangaographyInput, SaveCharacterInput,
     SourceMaterialXrefInput,
@@ -17,12 +17,12 @@ use crate::anime_relations_mapping::{
     build_page_source_from_url, build_source_material_xref_from_url, find_entity_type_text,
     parse_anime_target_from_url,
 };
-use crate::episode_mapping::map_character_role;
 use crate::record_hash::{HashedRecord, RecordFields, compute_record_hash};
 use crate::service::postgres_service_proto::v1::SaveCharacterRequest;
-use crate::service::shared_proto::v1::{Character, CharacterRole, Ography, VoiceActor};
+use crate::service::shared_proto::v1::{Character, Ography, VoiceActor};
 use crate::service::{
-    parse_page_sources, parse_uuid_arg, validate_body_entity_id, validate_merge_version,
+    map_enum_number, parse_page_sources, parse_uuid_arg, validate_body_entity_id,
+    validate_merge_version,
 };
 
 /// Current canonical hash format prefix embedded in `character.merged_record_hash`.
@@ -126,7 +126,7 @@ fn map_character_animeography(
         sources,
     } in animeography
     {
-        let mapped_role = map_character_role(role)?;
+        let mapped_role: CharacterRole = map_enum_number(role, "character.animeography.role")?;
         for source_url in sources {
             if let Some(anime_page_source) = build_page_source_from_url(
                 &source_url,
@@ -136,7 +136,7 @@ fn map_character_animeography(
             ) {
                 appearances.push(CharacterAppearanceInput {
                     anime_page_source,
-                    role: mapped_role.to_owned(),
+                    role: mapped_role,
                 });
             }
         }
@@ -163,14 +163,14 @@ fn map_character_mangaography(
         sources,
     } in mangaography
     {
-        let mapped_role = map_character_role(role)?;
+        let mapped_role: CharacterRole = map_enum_number(role, "character.mangaography.role")?;
         let xrefs: Vec<SourceMaterialXrefInput> = sources
             .into_iter()
             .filter_map(|source_url| build_source_material_xref_from_url(source_url, &title))
             .collect();
         if !xrefs.is_empty() {
             entries.push(CharacterMangaographyInput {
-                role: mapped_role.to_owned(),
+                role: mapped_role,
                 xrefs,
             });
         }
@@ -399,7 +399,7 @@ mod tests {
                         ),
                         title: Some("One Piece".to_owned()),
                     },
-                    role: "MAIN".to_owned(),
+                    role: echora_domain::CharacterRole::Main,
                 },
                 CharacterAppearanceInput {
                     anime_page_source: PageSource {
@@ -408,23 +408,23 @@ mod tests {
                         source: Some(Url::parse("https://anilist.co/anime/21").expect("valid URL")),
                         title: Some("One Piece".to_owned()),
                     },
-                    role: "MAIN".to_owned(),
+                    role: echora_domain::CharacterRole::Main,
                 },
             ]
         );
         assert_eq!(
             input.mangaography,
             vec![CharacterMangaographyInput {
-                role: "MAIN".to_owned(),
+                role: echora_domain::CharacterRole::Main,
                 xrefs: vec![
                     SourceMaterialXrefInput {
-                        provider: "mal".to_owned(),
+                        provider: Provider::Mal,
                         external_id: "13".to_owned(),
                         url: "https://myanimelist.net/manga/13/One_Piece".to_owned(),
                         title: Some("One Piece".to_owned()),
                     },
                     SourceMaterialXrefInput {
-                        provider: "anilist".to_owned(),
+                        provider: Provider::AniList,
                         external_id: "30013".to_owned(),
                         url: "https://anilist.co/manga/30013".to_owned(),
                         title: Some("One Piece".to_owned()),
@@ -448,8 +448,6 @@ mod tests {
 
         for (character_id_text, character) in [
             ("not-a-uuid", build_character()),
-            (valid_id.as_str(), unspecified_role),
-            (valid_id.as_str(), unknown_manga_role),
             (valid_id.as_str(), oversized_favorites),
             (valid_id.as_str(), other_character_id),
         ] {
@@ -465,6 +463,32 @@ mod tests {
             )
             .expect_err("the request is refused");
             assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+        }
+        for (character, expected_start) in [
+            (
+                unspecified_role,
+                "character.animeography.role: CharacterRole must be specified; \
+                 expected CHARACTER_ROLE_MAIN (1), ",
+            ),
+            (
+                unknown_manga_role,
+                "character.mangaography.role: unknown CharacterRole number 99; \
+                 expected CHARACTER_ROLE_MAIN (1), ",
+            ),
+        ] {
+            let status = build_save_character_input(
+                SaveCharacterRequest {
+                    character_id: valid_id.clone(),
+                    expected_version: 1,
+                    character: Some(character),
+                    merge_version: 1,
+                    page_sources: Vec::new(),
+                },
+                None,
+            )
+            .expect_err("the role is refused");
+            assert_eq!(status.code(), Code::InvalidArgument, "{status:?}");
+            assert!(status.message().starts_with(expected_start), "{status:?}");
         }
         let missing_character_status = build_save_character_input(
             SaveCharacterRequest {
