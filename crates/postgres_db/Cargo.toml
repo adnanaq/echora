@@ -15,7 +15,7 @@ test-util = []
 
 [dependencies]
 chrono = { workspace = true, features = ["clock", "std"] }
-echora_domain = { workspace = true, features = ["proto", "sqlx"] }
+echora_domain = { workspace = true, features = ["sqlx"] }
 echora_protos.workspace = true
 event_bus.workspace = true
 flate2 = { workspace = true, features = ["rust_backend"] }

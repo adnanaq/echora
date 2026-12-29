@@ -7,15 +7,12 @@
 //! stopped finding.
 
 use echora_domain::{ApprovalKind, EntityType, PageKey};
-use echora_protos::shared_proto::v1::PageKey as ProtoPageKey;
-use prost::Message as _;
-use sqlx::error::BoxDynError;
 use sqlx::{PgPool, Postgres, Transaction};
 use tracing::Level;
 use uuid::Uuid;
 
 use crate::Error;
-use crate::provider_page::{lock_page_key, mark_page_dead, reset_missing_answers};
+use crate::provider_page::{lock_page_key, mark_page_dead, parse_page_key, reset_missing_answers};
 
 /// What a reviewer decided about an approval request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,8 +93,8 @@ pub struct DecideApprovalOutcome {
 ///
 /// Returns an invalid-argument error for a blank `decided_by`, a not-found error for an unknown
 /// request, a precondition-failed error for a request that is not open or whose kind is not
-/// `dead_page`, a corrupt-data error for an unreadable stored kind or proposal, and a database
-/// error when a query fails.
+/// `dead_page`, a corrupt-data error for an unreadable stored kind or page key or a missing
+/// review, and a database error when a query fails.
 pub async fn decide_approval(
     pool: &PgPool,
     input: &DecideApprovalInput,
@@ -110,7 +107,7 @@ pub async fn decide_approval(
     }
 
     let mut tx = pool.begin().await?;
-    let page_key = read_dead_page_proposal(&mut tx, input.approval_request_id).await?;
+    let page_key = read_reviewed_page_key(&mut tx, input.approval_request_id).await?;
     // A fetch locks the page before it closes the page's request, so this does too.
     lock_page_key(&mut tx, &page_key).await?;
     record_decision(&mut tx, input).await?;
@@ -141,19 +138,25 @@ pub async fn decide_approval(
     })
 }
 
-/// Reads the page a `dead_page` approval request proposes to mark dead.
+/// Reads the key of the page a `dead_page` approval request is about.
 ///
 /// # Errors
 ///
 /// Returns a not-found error for an unknown request, a precondition-failed error for a request
-/// of another kind, a corrupt-data error for an unreadable stored kind or proposal, and a
-/// database error when the query fails.
-async fn read_dead_page_proposal(
+/// of another kind, a corrupt-data error for an unreadable stored kind or page key or a missing
+/// review, and a database error when the query fails.
+async fn read_reviewed_page_key(
     tx: &mut Transaction<'_, Postgres>,
     approval_request_id: i64,
 ) -> Result<PageKey, Error> {
     let approval_request = sqlx::query!(
-        r#"SELECT kind AS "kind: ApprovalKind", proposal FROM approval_request WHERE id = $1"#,
+        r#"SELECT request.kind AS "kind: ApprovalKind",
+                  review.provider AS "provider?",
+                  review.entity_type AS "entity_type?",
+                  review.address AS "address?"
+           FROM approval_request request
+           LEFT JOIN dead_page_review review ON review.approval_request_id = request.id
+           WHERE request.id = $1"#,
         approval_request_id,
     )
     .fetch_optional(&mut **tx)
@@ -177,23 +180,24 @@ async fn read_dead_page_proposal(
             ApprovalKind::DeadPage,
         )));
     }
-    let page_key = decode_page_key(&approval_request.proposal).map_err(|err| {
+    let (Some(provider), Some(entity_type), Some(address)) = (
+        approval_request.provider,
+        approval_request.entity_type,
+        approval_request.address,
+    ) else {
+        return Err(Error::corrupt_data(format!(
+            "dead_page approval request {approval_request_id} has no dead_page_review row naming its page"
+        )));
+    };
+    parse_page_key(&provider, &entity_type, &address).map_err(|err| {
         Error::corrupt_data_with_source(
-            format!("proposal of approval request {approval_request_id} is not a page key"),
+            format!(
+                "page {provider}:{entity_type}:{address} of approval request \
+                 {approval_request_id} is not a valid page key"
+            ),
             err,
         )
-    })?;
-    Ok(page_key)
-}
-
-/// Decodes a stored proposal into a checked page key.
-///
-/// # Errors
-///
-/// Returns the decoding error for malformed bytes, or the key error for a page key whose
-/// provider, entity type or address is not valid.
-fn decode_page_key(proposal: &[u8]) -> Result<PageKey, BoxDynError> {
-    Ok(ProtoPageKey::decode(proposal)?.try_into()?)
+    })
 }
 
 /// Closes an open approval request with the reviewer's decision.

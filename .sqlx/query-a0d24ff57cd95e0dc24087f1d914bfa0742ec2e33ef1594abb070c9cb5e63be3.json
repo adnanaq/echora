@@ -1,0 +1,21 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "SELECT relname::text AS \"name!\" FROM pg_class\n           WHERE relnamespace = 'public'::regnamespace AND octet_length(relname::text) >= 63\n           UNION ALL\n           SELECT conname::text FROM pg_constraint\n           WHERE connamespace = 'public'::regnamespace AND octet_length(conname::text) >= 63\n           UNION ALL\n           SELECT proname::text FROM pg_proc\n           WHERE pronamespace = 'public'::regnamespace AND octet_length(proname::text) >= 63\n           UNION ALL\n           SELECT tgname::text FROM pg_trigger\n           JOIN pg_class ON pg_class.oid = tgrelid\n           WHERE relnamespace = 'public'::regnamespace AND NOT tgisinternal\n             AND octet_length(tgname::text) >= 63",
+  "describe": {
+    "columns": [
+      {
+        "ordinal": 0,
+        "name": "name!",
+        "type_info": "Text",
+        "origin": "Expression"
+      }
+    ],
+    "parameters": {
+      "Left": []
+    },
+    "nullable": [
+      null
+    ]
+  },
+  "hash": "a0d24ff57cd95e0dc24087f1d914bfa0742ec2e33ef1594abb070c9cb5e63be3"
+}

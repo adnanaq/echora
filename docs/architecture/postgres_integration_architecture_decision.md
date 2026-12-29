@@ -175,7 +175,7 @@ Edition 2024, `rust-version = "1.94"`, PostgreSQL 19 in CI.
 
 `postgres_db` does its database job well: locking, versions, writing only what changed, and saving events in the same transaction. Today it also holds business rules, builds Protobuf events and picks where they are sent. `postgres_service` is mostly a clean gRPC layer. The plan:
 
-- **Protobuf leaves `postgres_db`** (ECHO-202), after the tests and smaller changes it depends on: ECHO-195, ~~ECHO-213~~, ECHO-200, ECHO-205, ECHO-207, then ECHO-202. The gRPC API, the NATS events and the Temporal workflows stay the same. The cost is separate database types and the code that maps them. ECHO-177 planned the opposite and is canceled.
+- **Protobuf leaves `postgres_db`** (ECHO-202), after the tests and smaller changes it depends on: ECHO-195, ~~ECHO-213~~, ~~ECHO-200~~, ECHO-205, ECHO-207, then ECHO-202. The gRPC API, the NATS events and the Temporal workflows stay the same. The cost is separate database types and the code that maps them. ECHO-177 planned the opposite and is canceled.
 - **Business rules move to `echora_domain`** as plain functions (ECHO-208). Transactions stay in `postgres_db`.
 
 The order of the work is in [[Architecture Index#PostgreSQL Service, words and member edits|Architecture Index]].
@@ -240,9 +240,8 @@ ECHO-208 goes through the rules one by one, and ECHO-202 moves the events.
 #### Wire format and page content
 
 - The crate depends on `echora_protos`, `prost` and `event_bus`.
-- Its public API includes `to_proto_timestamp`, `encode_page_key_proto` and `compute_responses_hash`.
+- Its public API includes `to_proto_timestamp` and `compute_responses_hash`.
 - `LookupText` is implemented on proto enums, so storage text is keyed on gRPC types.
-- `approval_request.proposal` stores proto bytes, which `approval.rs` decodes.
 - Page bodies are gzip-compressed and SHA-256 hashed here.
 
 #### Input validation
@@ -298,7 +297,7 @@ Event building does not have to wait for this. The service can pass an encoder i
 | R5 | One clear transaction owner per use case | Pass |
 | R6 | The public surface is minimal | Partial (M10) |
 | R7 | Protos have one owner and one codegen site, and convert fallibly at the edge | Codegen passes; ownership is mixed (H1) |
-| R8 | Wire and stored formats can change independently | Fails (M2, ~~M8~~) |
+| R8 | Wire and stored formats can change independently | Partial (~~M2~~, ~~M8~~). Corrected values are still stored as Protobuf (ECHO-132) |
 | R9 | One layer owns retries and idempotency | Pass |
 | R10 | Tests exercise contracts, not internals | Mostly pass, see [[#Tests]] |
 
@@ -333,7 +332,7 @@ None of these loses or corrupts data today. The issue that fixes each one is in 
 
 - Event messages are built and encoded in persistence: `CatalogueEvent` (`db/outbox.rs:15-16`, `413-424`), `AnimeStatusChangedNotification` (`db/anime.rs:694-731`), `EpisodeAiredNotification` (`db/episode.rs:1012-1031`).
 - NATS subjects are chosen there too: `db/anime_relations.rs:388`, `db/episode.rs:1148`, `db/anime_links.rs:1023`, `db/character.rs:1128`.
-- The public API exposes Protobuf: `to_proto_timestamp` (`db/anime.rs:844`), `encode_page_key_proto` (`db/provider_page.rs:325`), and the `LookupText` trait on proto enums (`db/lookup_text.rs:9-30`).
+- The public API exposes Protobuf: `to_proto_timestamp` (`db/anime.rs:844`) and the `LookupText` trait on proto enums (`db/lookup_text.rs:9-30`).
 - *Effect:* a wire change forces a persistence change, and the storage crate pulls in `prost` and, through `event_bus`, `async-nats`.
 - *Fix:* give `insert_outbox_row` an already encoded subject and payload, produced by an encoder the caller supplies. Key `LookupText` on domain enums in `echora_domain`.
 - *Constraint:* the outbox row must still be written in the save's transaction. The event contains values read under lock (version, database time), so the encoder has to run inside that transaction. Moving the insert to after the commit would be a regression.
@@ -350,15 +349,15 @@ None of these loses or corrupts data today. The issue that fixes each one is in 
 
 **M1. The service proto has no breaking-change check.** (ECHO-210) `.github/workflows/proto-stubs-check.yml:66-69` checks only `anime.proto`, `merge.proto` and `events.proto`. The step is named "Check wire compatibility of stored protos", so leaving out `postgres_service.proto` and `enrichment_service.proto` is deliberate. It still matters if callers and the server are deployed separately. *Fix:* decide which applies. If deployments can overlap, add both paths.
 
-**M2. Open approval requests are matched by encoded Protobuf bytes, with no database guarantee of uniqueness.** (ECHO-200)
+~~**M2. Open approval requests are matched by encoded Protobuf bytes, with no database guarantee of uniqueness.** (ECHO-200)~~
 
-- `db/provider_page.rs:919-951` runs `SELECT EXISTS` and then `INSERT`; `963-985` closes requests by comparing the same bytes.
-- The table has only `UNIQUE (id, kind)` and a non-unique partial index on `created_at` (migration `20261118000002`). Only the page's advisory lock prevents duplicates.
-- *Fix:* store the page as columns in a side table, `dead_page_review`, with a unique index on the open rows. `approval_request.proposal` becomes empty for this kind. AI drafts already use a side table, and suggested edits get one too (ECHO-132). A unique index on the encoded bytes would stop duplicates but still depend on the byte encoding. The tables are in [[Database Schema#Approval, Corrections, AI Values and Outbox|Database Schema]].
+- ~~`db/provider_page.rs:919-951` runs `SELECT EXISTS` and then `INSERT`; `963-985` closes requests by comparing the same bytes.~~
+- ~~The table has only `UNIQUE (id, kind)` and a non-unique partial index on `created_at` (migration `20261118000002`). Only the page's advisory lock prevents duplicates.~~
+- ~~*Fix:* store the page as columns in a side table, `dead_page_review`, with a unique index on the open rows. `approval_request.proposal` becomes empty for this kind. AI drafts already use a side table, and suggested edits get one too (ECHO-132). A unique index on the encoded bytes would stop duplicates but still depend on the byte encoding. The tables are in [[Database Schema#Approval, Corrections, AI Values and Outbox|Database Schema]].~~
 
 **M3. Temporary database failures look like bugs.** (ECHO-198)
 
-- `db/error.rs:353-385` classifies `40001` but not `40P01` (deadlock). `PoolTimedOut`, `PoolClosed` and `Io` also become `INTERNAL`. `23502` and `23P01` are unclassified.
+- `db/error.rs:353-385` classifies `40001` but not `40P01` (deadlock). `PoolTimedOut`, `PoolClosed` and `Io` also become `INTERNAL`. `23001` (a delete that `ON DELETE RESTRICT` refuses), `23502` and `23P01` are unclassified.
 - *Effect today is small:* `update_service` retries `INTERNAL` and `UNAVAILABLE` alike, and `crates/postgres_service/README.md:56` documents "anything else" as `INTERNAL` and retried. The cost is in alerting and for any future caller.
 - *Fix:* add an `is_unavailable()` class that maps to `UNAVAILABLE`, and update the README table and the tests that pin the old mapping.
 
@@ -393,7 +392,7 @@ None of these loses or corrupts data today. The issue that fixes each one is in 
 
 **M9. Saving companies runs one query per cross-reference, three times.** (ECHO-134) Locks (`db/anime_relations.rs:1123-1131`), lookups (`1214-1231`) and upserts (`1280-1291`). Source materials in the same file already take their locks in one statement (`818-829`).
 
-**M10. Functions are public only for tests.** (ECHO-206) `link_anime_source_page` (`db/anime_relations.rs:240`), `delete_episode` (`db/episode.rs:1062`), `list_character_anime` (`db/character.rs:1170`), `encode_page_key_proto` (`db/provider_page.rs:325`) and `compute_responses_hash` (`db/provider_page.rs:461`) have no production caller outside the crate. *Fix:* put them behind the existing `test-util` feature, which `postgres_service` already enables for its tests. Do not simply make `compute_responses_hash` `pub(crate)`: its doctest holds the only fixed value for the page hash, and doctests reach only public items. Move that value to a unit test first.
+**M10. Functions are public only for tests.** (ECHO-206) `link_anime_source_page` (`db/anime_relations.rs:240`), `delete_episode` (`db/episode.rs:1062`), `list_character_anime` (`db/character.rs:1170`) and `compute_responses_hash` (`db/provider_page.rs:461`) have no production caller outside the crate. *Fix:* put them behind the existing `test-util` feature, which `postgres_service` already enables for its tests. Do not simply make `compute_responses_hash` `pub(crate)`: its doctest holds the only fixed value for the page hash, and doctests reach only public items. Move that value to a unit test first.
 
 **M11. Eleven files and about 58 functions exceed the project's size limits** (ECHO-211) (500 code lines per file, 50 per function).
 
@@ -464,7 +463,7 @@ Each row was checked against documentation or source for the pinned version.
 
 | Where | Today | Built-in | Reference |
 | --- | --- | --- | --- |
-| `db/provider_page.rs:919-951` | `SELECT EXISTS`, then `INSERT`, comparing encoded bytes | A side table with the page's columns and a unique index `WHERE status = 'open'`. A foreign key with `ON UPDATE CASCADE` keeps its status equal to the request's | [Partial indexes](https://www.postgresql.org/docs/19/indexes-partial.html), [foreign keys](https://www.postgresql.org/docs/19/ddl-constraints.html#DDL-CONSTRAINTS-FK) |
+| ~~`db/provider_page.rs:919-951`~~ | ~~`SELECT EXISTS`, then `INSERT`, comparing encoded bytes~~ | ~~A side table with the page's columns and a unique index `WHERE approval_status = 'open'`. A foreign key with `ON UPDATE CASCADE` keeps its status equal to the request's~~ | ~~[Partial indexes](https://www.postgresql.org/docs/19/indexes-partial.html), [foreign keys](https://www.postgresql.org/docs/19/ddl-constraints.html#DDL-CONSTRAINTS-FK)~~ |
 | ~~`db/lib.rs:128-134`~~ | ~~No time limits~~ | ~~`PgConnectOptions::options` with `statement_timeout` and `lock_timeout`; `PoolOptions::acquire_timeout` (30 s by default)~~ | ~~[`PgConnectOptions`](https://docs.rs/sqlx/0.9.1/sqlx/postgres/struct.PgConnectOptions.html), [`PoolOptions`](https://docs.rs/sqlx/0.9.1/sqlx/pool/struct.PoolOptions.html), [PostgreSQL timeouts](https://www.postgresql.org/docs/19/runtime-config-client.html)~~ |
 | `db/error.rs:353-385` | Two hand-checked codes | `DatabaseError::kind()` covers unique, foreign key, not-null, check and exclusion. `40P01`, `55P03` and `57014` still need `code()` | [`DatabaseError`](https://docs.rs/sqlx/0.9.1/sqlx/error/trait.DatabaseError.html), [error codes](https://www.postgresql.org/docs/19/errcodes-appendix.html) |
 | `db/anime_relations.rs:1123-1131`, `1214-1231`, `1280-1291` | Query per cross-reference | One statement over `UNNEST($1::text[], $2::text[])`. The upserts can keep `ON CONFLICT DO SELECT` (new in PostgreSQL 19, already used here) | [`INSERT`](https://www.postgresql.org/docs/19/sql-insert.html), [array functions](https://www.postgresql.org/docs/19/functions-array.html) |
@@ -550,13 +549,13 @@ Coverage was not measured for this baseline. CI requires at least 99% line cover
 | Event order, version and ID | `load_and_save_anime_enforce_versions_hashes_visibility_and_outbox`, `load_and_save_anime_full_lifecycle`, `save_episode_handles_create_noop_update_and_version_conflict` |
 | Event and save share one transaction time | `save_anime_timestamps_share_transaction_time`, `save_episode_timestamps_share_transaction_time` |
 | Events for dependent works and characters | `create_anime_links_source_pages_notifies_relating_works_and_characters`, `delete_anime_cleans_links_relations_edges_notifies_dependents_and_supports_retry` |
-| Page key bytes and timestamps | `encode_page_key_proto_matches_protobuf_wire_format`, `to_proto_timestamp_keeps_seconds_and_nanos_before_and_after_epoch` |
+| Page key bytes and timestamps | `page_key_proto_keeps_wire_format` in `echora_domain`, `to_proto_timestamp_keeps_seconds_and_nanos_before_and_after_epoch` |
 | Enum text matches the lookup tables | `lookup_text_every_proto_enum_value_exists_in_lookup_table`, `lookup_text_every_relation_enum_value_exists_in_lookup_table`, `graph_edge_shape_lists_relations_inverses_company_roles_and_fixed_links_both_ways` |
 | Lock order | All `*_never_deadlocks` tests, `save_anime_related_works_saved_together_never_deadlock`, `save_anime_two_anime_sharing_rows_saved_at_once_both_succeed`. **None shares a company or source material** |
 | Lock key text | Tests take the same locks with raw SQL, such as `mal:anime:21` and `source_material_xref:mal:N`. `recompute_anime_pair_graph_edges_waits_only_for_locks_of_given_pairs` takes `anime_pair:<lower id>:<higher id>` the same way |
 | Only changed rows are written | `save_anime_changed_values_rewrite_only_their_rows_and_read_back`, `save_anime_removed_entries_delete_only_their_rows`, `save_anime_changed_member_count_rewrites_only_its_statistics_row`, `sync_anime_episodes_bulk_diff_skips_locks_on_unchanged_and_handles_restore_and_conflicts` |
 | Relay claims | `claim_outbox_rows_concurrent_relays_never_claim_same_row`, and the outbox relay suite |
-| Approval lifecycle | `decide_approval_*`, `store_page_tracks_failures_and_dead_page_reviews`, `store_page_closes_open_dead_page_approval_on_recovery` |
+| Approval lifecycle | `decide_approval_*`, `store_page_tracks_failures_and_dead_page_reviews`, `store_page_closes_open_dead_page_approval_on_recovery`, `dead_page_review_*` |
 | Company and source material identity, one save at a time | `save_anime_shared_xrefs_reuse_stored_source_material_and_company`, `save_anime_xrefs_naming_two_stored_rows_returns_invalid_argument`, `save_anime_and_link_page_persist_relations_xrefs_and_graph_edges` |
 | Real merge output reads back unchanged | `save_anime_recorded_merge_of_real_pages_reads_back_as_merged`, using a recorded enrichment result |
 | What a record hash ignores and tracks | `compute_save_record_hash_*`, `compute_save_character_hash_ignores_order_and_read_fields_and_tracks_content`, the `compute_save_*_each_cleared_field_changes_hash` tests and the `record_hash` unit tests |
@@ -571,7 +570,7 @@ These pin behaviour that a planned fix changes. A failure here is expected; a fa
 | --- | --- |
 | H1 | The two stored-byte tests move with the encoder. Their bytes must not change |
 | ~~H2~~ | ~~None. `every_rpc_database_failure_returns_internal` checks only codes. `display_captured_backtrace_follows_summary` must **not** change. `map_db_error_unique_violation_returns_failed_precondition` needs the constraint name in the message, and `map_db_error_maps_precondition_failed_to_failed_precondition` needs the refusal text, so only the `INTERNAL` message can become fixed text~~ |
-| M2 | The two `store_page_*` approval tests, which compare proposal bytes, and `decide_approval_invalid_request_returns_error` |
+| ~~M2~~ | ~~The two `store_page_*` approval tests, which compare proposal bytes, and `decide_approval_invalid_request_returns_error`~~ |
 | M3 | `error_kind_predicates_match_variants` and `map_db_error_maps_error_kinds_to_expected_grpc_codes` (both pin `PoolTimedOut`), `every_rpc_database_failure_returns_internal`, and `relay_batch_closed_pool_names_claim_step` if the error text changes. `from_database_error_classifies_sqlstate` needs new cases, not changed ones |
 | ~~M4, reported as `INVALID_ARGUMENT`~~ | ~~`load_anime_stored_invalid_episode_address_returns_invalid_argument`, `load_anime_stored_episode_page_url_not_url_returns_invalid_argument`, `helpers_reject_unknown_values_and_corrupt_gzip`~~ |
 | ~~M4, reported as a database or decode error~~ | ~~`decide_approval_invalid_request_returns_error`, `build_episode_range_input_non_canonical_range_returns_decode_error_naming_song`, `approval_kind_decode_rejects_unknown_stored_value`~~ |
@@ -605,9 +604,9 @@ These pin behaviour that a planned fix changes. A failure here is expected; a fa
 The struck-through ones are built. The others come with the change they protect.
 
 1. ~~An `INTERNAL` status contains no driver text, and the server logs the error. (ECHO-196)~~
-2. `40P01`, `23502`, `23P01`, `55P03` and `57014` are classified as intended. (ECHO-198)
+2. `40P01`, `23001`, `23502`, `23P01`, `55P03` and `57014` are classified as intended. (ECHO-198)
 3. ~~A blocked statement ends at the configured limit and its connection returns to the pool. The test must use `connect_pool`, not the pool from `#[sqlx::test]`. (ECHO-197)~~
-4. The database refuses a second open review for one page, without relying on the advisory lock. Today's test repeats the answer one at a time. (ECHO-200)
+4. ~~The database refuses a second open review for one page, without relying on the advisory lock. (ECHO-200)~~
 5. ~~A fixed hash for a filled-in anime, episode and character. (ECHO-195)~~
 6. An oversized gzip body is refused. (ECHO-204)
 7. ~~Health status by service name, and on shutdown. (ECHO-201)~~

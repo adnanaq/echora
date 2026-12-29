@@ -152,10 +152,9 @@ A field change then fails in this order: the contract script, if `anime.proto` w
 - `echora_domain` converts `PageKey` and `EntityType` to and from their proto messages with `From` and `TryFrom`, behind an optional `proto` feature. This is the pattern the rest of the workspace should follow.
 - `postgres_service` and `update_service::grpc_clients` are gRPC boundaries, so Protobuf belongs there. `update_service` passes `LoadAnimeResponse` fields straight into `MergeAnimeRequest` and the merged record straight into `SaveAnimeRequest`, with no remapping.
 - `temporal_workflows` and `event_bus` use no Protobuf types, apart from `event_bus` naming the event messages in its docs.
-- `postgres_db` uses Protobuf in six files, which end with ECHO-202 and ECHO-207.
+- `postgres_db` uses Protobuf in four files, which end with ECHO-202 and ECHO-207.
   - `outbox.rs`, `anime.rs` and `episode.rs` build `CatalogueEvent`, `AnimeStatusChangedNotification` and `EpisodeAiredNotification`.
   - `lookup_text.rs` implements `LookupText` on proto enums, so storage text is keyed on gRPC types.
-  - `provider_page.rs` and `approval.rs` encode and decode a proto `PageKey` stored in `approval_request.proposal`.
   - `anime.rs` exports `to_proto_timestamp`.
 
 What works well and stays:
@@ -211,14 +210,14 @@ Protobuf bytes name fields by number, so renumbering a field would make every st
 
 `buf breaking` runs on these from that migration on.
 
-Two of these stop being stored as Protobuf. A corrected value becomes plain text (ECHO-132), and a dead-page review stores its page as columns (ECHO-200). The other approval kinds, such as `ai_draft` and `review_case`, keep using `proposal`. Each is a snapshot for one decision, and `postgres_db` never decodes it. Decided requests are kept, so the rule against reusing field numbers still applies to them.
+A corrected value stops being stored as Protobuf and becomes plain text (ECHO-132). ~~A dead-page review stores its page as columns, not as a proposal. (ECHO-200)~~ The other approval kinds, such as `ai_draft` and `review_case`, keep using `proposal`. Each is a snapshot for one decision, and `postgres_db` never decodes it. Decided requests are kept, so the rule against reusing field numbers still applies to them.
 
 #### Encoded bytes are not an identity
 
 Protobuf's own guidance says [serialization is not canonical](https://protobuf.dev/programming-guides/serialization-not-canonical/) and that hashes of serialized messages are fragile. Nothing is in production, so new stored formats, ~~record hashes (ECHO-213)~~ and ~~lock keys (ECHO-203)~~ are cheap today and expensive after launch, and these changes happen first:
 
 - ~~**Record hashes** (M8). Each hash is computed from the record's named fields, never from encoded messages, so a prost upgrade or a renumbered enum leaves it the same. (ECHO-213)~~
-- **Approval proposals** (M2). Here a byte change would be worse. An open request would no longer match, so it could be duplicated or never closed. ECHO-200 stores the page as columns instead.
+- ~~**Approval proposals** (M2). An open dead-page request is found by its page's columns, never by encoded bytes, so a byte change cannot duplicate a request or leave it open. (ECHO-200)~~
 - **Corrections** (C8). Their values are stored Protobuf too, and unlike the others cannot be rebuilt from provider pages. ECHO-132 stores them as text instead.
 
 The M numbers are described in [[postgres_integration_architecture_decision#Planned Fixes|PostgreSQL Service]], and the C numbers in [[Database Schema#Known gaps|Database Schema]].

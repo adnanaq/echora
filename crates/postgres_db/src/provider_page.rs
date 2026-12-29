@@ -5,10 +5,8 @@ use std::io::Write as _;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use echora_domain::{ApprovalKind, EntityType, KeyError, PageKey};
-use echora_protos::shared_proto::v1::PageKey as ProtoPageKey;
 use flate2::Compression;
 use flate2::write::GzEncoder;
-use prost::Message as _;
 use sha2::{Digest as _, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 use tracing::Level;
@@ -318,25 +316,6 @@ pub(crate) fn parse_page_key(
     address: &str,
 ) -> Result<PageKey, KeyError> {
     PageKey::new(provider.parse()?, entity_type.parse()?, address)
-}
-
-/// Encodes `page_key` as a `shared_proto.v1.PageKey` protobuf payload.
-///
-/// # Examples
-///
-/// ```
-/// use echora_domain::{EntityType, PageKey, Provider};
-/// use postgres_db::encode_page_key_proto;
-///
-/// let key = PageKey::new(Provider::Mal, EntityType::Anime, "21")?;
-/// let bytes = encode_page_key_proto(&key);
-/// // provider "mal" (field 1), entity type ANIME = 1 (field 2), address "21" (field 3)
-/// assert_eq!(bytes, b"\x0a\x03mal\x10\x01\x1a\x0221");
-/// # Ok::<(), echora_domain::KeyError>(())
-/// ```
-#[must_use]
-pub fn encode_page_key_proto(page_key: &PageKey) -> Vec<u8> {
-    ProtoPageKey::from(page_key).encode_to_vec()
 }
 
 /// One raw provider response belonging to a fetched page.
@@ -921,42 +900,39 @@ async fn record_not_found(
 
 /// Opens a `dead_page` approval request for a page, unless one is already open.
 ///
+/// The caller holds the page's lock, so no other fetch opens one in between. The unique index
+/// on open reviews refuses a second one from a caller that does not.
+///
 /// # Errors
 ///
-/// Returns a database error when a query fails.
+/// Returns a unique-violation error when another transaction opened a review of the page
+/// without its lock, and a database error when a query fails.
 async fn enqueue_dead_page_approval(
     tx: &mut Transaction<'_, Postgres>,
     page_key: &PageKey,
 ) -> Result<(), Error> {
-    let dead_page_kind = ApprovalKind::DeadPage.as_str();
-    let proposal = encode_page_key_proto(page_key);
-    let already_open = sqlx::query_scalar!(
-        "SELECT EXISTS(
-             SELECT 1 FROM approval_request
-             WHERE kind = $1
-               AND status = 'open'
-               AND proposal_message = 'shared_proto.v1.PageKey'
-               AND proposal = $2
-         )",
-        dead_page_kind,
-        proposal.as_slice(),
-    )
-    .fetch_one(&mut **tx)
-    .await?
-    .unwrap_or(false);
-
-    if !already_open {
-        sqlx::query!(
-            "INSERT INTO approval_request (
-                 kind, proposal_message, proposal, status, created_by
+    sqlx::query!(
+        "WITH opened_request AS (
+             INSERT INTO approval_request (kind, created_by)
+             SELECT $1, 'postgres_service'
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM dead_page_review
+                 WHERE provider = $2 AND entity_type = $3 AND address = $4
+                   AND approval_status = 'open'
              )
-             VALUES ($1, 'shared_proto.v1.PageKey', $2, 'open', 'postgres_service')",
-            dead_page_kind,
-            proposal.as_slice(),
-        )
-        .execute(&mut **tx)
-        .await?;
-    }
+             RETURNING id, status
+         )
+         INSERT INTO dead_page_review (
+             approval_request_id, approval_status, provider, entity_type, address
+         )
+         SELECT id, status, $2, $3, $4 FROM opened_request",
+        ApprovalKind::DeadPage.as_str(),
+        page_key.provider().as_str(),
+        page_key.entity_type().as_str(),
+        page_key.address().as_str(),
+    )
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
@@ -973,17 +949,19 @@ async fn close_open_dead_page_approval(
     page_key: &PageKey,
     decision: ApprovalDecision,
 ) -> Result<(), Error> {
-    let dead_page_kind = ApprovalKind::DeadPage.as_str();
-    let proposal = encode_page_key_proto(page_key);
+    // The foreign key copies the new status to the review.
     sqlx::query!(
-        "UPDATE approval_request
-         SET status = $3, decided_by = 'postgres_service', decided_at = now()
-         WHERE kind = $1
-           AND status = 'open'
-           AND proposal_message = 'shared_proto.v1.PageKey'
-           AND proposal = $2",
-        dead_page_kind,
-        proposal.as_slice(),
+        "UPDATE approval_request request
+         SET status = $4, decided_by = 'postgres_service', decided_at = now()
+         FROM dead_page_review review
+         WHERE review.approval_request_id = request.id
+           AND review.provider = $1
+           AND review.entity_type = $2
+           AND review.address = $3
+           AND review.approval_status = 'open'",
+        page_key.provider().as_str(),
+        page_key.entity_type().as_str(),
+        page_key.address().as_str(),
         decision.as_str(),
     )
     .execute(&mut **tx)
@@ -1251,33 +1229,6 @@ mod tests {
         let hash_b = compute_responses_hash(&[second, first]);
         assert_eq!(hash_a, hash_b);
         assert_eq!(hash_a.len(), 64);
-    }
-
-    #[test]
-    fn encode_page_key_proto_matches_protobuf_wire_format() {
-        let page_key = PageKey::new(Provider::Mal, EntityType::Anime, "21").unwrap();
-        let encoded_proposal = encode_page_key_proto(&page_key);
-        let decoded_proposal = ProtoPageKey::decode(encoded_proposal.as_slice());
-        assert_eq!(
-            decoded_proposal,
-            Ok(ProtoPageKey {
-                provider: "mal".to_owned(),
-                entity_type: 1,
-                address: "21".to_owned(),
-            })
-        );
-
-        for (entity_type, proto_number, entity_type_name) in [
-            (EntityType::Character, 2, "character"),
-            (EntityType::Episode, 3, "episode"),
-        ] {
-            let page_key = PageKey::new(Provider::Kitsu, entity_type, "cowboy-bebop").unwrap();
-            let decoded_page_key =
-                ProtoPageKey::decode(encode_page_key_proto(&page_key).as_slice()).unwrap();
-            assert_eq!(decoded_page_key.entity_type, proto_number);
-            assert_eq!(entity_type.to_string(), entity_type_name);
-            assert_eq!(page_key.address().as_ref(), "cowboy-bebop");
-        }
     }
 
     #[test]

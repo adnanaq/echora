@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH opened_request AS (\n             INSERT INTO approval_request (kind, created_by)\n             SELECT $1, 'postgres_service'\n             WHERE NOT EXISTS (\n                 SELECT 1 FROM dead_page_review\n                 WHERE provider = $2 AND entity_type = $3 AND address = $4\n                   AND approval_status = 'open'\n             )\n             RETURNING id, status\n         )\n         INSERT INTO dead_page_review (\n             approval_request_id, approval_status, provider, entity_type, address\n         )\n         SELECT id, status, $2, $3, $4 FROM opened_request",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "Text",
+        "Text"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "d0f5020eaf8e4f9b37ad8e5b2b306454a3364b04040f6483d4e03aff6c91096c"
+}
