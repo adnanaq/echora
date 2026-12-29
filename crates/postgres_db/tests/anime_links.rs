@@ -11,7 +11,10 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
-use echora_domain::{EntityType, PageKey, Provider};
+use echora_domain::{
+    AnimeRelationType, CharacterRole, CompanyRole, EntityType, PageKey, Provider,
+    SourceMaterialRelationType, SourceMaterialType,
+};
 use echora_protos::events_proto::v1::CatalogueEvent;
 use postgres_db::{
     AnimeCompanyInput, AnimeRelationInput, AnimeRelationsAndGraphInput, AnimeSourceMaterialInput,
@@ -41,13 +44,13 @@ fn build_page_key(provider: Provider, entity_type: EntityType, address: &str) ->
 }
 
 fn build_anime_relation(
-    relation_type: &str,
+    relation_type: AnimeRelationType,
     provider: Provider,
     address: &str,
 ) -> AnimeRelationInput {
     AnimeRelationInput {
         provider,
-        relation_type: relation_type.to_owned(),
+        relation_type,
         target_page_source: PageSource {
             page_key: build_page_key(provider, EntityType::Anime, address),
             source: Some(
@@ -88,7 +91,7 @@ fn build_character_save(
 fn build_character_appearance(
     provider: Provider,
     address: &str,
-    role: &str,
+    role: CharacterRole,
 ) -> CharacterAppearanceInput {
     CharacterAppearanceInput {
         anime_page_source: PageSource {
@@ -98,7 +101,7 @@ fn build_character_appearance(
             ),
             title: None,
         },
-        role: role.to_owned(),
+        role,
     }
 }
 
@@ -585,7 +588,11 @@ async fn create_anime_links_source_pages_notifies_relating_works_and_characters(
     let unmerged_relating_id = insert_unmerged_anime(&pool).await;
     let mut merged_relating_save = build_anime_save(merged_relating_id, 1, "rel-v1", Vec::new());
     merged_relating_save.relations_and_graph = AnimeRelationsAndGraphInput {
-        relations: vec![build_anime_relation("SEQUEL", Provider::Mal, "500")],
+        relations: vec![build_anime_relation(
+            AnimeRelationType::Sequel,
+            Provider::Mal,
+            "500",
+        )],
         ..AnimeRelationsAndGraphInput::default()
     };
     save_anime(&pool, &merged_relating_save)
@@ -607,8 +614,8 @@ async fn create_anime_links_source_pages_notifies_relating_works_and_characters(
         1,
         "char-v1",
         vec![
-            build_character_appearance(Provider::Mal, "500", "MAIN"),
-            build_character_appearance(Provider::AniList, "500", "SUPPORTING"),
+            build_character_appearance(Provider::Mal, "500", CharacterRole::Main),
+            build_character_appearance(Provider::AniList, "500", CharacterRole::Supporting),
         ],
     );
     save_character(&pool, &character_save)
@@ -786,7 +793,11 @@ async fn relink_pages_moves_source_page_updates_relations_and_graph_edges(pool: 
 
     let mut single_rel_save = build_anime_save(single_rel_work_id, 1, "single-v1", Vec::new());
     single_rel_save.relations_and_graph = AnimeRelationsAndGraphInput {
-        relations: vec![build_anime_relation("SEQUEL", Provider::AniList, "701")],
+        relations: vec![build_anime_relation(
+            AnimeRelationType::Sequel,
+            Provider::AniList,
+            "701",
+        )],
         ..AnimeRelationsAndGraphInput::default()
     };
     save_anime(&pool, &single_rel_save)
@@ -796,8 +807,8 @@ async fn relink_pages_moves_source_page_updates_relations_and_graph_edges(pool: 
     let mut multi_rel_save = build_anime_save(multi_rel_work_id, 1, "multi-v1", Vec::new());
     multi_rel_save.relations_and_graph = AnimeRelationsAndGraphInput {
         relations: vec![
-            build_anime_relation("PREQUEL", Provider::Mal, "700"),
-            build_anime_relation("SEQUEL", Provider::AniList, "701"),
+            build_anime_relation(AnimeRelationType::Prequel, Provider::Mal, "700"),
+            build_anime_relation(AnimeRelationType::Sequel, Provider::AniList, "701"),
         ],
         ..AnimeRelationsAndGraphInput::default()
     };
@@ -808,7 +819,11 @@ async fn relink_pages_moves_source_page_updates_relations_and_graph_edges(pool: 
     // Self-relation on old_owner (becomes relation to new_owner) and relation on new_owner (becomes self-relation).
     let mut old_owner_save = build_anime_save(old_owner_id, 1, "old-v1", Vec::new());
     old_owner_save.relations_and_graph = AnimeRelationsAndGraphInput {
-        relations: vec![build_anime_relation("SPIN_OFF", Provider::AniList, "701")],
+        relations: vec![build_anime_relation(
+            AnimeRelationType::SpinOff,
+            Provider::AniList,
+            "701",
+        )],
         ..AnimeRelationsAndGraphInput::default()
     };
     save_anime(&pool, &old_owner_save)
@@ -816,7 +831,11 @@ async fn relink_pages_moves_source_page_updates_relations_and_graph_edges(pool: 
         .expect("save old owner");
     let mut new_owner_save = build_anime_save(new_owner_id, 1, "new-v1", Vec::new());
     new_owner_save.relations_and_graph = AnimeRelationsAndGraphInput {
-        relations: vec![build_anime_relation("SIDE_STORY", Provider::AniList, "701")],
+        relations: vec![build_anime_relation(
+            AnimeRelationType::SideStory,
+            Provider::AniList,
+            "701",
+        )],
         ..AnimeRelationsAndGraphInput::default()
     };
     save_anime(&pool, &new_owner_save)
@@ -937,8 +956,8 @@ async fn relink_pages_moves_source_page_updates_character_edges_version_and_even
             1,
             "zoro-v1",
             vec![
-                build_character_appearance(Provider::Mal, "801", "MAIN"),
-                build_character_appearance(Provider::AniList, "801", "SUPPORTING"),
+                build_character_appearance(Provider::Mal, "801", CharacterRole::Main),
+                build_character_appearance(Provider::AniList, "801", CharacterRole::Supporting),
             ],
         ),
     )
@@ -990,7 +1009,7 @@ async fn relink_pages_moves_source_page_updates_character_edges_version_and_even
             .expect("list character anime"),
         vec![postgres_db::CharacterAnime {
             anime_id: new_owner_id,
-            role: "MAIN".to_owned(),
+            role: CharacterRole::Main,
         }]
     );
     assert_eq!(read_character_version(&pool, merged_character_id).await, 3);
@@ -1893,20 +1912,24 @@ async fn delete_anime_cleans_links_relations_edges_notifies_dependents_and_suppo
         vec![removed_episode.clone()],
     );
     removed_save.relations_and_graph = AnimeRelationsAndGraphInput {
-        relations: vec![build_anime_relation("SEQUEL", Provider::Mal, "1202")],
+        relations: vec![build_anime_relation(
+            AnimeRelationType::Sequel,
+            Provider::Mal,
+            "1202",
+        )],
         source_materials: vec![AnimeSourceMaterialInput {
-            relation_type: "ADAPTATION".to_owned(),
+            relation_type: SourceMaterialRelationType::Adaptation,
             title: "Manga 1201".to_owned(),
             title_english: None,
             title_japanese: None,
-            source_material_type: "MANGA".to_owned(),
+            source_material_type: SourceMaterialType::Manga,
             status: None,
             score: None,
             chapters: None,
             volumes: None,
             images: Vec::new(),
             xrefs: vec![SourceMaterialXrefInput {
-                provider: "mal".to_owned(),
+                provider: Provider::Mal,
                 external_id: "1201".to_owned(),
                 url: "https://myanimelist.net/manga/1201".to_owned(),
                 title: None,
@@ -1915,9 +1938,9 @@ async fn delete_anime_cleans_links_relations_edges_notifies_dependents_and_suppo
         companies: vec![AnimeCompanyInput {
             name: "Studio 1201".to_owned(),
             description: None,
-            roles: vec!["STUDIO".to_owned()],
+            roles: vec![CompanyRole::Studio],
             xrefs: vec![CompanyXrefInput {
-                provider: "mal".to_owned(),
+                provider: Provider::Mal,
                 url: "https://myanimelist.net/anime/producer/1201".to_owned(),
             }],
         }],
@@ -1928,7 +1951,11 @@ async fn delete_anime_cleans_links_relations_edges_notifies_dependents_and_suppo
 
     let mut relating_save = build_anime_save(relating_work_id, 1, "rel-v1", Vec::new());
     relating_save.relations_and_graph = AnimeRelationsAndGraphInput {
-        relations: vec![build_anime_relation("PREQUEL", Provider::Mal, "1201")],
+        relations: vec![build_anime_relation(
+            AnimeRelationType::Prequel,
+            Provider::Mal,
+            "1201",
+        )],
         ..AnimeRelationsAndGraphInput::default()
     };
     save_anime(&pool, &relating_save)
@@ -1943,8 +1970,8 @@ async fn delete_anime_cleans_links_relations_edges_notifies_dependents_and_suppo
             1,
             "sanji-v1",
             vec![
-                build_character_appearance(Provider::Mal, "1201", "MAIN"),
-                build_character_appearance(Provider::AniList, "1201", "SUPPORTING"),
+                build_character_appearance(Provider::Mal, "1201", CharacterRole::Main),
+                build_character_appearance(Provider::AniList, "1201", CharacterRole::Supporting),
             ],
         ),
     )
@@ -2256,7 +2283,11 @@ async fn relink_pages_concurrent_with_saves_and_page_observation_never_deadlocks
 
         let mut relating_save = build_anime_save(relating_work_id, 1, "rel-v1", Vec::new());
         relating_save.relations_and_graph = AnimeRelationsAndGraphInput {
-            relations: vec![build_anime_relation("SEQUEL", Provider::Mal, &address)],
+            relations: vec![build_anime_relation(
+                AnimeRelationType::Sequel,
+                Provider::Mal,
+                &address,
+            )],
             ..AnimeRelationsAndGraphInput::default()
         };
         save_anime(&pool, &relating_save)
@@ -2268,7 +2299,11 @@ async fn relink_pages_concurrent_with_saves_and_page_observation_never_deadlocks
                 character_id,
                 1,
                 "char-v1",
-                vec![build_character_appearance(Provider::Mal, &address, "MAIN")],
+                vec![build_character_appearance(
+                    Provider::Mal,
+                    &address,
+                    CharacterRole::Main,
+                )],
             ),
         )
         .await
@@ -2280,7 +2315,11 @@ async fn relink_pages_concurrent_with_saves_and_page_observation_never_deadlocks
             character_id,
             2,
             "char-v2",
-            vec![build_character_appearance(Provider::Mal, &address, "MAIN")],
+            vec![build_character_appearance(
+                Provider::Mal,
+                &address,
+                CharacterRole::Main,
+            )],
         );
         let page_observation = PageObservation {
             page_key: moved_page.clone(),
@@ -2481,7 +2520,11 @@ async fn delete_anime_concurrent_with_saves_never_deadlocks(pool: PgPool) {
 
         let mut relating_save = build_anime_save(relating_work_id, 1, "rel-v1", Vec::new());
         relating_save.relations_and_graph = AnimeRelationsAndGraphInput {
-            relations: vec![build_anime_relation("SEQUEL", Provider::Mal, &address)],
+            relations: vec![build_anime_relation(
+                AnimeRelationType::Sequel,
+                Provider::Mal,
+                &address,
+            )],
             ..AnimeRelationsAndGraphInput::default()
         };
         save_anime(&pool, &relating_save)
@@ -2493,7 +2536,11 @@ async fn delete_anime_concurrent_with_saves_never_deadlocks(pool: PgPool) {
                 character_id,
                 1,
                 "char-v1",
-                vec![build_character_appearance(Provider::Mal, &address, "MAIN")],
+                vec![build_character_appearance(
+                    Provider::Mal,
+                    &address,
+                    CharacterRole::Main,
+                )],
             ),
         )
         .await
@@ -2505,7 +2552,11 @@ async fn delete_anime_concurrent_with_saves_never_deadlocks(pool: PgPool) {
             character_id,
             2,
             "char-v2",
-            vec![build_character_appearance(Provider::Mal, &address, "MAIN")],
+            vec![build_character_appearance(
+                Provider::Mal,
+                &address,
+                CharacterRole::Main,
+            )],
         );
 
         let delete_input = DeleteAnimeInput {
@@ -2580,7 +2631,7 @@ async fn concurrent_delete_anime_on_mutually_related_works_never_deadlocks(pool:
             build_anime_save(first_work_id, 1, &format!("del-a-{iteration}"), Vec::new());
         first_save.relations_and_graph = AnimeRelationsAndGraphInput {
             relations: vec![build_anime_relation(
-                "SEQUEL",
+                AnimeRelationType::Sequel,
                 Provider::Mal,
                 &second_address,
             )],
@@ -2590,7 +2641,7 @@ async fn concurrent_delete_anime_on_mutually_related_works_never_deadlocks(pool:
             build_anime_save(second_work_id, 1, &format!("del-b-{iteration}"), Vec::new());
         second_save.relations_and_graph = AnimeRelationsAndGraphInput {
             relations: vec![build_anime_relation(
-                "PREQUEL",
+                AnimeRelationType::Prequel,
                 Provider::Mal,
                 &first_address,
             )],
@@ -2703,7 +2754,7 @@ async fn concurrent_relink_pages_on_mutually_related_works_never_deadlocks(pool:
             build_anime_save(first_work_id, 1, &format!("rel-a-{iteration}"), Vec::new());
         first_save.relations_and_graph = AnimeRelationsAndGraphInput {
             relations: vec![build_anime_relation(
-                "SEQUEL",
+                AnimeRelationType::Sequel,
                 Provider::Mal,
                 &second_address,
             )],
@@ -2713,7 +2764,7 @@ async fn concurrent_relink_pages_on_mutually_related_works_never_deadlocks(pool:
             build_anime_save(second_work_id, 1, &format!("rel-b-{iteration}"), Vec::new());
         second_save.relations_and_graph = AnimeRelationsAndGraphInput {
             relations: vec![build_anime_relation(
-                "PREQUEL",
+                AnimeRelationType::Prequel,
                 Provider::Mal,
                 &first_address,
             )],
@@ -2813,7 +2864,7 @@ async fn concurrent_link_anime_source_page_on_mutually_related_works_never_deadl
             build_anime_save(first_work_id, 1, &format!("link-a-{iteration}"), Vec::new());
         first_save.relations_and_graph = AnimeRelationsAndGraphInput {
             relations: vec![build_anime_relation(
-                "SEQUEL",
+                AnimeRelationType::Sequel,
                 Provider::Mal,
                 &second_address,
             )],
@@ -2827,7 +2878,7 @@ async fn concurrent_link_anime_source_page_on_mutually_related_works_never_deadl
         );
         second_save.relations_and_graph = AnimeRelationsAndGraphInput {
             relations: vec![build_anime_relation(
-                "PREQUEL",
+                AnimeRelationType::Prequel,
                 Provider::Mal,
                 &first_address,
             )],
@@ -3101,7 +3152,7 @@ async fn delete_anime_rechecks_source_pages_under_concurrent_relink(pool: PgPool
         );
         relating_save.relations_and_graph = AnimeRelationsAndGraphInput {
             relations: vec![build_anime_relation(
-                "SEQUEL",
+                AnimeRelationType::Sequel,
                 Provider::AniList,
                 &added_address,
             )],
@@ -3119,7 +3170,7 @@ async fn delete_anime_rechecks_source_pages_under_concurrent_relink(pool: PgPool
                 vec![build_character_appearance(
                     Provider::AniList,
                     &added_address,
-                    "MAIN",
+                    CharacterRole::Main,
                 )],
             ),
         )
@@ -3470,7 +3521,11 @@ async fn delete_anime_handles_i64_max_version_and_inbound_one_way_graph_edges(po
 
     let mut other_save = build_anime_save(other_work_id, 1, "one-way-adaptation", Vec::new());
     other_save.relations_and_graph = AnimeRelationsAndGraphInput {
-        relations: vec![build_anime_relation("ADAPTATION", Provider::Mal, "48301")],
+        relations: vec![build_anime_relation(
+            AnimeRelationType::Adaptation,
+            Provider::Mal,
+            "48301",
+        )],
         ..AnimeRelationsAndGraphInput::default()
     };
     save_anime(&pool, &other_save)
@@ -3564,7 +3619,7 @@ async fn relink_pages_rename_moves_every_row_to_new_key_and_retry_is_noop(pool: 
     let mut relating_save = build_anime_save(relating_work_id, 1, "relating-v1", Vec::new());
     relating_save.relations_and_graph = AnimeRelationsAndGraphInput {
         relations: vec![build_anime_relation(
-            "SEQUEL",
+            AnimeRelationType::Sequel,
             Provider::AnimePlanet,
             "old-slug",
         )],
@@ -3577,11 +3632,11 @@ async fn relink_pages_rename_moves_every_row_to_new_key_and_retry_is_noop(pool: 
         build_anime_save(doubly_relating_work_id, 1, "doubly-v1", Vec::new());
     doubly_relating_save.relations_and_graph = AnimeRelationsAndGraphInput {
         relations: vec![
-            build_anime_relation("SEQUEL", Provider::AnimePlanet, "old-slug"),
-            build_anime_relation("SEQUEL", Provider::AnimePlanet, "new-slug"),
+            build_anime_relation(AnimeRelationType::Sequel, Provider::AnimePlanet, "old-slug"),
+            build_anime_relation(AnimeRelationType::Sequel, Provider::AnimePlanet, "new-slug"),
             AnimeRelationInput {
                 provider: Provider::Kitsu,
-                ..build_anime_relation("SEQUEL", Provider::AnimePlanet, "old-slug")
+                ..build_anime_relation(AnimeRelationType::Sequel, Provider::AnimePlanet, "old-slug")
             },
         ],
         ..AnimeRelationsAndGraphInput::default()
@@ -3601,7 +3656,7 @@ async fn relink_pages_rename_moves_every_row_to_new_key_and_retry_is_noop(pool: 
             vec![build_character_appearance(
                 Provider::AnimePlanet,
                 "old-slug",
-                "MAIN",
+                CharacterRole::Main,
             )],
         ),
     )
@@ -3614,8 +3669,8 @@ async fn relink_pages_rename_moves_every_row_to_new_key_and_retry_is_noop(pool: 
             1,
             "faye-v1",
             vec![
-                build_character_appearance(Provider::AnimePlanet, "old-slug", "MAIN"),
-                build_character_appearance(Provider::AnimePlanet, "new-slug", "MAIN"),
+                build_character_appearance(Provider::AnimePlanet, "old-slug", CharacterRole::Main),
+                build_character_appearance(Provider::AnimePlanet, "new-slug", CharacterRole::Main),
             ],
         ),
     )
@@ -4190,7 +4245,7 @@ async fn relink_pages_rename_concurrent_with_saves_naming_old_page_never_deadloc
         let mut relating_save = build_anime_save(relating_work_id, 1, "rel-v1", Vec::new());
         relating_save.relations_and_graph = AnimeRelationsAndGraphInput {
             relations: vec![build_anime_relation(
-                "SEQUEL",
+                AnimeRelationType::Sequel,
                 Provider::AnimePlanet,
                 &old_address,
             )],
@@ -4208,7 +4263,7 @@ async fn relink_pages_rename_concurrent_with_saves_naming_old_page_never_deadloc
             vec![build_character_appearance(
                 Provider::AnimePlanet,
                 &old_address,
-                "MAIN",
+                CharacterRole::Main,
             )],
         );
 
@@ -4290,8 +4345,11 @@ async fn delete_anime_several_dependents_of_each_kind_writes_events_in_id_order(
     }
     for relating_work_id in relating_work_ids.iter().rev() {
         let mut relating_save = build_anime_save(*relating_work_id, 1, "relating-v1", Vec::new());
-        relating_save.relations_and_graph.relations =
-            vec![build_anime_relation("PREQUEL", Provider::Mal, "1201")];
+        relating_save.relations_and_graph.relations = vec![build_anime_relation(
+            AnimeRelationType::Prequel,
+            Provider::Mal,
+            "1201",
+        )];
         save_anime(&pool, &relating_save)
             .await
             .expect("save relating work");
@@ -4303,7 +4361,11 @@ async fn delete_anime_several_dependents_of_each_kind_writes_events_in_id_order(
                 *character_id,
                 1,
                 "sanji-v1",
-                vec![build_character_appearance(Provider::Mal, "1201", "MAIN")],
+                vec![build_character_appearance(
+                    Provider::Mal,
+                    "1201",
+                    CharacterRole::Main,
+                )],
             ),
         )
         .await
@@ -4384,7 +4446,11 @@ async fn source_page_change_naming_character_reads_transaction_time_once(pool: P
             character_id,
             1,
             "sanji-v1",
-            vec![build_character_appearance(Provider::Mal, "1301", "MAIN")],
+            vec![build_character_appearance(
+                Provider::Mal,
+                "1301",
+                CharacterRole::Main,
+            )],
         ),
     )
     .await

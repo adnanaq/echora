@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
+use echora_domain::CharacterRole;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -17,8 +18,8 @@ pub struct VisibleOgraphyEntry {
     /// Title of the visible work or the stored source material, or otherwise the title the
     /// entry's page gives, when one is stored.
     pub title: Option<String>,
-    /// The character's most prominent role lookup text among the grouped entries.
-    pub role: String,
+    /// The character's most prominent role among the grouped entries.
+    pub role: CharacterRole,
     /// URLs of the pages the grouped entries name, where stored.
     pub sources: Vec<String>,
 }
@@ -84,7 +85,8 @@ pub struct VisibleCharacterRecord {
 /// # Errors
 ///
 /// Returns [`Error::not_found`] when the character does not exist, is deleted,
-/// or has not been merged yet, or a database error if querying PostgreSQL fails.
+/// or has not been merged yet, [`Error::is_corrupt_data`] when a stored role cannot be read, or a
+/// database error if querying PostgreSQL fails.
 pub async fn read_visible_character(
     pool: &PgPool,
     character_id: Uuid,
@@ -215,16 +217,24 @@ async fn read_character_profile(
     })
 }
 
+/// Converts the error of a query that decodes the roles of `character_id`.
+fn map_role_query_error(err: sqlx::Error, character_id: Uuid) -> Error {
+    Error::from_typed_query(
+        err,
+        format_args!("character role of character {character_id}"),
+    )
+}
+
 /// Reads the visible works a character appears in, each with its most prominent role.
 async fn read_visible_character_anime(
     tx: &mut Transaction<'_, Postgres>,
     character_id: Uuid,
 ) -> Result<Vec<CharacterAnime>, Error> {
-    let anime = sqlx::query_as!(
+    sqlx::query_as!(
         CharacterAnime,
         r#"
         SELECT anime_page.anime_id AS "anime_id!",
-               (array_agg(appearance.role ORDER BY role_order.rank))[1] AS "role!"
+               (array_agg(appearance.role ORDER BY role_order.rank))[1] AS "role!: CharacterRole"
         FROM character_animeography appearance
         JOIN character_role role_order ON role_order.value = appearance.role
         JOIN anime_source anime_page
@@ -239,8 +249,8 @@ async fn read_visible_character_anime(
         character_id
     )
     .fetch_all(&mut **tx)
-    .await?;
-    Ok(anime)
+    .await
+    .map_err(|err| map_role_query_error(err, character_id))
 }
 
 /// Reads a character's animeography, one entry per visible work, with its title and page URLs.
@@ -250,7 +260,7 @@ async fn read_character_animeography(
     tx: &mut Transaction<'_, Postgres>,
     character_id: Uuid,
 ) -> Result<Vec<VisibleOgraphyEntry>, Error> {
-    let animeography = sqlx::query_as!(
+    sqlx::query_as!(
         VisibleOgraphyEntry,
         r#"
         SELECT coalesce(
@@ -259,7 +269,7 @@ async fn read_character_animeography(
                                                   appearance.anime_page_address COLLATE "C")
                         FILTER (WHERE page.title IS NOT NULL))[1]
                ) AS "title?",
-               (array_agg(appearance.role ORDER BY role_order.rank))[1] AS "role!",
+               (array_agg(appearance.role ORDER BY role_order.rank))[1] AS "role!: CharacterRole",
                coalesce(
                    array_agg(page.source ORDER BY page.source COLLATE "C") FILTER (WHERE page.source IS NOT NULL),
                    '{}'
@@ -285,8 +295,8 @@ async fn read_character_animeography(
         character_id
     )
     .fetch_all(&mut **tx)
-    .await?;
-    Ok(animeography)
+    .await
+    .map_err(|err| map_role_query_error(err, character_id))
 }
 
 /// Reads a character's mangaography, one entry per stored source material, with its title and
@@ -297,7 +307,7 @@ async fn read_character_mangaography(
     tx: &mut Transaction<'_, Postgres>,
     character_id: Uuid,
 ) -> Result<Vec<VisibleOgraphyEntry>, Error> {
-    let mangaography = sqlx::query_as!(
+    sqlx::query_as!(
         VisibleOgraphyEntry,
         r#"
         SELECT coalesce(
@@ -306,7 +316,7 @@ async fn read_character_mangaography(
                                                   appearance.source_material_external_id COLLATE "C")
                         FILTER (WHERE xref.title IS NOT NULL))[1]
                ) AS "title?",
-               (array_agg(appearance.role ORDER BY role_order.rank))[1] AS "role!",
+               (array_agg(appearance.role ORDER BY role_order.rank))[1] AS "role!: CharacterRole",
                coalesce(
                    array_agg(xref.source ORDER BY xref.source COLLATE "C") FILTER (WHERE xref.source IS NOT NULL),
                    '{}'
@@ -329,6 +339,6 @@ async fn read_character_mangaography(
         character_id
     )
     .fetch_all(&mut **tx)
-    .await?;
-    Ok(mangaography)
+    .await
+    .map_err(|err| map_role_query_error(err, character_id))
 }

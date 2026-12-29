@@ -171,11 +171,11 @@ Edition 2024, `rust-version = "1.94"`, PostgreSQL 19 in CI.
 
 ## Where Each Rule Lives
 
-> **Linear:** ECHO-202, ECHO-207, ECHO-208
+> **Linear:** ECHO-202, ~~ECHO-207~~, ECHO-208
 
 `postgres_db` does its database job well: locking, versions, writing only what changed, and saving events in the same transaction. Today it also holds business rules, builds Protobuf events and picks where they are sent. `postgres_service` is mostly a clean gRPC layer. The plan:
 
-- **Protobuf leaves `postgres_db`** (ECHO-202), after the tests and smaller changes it depends on: ECHO-195, ~~ECHO-213~~, ~~ECHO-200~~, ~~ECHO-205~~, ECHO-207, then ECHO-202. The gRPC API, the NATS events and the Temporal workflows stay the same. The cost is separate database types and the code that maps them. ECHO-177 planned the opposite and is canceled.
+- **Protobuf leaves `postgres_db`** (ECHO-202), after the tests and smaller changes it depends on: ECHO-195, ~~ECHO-213~~, ~~ECHO-200~~, ~~ECHO-205~~, ~~ECHO-207~~, then ECHO-202. The gRPC API, the NATS events and the Temporal workflows stay the same. The cost is separate database types and the code that maps them. ECHO-177 planned the opposite and is canceled.
 - **Business rules move to `echora_domain`** as plain functions (ECHO-208). Transactions stay in `postgres_db`.
 
 The order of the work is in [[Architecture Index#PostgreSQL Service, words and member edits|Architecture Index]].
@@ -241,7 +241,7 @@ ECHO-208 goes through the rules one by one, and ECHO-202 moves the events.
 
 - The crate depends on `echora_protos`, `prost` and `event_bus`.
 - Its public API includes `to_proto_timestamp` and `compute_responses_hash`.
-- `LookupText` is implemented on proto enums, so storage text is keyed on gRPC types.
+- ~~`LookupText` is implemented on proto enums, so storage text is keyed on gRPC types.~~ The stored texts are kept on the enums of `echora_domain`. (~~ECHO-207~~)
 - Page bodies are gzip-compressed and SHA-256 hashed here.
 
 #### Input validation
@@ -328,13 +328,13 @@ None of these loses or corrupts data today. The issue that fixes each one is in 
 
 ### High
 
-**H1. `postgres_db` owns Protobuf types and event routing.** (ECHO-202, ECHO-207)
+**H1. `postgres_db` owns Protobuf types and event routing.** (ECHO-202, ~~ECHO-207~~)
 
 - Event messages are built and encoded in persistence: `CatalogueEvent` (`db/outbox.rs:15-16`, `413-424`), `AnimeStatusChangedNotification` (`db/anime.rs:694-731`), `EpisodeAiredNotification` (`db/episode.rs:1012-1031`).
 - NATS subjects are chosen there too: `db/anime_relations.rs:388`, `db/episode.rs:1148`, `db/anime_links.rs:1023`, `db/character.rs:1128`.
-- The public API exposes Protobuf: `to_proto_timestamp` (`db/anime.rs:844`) and the `LookupText` trait on proto enums (`db/lookup_text.rs:9-30`).
+- The public API exposes Protobuf: `to_proto_timestamp` (`db/anime.rs:844`) ~~and the `LookupText` trait on proto enums (`db/lookup_text.rs:9-30`)~~.
 - *Effect:* a wire change forces a persistence change, and the storage crate pulls in `prost` and, through `event_bus`, `async-nats`.
-- *Fix:* give `insert_outbox_rows` an already encoded subject and payload, produced by an encoder the caller supplies. Key `LookupText` on domain enums in `echora_domain`.
+- *Fix:* give `insert_outbox_rows` an already encoded subject and payload, produced by an encoder the caller supplies. ~~Key `LookupText` on domain enums in `echora_domain`.~~
 - *Constraint:* the outbox row must still be written in the save's transaction. The event contains values read under lock (version, database time), so the encoder has to run inside that transaction. Moving the insert to after the commit would be a regression.
 
 ~~**H2. Internal error text goes to callers and is never logged.** (ECHO-196)~~
@@ -412,7 +412,7 @@ None of these loses or corrupts data today. The issue that fixes each one is in 
 
 Many long functions are mostly SQL text or field lists. Split where responsibilities differ, not to meet a number. `service.rs` keeps the gRPC trait implementation as a thin dispatcher over handler modules for writes, detail reads, browsing, graph and approvals, since Milestone 1 adds more than ten read RPCs to it.
 
-**M12. Closed value sets are passed as strings.** (ECHO-207) `db/anime.rs:109-117`, `db/episode.rs:89`, `db/anime_relations.rs:29-99`, `db/anime_details.rs:91-100`. Providers are read as text and then parsed (`db/anime.rs:275`, `db/episode.rs:269`, `db/character.rs:216`), although other queries already decode straight into `Provider`.
+~~**M12. Closed value sets are passed as strings.** (ECHO-207)~~ ~~`db/anime.rs:109-117`, `db/episode.rs:89`, `db/anime_relations.rs:29-99`, `db/anime_details.rs:91-100`. Providers are read as text and then parsed (`db/anime.rs:275`, `db/episode.rs:269`, `db/character.rs:216`), although other queries already decode straight into `Provider`.~~
 
 **M13. Write models double as read models.** (ECHO-209) `*Input` types are returned from reads (`db/anime_reads.rs:15-21`, `60-159`; `db/episode_reads.rs:47-51`; `svc/read_mapping.rs:5-11`). One field is always empty on that path: `title: None` at `db/anime_reads.rs:918`.
 

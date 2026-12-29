@@ -8,19 +8,26 @@
 mod support;
 
 use chrono::Utc;
-use echora_domain::{EntityType, PageKey, Provider};
+use echora_domain::{
+    AnimeRelationType, AnimeSeason, CharacterRole, EntityType, PageKey, Provider,
+    SourceMaterialType,
+};
 use postgres_db::{
-    ApprovalDecision, DecideApprovalInput, DeleteAnimeInput, Error, FetchOutcome, PageMoveInput,
-    PageObservation, PageResponse, decide_approval, delete_anime, find_entities_by_pages,
-    list_anime_source_pages, load_anime, load_character, load_episode, load_refresh_state,
-    read_visible_anime, record_page_observation, relink_pages, save_anime,
+    AnimeRelationsAndGraphInput, ApprovalDecision, CharacterAnime, CharacterAppearanceInput,
+    CharacterMangaographyInput, DecideApprovalInput, DeleteAnimeInput, Error, FetchOutcome,
+    PageMoveInput, PageObservation, PageResponse, PageSource, decide_approval, delete_anime,
+    find_entities_by_pages, list_anime_source_pages, list_character_anime, load_anime,
+    load_character, load_episode, load_refresh_state, read_visible_anime, read_visible_character,
+    record_page_observation, relink_pages, save_anime, save_character,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::support::{
-    build_anime_save, build_mal_relation, build_relations, insert_episode_with_mal_page,
-    insert_unmerged_anime, insert_unmerged_character, link_character_page, link_mal_anime_pages,
+    build_anime_save, build_character_save, build_full_anime_details, build_full_company,
+    build_full_schedule_and_stats, build_full_source_material, build_mal_relation, build_relations,
+    insert_episode_with_mal_page, insert_unmerged_anime, insert_unmerged_character,
+    link_character_page, link_mal_anime_pages,
 };
 
 fn build_mal_page_key(entity_type: EntityType, address: &str) -> PageKey {
@@ -142,6 +149,79 @@ async fn read_source_page_invalid_address_returns_corrupt_data_naming_entity(poo
         &character_error,
         &[&format!("source page of character {character_id}")],
     );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn load_entity_unknown_page_provider_returns_corrupt_data_naming_entity(pool: PgPool) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    let partial_anime_id = insert_unmerged_anime(&pool).await;
+    let (_, episode_id) = insert_episode_with_mal_page(&pool, 1, "21:1").await;
+    let character_id = insert_unmerged_character(&pool, "Luffy").await;
+    for (statement, entity_id) in [
+        (
+            "INSERT INTO anime_source (anime_id, provider, entity_type, address)
+             VALUES ($1, 'crunchyroll', 'anime', '7')",
+            anime_id,
+        ),
+        (
+            "INSERT INTO anime_partial_source (anime_id, provider, entity_type, address)
+             VALUES ($1, 'crunchyroll', 'anime', '7')",
+            partial_anime_id,
+        ),
+        (
+            "INSERT INTO episode_source (episode_id, provider, entity_type, address)
+             VALUES ($1, 'crunchyroll', 'episode', '7')",
+            episode_id,
+        ),
+        (
+            "INSERT INTO character_source (character_id, provider, entity_type, address)
+             VALUES ($1, 'crunchyroll', 'character', '7')",
+            character_id,
+        ),
+    ] {
+        sqlx::query("INSERT INTO provider VALUES ('crunchyroll') ON CONFLICT DO NOTHING")
+            .execute(&pool)
+            .await
+            .expect("add a provider the code does not know");
+        sqlx::query(
+            "INSERT INTO provider_page (provider, entity_type, address)
+             SELECT 'crunchyroll', value, '7' FROM entity_type ON CONFLICT DO NOTHING",
+        )
+        .execute(&pool)
+        .await
+        .expect("store its pages");
+        sqlx::query(statement)
+            .bind(entity_id)
+            .execute(&pool)
+            .await
+            .expect("link its page");
+    }
+
+    for (load_error, expected_row) in [
+        (
+            load_anime(&pool, anime_id).await.err(),
+            format!("source page of anime {anime_id}"),
+        ),
+        (
+            load_anime(&pool, partial_anime_id).await.err(),
+            format!("partial-source page of anime {partial_anime_id}"),
+        ),
+        (
+            load_episode(&pool, episode_id).await.err(),
+            format!("source page of episode {episode_id}"),
+        ),
+        (
+            load_character(&pool, character_id).await.err(),
+            format!("source page of character {character_id}"),
+        ),
+    ] {
+        assert_corrupt_data(
+            &load_error.expect("an unknown provider"),
+            &[&format!(
+                "corrupt stored data: {expected_row}: unknown provider \"crunchyroll\"; expected mal, "
+            )],
+        );
+    }
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -281,12 +361,332 @@ async fn read_visible_anime_unknown_song_kind_returns_corrupt_data(pool: PgPool)
     );
 }
 
+/// One stored lookup value to damage, and how the read must name the row it belongs to.
+struct LookupDamage {
+    lookup_table: &'static str,
+    table: &'static str,
+    column: &'static str,
+    row_filter: String,
+    expected_row: String,
+    expected_choices: &'static str,
+}
+
+impl LookupDamage {
+    /// Stores a value the code does not know in one row, returning the value it replaces.
+    async fn apply(&self, pool: &PgPool) -> String {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {} (value) VALUES ('BOGUS') ON CONFLICT DO NOTHING",
+            self.lookup_table
+        )))
+        .execute(pool)
+        .await
+        .expect("add a lookup value the code does not know");
+        let Self {
+            table,
+            column,
+            row_filter,
+            ..
+        } = self;
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "UPDATE {table} SET {column} = 'BOGUS'
+             WHERE ctid = (SELECT ctid FROM {table}
+                           WHERE {column} IS NOT NULL AND {row_filter} LIMIT 1)
+             RETURNING old.{column}"
+        )))
+        .fetch_one(pool)
+        .await
+        .expect("damage one row")
+    }
+
+    /// Puts `original_value` back into the damaged row.
+    async fn repair(&self, pool: &PgPool, original_value: &str) {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE {} SET {column} = $1 WHERE {column} = 'BOGUS'",
+            self.table,
+            column = self.column
+        )))
+        .bind(original_value)
+        .execute(pool)
+        .await
+        .expect("repair the row");
+    }
+
+    /// Checks that `read_error` names the row, the refused value and the accepted ones.
+    fn assert_named_by(&self, read_error: &Error) {
+        assert_corrupt_data(
+            read_error,
+            &[
+                &format!("corrupt stored data: {}: ", self.expected_row),
+                &format!("unknown {} \"BOGUS\"; expected ", self.lookup_table),
+                self.expected_choices,
+            ],
+        );
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn read_visible_anime_unknown_lookup_value_returns_corrupt_data_naming_choices(pool: PgPool) {
+    let sequel_id = insert_unmerged_anime(&pool).await;
+    link_mal_anime_pages(&pool, sequel_id, &["22"]).await;
+    save_anime(
+        &pool,
+        &build_anime_save(sequel_id, 1, "sequel-v1", Vec::new()),
+    )
+    .await
+    .expect("save the sequel");
+    let anime_id = insert_unmerged_anime(&pool).await;
+    let mut anime_save = build_anime_save(anime_id, 1, "work-v1", Vec::new());
+    anime_save.season = Some(AnimeSeason::Spring);
+    anime_save.source_material = Some(SourceMaterialType::Manga);
+    anime_save.details = build_full_anime_details();
+    anime_save.schedule_and_stats = build_full_schedule_and_stats();
+    anime_save.relations_and_graph = AnimeRelationsAndGraphInput {
+        relations: vec![build_mal_relation(
+            AnimeRelationType::Sequel,
+            "22",
+            None,
+            None,
+        )],
+        source_materials: vec![build_full_source_material()],
+        companies: vec![build_full_company()],
+    };
+    save_anime(&pool, &anime_save).await.expect("save the work");
+
+    let build_damage = |lookup_table, table, column, row_label: &str, expected_choices| {
+        let row_filter = if table == "anime" {
+            format!("id = '{anime_id}'")
+        } else {
+            "true".to_owned()
+        };
+        LookupDamage {
+            lookup_table,
+            table,
+            column,
+            row_filter,
+            expected_row: format!("{row_label}anime {anime_id}"),
+            expected_choices,
+        }
+    };
+    let build_sequel_damage = |lookup_table, column, expected_choices| LookupDamage {
+        lookup_table,
+        table: "anime",
+        column,
+        row_filter: format!("id = '{sequel_id}'"),
+        expected_row: format!("anime {sequel_id}"),
+        expected_choices,
+    };
+    let material_row = "related source material of ";
+    let damages = [
+        build_damage("anime_type", "anime", "type", "", "MOVIE, ONA, OVA"),
+        build_damage("anime_status", "anime", "status", "", "FINISHED, UPCOMING"),
+        build_damage("anime_rating", "anime", "rating", "", "G - All Ages, "),
+        build_damage(
+            "anime_season",
+            "anime",
+            "season",
+            "",
+            "SPRING, SUMMER, FALL or WINTER",
+        ),
+        build_damage(
+            "source_material_type",
+            "anime",
+            "source_material",
+            "",
+            "ORIGINAL, MANGA",
+        ),
+        build_damage(
+            "anime_image_type",
+            "anime_image",
+            "image_type",
+            "image of ",
+            "cover, poster or banner",
+        ),
+        build_damage(
+            "anime_season",
+            "anime_statistics_contextual_rank",
+            "season",
+            "contextual rank of ",
+            "SPRING, SUMMER, FALL or WINTER",
+        ),
+        build_damage(
+            "anime_relation_type",
+            "anime_related_anime",
+            "relation_type",
+            "relation of ",
+            "ADAPTATION, ALTERNATIVE_VERSION",
+        ),
+        build_sequel_damage("anime_type", "type", "MOVIE, ONA, OVA"),
+        build_sequel_damage("anime_status", "status", "FINISHED, UPCOMING"),
+        build_damage(
+            "source_material_relation_type",
+            "anime_related_source_material",
+            "relation_type",
+            material_row,
+            "ADAPTATION, SOURCE",
+        ),
+        build_damage(
+            "source_material_type",
+            "source_material",
+            "type",
+            material_row,
+            "ORIGINAL, MANGA",
+        ),
+        build_damage(
+            "anime_status",
+            "source_material",
+            "status",
+            material_row,
+            "FINISHED, UPCOMING",
+        ),
+        build_damage(
+            "provider",
+            "source_material_xref",
+            "provider",
+            material_row,
+            "mal, ",
+        ),
+        build_damage(
+            "company_role",
+            "anime_company",
+            "role",
+            "company of ",
+            "STUDIO, PRODUCER, LICENSOR or UNKNOWN",
+        ),
+        build_damage(
+            "provider",
+            "company_xref",
+            "provider",
+            "company of ",
+            "mal, ",
+        ),
+    ];
+    for damage in damages {
+        let original_value = damage.apply(&pool).await;
+        let read_error = read_visible_anime(&pool, anime_id)
+            .await
+            .expect_err(damage.column);
+        damage.assert_named_by(&read_error);
+        damage.repair(&pool, &original_value).await;
+    }
+
+    // A provider's ranks belong to its statistics row, so it is renamed without them.
+    sqlx::query("DELETE FROM anime_statistics_contextual_rank")
+        .execute(&pool)
+        .await
+        .expect("delete the ranks");
+    let statistics_damage = build_damage(
+        "provider",
+        "anime_statistics",
+        "provider",
+        "statistics of ",
+        "mal, ",
+    );
+    let original_provider = statistics_damage.apply(&pool).await;
+    let statistics_error = read_visible_anime(&pool, anime_id)
+        .await
+        .expect_err("unknown provider");
+    statistics_damage.assert_named_by(&statistics_error);
+    statistics_damage.repair(&pool, &original_provider).await;
+
+    let repaired_work = read_visible_anime(&pool, anime_id)
+        .await
+        .expect("a repaired work reads again");
+    assert_eq!(repaired_work.season, Some(AnimeSeason::Spring));
+    assert_eq!(repaired_work.companies, [build_full_company()]);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn read_character_role_unknown_value_returns_corrupt_data_naming_entity(pool: PgPool) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    link_mal_anime_pages(&pool, anime_id, &["21"]).await;
+    save_anime(&pool, &build_anime_save(anime_id, 1, "work-v1", Vec::new()))
+        .await
+        .expect("save the work");
+    let character_id = insert_unmerged_character(&pool, "Luffy").await;
+    let mut character_save = build_character_save(character_id, "Luffy");
+    character_save.animeography = vec![CharacterAppearanceInput {
+        anime_page_source: PageSource {
+            page_key: build_mal_page_key(EntityType::Anime, "21"),
+            source: None,
+            title: None,
+        },
+        role: CharacterRole::Main,
+    }];
+    character_save.mangaography = vec![CharacterMangaographyInput {
+        role: CharacterRole::Main,
+        xrefs: build_full_source_material().xrefs,
+    }];
+    save_character(&pool, &character_save)
+        .await
+        .expect("save the character");
+    sqlx::query("INSERT INTO character_role (value, rank) VALUES ('HERO', 99)")
+        .execute(&pool)
+        .await
+        .expect("add a role the code does not know");
+    let expected_texts = [
+        format!("character role of character {character_id}: "),
+        "unknown character_role \"HERO\"; expected MAIN, SUPPORTING, BACKGROUND or UNKNOWN"
+            .to_owned(),
+    ];
+    let expected_texts = expected_texts.each_ref().map(String::as_str);
+
+    sqlx::query("UPDATE character_mangaography SET role = 'HERO'")
+        .execute(&pool)
+        .await
+        .expect("damage the manga roles");
+    let mangaography_error = read_visible_character(&pool, character_id)
+        .await
+        .expect_err("bad manga role");
+    assert_corrupt_data(&mangaography_error, &expected_texts);
+    let readable_anime = list_character_anime(&pool, character_id)
+        .await
+        .expect("the anime roles are readable");
+    assert_eq!(
+        readable_anime,
+        [CharacterAnime {
+            anime_id,
+            role: CharacterRole::Main,
+        }]
+    );
+
+    sqlx::query("UPDATE character_animeography SET role = 'HERO'")
+        .execute(&pool)
+        .await
+        .expect("damage the anime roles");
+    let listed_error = list_character_anime(&pool, character_id)
+        .await
+        .expect_err("bad anime role");
+    assert_corrupt_data(&listed_error, &expected_texts);
+    let read_error = read_visible_character(&pool, character_id)
+        .await
+        .expect_err("bad anime role");
+    assert_corrupt_data(&read_error, &expected_texts);
+
+    // Without the work, the page's role is read only for the animeography.
+    sqlx::query("DELETE FROM anime_source")
+        .execute(&pool)
+        .await
+        .expect("unlink the work's page");
+    sqlx::query("UPDATE character_mangaography SET role = 'MAIN'")
+        .execute(&pool)
+        .await
+        .expect("repair the manga roles");
+    let animeography_error = read_visible_character(&pool, character_id)
+        .await
+        .expect_err("bad animeography role");
+    assert_corrupt_data(&animeography_error, &expected_texts);
+}
+
 #[sqlx::test(migrations = "./migrations")]
 async fn read_visible_anime_unknown_relation_provider_returns_corrupt_data(pool: PgPool) {
     let anime_id = insert_unmerged_anime(&pool).await;
     let mut anime_save = build_anime_save(anime_id, 1, "work-v1", Vec::new());
-    anime_save.relations_and_graph =
-        build_relations(vec![build_mal_relation("SEQUEL", "22", None, None)]);
+    anime_save.relations_and_graph = build_relations(vec![build_mal_relation(
+        AnimeRelationType::Sequel,
+        "22",
+        None,
+        None,
+    )]);
     save_anime(&pool, &anime_save).await.expect("save the work");
     sqlx::query("INSERT INTO provider VALUES ('crunchyroll')")
         .execute(&pool)
@@ -303,27 +703,23 @@ async fn read_visible_anime_unknown_relation_provider_returns_corrupt_data(pool:
 
     assert_corrupt_data(
         &read_error,
-        &[
-            &format!("provider of a relation of anime {anime_id}"),
-            "crunchyroll",
-        ],
+        &[&format!("relation of anime {anime_id}"), "crunchyroll"],
     );
 }
 
 #[sqlx::test(migrations = "./migrations")]
 async fn relink_pages_unreadable_relation_returns_corrupt_data(pool: PgPool) {
+    let earlier_target_id = insert_unmerged_anime(&pool).await;
     let relating_id = insert_unmerged_anime(&pool).await;
     let mut anime_save = build_anime_save(relating_id, 1, "work-v1", Vec::new());
-    anime_save.relations_and_graph =
-        build_relations(vec![build_mal_relation("SEQUEL", "22", None, None)]);
+    anime_save.relations_and_graph = build_relations(vec![build_mal_relation(
+        AnimeRelationType::Sequel,
+        "22",
+        None,
+        None,
+    )]);
     save_anime(&pool, &anime_save).await.expect("save the work");
-    let target_id = insert_unmerged_anime(&pool).await;
-    let page_move = PageMoveInput {
-        page_key: build_mal_page_key(EntityType::Anime, "22"),
-        from_anime_id: None,
-        to_anime_id: target_id,
-        is_partial_source: false,
-    };
+    let later_target_id = insert_unmerged_anime(&pool).await;
 
     for (lookup_insert, damage, expected_text) in [
         (
@@ -334,7 +730,7 @@ async fn relink_pages_unreadable_relation_returns_corrupt_data(pool: PgPool) {
         (
             "INSERT INTO provider VALUES ('crunchyroll')",
             "UPDATE anime_related_anime SET provider = 'crunchyroll'",
-            "provider of a relation between anime",
+            "unknown provider \"crunchyroll\"",
         ),
     ] {
         for statement in [lookup_insert, damage] {
@@ -343,22 +739,30 @@ async fn relink_pages_unreadable_relation_returns_corrupt_data(pool: PgPool) {
                 .await
                 .expect("damage the relation");
         }
-        let relink_error = relink_pages(&pool, std::slice::from_ref(&page_move), &[], &[], None)
-            .await
-            .expect_err("unreadable relation");
-        assert_corrupt_data(
-            &relink_error,
-            &[
-                expected_text,
-                &relating_id.to_string(),
-                &target_id.to_string(),
-            ],
-        );
+        for target_id in [earlier_target_id, later_target_id] {
+            let page_move = PageMoveInput {
+                page_key: build_mal_page_key(EntityType::Anime, "22"),
+                from_anime_id: None,
+                to_anime_id: target_id,
+                is_partial_source: false,
+            };
+            let relink_error = relink_pages(&pool, &[page_move], &[], &[], None)
+                .await
+                .expect_err("unreadable relation");
+            assert_corrupt_data(
+                &relink_error,
+                &[
+                    expected_text,
+                    &relating_id.to_string(),
+                    &target_id.to_string(),
+                ],
+            );
+        }
     }
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn save_anime_unknown_status_blames_stored_or_requested_value(pool: PgPool) {
+async fn save_anime_unknown_stored_status_returns_corrupt_data(pool: PgPool) {
     let anime_id = insert_unmerged_anime(&pool).await;
     save_anime(&pool, &build_anime_save(anime_id, 1, "work-v1", Vec::new()))
         .await
@@ -370,21 +774,6 @@ async fn save_anime_unknown_status_blames_stored_or_requested_value(pool: PgPool
             .execute(&pool)
             .await
             .expect("add a status the code does not know");
-    }
-
-    for unknown_status in unknown_statuses {
-        let mut unknown_request = build_anime_save(anime_id, 2, "work-v2", Vec::new());
-        unknown_request.status = unknown_status.to_owned();
-        let request_error = save_anime(&pool, &unknown_request)
-            .await
-            .expect_err(unknown_status);
-        assert!(request_error.is_invalid_argument(), "{request_error}");
-        assert!(
-            request_error
-                .to_string()
-                .contains(&format!("{unknown_status:?}")),
-            "{request_error}"
-        );
     }
 
     for unknown_status in unknown_statuses {

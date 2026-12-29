@@ -3,14 +3,16 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use chrono::{DateTime, Utc};
-use echora_domain::{EntityType, PageKey, Provider};
+use echora_domain::{
+    AnimeRelationType, AnimeStatus, CompanyRole, EntityType, PageKey, Provider,
+    SourceMaterialRelationType, SourceMaterialType,
+};
 use event_bus::{CatalogueChange, catalogue_subject};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::advisory_locks::{LockMode, lock_advisory_keys};
 use crate::anime_details::sort_unique_strings;
-use crate::anime_relation_type::invert_anime_relation_type;
 use crate::character::notify_characters_naming_anime_pages;
 use crate::error::Error;
 use crate::graph_projection::{
@@ -28,8 +30,8 @@ use crate::provider_page::PageSource;
 pub struct AnimeRelationInput {
     /// The provider whose page states the relation.
     pub provider: Provider,
-    /// Canonical `anime_relation_type` lookup value the provider gives.
-    pub relation_type: String,
+    /// How the target relates to the work, as the provider states it.
+    pub relation_type: AnimeRelationType,
     /// The target work's page, with the URL and title the provider gives for it.
     ///
     /// The page keeps that URL and title until a work holds the page.
@@ -39,8 +41,8 @@ pub struct AnimeRelationInput {
 /// External cross-reference identifying a `source_material` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceMaterialXrefInput {
-    /// Canonical `provider` lookup value.
-    pub provider: String,
+    /// The provider the identifier belongs to.
+    pub provider: Provider,
     /// Provider-local identifier for the source material.
     pub external_id: String,
     /// Canonical provider URL for the source material.
@@ -55,18 +57,18 @@ pub struct SourceMaterialXrefInput {
 /// Related source material entry and its link to the anime.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnimeSourceMaterialInput {
-    /// Canonical `source_material_relation_type` lookup value.
-    pub relation_type: String,
+    /// How the source material relates to the work.
+    pub relation_type: SourceMaterialRelationType,
     /// Primary title.
     pub title: String,
     /// English title, if known.
     pub title_english: Option<String>,
     /// Japanese title, if known.
     pub title_japanese: Option<String>,
-    /// Canonical `source_material_type` lookup value.
-    pub source_material_type: String,
-    /// Publication status (`anime_status` lookup value), if known.
-    pub status: Option<String>,
+    /// Format of the source material.
+    pub source_material_type: SourceMaterialType,
+    /// Publication status, if known.
+    pub status: Option<AnimeStatus>,
     /// Score (`0.0..=10.0`), if known.
     pub score: Option<f64>,
     /// Chapter count (`>= 0`), if known.
@@ -82,8 +84,8 @@ pub struct AnimeSourceMaterialInput {
 /// External cross-reference identifying a `company` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompanyXrefInput {
-    /// Canonical `provider` lookup value.
-    pub provider: String,
+    /// The provider whose site holds the company page.
+    pub provider: Provider,
     /// Canonical company page URL on `provider`.
     pub url: String,
 }
@@ -95,8 +97,8 @@ pub struct AnimeCompanyInput {
     pub name: String,
     /// Optional company description.
     pub description: Option<String>,
-    /// Canonical `company_role` lookup values held on this work.
-    pub roles: Vec<String>,
+    /// What the company did on this work.
+    pub roles: Vec<CompanyRole>,
     /// Cross-references used to match or create the `company` row.
     pub xrefs: Vec<CompanyXrefInput>,
 }
@@ -116,14 +118,12 @@ pub struct AnimeRelationsAndGraphInput {
 ///
 /// # Errors
 ///
-/// Returns an invalid-argument error when relation types, scores, counts, or
-/// cross-references are invalid.
+/// Returns an invalid-argument error when a relation targets a page that is not a work's, or
+/// when titles, names, scores, counts, or cross-references are invalid.
 pub(crate) fn validate_relations_and_graph(
     input: &AnimeRelationsAndGraphInput,
 ) -> Result<(), Error> {
     for relation in &input.relations {
-        invert_anime_relation_type(&relation.relation_type)
-            .map_err(|err| Error::invalid_argument(err.to_string()))?;
         let target_page_key = &relation.target_page_source.page_key;
         if target_page_key.entity_type() != EntityType::Anime {
             return Err(Error::invalid_argument(format!(
@@ -142,17 +142,15 @@ pub(crate) fn validate_relations_and_graph(
 ///
 /// # Errors
 ///
-/// Returns an invalid-argument error for a blank title, type or relation type, a score outside
-/// 0 to 10, a negative count, or no valid cross-reference.
+/// Returns an invalid-argument error for a blank title, a score outside 0 to 10, a negative
+/// count, or no valid cross-reference.
 fn validate_source_materials(source_materials: &[AnimeSourceMaterialInput]) -> Result<(), Error> {
     for material in source_materials {
-        if material.title.trim().is_empty()
-            || material.source_material_type.trim().is_empty()
-            || material.relation_type.trim().is_empty()
-        {
-            return Err(Error::invalid_argument(
-                "source_material requires non-empty title, type, and relation_type",
-            ));
+        if material.title.trim().is_empty() {
+            return Err(Error::invalid_argument(format!(
+                "source_material related as {} requires a non-empty title",
+                material.relation_type
+            )));
         }
         if let Some(score) = material.score
             && (!(0.0..=10.0).contains(&score) || score.is_nan())
@@ -170,16 +168,20 @@ fn validate_source_materials(source_materials: &[AnimeSourceMaterialInput]) -> R
                 "source_material chapters and volumes must be >= 0",
             ));
         }
-        if material.xrefs.is_empty()
-            || material.xrefs.iter().any(|xref| {
-                xref.provider.trim().is_empty()
-                    || xref.external_id.trim().is_empty()
-                    || xref.url.trim().is_empty()
-            })
-        {
-            return Err(Error::invalid_argument(
-                "source_material requires at least one valid cross-reference",
-            ));
+        if material.xrefs.is_empty() {
+            return Err(Error::invalid_argument(format!(
+                "source_material {:?} requires at least one cross-reference",
+                material.title
+            )));
+        }
+        for xref in &material.xrefs {
+            if xref.external_id.trim().is_empty() || xref.url.trim().is_empty() {
+                return Err(Error::invalid_argument(format!(
+                    "cross-reference of source_material {:?} to {} needs an external ID and a \
+                     URL, but has {:?} and {:?}",
+                    material.title, xref.provider, xref.external_id, xref.url
+                )));
+            }
         }
     }
     Ok(())
@@ -192,20 +194,28 @@ fn validate_source_materials(source_materials: &[AnimeSourceMaterialInput]) -> R
 /// Returns an invalid-argument error for a blank name, no role, or no valid cross-reference.
 fn validate_companies(companies: &[AnimeCompanyInput]) -> Result<(), Error> {
     for company in companies {
-        if company.name.trim().is_empty() || company.roles.is_empty() {
-            return Err(Error::invalid_argument(
-                "company requires non-empty name and at least one role",
-            ));
+        if company.name.trim().is_empty() {
+            return Err(Error::invalid_argument("company requires a non-empty name"));
         }
-        if company.xrefs.is_empty()
-            || company
-                .xrefs
-                .iter()
-                .any(|xref| xref.provider.trim().is_empty() || xref.url.trim().is_empty())
-        {
-            return Err(Error::invalid_argument(
-                "company requires at least one valid cross-reference",
-            ));
+        if company.roles.is_empty() {
+            return Err(Error::invalid_argument(format!(
+                "company {:?} requires at least one role",
+                company.name
+            )));
+        }
+        if company.xrefs.is_empty() {
+            return Err(Error::invalid_argument(format!(
+                "company {:?} requires at least one cross-reference",
+                company.name
+            )));
+        }
+        for xref in &company.xrefs {
+            if xref.url.trim().is_empty() {
+                return Err(Error::invalid_argument(format!(
+                    "cross-reference of company {:?} to {} requires a non-empty URL",
+                    company.name, xref.provider
+                )));
+            }
         }
     }
     Ok(())
@@ -525,8 +535,9 @@ pub(crate) async fn link_anime_source_page_in_tx(
 ///
 /// # Errors
 ///
-/// Returns an invalid-argument error for an unknown relation type, or a database error
-/// when a query fails.
+/// Returns an invalid-argument error when the cross-references of one source material or
+/// company belong to different stored rows, a corrupt-data error for an unknown stored
+/// provider or relation type, or a database error when a query fails.
 pub(crate) async fn sync_relations_and_graph(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
@@ -871,7 +882,7 @@ async fn resolve_existing_source_material_id(
             r#"SELECT source_material_id AS "source_material_id!"
                FROM source_material_xref
                WHERE provider = $1 AND external_id = $2 AND source_material_id IS NOT NULL"#,
-            xref.provider,
+            xref.provider.as_str(),
             xref.external_id,
         )
         .fetch_optional(&mut **tx)
@@ -903,7 +914,8 @@ async fn upsert_source_material_by_xref(
 ) -> Result<Uuid, Error> {
     let mut sorted_xrefs: Vec<&SourceMaterialXrefInput> = material.xrefs.iter().collect();
     sorted_xrefs.sort_by(|left, right| {
-        (&left.provider, &left.external_id).cmp(&(&right.provider, &right.external_id))
+        (left.provider.as_str(), &left.external_id)
+            .cmp(&(right.provider.as_str(), &right.external_id))
     });
 
     let source_material_id = if let Some(found_id) = existing_id {
@@ -925,8 +937,8 @@ async fn upsert_source_material_by_xref(
             material.title,
             material.title_english,
             material.title_japanese,
-            material.source_material_type,
-            material.status,
+            material.source_material_type.as_str(),
+            material.status.map(AnimeStatus::as_str),
             material.score,
             material.chapters,
             material.volumes,
@@ -944,8 +956,8 @@ async fn upsert_source_material_by_xref(
             material.title,
             material.title_english,
             material.title_japanese,
-            material.source_material_type,
-            material.status,
+            material.source_material_type.as_str(),
+            material.status.map(AnimeStatus::as_str),
             material.score,
             material.chapters,
             material.volumes,
@@ -979,7 +991,7 @@ async fn upsert_source_material_by_xref(
                SELECT source_material_id FROM source_material_xref
                WHERE provider = $1 AND external_id = $2
                  AND NOT EXISTS (SELECT 1 FROM upserted)"#,
-            xref.provider,
+            xref.provider.as_str(),
             xref.external_id,
             canonical_id,
             xref.url,
@@ -1030,7 +1042,7 @@ async fn sync_anime_companies(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
     companies: &[AnimeCompanyInput],
-) -> Result<Vec<(Uuid, String)>, Error> {
+) -> Result<Vec<(Uuid, CompanyRole)>, Error> {
     // Lock all company xref keys in sorted order before touching shared rows so
     // concurrent saves cannot deadlock or create duplicate company rows.
     let mut xref_locks: BTreeSet<(&str, &str)> = BTreeSet::new();
@@ -1081,7 +1093,7 @@ async fn sync_anime_companies(
         .await?;
     }
 
-    let mut unique_links: BTreeSet<(Uuid, String)> = BTreeSet::new();
+    let mut unique_links: BTreeSet<(Uuid, CompanyRole)> = BTreeSet::new();
     for (existing_id, company) in resolved_companies {
         // A company listed twice in one save finds the row its first entry just created.
         let existing_id = match existing_id {
@@ -1089,12 +1101,10 @@ async fn sync_anime_companies(
             None => resolve_existing_company_id(tx, &company.xrefs).await?,
         };
         let company_id = upsert_company_by_xref(tx, existing_id, company).await?;
-        for role in &company.roles {
-            unique_links.insert((company_id, role.clone()));
-        }
+        unique_links.extend(company.roles.iter().map(|&role| (company_id, role)));
     }
 
-    let company_roles: Vec<(Uuid, String)> = unique_links.into_iter().collect();
+    let company_roles: Vec<(Uuid, CompanyRole)> = unique_links.into_iter().collect();
     let company_ids: Vec<Uuid> = company_roles.iter().map(|(id, _)| *id).collect();
     let roles: Vec<&str> = company_roles
         .iter()
@@ -1138,7 +1148,7 @@ async fn resolve_existing_company_id(
     for xref in xrefs {
         if let Some(found_id) = sqlx::query_scalar!(
             "SELECT company_id FROM company_xref WHERE provider = $1 AND source = $2",
-            xref.provider,
+            xref.provider.as_str(),
             xref.url,
         )
         .fetch_optional(&mut **tx)
@@ -1166,8 +1176,9 @@ async fn upsert_company_by_xref(
     company: &AnimeCompanyInput,
 ) -> Result<Uuid, Error> {
     let mut sorted_xrefs: Vec<&CompanyXrefInput> = company.xrefs.iter().collect();
-    sorted_xrefs
-        .sort_by(|left, right| (&left.provider, &left.url).cmp(&(&right.provider, &right.url)));
+    sorted_xrefs.sort_by(|left, right| {
+        (left.provider.as_str(), &left.url).cmp(&(right.provider.as_str(), &right.url))
+    });
 
     let company_id = if let Some(found_id) = existing_id {
         sqlx::query!(
@@ -1223,7 +1234,7 @@ mod tests {
         AnimeRelationsAndGraphInput {
             relations: vec![AnimeRelationInput {
                 provider: Provider::Mal,
-                relation_type: "SEQUEL".to_owned(),
+                relation_type: AnimeRelationType::Sequel,
                 target_page_source: PageSource {
                     page_key: PageKey::new(Provider::Mal, EntityType::Anime, "2")
                         .expect("valid page key"),
@@ -1232,18 +1243,18 @@ mod tests {
                 },
             }],
             source_materials: vec![AnimeSourceMaterialInput {
-                relation_type: "ADAPTATION".to_owned(),
+                relation_type: SourceMaterialRelationType::Adaptation,
                 title: "Source Manga".to_owned(),
                 title_english: None,
                 title_japanese: None,
-                source_material_type: "MANGA".to_owned(),
+                source_material_type: SourceMaterialType::Manga,
                 status: None,
                 score: Some(8.0),
                 chapters: Some(10),
                 volumes: Some(2),
                 images: Vec::new(),
                 xrefs: vec![SourceMaterialXrefInput {
-                    provider: "mal".to_owned(),
+                    provider: Provider::Mal,
                     external_id: "13".to_owned(),
                     url: "https://myanimelist.net/manga/13".to_owned(),
                     title: None,
@@ -1252,9 +1263,9 @@ mod tests {
             companies: vec![AnimeCompanyInput {
                 name: "Studio X".to_owned(),
                 description: None,
-                roles: vec!["STUDIO".to_owned()],
+                roles: vec![CompanyRole::Studio],
                 xrefs: vec![CompanyXrefInput {
-                    provider: "mal".to_owned(),
+                    provider: Provider::Mal,
                     url: "https://myanimelist.net/anime/producer/1".to_owned(),
                 }],
             }],
@@ -1267,7 +1278,6 @@ mod tests {
         assert!(validate_relations_and_graph(&valid_relations).is_ok());
 
         let breaking_changes: Vec<fn(&mut AnimeRelationsAndGraphInput)> = vec![
-            |input| input.relations[0].relation_type = "NOT_A_TYPE".to_owned(),
             |input| {
                 input.relations[0].target_page_source.page_key =
                     PageKey::new(Provider::Mal, EntityType::Character, "2").unwrap();
@@ -1277,20 +1287,16 @@ mod tests {
                     PageKey::new(Provider::Mal, EntityType::Episode, "21:2").unwrap();
             },
             |input| input.source_materials[0].title = " ".to_owned(),
-            |input| input.source_materials[0].source_material_type = String::new(),
-            |input| input.source_materials[0].relation_type = String::new(),
             |input| input.source_materials[0].score = Some(10.5),
             |input| input.source_materials[0].score = Some(f64::NAN),
             |input| input.source_materials[0].chapters = Some(-1),
             |input| input.source_materials[0].volumes = Some(-1),
             |input| input.source_materials[0].xrefs.clear(),
-            |input| input.source_materials[0].xrefs[0].provider = String::new(),
             |input| input.source_materials[0].xrefs[0].external_id = " ".to_owned(),
             |input| input.source_materials[0].xrefs[0].url = String::new(),
             |input| input.companies[0].name = String::new(),
             |input| input.companies[0].roles.clear(),
             |input| input.companies[0].xrefs.clear(),
-            |input| input.companies[0].xrefs[0].provider = " ".to_owned(),
             |input| input.companies[0].xrefs[0].url = String::new(),
         ];
         for break_rule in breaking_changes {

@@ -1,11 +1,11 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT provider, score::float8 AS score, scored_by, members, favorites, rank, popularity\n         FROM anime_statistics WHERE anime_id = $1 ORDER BY provider COLLATE \"C\"",
+  "query": "SELECT provider AS \"provider!: Provider\", score::float8 AS score, scored_by, members,\n                  favorites, rank, popularity\n         FROM anime_statistics WHERE anime_id = $1 ORDER BY provider COLLATE \"C\"",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "provider",
+        "name": "provider!: Provider",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -91,5 +91,5 @@
       true
     ]
   },
-  "hash": "eaea40c5daaa965bd1a4e572eeaaff87146c9de1dc26b07ee6059b0d15adf7ff"
+  "hash": "fd5b8c81fc2d310e78c608ada3c091e1b1742d7ed30b636a9e4b14840d94288d"
 }

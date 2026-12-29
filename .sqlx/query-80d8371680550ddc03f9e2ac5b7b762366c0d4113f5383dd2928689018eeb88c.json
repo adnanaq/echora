@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "\n        SELECT relation.provider AS \"provider!: Provider\",\n               relation.relation_type AS \"relation_type!\",\n               relation.to_page_provider AS \"to_page_provider!\",\n               relation.to_page_address AS \"to_page_address!\",\n               target_page.source AS \"target_page_source?\",\n               target_page.title AS \"target_page_title?\",\n               target.id AS \"target_anime_id?\", target.title AS \"target_title?\",\n               target.type AS \"target_type?\", target.status AS \"target_status?\",\n               target.year AS \"target_year?\", target.episode_count AS \"target_episode_count?\",\n               pair_edge.edge_type AS \"pair_edge_type?\"\n        FROM anime_related_anime relation\n        LEFT JOIN provider_page target_page\n          ON target_page.provider = relation.to_page_provider\n         AND target_page.entity_type = 'anime'\n         AND target_page.address = relation.to_page_address\n        LEFT JOIN anime_source target_link\n          ON target_link.provider = relation.to_page_provider\n         AND target_link.entity_type = 'anime'\n         AND target_link.address = relation.to_page_address\n         AND target_link.anime_id <> relation.from_anime_id\n        LEFT JOIN anime_visible target ON target.id = target_link.anime_id\n        LEFT JOIN graph_edge pair_edge\n          ON pair_edge.from_id = relation.from_anime_id\n         AND pair_edge.from_node_type = 'anime'\n         AND pair_edge.to_id = target.id\n         AND pair_edge.to_node_type = 'anime'\n        WHERE relation.from_anime_id = $1\n        ORDER BY relation.to_page_provider COLLATE \"C\", relation.to_page_address COLLATE \"C\"\n        ",
+  "query": "\n        SELECT relation.provider AS \"provider!: Provider\",\n               relation.relation_type AS \"relation_type!: AnimeRelationType\",\n               relation.to_page_provider AS \"to_page_provider!\",\n               relation.to_page_address AS \"to_page_address!\",\n               target_page.source AS \"target_page_source?\",\n               target_page.title AS \"target_page_title?\",\n               target.id AS \"target_anime_id?\", target.title AS \"target_title?\",\n               target.type AS \"target_type?\",\n               target.status AS \"target_status?\",\n               target.year AS \"target_year?\", target.episode_count AS \"target_episode_count?\",\n               pair_edge.edge_type AS \"pair_edge_type?: AnimeRelationType\"\n        FROM anime_related_anime relation\n        LEFT JOIN provider_page target_page\n          ON target_page.provider = relation.to_page_provider\n         AND target_page.entity_type = 'anime'\n         AND target_page.address = relation.to_page_address\n        LEFT JOIN anime_source target_link\n          ON target_link.provider = relation.to_page_provider\n         AND target_link.entity_type = 'anime'\n         AND target_link.address = relation.to_page_address\n         AND target_link.anime_id <> relation.from_anime_id\n        LEFT JOIN anime_visible target ON target.id = target_link.anime_id\n        LEFT JOIN graph_edge pair_edge\n          ON pair_edge.from_id = relation.from_anime_id\n         AND pair_edge.from_node_type = 'anime'\n         AND pair_edge.to_id = target.id\n         AND pair_edge.to_node_type = 'anime'\n        WHERE relation.from_anime_id = $1\n        ORDER BY relation.to_page_provider COLLATE \"C\", relation.to_page_address COLLATE \"C\"\n        ",
   "describe": {
     "columns": [
       {
@@ -16,7 +16,7 @@
       },
       {
         "ordinal": 1,
-        "name": "relation_type!",
+        "name": "relation_type!: AnimeRelationType",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -137,7 +137,7 @@
       },
       {
         "ordinal": 12,
-        "name": "pair_edge_type?",
+        "name": "pair_edge_type?: AnimeRelationType",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -168,5 +168,5 @@
       false
     ]
   },
-  "hash": "64432c4c32129eeb0c06ec5edf2fb6dd90a37d717101279896e14304c7ab44e8"
+  "hash": "80d8371680550ddc03f9e2ac5b7b762366c0d4113f5383dd2928689018eeb88c"
 }

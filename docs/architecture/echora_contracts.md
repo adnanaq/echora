@@ -138,23 +138,23 @@ Python stubs (checked in)  ·  Rust code (echora_protos)  ·  PostgreSQL columns
 The PostgreSQL Service turns each proto message into columns and rows, and back. `echora_protos` regenerates the Rust types from the protos on every build, so the types are never stale, but nothing would notice a mapping that silently skips a new field. The mapping is therefore written so that the compiler notices:
 
 - **Every message is destructured in full.** The save takes each message apart with a pattern that names every field and has no `..`, such as `let Anime { title, status, … } = anime;`. A field added to the proto makes that pattern fail to compile until the save stores the field.
-- **Every enum is matched in full.** When saving, a proto enum is turned into its lookup text with one arm per value and no `_` arm. `UNKNOWN` and `OTHER` get their own arms like any other value. A new enum value makes the match fail to compile until it has its text, and the lookup check then requires the migration that inserts it. Clippy's `wildcard_enum_match_arm` lint is turned on so a `_` arm cannot creep in.
-- **Loading refuses text it does not know.** When loading, lookup text is turned back into a proto enum. A match on text needs a `_` arm, since any string is possible, so that arm returns an error and never picks a value. It fires only when a migration added a value the running code does not handle yet.
+- **Every enum is matched in full.** When saving, a proto enum is turned into the enum of the same name in `echora_domain`, which holds the text of each value. Both the conversion and the texts have one arm per value and no `_` arm. `UNKNOWN` and `OTHER` get their own arms like any other value. A new enum value makes the match fail to compile until it has its text, and the lookup check then requires the migration that inserts it. Clippy's `wildcard_enum_match_arm` lint is turned on so a `_` arm cannot creep in.
+- **Loading refuses text it does not know.** When loading, the query turns lookup text back into the domain enum. A match on text needs a `_` arm, since any string is possible, so that arm returns an error, naming the refused text and the accepted ones, and never picks a value. It fires only when a migration added a value the running code does not handle yet.
 - **Unknown values are refused.** Prost keeps enum fields as numbers, so a newer sender can send a value this build does not know. `AnimeStatus::try_from` then fails, and the save returns `INVALID_ARGUMENT` instead of storing a guess.
 
 A field change then fails in this order: the contract script, if `anime.proto` was not updated with `anime.py`; the Rust build, if the save does not handle the field or value; `cargo sqlx prepare`, if the save's SQL names a column no migration created; and `scripts/check_postgres_schema.py`, if no migration inserts the new enum value, or the field's table or column is not named after it by the naming rule in [[Database Schema#Naming Rule|Database Schema]].
 
 ### Where the Rust crates use Protobuf
 
-> **Linear:** ECHO-202, ECHO-207, ECHO-210
+> **Linear:** ECHO-202, ~~ECHO-207~~, ECHO-210
 
 - `echora_protos` compiles every `.proto` once with prost 0.14 and tonic 0.14. Map fields are `BTreeMap` (`btree_map(["."])`), so a map is always read and encoded in key order. `bytes` fields are the default `Vec<u8>`.
-- `echora_domain` converts `PageKey` and `EntityType` to and from their proto messages with `From` and `TryFrom`, behind an optional `proto` feature. This is the pattern the rest of the workspace should follow.
+- `echora_domain` converts `PageKey`, `EntityType` and the enums of the lookup tables, such as `AnimeStatus` and `CharacterRole`, to and from their proto types with `From` and `TryFrom`, behind an optional `proto` feature. This is the pattern the rest of the workspace should follow.
 - `postgres_service` and `update_service::grpc_clients` are gRPC boundaries, so Protobuf belongs there. `update_service` passes `LoadAnimeResponse` fields straight into `MergeAnimeRequest` and the merged record straight into `SaveAnimeRequest`, with no remapping.
 - `temporal_workflows` and `event_bus` use no Protobuf types, apart from `event_bus` naming the event messages in its docs.
-- `postgres_db` uses Protobuf in four files, which end with ECHO-202 and ECHO-207.
+- `postgres_db` uses Protobuf in three files, which end with ECHO-202.
   - `outbox.rs`, `anime.rs` and `episode.rs` build `CatalogueEvent`, `AnimeStatusChangedNotification` and `EpisodeAiredNotification`.
-  - `lookup_text.rs` implements `LookupText` on proto enums, so storage text is keyed on gRPC types.
+  - ~~`lookup_text.rs` implements `LookupText` on proto enums, so storage text is keyed on gRPC types. (ECHO-207)~~
   - `anime.rs` exports `to_proto_timestamp`.
 
 What works well and stays:
@@ -166,7 +166,7 @@ What works well and stays:
 
 What needs attention:
 
-- Protobuf is in the persistence API (H1). Keeping it at the boundaries is the plan (ECHO-202, ECHO-207), and the conversions can follow the `proto` feature `echora_domain` already has for `PageKey`.
+- Protobuf is in the persistence API (H1). Keeping it at the boundaries is the plan (ECHO-202, ~~ECHO-207~~), and the conversions can follow the `proto` feature of `echora_domain`.
 - The service contract has no breaking-change check (M1). Which contract checks and request limits are wanted before launch is still open (ECHO-210). How contracts are checked once services live in separate repositories is ECHO-179.
 - Validation differs by path (L13), and some enum-like values are strings on the wire (L11).
 

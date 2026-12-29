@@ -1,11 +1,11 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT provider, context, rank, is_all_time, format, season, year\n           FROM anime_statistics_contextual_rank\n           WHERE anime_id = $1\n           ORDER BY provider, rank, context COLLATE \"C\", format COLLATE \"C\" NULLS FIRST,\n                    year NULLS FIRST, season COLLATE \"C\" NULLS FIRST, is_all_time NULLS FIRST",
+  "query": "SELECT provider AS \"provider!: Provider\", context, rank, is_all_time, format,\n                  season AS \"season: AnimeSeason\", year\n           FROM anime_statistics_contextual_rank\n           WHERE anime_id = $1\n           ORDER BY provider, rank, context COLLATE \"C\", format COLLATE \"C\" NULLS FIRST,\n                    year NULLS FIRST, season COLLATE \"C\" NULLS FIRST, is_all_time NULLS FIRST",
   "describe": {
     "columns": [
       {
         "ordinal": 0,
-        "name": "provider",
+        "name": "provider!: Provider",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -60,7 +60,7 @@
       },
       {
         "ordinal": 5,
-        "name": "season",
+        "name": "season: AnimeSeason",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -96,5 +96,5 @@
       true
     ]
   },
-  "hash": "5d05bc4ae54396afd740e17c66d423b902d255b67d01daa54a379ae8de1f9e57"
+  "hash": "88befe697d884acab970dfb07aa38be27d83c5e84d1737293547f57031189abe"
 }

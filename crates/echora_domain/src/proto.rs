@@ -6,10 +6,16 @@
 
 use std::fmt;
 
-use echora_protos::shared_proto::v1::{EntityType as ProtoEntityType, PageKey as ProtoPageKey};
+use echora_protos::shared_proto::v1::{
+    self as shared_proto, EntityType as ProtoEntityType, PageKey as ProtoPageKey,
+};
 
 use crate::error::write_choices;
-use crate::{EntityType, KeyError, PageKey, Provider};
+use crate::lookup_enum::ProtoEnumChoice;
+use crate::{
+    AnimeRating, AnimeRelationType, AnimeSeason, AnimeStatus, AnimeType, CharacterRole,
+    CompanyRole, EntityType, KeyError, LookupValueError, PageKey, Provider, SourceMaterialType,
+};
 
 /// Lists every `shared_proto.v1.EntityType` a request may name, with its number.
 ///
@@ -84,6 +90,182 @@ impl TryFrom<i32> for EntityType {
     }
 }
 
+/// Lists the proto values `lookup_values` convert to, for an error about a refused one.
+fn build_proto_choices<E, P>(
+    lookup_values: &[E],
+    get_value_name: fn(&P) -> &'static str,
+) -> Vec<ProtoEnumChoice>
+where
+    E: Copy,
+    P: From<E> + Into<i32>,
+{
+    lookup_values
+        .iter()
+        .map(|&lookup_value| {
+            let proto_value = P::from(lookup_value);
+            ProtoEnumChoice {
+                value_name: get_value_name(&proto_value),
+                enum_number: proto_value.into(),
+            }
+        })
+        .collect()
+}
+
+/// Converts lookup enums to and from the `shared_proto.v1` enums of the same names.
+///
+/// Both directions name every value with no `_` arm, so a value added to either side fails the
+/// build until the list holds it. The unspecified value and a number the proto does not define
+/// are refused with their own errors.
+macro_rules! impl_proto_conversions {
+    ($($enum_name:ident { $($variant:ident),+ $(,)? })+) => {
+        $(
+            impl From<$enum_name> for shared_proto::$enum_name {
+                fn from(lookup_value: $enum_name) -> Self {
+                    match lookup_value {
+                        $($enum_name::$variant => Self::$variant,)+
+                    }
+                }
+            }
+
+            impl TryFrom<shared_proto::$enum_name> for $enum_name {
+                type Error = LookupValueError;
+
+                fn try_from(proto_value: shared_proto::$enum_name) -> Result<Self, Self::Error> {
+                    match proto_value {
+                        shared_proto::$enum_name::Unspecified => {
+                            Err(LookupValueError::unspecified(
+                                stringify!($enum_name),
+                                build_proto_choices(
+                                    &Self::ALL,
+                                    shared_proto::$enum_name::as_str_name,
+                                ),
+                            ))
+                        }
+                        $(shared_proto::$enum_name::$variant => Ok(Self::$variant),)+
+                    }
+                }
+            }
+
+            impl TryFrom<i32> for $enum_name {
+                type Error = LookupValueError;
+
+                fn try_from(enum_number: i32) -> Result<Self, Self::Error> {
+                    shared_proto::$enum_name::try_from(enum_number)
+                        .map_err(|_| {
+                            LookupValueError::unknown_number(
+                                stringify!($enum_name),
+                                enum_number,
+                                build_proto_choices(
+                                    &Self::ALL,
+                                    shared_proto::$enum_name::as_str_name,
+                                ),
+                            )
+                        })?
+                        .try_into()
+                }
+            }
+        )+
+    };
+}
+
+impl_proto_conversions! {
+    AnimeType {
+        Movie,
+        Ona,
+        Ova,
+        Special,
+        Tv,
+        Unknown,
+        Music,
+        Pv,
+        TvSpecial,
+        TvShort,
+        Cm,
+        Other,
+    }
+    AnimeStatus {
+        Finished,
+        Upcoming,
+        Ongoing,
+        Unknown,
+        Cancelled,
+    }
+    AnimeRating {
+        G,
+        Pg,
+        Pg13,
+        R,
+        Rplus,
+        Rx,
+        Unknown,
+    }
+    AnimeSeason {
+        Spring,
+        Summer,
+        Fall,
+        Winter,
+    }
+    SourceMaterialType {
+        Original,
+        Manga,
+        LightNovel,
+        VisualNovel,
+        Game,
+        WebManga,
+        WebNovel,
+        Novel,
+        OneShot,
+        Doujinshi,
+        Koma4,
+        MixedMedia,
+        Music,
+        Radio,
+        Book,
+        PictureBook,
+        CardGame,
+        Other,
+        Unknown,
+        Manhwa,
+        Manhua,
+        Comic,
+        LiveAction,
+        Illustration,
+        WesternMedia,
+        Webtoon,
+        FairyTale,
+        ShortStory,
+    }
+    CharacterRole {
+        Main,
+        Supporting,
+        Background,
+        Unknown,
+    }
+    CompanyRole {
+        Studio,
+        Producer,
+        Licensor,
+        Unknown,
+    }
+    AnimeRelationType {
+        Adaptation,
+        AlternativeVersion,
+        AlternativeSetting,
+        Character,
+        Crossover,
+        FullStory,
+        Other,
+        ParentStory,
+        Prequel,
+        SameFranchise,
+        SameSetting,
+        Sequel,
+        SideStory,
+        SpinOff,
+        Summary,
+    }
+}
+
 impl From<&PageKey> for ProtoPageKey {
     fn from(page_key: &PageKey) -> Self {
         Self {
@@ -152,6 +334,84 @@ mod tests {
             "unknown EntityType number 99; expected ENTITY_TYPE_ANIME (1), \
              ENTITY_TYPE_CHARACTER (2) or ENTITY_TYPE_EPISODE (3)"
         );
+    }
+
+    fn assert_proto_numbers_round_trip<E, P>(lookup_values: &[E])
+    where
+        E: Copy + std::fmt::Debug + PartialEq + TryFrom<i32, Error = LookupValueError>,
+        P: From<E> + Into<i32>,
+    {
+        for (position, &lookup_value) in lookup_values.iter().enumerate() {
+            let enum_number: i32 = P::from(lookup_value).into();
+            assert_eq!(usize::try_from(enum_number).unwrap(), position + 1);
+            assert_eq!(E::try_from(enum_number), Ok(lookup_value));
+        }
+    }
+
+    #[test]
+    fn proto_enum_numbers_match_lookup_enum_order() {
+        assert_proto_numbers_round_trip::<_, shared_proto::AnimeType>(&AnimeType::ALL);
+        assert_proto_numbers_round_trip::<_, shared_proto::AnimeStatus>(&AnimeStatus::ALL);
+        assert_proto_numbers_round_trip::<_, shared_proto::AnimeRating>(&AnimeRating::ALL);
+        assert_proto_numbers_round_trip::<_, shared_proto::AnimeSeason>(&AnimeSeason::ALL);
+        assert_proto_numbers_round_trip::<_, shared_proto::SourceMaterialType>(
+            &SourceMaterialType::ALL,
+        );
+        assert_proto_numbers_round_trip::<_, shared_proto::CharacterRole>(&CharacterRole::ALL);
+        assert_proto_numbers_round_trip::<_, shared_proto::CompanyRole>(&CompanyRole::ALL);
+        assert_proto_numbers_round_trip::<_, shared_proto::AnimeRelationType>(
+            &AnimeRelationType::ALL,
+        );
+    }
+
+    fn assert_unset_and_unknown_numbers_refused<E>(enum_name: &str)
+    where
+        E: std::fmt::Debug + TryFrom<i32, Error = LookupValueError>,
+    {
+        let unspecified_error = E::try_from(0).unwrap_err();
+        assert!(unspecified_error.is_unspecified());
+        assert!(
+            unspecified_error
+                .to_string()
+                .starts_with(&format!("{enum_name} must be specified; expected ")),
+            "{unspecified_error}"
+        );
+
+        let unknown_error = E::try_from(99).unwrap_err();
+        assert!(!unknown_error.is_unspecified());
+        assert!(
+            unknown_error
+                .to_string()
+                .starts_with(&format!("unknown {enum_name} number 99; expected ")),
+            "{unknown_error}"
+        );
+    }
+
+    #[test]
+    fn lookup_enum_try_from_refused_number_lists_accepted_proto_values() {
+        let choices = "ANIME_SEASON_SPRING (1), ANIME_SEASON_SUMMER (2), ANIME_SEASON_FALL (3) \
+                       or ANIME_SEASON_WINTER (4)";
+
+        assert_eq!(
+            AnimeSeason::try_from(0).unwrap_err().to_string(),
+            format!("AnimeSeason must be specified; expected {choices}")
+        );
+        assert_eq!(
+            AnimeSeason::try_from(-1).unwrap_err().to_string(),
+            format!("unknown AnimeSeason number -1; expected {choices}")
+        );
+    }
+
+    #[test]
+    fn lookup_enum_try_from_unspecified_or_unknown_number_returns_distinct_errors() {
+        assert_unset_and_unknown_numbers_refused::<AnimeType>("AnimeType");
+        assert_unset_and_unknown_numbers_refused::<AnimeStatus>("AnimeStatus");
+        assert_unset_and_unknown_numbers_refused::<AnimeRating>("AnimeRating");
+        assert_unset_and_unknown_numbers_refused::<AnimeSeason>("AnimeSeason");
+        assert_unset_and_unknown_numbers_refused::<SourceMaterialType>("SourceMaterialType");
+        assert_unset_and_unknown_numbers_refused::<CharacterRole>("CharacterRole");
+        assert_unset_and_unknown_numbers_refused::<CompanyRole>("CompanyRole");
+        assert_unset_and_unknown_numbers_refused::<AnimeRelationType>("AnimeRelationType");
     }
 
     #[test]

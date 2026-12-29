@@ -3,7 +3,10 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use echora_domain::{EntityType as DbEntityType, PageKey};
+use echora_domain::{
+    AnimeRelationType, AnimeStatus, CompanyRole, EntityType as DbEntityType, PageKey, Provider,
+    SourceMaterialRelationType, SourceMaterialType,
+};
 use postgres_db::{
     AnimeCompanyInput, AnimeRelationInput, AnimeRelationsAndGraphInput, AnimeSourceMaterialInput,
     CompanyXrefInput, PageSource, SourceMaterialXrefInput,
@@ -13,14 +16,15 @@ use tracing::Level;
 use url::Url;
 use uuid::Uuid;
 
-use crate::anime_mapping::map_source_material_type;
 use crate::record_hash::{HashedRecord, RecordFields};
 use crate::service::shared_proto::v1::{
-    AnimeRelationType, AnimeStatus, CompanyEntry, CompanyRole, PageKey as ProtoPageKey,
-    RelatedSourceMaterial, RelatedSourceMaterialList, RelationClaim, SourceMaterialType,
+    CompanyEntry, PageKey as ProtoPageKey, RelatedSourceMaterial, RelatedSourceMaterialList,
+    RelationClaim,
 };
-use crate::service::{map_entity_type, parse_page_title, parse_page_url, parse_provider};
-use postgres_db::LookupText as _;
+use crate::service::{
+    map_entity_type, map_enum_number, map_optional_enum_number, parse_page_title, parse_page_url,
+    parse_provider,
+};
 
 /// Collects a work's relations, source material and companies for the save.
 ///
@@ -84,7 +88,8 @@ fn map_relation_claim(
         title,
     } = claim;
     let claiming_provider = parse_provider(provider)?;
-    let relation_type_text = map_anime_relation_type(*relation_type)?.to_owned();
+    let claimed_relation_type: AnimeRelationType =
+        map_enum_number(*relation_type, "relation_claim.relation_type")?;
     let ProtoPageKey {
         provider: target_provider,
         entity_type,
@@ -106,7 +111,7 @@ fn map_relation_claim(
                 Level::WARN,
                 anime.id = %anime_id,
                 relation.provider = %claiming_provider,
-                relation.type = %relation_type_text,
+                relation.type = %claimed_relation_type,
                 error.message = %address_error,
                 "left out a {{relation.type}} link {{relation.provider}} gives for anime {{anime.id}}, since its target page is not valid: {{error.message}}",
             );
@@ -115,7 +120,7 @@ fn map_relation_claim(
     };
     Ok(Some(AnimeRelationInput {
         provider: claiming_provider,
-        relation_type: relation_type_text,
+        relation_type: claimed_relation_type,
         target_page_source: PageSource {
             page_key,
             source: parse_page_url(source)?,
@@ -134,7 +139,7 @@ fn map_related_source_material(
 ) -> Result<Vec<AnimeSourceMaterialInput>, Status> {
     let mut source_materials = Vec::new();
     for (raw_relation_type, RelatedSourceMaterialList { items }) in related_source_material {
-        let relation_type = normalize_source_material_relation_type(&raw_relation_type)?.to_owned();
+        let relation_type = parse_source_material_relation_type(&raw_relation_type)?;
         for RelatedSourceMaterial {
             title,
             r#type,
@@ -146,12 +151,14 @@ fn map_related_source_material(
             volumes,
         } in items
         {
-            let source_material_type = map_source_material_type(r#type)?.to_owned();
-            let publication_status = status
-                .map(map_anime_status_optional)
+            let source_material_type: SourceMaterialType =
+                map_enum_number(r#type, "related_source_material.type")?;
+            let publication_status: Option<AnimeStatus> = status
+                .map(|status_number| {
+                    map_optional_enum_number(status_number, "related_source_material.status")
+                })
                 .transpose()?
-                .flatten()
-                .map(str::to_owned);
+                .flatten();
             let xrefs: Vec<SourceMaterialXrefInput> = sources
                 .into_iter()
                 .filter_map(|source_url| build_source_material_xref_from_url(source_url, ""))
@@ -160,7 +167,7 @@ fn map_related_source_material(
                 continue;
             }
             source_materials.push(AnimeSourceMaterialInput {
-                relation_type: relation_type.clone(),
+                relation_type,
                 title,
                 title_english: None,
                 title_japanese: None,
@@ -191,20 +198,17 @@ fn map_companies(companies: Vec<CompanyEntry>) -> Result<Vec<AnimeCompanyInput>,
         roles,
     } in companies
     {
-        let mut company_roles = Vec::new();
-        for role_num in roles {
-            if let Some(role) = map_company_role(role_num)? {
-                company_roles.push(role.to_owned());
-            }
-        }
+        let company_roles: Vec<CompanyRole> = roles
+            .into_iter()
+            .filter_map(|role_number| {
+                map_optional_enum_number(role_number, "company.roles").transpose()
+            })
+            .collect::<Result<_, _>>()?;
         let xrefs: Vec<CompanyXrefInput> = sources
             .into_iter()
             .filter_map(|url| {
                 let page_url = Url::parse(&url).ok()?;
-                find_url_provider(&page_url).map(|provider| CompanyXrefInput {
-                    provider: provider.to_owned(),
-                    url,
-                })
+                find_url_provider(&page_url).map(|provider| CompanyXrefInput { provider, url })
             })
             .collect();
         if company_roles.is_empty() || xrefs.is_empty() {
@@ -220,111 +224,51 @@ fn map_companies(companies: Vec<CompanyEntry>) -> Result<Vec<AnimeCompanyInput>,
     Ok(anime_companies)
 }
 
-/// Converts a source material relation name into its lookup text.
+/// Reads a source material relation name in any case.
+///
+/// Providers also write some names with spaces, and `SPIN_OFF` with a hyphen.
 ///
 /// # Errors
 ///
-/// Returns `INVALID_ARGUMENT` for a name no relation type has.
-fn normalize_source_material_relation_type(raw_text: &str) -> Result<&'static str, Status> {
-    match raw_text.trim().to_ascii_uppercase().as_str() {
-        "ADAPTATION" => Ok("ADAPTATION"),
-        "SOURCE" => Ok("SOURCE"),
-        "ALTERNATIVE" => Ok("ALTERNATIVE"),
-        "SPIN_OFF" | "SPIN-OFF" | "SPIN OFF" => Ok("SPIN_OFF"),
-        "CHARACTER" => Ok("CHARACTER"),
-        "SEQUEL" => Ok("SEQUEL"),
-        "PREQUEL" => Ok("PREQUEL"),
-        "PARENT_STORY" | "PARENT STORY" => Ok("PARENT_STORY"),
-        "SIDE_STORY" | "SIDE STORY" => Ok("SIDE_STORY"),
-        "OTHER" => Ok("OTHER"),
-        _ => Err(Status::invalid_argument(format!(
-            "unknown source_material_relation_type {raw_text:?}"
-        ))),
+/// Returns `INVALID_ARGUMENT` for a name no relation type has, listing the ones that are
+/// accepted.
+fn parse_source_material_relation_type(
+    raw_text: &str,
+) -> Result<SourceMaterialRelationType, Status> {
+    let relation_name = raw_text.trim().to_ascii_uppercase();
+    match relation_name.as_str() {
+        "SPIN-OFF" | "SPIN OFF" => Ok(SourceMaterialRelationType::SpinOff),
+        "PARENT STORY" => Ok(SourceMaterialRelationType::ParentStory),
+        "SIDE STORY" => Ok(SourceMaterialRelationType::SideStory),
+        lookup_text => lookup_text.parse().map_err(|err| {
+            Status::invalid_argument(format!(
+                "related_source_material relation type {raw_text:?}: {err}"
+            ))
+        }),
     }
-}
-
-/// Converts an `AnimeRelationType` enum number into its lookup text.
-///
-/// # Errors
-///
-/// Returns `INVALID_ARGUMENT` for an unspecified or unknown value.
-pub(crate) fn map_anime_relation_type(enum_number: i32) -> Result<&'static str, Status> {
-    let Ok(relation_type) = AnimeRelationType::try_from(enum_number) else {
-        return Err(Status::invalid_argument(format!(
-            "unknown AnimeRelationType number {enum_number}"
-        )));
-    };
-    match relation_type {
-        AnimeRelationType::Unspecified => Err(Status::invalid_argument(
-            "relation_claim.relation_type must be specified",
-        )),
-        AnimeRelationType::Adaptation => Ok("ADAPTATION"),
-        AnimeRelationType::AlternativeVersion => Ok("ALTERNATIVE_VERSION"),
-        AnimeRelationType::AlternativeSetting => Ok("ALTERNATIVE_SETTING"),
-        AnimeRelationType::Character => Ok("CHARACTER"),
-        AnimeRelationType::Crossover => Ok("CROSSOVER"),
-        AnimeRelationType::FullStory => Ok("FULL_STORY"),
-        AnimeRelationType::Other => Ok("OTHER"),
-        AnimeRelationType::ParentStory => Ok("PARENT_STORY"),
-        AnimeRelationType::Prequel => Ok("PREQUEL"),
-        AnimeRelationType::SameFranchise => Ok("SAME_FRANCHISE"),
-        AnimeRelationType::SameSetting => Ok("SAME_SETTING"),
-        AnimeRelationType::Sequel => Ok("SEQUEL"),
-        AnimeRelationType::SideStory => Ok("SIDE_STORY"),
-        AnimeRelationType::SpinOff => Ok("SPIN_OFF"),
-        AnimeRelationType::Summary => Ok("SUMMARY"),
-    }
-}
-
-/// Converts a `CompanyRole` enum number into its lookup text, if it has one.
-///
-/// # Errors
-///
-/// Returns `INVALID_ARGUMENT` for an unknown value.
-fn map_company_role(enum_number: i32) -> Result<Option<&'static str>, Status> {
-    let Ok(role) = CompanyRole::try_from(enum_number) else {
-        return Err(Status::invalid_argument(format!(
-            "unknown CompanyRole number {enum_number}"
-        )));
-    };
-    Ok(role.find_lookup_text())
-}
-
-/// Converts an optional `AnimeStatus` enum number into its lookup text.
-///
-/// # Errors
-///
-/// Returns `INVALID_ARGUMENT` for an unknown value.
-fn map_anime_status_optional(enum_number: i32) -> Result<Option<&'static str>, Status> {
-    let Ok(anime_status) = AnimeStatus::try_from(enum_number) else {
-        return Err(Status::invalid_argument(format!(
-            "unknown AnimeStatus number {enum_number}"
-        )));
-    };
-    Ok(anime_status.find_lookup_text())
 }
 
 /// Finds the provider whose site a parsed `http` or `https` URL belongs to.
 ///
 /// [`Url::parse`] has already lowercased the host, so only a leading `www.` is dropped.
-fn find_url_provider(page_url: &Url) -> Option<&'static str> {
+fn find_url_provider(page_url: &Url) -> Option<Provider> {
     if !matches!(page_url.scheme(), "http" | "https") {
         return None;
     }
     let host = page_url.host_str()?;
     match host.strip_prefix("www.").unwrap_or(host) {
-        "myanimelist.net" => Some("mal"),
-        "anilist.co" => Some("anilist"),
-        "kitsu.app" | "kitsu.io" => Some("kitsu"),
-        "anidb.net" => Some("anidb"),
-        "anime-planet.com" => Some("anime_planet"),
-        "anisearch.com" => Some("anisearch"),
-        "animeschedule.net" => Some("animeschedule"),
-        "cal.syoboi.jp" => Some("syoboi"),
-        "animenewsnetwork.com" => Some("ann"),
-        "livechart.me" => Some("livechart"),
-        "simkl.com" => Some("simkl"),
-        "animecountdown.com" => Some("animecountdown"),
+        "myanimelist.net" => Some(Provider::Mal),
+        "anilist.co" => Some(Provider::AniList),
+        "kitsu.app" | "kitsu.io" => Some(Provider::Kitsu),
+        "anidb.net" => Some(Provider::AniDb),
+        "anime-planet.com" => Some(Provider::AnimePlanet),
+        "anisearch.com" => Some(Provider::AniSearch),
+        "animeschedule.net" => Some(Provider::AnimeSchedule),
+        "cal.syoboi.jp" => Some(Provider::Syoboi),
+        "animenewsnetwork.com" => Some(Provider::Ann),
+        "livechart.me" => Some(Provider::LiveChart),
+        "simkl.com" => Some(Provider::Simkl),
+        "animecountdown.com" => Some(Provider::AnimeCountdown),
         _ => None,
     }
 }
@@ -340,11 +284,11 @@ pub(crate) fn build_page_source_from_url(
     source_url: &str,
     page_title: &str,
     entity_type: DbEntityType,
-    parse_target: fn(&Url) -> Option<(&'static str, String)>,
+    parse_target: fn(&Url) -> Option<(Provider, String)>,
 ) -> Option<PageSource> {
     let page_url = Url::parse(source_url).ok()?;
     let (provider, address) = parse_target(&page_url)?;
-    let page_key = PageKey::new(provider.parse().ok()?, entity_type, address).ok()?;
+    let page_key = PageKey::new(provider, entity_type, address).ok()?;
     Some(PageSource {
         page_key,
         source: Some(page_url),
@@ -363,7 +307,7 @@ pub(crate) fn build_source_material_xref_from_url(
     let page_url = Url::parse(&source_url).ok()?;
     let (provider, external_id) = parse_source_material_target_from_url(&page_url)?;
     Some(SourceMaterialXrefInput {
-        provider: provider.to_owned(),
+        provider,
         external_id,
         url: source_url,
         title: parse_page_title(page_title),
@@ -371,12 +315,12 @@ pub(crate) fn build_source_material_xref_from_url(
 }
 
 /// Finds the provider and work address an anime page URL names, refusing manga and novels.
-pub(crate) fn parse_anime_target_from_url(page_url: &Url) -> Option<(&'static str, String)> {
+pub(crate) fn parse_anime_target_from_url(page_url: &Url) -> Option<(Provider, String)> {
     parse_provider_target_with_path_segments(page_url, &["anime"])
 }
 
 /// Finds the provider and identifier a manga or novel page URL names, refusing anime.
-fn parse_source_material_target_from_url(page_url: &Url) -> Option<(&'static str, String)> {
+fn parse_source_material_target_from_url(page_url: &Url) -> Option<(Provider, String)> {
     parse_provider_target_with_path_segments(page_url, &["manga", "light-novels"])
 }
 
@@ -384,7 +328,7 @@ fn parse_source_material_target_from_url(page_url: &Url) -> Option<(&'static str
 ///
 /// Kitsu and Anime-Planet write the segment in the plural (`/characters/…`), the others in
 /// the singular.
-pub(crate) fn parse_character_target_from_url(page_url: &Url) -> Option<(&'static str, String)> {
+pub(crate) fn parse_character_target_from_url(page_url: &Url) -> Option<(Provider, String)> {
     parse_provider_target_with_path_segments(page_url, &["character", "characters"])
 }
 
@@ -392,7 +336,7 @@ pub(crate) fn parse_character_target_from_url(page_url: &Url) -> Option<(&'stati
 fn parse_provider_target_with_path_segments(
     page_url: &Url,
     allowed_segments: &[&str],
-) -> Option<(&'static str, String)> {
+) -> Option<(Provider, String)> {
     let provider = find_url_provider(page_url)?;
     let segments: Vec<&str> = page_url
         .path_segments()?
@@ -400,8 +344,14 @@ fn parse_provider_target_with_path_segments(
         .collect();
 
     let raw_id: Cow<'_, str> = match provider {
-        "mal" | "anilist" | "anisearch" | "anidb" | "kitsu" | "anime_planet" | "livechart"
-        | "simkl" => {
+        Provider::Mal
+        | Provider::AniList
+        | Provider::AniSearch
+        | Provider::AniDb
+        | Provider::Kitsu
+        | Provider::AnimePlanet
+        | Provider::LiveChart
+        | Provider::Simkl => {
             if segments.len() >= 2 {
                 if allowed_segments.contains(&segments[0]) {
                     Cow::Borrowed(segments[1])
@@ -419,21 +369,29 @@ fn parse_provider_target_with_path_segments(
                 Cow::Borrowed(first_segment)
             }
         }
-        "animecountdown" => Cow::Borrowed(segments.first().copied()?),
-        "ann" => page_url
+        Provider::AnimeCountdown => Cow::Borrowed(segments.first().copied()?),
+        Provider::Ann => page_url
             .query_pairs()
             .find_map(|(query_name, query_value)| (query_name == "id").then_some(query_value))?,
-        _ => Cow::Borrowed(segments.last().copied()?),
+        Provider::AnimeSchedule | Provider::Syoboi => Cow::Borrowed(segments.last().copied()?),
     };
 
     let id: &str = match provider {
         // Numbered providers (including AniSearch `/anime/123,slug`) key by leading digits.
-        "mal" | "anilist" | "anisearch" | "anidb" | "ann" | "livechart" | "simkl"
-        | "animecountdown" => raw_id
+        Provider::Mal
+        | Provider::AniList
+        | Provider::AniSearch
+        | Provider::AniDb
+        | Provider::Ann
+        | Provider::LiveChart
+        | Provider::Simkl
+        | Provider::AnimeCountdown => raw_id
             .split(|id_char: char| !id_char.is_ascii_digit())
             .next()
             .unwrap_or(""),
-        _ => &raw_id,
+        Provider::Kitsu | Provider::AnimePlanet | Provider::AnimeSchedule | Provider::Syoboi => {
+            &raw_id
+        }
     };
 
     if id.is_empty() {
@@ -459,11 +417,7 @@ impl HashedRecord for RelationClaim {
             title,
         } = self;
         fields.add_text("provider", provider);
-        fields.add_enum_text(
-            "relation_type",
-            *relation_type,
-            map_anime_relation_type(*relation_type).ok(),
-        );
+        fields.add_lookup_value::<AnimeRelationType>("relation_type", *relation_type);
         fields.add_optional_record("target_page", target_page.as_ref());
         fields.add_flag("has_title", !title.is_empty());
     }
@@ -540,13 +494,15 @@ pub(crate) fn find_entity_type_text(enum_number: i32) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use echora_domain::Provider;
+    use echora_domain::AnimeImageType;
 
     use super::*;
 
     use tracing_test::traced_test;
 
-    use crate::service::shared_proto::v1::{EntityType, SourceMaterialType};
+    use crate::service::shared_proto::v1::{
+        AnimeRelationType, AnimeStatus, CompanyRole, EntityType, SourceMaterialType,
+    };
 
     fn parse_test_url(url_text: &str) -> Url {
         Url::parse(url_text).expect("valid URL")
@@ -615,7 +571,7 @@ mod tests {
             vec![
                 AnimeRelationInput {
                     provider: Provider::Mal,
-                    relation_type: "SPIN_OFF".to_owned(),
+                    relation_type: echora_domain::AnimeRelationType::SpinOff,
                     target_page_source: PageSource {
                         page_key: PageKey::new(Provider::Mal, DbEntityType::Anime, "21")
                             .expect("valid page key"),
@@ -625,7 +581,7 @@ mod tests {
                 },
                 AnimeRelationInput {
                     provider: Provider::AniList,
-                    relation_type: "SIDE_STORY".to_owned(),
+                    relation_type: echora_domain::AnimeRelationType::SideStory,
                     target_page_source: PageSource {
                         page_key: PageKey::new(Provider::AniList, DbEntityType::Anime, "21")
                             .expect("valid page key"),
@@ -639,7 +595,10 @@ mod tests {
         assert_eq!(mapped.source_materials[0].xrefs.len(), 1);
         assert_eq!(mapped.source_materials[0].xrefs[0].external_id, "13");
         assert_eq!(mapped.companies.len(), 1);
-        assert_eq!(mapped.companies[0].roles, vec!["STUDIO"]);
+        assert_eq!(
+            mapped.companies[0].roles,
+            [echora_domain::CompanyRole::Studio]
+        );
     }
 
     #[test]
@@ -648,7 +607,7 @@ mod tests {
             parse_anime_target_from_url(&parse_test_url(
                 "https://myanimelist.net/anime/21/One_Piece"
             )),
-            Some(("mal", "21".to_owned()))
+            Some((Provider::Mal, "21".to_owned()))
         );
         assert_eq!(
             parse_anime_target_from_url(&parse_test_url("https://myanimelist.net/manga/13")),
@@ -658,23 +617,23 @@ mod tests {
             parse_anime_target_from_url(&parse_test_url(
                 "https://www.anime-planet.com/anime/One-Piece"
             )),
-            Some(("anime_planet", "one-piece".to_owned()))
+            Some((Provider::AnimePlanet, "one-piece".to_owned()))
         );
         assert_eq!(
             parse_anime_target_from_url(&parse_test_url("https://kitsu.io/anime/One-Piece")),
-            Some(("kitsu", "one-piece".to_owned()))
+            Some((Provider::Kitsu, "one-piece".to_owned()))
         );
         assert_eq!(
             parse_source_material_target_from_url(&parse_test_url(
                 "https://myanimelist.net/manga/13/One_Piece"
             )),
-            Some(("mal", "13".to_owned()))
+            Some((Provider::Mal, "13".to_owned()))
         );
         assert_eq!(
             parse_source_material_target_from_url(&parse_test_url(
                 "https://anilist.co/light-novels/7"
             )),
-            Some(("anilist", "7".to_owned()))
+            Some((Provider::AniList, "7".to_owned()))
         );
         assert_eq!(
             parse_source_material_target_from_url(&parse_test_url(
@@ -698,19 +657,19 @@ mod tests {
             parse_character_target_from_url(&parse_test_url(
                 "https://myanimelist.net/character/42"
             )),
-            Some(("mal", "42".to_owned()))
+            Some((Provider::Mal, "42".to_owned()))
         );
         assert_eq!(
             parse_character_target_from_url(&parse_test_url(
                 "https://kitsu.io/characters/monkey-d-luffy"
             )),
-            Some(("kitsu", "monkey-d-luffy".to_owned()))
+            Some((Provider::Kitsu, "monkey-d-luffy".to_owned()))
         );
         assert_eq!(
             parse_character_target_from_url(&parse_test_url(
                 "https://www.anime-planet.com/characters/brook"
             )),
-            Some(("anime_planet", "brook".to_owned()))
+            Some((Provider::AnimePlanet, "brook".to_owned()))
         );
         assert!(
             parse_anime_target_from_url(&parse_test_url("https://kitsu.io/characters/brook"))
@@ -723,40 +682,49 @@ mod tests {
         for (url, expected_target) in [
             (
                 "https://myanimelist.net/anime/21/One_Piece",
-                Some(("mal", "21")),
+                Some((Provider::Mal, "21")),
             ),
-            ("http://www.anilist.co/anime/21", Some(("anilist", "21"))),
+            (
+                "http://www.anilist.co/anime/21",
+                Some((Provider::AniList, "21")),
+            ),
             (
                 "https://kitsu.app/anime/one-piece",
-                Some(("kitsu", "one-piece")),
+                Some((Provider::Kitsu, "one-piece")),
             ),
-            ("https://anidb.net/anime/69", Some(("anidb", "69"))),
-            ("https://anidb.net/69", Some(("anidb", "69"))),
+            ("https://anidb.net/anime/69", Some((Provider::AniDb, "69"))),
+            ("https://anidb.net/69", Some((Provider::AniDb, "69"))),
             (
                 "https://www.anime-planet.com/anime/one-piece",
-                Some(("anime_planet", "one-piece")),
+                Some((Provider::AnimePlanet, "one-piece")),
             ),
             (
                 "https://www.anisearch.com/anime/2227,one-piece",
-                Some(("anisearch", "2227")),
+                Some((Provider::AniSearch, "2227")),
             ),
             (
                 "https://animeschedule.net/anime/one-piece",
-                Some(("animeschedule", "one-piece")),
+                Some((Provider::AnimeSchedule, "one-piece")),
             ),
-            ("https://cal.syoboi.jp/tid/350", Some(("syoboi", "350"))),
+            (
+                "https://cal.syoboi.jp/tid/350",
+                Some((Provider::Syoboi, "350")),
+            ),
             (
                 "https://www.animenewsnetwork.com/encyclopedia/anime.php?id=836#top",
-                Some(("ann", "836")),
+                Some((Provider::Ann, "836")),
             ),
             (
                 "https://www.livechart.me/anime/321",
-                Some(("livechart", "321")),
+                Some((Provider::LiveChart, "321")),
             ),
-            ("https://simkl.com/anime/38636", Some(("simkl", "38636"))),
+            (
+                "https://simkl.com/anime/38636",
+                Some((Provider::Simkl, "38636")),
+            ),
             (
                 "https://animecountdown.com/1234/one-piece",
-                Some(("animecountdown", "1234")),
+                Some((Provider::AnimeCountdown, "1234")),
             ),
             ("https://myanimelist.net/people/1", None),
             ("https://myanimelist.net/anime", None),
@@ -782,25 +750,42 @@ mod tests {
     }
 
     #[test]
-    fn normalize_relation_type_names_return_lookup_text() {
-        for (relation_name, lookup_text) in [
-            ("adaptation", "ADAPTATION"),
-            ("source", "SOURCE"),
-            ("Alternative", "ALTERNATIVE"),
-            ("spin off", "SPIN_OFF"),
-            ("character", "CHARACTER"),
-            ("sequel", "SEQUEL"),
-            ("prequel", "PREQUEL"),
-            ("parent story", "PARENT_STORY"),
-            ("Side Story", "SIDE_STORY"),
-            ("other", "OTHER"),
+    fn parse_source_material_relation_type_accepts_spellings_and_names_refused_one() {
+        for (relation_name, relation_type) in [
+            ("adaptation", SourceMaterialRelationType::Adaptation),
+            ("source", SourceMaterialRelationType::Source),
+            ("Alternative", SourceMaterialRelationType::Alternative),
+            ("spin off", SourceMaterialRelationType::SpinOff),
+            ("Spin-Off", SourceMaterialRelationType::SpinOff),
+            ("SPIN_OFF", SourceMaterialRelationType::SpinOff),
+            ("character", SourceMaterialRelationType::Character),
+            (" sequel ", SourceMaterialRelationType::Sequel),
+            ("prequel", SourceMaterialRelationType::Prequel),
+            ("parent story", SourceMaterialRelationType::ParentStory),
+            ("PARENT_STORY", SourceMaterialRelationType::ParentStory),
+            ("Side Story", SourceMaterialRelationType::SideStory),
+            ("SIDE_STORY", SourceMaterialRelationType::SideStory),
+            ("other", SourceMaterialRelationType::Other),
         ] {
             assert_eq!(
-                normalize_source_material_relation_type(relation_name).expect(relation_name),
-                lookup_text
+                parse_source_material_relation_type(relation_name).expect(relation_name),
+                relation_type
             );
         }
-        assert!(normalize_source_material_relation_type("remake").is_err());
+        for refused_name in ["remake", "", "side-story"] {
+            let status = parse_source_material_relation_type(refused_name).expect_err(refused_name);
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+            assert_eq!(
+                status.message(),
+                format!(
+                    "related_source_material relation type {refused_name:?}: \
+                     unknown source_material_relation_type {:?}; expected ADAPTATION, SOURCE, \
+                     SPIN_OFF, ALTERNATIVE, OTHER, CHARACTER, SEQUEL, PREQUEL, PARENT_STORY \
+                     or SIDE_STORY",
+                    refused_name.to_ascii_uppercase()
+                )
+            );
+        }
     }
 
     async fn assert_lookup_values_exist(
@@ -823,32 +808,139 @@ mod tests {
     #[sqlx::test(migrations = "../postgres_db/migrations")]
     async fn lookup_text_every_relation_enum_value_exists_in_lookup_table(pool: sqlx::PgPool) {
         let relation_texts: Vec<&str> = (0..64)
-            .filter_map(|enum_number| map_anime_relation_type(enum_number).ok())
+            .filter_map(|number| {
+                map_enum_number::<echora_domain::AnimeRelationType>(number, "relation_type").ok()
+            })
+            .map(Into::into)
             .collect();
         let company_role_texts: Vec<&str> = (0..64)
-            .filter_map(|enum_number| map_company_role(enum_number).ok().flatten())
+            .filter_map(|number| {
+                map_optional_enum_number::<echora_domain::CompanyRole>(number, "roles")
+                    .ok()
+                    .flatten()
+            })
+            .map(Into::into)
             .collect();
         let status_texts: Vec<&str> = (0..64)
-            .filter_map(|enum_number| map_anime_status_optional(enum_number).ok().flatten())
+            .filter_map(|number| {
+                map_optional_enum_number::<echora_domain::AnimeStatus>(number, "status")
+                    .ok()
+                    .flatten()
+            })
+            .map(Into::into)
             .collect();
 
         assert_eq!(relation_texts.len(), 15);
         assert_eq!(company_role_texts.len(), 4);
         assert_eq!(status_texts.len(), 5);
-        assert!(map_anime_relation_type(AnimeRelationType::Unspecified as i32).is_err());
-        assert_eq!(
-            map_company_role(CompanyRole::Unspecified as i32).ok(),
-            Some(None)
-        );
-        assert!(map_company_role(99).is_err());
-        assert_eq!(
-            map_anime_status_optional(AnimeStatus::Unspecified as i32).ok(),
-            Some(None)
-        );
-        assert!(map_anime_status_optional(99).is_err());
         assert_lookup_values_exist(&pool, "anime_relation_type", relation_texts).await;
         assert_lookup_values_exist(&pool, "company_role", company_role_texts).await;
         assert_lookup_values_exist(&pool, "anime_status", status_texts).await;
+        assert_lookup_values_exist(
+            &pool,
+            "source_material_relation_type",
+            SourceMaterialRelationType::ALL.map(Into::into).to_vec(),
+        )
+        .await;
+        assert_lookup_values_exist(
+            &pool,
+            "anime_image_type",
+            AnimeImageType::ALL.map(Into::into).to_vec(),
+        )
+        .await;
+    }
+
+    #[test]
+    fn build_relations_and_graph_unspecified_status_and_role_are_left_out() {
+        let related_sources = BTreeMap::from([(
+            "ADAPTATION".to_owned(),
+            RelatedSourceMaterialList {
+                items: vec![RelatedSourceMaterial {
+                    title: "Manga".to_owned(),
+                    r#type: SourceMaterialType::Manga as i32,
+                    sources: vec!["https://myanimelist.net/manga/13".to_owned()],
+                    status: Some(AnimeStatus::Unspecified as i32),
+                    ..RelatedSourceMaterial::default()
+                }],
+            },
+        )]);
+        let companies = vec![CompanyEntry {
+            name: "Studio".to_owned(),
+            description: None,
+            sources: vec!["https://myanimelist.net/anime/producer/1".to_owned()],
+            roles: vec![
+                CompanyRole::Unspecified as i32,
+                CompanyRole::Producer as i32,
+            ],
+        }];
+
+        let mapped = build_relations_and_graph(Vec::new(), related_sources, companies)
+            .expect("an unspecified status or role is not refused");
+
+        assert_eq!(mapped.source_materials[0].status, None);
+        assert_eq!(
+            mapped.companies[0].roles,
+            [echora_domain::CompanyRole::Producer]
+        );
+    }
+
+    #[test]
+    fn build_relations_and_graph_refused_value_names_field_and_choices() {
+        let build_status = |material: RelatedSourceMaterial, roles: Vec<i32>| {
+            build_relations_and_graph(
+                Vec::new(),
+                BTreeMap::from([(
+                    "ADAPTATION".to_owned(),
+                    RelatedSourceMaterialList {
+                        items: vec![material],
+                    },
+                )]),
+                vec![CompanyEntry {
+                    roles,
+                    ..CompanyEntry::default()
+                }],
+            )
+            .expect_err("a refused value")
+        };
+        let valid_material = RelatedSourceMaterial {
+            r#type: SourceMaterialType::Manga as i32,
+            ..RelatedSourceMaterial::default()
+        };
+        let refused_statuses = [
+            (
+                build_status(RelatedSourceMaterial::default(), Vec::new()),
+                "related_source_material.type: SourceMaterialType must be specified; \
+                 expected SOURCE_MATERIAL_TYPE_ORIGINAL (1), ",
+            ),
+            (
+                build_status(
+                    RelatedSourceMaterial {
+                        r#type: 99,
+                        ..RelatedSourceMaterial::default()
+                    },
+                    Vec::new(),
+                ),
+                "related_source_material.type: unknown SourceMaterialType number 99; expected ",
+            ),
+            (
+                build_status(
+                    RelatedSourceMaterial {
+                        status: Some(99),
+                        ..valid_material.clone()
+                    },
+                    Vec::new(),
+                ),
+                "related_source_material.status: unknown AnimeStatus number 99; expected ",
+            ),
+            (
+                build_status(valid_material, vec![99]),
+                "company.roles: unknown CompanyRole number 99; expected COMPANY_ROLE_STUDIO (1), ",
+            ),
+        ];
+        for (status, expected_start) in refused_statuses {
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+            assert!(status.message().starts_with(expected_start), "{status:?}");
+        }
     }
 
     #[test]
@@ -898,6 +990,7 @@ mod tests {
         let breaking_changes: Vec<fn(&mut RelationClaim)> = vec![
             |claim| claim.provider = "not_a_provider".to_owned(),
             |claim| claim.relation_type = 99,
+            |claim| claim.relation_type = AnimeRelationType::Unspecified as i32,
             |claim| claim.target_page = None,
             |claim| {
                 claim

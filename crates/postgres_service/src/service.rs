@@ -5,7 +5,9 @@ use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::Duration as ChronoDuration;
-use echora_domain::{EntityType, KeyError, PageKey, Provider, build_proto_entity_type_choices};
+use echora_domain::{
+    EntityType, KeyError, LookupValueError, PageKey, Provider, build_proto_entity_type_choices,
+};
 use opentelemetry::global;
 use opentelemetry::metrics::Gauge;
 use postgres_db::{
@@ -677,7 +679,7 @@ impl PostgresService for PostgresGrpcService {
             .await
             .map_err(|err| map_db_error(&err))?;
         Ok(Response::new(GetAnimeResponse {
-            visible_anime: Some(build_visible_anime(record).map_err(|err| map_db_error(&err))?),
+            visible_anime: Some(build_visible_anime(record)),
         }))
     }
 
@@ -696,7 +698,7 @@ impl PostgresService for PostgresGrpcService {
             .await
             .map_err(|err| map_db_error(&err))?;
         Ok(Response::new(GetEpisodeResponse {
-            visible_episode: Some(build_visible_episode(record).map_err(|err| map_db_error(&err))?),
+            visible_episode: Some(build_visible_episode(record)),
         }))
     }
 
@@ -714,11 +716,7 @@ impl PostgresService for PostgresGrpcService {
             .await
             .map_err(|err| map_db_error(&err))?;
         Ok(Response::new(ListEpisodesResponse {
-            episodes: records
-                .into_iter()
-                .map(build_visible_episode)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|err| map_db_error(&err))?,
+            episodes: records.into_iter().map(build_visible_episode).collect(),
         }))
     }
 
@@ -737,9 +735,7 @@ impl PostgresService for PostgresGrpcService {
             .await
             .map_err(|err| map_db_error(&err))?;
         Ok(Response::new(GetCharacterResponse {
-            visible_character: Some(
-                build_visible_character(record).map_err(|err| map_db_error(&err))?,
-            ),
+            visible_character: Some(build_visible_character(record)),
         }))
     }
 
@@ -1034,6 +1030,37 @@ pub(crate) fn map_entity_type(enum_number: i32, field_name: &str) -> Result<Enti
         .map_err(|err| map_entity_type_error(&err, format_args!("{field_name}")))
 }
 
+/// Converts the lookup enum number of the request field `field_name`.
+///
+/// # Errors
+///
+/// Returns `INVALID_ARGUMENT` for an unspecified or unknown value, naming the field and listing
+/// the values that are accepted.
+pub(crate) fn map_enum_number<E>(enum_number: i32, field_name: &str) -> Result<E, Status>
+where
+    E: TryFrom<i32, Error = LookupValueError>,
+{
+    E::try_from(enum_number).map_err(|err| Status::invalid_argument(format!("{field_name}: {err}")))
+}
+
+/// Converts the lookup enum number of a request field that may be left unspecified.
+///
+/// # Errors
+///
+/// Returns `INVALID_ARGUMENT` for an unknown value, as [`map_enum_number`] does.
+pub(crate) fn map_optional_enum_number<E>(
+    enum_number: i32,
+    field_name: &str,
+) -> Result<Option<E>, Status>
+where
+    E: TryFrom<i32, Error = LookupValueError>,
+{
+    match E::try_from(enum_number) {
+        Err(err) if err.is_unspecified() => Ok(None),
+        _ => map_enum_number(enum_number, field_name).map(Some),
+    }
+}
+
 /// Parses a provider name such as `mal`.
 ///
 /// # Errors
@@ -1237,14 +1264,12 @@ mod tests {
     use tonic::metadata::MetadataValue;
     use tracing_test::traced_test;
 
-    use echora_domain::EntityType;
+    use echora_domain::{AnimeRelationType, EntityType};
 
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
 
     use echora_protos::enrichment_service_proto::v1::MergeAnimeResponse;
-
-    use crate::anime_relations_mapping::map_anime_relation_type;
 
     use crate::service::shared_proto::v1::{
         Anime, AnimeHiatus, AnimeStatus, AnimeType, Character, CharacterRole, Episode,
@@ -1661,7 +1686,7 @@ mod tests {
                     }))
                     .await
                     .err(),
-                format!("status of anime {anime_id}"),
+                format!("anime {anime_id}: unknown anime_status \"AIRING\"; expected FINISHED, "),
             ),
             (
                 service
@@ -4217,9 +4242,9 @@ mod tests {
             .relation_claims
             .iter()
             .map(|claim| {
-                let relation_type =
-                    map_anime_relation_type(claim.relation_type).expect("a known relation type");
-                (relation_type.to_owned(), claim.source.clone())
+                let relation_type = AnimeRelationType::try_from(claim.relation_type)
+                    .expect("a known relation type");
+                (relation_type.to_string(), claim.source.clone())
             })
             .collect();
         let read_relations: BTreeSet<(String, String)> = visible_anime

@@ -6,9 +6,12 @@ use std::io::Read as _;
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
-use echora_domain::{EntityType, PageKey};
+use echora_domain::{
+    AnimeRating, AnimeSeason, AnimeStatus, AnimeType, EntityType, PageKey, Provider,
+    SourceMaterialType,
+};
 use echora_protos::events_proto::v1::AnimeStatusChangedNotification;
-use echora_protos::shared_proto::v1::AnimeStatus;
+use echora_protos::shared_proto::v1::AnimeStatus as ProtoAnimeStatus;
 use event_bus::{ANIME_STATUS_CHANGED_SUBJECT, CatalogueChange, catalogue_subject};
 use flate2::read::GzDecoder;
 use prost::Message as _;
@@ -17,7 +20,6 @@ use sqlx::{PgPool, Postgres, Transaction};
 use tracing::Level;
 use uuid::Uuid;
 
-use crate::LookupText as _;
 use crate::anime_details::{sync_anime_details, validate_anime_details};
 use crate::anime_relations::{sync_relations_and_graph, validate_relations_and_graph};
 use crate::anime_schedule_and_stats::{sync_schedule_and_stats, validate_schedule_and_stats};
@@ -25,7 +27,7 @@ use crate::episode_sync::{
     load_known_episodes, sync_anime_episodes, validate_anime_episode_references,
 };
 use crate::outbox::{OutboxRow, insert_catalogue_outbox_events, insert_outbox_rows};
-use crate::provider_page::{parse_page_key, record_page_sources, record_referenced_page_sources};
+use crate::provider_page::{record_page_sources, record_referenced_page_sources};
 use crate::{
     AnimeDetailsInput, AnimeRelationsAndGraphInput, AnimeScheduleAndStatsInput, EpisodeReference,
     Error, PageResponse, PageSource,
@@ -106,16 +108,16 @@ pub struct SaveAnimeInput {
     pub title_english: Option<String>,
     /// Japanese title, if known.
     pub title_japanese: Option<String>,
-    /// Canonical `anime_type` lookup value (for example `"TV"`).
-    pub anime_type: String,
-    /// Canonical `anime_status` lookup value (for example `"ONGOING"`).
-    pub status: String,
-    /// Canonical `anime_rating` lookup value (for example `"PG-13 - Teens 13 or older"`).
-    pub rating: String,
-    /// Canonical `anime_season` lookup value, if known.
-    pub season: Option<String>,
-    /// Canonical `source_material_type` lookup value, if known.
-    pub source_material: Option<String>,
+    /// Format of the work.
+    pub anime_type: AnimeType,
+    /// Airing status.
+    pub status: AnimeStatus,
+    /// Age rating.
+    pub rating: AnimeRating,
+    /// Premiere season, if known.
+    pub season: Option<AnimeSeason>,
+    /// Format of the material the work is based on, if known.
+    pub source_material: Option<SourceMaterialType>,
     /// Release year (`>= 1900`), if known.
     pub year: Option<i16>,
     /// Premiere month (`1..=12`), if known.
@@ -249,8 +251,8 @@ async fn load_linked_pages(
     let source_rows = sqlx::query!(
         r#"
         SELECT
-            source.provider,
-            source.entity_type,
+            source.provider AS "provider!: Provider",
+            source.entity_type AS "entity_type!: EntityType",
             source.address,
             pp.fetched_at,
             pp.is_dead,
@@ -266,7 +268,8 @@ async fn load_linked_pages(
         anime_id
     )
     .fetch_all(&mut **tx)
-    .await?;
+    .await
+    .map_err(|err| Error::from_typed_query(err, format_args!("source page of anime {anime_id}")))?;
 
     let mut responses_by_page = load_source_responses_by_page(tx, anime_id).await?;
     let mut source_pages = Vec::new();
@@ -275,7 +278,7 @@ async fn load_linked_pages(
             continue;
         };
         let page_key =
-            parse_page_key(&row.provider, &row.entity_type, &row.address).map_err(|err| {
+            PageKey::new(row.provider, row.entity_type, row.address.as_str()).map_err(|err| {
                 Error::corrupt_data_with_source(format!("source page of anime {anime_id}"), err)
             })?;
         let responses = responses_by_page
@@ -292,7 +295,10 @@ async fn load_linked_pages(
 
     let partial_source_rows = sqlx::query!(
         r#"
-        SELECT provider, entity_type, address
+        SELECT
+            provider AS "provider!: Provider",
+            entity_type AS "entity_type!: EntityType",
+            address
         FROM anime_partial_source
         WHERE anime_id = $1
         ORDER BY provider, address
@@ -300,17 +306,16 @@ async fn load_linked_pages(
         anime_id
     )
     .fetch_all(&mut **tx)
-    .await?;
+    .await
+    .map_err(|err| {
+        Error::from_typed_query(err, format_args!("partial-source page of anime {anime_id}"))
+    })?;
 
     let mut partial_source_pages = Vec::with_capacity(partial_source_rows.len());
     for row in partial_source_rows {
-        let page_key =
-            parse_page_key(&row.provider, &row.entity_type, &row.address).map_err(|err| {
-                Error::corrupt_data_with_source(
-                    format!("partial-source page of anime {anime_id}"),
-                    err,
-                )
-            })?;
+        let page_key = PageKey::new(row.provider, row.entity_type, row.address).map_err(|err| {
+            Error::corrupt_data_with_source(format!("partial-source page of anime {anime_id}"), err)
+        })?;
         partial_source_pages.push(page_key);
     }
 
@@ -326,12 +331,12 @@ async fn load_linked_pages(
 async fn load_source_responses_by_page(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-) -> Result<HashMap<(String, String, String), Vec<PageResponse>>, Error> {
+) -> Result<HashMap<(Provider, EntityType, String), Vec<PageResponse>>, Error> {
     let response_rows = sqlx::query!(
         r#"
         SELECT
-            ppr.provider,
-            ppr.entity_type,
+            ppr.provider AS "provider!: Provider",
+            ppr.entity_type AS "entity_type!: EntityType",
             ppr.address,
             ppr.request_name,
             ppr.content_type,
@@ -349,7 +354,7 @@ async fn load_source_responses_by_page(
     .fetch_all(&mut **tx)
     .await?;
 
-    let mut responses_by_page: HashMap<(String, String, String), Vec<PageResponse>> =
+    let mut responses_by_page: HashMap<(Provider, EntityType, String), Vec<PageResponse>> =
         HashMap::new();
     for row in response_rows {
         let body = decompress_body(
@@ -660,11 +665,11 @@ async fn update_anime_row(
         input.title,
         input.title_english,
         input.title_japanese,
-        input.anime_type,
-        input.status,
-        input.rating,
-        input.season,
-        input.source_material,
+        input.anime_type.as_str(),
+        input.status.as_str(),
+        input.rating.as_str(),
+        input.season.map(AnimeSeason::as_str),
+        input.source_material.map(SourceMaterialType::as_str),
         input.year,
         input.month,
         input.episode_count,
@@ -692,8 +697,8 @@ async fn update_anime_row(
 ///
 /// # Errors
 ///
-/// Returns an invalid-argument error for an unknown new status, a corrupt-data error for an
-/// unknown stored previous status, or a database error when an insert fails.
+/// Returns a corrupt-data error for an unknown stored previous status, or a database error when
+/// an insert fails.
 async fn emit_anime_outbox_events(
     tx: &mut Transaction<'_, Postgres>,
     input: &SaveAnimeInput,
@@ -718,20 +723,14 @@ async fn emit_anime_outbox_events(
     .await?;
 
     if !is_first_merge
-        && let Some(prev_status_str) = previous_status
-        && prev_status_str != input.status
+        && let Some(stored_status) = previous_status
+        && stored_status != input.status.as_str()
     {
-        let prev_status = AnimeStatus::find_by_lookup_text(prev_status_str).ok_or_else(|| {
-            Error::corrupt_data(format!(
-                "status {prev_status_str:?} of anime {} names no AnimeStatus value",
-                input.anime_id
-            ))
-        })?;
-        let curr_status = AnimeStatus::find_by_lookup_text(&input.status).ok_or_else(|| {
-            Error::invalid_argument(format!(
-                "status {:?} names no AnimeStatus value",
-                input.status
-            ))
+        let previous_status: AnimeStatus = stored_status.parse().map_err(|err| {
+            Error::corrupt_data_with_source(
+                format!("status {stored_status:?} of anime {}", input.anime_id),
+                err,
+            )
         })?;
         let notif_event_id = Uuid::now_v7();
         let notification = AnimeStatusChangedNotification {
@@ -739,8 +738,8 @@ async fn emit_anime_outbox_events(
             saved_at: Some(to_proto_timestamp(now)),
             anime_id: input.anime_id.to_string(),
             anime_title: input.title.clone(),
-            previous_status: prev_status.into(),
-            current_status: curr_status.into(),
+            previous_status: ProtoAnimeStatus::from(previous_status).into(),
+            current_status: ProtoAnimeStatus::from(input.status).into(),
         };
         let outbox_row = OutboxRow {
             event_id: notif_event_id,
@@ -875,7 +874,7 @@ mod tests {
         FetchOutcome, PageObservation, PageResponse, record_page_observation,
     };
     use crate::{AnimeImageInput, AnimeThemeInput, AnimeTitleInput};
-    use echora_domain::{PageKey, Provider};
+    use echora_domain::AnimeImageType;
     use echora_protos::events_proto::v1::CatalogueEvent;
     use flate2::Compression;
     use flate2::write::GzEncoder;
@@ -887,11 +886,11 @@ mod tests {
             title: "Monster".to_owned(),
             title_english: Some("Monster".to_owned()),
             title_japanese: Some("モンスター".to_owned()),
-            anime_type: "TV".to_owned(),
-            status: "FINISHED".to_owned(),
-            rating: "R - 17+ (violence & profanity)".to_owned(),
-            season: Some("SPRING".to_owned()),
-            source_material: Some("MANGA".to_owned()),
+            anime_type: AnimeType::Tv,
+            status: AnimeStatus::Finished,
+            rating: AnimeRating::R,
+            season: Some(AnimeSeason::Spring),
+            source_material: Some(SourceMaterialType::Manga),
             year: Some(2004),
             month: Some(4),
             episode_count: 74,
@@ -939,7 +938,7 @@ mod tests {
                     description: None,
                 }],
                 images: vec![AnimeImageInput {
-                    image_type: "cover".to_owned(),
+                    image_type: AnimeImageType::Cover,
                     url: "https://example.com/monster.jpg".to_owned(),
                 }],
             },
@@ -1021,21 +1020,22 @@ mod tests {
         assert!("unknown".parse::<EntityType>().is_err());
 
         for (stored_status, proto_status) in [
-            ("FINISHED", AnimeStatus::Finished),
-            ("UPCOMING", AnimeStatus::Upcoming),
-            ("ONGOING", AnimeStatus::Ongoing),
-            ("UNKNOWN", AnimeStatus::Unknown),
-            ("CANCELLED", AnimeStatus::Cancelled),
+            ("FINISHED", ProtoAnimeStatus::Finished),
+            ("UPCOMING", ProtoAnimeStatus::Upcoming),
+            ("ONGOING", ProtoAnimeStatus::Ongoing),
+            ("UNKNOWN", ProtoAnimeStatus::Unknown),
+            ("CANCELLED", ProtoAnimeStatus::Cancelled),
         ] {
             assert_eq!(
-                AnimeStatus::find_by_lookup_text(stored_status),
-                Some(proto_status)
+                stored_status
+                    .parse::<AnimeStatus>()
+                    .map(ProtoAnimeStatus::from),
+                Ok(proto_status)
             );
         }
         for unknown_status in ["UNSPECIFIED", "finished", "BOGUS", ""] {
-            assert_eq!(
-                AnimeStatus::find_by_lookup_text(unknown_status),
-                None,
+            assert!(
+                unknown_status.parse::<AnimeStatus>().is_err(),
                 "{unknown_status:?}"
             );
         }
@@ -1114,8 +1114,8 @@ mod tests {
             saved_at: Some(to_proto_timestamp(saved_at)),
             anime_id: "a".to_owned(),
             anime_title: "Monster".to_owned(),
-            previous_status: AnimeStatus::Ongoing.into(),
-            current_status: AnimeStatus::Finished.into(),
+            previous_status: ProtoAnimeStatus::Ongoing.into(),
+            current_status: ProtoAnimeStatus::Finished.into(),
         };
         assert_eq!(
             expected_notification.encode_to_vec(),
@@ -1129,8 +1129,14 @@ mod tests {
             Some(to_proto_timestamp(saved_at))
         );
         assert_eq!(stored_notification.anime_title, "Monster");
-        assert_eq!(stored_notification.previous_status(), AnimeStatus::Ongoing);
-        assert_eq!(stored_notification.current_status(), AnimeStatus::Finished);
+        assert_eq!(
+            stored_notification.previous_status(),
+            ProtoAnimeStatus::Ongoing
+        );
+        assert_eq!(
+            stored_notification.current_status(),
+            ProtoAnimeStatus::Finished
+        );
     }
 
     #[test]
@@ -1337,7 +1343,7 @@ mod tests {
 
         let mut second_input = sample_save_input(anime_id, 2);
         second_input.merged_record_hash = "hash_v2".to_owned();
-        second_input.status = "CANCELLED".to_owned();
+        second_input.status = AnimeStatus::Cancelled;
         let second_save = save_anime(&pool, &second_input).await.unwrap();
         assert!(second_save.has_changed);
         assert_eq!(second_save.version, 3);
@@ -1381,7 +1387,13 @@ mod tests {
         );
         assert_eq!(status_notification.anime_id, anime_id.to_string());
         assert_eq!(status_notification.anime_title, "Monster");
-        assert_eq!(status_notification.previous_status(), AnimeStatus::Finished);
-        assert_eq!(status_notification.current_status(), AnimeStatus::Cancelled);
+        assert_eq!(
+            status_notification.previous_status(),
+            ProtoAnimeStatus::Finished
+        );
+        assert_eq!(
+            status_notification.current_status(),
+            ProtoAnimeStatus::Cancelled
+        );
     }
 }

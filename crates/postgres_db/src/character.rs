@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
-use echora_domain::{EntityType, Provider};
+use echora_domain::{CharacterRole, EntityType, PageKey, Provider};
 use event_bus::{CatalogueChange, catalogue_subject};
 use sqlx::{PgPool, Postgres, Transaction};
 use tracing::Level;
@@ -32,7 +32,7 @@ use crate::defined_term::{
 };
 use crate::outbox::insert_catalogue_outbox_events;
 use crate::provider_page::{
-    NamedPageDetails, collect_named_page_details, parse_page_key, record_page_sources,
+    NamedPageDetails, collect_named_page_details, record_page_sources,
     record_referenced_page_sources,
 };
 use crate::{Error, PageResponse, PageSource};
@@ -44,8 +44,8 @@ pub struct CharacterAppearanceInput {
     ///
     /// The page keeps that URL until a work holds the page.
     pub anime_page_source: PageSource,
-    /// Canonical `character_role` lookup value (for example `"MAIN"`).
-    pub role: String,
+    /// The character's role there.
+    pub role: CharacterRole,
 }
 
 /// A manga or novel a character's pages name, with the character's role there.
@@ -54,8 +54,8 @@ pub struct CharacterAppearanceInput {
 /// recorded with its URL and no source material, so a read shows its URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CharacterMangaographyInput {
-    /// Canonical `character_role` lookup value (for example `"MAIN"`).
-    pub role: String,
+    /// The character's role there.
+    pub role: CharacterRole,
     /// The manga's or novel's provider pages, with their URLs.
     pub xrefs: Vec<SourceMaterialXrefInput>,
 }
@@ -65,8 +65,8 @@ pub struct CharacterMangaographyInput {
 pub struct CharacterAnime {
     /// The work's ID.
     pub anime_id: Uuid,
-    /// Canonical `character_role` lookup value (for example `"MAIN"`).
-    pub role: String,
+    /// The character's role there.
+    pub role: CharacterRole,
 }
 
 /// Merge inputs returned by [`load_character`].
@@ -191,8 +191,8 @@ async fn load_character_pages(
     let linked_rows = sqlx::query!(
         r#"
         SELECT
-            source.provider,
-            source.entity_type,
+            source.provider AS "provider!: Provider",
+            source.entity_type AS "entity_type!: EntityType",
             source.address,
             pp.fetched_at,
             pp.is_dead,
@@ -208,7 +208,10 @@ async fn load_character_pages(
         character_id
     )
     .fetch_all(&mut **tx)
-    .await?;
+    .await
+    .map_err(|err| {
+        Error::from_typed_query(err, format_args!("source page of character {character_id}"))
+    })?;
 
     let mut responses_by_page = load_character_responses_by_page(tx, character_id).await?;
     let mut pages = Vec::with_capacity(linked_rows.len());
@@ -217,7 +220,7 @@ async fn load_character_pages(
             continue;
         };
         let page_key =
-            parse_page_key(&row.provider, &row.entity_type, &row.address).map_err(|err| {
+            PageKey::new(row.provider, row.entity_type, row.address.as_str()).map_err(|err| {
                 Error::corrupt_data_with_source(
                     format!("source page of character {character_id}"),
                     err,
@@ -246,11 +249,11 @@ async fn load_character_pages(
 async fn load_character_responses_by_page(
     tx: &mut Transaction<'_, Postgres>,
     character_id: Uuid,
-) -> Result<HashMap<(String, String), Vec<PageResponse>>, Error> {
+) -> Result<HashMap<(Provider, String), Vec<PageResponse>>, Error> {
     let response_rows = sqlx::query!(
         r#"
         SELECT
-            ppr.provider,
+            ppr.provider AS "provider!: Provider",
             ppr.address,
             ppr.request_name,
             ppr.content_type,
@@ -268,7 +271,7 @@ async fn load_character_responses_by_page(
     .fetch_all(&mut **tx)
     .await?;
 
-    let mut responses_by_page: HashMap<(String, String), Vec<PageResponse>> = HashMap::new();
+    let mut responses_by_page: HashMap<(Provider, String), Vec<PageResponse>> = HashMap::new();
     for row in response_rows {
         let body = decompress_body(
             &row.body,
@@ -382,7 +385,7 @@ async fn record_character_save_pages(
 /// # use sqlx::PgPool;
 /// # use url::Url;
 /// # use uuid::Uuid;
-/// # use echora_domain::{EntityType, PageKey, Provider};
+/// # use echora_domain::{CharacterRole, EntityType, PageKey, Provider};
 /// # use postgres_db::{
 /// #     CharacterAppearanceInput, PageSource, SaveCharacterInput,
 /// #     SaveCharacterOutcome, DefinedTermInput, save_character,
@@ -410,7 +413,7 @@ async fn record_character_save_pages(
 ///             source: Some(Url::parse("https://myanimelist.net/anime/21/One_Piece")?),
 ///             title: Some("One Piece".to_owned()),
 ///         },
-///         role: "MAIN".to_owned(),
+///         role: CharacterRole::Main,
 ///     }],
 ///     mangaography: Vec::new(),
 ///     merged_record_hash: "1:hash-value".to_owned(),
@@ -434,7 +437,7 @@ async fn record_character_save_pages(
 /// Returns [`Error::is_invalid_argument`] for an empty or out-of-range field,
 /// [`Error::is_not_found`] when `character_id` does not exist or is deleted,
 /// [`Error::is_version_conflict`] when `expected_version` does not match, or a database
-/// error when persistence fails, such as a foreign-key error for an unknown role.
+/// error when persistence fails.
 pub async fn save_character(
     pool: &PgPool,
     input: &SaveCharacterInput,
@@ -578,25 +581,22 @@ fn validate_save_character_input(input: &SaveCharacterInput) -> Result<(), Error
             )));
         }
     }
-    if input.animeography.iter().any(|appearance| {
-        appearance.anime_page_source.page_key.entity_type() != EntityType::Anime
-            || appearance.role.trim().is_empty()
-    }) {
-        return Err(Error::invalid_argument(
-            "character_animeography must name an anime page with a role",
-        ));
+    for appearance in &input.animeography {
+        let anime_page_key = &appearance.anime_page_source.page_key;
+        if anime_page_key.entity_type() != EntityType::Anime {
+            return Err(Error::invalid_argument(format!(
+                "character_animeography must name an anime page, not {anime_page_key}"
+            )));
+        }
     }
-    if input.mangaography.iter().any(|entry| {
-        entry.role.trim().is_empty()
-            || entry.xrefs.iter().any(|xref| {
-                xref.provider.trim().is_empty()
-                    || xref.external_id.trim().is_empty()
-                    || xref.url.trim().is_empty()
-            })
-    }) {
-        return Err(Error::invalid_argument(
-            "character_mangaography provider, external ID, URL and role must not be empty",
-        ));
+    for xref in input.mangaography.iter().flat_map(|entry| &entry.xrefs) {
+        if xref.external_id.trim().is_empty() || xref.url.trim().is_empty() {
+            return Err(Error::invalid_argument(format!(
+                "character_mangaography page of {} needs an external ID and a URL, \
+                 but has {:?} and {:?}",
+                xref.provider, xref.external_id, xref.url
+            )));
+        }
     }
     Ok(())
 }
@@ -893,8 +893,7 @@ async fn sync_character_attribute_maps(
 ///
 /// # Errors
 ///
-/// Returns a database error when the statement fails, such as a foreign-key error for an
-/// unknown role.
+/// Returns a database error when the statement fails.
 async fn sync_character_animeography(
     tx: &mut Transaction<'_, Postgres>,
     character_id: Uuid,
@@ -955,8 +954,7 @@ async fn sync_character_animeography(
 ///
 /// # Errors
 ///
-/// Returns a database error when the statement fails, such as a foreign-key error for an
-/// unknown role.
+/// Returns a database error when the statement fails.
 async fn sync_character_mangaography(
     tx: &mut Transaction<'_, Postgres>,
     character_id: Uuid,
@@ -968,9 +966,9 @@ async fn sync_character_mangaography(
     let mut roles: Vec<&str> = Vec::with_capacity(page_count);
     for entry in mangaography {
         for xref in &entry.xrefs {
-            providers.push(&xref.provider);
+            providers.push(xref.provider.as_str());
             external_ids.push(&xref.external_id);
-            roles.push(&entry.role);
+            roles.push(entry.role.as_str());
         }
     }
     sqlx::query!(
@@ -1168,6 +1166,7 @@ pub(crate) async fn notify_characters_naming_anime_pages(
 /// ```no_run
 /// # use sqlx::PgPool;
 /// # use uuid::Uuid;
+/// # use echora_domain::CharacterRole;
 /// # use postgres_db::{CharacterAnime, list_character_anime};
 /// # async fn example(
 /// #     pool: &PgPool,
@@ -1176,23 +1175,25 @@ pub(crate) async fn notify_characters_naming_anime_pages(
 /// # ) -> Result<(), postgres_db::Error> {
 /// // The character's MAL and AniList pages both name the stored work, as MAIN and SUPPORTING.
 /// let works = list_character_anime(pool, character_id).await?;
-/// assert_eq!(works, vec![CharacterAnime { anime_id, role: "MAIN".to_owned() }]);
+/// assert_eq!(works, vec![CharacterAnime { anime_id, role: CharacterRole::Main }]);
 /// # Ok(())
 /// # }
 /// ```
 ///
 /// # Errors
 ///
-/// Returns a database error when the query fails.
+/// Returns a corrupt-data error when a stored role is unknown, or a database error when the
+/// query fails.
 pub async fn list_character_anime(
     pool: &PgPool,
     character_id: Uuid,
 ) -> Result<Vec<CharacterAnime>, Error> {
-    let rows = sqlx::query!(
+    sqlx::query_as!(
+        CharacterAnime,
         r#"
         SELECT
             anime_page.anime_id AS "anime_id!",
-            (array_agg(appearance.role ORDER BY role_order.rank))[1] AS "role!"
+            (array_agg(appearance.role ORDER BY role_order.rank))[1] AS "role!: CharacterRole"
         FROM character_animeography appearance
         JOIN character_role role_order ON role_order.value = appearance.role
         JOIN anime_source anime_page
@@ -1206,12 +1207,11 @@ pub async fn list_character_anime(
         character_id
     )
     .fetch_all(pool)
-    .await?;
-    Ok(rows
-        .into_iter()
-        .map(|row| CharacterAnime {
-            anime_id: row.anime_id,
-            role: row.role,
-        })
-        .collect())
+    .await
+    .map_err(|err| {
+        Error::from_typed_query(
+            err,
+            format_args!("character role of character {character_id}"),
+        )
+    })
 }

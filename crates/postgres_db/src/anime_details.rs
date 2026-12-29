@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use echora_domain::AnimeImageType;
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
@@ -32,8 +33,8 @@ pub struct AnimeThemeInput {
 /// Image URL entry stored in `anime_image`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnimeImageInput {
-    /// Canonical `anime_image_type` lookup value (`"cover"`, `"poster"`, or `"banner"`).
-    pub image_type: String,
+    /// The image list the image belongs to.
+    pub image_type: AnimeImageType,
     /// Image URL.
     pub url: String,
 }
@@ -63,8 +64,8 @@ pub struct AnimeDetailsInput {
 ///
 /// # Errors
 ///
-/// Returns an invalid-argument error when any required string is blank,
-/// duplicate title languages exist, or an image type is unrecognized.
+/// Returns an invalid-argument error when any required string is blank or duplicate title
+/// languages exist.
 pub(crate) fn validate_anime_details(details: &AnimeDetailsInput) -> Result<(), Error> {
     for title_entry in &details.titles {
         if title_entry.language.trim().is_empty() || title_entry.title.trim().is_empty() {
@@ -86,15 +87,6 @@ pub(crate) fn validate_anime_details(details: &AnimeDetailsInput) -> Result<(), 
     )?;
 
     for image_entry in &details.images {
-        if !matches!(
-            image_entry.image_type.as_str(),
-            "cover" | "poster" | "banner"
-        ) {
-            return Err(Error::invalid_argument(format!(
-                "unknown anime_image_type {:?}",
-                image_entry.image_type
-            )));
-        }
         if image_entry.url.trim().is_empty() {
             return Err(Error::invalid_argument(
                 "anime_image entries require a non-empty url",
@@ -558,15 +550,15 @@ mod tests {
             }],
             images: vec![
                 AnimeImageInput {
-                    image_type: "cover".to_owned(),
+                    image_type: AnimeImageType::Cover,
                     url: "https://example.com/cover.jpg".to_owned(),
                 },
                 AnimeImageInput {
-                    image_type: "poster".to_owned(),
+                    image_type: AnimeImageType::Poster,
                     url: "https://example.com/poster.jpg".to_owned(),
                 },
                 AnimeImageInput {
-                    image_type: "banner".to_owned(),
+                    image_type: AnimeImageType::Banner,
                     url: "https://example.com/banner.jpg".to_owned(),
                 },
             ],
@@ -610,13 +602,6 @@ mod tests {
         assert!(
             matches!(validate_anime_details(&keyless_theme), Err(e) if e.is_invalid_argument())
         );
-
-        let mut bad_image_type = valid.clone();
-        bad_image_type.images[0].image_type = "thumbnail".to_owned();
-        assert!(matches!(
-            validate_anime_details(&bad_image_type),
-            Err(e) if e.is_invalid_argument()
-        ));
 
         let mut blank_image_url = valid;
         blank_image_url.images[0].url = "   ".to_owned();
@@ -675,11 +660,11 @@ mod tests {
             }],
             images: vec![
                 AnimeImageInput {
-                    image_type: "cover".to_owned(),
+                    image_type: AnimeImageType::Cover,
                     url: "https://example.com/cover.jpg".to_owned(),
                 },
                 AnimeImageInput {
-                    image_type: "cover".to_owned(),
+                    image_type: AnimeImageType::Cover,
                     url: "https://example.com/cover.jpg".to_owned(),
                 },
             ],

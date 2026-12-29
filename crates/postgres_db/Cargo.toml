@@ -15,7 +15,8 @@ test-util = []
 
 [dependencies]
 chrono = { workspace = true, features = ["clock", "std"] }
-echora_domain = { workspace = true, features = ["sqlx"] }
+# `proto` converts the statuses written into the outbox's status notification.
+echora_domain = { workspace = true, features = ["proto", "sqlx"] }
 echora_protos.workspace = true
 event_bus.workspace = true
 flate2 = { workspace = true, features = ["rust_backend"] }

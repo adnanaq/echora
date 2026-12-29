@@ -4,7 +4,9 @@ mod support;
 
 use std::collections::BTreeMap;
 
-use echora_domain::{EntityType, PageKey, Provider};
+use echora_domain::{
+    CharacterRole, EntityType, PageKey, Provider, SourceMaterialRelationType, SourceMaterialType,
+};
 use postgres_db::{
     AnimeSourceMaterialInput, CharacterAnime, CharacterAppearanceInput, CharacterMangaographyInput,
     PageSource, SourceMaterialXrefInput, VisibleOgraphyEntry, read_visible_character, save_anime,
@@ -52,8 +54,8 @@ async fn read_visible_character_lists_only_visible_works_with_titles(pool: PgPoo
         },
     ];
     work_save.relations_and_graph.source_materials = vec![AnimeSourceMaterialInput {
-        relation_type: "ADAPTATION".to_owned(),
-        source_material_type: "MANGA".to_owned(),
+        relation_type: SourceMaterialRelationType::Adaptation,
+        source_material_type: SourceMaterialType::Manga,
         title: "Cowboy Bebop Manga".to_owned(),
         title_english: None,
         title_japanese: None,
@@ -64,13 +66,13 @@ async fn read_visible_character_lists_only_visible_works_with_titles(pool: PgPoo
         images: Vec::new(),
         xrefs: vec![
             SourceMaterialXrefInput {
-                provider: "anilist".to_owned(),
+                provider: Provider::AniList,
                 external_id: "30100".to_owned(),
                 url: "https://anilist.co/manga/30100".to_owned(),
                 title: None,
             },
             SourceMaterialXrefInput {
-                provider: "mal".to_owned(),
+                provider: Provider::Mal,
                 external_id: "100".to_owned(),
                 url: "https://myanimelist.net/manga/100".to_owned(),
                 title: None,
@@ -87,7 +89,7 @@ async fn read_visible_character_lists_only_visible_works_with_titles(pool: PgPoo
             .expect_err("unmerged character")
             .is_not_found()
     );
-    let appearance = |address: &str, role: &str| CharacterAppearanceInput {
+    let appearance = |address: &str, role: CharacterRole| CharacterAppearanceInput {
         anime_page_source: PageSource {
             page_key: PageKey::new(Provider::Mal, EntityType::Anime, address)
                 .expect("valid page key"),
@@ -96,7 +98,7 @@ async fn read_visible_character_lists_only_visible_works_with_titles(pool: PgPoo
             ),
             title: Some(format!("Anime {address}")),
         },
-        role: role.to_owned(),
+        role,
     };
     let mut character_save = build_character_save(character_id, "Spike Spiegel");
     character_save.name_native = Some("スパイク・スピーゲル".to_owned());
@@ -117,8 +119,8 @@ async fn read_visible_character_lists_only_visible_works_with_titles(pool: PgPoo
         "https://myanimelist.net/character/1/Spike_Spiegel",
     )];
     character_save.animeography = vec![
-        appearance("1", "MAIN"),
-        appearance("2", "SUPPORTING"),
+        appearance("1", CharacterRole::Main),
+        appearance("2", CharacterRole::Supporting),
         CharacterAppearanceInput {
             anime_page_source: PageSource {
                 page_key: PageKey::new(Provider::AniList, EntityType::Anime, "1")
@@ -126,32 +128,32 @@ async fn read_visible_character_lists_only_visible_works_with_titles(pool: PgPoo
                 source: Some(Url::parse("https://anilist.co/anime/1").expect("valid URL")),
                 title: None,
             },
-            role: "SUPPORTING".to_owned(),
+            role: CharacterRole::Supporting,
         },
     ];
     character_save.mangaography = vec![
         CharacterMangaographyInput {
-            role: "MAIN".to_owned(),
+            role: CharacterRole::Main,
             xrefs: vec![SourceMaterialXrefInput {
-                provider: "mal".to_owned(),
+                provider: Provider::Mal,
                 external_id: "100".to_owned(),
                 url: "https://myanimelist.net/manga/100".to_owned(),
                 title: Some("Manga 100".to_owned()),
             }],
         },
         CharacterMangaographyInput {
-            role: "BACKGROUND".to_owned(),
+            role: CharacterRole::Background,
             xrefs: vec![SourceMaterialXrefInput {
-                provider: "mal".to_owned(),
+                provider: Provider::Mal,
                 external_id: "999".to_owned(),
                 url: "https://myanimelist.net/manga/999/Shooting_Star_Bebop".to_owned(),
                 title: Some("Shooting Star Bebop".to_owned()),
             }],
         },
         CharacterMangaographyInput {
-            role: "SUPPORTING".to_owned(),
+            role: CharacterRole::Supporting,
             xrefs: vec![SourceMaterialXrefInput {
-                provider: "anilist".to_owned(),
+                provider: Provider::AniList,
                 external_id: "30100".to_owned(),
                 url: "https://anilist.co/manga/30100".to_owned(),
                 title: None,
@@ -202,7 +204,7 @@ async fn read_visible_character_lists_only_visible_works_with_titles(pool: PgPoo
         visible_character.anime,
         vec![CharacterAnime {
             anime_id: visible_anime_id,
-            role: "MAIN".to_owned(),
+            role: CharacterRole::Main,
         }]
     );
     assert_eq!(
@@ -210,7 +212,7 @@ async fn read_visible_character_lists_only_visible_works_with_titles(pool: PgPoo
         vec![
             VisibleOgraphyEntry {
                 title: Some("Cowboy Bebop".to_owned()),
-                role: "MAIN".to_owned(),
+                role: CharacterRole::Main,
                 sources: vec![
                     "https://anilist.co/anime/1".to_owned(),
                     "https://myanimelist.net/anime/1/Cowboy_Bebop".to_owned(),
@@ -218,7 +220,7 @@ async fn read_visible_character_lists_only_visible_works_with_titles(pool: PgPoo
             },
             VisibleOgraphyEntry {
                 title: Some("Anime 2".to_owned()),
-                role: "SUPPORTING".to_owned(),
+                role: CharacterRole::Supporting,
                 sources: vec!["https://myanimelist.net/anime/2".to_owned()],
             },
         ]
@@ -228,7 +230,7 @@ async fn read_visible_character_lists_only_visible_works_with_titles(pool: PgPoo
         vec![
             VisibleOgraphyEntry {
                 title: Some("Cowboy Bebop Manga".to_owned()),
-                role: "MAIN".to_owned(),
+                role: CharacterRole::Main,
                 sources: vec![
                     "https://anilist.co/manga/30100".to_owned(),
                     "https://myanimelist.net/manga/100".to_owned(),
@@ -236,7 +238,7 @@ async fn read_visible_character_lists_only_visible_works_with_titles(pool: PgPoo
             },
             VisibleOgraphyEntry {
                 title: Some("Shooting Star Bebop".to_owned()),
-                role: "BACKGROUND".to_owned(),
+                role: CharacterRole::Background,
                 sources: vec!["https://myanimelist.net/manga/999/Shooting_Star_Bebop".to_owned()],
             },
         ]

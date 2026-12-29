@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound;
 
 use chrono::{DateTime, NaiveDate, NaiveTime, Utc};
+use echora_domain::{AnimeSeason, Provider};
 use sqlx::postgres::types::PgRange;
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
@@ -88,8 +89,8 @@ pub struct AnimeContextualRankInput {
     pub is_all_time: Option<bool>,
     /// Optional format scope.
     pub format: Option<String>,
-    /// Optional `anime_season` lookup value.
-    pub season: Option<String>,
+    /// Season the ranking covers, if it is seasonal.
+    pub season: Option<AnimeSeason>,
     /// Optional year (`>= 1900`).
     pub year: Option<i16>,
 }
@@ -97,8 +98,8 @@ pub struct AnimeContextualRankInput {
 /// Per-provider statistics stored in `anime_statistics`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AnimeStatisticsInput {
-    /// Canonical `provider` lookup value.
-    pub provider: String,
+    /// The provider that reports the statistics.
+    pub provider: Provider,
     /// Provider score (`0.0..=10.0`).
     pub score: Option<f64>,
     /// Number of users who scored.
@@ -424,7 +425,7 @@ fn validate_contextual_ranks(stats: &AnimeStatisticsInput) -> Result<(), Error> 
             contextual.context.as_str(),
             contextual.format.as_deref(),
             contextual.year,
-            contextual.season.as_deref(),
+            contextual.season,
         );
         if !seen_rankings.insert(ranking_key) {
             return Err(Error::invalid_argument(format!(
@@ -437,7 +438,7 @@ fn validate_contextual_ranks(stats: &AnimeStatisticsInput) -> Result<(), Error> 
                 year = contextual
                     .year
                     .map_or_else(|| "none".to_owned(), |year| year.to_string()),
-                season = contextual.season.as_deref().unwrap_or("none"),
+                season = contextual.season.map_or("none", AnimeSeason::as_str),
             )));
         }
     }
@@ -953,7 +954,7 @@ struct StatisticsColumns<'input> {
 
 impl<'input> StatisticsColumns<'input> {
     fn push_statistics(&mut self, stats: &'input AnimeStatisticsInput) {
-        self.providers.push(&stats.provider);
+        self.providers.push(stats.provider.as_str());
         self.scores.push(stats.score);
         self.scored_by_counts.push(stats.scored_by);
         self.member_counts.push(stats.members);
@@ -976,17 +977,13 @@ struct ContextualRankColumns<'input> {
 }
 
 impl<'input> ContextualRankColumns<'input> {
-    fn push_contextual_rank(
-        &mut self,
-        provider: &'input str,
-        rank: &'input AnimeContextualRankInput,
-    ) {
-        self.providers.push(provider);
+    fn push_contextual_rank(&mut self, provider: Provider, rank: &'input AnimeContextualRankInput) {
+        self.providers.push(provider.as_str());
         self.contexts.push(&rank.context);
         self.ranks.push(rank.rank);
         self.all_time_flags.push(rank.is_all_time);
         self.formats.push(rank.format.as_deref());
-        self.seasons.push(rank.season.as_deref());
+        self.seasons.push(rank.season.map(AnimeSeason::as_str));
         self.years.push(rank.year);
     }
 }
@@ -1069,7 +1066,7 @@ async fn sync_contextual_ranks<'input>(
     let mut columns = ContextualRankColumns::default();
     for stats in statistics {
         for rank in &stats.contextual_ranks {
-            columns.push_contextual_rank(&stats.provider, rank);
+            columns.push_contextual_rank(stats.provider, rank);
         }
     }
     sqlx::query!(
@@ -1270,7 +1267,7 @@ mod tests {
                 subtitle_languages: vec!["en".to_owned()],
             }],
             statistics: vec![AnimeStatisticsInput {
-                provider: "mal".to_owned(),
+                provider: Provider::Mal,
                 score: Some(8.5),
                 scored_by: Some(10),
                 members: Some(20),
@@ -1310,7 +1307,7 @@ mod tests {
         assert!(validate_schedule_and_stats(&valid_schedule).is_ok());
 
         let ranking_differences: Vec<fn(&mut AnimeContextualRankInput)> = vec![
-            |rank| rank.season = Some("FALL".to_owned()),
+            |rank| rank.season = Some(AnimeSeason::Fall),
             |rank| rank.format = Some("TV".to_owned()),
             |rank| rank.year = Some(2005),
         ];

@@ -5,7 +5,7 @@ Echora's Rust code is one Cargo workspace. The workspace file is `Cargo.toml` at
 | Crate | Kind | What it holds |
 | --- | --- | --- |
 | [`common`](common/README.md) | Library | Settings from the environment, the shared error type, and logging and OpenTelemetry setup |
-| [`echora_domain`](echora_domain/README.md) | Library | Domain types every service shares: `Provider`, `EntityType` and `PageKey` |
+| [`echora_domain`](echora_domain/README.md) | Library | Domain types every service shares: `Provider`, `EntityType`, `PageKey` and the lookup enums, such as `AnimeStatus` |
 | `echora_protos` | Library | The Rust code generated from `protos/`, compiled once in its `build.rs` for every crate |
 | [`event_bus`](event_bus/README.md) | Library | NATS JetStream access: event subjects, the stream definitions, and connecting |
 | [`postgres_db`](postgres_db/README.md) | Library | The PostgreSQL schema as `sqlx` migrations, and every query the catalogue runs |

@@ -1,6 +1,6 @@
 {
   "db_name": "PostgreSQL",
-  "query": "SELECT relation.from_anime_id, target.anime_id AS to_anime_id,\n                  relation.provider AS \"provider: Provider\", relation.relation_type\n         FROM anime_related_anime relation\n         JOIN anime_source target\n           ON target.provider = relation.to_page_provider\n          AND target.entity_type = 'anime'\n          AND target.address = relation.to_page_address\n         WHERE (relation.from_anime_id = $1 AND target.anime_id = $2)\n            OR (relation.from_anime_id = $2 AND target.anime_id = $1)",
+  "query": "SELECT relation.from_anime_id, target.anime_id AS to_anime_id,\n                  relation.provider AS \"provider!: Provider\",\n                  relation.relation_type AS \"relation_type!: AnimeRelationType\"\n         FROM anime_related_anime relation\n         JOIN anime_source target\n           ON target.provider = relation.to_page_provider\n          AND target.entity_type = 'anime'\n          AND target.address = relation.to_page_address\n         WHERE (relation.from_anime_id = $1 AND target.anime_id = $2)\n            OR (relation.from_anime_id = $2 AND target.anime_id = $1)",
   "describe": {
     "columns": [
       {
@@ -27,7 +27,7 @@
       },
       {
         "ordinal": 2,
-        "name": "provider: Provider",
+        "name": "provider!: Provider",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -38,7 +38,7 @@
       },
       {
         "ordinal": 3,
-        "name": "relation_type",
+        "name": "relation_type!: AnimeRelationType",
         "type_info": "Text",
         "origin": {
           "Table": {
@@ -61,5 +61,5 @@
       false
     ]
   },
-  "hash": "d9ffa1785dea3bcdf5ee08c5380669b54666ea2749ab7cf5d59fbfdb2b0133cc"
+  "hash": "c63006fb6aac7ab7af58be7053047ebf9a0b72e30c251c6465aa76dfda68497e"
 }

@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use chrono::{DateTime, Utc};
+use echora_domain::{CharacterRole, LookupValueError};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -64,8 +65,8 @@ pub struct VisibleEpisodeCharacter {
     /// Name of the visible character holding the pages, or otherwise the name the character's
     /// page gives, when one is stored.
     pub name: Option<String>,
-    /// The most prominent character role lookup text among the grouped pages.
-    pub role: String,
+    /// The character's most prominent role among the grouped pages.
+    pub role: CharacterRole,
     /// URLs of the character pages, where a merge of each page's owner chose one.
     pub sources: Vec<String>,
 }
@@ -397,13 +398,24 @@ async fn read_episode_characters(
     .fetch_all(&mut **tx)
     .await?;
     for character_row in character_rows {
+        let episode_id = character_row.episode_id;
+        // The query covers many episodes, so the role is read here, where the error can name one.
+        let role = character_row
+            .role
+            .parse()
+            .map_err(|err: LookupValueError| {
+                Error::corrupt_data_with_source(
+                    format!("character role of episode {episode_id}"),
+                    err,
+                )
+            })?;
         details
             .characters
-            .entry(character_row.episode_id)
+            .entry(episode_id)
             .or_default()
             .push(VisibleEpisodeCharacter {
                 name: character_row.name,
-                role: character_row.role,
+                role,
                 sources: character_row.sources,
             });
     }

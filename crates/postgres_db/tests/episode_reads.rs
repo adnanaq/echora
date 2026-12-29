@@ -2,7 +2,7 @@
 
 mod support;
 
-use echora_domain::{EntityType, PageKey, Provider};
+use echora_domain::{CharacterRole, EntityType, PageKey, Provider};
 use postgres_db::{
     EpisodeCharacterInput, EpisodeReference, EpisodeStreamingInput, EpisodeTitleInput, PageSource,
     VisibleEpisodeCharacter, list_visible_episodes, read_visible_episode, save_anime,
@@ -88,7 +88,7 @@ async fn read_visible_episode_returns_saved_fields_with_platform_and_character(p
                 source: Some(Url::parse("https://myanimelist.net/character/1").expect("valid URL")),
                 title: Some("Spike".to_owned()),
             },
-            role: "MAIN".to_owned(),
+            role: CharacterRole::Main,
         },
         EpisodeCharacterInput {
             character_page_source: PageSource {
@@ -97,7 +97,7 @@ async fn read_visible_episode_returns_saved_fields_with_platform_and_character(p
                 source: Some(Url::parse("https://anilist.co/character/1").expect("valid URL")),
                 title: None,
             },
-            role: "SUPPORTING".to_owned(),
+            role: CharacterRole::Supporting,
         },
         EpisodeCharacterInput {
             character_page_source: PageSource {
@@ -106,7 +106,7 @@ async fn read_visible_episode_returns_saved_fields_with_platform_and_character(p
                 source: Some(Url::parse("https://myanimelist.net/character/2").expect("valid URL")),
                 title: Some("Jet Black".to_owned()),
             },
-            role: "SUPPORTING".to_owned(),
+            role: CharacterRole::Supporting,
         },
     ];
     episode_save.page_sources = vec![build_mal_page_source(
@@ -143,7 +143,7 @@ async fn read_visible_episode_returns_saved_fields_with_platform_and_character(p
         vec![
             VisibleEpisodeCharacter {
                 name: Some("Spike Spiegel".to_owned()),
-                role: "MAIN".to_owned(),
+                role: CharacterRole::Main,
                 sources: vec![
                     "https://anilist.co/character/1".to_owned(),
                     "https://myanimelist.net/character/1/Spike_Spiegel".to_owned(),
@@ -151,7 +151,7 @@ async fn read_visible_episode_returns_saved_fields_with_platform_and_character(p
             },
             VisibleEpisodeCharacter {
                 name: Some("Jet Black".to_owned()),
-                role: "SUPPORTING".to_owned(),
+                role: CharacterRole::Supporting,
                 sources: vec!["https://myanimelist.net/character/2".to_owned()],
             },
         ]
