@@ -621,6 +621,37 @@ async fn grpc_catalogue_adapter_covers_happy_blocked_transient_aborted_and_page_
         .expect("lock")
         .fail_load_refresh_state_unavailable = false;
 
+    state.lock().expect("lock").fail_postgres_data_loss = true;
+    let load_calls_before = state.lock().expect("lock").seed_load.load_anime_calls;
+    for corrupt_data_err in [
+        adapter
+            .load_refresh_state(EntityType::Anime, anime_id)
+            .await
+            .expect_err("unreadable stored data must fail the refresh state"),
+        adapter
+            .load_anime_version(anime_id)
+            .await
+            .expect_err("unreadable stored data must fail the version read"),
+        adapter
+            .merge_entity_attempt(EntityType::Anime, anime_id, 2)
+            .await
+            .expect_err("unreadable stored data must fail the merge"),
+    ] {
+        assert!(corrupt_data_err.is_non_retryable(), "{corrupt_data_err}");
+        assert!(
+            corrupt_data_err
+                .to_string()
+                .contains("corrupt stored data: page of anime 1"),
+            "{corrupt_data_err}"
+        );
+    }
+    assert_eq!(
+        state.lock().expect("lock").seed_load.load_anime_calls,
+        load_calls_before + 1,
+        "the adapter must not ask again"
+    );
+    state.lock().expect("lock").fail_postgres_data_loss = false;
+
     state.lock().expect("lock").fail_postgres_not_found = true;
     assert_eq!(
         adapter

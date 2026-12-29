@@ -28,6 +28,7 @@ use crate::episode::soft_delete_episodes;
 use crate::episode_sync::release_lost_source_episodes;
 use crate::graph_projection::recompute_anime_pair_graph_edges;
 use crate::outbox::insert_catalogue_outbox_event;
+use crate::provider_page::parse_page_key;
 use crate::{Error, begin_read_snapshot, read_transaction_time};
 
 /// Maximum retry attempts when a work's source pages change concurrently before delete locks settle.
@@ -198,7 +199,8 @@ struct SourceChangeNotification<'a> {
 ///
 /// Looks up anime source and partial-source links as well as episode and character source links
 /// in one read-only snapshot query. Pages with no undeleted owner are omitted. A page linked as
-/// a source of one work and a partial source of others appears once per owning entity.
+/// a source of one work and a partial source of others appears once per owning entity. Owners
+/// are ordered by the provider, entity type and address text of their page.
 ///
 /// # Examples
 ///
@@ -218,8 +220,7 @@ struct SourceChangeNotification<'a> {
 ///
 /// # Errors
 ///
-/// Returns a database error when the snapshot transaction or lookup query fails, or a
-/// corrupt-data error when a stored page key no longer passes validation.
+/// Returns a database error when the snapshot transaction or lookup query fails.
 pub async fn find_entities_by_pages(
     pool: &PgPool,
     page_keys: &[PageKey],
@@ -228,24 +229,8 @@ pub async fn find_entities_by_pages(
         return Ok(Vec::new());
     }
 
-    let unique_page_keys: BTreeSet<&PageKey> = page_keys.iter().collect();
-    let mut provider_names = Vec::with_capacity(unique_page_keys.len());
-    let mut entity_types = Vec::with_capacity(unique_page_keys.len());
-    let mut page_addresses = Vec::with_capacity(unique_page_keys.len());
-    for page_key in unique_page_keys {
-        provider_names.push(page_key.provider().as_str());
-        entity_types.push(page_key.entity_type().as_str());
-        page_addresses.push(page_key.address().as_str());
-    }
-
     let mut transaction = begin_read_snapshot(pool).await?;
-    let page_owners = query_page_owner_records(
-        &mut transaction,
-        &provider_names,
-        &entity_types,
-        &page_addresses,
-    )
-    .await?;
+    let page_owners = query_page_owner_records(&mut transaction, page_keys).await?;
     transaction.commit().await?;
     Ok(page_owners)
 }
@@ -295,7 +280,8 @@ pub async fn list_anime_source_pages(
     let source_rows = sqlx::query!(
         r#"
         SELECT link.anime_id,
-               link.provider AS "provider!: Provider",
+               link.provider,
+               link.entity_type,
                link.address,
                (page.is_dead OR page.missing_since IS NOT NULL) AS "is_missing_or_dead!"
         FROM anime_source link
@@ -308,17 +294,20 @@ pub async fn list_anime_source_pages(
         anime_ids,
     )
     .fetch_all(&mut *transaction)
-    .await
-    .map_err(|err| Error::from_typed_query(err, "provider of a source page of a listed work"))?;
+    .await?;
     transaction.commit().await?;
     source_rows
         .into_iter()
         .map(|source_row| {
             let anime_id = source_row.anime_id;
-            let page_key = PageKey::new(source_row.provider, EntityType::Anime, source_row.address)
-                .map_err(|err| {
-                    Error::corrupt_data_with_source(format!("source page of anime {anime_id}"), err)
-                })?;
+            let page_key = parse_page_key(
+                &source_row.provider,
+                &source_row.entity_type,
+                &source_row.address,
+            )
+            .map_err(|err| {
+                Error::corrupt_data_with_source(format!("source page of anime {anime_id}"), err)
+            })?;
             Ok(AnimeSourcePageRecord {
                 anime_id,
                 page_key,
@@ -331,20 +320,32 @@ pub async fn list_anime_source_pages(
 /// Runs the batched `UNION ALL` ownership lookup across anime, episode, and character links.
 async fn query_page_owner_records(
     transaction: &mut Transaction<'_, Postgres>,
-    provider_names: &[&str],
-    entity_types: &[&str],
-    page_addresses: &[&str],
+    page_keys: &[PageKey],
 ) -> Result<Vec<PageOwnerRecord>, Error> {
+    let pages_by_text: BTreeMap<(&str, &str, &str), &PageKey> = page_keys
+        .iter()
+        .map(|page_key| {
+            let page_text = (
+                page_key.provider().as_str(),
+                page_key.entity_type().as_str(),
+                page_key.address().as_str(),
+            );
+            (page_text, page_key)
+        })
+        .collect();
+    let (provider_names, entity_types, page_addresses): (Vec<&str>, Vec<&str>, Vec<&str>) =
+        pages_by_text.keys().copied().collect();
+
     let owner_rows = sqlx::query!(
         r#"
         WITH requested_pages AS (
-            SELECT provider, entity_type, address
-            FROM UNNEST($1::text[], $2::text[], $3::text[])
-                 AS requested(provider, entity_type, address)
+            SELECT provider, entity_type, address, page_position
+            FROM UNNEST($1::text[], $2::text[], $3::text[]) WITH ORDINALITY
+                 AS requested(provider, entity_type, address, page_position)
         ),
         matched_owners AS (
             SELECT
-                link.provider, link.entity_type, link.address,
+                requested.page_position,
                 link.anime_id AS entity_id, false AS is_partial_source, work.version
             FROM anime_source link
             JOIN requested_pages requested
@@ -355,7 +356,7 @@ async fn query_page_owner_records(
             WHERE link.entity_type = 'anime'
             UNION ALL
             SELECT
-                link.provider, link.entity_type, link.address,
+                requested.page_position,
                 link.anime_id AS entity_id, true AS is_partial_source, work.version
             FROM anime_partial_source link
             JOIN requested_pages requested
@@ -366,7 +367,7 @@ async fn query_page_owner_records(
             WHERE link.entity_type = 'anime'
             UNION ALL
             SELECT
-                link.provider, link.entity_type, link.address,
+                requested.page_position,
                 link.episode_id AS entity_id, false AS is_partial_source, episode.version
             FROM episode_source link
             JOIN requested_pages requested
@@ -378,7 +379,7 @@ async fn query_page_owner_records(
             WHERE link.entity_type = 'episode'
             UNION ALL
             SELECT
-                link.provider, link.entity_type, link.address,
+                requested.page_position,
                 link.character_id AS entity_id, false AS is_partial_source, character.version
             FROM character_source link
             JOIN requested_pages requested
@@ -389,38 +390,33 @@ async fn query_page_owner_records(
             WHERE link.entity_type = 'character'
         )
         SELECT
-            provider AS "provider!: Provider",
-            entity_type AS "entity_type!: EntityType",
-            address AS "address!",
+            page_position AS "page_position!",
             entity_id AS "entity_id!",
             is_partial_source AS "is_partial_source!",
             version AS "version!"
         FROM matched_owners
-        ORDER BY provider, entity_type, address, is_partial_source, entity_id
+        ORDER BY page_position, is_partial_source, entity_id
         "#,
-        provider_names as &[&str],
-        entity_types as &[&str],
-        page_addresses as &[&str],
+        &provider_names as &[&str],
+        &entity_types as &[&str],
+        &page_addresses as &[&str],
     )
     .fetch_all(&mut **transaction)
     .await?;
 
     let mut page_owners = Vec::with_capacity(owner_rows.len());
-    for owner_row in owner_rows {
-        let entity_type = owner_row.entity_type;
-        let page_key =
-            PageKey::new(owner_row.provider, entity_type, owner_row.address).map_err(|err| {
-                Error::corrupt_data_with_source(
-                    format!("page of {entity_type} {}", owner_row.entity_id),
-                    err,
-                )
-            })?;
-        page_owners.push(PageOwnerRecord {
-            page_key,
-            entity_id: owner_row.entity_id,
-            is_partial_source: owner_row.is_partial_source,
-            version: owner_row.version,
-        });
+    let mut owner_rows = owner_rows.into_iter().peekable();
+    for (page_position, &page_key) in (1_i64..).zip(pages_by_text.values()) {
+        while let Some(owner_row) =
+            owner_rows.next_if(|owner_row| owner_row.page_position == page_position)
+        {
+            page_owners.push(PageOwnerRecord {
+                page_key: page_key.clone(),
+                entity_id: owner_row.entity_id,
+                is_partial_source: owner_row.is_partial_source,
+                version: owner_row.version,
+            });
+        }
     }
     Ok(page_owners)
 }
@@ -602,8 +598,8 @@ pub async fn create_anime(
 /// move; [`Error::is_not_found`] when a referenced work does not exist;
 /// [`Error::is_precondition_failed`] or [`Error::is_unique_violation`] when stored ownership or
 /// per-provider uniqueness conflicts with a move, when both pages of a rename are source pages of
-/// works, or when neither page of a rename belongs to any work; or a database error when any
-/// query fails.
+/// works, or when neither page of a rename belongs to any work; [`Error::is_corrupt_data`] when a
+/// stored relation of an affected work cannot be read; or a database error when any query fails.
 pub async fn relink_pages(
     pool: &PgPool,
     page_moves: &[PageMoveInput],

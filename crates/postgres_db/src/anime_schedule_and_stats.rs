@@ -528,6 +528,13 @@ impl ThemeSongKind {
             Self::Ending => "ending",
         }
     }
+
+    /// Finds the list the database stores as `lookup_text`.
+    pub(crate) fn find_by_lookup_text(lookup_text: &str) -> Option<Self> {
+        [Self::Opening, Self::Ending]
+            .into_iter()
+            .find(|kind| kind.as_lookup_text() == lookup_text)
+    }
 }
 
 /// Converts one episode range into the `int4range` it is stored as.

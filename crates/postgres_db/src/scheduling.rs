@@ -274,7 +274,7 @@ pub async fn load_refresh_state(
 fn resolve_listed_page_key(
     provider: Provider,
     entity_type: EntityType,
-    address: String,
+    address: impl Into<String>,
     entity_id: Uuid,
 ) -> Option<PageKey> {
     PageKey::new(provider, entity_type, address)
@@ -910,7 +910,7 @@ pub async fn list_entity_versions(
 /// stored, or answered as not found, less than `refresh_after` ago, so neither a small catalogue
 /// nor a page the provider no longer has is fetched in a loop. A page whose last fetch failed
 /// waits `2^fetch_failures` hours, at most a week, after the failure. A stored page key that is
-/// malformed is logged and left out, so the list can hold fewer than `page_size` pages.
+/// malformed is logged and left out, and the next due page takes its place.
 ///
 /// # Examples
 ///
@@ -942,8 +942,10 @@ pub async fn list_due_pages(
     validate_page_size("page_size", page_size)?;
     let refresh_interval = build_refresh_interval(refresh_after)?;
 
-    let page_rows = sqlx::query!(
-        r#"
+    let mut malformed_addresses: Vec<String> = Vec::new();
+    loop {
+        let page_rows = sqlx::query!(
+            r#"
         SELECT page.provider AS "provider: Provider",
                page.entity_type AS "entity_type: EntityType",
                page.address,
@@ -959,34 +961,43 @@ pub async fn list_due_pages(
                       hours => least(power(2, least(page.fetch_failures, $3))::int, $4)))
           AND (page.fetched_at IS NULL OR page.fetched_at <= now() - $5::interval)
           AND (page.missing_last_at IS NULL OR page.missing_last_at <= now() - $5::interval)
+          AND page.address <> ALL($6::text[])
         ORDER BY page.fetched_at NULLS FIRST, page.address
         LIMIT $2
         "#,
-        provider.as_str(),
-        i64::from(page_size),
-        MAX_BACKOFF_EXPONENT,
-        MAX_BACKOFF_HOURS,
-        refresh_interval
-    )
-    .fetch_all(pool)
-    .await
-    .map_err(|err| {
-        Error::from_typed_query(err, format_args!("entity type of a due {provider} page"))
-    })?;
+            provider.as_str(),
+            i64::from(page_size),
+            MAX_BACKOFF_EXPONENT,
+            MAX_BACKOFF_HOURS,
+            refresh_interval,
+            &malformed_addresses
+        )
+        .fetch_all(pool)
+        .await
+        .map_err(|err| {
+            Error::from_typed_query(err, format_args!("entity type of a due {provider} page"))
+        })?;
 
-    Ok(page_rows
-        .into_iter()
-        .filter_map(|page_row| {
+        let row_count = page_rows.len();
+        let mut due_pages = Vec::with_capacity(row_count);
+        for page_row in page_rows {
             let anime_id = page_row.anime_id;
-            let page_key = resolve_listed_page_key(
+            match resolve_listed_page_key(
                 page_row.provider,
                 page_row.entity_type,
-                page_row.address,
+                &page_row.address,
                 anime_id,
-            )?;
-            Some(DuePageRecord { page_key, anime_id })
-        })
-        .collect())
+            ) {
+                Some(page_key) => due_pages.push(DuePageRecord { page_key, anime_id }),
+                None => malformed_addresses.push(page_row.address),
+            }
+        }
+        // A malformed page is never fetched, so it stays first in the order. Reading again without
+        // it keeps such pages from filling the list and hiding every other due page.
+        if due_pages.len() == row_count {
+            return Ok(due_pages);
+        }
+    }
 }
 
 #[cfg(test)]

@@ -89,6 +89,7 @@ pub struct MockCatalogueState {
     pub fail_fetch_page_blocked: bool,
     pub empty_fetch_page: bool,
     pub fail_postgres_not_found: bool,
+    pub fail_postgres_data_loss: bool,
     pub fail_enrichment_invalid: bool,
     pub invalid_page_provider: bool,
     pub invalid_page_entity_type: bool,
@@ -134,6 +135,7 @@ impl Default for MockCatalogueState {
             fail_fetch_page_blocked: false,
             empty_fetch_page: false,
             fail_postgres_not_found: false,
+            fail_postgres_data_loss: false,
             fail_enrichment_invalid: false,
             invalid_page_provider: false,
             invalid_page_entity_type: false,
@@ -188,6 +190,9 @@ impl PostgresService for ConfigurableCatalogueMock {
                 .push(request.into_inner());
             if guard.fail_load_refresh_state_unavailable {
                 return Err(Status::unavailable("postgres restarting"));
+            }
+            if guard.fail_postgres_data_loss {
+                return Err(Status::data_loss("corrupt stored data: page of anime 1"));
             }
         }
         let (
@@ -244,6 +249,9 @@ impl PostgresService for ConfigurableCatalogueMock {
         guard.seed_load.load_anime_calls += 1;
         if guard.fail_postgres_not_found {
             return Err(Status::not_found("missing anime"));
+        }
+        if guard.fail_postgres_data_loss {
+            return Err(Status::data_loss("corrupt stored data: page of anime 1"));
         }
         drop(guard);
         Ok(Response::new(LoadAnimeResponse {

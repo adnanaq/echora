@@ -179,8 +179,9 @@ pub struct VisibleAnimeRecord {
 ///
 /// # Errors
 ///
-/// Returns [`Error::not_found`] when the work does not exist, is deleted, or has
-/// not been merged yet, or a database error if querying PostgreSQL fails.
+/// Returns [`Error::is_not_found`] when the work does not exist, is deleted, or has
+/// not been merged yet, [`Error::is_corrupt_data`] when a stored value cannot be read, or a
+/// database error if querying PostgreSQL fails.
 pub async fn read_visible_anime(
     pool: &PgPool,
     anime_id: Uuid,
@@ -452,7 +453,7 @@ async fn read_anime_page_sources(
 /// # Errors
 ///
 /// Returns a database error when the query fails, or a corrupt-data error when a stored range
-/// cannot be read.
+/// cannot be read or a song's kind is unknown.
 async fn read_theme_songs(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
@@ -484,11 +485,15 @@ async fn read_theme_songs(
             title: song_row.title,
             artist: song_row.artist,
         };
-        // The theme_song_kind foreign key admits only the opening and ending lists.
-        if song_row.song_kind == ThemeSongKind::Opening.as_lookup_text() {
-            opening_themes.push(theme_song);
-        } else {
-            ending_themes.push(theme_song);
+        match ThemeSongKind::find_by_lookup_text(&song_row.song_kind) {
+            Some(ThemeSongKind::Opening) => opening_themes.push(theme_song),
+            Some(ThemeSongKind::Ending) => ending_themes.push(theme_song),
+            None => {
+                return Err(Error::corrupt_data(format!(
+                    "song kind {:?} of anime {anime_id} names no theme song list",
+                    song_row.song_kind
+                )));
+            }
         }
     }
     Ok((opening_themes, ending_themes))

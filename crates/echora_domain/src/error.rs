@@ -10,10 +10,11 @@ use crate::{EntityType, Provider};
 /// message or status code. `Display` writes one sentence naming the refused value, which
 /// callers use as the text of their own error, such as a gRPC `INVALID_ARGUMENT` message.
 ///
-/// A key error carries no backtrace. A refused key is bad input, not a fault, and every
-/// service turns it into its own error type through `From` (`postgres_db::Error`,
-/// `temporal_workflows::PortError`), which captures the backtrace at the point the key was
-/// refused. A second backtrace here would only repeat that one inside the message.
+/// A key error carries no backtrace. Every crate turns it into its own error type, which
+/// captures the backtrace at the point the key was refused. `temporal_workflows::PortError`
+/// converts it through `From`, while `postgres_db::Error` needs the caller to say whether the
+/// key was requested or stored. A second backtrace here would only repeat that one inside the
+/// message.
 #[derive(Debug)]
 pub struct KeyError {
     kind: KeyErrorKind,

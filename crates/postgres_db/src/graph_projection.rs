@@ -24,8 +24,8 @@ fn build_pair_lock_key(first_id: Uuid, second_id: Uuid) -> String {
 ///
 /// # Errors
 ///
-/// Returns an invalid-argument error on unknown relation types or a database
-/// error when any query fails.
+/// Returns a corrupt-data error when a stored relation names an unknown provider or relation
+/// type, or a database error when any query fails.
 pub(crate) async fn recompute_anime_pair_graph_edges(
     tx: &mut Transaction<'_, Postgres>,
     affected_pairs: BTreeSet<(Uuid, Uuid)>,

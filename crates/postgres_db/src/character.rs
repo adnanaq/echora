@@ -270,15 +270,11 @@ async fn load_character_responses_by_page(
 
     let mut responses_by_page: HashMap<(String, String), Vec<PageResponse>> = HashMap::new();
     for row in response_rows {
-        let body = decompress_body(&row.body).map_err(|err| {
-            Error::corrupt_data_with_source(
-                format!(
-                    "body of response {:?} of page {}:character:{}",
-                    row.request_name, row.provider, row.address
-                ),
-                err,
-            )
-        })?;
+        let body = decompress_body(
+            &row.body,
+            &row.request_name,
+            format_args!("{}:character:{}", row.provider, row.address),
+        )?;
         responses_by_page
             .entry((row.provider, row.address))
             .or_default()

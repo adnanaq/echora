@@ -1,7 +1,8 @@
 //! Work loading and version-checked saving, with the save's outbox events.
 
 use std::collections::HashMap;
-use std::io::{self, Read as _};
+use std::fmt;
+use std::io::Read as _;
 use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
@@ -239,8 +240,8 @@ pub async fn load_anime(pool: &PgPool, anime_id: Uuid) -> Result<LoadAnimeOutcom
 ///
 /// # Errors
 ///
-/// Returns a database error when a query fails, or an invalid-argument error when
-/// a stored page key no longer passes validation.
+/// Returns a database error when a query fails, or a corrupt-data error when a stored page key
+/// no longer passes validation or a stored body cannot be decompressed.
 async fn load_linked_pages(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
@@ -351,15 +352,11 @@ async fn load_source_responses_by_page(
     let mut responses_by_page: HashMap<(String, String, String), Vec<PageResponse>> =
         HashMap::new();
     for row in response_rows {
-        let body = decompress_body(&row.body).map_err(|err| {
-            Error::corrupt_data_with_source(
-                format!(
-                    "body of response {:?} of page {}:anime:{}",
-                    row.request_name, row.provider, row.address
-                ),
-                err,
-            )
-        })?;
+        let body = decompress_body(
+            &row.body,
+            &row.request_name,
+            format_args!("{}:anime:{}", row.provider, row.address),
+        )?;
         responses_by_page
             .entry((row.provider, row.entity_type, row.address))
             .or_default()
@@ -453,9 +450,10 @@ async fn load_anime_corrections(
 /// # Errors
 ///
 /// Returns [`Error::is_invalid_argument`] for out-of-range fields,
-/// [`Error::is_not_found`] when the work does not exist or is deleted, or
+/// [`Error::is_not_found`] when the work does not exist or is deleted,
 /// [`Error::is_version_conflict`] when the stored version differs from
-/// `expected_version`.
+/// `expected_version`, or [`Error::is_corrupt_data`] when the stored status or a stored
+/// relation cannot be read.
 pub async fn save_anime(pool: &PgPool, input: &SaveAnimeInput) -> Result<SaveAnimeOutcome, Error> {
     validate_save_input(input)?;
 
@@ -694,8 +692,8 @@ async fn update_anime_row(
 ///
 /// # Errors
 ///
-/// Returns an invalid-argument error for an unknown status, or a database error when
-/// an insert fails.
+/// Returns an invalid-argument error for an unknown new status, a corrupt-data error for an
+/// unknown stored previous status, or a database error when an insert fails.
 async fn emit_anime_outbox_events(
     tx: &mut Transaction<'_, Postgres>,
     input: &SaveAnimeInput,
@@ -824,16 +822,27 @@ fn validate_save_input(input: &SaveAnimeInput) -> Result<(), Error> {
     Ok(())
 }
 
-/// Decompresses a stored gzip response body.
+/// Decompresses the stored gzip body of response `request_name` of page `page_key`.
 ///
 /// # Errors
 ///
-/// Returns the decoder's error when the body is not valid gzip. The caller names the page.
-pub(crate) fn decompress_body(compressed: &[u8]) -> io::Result<Vec<u8>> {
-    let mut decoder = GzDecoder::new(compressed);
-    let mut out = Vec::new();
-    decoder.read_to_end(&mut out)?;
-    Ok(out)
+/// Returns a corrupt-data error naming the response and the page when the body is not valid
+/// gzip.
+pub(crate) fn decompress_body(
+    compressed: &[u8],
+    request_name: &str,
+    page_key: impl fmt::Display,
+) -> Result<Vec<u8>, Error> {
+    let mut body = Vec::new();
+    GzDecoder::new(compressed)
+        .read_to_end(&mut body)
+        .map_err(|err| {
+            Error::corrupt_data_with_source(
+                format!("body of response {request_name:?} of page {page_key}"),
+                err,
+            )
+        })?;
+    Ok(body)
 }
 
 /// Converts a UTC timestamp into a protobuf `Timestamp`.
@@ -1031,14 +1040,16 @@ mod tests {
     }
 
     #[test]
-    fn decompress_body_damaged_gzip_returns_decoder_error() {
+    fn decompress_body_damaged_gzip_returns_corrupt_data_keeping_decoder_error() {
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
         encoder
             .write_all(b"{\"mal_id\":21}")
             .expect("compress the body");
         let compressed = encoder.finish().expect("finish the body");
         assert_eq!(
-            decompress_body(&compressed).ok().as_deref(),
+            decompress_body(&compressed, "main", "mal:anime:21")
+                .ok()
+                .as_deref(),
             Some(b"{\"mal_id\":21}".as_slice())
         );
 
@@ -1047,7 +1058,16 @@ mod tests {
         let checksum_start = wrong_checksum.len() - 8;
         wrong_checksum[checksum_start] ^= 0xff;
         for damaged_body in [b"not-gzip".as_slice(), b"", truncated, &wrong_checksum] {
-            assert!(decompress_body(damaged_body).is_err(), "{damaged_body:?}");
+            let decode_error = decompress_body(damaged_body, "main", "mal:anime:21")
+                .expect_err("the body is damaged");
+            assert!(decode_error.is_corrupt_data(), "{damaged_body:?}");
+            assert!(decode_error.to_string().starts_with(
+                "corrupt stored data: body of response \"main\" of page mal:anime:21: "
+            ));
+            assert!(
+                std::error::Error::source(&decode_error)
+                    .is_some_and(<dyn std::error::Error>::is::<std::io::Error>)
+            );
         }
     }
 

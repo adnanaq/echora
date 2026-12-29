@@ -1,6 +1,6 @@
 //! Integration tests for how each read reports a stored value it cannot read.
 
-#![allow(
+#![expect(
     clippy::expect_used,
     reason = "a failed setup step stops the test, as a test's own expect does"
 )]
@@ -59,20 +59,23 @@ async fn store_page_body(pool: &PgPool, page_key: &PageKey) {
 /// Links a page of a provider the lookup table lists and the code does not know.
 async fn link_unknown_provider_page(pool: &PgPool, anime_id: Uuid) {
     for statement in [
-        "INSERT INTO provider VALUES ('crunchyroll') ON CONFLICT DO NOTHING".to_owned(),
+        "INSERT INTO provider VALUES ('crunchyroll')",
         "INSERT INTO provider_page (provider, entity_type, address)
-         VALUES ('crunchyroll', 'anime', '21') ON CONFLICT DO NOTHING"
-            .to_owned(),
-        format!(
-            "INSERT INTO anime_source (anime_id, provider, entity_type, address)
-             VALUES ('{anime_id}', 'crunchyroll', 'anime', '21')"
-        ),
+         VALUES ('crunchyroll', 'anime', '21')",
     ] {
-        sqlx::query(sqlx::AssertSqlSafe(statement))
+        sqlx::query(statement)
             .execute(pool)
             .await
-            .expect("link the unknown provider's page");
+            .expect("add the unknown provider's page");
     }
+    sqlx::query(
+        "INSERT INTO anime_source (anime_id, provider, entity_type, address)
+         VALUES ($1, 'crunchyroll', 'anime', '21')",
+    )
+    .bind(anime_id)
+    .execute(pool)
+    .await
+    .expect("link the unknown provider's page");
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -201,10 +204,15 @@ async fn read_linked_pages_unknown_provider_returns_corrupt_data(pool: PgPool) {
         &refresh_error,
         &[&format!("page of anime {anime_id}"), "crunchyroll"],
     );
-    let listed_error = list_anime_source_pages(&pool, &[anime_id])
+    let readable_id = insert_unmerged_anime(&pool).await;
+    link_mal_anime_pages(&pool, readable_id, &["21"]).await;
+    let listed_error = list_anime_source_pages(&pool, &[readable_id, anime_id])
         .await
         .expect_err("bad provider");
-    assert_corrupt_data(&listed_error, &["provider of a source page", "crunchyroll"]);
+    assert_corrupt_data(
+        &listed_error,
+        &[&format!("source page of anime {anime_id}"), "crunchyroll"],
+    );
     let delete_error = delete_anime(
         &pool,
         &DeleteAnimeInput {
@@ -219,6 +227,57 @@ async fn read_linked_pages_unknown_provider_returns_corrupt_data(pool: PgPool) {
     assert_corrupt_data(
         &delete_error,
         &[&format!("source page of anime {anime_id}"), "crunchyroll"],
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn load_refresh_state_unexpected_null_returns_database_error(pool: PgPool) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    link_mal_anime_pages(&pool, anime_id, &["21"]).await;
+    for statement in [
+        "ALTER TABLE provider_page ALTER COLUMN fetch_failures DROP NOT NULL",
+        "UPDATE provider_page SET fetch_failures = NULL",
+    ] {
+        sqlx::query(statement)
+            .execute(&pool)
+            .await
+            .expect("break the column the query expects");
+    }
+
+    let refresh_error = load_refresh_state(&pool, EntityType::Anime, anime_id)
+        .await
+        .expect_err("unexpected null");
+
+    assert!(refresh_error.is_database(), "{refresh_error}");
+    assert!(!refresh_error.is_corrupt_data());
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn read_visible_anime_unknown_song_kind_returns_corrupt_data(pool: PgPool) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    save_anime(&pool, &build_anime_save(anime_id, 1, "work-v1", Vec::new()))
+        .await
+        .expect("save the work");
+    sqlx::query("INSERT INTO theme_song_kind VALUES ('insert_song')")
+        .execute(&pool)
+        .await
+        .expect("add a song kind the code does not know");
+    sqlx::query(
+        "INSERT INTO anime_theme_song (anime_id, song_kind, title)
+         VALUES ($1, 'insert_song', 'Binks no Sake')",
+    )
+    .bind(anime_id)
+    .execute(&pool)
+    .await
+    .expect("insert the song");
+
+    let read_error = read_visible_anime(&pool, anime_id)
+        .await
+        .expect_err("bad song kind");
+
+    assert_corrupt_data(
+        &read_error,
+        &[&format!("song kind \"insert_song\" of anime {anime_id}")],
     );
 }
 
@@ -412,4 +471,46 @@ async fn find_entities_by_pages_unrelated_corrupt_page_is_not_read(pool: PgPool)
 
     assert_eq!(page_owners.len(), 1);
     assert_eq!(page_owners[0].entity_id, anime_id);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn find_entities_by_pages_returns_each_owner_under_requested_page(pool: PgPool) {
+    let first_id = insert_unmerged_anime(&pool).await;
+    link_mal_anime_pages(&pool, first_id, &["21"]).await;
+    let second_id = insert_unmerged_anime(&pool).await;
+    link_mal_anime_pages(&pool, second_id, &["23"]).await;
+    sqlx::query(
+        "INSERT INTO anime_partial_source (anime_id, provider, entity_type, address)
+         VALUES ($1, 'mal', 'anime', '21')",
+    )
+    .bind(second_id)
+    .execute(&pool)
+    .await
+    .expect("link the partial source");
+    let [first_page, unowned_page, second_page] =
+        ["21", "22", "23"].map(|address| build_mal_page_key(EntityType::Anime, address));
+
+    let page_owners = find_entities_by_pages(
+        &pool,
+        &[
+            second_page.clone(),
+            unowned_page,
+            first_page.clone(),
+            second_page.clone(),
+        ],
+    )
+    .await
+    .expect("find the owners");
+
+    assert_eq!(
+        page_owners
+            .into_iter()
+            .map(|owner| (owner.page_key, owner.entity_id, owner.is_partial_source))
+            .collect::<Vec<_>>(),
+        [
+            (first_page.clone(), first_id, false),
+            (first_page, second_id, true),
+            (second_page, second_id, false),
+        ]
+    );
 }

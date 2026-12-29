@@ -1709,6 +1709,55 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../postgres_db/migrations")]
+    async fn typed_query_rpcs_unknown_provider_returns_data_loss_without_driver_text(pool: PgPool) {
+        let service = build_service(pool.clone());
+        let anime_id = insert_unmerged_anime(&pool).await;
+        for statement in [
+            "INSERT INTO provider VALUES ('crunchyroll')",
+            "INSERT INTO provider_page (provider, entity_type, address)
+             VALUES ('crunchyroll', 'anime', '21')",
+            "INSERT INTO anime_source (anime_id, provider, entity_type, address)
+             SELECT id, 'crunchyroll', 'anime', '21' FROM anime",
+        ] {
+            sqlx::query(statement)
+                .execute(&pool)
+                .await
+                .expect("link a page of a provider the code does not know");
+        }
+        let provider_reason = "crunchyroll"
+            .parse::<Provider>()
+            .expect_err("unknown provider");
+
+        let refresh_status = service
+            .load_refresh_state(Request::new(LoadRefreshStateRequest {
+                entity_type: ProtoEntityType::Anime as i32,
+                entity_id: anime_id.to_string(),
+            }))
+            .await
+            .expect_err("the stored provider is unknown");
+        let listed_status = service
+            .list_anime_source_pages(Request::new(ListAnimeSourcePagesRequest {
+                anime_ids: vec![anime_id.to_string()],
+            }))
+            .await
+            .expect_err("the stored provider is unknown");
+
+        for (status, stored_value) in [
+            (
+                refresh_status,
+                format!("provider or entity type of a page of anime {anime_id}"),
+            ),
+            (listed_status, format!("source page of anime {anime_id}")),
+        ] {
+            assert_eq!(status.code(), tonic::Code::DataLoss, "{status}");
+            assert_eq!(
+                status.message(),
+                format!("corrupt stored data: {stored_value}: {provider_reason}")
+            );
+        }
+    }
+
+    #[sqlx::test(migrations = "../postgres_db/migrations")]
     async fn load_anime_returns_pages_corrections_and_known_episodes(pool: PgPool) {
         let service = build_service(pool.clone());
         let (anime_id, episode_id) = create_listed_episode(&service, &pool).await;

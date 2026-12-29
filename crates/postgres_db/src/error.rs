@@ -3,6 +3,7 @@
 use std::backtrace::{Backtrace, BacktraceStatus};
 use std::fmt;
 
+use echora_domain::{ApprovalKindError, KeyError};
 use sqlx::error::BoxDynError;
 
 /// Represents failures from PostgreSQL connections, queries, and migrations.
@@ -140,17 +141,23 @@ impl Error {
 
     /// Converts the error of a query that decodes `stored_value` into a domain type.
     ///
-    /// `sqlx` names a column it cannot decode by number only, so `stored_value` names the field
-    /// and the entity. Every other failure converts as it does through `From`.
+    /// Only a value the domain type itself refused is corrupt data. `sqlx` names its column by
+    /// number, so `stored_value` names the field and the entity instead. Every other failure,
+    /// such as an unexpected `NULL`, is a fault in the query and converts as it does through
+    /// `From`.
     #[must_use]
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "`From` lists every variant, and each other failure converts through it"
+    )]
     pub(crate) fn from_typed_query(err: sqlx::Error, stored_value: impl fmt::Display) -> Self {
-        if matches!(
-            err,
-            sqlx::Error::ColumnDecode { .. } | sqlx::Error::Decode(_)
-        ) {
-            Self::corrupt_data_with_source(stored_value.to_string(), err)
-        } else {
-            Self::from(err)
+        match err {
+            sqlx::Error::ColumnDecode { source, .. } | sqlx::Error::Decode(source)
+                if source.is::<KeyError>() || source.is::<ApprovalKindError>() =>
+            {
+                Self::corrupt_data_with_source(stored_value.to_string(), source)
+            }
+            other => Self::from(other),
         }
     }
 
@@ -280,7 +287,7 @@ impl Error {
     /// ```
     /// use postgres_db::Error;
     ///
-    /// let unreadable_row = Error::from(sqlx::Error::Decode("unknown provider".into()));
+    /// let unreadable_row = Error::corrupt_data("status \"AIRING\" of anime 21");
     /// assert!(unreadable_row.is_corrupt_data());
     ///
     /// let bad_input = Error::invalid_argument("unknown provider");
@@ -493,9 +500,6 @@ impl From<sqlx::Error> for Error {
                 };
                 Self::from_kind(kind)
             }
-            sqlx::Error::ColumnDecode { .. } | sqlx::Error::Decode(_) => {
-                Self::corrupt_data_with_source("a value read by a query", err)
-            }
             sqlx::Error::Configuration(_)
             | sqlx::Error::InvalidArgument(_)
             | sqlx::Error::Io(_)
@@ -504,6 +508,8 @@ impl From<sqlx::Error> for Error {
             | sqlx::Error::TypeNotFound { .. }
             | sqlx::Error::ColumnIndexOutOfBounds { .. }
             | sqlx::Error::ColumnNotFound(_)
+            | sqlx::Error::ColumnDecode { .. }
+            | sqlx::Error::Decode(_)
             | sqlx::Error::Encode(_)
             | sqlx::Error::AnyDriverError(_)
             | sqlx::Error::PoolTimedOut
@@ -585,7 +591,7 @@ mod tests {
         assert!(
             unknown_provider
                 .source()
-                .is_some_and(<dyn std::error::Error>::is::<echora_domain::KeyError>)
+                .is_some_and(<dyn std::error::Error>::is::<KeyError>)
         );
         assert!(unknown_provider.to_string().starts_with(
             "corrupt stored data: list entry of episode 1: unknown provider \"myanimelist\""
@@ -597,24 +603,80 @@ mod tests {
         assert!(migration.to_string().contains("migration failed"));
     }
 
+    fn build_column_decode_error(source: impl Into<BoxDynError>) -> sqlx::Error {
+        sqlx::Error::ColumnDecode {
+            index: "0".to_owned(),
+            source: source.into(),
+        }
+    }
+
     #[test]
     fn from_undecodable_value_returns_corrupt_data() {
-        for build_decode_error in [
-            || sqlx::Error::Decode("unknown provider".into()),
-            || sqlx::Error::ColumnDecode {
-                index: "0".to_owned(),
-                source: "unknown provider".into(),
-            },
+        let build_provider_error = || {
+            "crunchyroll"
+                .parse::<echora_domain::Provider>()
+                .expect_err("unknown provider")
+        };
+        for provider_error in [
+            sqlx::Error::Decode(build_provider_error().into()),
+            build_column_decode_error(build_provider_error()),
         ] {
-            let unnamed_value = Error::from(build_decode_error());
-            assert!(unnamed_value.is_corrupt_data());
-            assert!(unnamed_value.source().is_some());
-
-            let named_value = Error::from_typed_query(build_decode_error(), "provider of anime 21");
+            let named_value = Error::from_typed_query(provider_error, "provider of anime 21");
             assert!(named_value.is_corrupt_data());
-            let named_text = named_value.to_string();
-            assert!(named_text.starts_with("corrupt stored data: provider of anime 21: "));
-            assert!(named_text.contains("unknown provider"));
+            assert_eq!(
+                named_value.format_without_backtrace(),
+                format!(
+                    "corrupt stored data: provider of anime 21: {}",
+                    build_provider_error()
+                )
+            );
+            assert!(
+                named_value
+                    .source()
+                    .is_some_and(<dyn std::error::Error>::is::<KeyError>)
+            );
+        }
+
+        let build_kind_error = || {
+            "page_split"
+                .parse::<echora_domain::ApprovalKind>()
+                .expect_err("unknown kind")
+        };
+        for kind_error in [
+            sqlx::Error::Decode(build_kind_error().into()),
+            build_column_decode_error(build_kind_error()),
+        ] {
+            let named_value = Error::from_typed_query(kind_error, "kind of approval request 5");
+            assert!(named_value.is_corrupt_data());
+            assert_eq!(
+                named_value.format_without_backtrace(),
+                format!(
+                    "corrupt stored data: kind of approval request 5: {}",
+                    build_kind_error()
+                )
+            );
+            assert!(
+                named_value
+                    .source()
+                    .is_some_and(<dyn std::error::Error>::is::<ApprovalKindError>)
+            );
+        }
+    }
+
+    #[test]
+    fn from_undecodable_column_returns_database_error() {
+        for build_decode_error in [
+            || sqlx::Error::Decode("unexpected null".into()),
+            || build_column_decode_error(sqlx::error::UnexpectedNullError),
+        ] {
+            for decode_error in [
+                Error::from(build_decode_error()),
+                Error::from_typed_query(build_decode_error(), "provider of anime 21"),
+            ] {
+                assert!(decode_error.is_database(), "{decode_error}");
+                assert!(!decode_error.is_corrupt_data());
+                assert!(decode_error.source().is_some());
+            }
         }
     }
 

@@ -2982,6 +2982,6 @@ async fn approval_kind_decode_rejects_unknown_stored_value(
             .contains("unknown approval kind"),
         "expected meaningful ApprovalKindError message, got {unknown_decode_err}"
     );
-    assert!(Error::from(unknown_decode_err).is_corrupt_data());
+    assert!(Error::from(unknown_decode_err).is_database());
     Ok(())
 }

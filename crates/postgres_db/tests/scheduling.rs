@@ -897,6 +897,33 @@ async fn list_upcoming_requested_versions_and_due_pages_cover_all_rules(pool: Pg
         due_pages[1].page_key,
         PageKey::new(Provider::AniDb, EntityType::Anime, "902").expect("key")
     );
+    for address in ["bad-1", "bad-2"] {
+        let malformed_page_id = insert_unmerged_anime(&pool).await;
+        insert_page(&pool, "anidb", "anime", address, None, false, None, 0).await;
+        sqlx::query("INSERT INTO anime_source (anime_id, provider, entity_type, address) VALUES ($1, 'anidb', 'anime', $2)")
+            .bind(malformed_page_id)
+            .bind(address)
+            .execute(&pool)
+            .await
+            .expect("link another malformed page");
+    }
+    for (page_size, expected_addresses) in [
+        (1, ["901"].as_slice()),
+        (2, &["901", "902"]),
+        (3, &["901", "902"]),
+    ] {
+        let filled_pages = list_due_pages(&pool, Provider::AniDb, Duration::days(7), page_size)
+            .await
+            .expect("malformed pages must not take the place of due pages");
+        assert_eq!(
+            filled_pages
+                .iter()
+                .map(|due_page| due_page.page_key.address().as_str())
+                .collect::<Vec<_>>(),
+            expected_addresses,
+            "page_size {page_size}"
+        );
+    }
 
     let missing_yesterday_id = insert_unmerged_anime(&pool).await;
     let missing_last_week_id = insert_unmerged_anime(&pool).await;
