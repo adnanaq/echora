@@ -4345,5 +4345,17 @@ async fn delete_anime_several_dependents_of_each_kind_writes_events_in_id_order(
         .await
         .expect("read notified entities");
         assert_eq!(notified_ids, expected_ids, "{subject}");
+
+        // Rows written by one statement of a transaction share its command ID, `cmin`.
+        let statement_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(DISTINCT cmin::text) FROM outbox
+             WHERE subject = $1 AND traceparent = $2",
+        )
+        .bind(subject)
+        .bind(traceparent)
+        .fetch_one(&pool)
+        .await
+        .expect("count insert statements");
+        assert_eq!(statement_count, 1, "{subject}");
     }
 }

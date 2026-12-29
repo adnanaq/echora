@@ -30,7 +30,7 @@ use crate::defined_term::{
     DefinedTermInput, DefinedTermTable, build_defined_term_columns, upsert_defined_terms,
     validate_defined_terms,
 };
-use crate::outbox::insert_catalogue_outbox_event;
+use crate::outbox::insert_catalogue_outbox_events;
 use crate::provider_page::{
     NamedPageDetails, collect_named_page_details, parse_page_key, record_page_sources,
     record_referenced_page_sources,
@@ -508,11 +508,10 @@ pub async fn save_character(
         CatalogueChange::Updated
     };
     let subject = catalogue_subject(EntityType::Character, catalogue_change);
-    insert_catalogue_outbox_event(
+    insert_catalogue_outbox_events(
         &mut tx,
         subject,
-        input.character_id,
-        next_version,
+        &[(input.character_id, next_version)],
         None,
         now,
         input.traceparent.as_deref(),
@@ -1139,20 +1138,20 @@ pub(crate) async fn notify_characters_naming_anime_pages(
     recompute_characters_graph_edges(tx, &character_ids).await?;
 
     let transaction_time = crate::read_transaction_time(tx).await?;
-    for updated_character in &updated_characters {
-        if updated_character.is_merged {
-            insert_catalogue_outbox_event(
-                tx,
-                catalogue_subject(EntityType::Character, CatalogueChange::Updated),
-                updated_character.id,
-                updated_character.version,
-                None,
-                transaction_time,
-                traceparent,
-            )
-            .await?;
-        }
-    }
+    let outbox_events: Vec<(Uuid, i64)> = updated_characters
+        .iter()
+        .filter(|updated_character| updated_character.is_merged)
+        .map(|updated_character| (updated_character.id, updated_character.version))
+        .collect();
+    insert_catalogue_outbox_events(
+        tx,
+        catalogue_subject(EntityType::Character, CatalogueChange::Updated),
+        &outbox_events,
+        None,
+        transaction_time,
+        traceparent,
+    )
+    .await?;
     Ok(u64::try_from(updated_characters.len()).unwrap_or(u64::MAX))
 }
 

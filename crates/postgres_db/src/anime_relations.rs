@@ -385,19 +385,15 @@ pub(crate) async fn bump_anime_versions_and_notify(
         .collect();
     outbox_events.sort_unstable_by_key(|(anime_id, _)| *anime_id);
 
-    for (anime_id, version) in outbox_events {
-        crate::outbox::insert_catalogue_outbox_event(
-            tx,
-            catalogue_subject(EntityType::Anime, CatalogueChange::Updated),
-            anime_id,
-            version,
-            None,
-            transaction_time,
-            traceparent,
-        )
-        .await?;
-    }
-    Ok(())
+    crate::outbox::insert_catalogue_outbox_events(
+        tx,
+        catalogue_subject(EntityType::Anime, CatalogueChange::Updated),
+        &outbox_events,
+        None,
+        transaction_time,
+        traceparent,
+    )
+    .await
 }
 
 /// Links `page_key` to a work as a source page, so relations pointing at the page now reach the work.

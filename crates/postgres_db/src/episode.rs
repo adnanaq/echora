@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 use crate::anime::{FieldCorrectionRecord, LoadedSourcePage, decompress_body, to_proto_timestamp};
 use crate::anime_details::sort_unique_strings;
-use crate::outbox::{insert_catalogue_outbox_event, insert_outbox_row};
+use crate::outbox::{OutboxRow, insert_catalogue_outbox_events, insert_outbox_rows};
 use crate::provider_page::{parse_page_key, record_page_sources, record_referenced_page_sources};
 use crate::{Error, PageResponse, PageSource};
 use crate::{begin_read_snapshot, read_transaction_time};
@@ -586,11 +586,10 @@ pub async fn save_episode(
         CatalogueChange::Updated
     };
     let subject = catalogue_subject(EntityType::Episode, catalogue_change);
-    insert_catalogue_outbox_event(
+    insert_catalogue_outbox_events(
         &mut tx,
         subject,
-        input.episode_id,
-        next_version,
+        &[(input.episode_id, next_version)],
         Some(existing.anime_id),
         now,
         input.traceparent.as_deref(),
@@ -1027,16 +1026,13 @@ pub async fn mark_episode_aired(
         episode_number: row.episode_number,
         aired_at: row.aired_at.map(to_proto_timestamp),
     };
-    insert_outbox_row(
-        &mut tx,
+    let outbox_row = OutboxRow {
         event_id,
-        EPISODE_AIRED_SUBJECT,
-        episode_id,
-        row.version,
-        &notification.encode_to_vec(),
-        traceparent,
-    )
-    .await?;
+        entity_id: episode_id,
+        version: row.version,
+        payload: notification.encode_to_vec(),
+    };
+    insert_outbox_rows(&mut tx, EPISODE_AIRED_SUBJECT, &[outbox_row], traceparent).await?;
 
     tx.commit().await?;
     Ok(MarkEpisodeAiredOutcome { has_notified: true })
@@ -1150,18 +1146,15 @@ pub(crate) async fn soft_delete_episodes(
     .execute(&mut **tx)
     .await?;
 
-    for &(episode_id, version) in &deleted_episodes {
-        insert_catalogue_outbox_event(
-            tx,
-            catalogue_subject(EntityType::Episode, CatalogueChange::Deleted),
-            episode_id,
-            version,
-            Some(anime_id),
-            now,
-            traceparent,
-        )
-        .await?;
-    }
+    insert_catalogue_outbox_events(
+        tx,
+        catalogue_subject(EntityType::Episode, CatalogueChange::Deleted),
+        &deleted_episodes,
+        Some(anime_id),
+        now,
+        traceparent,
+    )
+    .await?;
     Ok(deleted_episodes)
 }
 
