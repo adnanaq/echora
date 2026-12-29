@@ -2316,6 +2316,7 @@ async fn apply_source_owner_changes(
     notify_characters_naming_anime_pages(
         transaction,
         &changed_source_pages,
+        notification.transaction_time,
         notification.traceparent,
     )
     .await?;

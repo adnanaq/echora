@@ -11,6 +11,7 @@ use uuid::Uuid;
 use crate::advisory_locks::{LockMode, lock_advisory_keys};
 use crate::anime_details::sort_unique_strings;
 use crate::anime_relation_type::invert_anime_relation_type;
+use crate::character::notify_characters_naming_anime_pages;
 use crate::error::Error;
 use crate::graph_projection::{
     recompute_anime_pair_graph_edges, sync_company_graph_edges, sync_source_material_graph_edges,
@@ -507,7 +508,7 @@ pub(crate) async fn link_anime_source_page_in_tx(
     )
     .await?;
 
-    crate::character::notify_characters_naming_anime_pages(tx, &locked_pages, None).await?;
+    notify_characters_naming_anime_pages(tx, &locked_pages, transaction_time, None).await?;
     let relating_count = u64::try_from(relating_anime_ids.len()).unwrap_or(u64::MAX);
     let affected_pairs: BTreeSet<(Uuid, Uuid)> = relating_anime_ids
         .into_iter()

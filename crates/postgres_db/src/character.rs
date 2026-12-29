@@ -1080,8 +1080,8 @@ pub(crate) async fn recompute_character_graph_edges(
 ///
 /// Each affected undeleted character is locked once in ascending ID order, gets a single
 /// version bump, has its `FEATURES`/`APPEARS_IN` graph edges recomputed, and—once merged—gets
-/// one `character.updated` outbox event carrying `traceparent`. The caller must hold exclusive
-/// advisory locks on every page in `anime_pages`.
+/// one `character.updated` outbox event carrying `transaction_time` and `traceparent`. The
+/// caller must hold exclusive advisory locks on every page in `anime_pages`.
 ///
 /// # Errors
 ///
@@ -1089,6 +1089,7 @@ pub(crate) async fn recompute_character_graph_edges(
 pub(crate) async fn notify_characters_naming_anime_pages(
     tx: &mut Transaction<'_, Postgres>,
     anime_pages: &BTreeSet<(Provider, &str)>,
+    transaction_time: DateTime<Utc>,
     traceparent: Option<&str>,
 ) -> Result<u64, Error> {
     if anime_pages.is_empty() {
@@ -1137,7 +1138,6 @@ pub(crate) async fn notify_characters_naming_anime_pages(
 
     recompute_characters_graph_edges(tx, &character_ids).await?;
 
-    let transaction_time = crate::read_transaction_time(tx).await?;
     let outbox_events: Vec<(Uuid, i64)> = updated_characters
         .iter()
         .filter(|updated_character| updated_character.is_merged)
