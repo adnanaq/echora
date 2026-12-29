@@ -2542,12 +2542,9 @@ async fn provider_page_delete_refused_until_its_approval_requests_are_deleted(
         .execute(&mut *transaction)
         .await
         .unwrap_err();
-    assert_eq!(
-        foreign_key_refusal
-            .as_database_error()
-            .and_then(|error| error.constraint()),
-        Some("dead_page_review_page_fkey")
-    );
+    let foreign_key_refusal = foreign_key_refusal.as_database_error().unwrap();
+    assert_eq!(foreign_key_refusal.code(), refusal.code());
+    assert_eq!(foreign_key_refusal.constraint(), refusal.constraint());
     transaction.rollback().await?;
 
     sqlx::query("DELETE FROM approval_request WHERE id = ANY($1)")
