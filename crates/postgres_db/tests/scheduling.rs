@@ -18,6 +18,7 @@ use postgres_db::{
 };
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+use tracing_test::traced_test;
 use uuid::Uuid;
 
 use crate::support::{
@@ -2455,4 +2456,59 @@ async fn list_due_entities_exempts_ongoing_works_from_age_and_skips_future_episo
         list_all_due_ids(&pool, EntityType::Character, cutoff).await,
         vec![ongoing_char]
     );
+}
+
+#[traced_test]
+#[sqlx::test(migrations = "./migrations")]
+async fn list_due_pages_reads_again_only_when_malformed_page_filled_batch(pool: PgPool) {
+    let month_ago = Utc::now() - Duration::days(30);
+    for (address, fetched_at) in [
+        ("bad", None),
+        ("901", Some(month_ago)),
+        ("902", Some(month_ago)),
+    ] {
+        let anime_id = insert_unmerged_anime(&pool).await;
+        insert_page(&pool, "anidb", "anime", address, fetched_at, false, None, 0).await;
+        sqlx::query("INSERT INTO anime_source (anime_id, provider, entity_type, address) VALUES ($1, 'anidb', 'anime', $2)")
+            .bind(anime_id)
+            .bind(address)
+            .execute(&pool)
+            .await
+            .expect("link the page");
+    }
+
+    for (page_size, expected_addresses, total_queries, total_warnings) in [
+        (1, ["901"].as_slice(), 2, 1),
+        (3, &["901", "902"], 4, 2),
+        (4, &["901", "902"], 5, 3),
+    ] {
+        let due_pages = list_due_pages(&pool, Provider::AniDb, Duration::days(7), page_size)
+            .await
+            .expect("list the due pages");
+        assert_eq!(
+            due_pages
+                .iter()
+                .map(|due_page| due_page.page_key.address().as_str())
+                .collect::<Vec<_>>(),
+            expected_addresses,
+            "page_size {page_size}"
+        );
+
+        logs_assert(|log_lines: &[&str]| {
+            let count_lines =
+                |text: &str| log_lines.iter().filter(|line| line.contains(text)).count();
+            let logged_counts = (
+                count_lines("sqlx::query: summary=\"SELECT page.provider"),
+                count_lines("skipping malformed page key"),
+            );
+            if logged_counts == (total_queries, total_warnings) {
+                Ok(())
+            } else {
+                Err(format!(
+                    "page_size {page_size}: expected {total_queries} queries and \
+                     {total_warnings} warnings so far, found {logged_counts:?}"
+                ))
+            }
+        });
+    }
 }

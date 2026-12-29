@@ -992,9 +992,11 @@ pub async fn list_due_pages(
                 None => malformed_addresses.push(page_row.address),
             }
         }
-        // A malformed page is never fetched, so it stays first in the order. Reading again without
-        // it keeps such pages from filling the list and hiding every other due page.
-        if due_pages.len() == row_count {
+        // A malformed page is never fetched, so it stays first in the order. Reading a full batch
+        // again without it keeps such pages from hiding every other due page. A batch that is not
+        // full already holds the last due page.
+        let is_last_batch = usize::try_from(page_size).is_ok_and(|limit| row_count < limit);
+        if is_last_batch || due_pages.len() == row_count {
             return Ok(due_pages);
         }
     }
