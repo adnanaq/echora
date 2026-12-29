@@ -498,8 +498,11 @@ async fn read_theme_songs(
             Some(ThemeSongKind::Ending) => ending_themes.push(theme_song),
             None => {
                 return Err(Error::corrupt_data(format!(
-                    "song kind {:?} of anime {anime_id} names no theme song list",
-                    song_row.song_kind
+                    "song kind {:?} of anime {anime_id} names no theme song list; \
+                     expected {} or {}",
+                    song_row.song_kind,
+                    ThemeSongKind::Opening.as_lookup_text(),
+                    ThemeSongKind::Ending.as_lookup_text()
                 )));
             }
         }
@@ -756,7 +759,7 @@ async fn read_related_anime(
         r#"
         SELECT relation.provider AS "provider!: Provider",
                relation.relation_type AS "relation_type!: AnimeRelationType",
-               relation.to_page_provider AS "to_page_provider!",
+               relation.to_page_provider AS "to_page_provider!: Provider",
                relation.to_page_address AS "to_page_address!",
                target_page.source AS "target_page_source?",
                target_page.title AS "target_page_title?",

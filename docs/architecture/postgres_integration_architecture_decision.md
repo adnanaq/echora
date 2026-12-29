@@ -315,7 +315,7 @@ Sources: [Rust API Guidelines checklist](https://rust-lang.github.io/api-guideli
 | Ports behind a `Clone` struct | `CatalogueDataPort`, `WorkflowStarterPort` and `SeedLoadDataPort` in `UpdateServicePorts`, with `NoopPort` behind `test-util`, and their clients in `update_service/src/grpc_clients.rs` | The same `BoxFuture` traits, struct and fakes for `BackendPorts` and the users ports |
 | Types that check their value | `Address` and `PageKey` in `echora_domain`, `StreamReplicas` in `event_bus` | `EntityUuid`, `CanonicalEmail`, `SessionTokenHash`, `OtpPurpose`, `SafeModePolicy`, `ChangeOrigin` |
 | Opaque errors, mapped once | `common`, `postgres_db` and `temporal_workflows` errors, mapped in `map_db_error` and `map_grpc_status` | Private kind, `Backtrace` and `is_*()` checks, with one mapper per transport |
-| Exhaustive proto mapping | `postgres_service/src/anime_mapping.rs`, with `wildcard_enum_match_arm = "deny"` | The mappers of both services |
+| Exhaustive proto mapping | `echora_domain/src/proto.rs` for lookup values and `postgres_service/src/anime_mapping.rs` for messages, with `wildcard_enum_match_arm = "deny"` | The mappers of both services |
 | Outbox with a supervised relay | `postgres_db/src/outbox.rs` and `postgres_service/src/outbox_relay.rs`, on a pool of one connection | A separate pool or worker for the job that folds watch counters |
 | One lock order, version checks | `postgres_db/src/advisory_locks.rs`, `expected_version`, `record_hash` | Any watchlist or merge change that locks several rows |
 | Settings from a lookup, telemetry flushed on drop | `from_env`, `from_sources` and `from_lookup` in `common/src/config.rs`, and `TelemetryGuard` | `BackendSettings` and `UsersSettings` |
@@ -413,6 +413,30 @@ None of these loses or corrupts data today. The issue that fixes each one is in 
 Many long functions are mostly SQL text or field lists. Split where responsibilities differ, not to meet a number. `service.rs` keeps the gRPC trait implementation as a thin dispatcher over handler modules for writes, detail reads, browsing, graph and approvals, since Milestone 1 adds more than ten read RPCs to it.
 
 ~~**M12. Closed value sets are passed as strings.** (ECHO-207)~~ ~~`db/anime.rs:109-117`, `db/episode.rs:89`, `db/anime_relations.rs:29-99`, `db/anime_details.rs:91-100`. Providers are read as text and then parsed (`db/anime.rs:275`, `db/episode.rs:269`, `db/character.rs:216`), although other queries already decode straight into `Provider`.~~
+
+#### Review of ECHO-207
+
+Every finding was reproduced on the branch before it was accepted. "Also on main" means the behaviour is older than ECHO-207.
+
+| Finding | Assessment | Result |
+| --- | --- | --- |
+| B1. `SourceMaterialRelationType` has no proto conversion | Correct, but minor. A value added to this proto enum did not fail the build, while one added to `CompanyRole` did. No message field uses the enum, since related source material is a map with text keys. Also on main | Fixed. All nine lookup enums the proto defines are converted in one place |
+| M1. `CharacterRole` is not compared with its table | Correct, but minor. A misspelled role passed both tests named in the issue and failed four others | Fixed. A new test also compares all ten enums with their tables in both directions, so a value that only the database has is found too |
+| M2. Errors leave out the request field | Correct. Also on main | Fixed for providers, page keys and `anime.entity_type`. The message names the field, the refused value and the accepted ones |
+| M3. An optional enum number is converted twice | Correct, but minor. Only set or unknown values were converted twice | Fixed with one `match` |
+| M4. A refused value allocates its list of choices | Correct, but overstated. It cost one allocation and under 50 ns, a valid value cost nothing, and no sender of unspecified values was found | Fixed. Each enum builds its list once and every error shares it |
+| M5. Page response loaders report a corrupt provider as a database error | Correct, but not reachable through an RPC today, because an earlier query in the same snapshot fails first. ECHO-207 introduced it | Fixed in the anime, character and episode loaders, with a test for each |
+| M5. A relation's target provider is read as text | Correct. A read accepted a provider the code does not know. Also on main | Fixed. The read returns `DATA_LOSS` and names the work |
+| M6. A test helper exists twice | Correct. Also on main | Fixed. Both modules use `test_lookup.rs` |
+| N1. Repeated `#[doc(inline)]` | Correct | Fixed |
+| N2. The M12 row under [[#Tests that must be changed on purpose]] is not struck through | Correct | Fixed |
+| N3. `# Errors` sections leave out corrupt data | Correct for both episode reads and `save_anime_in_tx` | Fixed |
+| N4. `postgres_db` has no test for a corrupt episode character role | Correct. Only a `postgres_service` test noticed a broken message | Fixed with one test that covers both episode reads |
+| N5. `LookupValueError` lacks `is_unknown_*` checks | Optional. No caller needs to tell these cases apart, and `KeyError` also has a check that exists without the `proto` feature | Not changed |
+| N6. Error constructors are not named verb first | A judgement call. The written naming rule supports it, although `KeyError` uses the shorter style | Changed to `new_unknown_text`, `new_unknown_number` and `new_unspecified` |
+| N7. Error messages repeat the refused value | Correct for a stored status. The two other messages show the caller's original spelling, which the inner error does not have | Fixed for the stored status only |
+| N8. The theme song kind error lists no accepted values | Correct. Also on main | Fixed |
+| N9. The lookup enums have no `AsRef<str>` | Optional. No caller needs it | Not changed |
 
 **M13. Write models double as read models.** (ECHO-209) `*Input` types are returned from reads (`db/anime_reads.rs:15-21`, `60-159`; `db/episode_reads.rs:47-51`; `svc/read_mapping.rs:5-11`). One field is always empty on that path: `title: None` at `db/anime_reads.rs:918`.
 
@@ -578,7 +602,7 @@ These pin behaviour that a planned fix changes. A failure here is expected; a fa
 | M7 | Inline tests move with their rule. Many check exact message text, such as `relink_pages_rename_refused_requests_return_meaningful_errors` |
 | ~~M8~~ | ~~The empty-character hash, and the character tests that check the `1:` prefix~~ |
 | M10 | Tests that exercise only a test helper: `link_anime_source_page_*`, `concurrent_link_anime_source_page_on_mutually_related_works_never_deadlocks`, `delete_episode_soft_deletes_cleans_links_and_writes_outbox` |
-| M12 | `build_visible_*_unknown_*_returns_internal`, `read_enum_number_*`. With typed records these states cannot be built, so the check moves to decoding |
+| ~~M12~~ | ~~`build_visible_*_unknown_*_returns_internal`, `read_enum_number_*`. With typed records these states cannot be built, so the check moves to decoding~~ |
 | M13 | Read tests that compare results with `*Input` values, such as `read_visible_anime_returns_every_saved_field` |
 | ~~L3~~ | ~~`map_entity_type_proto_numbers_return_entity_types`, which pins the `relation_claim` text~~ |
 | ~~L4~~ | ~~`build_page_observation_unset_or_unknown_key_value_lists_accepted_values`, which pins the `invalid argument: ` prefix added by the detour~~ |

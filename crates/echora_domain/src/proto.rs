@@ -5,6 +5,7 @@
 //! then the address.
 
 use std::fmt;
+use std::sync::LazyLock;
 
 use echora_protos::shared_proto::v1::{
     self as shared_proto, EntityType as ProtoEntityType, PageKey as ProtoPageKey,
@@ -14,7 +15,8 @@ use crate::error::write_choices;
 use crate::lookup_enum::ProtoEnumChoice;
 use crate::{
     AnimeRating, AnimeRelationType, AnimeSeason, AnimeStatus, AnimeType, CharacterRole,
-    CompanyRole, EntityType, KeyError, LookupValueError, PageKey, Provider, SourceMaterialType,
+    CompanyRole, EntityType, KeyError, LookupValueError, PageKey, Provider,
+    SourceMaterialRelationType, SourceMaterialType,
 };
 
 /// Lists every `shared_proto.v1.EntityType` a request may name, with its number.
@@ -119,6 +121,19 @@ where
 macro_rules! impl_proto_conversions {
     ($($enum_name:ident { $($variant:ident),+ $(,)? })+) => {
         $(
+            impl $enum_name {
+                /// Lists the accepted proto values, built once for every error that shows them.
+                fn list_proto_choices() -> &'static [ProtoEnumChoice] {
+                    static PROTO_CHOICES: LazyLock<Vec<ProtoEnumChoice>> = LazyLock::new(|| {
+                        build_proto_choices(
+                            &$enum_name::ALL,
+                            shared_proto::$enum_name::as_str_name,
+                        )
+                    });
+                    &PROTO_CHOICES
+                }
+            }
+
             impl From<$enum_name> for shared_proto::$enum_name {
                 fn from(lookup_value: $enum_name) -> Self {
                     match lookup_value {
@@ -133,12 +148,9 @@ macro_rules! impl_proto_conversions {
                 fn try_from(proto_value: shared_proto::$enum_name) -> Result<Self, Self::Error> {
                     match proto_value {
                         shared_proto::$enum_name::Unspecified => {
-                            Err(LookupValueError::unspecified(
+                            Err(LookupValueError::new_unspecified(
                                 stringify!($enum_name),
-                                build_proto_choices(
-                                    &Self::ALL,
-                                    shared_proto::$enum_name::as_str_name,
-                                ),
+                                Self::list_proto_choices(),
                             ))
                         }
                         $(shared_proto::$enum_name::$variant => Ok(Self::$variant),)+
@@ -152,13 +164,10 @@ macro_rules! impl_proto_conversions {
                 fn try_from(enum_number: i32) -> Result<Self, Self::Error> {
                     shared_proto::$enum_name::try_from(enum_number)
                         .map_err(|_| {
-                            LookupValueError::unknown_number(
+                            LookupValueError::new_unknown_number(
                                 stringify!($enum_name),
                                 enum_number,
-                                build_proto_choices(
-                                    &Self::ALL,
-                                    shared_proto::$enum_name::as_str_name,
-                                ),
+                                Self::list_proto_choices(),
                             )
                         })?
                         .try_into()
@@ -264,6 +273,18 @@ impl_proto_conversions! {
         SpinOff,
         Summary,
     }
+    SourceMaterialRelationType {
+        Adaptation,
+        Source,
+        SpinOff,
+        Alternative,
+        Other,
+        Character,
+        Sequel,
+        Prequel,
+        ParentStory,
+        SideStory,
+    }
 }
 
 impl From<&PageKey> for ProtoPageKey {
@@ -362,6 +383,9 @@ mod tests {
         assert_proto_numbers_round_trip::<_, shared_proto::AnimeRelationType>(
             &AnimeRelationType::ALL,
         );
+        assert_proto_numbers_round_trip::<_, shared_proto::SourceMaterialRelationType>(
+            &SourceMaterialRelationType::ALL,
+        );
     }
 
     fn assert_unset_and_unknown_numbers_refused<E>(enum_name: &str)
@@ -403,6 +427,14 @@ mod tests {
     }
 
     #[test]
+    fn list_proto_choices_repeated_calls_share_one_list() {
+        assert!(std::ptr::eq(
+            AnimeSeason::list_proto_choices(),
+            AnimeSeason::list_proto_choices()
+        ));
+    }
+
+    #[test]
     fn lookup_enum_try_from_unspecified_or_unknown_number_returns_distinct_errors() {
         assert_unset_and_unknown_numbers_refused::<AnimeType>("AnimeType");
         assert_unset_and_unknown_numbers_refused::<AnimeStatus>("AnimeStatus");
@@ -412,6 +444,9 @@ mod tests {
         assert_unset_and_unknown_numbers_refused::<CharacterRole>("CharacterRole");
         assert_unset_and_unknown_numbers_refused::<CompanyRole>("CompanyRole");
         assert_unset_and_unknown_numbers_refused::<AnimeRelationType>("AnimeRelationType");
+        assert_unset_and_unknown_numbers_refused::<SourceMaterialRelationType>(
+            "SourceMaterialRelationType",
+        );
     }
 
     #[test]

@@ -185,7 +185,7 @@ fn map_statistics(
                     .map(map_contextual_rank)
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(AnimeStatisticsInput {
-                    provider: parse_provider(&provider)?,
+                    provider: parse_provider(&provider, "anime.statistics")?,
                     score: score.map(f64::from),
                     scored_by: opt_i64_to_i32(scored_by, "statistics.scored_by")?,
                     members: opt_i64_to_i32(members, "statistics.members")?,
@@ -834,7 +834,7 @@ mod tests {
         assert!(
             status
                 .message()
-                .starts_with("unknown provider \"myanimelist\"; expected mal, "),
+                .starts_with("anime.statistics: unknown provider \"myanimelist\"; expected mal, "),
             "{status:?}"
         );
     }

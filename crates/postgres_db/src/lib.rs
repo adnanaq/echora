@@ -103,7 +103,6 @@ pub use episode_reads::{
 #[doc(inline)]
 pub use error::Error;
 #[doc(inline)]
-#[doc(inline)]
 pub use outbox::{
     ClaimedOutboxRow, ParkedOutboxRow, claim_outbox_rows, mark_outbox_rows_published,
     record_outbox_publish_failures, release_outbox_claims,

@@ -120,7 +120,8 @@ struct EpisodeDetails {
 /// # Errors
 ///
 /// Returns [`Error::not_found`] when the episode does not exist, is deleted,
-/// or has not been merged yet, or a database error if querying PostgreSQL fails.
+/// or has not been merged yet, [`Error::is_corrupt_data`] when a stored character role cannot be
+/// read, or a database error if querying PostgreSQL fails.
 pub async fn read_visible_episode(
     pool: &PgPool,
     episode_id: Uuid,
@@ -164,7 +165,8 @@ pub async fn read_visible_episode(
 ///
 /// # Errors
 ///
-/// Returns a database error if querying PostgreSQL fails.
+/// Returns [`Error::is_corrupt_data`] when a stored character role cannot be read, or a database
+/// error if querying PostgreSQL fails.
 pub async fn list_visible_episodes(
     pool: &PgPool,
     anime_id: Uuid,

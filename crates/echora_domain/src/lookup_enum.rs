@@ -61,7 +61,7 @@ macro_rules! define_lookup_enum {
             fn from_str(raw: &str) -> Result<Self, Self::Err> {
                 match raw {
                     $($lookup_text => Ok(Self::$variant),)+
-                    unknown => Err(LookupValueError::unknown_text(
+                    unknown => Err(LookupValueError::new_unknown_text(
                         $lookup_table,
                         unknown,
                         &[$($lookup_text),+],
@@ -257,12 +257,12 @@ enum LookupValueErrorKind {
     UnknownNumber {
         proto_enum: &'static str,
         enum_number: i32,
-        choices: Vec<ProtoEnumChoice>,
+        choices: &'static [ProtoEnumChoice],
     },
     #[cfg(feature = "proto")]
     Unspecified {
         proto_enum: &'static str,
-        choices: Vec<ProtoEnumChoice>,
+        choices: &'static [ProtoEnumChoice],
     },
 }
 
@@ -283,7 +283,7 @@ impl fmt::Display for ProtoEnumChoice {
 
 impl LookupValueError {
     /// Creates an error for a text `lookup_table` does not hold.
-    fn unknown_text(
+    fn new_unknown_text(
         lookup_table: &'static str,
         text: &str,
         choices: &'static [&'static str],
@@ -299,10 +299,10 @@ impl LookupValueError {
 
     /// Creates an error for a number `proto_enum` does not define.
     #[cfg(feature = "proto")]
-    pub(crate) const fn unknown_number(
+    pub(crate) const fn new_unknown_number(
         proto_enum: &'static str,
         enum_number: i32,
-        choices: Vec<ProtoEnumChoice>,
+        choices: &'static [ProtoEnumChoice],
     ) -> Self {
         Self {
             kind: LookupValueErrorKind::UnknownNumber {
@@ -315,9 +315,9 @@ impl LookupValueError {
 
     /// Creates an error for the unspecified value of `proto_enum`, which names no value.
     #[cfg(feature = "proto")]
-    pub(crate) const fn unspecified(
+    pub(crate) const fn new_unspecified(
         proto_enum: &'static str,
-        choices: Vec<ProtoEnumChoice>,
+        choices: &'static [ProtoEnumChoice],
     ) -> Self {
         Self {
             kind: LookupValueErrorKind::Unspecified {

@@ -294,8 +294,8 @@ async fn load_episode_pages(
 ///
 /// # Errors
 ///
-/// Returns a database error when the query fails, or a corrupt-data error when a stored body
-/// cannot be decompressed.
+/// Returns a database error when the query fails, or a corrupt-data error when a stored page's
+/// provider or entity type is unknown or a stored body cannot be decompressed.
 async fn load_episode_responses_by_page(
     tx: &mut Transaction<'_, Postgres>,
     episode_id: Uuid,
@@ -319,7 +319,13 @@ async fn load_episode_responses_by_page(
         episode_id
     )
     .fetch_all(&mut **tx)
-    .await?;
+    .await
+    .map_err(|err| {
+        Error::from_typed_query(
+            err,
+            format_args!("source page response of episode {episode_id}"),
+        )
+    })?;
 
     let mut responses_by_page: HashMap<(Provider, String), Vec<PageResponse>> = HashMap::new();
     for row in response_rows {
@@ -2076,5 +2082,49 @@ mod tests {
         .unwrap_err();
         assert!(conflict_err.is_invalid_argument());
         conflict_tx.rollback().await.unwrap();
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn load_episode_responses_by_page_unknown_provider_returns_corrupt_data(pool: PgPool) {
+        let anime_id = Uuid::now_v7();
+        let episode_id = Uuid::now_v7();
+        for damage in [
+            "INSERT INTO provider VALUES ('crunchyroll')".to_owned(),
+            format!("INSERT INTO anime (id) VALUES ('{anime_id}')"),
+            format!(
+                "INSERT INTO episode (id, anime_id, episode_number)
+                 VALUES ('{episode_id}', '{anime_id}', 1)"
+            ),
+            "INSERT INTO provider_page (provider, entity_type, address)
+             VALUES ('crunchyroll', 'episode', '21')"
+                .to_owned(),
+            "INSERT INTO provider_page_response
+                 (provider, entity_type, address, request_name, content_type, body)
+             VALUES ('crunchyroll', 'episode', '21', 'page', 'text/html', '')"
+                .to_owned(),
+            format!(
+                "INSERT INTO episode_source (episode_id, provider, entity_type, address)
+                 VALUES ('{episode_id}', 'crunchyroll', 'episode', '21')"
+            ),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(damage))
+                .execute(&pool)
+                .await
+                .expect("store a page of a provider the code does not know");
+        }
+
+        let mut tx = pool.begin().await.expect("begin");
+        let load_error = load_episode_responses_by_page(&mut tx, episode_id)
+            .await
+            .expect_err("unknown provider");
+
+        assert!(load_error.is_corrupt_data(), "{load_error}");
+        assert!(
+            load_error.to_string().starts_with(&format!(
+                "corrupt stored data: source page response of episode {episode_id}: \
+                 unknown provider \"crunchyroll\"; expected mal, "
+            )),
+            "{load_error}"
+        );
     }
 }

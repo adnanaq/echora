@@ -11,6 +11,8 @@ mod read_mapping;
 mod record_hash;
 mod service;
 #[cfg(test)]
+mod test_lookup;
+#[cfg(test)]
 mod test_nats;
 
 use std::time::Duration;

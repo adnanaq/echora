@@ -76,7 +76,10 @@ pub fn build_episode_references(
                                 })
                                 .transpose()?;
                             Ok(EpisodeListEntry {
-                                provider: parse_provider(&provider)?,
+                                provider: parse_provider(
+                                    &provider,
+                                    "episodes.list_entries.provider",
+                                )?,
                                 title: entry_title,
                                 aired_at: parsed_aired_at,
                                 duration_seconds,

@@ -20,8 +20,8 @@ use crate::episode_mapping::build_episode_references;
 use crate::record_hash::{HashedRecord, RecordFields, compute_record_hash};
 use crate::service::postgres_service_proto::v1::SaveAnimeRequest;
 use crate::service::shared_proto::v1::{
-    AiredDates, Anime, AnimeImages, DefinedTerm, EntityType, EpisodeReference, ProductionStaff,
-    RelationClaim, ScoreCalculations, StaffMember, StaffMemberList, ThemeEntry,
+    AiredDates, Anime, AnimeImages, DefinedTerm, EpisodeReference, ProductionStaff, RelationClaim,
+    ScoreCalculations, StaffMember, StaffMemberList, ThemeEntry,
 };
 use crate::service::{
     map_enum_number, map_optional_enum_number, parse_page_sources, parse_uuid_arg,
@@ -634,23 +634,22 @@ pub(crate) fn parse_proto_timestamp(
         .ok_or_else(|| Status::invalid_argument(format!("{field_name} is out of range")))
 }
 
-/// Checks that a work's entity type is `ANIME`.
+/// Checks that a work's entity type is `ANIME` or left unset.
 ///
 /// # Errors
 ///
-/// Returns `INVALID_ARGUMENT` for any other entity type.
+/// Returns `INVALID_ARGUMENT` for any other entity type, naming the refused and accepted values.
 fn validate_entity_type(enum_number: i32) -> Result<(), Status> {
-    let Ok(entity_type) = EntityType::try_from(enum_number) else {
-        return Err(Status::invalid_argument(format!(
-            "unknown EntityType number {enum_number}"
-        )));
+    let refused_value = match DbEntityType::try_from(enum_number) {
+        Ok(DbEntityType::Anime) => return Ok(()),
+        Err(err) if err.is_unspecified_entity_type() => return Ok(()),
+        Ok(other_type @ (DbEntityType::Character | DbEntityType::Episode)) => other_type.as_str(),
+        Err(_) => "an unknown EntityType",
     };
-    match entity_type {
-        EntityType::Unspecified | EntityType::Anime => Ok(()),
-        EntityType::Character | EntityType::Episode => Err(Status::invalid_argument(
-            "SaveAnime requires an ANIME entity_type",
-        )),
-    }
+    Err(Status::invalid_argument(format!(
+        "anime.entity_type: SaveAnime accepts only ENTITY_TYPE_ANIME (1) or an unset value, \
+         not {refused_value} ({enum_number})"
+    )))
 }
 
 #[cfg(test)]
@@ -663,8 +662,10 @@ mod tests {
     use super::*;
     use crate::record_hash::{assert_each_field_changes_hash, reset_field};
     use crate::service::shared_proto::v1::{
-        AnimeRating, AnimeSeason, AnimeStatus, AnimeType, SourceMaterialType,
+        AnimeRating, AnimeSeason, AnimeStatus, AnimeType, CharacterRole, EntityType,
+        SourceMaterialType,
     };
+    use crate::test_lookup::assert_lookup_values_exist;
     use uuid::Uuid;
 
     #[test]
@@ -762,7 +763,7 @@ mod tests {
     )]
     fn compute_save_record_hash_list_order_and_episode_page_urls_keep_hash() {
         use crate::service::shared_proto::v1::{
-            EntityType, EpisodeListEntry, PageKey, PageSource as ProtoPageSource, RelatedAnimeList,
+            EpisodeListEntry, PageKey, PageSource as ProtoPageSource, RelatedAnimeList,
         };
 
         let mut first_anime = Anime {
@@ -1004,23 +1005,6 @@ mod tests {
         assert_eq!(matching_id_input.anime_id, anime_id);
     }
 
-    async fn assert_lookup_values_exist(
-        pool: &sqlx::PgPool,
-        lookup_table: &str,
-        lookup_texts: Vec<&str>,
-    ) {
-        for lookup_text in lookup_texts {
-            let is_stored: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                "SELECT EXISTS(SELECT 1 FROM {lookup_table} WHERE value = $1)"
-            )))
-            .bind(lookup_text)
-            .fetch_one(pool)
-            .await
-            .expect("query the lookup table");
-            assert!(is_stored, "{lookup_table} lacks {lookup_text:?}");
-        }
-    }
-
     fn list_proto_lookup_texts<E>() -> Vec<&'static str>
     where
         E: TryFrom<i32> + Into<&'static str>,
@@ -1037,7 +1021,9 @@ mod tests {
         let rating_texts = list_proto_lookup_texts::<echora_domain::AnimeRating>();
         let season_texts = list_proto_lookup_texts::<echora_domain::AnimeSeason>();
         let source_material_texts = list_proto_lookup_texts::<echora_domain::SourceMaterialType>();
+        let character_role_texts = list_proto_lookup_texts::<echora_domain::CharacterRole>();
 
+        assert_eq!(character_role_texts.len(), CharacterRole::Unknown as usize);
         assert_eq!(type_texts.len(), AnimeType::Other as usize);
         assert_eq!(status_texts.len(), AnimeStatus::Cancelled as usize);
         assert_eq!(season_texts.len(), AnimeSeason::Winter as usize);
@@ -1050,11 +1036,12 @@ mod tests {
             .filter(|&enum_number| validate_entity_type(enum_number).is_ok())
             .count();
         assert_eq!(accepted_entity_type_count, 2);
-        assert_lookup_values_exist(&pool, "anime_type", type_texts).await;
-        assert_lookup_values_exist(&pool, "anime_status", status_texts).await;
-        assert_lookup_values_exist(&pool, "anime_rating", rating_texts).await;
-        assert_lookup_values_exist(&pool, "anime_season", season_texts).await;
-        assert_lookup_values_exist(&pool, "source_material_type", source_material_texts).await;
+        assert_lookup_values_exist(&pool, "anime_type", &type_texts).await;
+        assert_lookup_values_exist(&pool, "anime_status", &status_texts).await;
+        assert_lookup_values_exist(&pool, "anime_rating", &rating_texts).await;
+        assert_lookup_values_exist(&pool, "anime_season", &season_texts).await;
+        assert_lookup_values_exist(&pool, "source_material_type", &source_material_texts).await;
+        assert_lookup_values_exist(&pool, "character_role", &character_role_texts).await;
     }
 
     #[test]
@@ -1223,6 +1210,30 @@ mod tests {
             assert_eq!(input.rating, echora_domain::AnimeRating::Unknown);
             assert_eq!(input.season, None);
             assert_eq!(input.source_material, None);
+        }
+    }
+
+    #[test]
+    fn build_save_anime_input_refused_entity_type_names_field_and_accepted_value() {
+        for (entity_type, refused_value) in [
+            (EntityType::Character as i32, "character (2)"),
+            (EntityType::Episode as i32, "episode (3)"),
+            (999, "an unknown EntityType (999)"),
+        ] {
+            let status = map_test_anime(Anime {
+                entity_type,
+                ..build_valid_anime()
+            })
+            .expect_err("only a work is saved as one");
+
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert_eq!(
+                status.message(),
+                format!(
+                    "anime.entity_type: SaveAnime accepts only ENTITY_TYPE_ANIME (1) or an unset \
+                     value, not {refused_value}"
+                )
+            );
         }
     }
 

@@ -87,7 +87,7 @@ fn map_relation_claim(
         source,
         title,
     } = claim;
-    let claiming_provider = parse_provider(provider)?;
+    let claiming_provider = parse_provider(provider, "relation_claim.provider")?;
     let claimed_relation_type: AnimeRelationType =
         map_enum_number(*relation_type, "relation_claim.relation_type")?;
     let ProtoPageKey {
@@ -99,7 +99,8 @@ fn map_relation_claim(
             "relation_claim from {claiming_provider} requires target_page"
         ))
     })?;
-    let parsed_target_provider = parse_provider(target_provider)?;
+    let parsed_target_provider =
+        parse_provider(target_provider, "relation_claim.target_page.provider")?;
     let mapped_entity_type =
         map_entity_type(*entity_type, "relation_claim.target_page.entity_type")?;
     let page_key = match PageKey::new(parsed_target_provider, mapped_entity_type, address.as_str())
@@ -503,6 +504,7 @@ mod tests {
     use crate::service::shared_proto::v1::{
         AnimeRelationType, AnimeStatus, CompanyRole, EntityType, SourceMaterialType,
     };
+    use crate::test_lookup::assert_lookup_values_exist;
 
     fn parse_test_url(url_text: &str) -> Url {
         Url::parse(url_text).expect("valid URL")
@@ -788,23 +790,6 @@ mod tests {
         }
     }
 
-    async fn assert_lookup_values_exist(
-        pool: &sqlx::PgPool,
-        lookup_table: &str,
-        lookup_texts: Vec<&str>,
-    ) {
-        for lookup_text in lookup_texts {
-            let is_stored: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                "SELECT EXISTS(SELECT 1 FROM {lookup_table} WHERE value = $1)"
-            )))
-            .bind(lookup_text)
-            .fetch_one(pool)
-            .await
-            .expect("query the lookup table");
-            assert!(is_stored, "{lookup_table} lacks {lookup_text:?}");
-        }
-    }
-
     #[sqlx::test(migrations = "../postgres_db/migrations")]
     async fn lookup_text_every_relation_enum_value_exists_in_lookup_table(pool: sqlx::PgPool) {
         let relation_texts: Vec<&str> = (0..64)
@@ -833,21 +818,49 @@ mod tests {
         assert_eq!(relation_texts.len(), 15);
         assert_eq!(company_role_texts.len(), 4);
         assert_eq!(status_texts.len(), 5);
-        assert_lookup_values_exist(&pool, "anime_relation_type", relation_texts).await;
-        assert_lookup_values_exist(&pool, "company_role", company_role_texts).await;
-        assert_lookup_values_exist(&pool, "anime_status", status_texts).await;
+        assert_lookup_values_exist(&pool, "anime_relation_type", &relation_texts).await;
+        assert_lookup_values_exist(&pool, "company_role", &company_role_texts).await;
+        assert_lookup_values_exist(&pool, "anime_status", &status_texts).await;
         assert_lookup_values_exist(
             &pool,
             "source_material_relation_type",
-            SourceMaterialRelationType::ALL.map(Into::into).to_vec(),
+            &SourceMaterialRelationType::ALL.map(Into::into),
         )
         .await;
         assert_lookup_values_exist(
             &pool,
             "anime_image_type",
-            AnimeImageType::ALL.map(Into::into).to_vec(),
+            &AnimeImageType::ALL.map(Into::into),
         )
         .await;
+    }
+
+    #[test]
+    fn map_relation_claims_unknown_provider_names_request_field() {
+        for (provider, target_provider, field_name) in [
+            ("myanimelist", "mal", "relation_claim.provider"),
+            ("mal", "myanimelist", "relation_claim.target_page.provider"),
+        ] {
+            let claim = RelationClaim {
+                provider: provider.to_owned(),
+                relation_type: AnimeRelationType::Sequel as i32,
+                target_page: Some(ProtoPageKey {
+                    provider: target_provider.to_owned(),
+                    entity_type: EntityType::Anime as i32,
+                    address: "22".to_owned(),
+                }),
+                ..RelationClaim::default()
+            };
+            let status = map_relation_claims(Uuid::nil(), vec![claim]).expect_err(field_name);
+
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+            assert!(
+                status.message().starts_with(&format!(
+                    "{field_name}: unknown provider \"myanimelist\"; expected mal, "
+                )),
+                "{status}"
+            );
+        }
     }
 
     #[test]

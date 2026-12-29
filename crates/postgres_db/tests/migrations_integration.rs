@@ -129,6 +129,47 @@ async fn lookup_and_name_tables_migrate_and_seed_expected_rows(pool: PgPool) -> 
     Ok(())
 }
 
+#[sqlx::test(migrations = "./migrations")]
+async fn lookup_enums_hold_exactly_the_values_of_their_tables(pool: PgPool) -> Result<(), Error> {
+    let lookup_enums: [(&str, Vec<&str>); 10] = [
+        ("anime_type", AnimeType::ALL.map(Into::into).to_vec()),
+        ("anime_status", AnimeStatus::ALL.map(Into::into).to_vec()),
+        ("anime_rating", AnimeRating::ALL.map(Into::into).to_vec()),
+        ("anime_season", AnimeSeason::ALL.map(Into::into).to_vec()),
+        (
+            "source_material_type",
+            SourceMaterialType::ALL.map(Into::into).to_vec(),
+        ),
+        (
+            "character_role",
+            CharacterRole::ALL.map(Into::into).to_vec(),
+        ),
+        ("company_role", CompanyRole::ALL.map(Into::into).to_vec()),
+        (
+            "anime_relation_type",
+            AnimeRelationType::ALL.map(Into::into).to_vec(),
+        ),
+        (
+            "source_material_relation_type",
+            SourceMaterialRelationType::ALL.map(Into::into).to_vec(),
+        ),
+        (
+            "anime_image_type",
+            AnimeImageType::ALL.map(Into::into).to_vec(),
+        ),
+    ];
+    for (lookup_table, mut lookup_texts) in lookup_enums {
+        let stored_texts: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "SELECT value FROM {lookup_table} ORDER BY value COLLATE \"C\""
+        )))
+        .fetch_all(&pool)
+        .await?;
+        lookup_texts.sort_unstable();
+        assert_eq!(stored_texts, lookup_texts, "{lookup_table}");
+    }
+    Ok(())
+}
+
 /// Every language code the canonical model produced from the providers' cached pages,
 /// plus the tag shapes BCP 47 allows beyond them: variants, extensions and private use.
 const STANDARDIZED_LANGUAGE_CODES: [&str; 72] = [

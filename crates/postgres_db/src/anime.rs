@@ -326,8 +326,8 @@ async fn load_linked_pages(
 ///
 /// # Errors
 ///
-/// Returns a database error when the query fails, or a corrupt-data error when a stored body
-/// cannot be decompressed.
+/// Returns a database error when the query fails, or a corrupt-data error when a stored page's
+/// provider or entity type is unknown or a stored body cannot be decompressed.
 async fn load_source_responses_by_page(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
@@ -352,7 +352,13 @@ async fn load_source_responses_by_page(
         anime_id
     )
     .fetch_all(&mut **tx)
-    .await?;
+    .await
+    .map_err(|err| {
+        Error::from_typed_query(
+            err,
+            format_args!("source page response of anime {anime_id}"),
+        )
+    })?;
 
     let mut responses_by_page: HashMap<(Provider, EntityType, String), Vec<PageResponse>> =
         HashMap::new();
@@ -486,7 +492,8 @@ pub async fn save_anime(pool: &PgPool, input: &SaveAnimeInput) -> Result<SaveAni
 /// # Errors
 ///
 /// Returns a not-found error for a missing or deleted work, a version conflict when
-/// `expected_version` is stale, an invalid-argument error for invalid child rows, or a
+/// `expected_version` is stale, an invalid-argument error for invalid child rows, a
+/// corrupt-data error when the stored status or a stored relation cannot be read, or a
 /// database error when a query fails.
 async fn save_anime_in_tx(
     tx: &mut Transaction<'_, Postgres>,
@@ -727,10 +734,7 @@ async fn emit_anime_outbox_events(
         && stored_status != input.status.as_str()
     {
         let previous_status: AnimeStatus = stored_status.parse().map_err(|err| {
-            Error::corrupt_data_with_source(
-                format!("status {stored_status:?} of anime {}", input.anime_id),
-                err,
-            )
+            Error::corrupt_data_with_source(format!("status of anime {}", input.anime_id), err)
         })?;
         let notif_event_id = Uuid::now_v7();
         let notification = AnimeStatusChangedNotification {
@@ -1394,6 +1398,45 @@ mod tests {
         assert_eq!(
             status_notification.current_status(),
             ProtoAnimeStatus::Cancelled
+        );
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn load_source_responses_by_page_unknown_provider_returns_corrupt_data(pool: PgPool) {
+        let anime_id = Uuid::now_v7();
+        for damage in [
+            "INSERT INTO provider VALUES ('crunchyroll')".to_owned(),
+            format!("INSERT INTO anime (id) VALUES ('{anime_id}')"),
+            "INSERT INTO provider_page (provider, entity_type, address)
+             VALUES ('crunchyroll', 'anime', '21')"
+                .to_owned(),
+            "INSERT INTO provider_page_response
+                 (provider, entity_type, address, request_name, content_type, body)
+             VALUES ('crunchyroll', 'anime', '21', 'page', 'text/html', '')"
+                .to_owned(),
+            format!(
+                "INSERT INTO anime_source (anime_id, provider, entity_type, address)
+                 VALUES ('{anime_id}', 'crunchyroll', 'anime', '21')"
+            ),
+        ] {
+            sqlx::query(sqlx::AssertSqlSafe(damage))
+                .execute(&pool)
+                .await
+                .expect("store a page of a provider the code does not know");
+        }
+
+        let mut tx = pool.begin().await.expect("begin");
+        let load_error = load_source_responses_by_page(&mut tx, anime_id)
+            .await
+            .expect_err("unknown provider");
+
+        assert!(load_error.is_corrupt_data(), "{load_error}");
+        assert!(
+            load_error.to_string().starts_with(&format!(
+                "corrupt stored data: source page response of anime {anime_id}: \
+                 unknown provider \"crunchyroll\"; expected mal, "
+            )),
+            "{load_error}"
         );
     }
 }

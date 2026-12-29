@@ -783,7 +783,7 @@ impl PostgresService for PostgresGrpcService {
         request: Request<ListDuePagesRequest>,
     ) -> Result<Response<ListDuePagesResponse>, Status> {
         let req = request.into_inner();
-        let provider = parse_provider(&req.provider)?;
+        let provider = parse_provider(&req.provider, "provider")?;
         let refresh_after = parse_proto_duration(req.refresh_after)?;
         let pages = list_due_pages(&self.pool, provider, refresh_after, req.page_size)
             .await
@@ -999,23 +999,18 @@ pub(crate) fn to_proto_episode_list_entry(entry: EpisodeListEntry) -> ProtoEpiso
     }
 }
 
-/// Maps a refused provider name, entity type or page address to `INVALID_ARGUMENT`.
-fn map_key_error(err: &KeyError) -> Status {
-    Status::invalid_argument(err.to_string())
-}
-
-/// Maps a refused entity type of the request field `field_name` to `INVALID_ARGUMENT`.
+/// Maps the refused value of the request field `field_name` to `INVALID_ARGUMENT`.
 ///
-/// An unspecified entity type means the caller left the field out, so its message names the
-/// field. Every other refused value is named by [`map_key_error`].
-fn map_entity_type_error(err: &KeyError, field_name: fmt::Arguments<'_>) -> Status {
+/// An unspecified entity type means the caller left the field out, so its message says the field
+/// must be specified.
+fn map_key_error(err: &KeyError, field_name: fmt::Arguments<'_>) -> Status {
     if err.is_unspecified_entity_type() {
         Status::invalid_argument(format!(
             "{field_name} must be specified; expected {}",
             build_proto_entity_type_choices()
         ))
     } else {
-        map_key_error(err)
+        Status::invalid_argument(format!("{field_name}: {err}"))
     }
 }
 
@@ -1027,7 +1022,7 @@ fn map_entity_type_error(err: &KeyError, field_name: fmt::Arguments<'_>) -> Stat
 /// accepted.
 pub(crate) fn map_entity_type(enum_number: i32, field_name: &str) -> Result<EntityType, Status> {
     EntityType::try_from(enum_number)
-        .map_err(|err| map_entity_type_error(&err, format_args!("{field_name}")))
+        .map_err(|err| map_key_error(&err, format_args!("{field_name}")))
 }
 
 /// Converts the lookup enum number of the request field `field_name`.
@@ -1040,7 +1035,12 @@ pub(crate) fn map_enum_number<E>(enum_number: i32, field_name: &str) -> Result<E
 where
     E: TryFrom<i32, Error = LookupValueError>,
 {
-    E::try_from(enum_number).map_err(|err| Status::invalid_argument(format!("{field_name}: {err}")))
+    E::try_from(enum_number).map_err(|err| map_lookup_value_error(&err, field_name))
+}
+
+/// Maps the refused lookup value of the request field `field_name` to `INVALID_ARGUMENT`.
+fn map_lookup_value_error(err: &LookupValueError, field_name: &str) -> Status {
+    Status::invalid_argument(format!("{field_name}: {err}"))
 }
 
 /// Converts the lookup enum number of a request field that may be left unspecified.
@@ -1056,18 +1056,22 @@ where
     E: TryFrom<i32, Error = LookupValueError>,
 {
     match E::try_from(enum_number) {
+        Ok(lookup_value) => Ok(Some(lookup_value)),
         Err(err) if err.is_unspecified() => Ok(None),
-        _ => map_enum_number(enum_number, field_name).map(Some),
+        Err(err) => Err(map_lookup_value_error(&err, field_name)),
     }
 }
 
-/// Parses a provider name such as `mal`.
+/// Parses a provider name such as `mal` from the request field `field_name`.
 ///
 /// # Errors
 ///
-/// Returns `INVALID_ARGUMENT` for an unknown provider, listing the ones that are accepted.
-pub(crate) fn parse_provider(provider_name: &str) -> Result<Provider, Status> {
-    provider_name.parse().map_err(|err| map_key_error(&err))
+/// Returns `INVALID_ARGUMENT` for an unknown provider, naming the field and listing the ones that
+/// are accepted.
+pub(crate) fn parse_provider(provider_name: &str, field_name: &str) -> Result<Provider, Status> {
+    provider_name
+        .parse()
+        .map_err(|err| map_key_error(&err, format_args!("{field_name}")))
 }
 
 /// Converts a fetched page from a `StorePage` request into a page observation.
@@ -1147,8 +1151,16 @@ fn build_page_observation(
 /// or an address the provider's pattern does not allow. The message for a provider or entity
 /// type lists the values that are accepted.
 pub(crate) fn parse_page_key(proto_key: ProtoPageKey, field_name: &str) -> Result<PageKey, Status> {
-    PageKey::try_from(proto_key)
-        .map_err(|err| map_entity_type_error(&err, format_args!("{field_name}.entity_type")))
+    PageKey::try_from(proto_key).map_err(|err| {
+        let refused_part = if err.is_unknown_provider() {
+            "provider"
+        } else if err.is_invalid_address() {
+            "address"
+        } else {
+            "entity_type"
+        };
+        map_key_error(&err, format_args!("{field_name}.{refused_part}"))
+    })
 }
 
 /// Refuses a save whose entity carries an ID other than the request's.
@@ -2677,12 +2689,13 @@ mod tests {
         );
         assert_eq!(
             refused_message(99, "mal"),
-            "unknown EntityType number 99; expected ENTITY_TYPE_ANIME (1), \
+            "page.page_key.entity_type: unknown EntityType number 99; \
+             expected ENTITY_TYPE_ANIME (1), \
              ENTITY_TYPE_CHARACTER (2) or ENTITY_TYPE_EPISODE (3)"
         );
         assert_eq!(
             refused_message(ProtoEntityType::Anime as i32, "myanimelist"),
-            "unknown provider \"myanimelist\"; expected mal, anilist, kitsu, \
+            "page.page_key.provider: unknown provider \"myanimelist\"; expected mal, anilist, kitsu, \
              anidb, anime_planet, anisearch, animeschedule, syoboi, ann, livechart, simkl or \
              animecountdown"
         );
@@ -2718,6 +2731,40 @@ mod tests {
     }
 
     #[test]
+    fn parse_page_key_refused_part_names_request_field() {
+        for (provider, entity_type, address, expected_start) in [
+            (
+                "myanimelist",
+                ProtoEntityType::Anime as i32,
+                "21",
+                "page_keys.provider: unknown provider \"myanimelist\"; expected mal, ",
+            ),
+            (
+                "mal",
+                99,
+                "21",
+                "page_keys.entity_type: unknown EntityType number 99; expected ",
+            ),
+            (
+                "mal",
+                ProtoEntityType::Anime as i32,
+                "cowboy-bebop",
+                "page_keys.address: ",
+            ),
+        ] {
+            let proto_key = ProtoPageKey {
+                provider: provider.to_owned(),
+                entity_type,
+                address: address.to_owned(),
+            };
+            let status = parse_page_key(proto_key, "page_keys").expect_err(expected_start);
+
+            assert_eq!(status.code(), tonic::Code::InvalidArgument);
+            assert!(status.message().starts_with(expected_start), "{status}");
+        }
+    }
+
+    #[test]
     fn map_entity_type_proto_numbers_return_entity_types() {
         assert_eq!(
             map_entity_type(ProtoEntityType::Anime as i32, "entity_type").ok(),
@@ -2741,7 +2788,7 @@ mod tests {
         );
         assert_eq!(
             map_entity_type(99, "entity_type").unwrap_err().message(),
-            format!("unknown EntityType number 99; expected {accepted_entity_types}")
+            format!("entity_type: unknown EntityType number 99; expected {accepted_entity_types}")
         );
     }
 
@@ -3171,17 +3218,20 @@ mod tests {
                 .code(),
             tonic::Code::InvalidArgument
         );
-        assert_eq!(
-            service
-                .list_due_pages(Request::new(ListDuePagesRequest {
-                    provider: "unknown".to_owned(),
-                    page_size: 10,
-                    refresh_after: Some(prost_types::Duration::default()),
-                }))
-                .await
-                .expect_err("unknown provider")
-                .code(),
-            tonic::Code::InvalidArgument
+        let unknown_provider = service
+            .list_due_pages(Request::new(ListDuePagesRequest {
+                provider: "unknown".to_owned(),
+                page_size: 10,
+                refresh_after: Some(prost_types::Duration::default()),
+            }))
+            .await
+            .expect_err("unknown provider");
+        assert_eq!(unknown_provider.code(), tonic::Code::InvalidArgument);
+        assert!(
+            unknown_provider
+                .message()
+                .starts_with("provider: unknown provider \"unknown\"; expected mal, "),
+            "{unknown_provider}"
         );
         let missing_refresh_after = service
             .list_due_pages(Request::new(ListDuePagesRequest {
