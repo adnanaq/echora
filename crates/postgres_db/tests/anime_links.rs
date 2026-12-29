@@ -4394,7 +4394,10 @@ async fn source_page_change_naming_character_reads_transaction_time_once(pool: P
         logs_assert(|log_lines: &[&str]| {
             let time_reads = log_lines
                 .iter()
-                .filter(|log_line| log_line.contains("sqlx::query: summary=\"SELECT now() AS"))
+                .filter(|log_line| {
+                    log_line.contains("sqlx::query:")
+                        && log_line.contains("summary=\"SELECT now() AS")
+                })
                 .count();
             if time_reads == expected_reads {
                 Ok(())
