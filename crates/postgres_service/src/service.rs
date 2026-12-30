@@ -1310,7 +1310,10 @@ pub fn read_providers_without_review(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use echora_domain::EntityType;
+    use tracing_subscriber::layer::{Context, SubscriberExt as _};
     use tracing_test::traced_test;
 
     use super::*;
@@ -1342,6 +1345,10 @@ mod tests {
             tonic::Code::Unavailable
         );
         assert_eq!(
+            map_db_error(&postgres_db::Error::statement_timeout("canceled")).code(),
+            tonic::Code::DeadlineExceeded
+        );
+        assert_eq!(
             map_db_error(&postgres_db::Error::from(sqlx::Error::WorkerCrashed)).code(),
             tonic::Code::Internal
         );
@@ -1349,6 +1356,49 @@ mod tests {
             map_db_error(&postgres_db::Error::corrupt_data("status of anime 1")).code(),
             tonic::Code::DataLoss
         );
+    }
+
+    /// Records the name of every event, which formatted log lines leave out.
+    #[derive(Clone, Default)]
+    struct EventNameRecorder(Arc<Mutex<Vec<&'static str>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EventNameRecorder {
+        fn on_event(&self, event: &tracing::Event<'_>, _context: Context<'_, S>) {
+            let mut event_names = self.0.lock().expect("lock the event names");
+            event_names.push(event.metadata().name());
+        }
+    }
+
+    #[test]
+    fn map_db_error_service_failures_log_distinct_event_names() {
+        for (service_failure, event_name) in [
+            (
+                postgres_db::Error::corrupt_data("status of anime 1"),
+                "postgres_service.stored_data.corrupt",
+            ),
+            (
+                postgres_db::Error::from(sqlx::Error::PoolTimedOut),
+                "postgres_service.database.unavailable",
+            ),
+            (
+                postgres_db::Error::statement_timeout("canceled"),
+                "postgres_service.statement.canceled",
+            ),
+            (
+                postgres_db::Error::from(sqlx::Error::WorkerCrashed),
+                "postgres_service.database.failed",
+            ),
+        ] {
+            let name_recorder = EventNameRecorder::default();
+            let subscriber = tracing_subscriber::registry().with(name_recorder.clone());
+
+            tracing::subscriber::with_default(subscriber, || {
+                let _ = map_db_error(&service_failure);
+            });
+
+            let event_names = name_recorder.0.lock().expect("lock the event names");
+            assert_eq!(*event_names, [event_name], "{service_failure}");
+        }
     }
 
     fn check_one_error_logged(log_lines: &[&str], expected_text: &str) -> Result<(), String> {
@@ -1404,6 +1454,23 @@ mod tests {
         logs_assert(|log_lines: &[&str]| {
             check_one_error_logged(log_lines, &sqlx::Error::PoolTimedOut.to_string())
         });
+    }
+
+    #[traced_test]
+    #[test]
+    fn map_db_error_statement_timeout_logs_error_and_hides_driver_text() {
+        let driver_text = "canceling statement due to statement timeout";
+        let canceled_statement = postgres_db::Error::statement_timeout(driver_text);
+
+        let status = map_db_error(&canceled_statement);
+
+        assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
+        assert_eq!(
+            status.message(),
+            "database query was canceled before it finished, \
+             usually because it passed its time limit"
+        );
+        logs_assert(|log_lines: &[&str]| check_one_error_logged(log_lines, driver_text));
     }
 
     #[traced_test]

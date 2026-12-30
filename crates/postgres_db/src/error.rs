@@ -4,7 +4,8 @@ use std::backtrace::{Backtrace, BacktraceStatus};
 use std::fmt;
 
 use echora_domain::{ApprovalKindError, KeyError, LookupValueError};
-use sqlx::error::BoxDynError;
+use sqlx::error::{BoxDynError, DatabaseError};
+use sqlx::postgres::{PgDatabaseError, PgSeverity};
 
 /// Represents failures from PostgreSQL connections, queries, and migrations.
 #[derive(Debug)]
@@ -223,6 +224,26 @@ impl Error {
         Self::new(ErrorKind::ForeignKeyViolation(message.into()))
     }
 
+    /// Creates a statement timeout whose driver error says `driver_text`, for callers' tests.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use postgres_db::Error;
+    ///
+    /// let err = Error::statement_timeout("canceling statement due to statement timeout");
+    /// assert!(err.is_statement_timeout());
+    /// assert!(!err.is_unavailable());
+    /// assert!(err.to_string().contains("canceling statement due to statement timeout"));
+    /// ```
+    #[cfg(feature = "test-util")]
+    #[must_use]
+    pub fn statement_timeout(driver_text: impl Into<String>) -> Self {
+        Self::new(ErrorKind::StatementTimeout(sqlx::Error::Protocol(
+            driver_text.into(),
+        )))
+    }
+
     /// Returns `true` when a required row was not found.
     ///
     /// # Examples
@@ -233,8 +254,8 @@ impl Error {
     /// let missing_row = Error::from(sqlx::Error::RowNotFound);
     /// assert!(missing_row.is_not_found());
     ///
-    /// let stale_save = Error::version_conflict("stale row version");
-    /// assert!(!stale_save.is_not_found());
+    /// let full_pool = Error::from(sqlx::Error::PoolTimedOut);
+    /// assert!(!full_pool.is_not_found());
     /// ```
     #[must_use]
     pub fn is_not_found(&self) -> bool {
@@ -243,16 +264,19 @@ impl Error {
 
     /// Returns `true` when stored state prevented the operation from proceeding.
     ///
+    /// A delete PostgreSQL refuses because other rows name the row, and an exclusion violation,
+    /// count too.
+    ///
     /// # Examples
     ///
     /// ```
     /// use postgres_db::Error;
     ///
-    /// let missing_row = Error::not_found();
+    /// let missing_row = Error::from(sqlx::Error::RowNotFound);
     /// assert!(!missing_row.is_precondition_failed());
     ///
-    /// let bad_input = Error::invalid_argument("bad input");
-    /// assert!(!bad_input.is_precondition_failed());
+    /// let full_pool = Error::from(sqlx::Error::PoolTimedOut);
+    /// assert!(!full_pool.is_precondition_failed());
     /// ```
     #[must_use]
     pub fn is_precondition_failed(&self) -> bool {
@@ -268,11 +292,11 @@ impl Error {
     /// ```
     /// use postgres_db::Error;
     ///
-    /// let bad_input = Error::invalid_argument("bad input");
-    /// assert!(bad_input.is_invalid_argument());
-    ///
-    /// let missing_row = Error::not_found();
+    /// let missing_row = Error::from(sqlx::Error::RowNotFound);
     /// assert!(!missing_row.is_invalid_argument());
+    ///
+    /// let full_pool = Error::from(sqlx::Error::PoolTimedOut);
+    /// assert!(!full_pool.is_invalid_argument());
     /// ```
     #[must_use]
     pub fn is_invalid_argument(&self) -> bool {
@@ -288,11 +312,11 @@ impl Error {
     /// ```
     /// use postgres_db::Error;
     ///
-    /// let unreadable_row = Error::corrupt_data("status \"AIRING\" of anime 21");
-    /// assert!(unreadable_row.is_corrupt_data());
+    /// let missing_row = Error::from(sqlx::Error::RowNotFound);
+    /// assert!(!missing_row.is_corrupt_data());
     ///
-    /// let bad_input = Error::invalid_argument("unknown provider");
-    /// assert!(!bad_input.is_corrupt_data());
+    /// let full_pool = Error::from(sqlx::Error::PoolTimedOut);
+    /// assert!(!full_pool.is_corrupt_data());
     /// ```
     #[must_use]
     pub fn is_corrupt_data(&self) -> bool {
@@ -306,11 +330,11 @@ impl Error {
     /// ```
     /// use postgres_db::Error;
     ///
-    /// let stale_save = Error::version_conflict("stale row version");
-    /// assert!(stale_save.is_version_conflict());
-    ///
-    /// let missing_row = Error::not_found();
+    /// let missing_row = Error::from(sqlx::Error::RowNotFound);
     /// assert!(!missing_row.is_version_conflict());
+    ///
+    /// let full_pool = Error::from(sqlx::Error::PoolTimedOut);
+    /// assert!(!full_pool.is_version_conflict());
     /// ```
     #[must_use]
     pub fn is_version_conflict(&self) -> bool {
@@ -324,11 +348,11 @@ impl Error {
     /// ```
     /// use postgres_db::Error;
     ///
-    /// let missing_row = Error::not_found();
+    /// let missing_row = Error::from(sqlx::Error::RowNotFound);
     /// assert!(!missing_row.is_unique_violation());
     ///
-    /// let bad_input = Error::invalid_argument("duplicate episode number");
-    /// assert!(!bad_input.is_unique_violation(), "only PostgreSQL's own check counts");
+    /// let full_pool = Error::from(sqlx::Error::PoolTimedOut);
+    /// assert!(!full_pool.is_unique_violation());
     /// ```
     #[must_use]
     pub fn is_unique_violation(&self) -> bool {
@@ -342,11 +366,11 @@ impl Error {
     /// ```
     /// use postgres_db::Error;
     ///
-    /// let missing_row = Error::not_found();
+    /// let missing_row = Error::from(sqlx::Error::RowNotFound);
     /// assert!(!missing_row.is_foreign_key_violation());
     ///
-    /// let bad_input = Error::invalid_argument("unknown provider");
-    /// assert!(!bad_input.is_foreign_key_violation(), "only PostgreSQL's own check counts");
+    /// let full_pool = Error::from(sqlx::Error::PoolTimedOut);
+    /// assert!(!full_pool.is_foreign_key_violation());
     /// ```
     #[must_use]
     pub fn is_foreign_key_violation(&self) -> bool {
@@ -357,6 +381,8 @@ impl Error {
     ///
     /// The same operation can succeed when it runs again from its start:
     /// - No connection was free in time, the connection failed, or the pool is closed.
+    /// - The database reached its connection limit, or a pooler such as `PgBouncer` closed the
+    ///   connection.
     /// - The database is shutting down or restarting.
     /// - A lock was not free in time, or PostgreSQL ended a deadlock.
     ///
@@ -369,8 +395,8 @@ impl Error {
     /// assert!(full_pool.is_unavailable());
     /// assert!(!full_pool.is_database());
     ///
-    /// let stale_save = Error::version_conflict("stale row version");
-    /// assert!(!stale_save.is_unavailable());
+    /// let missing_row = Error::from(sqlx::Error::RowNotFound);
+    /// assert!(!missing_row.is_unavailable());
     /// ```
     #[must_use]
     pub fn is_unavailable(&self) -> bool {
@@ -442,10 +468,10 @@ impl Error {
     /// ```
     /// use postgres_db::Error;
     ///
-    /// let stale_save = Error::version_conflict("expected version 1, found 2");
+    /// let full_pool = Error::from(sqlx::Error::PoolTimedOut);
     /// assert_eq!(
-    ///     stale_save.format_without_backtrace(),
-    ///     "version conflict: expected version 1, found 2"
+    ///     full_pool.format_without_backtrace(),
+    ///     "no database connection became free in time"
     /// );
     /// ```
     #[must_use]
@@ -528,41 +554,22 @@ impl std::error::Error for Error {
 
 impl From<sqlx::Error> for Error {
     fn from(err: sqlx::Error) -> Self {
-        let kind = match &err {
+        let kind = match err {
             sqlx::Error::RowNotFound => ErrorKind::NotFound(None),
-            sqlx::Error::Database(db_err) => match db_err.kind() {
-                sqlx::error::ErrorKind::UniqueViolation => {
-                    ErrorKind::UniqueViolation(db_err.message().to_owned())
-                }
-                sqlx::error::ErrorKind::ForeignKeyViolation => {
-                    ErrorKind::ForeignKeyViolation(db_err.message().to_owned())
-                }
-                // A value a CHECK or domain refuses, such as a language code not in canonical
-                // form. The same value always fails, so it is the caller's to fix, not to retry.
-                sqlx::error::ErrorKind::CheckViolation => {
-                    ErrorKind::InvalidArgument(db_err.message().to_owned())
-                }
-                sqlx::error::ErrorKind::ExclusionViolation => {
-                    ErrorKind::PreconditionFailed(db_err.message().to_owned())
-                }
-                // Requests are checked before they become rows, so a missing required value is a
-                // fault in the service, not in the request.
-                sqlx::error::ErrorKind::NotNullViolation => ErrorKind::Database(err),
-                sqlx::error::ErrorKind::Other | _ => classify_sqlstate(err),
-            },
-            sqlx::Error::PoolTimedOut => ErrorKind::Unavailable {
+            sqlx::Error::Database(db_err) => classify_database_error(db_err),
+            source @ sqlx::Error::PoolTimedOut => ErrorKind::Unavailable {
                 reason: "no database connection became free in time",
-                source: err,
+                source,
             },
-            sqlx::Error::PoolClosed => ErrorKind::Unavailable {
+            source @ sqlx::Error::PoolClosed => ErrorKind::Unavailable {
                 reason: "database connections are closed because the service is stopping",
-                source: err,
+                source,
             },
-            sqlx::Error::Io(_) => ErrorKind::Unavailable {
+            source @ sqlx::Error::Io(_) => ErrorKind::Unavailable {
                 reason: "connection to the database failed",
-                source: err,
+                source,
             },
-            sqlx::Error::Configuration(_)
+            source @ (sqlx::Error::Configuration(_)
             | sqlx::Error::InvalidArgument(_)
             | sqlx::Error::Tls(_)
             | sqlx::Error::Protocol(_)
@@ -577,16 +584,42 @@ impl From<sqlx::Error> for Error {
             | sqlx::Error::Migrate(_)
             | sqlx::Error::InvalidSavePointStatement
             | sqlx::Error::BeginFailed
-            | _ => ErrorKind::Database(err),
+            | _) => ErrorKind::Database(source),
         };
         Self::new(kind)
+    }
+}
+
+/// Classifies an error PostgreSQL or a connection pooler in front of it returned.
+fn classify_database_error(db_err: Box<dyn DatabaseError>) -> ErrorKind {
+    match db_err.kind() {
+        sqlx::error::ErrorKind::UniqueViolation => {
+            ErrorKind::UniqueViolation(db_err.message().to_owned())
+        }
+        sqlx::error::ErrorKind::ForeignKeyViolation => {
+            ErrorKind::ForeignKeyViolation(db_err.message().to_owned())
+        }
+        // A value a CHECK or domain refuses, such as a language code not in canonical
+        // form. The same value always fails, so it is the caller's to fix, not to retry.
+        sqlx::error::ErrorKind::CheckViolation => {
+            ErrorKind::InvalidArgument(db_err.message().to_owned())
+        }
+        sqlx::error::ErrorKind::ExclusionViolation => {
+            ErrorKind::PreconditionFailed(db_err.message().to_owned())
+        }
+        // Requests are checked before they become rows, so a missing required value is a
+        // fault in the service, not in the request.
+        sqlx::error::ErrorKind::NotNullViolation => {
+            ErrorKind::Database(sqlx::Error::Database(db_err))
+        }
+        sqlx::error::ErrorKind::Other | _ => classify_sqlstate(db_err),
     }
 }
 
 /// Classifies a PostgreSQL error by its SQLSTATE, for the codes `sqlx` has no kind for.
 ///
 /// The codes are listed in <https://www.postgresql.org/docs/19/errcodes-appendix.html>.
-fn classify_sqlstate(err: sqlx::Error) -> ErrorKind {
+fn classify_sqlstate(db_err: Box<dyn DatabaseError>) -> ErrorKind {
     /// `serialization_failure`, under REPEATABLE READ or SERIALIZABLE.
     const PG_SERIALIZATION_FAILURE: &str = "40001";
     /// `character_not_in_repertoire`, such as a NUL byte in text. The same input always fails, so
@@ -605,30 +638,49 @@ fn classify_sqlstate(err: sqlx::Error) -> ErrorKind {
     const PG_ADMIN_SHUTDOWN: &str = "57P01";
     /// `crash_shutdown`, sent on open connections when another server process crashed.
     const PG_CRASH_SHUTDOWN: &str = "57P02";
+    /// `too_many_connections`. `PgBouncer` passes it on to a client waiting for a connection.
+    const PG_TOO_MANY_CONNECTIONS: &str = "53300";
+    /// `protocol_violation`, with two meanings told apart by severity. `PgBouncer` ends a
+    /// connection with it as FATAL when it cannot reach PostgreSQL or a wait passed its limit.
+    /// PostgreSQL sends it as ERROR for a wrong number of parameters, a fault in this crate.
+    const PG_PROTOCOL_VIOLATION: &str = "08P01";
 
-    let Some(db_err) = err.as_database_error() else {
-        return ErrorKind::Database(err);
-    };
-    let message = db_err.message().to_owned();
     match db_err.code().as_deref() {
-        Some(PG_SERIALIZATION_FAILURE) => ErrorKind::VersionConflict(message),
-        Some(PG_CHARACTER_NOT_IN_REPERTOIRE) => ErrorKind::InvalidArgument(message),
-        Some(PG_RESTRICT_VIOLATION) => ErrorKind::PreconditionFailed(message),
+        Some(PG_SERIALIZATION_FAILURE) => ErrorKind::VersionConflict(db_err.message().to_owned()),
+        Some(PG_CHARACTER_NOT_IN_REPERTOIRE) => {
+            ErrorKind::InvalidArgument(db_err.message().to_owned())
+        }
+        Some(PG_RESTRICT_VIOLATION) => ErrorKind::PreconditionFailed(db_err.message().to_owned()),
         Some(PG_DEADLOCK_DETECTED) => ErrorKind::Unavailable {
             reason: "database ended this operation because it was deadlocked with another one",
-            source: err,
+            source: sqlx::Error::Database(db_err),
         },
         Some(PG_LOCK_NOT_AVAILABLE) => ErrorKind::Unavailable {
             reason: "database row or lock is held by another operation and was not released in time",
-            source: err,
+            source: sqlx::Error::Database(db_err),
         },
         Some(PG_ADMIN_SHUTDOWN | PG_CRASH_SHUTDOWN) => ErrorKind::Unavailable {
             reason: "database is shutting down or restarting",
-            source: err,
+            source: sqlx::Error::Database(db_err),
         },
-        Some(PG_QUERY_CANCELED) => ErrorKind::StatementTimeout(err),
-        _ => ErrorKind::Database(err),
+        Some(PG_TOO_MANY_CONNECTIONS) => ErrorKind::Unavailable {
+            reason: "database has reached its connection limit",
+            source: sqlx::Error::Database(db_err),
+        },
+        Some(PG_PROTOCOL_VIOLATION) if is_fatal(db_err.as_ref()) => ErrorKind::Unavailable {
+            reason: "connection pooler closed the connection to the database",
+            source: sqlx::Error::Database(db_err),
+        },
+        Some(PG_QUERY_CANCELED) => ErrorKind::StatementTimeout(sqlx::Error::Database(db_err)),
+        _ => ErrorKind::Database(sqlx::Error::Database(db_err)),
     }
+}
+
+/// Returns `true` when the error also ended the connection.
+fn is_fatal(db_err: &dyn DatabaseError) -> bool {
+    db_err
+        .try_downcast_ref::<PgDatabaseError>()
+        .is_some_and(|pg_err| matches!(pg_err.severity(), PgSeverity::Fatal))
 }
 
 impl From<sqlx::migrate::MigrateError> for Error {
@@ -643,18 +695,25 @@ mod tests {
 
     use super::*;
 
+    /// Reads what `Display` writes before the backtrace, which only `RUST_BACKTRACE` turns on.
+    fn read_logged_summary(error: &Error) -> String {
+        let logged_text = error.to_string();
+        let summary = logged_text.split("\n\nbacktrace:\n").next();
+        summary.unwrap_or_default().to_owned()
+    }
+
     #[test]
     fn error_kind_predicates_match_variants() {
         let not_found = Error::from(sqlx::Error::RowNotFound);
         assert!(not_found.is_not_found());
         assert!(!not_found.is_version_conflict());
         assert!(not_found.source().is_none());
-        assert_eq!(not_found.to_string(), "record not found");
+        assert_eq!(read_logged_summary(&not_found), "record not found");
 
         let not_found_detail = Error::new(ErrorKind::NotFound(Some("anime missing".to_owned())));
         assert!(not_found_detail.is_not_found());
         assert_eq!(
-            not_found_detail.to_string(),
+            read_logged_summary(&not_found_detail),
             "record not found: anime missing"
         );
         assert!(not_found_detail.source().is_none());
@@ -663,7 +722,7 @@ mod tests {
         assert!(precondition.is_precondition_failed());
         assert!(!precondition.is_not_found());
         assert_eq!(
-            precondition.to_string(),
+            read_logged_summary(&precondition),
             "precondition failed: already owned"
         );
         assert!(precondition.source().is_none());
@@ -675,6 +734,15 @@ mod tests {
         assert!(!conflict.is_not_found());
         assert!(conflict.to_string().contains("version conflict"));
         assert!(conflict.source().is_none());
+
+        let bad_input = Error::new(ErrorKind::InvalidArgument("bad input".to_owned()));
+        assert!(bad_input.is_invalid_argument());
+        assert!(!bad_input.is_precondition_failed());
+        assert!(!bad_input.is_corrupt_data());
+        assert!(
+            !bad_input.is_unique_violation() && !bad_input.is_foreign_key_violation(),
+            "only PostgreSQL's own check counts"
+        );
 
         let database = Error::from(sqlx::Error::WorkerCrashed);
         assert!(database.is_database());
@@ -691,7 +759,7 @@ mod tests {
         assert!(!unknown_status.is_database());
         assert!(unknown_status.source().is_none());
         assert_eq!(
-            unknown_status.to_string(),
+            read_logged_summary(&unknown_status),
             "corrupt stored data: status \"AIRING\" of anime 21"
         );
 
@@ -852,7 +920,7 @@ mod tests {
             assert!(!connection_error.is_statement_timeout());
             assert_eq!(connection_error.format_without_backtrace(), reason);
             assert_eq!(
-                connection_error.to_string(),
+                read_logged_summary(&connection_error),
                 format!("{reason}: {driver_text}")
             );
             assert!(connection_error.source().is_some());
@@ -918,6 +986,7 @@ mod tests {
             ),
             ("57P01", "database is shutting down or restarting"),
             ("57P02", "database is shutting down or restarting"),
+            ("53300", "database has reached its connection limit"),
         ] {
             let temporary_failure = raise_database_error(&pool, sqlstate).await;
             assert!(temporary_failure.is_unavailable(), "{sqlstate}");
@@ -938,7 +1007,7 @@ mod tests {
         assert!(canceled_statement.to_string().contains("raised by test"));
         assert!(canceled_statement.source().is_some());
 
-        for sqlstate in ["23502", "42P01"] {
+        for sqlstate in ["23502", "42P01", "08P01"] {
             let service_fault = raise_database_error(&pool, sqlstate).await;
             assert!(service_fault.is_database(), "{sqlstate}");
             assert!(service_fault.source().is_some());
@@ -973,5 +1042,31 @@ mod tests {
             traced_error.format_without_backtrace(),
             "version conflict: expected version 1, found 2"
         );
+
+        for (kind, message) in [
+            (
+                ErrorKind::Unavailable {
+                    reason: "connection to the database failed",
+                    source: sqlx::Error::PoolTimedOut,
+                },
+                "connection to the database failed",
+            ),
+            (
+                ErrorKind::StatementTimeout(sqlx::Error::PoolTimedOut),
+                "database query was canceled before it finished, \
+                 usually because it passed its time limit",
+            ),
+        ] {
+            let traced_failure = Error {
+                kind,
+                backtrace: Backtrace::force_capture(),
+            };
+
+            assert_eq!(traced_failure.format_without_backtrace(), message);
+            assert!(traced_failure.to_string().starts_with(&format!(
+                "{message}: {}\n\nbacktrace:\n",
+                sqlx::Error::PoolTimedOut
+            )));
+        }
     }
 }

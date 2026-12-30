@@ -54,7 +54,7 @@ The server also answers `grpc.health.v1.Health`, for the name `postgres_service.
 | Invalid argument, foreign-key violation | `INVALID_ARGUMENT` | No |
 | Unique or exclusion violation, a delete that other rows refuse, precondition failed | `FAILED_PRECONDITION` | No |
 | Corrupt stored data | `DATA_LOSS` | No |
-| Database unavailable: no free connection, a lost connection, a shutdown, a lock timeout or a deadlock | `UNAVAILABLE` | Yes |
+| Database unavailable: no free connection, a lost connection, the connection limit, a connection PgBouncer closed, a shutdown, a lock timeout or a deadlock | `UNAVAILABLE` | Yes |
 | Statement timeout | `DEADLINE_EXCEEDED` | Yes |
 | Anything else, such as a missing required value | `INTERNAL` | Yes |
 
@@ -62,7 +62,7 @@ A caller's own mistake keeps the error's message, without a backtrace. Corrupt s
 
 The other failures are the service's own. The caller gets a message without PostgreSQL's text, and the service logs the real error once:
 
-- `UNAVAILABLE` names the cause, such as `no database connection became free in time`. It is logged as `postgres_service.database.unavailable`, so an alert can tell an outage from a bug.
+- `UNAVAILABLE` names the cause, such as `no database connection became free in time`. It is logged as `postgres_service.database.unavailable`, so an alert can tell an outage from a bug. Behind PgBouncer, a wrong database password returns `UNAVAILABLE` too after the first failure, since PgBouncer then answers with its own `08P01` for every kind of failed login. The logged text names the real reason.
 - `DEADLINE_EXCEEDED` says the query was canceled, and is logged as `postgres_service.statement.canceled`. It is not `UNAVAILABLE`, since a slow query repeated at once is likely to be as slow.
 - `INTERNAL` only says `internal database error`, since it is a fault in the service. It is logged as `postgres_service.database.failed`.
 

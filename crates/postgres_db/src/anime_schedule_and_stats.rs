@@ -1449,7 +1449,7 @@ mod tests {
         assert_eq!(
             validate_schedule_and_stats(&repeated_songs)
                 .expect_err("a repeated song must be refused")
-                .to_string(),
+                .format_without_backtrace(),
             "invalid argument: opening song \"Opening\" with no artist is listed more than once; the merge joins \
              one song's entries into one"
         );
@@ -1457,7 +1457,7 @@ mod tests {
         assert_eq!(
             validate_schedule_and_stats(&repeated_songs)
                 .expect_err("a repeated song must be refused")
-                .to_string(),
+                .format_without_backtrace(),
             "invalid argument: ending song \"Opening\" by \"The Seatbelts\" is listed more than once; the merge \
              joins one song's entries into one"
         );
