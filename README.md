@@ -367,6 +367,7 @@ The canonical model in `libs/common/src/common/models/anime.py` is the one sourc
 - `scripts/check_postgres_schema.py` compares `anime.py` with the PostgreSQL migrations in `crates/postgres_db/migrations/`:
   - each lookup table holds exactly the values of its enum;
   - every stored field of `Anime`, `Episode` and `Character` has the table or column the naming rule in `docs/architecture/Database Schema.md` (Naming Rule) gives it. Fields the rule cannot derive, or that are not stored yet, are listed with their reason in the script's `FIELD_EXCEPTIONS`;
+  - the PostgreSQL Service ranks the providers of related anime in the Enrichment Service's order;
   - the merge and `crates/echora_domain` list the same fields a correction may override, with the value types of `anime.py`.
 
 ```bash
