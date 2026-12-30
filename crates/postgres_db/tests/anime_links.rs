@@ -2568,6 +2568,103 @@ async fn link_anime_source_page_concurrent_with_save_of_page_never_deadlocks(poo
     }
 }
 
+/// Waits until `waiting_count` connections of this test's database are blocked on a lock.
+async fn wait_until_locks_are_awaited(pool: &PgPool, waiting_count: i64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let blocked_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("count the blocked connections");
+        if blocked_count == waiting_count {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{blocked_count} of {waiting_count} connections are blocked on a lock"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn delete_episode_concurrent_with_relink_of_source_page_never_deadlocks(pool: PgPool) {
+    let losing_work_id = Uuid::now_v7();
+    let gaining_work_id = Uuid::now_v7();
+    let work_page = build_page_key(Provider::Mal, EntityType::Anime, "1");
+    create_anime(
+        &pool,
+        &[
+            NewAnimeInput {
+                anime_id: losing_work_id,
+                source_pages: vec![work_page.clone()],
+                partial_source_pages: Vec::new(),
+            },
+            NewAnimeInput {
+                anime_id: gaining_work_id,
+                source_pages: Vec::new(),
+                partial_source_pages: Vec::new(),
+            },
+        ],
+        None,
+        &TestEventEncoder,
+    )
+    .await
+    .expect("create both works");
+    let episode_page = build_page_key(Provider::Mal, EntityType::Episode, "1:1");
+    let listed_episode = build_listed_episode(1, &[episode_page]);
+    let episode_id = listed_episode.episode_id;
+    save_work_episodes(&pool, losing_work_id, "losing-v1", vec![listed_episode]).await;
+
+    // Holding the episode's page link stops the relink after it locked the works, so the
+    // delete always starts while the relink is halfway.
+    let mut link_tx = pool.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM episode_source WHERE episode_id = $1 FOR UPDATE")
+        .bind(episode_id)
+        .execute(&mut *link_tx)
+        .await
+        .expect("hold the page link");
+    let relink_task = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            let page_move = PageMoveInput {
+                page_key: work_page,
+                from_anime_id: Some(losing_work_id),
+                to_anime_id: gaining_work_id,
+                is_partial_source: false,
+            };
+            relink_pages(&pool, &[page_move], &[], &[], None, &TestEventEncoder).await
+        }
+    });
+    wait_until_locks_are_awaited(&pool, 1).await;
+    let delete_task = tokio::spawn({
+        let pool = pool.clone();
+        async move { delete_episode(&pool, episode_id, 1, None, &TestEventEncoder).await }
+    });
+    wait_until_locks_are_awaited(&pool, 2).await;
+    link_tx.commit().await.expect("release the page link");
+
+    relink_task
+        .await
+        .expect("join the relink")
+        .expect("the relink completes");
+    let delete_error = delete_task
+        .await
+        .expect("join the delete")
+        .expect_err("the relink raised the episode's version");
+    assert!(delete_error.is_version_conflict(), "{delete_error}");
+    assert_eq!(
+        read_episode_links(&pool, episode_id).await,
+        (Vec::new(), Vec::new())
+    );
+    delete_episode(&pool, episode_id, 2, None, &TestEventEncoder)
+        .await
+        .expect("delete the episode at its new version");
+}
+
 #[sqlx::test(migrations = "./migrations")]
 async fn delete_anime_concurrent_with_saves_never_deadlocks(pool: PgPool) {
     for attempt in 0..10 {

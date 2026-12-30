@@ -1037,7 +1037,14 @@ pub async fn mark_episode_aired(
     Ok(MarkEpisodeAiredOutcome { has_notified: true })
 }
 
-/// Soft-deletes an episode, removes its page links and graph edges, and writes `episode.deleted`.
+/// Soft-deletes an episode, removes its page links, and writes `episode.deleted`.
+///
+/// The episode's work is locked before the episode, the order [`relink_pages`],
+/// [`delete_anime`] and a work's save use, so a delete running beside one of them waits
+/// instead of deadlocking.
+///
+/// [`delete_anime`]: crate::delete_anime
+/// [`relink_pages`]: crate::relink_pages
 ///
 /// # Examples
 ///
@@ -1062,6 +1069,7 @@ pub async fn mark_episode_aired(
 /// Returns [`Error::is_not_found`] when `episode_id` does not exist or is
 /// already deleted, [`Error::is_version_conflict`] when `expected_version`
 /// does not match, or a database error when persistence fails.
+#[cfg(feature = "test-util")]
 pub async fn delete_episode(
     pool: &PgPool,
     episode_id: Uuid,
@@ -1070,30 +1078,37 @@ pub async fn delete_episode(
     event_encoder: &impl EventEncoder,
 ) -> Result<i64, Error> {
     let mut tx = pool.begin().await?;
-    let existing = sqlx::query!(
-        r#"
-        SELECT anime_id, version
-        FROM episode
-        WHERE id = $1 AND deleted_at IS NULL
-        FOR UPDATE
-        "#,
-        episode_id
+    let anime_id = sqlx::query_scalar!(
+        "SELECT id
+         FROM anime
+         WHERE id = (SELECT anime_id FROM episode WHERE id = $1)
+         FOR NO KEY UPDATE",
+        episode_id,
+    )
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(Error::not_found)?;
+    let stored_version = sqlx::query_scalar!(
+        "SELECT version
+         FROM episode
+         WHERE id = $1 AND deleted_at IS NULL
+         FOR UPDATE",
+        episode_id,
     )
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(Error::not_found)?;
 
-    if existing.version != expected_version {
+    if stored_version != expected_version {
         return Err(Error::version_conflict(format!(
-            "expected version {}, stored version {}",
-            expected_version, existing.version
+            "expected version {expected_version}, stored version {stored_version}"
         )));
     }
 
     let now = read_transaction_time(&mut tx).await?;
     soft_delete_episodes(
         &mut tx,
-        existing.anime_id,
+        anime_id,
         &[episode_id],
         now,
         traceparent,
@@ -1102,7 +1117,7 @@ pub async fn delete_episode(
     .await?;
 
     tx.commit().await?;
-    Ok(existing.version + 1)
+    Ok(stored_version + 1)
 }
 
 /// Soft-deletes locked episodes of `anime_id` and writes `episode.deleted` for each.
@@ -1758,6 +1773,12 @@ mod tests {
         .await
         .unwrap();
 
+        assert!(
+            delete_episode(&pool, Uuid::now_v7(), 1, None, &TestEventEncoder)
+                .await
+                .unwrap_err()
+                .is_not_found()
+        );
         assert!(
             delete_episode(&pool, episode_id, 99, None, &TestEventEncoder)
                 .await

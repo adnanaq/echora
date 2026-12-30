@@ -423,34 +423,7 @@ fn is_stale_observation(
 ///
 /// Responses are sorted by `request_name` before hashing so input slice order
 /// does not affect the resulting digest.
-///
-/// # Examples
-///
-/// ```
-/// # use postgres_db::{compute_responses_hash, PageResponse};
-/// let main_response = PageResponse {
-///     request_name: "main".to_owned(),
-///     content_type: "application/json".to_owned(),
-///     body: b"{}".to_vec(),
-/// };
-/// let characters_response = PageResponse {
-///     request_name: "characters".to_owned(),
-///     content_type: "application/json".to_owned(),
-///     body: b"[]".to_vec(),
-/// };
-///
-/// assert_eq!(
-///     compute_responses_hash(&[main_response.clone()]),
-///     "10adfb9736ff0c549610edd040821b900d0f192a44dac409b4b0c0cd2115e0f3"
-/// );
-/// // The responses are sorted by request name first, so their order does not matter.
-/// assert_eq!(
-///     compute_responses_hash(&[main_response.clone(), characters_response.clone()]),
-///     compute_responses_hash(&[characters_response, main_response]),
-/// );
-/// ```
-#[must_use]
-pub fn compute_responses_hash(responses: &[PageResponse]) -> String {
+fn compute_responses_hash(responses: &[PageResponse]) -> String {
     let mut ordered: Vec<&PageResponse> = responses.iter().collect();
     ordered.sort_by(|left, right| left.request_name.cmp(&right.request_name));
 
@@ -1213,22 +1186,31 @@ mod tests {
     }
 
     #[test]
-    fn compute_responses_hash_is_order_independent() {
-        let first = PageResponse {
+    fn compute_responses_hash_keeps_fixed_hash_and_ignores_order() {
+        let main_response = PageResponse {
             request_name: "main".to_owned(),
             content_type: "application/json".to_owned(),
             body: b"{}".to_vec(),
         };
-        let second = PageResponse {
+        let characters_response = PageResponse {
             request_name: "characters".to_owned(),
             content_type: "application/json".to_owned(),
             body: b"[]".to_vec(),
         };
 
-        let hash_a = compute_responses_hash(&[first.clone(), second.clone()]);
-        let hash_b = compute_responses_hash(&[second, first]);
-        assert_eq!(hash_a, hash_b);
-        assert_eq!(hash_a.len(), 64);
+        assert_eq!(
+            compute_responses_hash(std::slice::from_ref(&main_response)),
+            "10adfb9736ff0c549610edd040821b900d0f192a44dac409b4b0c0cd2115e0f3"
+        );
+        for page_responses in [
+            [main_response.clone(), characters_response.clone()],
+            [characters_response, main_response],
+        ] {
+            assert_eq!(
+                compute_responses_hash(&page_responses),
+                "beb301583193616942cf0a96f161819d0a62720ad94e67223947de4c50425765"
+            );
+        }
     }
 
     #[test]

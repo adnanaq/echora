@@ -751,7 +751,7 @@ The shared tables `external_source`, `trailer` and `theme` follow the same order
 
 - A soft-deleted episode keeps its row, so it can come back. `LoadAnime` returns the work's deleted episodes after the undeleted ones in `known_episodes`, and the merge keeps the first known episode per number. When a provider lists the number again, for example after the page moves back, the merge gives it the old ID and the save brings the episode back: `deleted_at`, `merged_at`, `merge_version` and the stored hash are cleared, so the refresh the save starts merges it even when its pages were fetched recently, the version increases, and the episode is due and marked for a merge. Its next merge then writes `episode.created` again. Its ID, corrections and AI values stay. (~~ECHO-117~~)
 - An episode removed for good has its row deleted, so nothing is left to bring back. A deleted work's episodes stay deleted, since a deleted work is never saved again (~~ECHO-117~~), unless its merge is undone (ECHO-243).
-- `delete_episode`, `DeleteAnime` and the save share one soft delete, which clears the episode's page links and graph edges and writes `episode.deleted`. (~~ECHO-117~~)
+- `delete_episode`, `DeleteAnime` and the save share one soft delete, which clears the episode's page links and writes `episode.deleted`. (~~ECHO-117~~) Each locks the episode's work before the episode, the order `RelinkPages` uses, so none of them deadlocks with it. (~~ECHO-206~~)
 
 **Reading an entity.** ~~`GetAnime`, `GetEpisode`, `ListEpisodes` and `GetCharacter` return the stored entity in the shape of its merged model. (ECHO-108)~~
 
