@@ -28,8 +28,8 @@ use uuid::Uuid;
 
 use crate::support::{
     TRACEPARENT_HEADER, WORK_PAGE_ADDRESS, build_anime_save_request, build_character_save_request,
-    build_episode_save_request, build_listed_episode, build_page_key, build_service,
-    create_listed_episode, insert_character_with_page, insert_unmerged_anime,
+    build_episode_save_request, build_listed_episode, build_page_key, build_proto_timestamp,
+    build_service, create_listed_episode, insert_character_with_page, insert_unmerged_anime,
 };
 
 /// One outbox row as a save stored it.
@@ -47,11 +47,7 @@ struct StoredEvent {
 impl StoredEvent {
     /// Builds the transaction time of the save, which its event repeats as `saved_at`.
     fn build_saved_at(&self) -> prost_types::Timestamp {
-        prost_types::Timestamp {
-            seconds: self.created_at.timestamp(),
-            nanos: i32::try_from(self.created_at.timestamp_subsec_nanos())
-                .expect("nanoseconds of one second fit i32"),
-        }
+        build_proto_timestamp(self.created_at)
     }
 }
 

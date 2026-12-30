@@ -166,7 +166,7 @@ Pants builds the production image:
 
 ## Tests
 
-The handler tests call each method against a fresh database. A test belongs in `tests/` unless it needs a private item, and then it stays beside the code it checks. The server tests need `DATABASE_URL` too. The relay tests and the server tests also need a NATS server with JetStream in `NATS_TEST_URL`, apart from the dev NATS, since the server tests delete the streams (see [`event_bus`](../event_bus/README.md#tests)).
+The handler tests call each method against a fresh database. A test belongs in `tests/` unless it needs a private item, and then it stays beside the code it checks. The server tests need `DATABASE_URL` too. The relay tests, the server tests and the end-to-end test in `tests/anime_links.rs` also need a NATS server with JetStream in `NATS_TEST_URL`, apart from the dev NATS, since the server tests delete the streams (see [`event_bus`](../event_bus/README.md#tests)).
 
 ```bash
 NATS_TEST_URL=nats://127.0.0.1:4223 cargo test -p postgres_service

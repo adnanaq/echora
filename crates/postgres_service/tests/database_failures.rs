@@ -23,8 +23,8 @@ use uuid::Uuid;
 use crate::support::{
     EPISODE_PAGE_ADDRESS, WORK_PAGE_ADDRESS, build_anime_save_request,
     build_character_save_request, build_episode_save_request, build_listed_episode,
-    build_main_response, build_page_key, build_service, build_stored_page,
-    insert_character_with_page, insert_unmerged_anime, to_proto_timestamp,
+    build_main_response, build_page_key, build_proto_timestamp, build_service, build_stored_page,
+    insert_character_with_page, insert_unmerged_anime,
 };
 
 #[sqlx::test(migrations = "../postgres_db/migrations")]
@@ -184,11 +184,11 @@ async fn every_rpc_database_failure_returns_internal(_pool: PgPool) {
     let entity_id = Uuid::now_v7().to_string();
     let due_request = |entity_type: ProtoEntityType| ListDueEntitiesRequest {
         entity_type: entity_type as i32,
-        due_before: Some(to_proto_timestamp(Utc::now())),
+        due_before: Some(build_proto_timestamp(Utc::now())),
         on_demand_refresh_age_years: 30,
         page_size: 10,
         previous_page_cursor: Some(ProtoDueCursor {
-            next_refresh_at: Some(to_proto_timestamp(Utc::now())),
+            next_refresh_at: Some(build_proto_timestamp(Utc::now())),
             entity_id: Uuid::now_v7().to_string(),
         }),
         merge_version: 1,

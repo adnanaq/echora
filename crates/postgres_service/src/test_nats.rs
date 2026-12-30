@@ -1,4 +1,4 @@
-//! Shared test-only NATS JetStream helpers for `postgres_service` unit tests.
+//! Shared test-only NATS JetStream helpers for the relay tests and `tests/anime_links.rs`.
 
 use std::time::Duration;
 

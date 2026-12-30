@@ -8,8 +8,8 @@ use chrono::{Duration, Utc};
 use echora_domain::{EntityType, PageKey, Provider};
 use echora_protos::postgres_service_proto::v1::postgres_service_server::PostgresService as _;
 use echora_protos::postgres_service_proto::v1::{
-    ApprovalDecision as ProtoApprovalDecision, CreateAnimeRequest, DecideApprovalRequest,
-    DecideApprovalResponse, NewAnime, StorePageRequest,
+    ApprovalDecision as ProtoApprovalDecision, DecideApprovalRequest, DecideApprovalResponse,
+    StorePageRequest,
 };
 use echora_protos::shared_proto::v1::{
     EntityType as ProtoEntityType, PageKey as ProtoPageKey, StoredPage as ProtoStoredPage,
@@ -20,8 +20,8 @@ use tonic::{Code, Request};
 use uuid::Uuid;
 
 use crate::support::{
-    WORK_PAGE_ADDRESS, build_main_response, build_page_key, build_service,
-    build_store_page_request, build_stored_page, to_proto_timestamp,
+    WORK_PAGE_ADDRESS, build_main_response, build_page_key, build_proto_timestamp, build_service,
+    build_store_page_request, build_stored_page, create_anime_with_pages,
 };
 
 #[sqlx::test(migrations = "../postgres_db/migrations")]
@@ -69,23 +69,14 @@ async fn store_page_invalid_page_returns_invalid_argument(pool: PgPool) {
 async fn decide_approval_returns_changed_entities_and_refuses_repeated_decision(pool: PgPool) {
     let service = build_service(pool.clone());
     let work_page = build_page_key(ProtoEntityType::Anime, WORK_PAGE_ADDRESS);
-    let anime_id = Uuid::now_v7().to_string();
-    service
-        .create_anime(Request::new(CreateAnimeRequest {
-            new_works: vec![NewAnime {
-                anime_id: anime_id.clone(),
-                source_pages: vec![work_page.clone()],
-                partial_source_pages: Vec::new(),
-            }],
-        }))
-        .await
-        .expect("create the work");
+    let anime_id = Uuid::now_v7();
+    create_anime_with_pages(&service, anime_id, vec![work_page.clone()]).await;
     for days_ago in [3, 1] {
         service
             .store_page(Request::new(StorePageRequest {
                 page: Some(ProtoStoredPage {
                     page_key: Some(work_page.clone()),
-                    fetched_at: Some(to_proto_timestamp(Utc::now() - Duration::days(days_ago))),
+                    fetched_at: Some(build_proto_timestamp(Utc::now() - Duration::days(days_ago))),
                     is_not_found: true,
                     ..build_stored_page(Vec::new())
                 }),
@@ -128,7 +119,7 @@ async fn decide_approval_returns_changed_entities_and_refuses_repeated_decision(
         approved,
         DecideApprovalResponse {
             entity_type: ProtoEntityType::Anime as i32,
-            entity_ids: vec![anime_id],
+            entity_ids: vec![anime_id.to_string()],
         }
     );
     assert_eq!(repeated_status.code(), Code::FailedPrecondition);

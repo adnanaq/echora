@@ -25,8 +25,8 @@ use uuid::Uuid;
 
 use crate::support::{
     WORK_PAGE_ADDRESS, build_anime_save_request, build_character_save_request,
-    build_episode_save_request, build_page_key, build_service, build_store_page_request,
-    create_anime_with_pages, insert_character_with_page, to_proto_timestamp,
+    build_episode_save_request, build_page_key, build_proto_timestamp, build_service,
+    build_store_page_request, create_anime_with_pages, insert_character_with_page,
 };
 
 #[sqlx::test(migrations = "../postgres_db/migrations")]
@@ -145,7 +145,7 @@ async fn record_every_refresh_outcome(service: &PostgresGrpcService, anime_id: U
 fn build_due_request(entity_type: ProtoEntityType) -> ListDueEntitiesRequest {
     ListDueEntitiesRequest {
         entity_type: entity_type as i32,
-        due_before: Some(to_proto_timestamp(Utc::now() + Duration::hours(1))),
+        due_before: Some(build_proto_timestamp(Utc::now() + Duration::hours(1))),
         on_demand_refresh_age_years: 30,
         page_size: 10,
         previous_page_cursor: None,
@@ -187,43 +187,76 @@ async fn load_refresh_state_merged_anime_returns_pages_and_merge_version(pool: P
 }
 
 #[sqlx::test(migrations = "../postgres_db/migrations")]
-async fn record_refresh_every_outcome_succeeds(pool: PgPool) {
+async fn record_refresh_every_outcome_stores_backoff_and_merge_request(pool: PgPool) {
     let service = build_service(pool.clone());
     let (anime_id, _, _) = save_ongoing_work(&service, &pool).await;
+    sqlx::query("UPDATE anime SET merge_requested_at = now() WHERE id = $1")
+        .bind(anime_id)
+        .execute(&pool)
+        .await
+        .expect("request a merge");
 
-    record_every_refresh_outcome(&service, anime_id).await;
+    for (outcome, loaded_version, expected_state) in [
+        (ProtoRefreshOutcome::Failed, None, (1, 2, true)),
+        (ProtoRefreshOutcome::PagesFailed, None, (0, 7 * 24, true)),
+        (ProtoRefreshOutcome::Succeeded, Some(2), (0, 7 * 24, false)),
+    ] {
+        service
+            .record_refresh(Request::new(build_refresh_request(
+                anime_id,
+                outcome,
+                loaded_version,
+            )))
+            .await
+            .expect("record_refresh");
+        let stored_state: (i32, i64, bool) = sqlx::query_as(
+            "SELECT refresh_failures,
+                    round(extract(epoch FROM next_refresh_at - now()) / 3600)::bigint,
+                    merge_requested_at IS NOT NULL
+             FROM anime WHERE id = $1",
+        )
+        .bind(anime_id)
+        .fetch_one(&pool)
+        .await
+        .expect("read the failures, the hours until the next refresh and the merge request");
+        assert_eq!(stored_state, expected_state, "{outcome:?}");
+    }
 }
 
 #[sqlx::test(migrations = "../postgres_db/migrations")]
 async fn record_refresh_unspecified_outcome_returns_invalid_argument(pool: PgPool) {
-    let service = build_service(pool.clone());
-    let (anime_id, _, _) = save_ongoing_work(&service, &pool).await;
+    let service = build_service(pool);
 
     let status = service
-        .record_refresh(Request::new(RecordRefreshRequest {
-            refresh_after: None,
-            ..build_refresh_request(anime_id, ProtoRefreshOutcome::Unspecified, None)
-        }))
+        .record_refresh(Request::new(build_refresh_request(
+            Uuid::now_v7(),
+            ProtoRefreshOutcome::Unspecified,
+            None,
+        )))
         .await
         .expect_err("unspecified outcome");
 
     assert_eq!(status.code(), Code::InvalidArgument);
+    assert_eq!(
+        status.message(),
+        "outcome must be SUCCEEDED, PAGES_FAILED, or FAILED"
+    );
 }
 
 #[sqlx::test(migrations = "../postgres_db/migrations")]
 async fn record_refresh_missing_refresh_after_returns_invalid_argument(pool: PgPool) {
-    let service = build_service(pool.clone());
-    let (anime_id, _, _) = save_ongoing_work(&service, &pool).await;
+    let service = build_service(pool);
 
     let status = service
         .record_refresh(Request::new(RecordRefreshRequest {
             refresh_after: None,
-            ..build_refresh_request(anime_id, ProtoRefreshOutcome::Succeeded, None)
+            ..build_refresh_request(Uuid::now_v7(), ProtoRefreshOutcome::Succeeded, None)
         }))
         .await
         .expect_err("missing refresh_after");
 
     assert_eq!(status.code(), Code::InvalidArgument);
+    assert_eq!(status.message(), "refresh_after must be provided");
 }
 
 /// The work was just refreshed, so only its older merge version makes it due.
@@ -272,7 +305,7 @@ async fn list_due_entities_cursor_after_last_due_work_returns_no_entities(pool: 
     let due_page = service
         .list_due_entities(Request::new(ListDueEntitiesRequest {
             previous_page_cursor: Some(ProtoDueCursor {
-                next_refresh_at: Some(to_proto_timestamp(Utc::now() + Duration::days(365))),
+                next_refresh_at: Some(build_proto_timestamp(Utc::now() + Duration::days(365))),
                 entity_id: Uuid::nil().to_string(),
             }),
             ..build_due_request(ProtoEntityType::Anime)
@@ -316,6 +349,11 @@ async fn list_upcoming_episodes_next_broadcast_returns_episode(pool: PgPool) {
         .into_inner();
 
     assert_eq!(upcoming.episodes.len(), 1);
+    let upcoming_episode = &upcoming.episodes[0];
+    assert_eq!(upcoming_episode.anime_id, anime_id.to_string());
+    assert_eq!(upcoming_episode.episode_id, None);
+    assert_eq!(upcoming_episode.episode_number, 2);
+    assert!(upcoming_episode.expected_air_at.is_some());
 }
 
 #[sqlx::test(migrations = "../postgres_db/migrations")]
@@ -339,6 +377,32 @@ async fn get_episode_airing_next_broadcast_returns_expected_air_time(pool: PgPoo
     assert!(!airing.is_on_hiatus);
     assert!(!airing.has_broadcast_advanced);
     assert!(airing.checked_at.is_some());
+}
+
+#[sqlx::test(migrations = "../postgres_db/migrations")]
+async fn get_episode_airing_saved_episode_returns_episode_and_refresh_time(pool: PgPool) {
+    let service = build_service(pool.clone());
+    let (anime_id, episode_id, _) = save_ongoing_work(&service, &pool).await;
+    record_every_refresh_outcome(&service, anime_id).await;
+
+    let airing = service
+        .get_episode_airing(Request::new(GetEpisodeAiringRequest {
+            anime_id: anime_id.to_string(),
+            episode_number: 1,
+        }))
+        .await
+        .expect("get_episode_airing")
+        .into_inner();
+
+    assert_eq!(airing.episode_id, Some(episode_id.to_string()));
+    assert_eq!(
+        airing.aired_at,
+        Some(prost_types::Timestamp {
+            seconds: 1_700_000_000,
+            nanos: 0,
+        })
+    );
+    assert!(airing.work_refreshed_at.is_some());
 }
 
 #[sqlx::test(migrations = "../postgres_db/migrations")]
@@ -366,7 +430,6 @@ async fn get_episode_airing_malformed_anime_id_returns_invalid_argument(pool: Pg
 async fn list_requested_merges_requested_anime_returns_anime_id(pool: PgPool) {
     let service = build_service(pool.clone());
     let (anime_id, _, _) = save_ongoing_work(&service, &pool).await;
-    record_every_refresh_outcome(&service, anime_id).await;
     sqlx::query("UPDATE anime SET version = version + 1, merge_requested_at = $2 WHERE id = $1")
         .bind(anime_id)
         .bind(Utc::now())
@@ -389,7 +452,7 @@ async fn list_requested_merges_requested_anime_returns_anime_id(pool: PgPool) {
 #[sqlx::test(migrations = "../postgres_db/migrations")]
 async fn list_entity_versions_one_anime_returns_one_version(pool: PgPool) {
     let service = build_service(pool.clone());
-    save_ongoing_work(&service, &pool).await;
+    let (anime_id, _, _) = save_ongoing_work(&service, &pool).await;
 
     let versions = service
         .list_entity_versions(Request::new(ListEntityVersionsRequest {
@@ -402,12 +465,14 @@ async fn list_entity_versions_one_anime_returns_one_version(pool: PgPool) {
         .into_inner();
 
     assert_eq!(versions.entities.len(), 1);
+    assert_eq!(versions.entities[0].entity_id, anime_id.to_string());
+    assert_eq!(versions.entities[0].version, 2);
 }
 
 #[sqlx::test(migrations = "../postgres_db/migrations")]
 async fn list_due_pages_fetched_page_past_refresh_age_returns_page(pool: PgPool) {
     let service = build_service(pool.clone());
-    save_ongoing_work(&service, &pool).await;
+    let (anime_id, _, _) = save_ongoing_work(&service, &pool).await;
 
     let due_pages = service
         .list_due_pages(Request::new(ListDuePagesRequest {
@@ -420,6 +485,11 @@ async fn list_due_pages_fetched_page_past_refresh_age_returns_page(pool: PgPool)
         .into_inner();
 
     assert_eq!(due_pages.pages.len(), 1);
+    assert_eq!(due_pages.pages[0].anime_id, anime_id.to_string());
+    assert_eq!(
+        due_pages.pages[0].page_key,
+        Some(build_page_key(ProtoEntityType::Anime, WORK_PAGE_ADDRESS))
+    );
 }
 
 #[sqlx::test(migrations = "../postgres_db/migrations")]
@@ -482,7 +552,7 @@ async fn list_due_entities_page_size_one_returns_sub_second_cursor_times(pool: P
         let due_page = service
             .list_due_entities(Request::new(ListDueEntitiesRequest {
                 entity_type: ProtoEntityType::Anime as i32,
-                due_before: Some(to_proto_timestamp(Utc::now())),
+                due_before: Some(build_proto_timestamp(Utc::now())),
                 on_demand_refresh_age_years: 30,
                 page_size: 1,
                 previous_page_cursor: previous_page_cursor.take(),
@@ -519,7 +589,7 @@ async fn list_due_entities_invalid_request_returns_invalid_argument(pool: PgPool
     let service = build_service(pool);
     let valid_request = ListDueEntitiesRequest {
         entity_type: ProtoEntityType::Anime as i32,
-        due_before: Some(to_proto_timestamp(Utc::now())),
+        due_before: Some(build_proto_timestamp(Utc::now())),
         on_demand_refresh_age_years: 30,
         page_size: 10,
         previous_page_cursor: None,

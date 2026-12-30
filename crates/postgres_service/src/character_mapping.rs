@@ -37,7 +37,7 @@ const CHARACTER_HASH_FORMAT: u16 = 2;
 /// Returns [`Status::invalid_argument`] when `character_id` is not a valid UUID,
 /// `merge_version` is not positive, the character is missing, a role is unknown, `favorites`
 /// does not fit the stored column, or a page source has no valid page key.
-pub fn build_save_character_input(
+pub(crate) fn build_save_character_input(
     request: SaveCharacterRequest,
     traceparent: Option<String>,
 ) -> Result<SaveCharacterInput, Status> {
@@ -184,7 +184,7 @@ fn map_character_mangaography(
 
 /// Computes the change hash of a character save from its named fields.
 #[must_use]
-pub fn compute_save_character_hash(character: &Character) -> String {
+pub(crate) fn compute_save_character_hash(character: &Character) -> String {
     compute_record_hash(CHARACTER_HASH_FORMAT, |fields| {
         character.add_hashed_fields(fields);
     })

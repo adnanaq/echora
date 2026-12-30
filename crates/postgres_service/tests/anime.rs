@@ -308,22 +308,15 @@ async fn save_anime_invalid_address_skips_related_link_and_refuses_own_page(pool
 #[sqlx::test(migrations = "../postgres_db/migrations")]
 async fn save_anime_page_sources_store_urls_and_refuse_missing_page_key(pool: PgPool) {
     let service = build_service(pool.clone());
-    let anime_id = insert_unmerged_anime(&pool).await;
     service
         .store_page(Request::new(StorePageRequest {
             page: Some(build_stored_page(vec![build_main_response()])),
         }))
         .await
         .expect("store page");
-    sqlx::query(
-        "INSERT INTO anime_source (anime_id, provider, entity_type, address)
-         VALUES ($1, 'mal', 'anime', $2)",
-    )
-    .bind(anime_id)
-    .bind(WORK_PAGE_ADDRESS)
-    .execute(&pool)
-    .await
-    .expect("link anime page");
+    let anime_id = Uuid::now_v7();
+    let work_page = build_page_key(ProtoEntityType::Anime, WORK_PAGE_ADDRESS);
+    create_anime_with_pages(&service, anime_id, vec![work_page]).await;
 
     let mut missing_key_request = build_anime_save_request(anime_id, 1);
     missing_key_request.page_sources = vec![ProtoPageSource {

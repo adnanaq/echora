@@ -3,12 +3,13 @@
 //! Each test binary compiles this module on its own and uses only part of it.
 
 #![allow(dead_code, reason = "each test binary uses only some of these helpers")]
-#![allow(
+#![expect(
     clippy::expect_used,
     reason = "a failed setup step stops the test, as a test's own expect does"
 )]
 
 use std::collections::HashSet;
+use std::time::SystemTime;
 
 use chrono::{DateTime, Utc};
 use echora_protos::postgres_service_proto::v1::postgres_service_server::PostgresService as _;
@@ -54,7 +55,7 @@ pub async fn create_anime_with_pages(
     anime_id: Uuid,
     source_pages: Vec<ProtoPageKey>,
 ) {
-    let created = service
+    let create_response = service
         .create_anime(Request::new(CreateAnimeRequest {
             new_works: vec![NewAnime {
                 anime_id: anime_id.to_string(),
@@ -65,7 +66,10 @@ pub async fn create_anime_with_pages(
         .await
         .expect("create the work")
         .into_inner();
-    assert_eq!(created.created_anime_ids, vec![anime_id.to_string()]);
+    assert_eq!(
+        create_response.created_anime_ids,
+        vec![anime_id.to_string()]
+    );
 }
 
 pub fn build_page_key(entity_type: ProtoEntityType, address: &str) -> ProtoPageKey {
@@ -249,10 +253,6 @@ pub fn build_character_save_request(character_id: Uuid) -> SaveCharacterRequest 
     }
 }
 
-pub fn to_proto_timestamp(timestamp: DateTime<Utc>) -> prost_types::Timestamp {
-    prost_types::Timestamp {
-        seconds: timestamp.timestamp(),
-        nanos: i32::try_from(timestamp.timestamp_subsec_nanos())
-            .expect("nanoseconds of one second fit i32"),
-    }
+pub fn build_proto_timestamp(timestamp: DateTime<Utc>) -> prost_types::Timestamp {
+    prost_types::Timestamp::from(SystemTime::from(timestamp))
 }

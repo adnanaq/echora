@@ -33,7 +33,7 @@ const EPISODE_HASH_FORMAT: u16 = 2;
 /// Returns [`Status::invalid_argument`] when an `episode_id` is not a valid
 /// UUID, a provider is unknown, a `page_key` is not `EntityType::Episode`, or a timestamp
 /// is invalid.
-pub fn build_episode_references(
+pub(crate) fn build_episode_references(
     episodes: Vec<ProtoEpisodeReference>,
 ) -> Result<Vec<EpisodeReference>, Status> {
     episodes
@@ -107,7 +107,7 @@ pub fn build_episode_references(
 /// The work's merge reads these to keep each episode's ID, matching by episode number or
 /// page key, so the reference carries the episode's pages with their stored URLs and its
 /// list entries.
-pub fn to_proto_episode_reference(known_episode: EpisodeReference) -> ProtoEpisodeReference {
+pub(crate) fn to_proto_episode_reference(known_episode: EpisodeReference) -> ProtoEpisodeReference {
     let EpisodeReference {
         episode_id,
         episode_number,
@@ -147,7 +147,7 @@ pub fn to_proto_episode_reference(known_episode: EpisodeReference) -> ProtoEpiso
 /// Returns [`Status::invalid_argument`] if `episode_id` is not a valid UUID, `merge_version`
 /// is not positive, the episode is missing, an enum or timestamp is invalid, or a page source
 /// has no valid page key.
-pub fn build_save_episode_input(
+pub(crate) fn build_save_episode_input(
     request: SaveEpisodeRequest,
     traceparent: Option<String>,
 ) -> Result<SaveEpisodeInput, Status> {
@@ -275,7 +275,7 @@ fn map_episode_characters(
 
 /// Computes the change hash of an episode save from its named fields.
 #[must_use]
-pub fn compute_save_episode_hash(episode: &Episode) -> String {
+pub(crate) fn compute_save_episode_hash(episode: &Episode) -> String {
     compute_record_hash(EPISODE_HASH_FORMAT, |fields| {
         episode.add_hashed_fields(fields);
     })
