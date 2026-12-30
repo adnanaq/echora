@@ -30,6 +30,7 @@ import re
 import sys
 import types
 import typing
+from collections import Counter
 from datetime import date, datetime, time
 from enum import StrEnum
 from pathlib import Path
@@ -94,10 +95,10 @@ ENUM_TABLE_MAP: dict[str, type[StrEnum]] = {
     "entity_type": EntityType,
 }
 
-_SQL_TOKEN_PATTERN = re.compile(
-    r"'(?:[^']|'')*'|--[^\n]*|/\*.*?\*/",
-    re.DOTALL,
-)
+_LITERAL_OR_COMMENT_BY_SUFFIX = {
+    ".sql": re.compile(r"'(?:[^']|'')*'|--[^\n]*|/\*.*?\*/", re.DOTALL),
+    ".rs": re.compile(r'"(?:[^"\\]|\\.)*"|//[^\n]*|/\*.*?\*/', re.DOTALL),
+}
 _SQL_VALUE_BODY = r"(?:[^;']|'(?:[^']|'')*')*"
 _STATEMENT_PATTERN = re.compile(
     rf"(?:"
@@ -110,21 +111,23 @@ _STATEMENT_PATTERN = re.compile(
 _STRING_LITERAL_PATTERN = re.compile(r"'((?:[^']|'')*)'")
 
 
-def strip_sql_comments(sql_text: str) -> str:
-    """Remove line and block SQL comments while preserving string literals.
+def read_uncommented_source(source_path: Path) -> str:
+    """Read a SQL or Rust file without its line and block comments.
 
     Args:
-        sql_text: Raw SQL migration file contents.
+        source_path: File ending in ``.sql`` or ``.rs``.
 
     Returns:
-        SQL text with comments replaced by spaces and string literals intact.
+        Source text with comments replaced by spaces and string literals intact.
     """
 
     def _replace_token(match: re.Match[str]) -> str:
         token = match.group(0)
-        return token if token.startswith("'") else " "
+        return token if token.startswith(("'", '"')) else " "
 
-    return _SQL_TOKEN_PATTERN.sub(_replace_token, sql_text)
+    return _LITERAL_OR_COMMENT_BY_SUFFIX[source_path.suffix].sub(
+        _replace_token, source_path.read_text(encoding="utf-8")
+    )
 
 
 def _parse_string_literals(sql_fragment: str) -> set[str]:
@@ -153,7 +156,7 @@ def extract_lookup_values(migrations_dir: Path) -> dict[str, set[str]]:
     """
     values_by_table: dict[str, set[str]] = {}
     for migration_path in sorted(migrations_dir.glob("*.sql")):
-        cleaned_sql = strip_sql_comments(migration_path.read_text(encoding="utf-8"))
+        cleaned_sql = read_uncommented_source(migration_path)
         for match in _STATEMENT_PATTERN.finditer(cleaned_sql):
             if match.group("insert_table"):
                 table_name = match.group("insert_table").lower()
@@ -296,7 +299,7 @@ def read_schema(
     columns_by_table: dict[str, set[str]] = {}
     references_by_table: dict[str, set[str]] = {}
     for migration_path in sorted(migrations_dir.glob("*.sql")):
-        migration_text = strip_sql_comments(migration_path.read_text(encoding="utf-8"))
+        migration_text = read_uncommented_source(migration_path)
         for table_match in _CREATE_TABLE.finditer(migration_text):
             table_name = table_match.group("table")
             body_lines = [
@@ -595,14 +598,12 @@ def read_rust_provider_priority(priority_path: Path, names_path: Path) -> list[s
     """
     declaration = re.search(
         r"RELATION_PROVIDER_PRIORITY\s*:[^=]*=\s*\[(?P<variants>[^\]]*)\]",
-        priority_path.read_text(encoding="utf-8"),
+        read_uncommented_source(priority_path),
     )
     if declaration is None:
         return []
     lookup_names = dict(
-        re.findall(
-            r'Self::(\w+)\s*=>\s*"(\w+)"', names_path.read_text(encoding="utf-8")
-        )
+        re.findall(r'Self::(\w+)\s*=>\s*"(\w+)"', read_uncommented_source(names_path))
     )
     return [
         lookup_names.get(variant, variant)
@@ -631,28 +632,43 @@ def find_provider_priority_mismatch(
     ]
 
 
-def read_rust_correctable_fields(fields_path: Path) -> dict[str, dict[str, str]]:
+_RUST_FIELD_LIST = re.compile(
+    r"const (?P<entity>\w+)_FIELDS:[^=]*=\s*&\[(?P<entries>.*?)\];", re.DOTALL
+)
+_RUST_FIELD_ENTRY = re.compile(
+    r'CorrectableField::new\(\s*"([^"]+)",\s*\w+::(\w+),\s*[\w:]+,?\s*\),?'
+)
+
+
+def read_rust_correctable_fields(
+    fields_path: Path,
+) -> dict[str, list[tuple[str, str]]]:
     """Read the correctable fields of each entity from Rust source.
 
     Args:
         fields_path: Rust file declaring one ``<ENTITY>_FIELDS`` list per entity table.
 
     Returns:
-        The value type variant of each field name, by entity table such as ``anime``.
+        Each field's name and value type variant as listed, repeated names included, by
+        entity table such as ``anime``.
+
+    Raises:
+        ValueError: If a list holds anything but ``CorrectableField::new`` calls with a
+            literal name, since skipping such an entry would hide a difference.
     """
-    return {
-        entity_prefix.lower(): dict(
-            re.findall(
-                r'CorrectableField::new\(\s*"([^"]+)",\s*ValueType::(\w+)',
-                declaration,
+    fields_by_entity: dict[str, list[tuple[str, str]]] = {}
+    for field_list in _RUST_FIELD_LIST.finditer(read_uncommented_source(fields_path)):
+        entity_prefix, entries = field_list["entity"], field_list["entries"]
+        unread_text = _RUST_FIELD_ENTRY.sub("", entries).strip()
+        if unread_text:
+            error_message = (
+                f"{fields_path.name}: cannot read {unread_text!r} in "
+                f"{entity_prefix}_FIELDS, expected CorrectableField::new calls with a "
+                "literal name"
             )
-        )
-        for entity_prefix, declaration in re.findall(
-            r"const (\w+)_FIELDS:[^=]*=\s*&\[(.*?)\];",
-            fields_path.read_text(encoding="utf-8"),
-            re.DOTALL,
-        )
-    }
+            raise ValueError(error_message)
+        fields_by_entity[entity_prefix.lower()] = _RUST_FIELD_ENTRY.findall(entries)
+    return fields_by_entity
 
 
 def resolve_model_value_type(model: type[BaseModel], field_name: str) -> str | None:
@@ -666,12 +682,12 @@ def resolve_model_value_type(model: type[BaseModel], field_name: str) -> str | N
         The ``CorrectionValueType`` variant name, or ``None`` when the model has no such
         field or the field holds a list, a map or a whole object.
     """
-    parent_name, _, nested_name = field_name.partition(".")
+    parent_name, separator, nested_name = field_name.partition(".")
     field_info = model.model_fields.get(parent_name)
     if field_info is None:
         return None
     annotation = unwrap_annotation(field_info.annotation)
-    if nested_name:
+    if separator:
         if not is_model(annotation):
             return None
         return resolve_model_value_type(annotation, nested_name)
@@ -682,32 +698,46 @@ def resolve_model_value_type(model: type[BaseModel], field_name: str) -> str | N
 
 def find_correctable_field_problems(
     python_fields: dict[str, tuple[str, ...]],
-    rust_fields: dict[str, dict[str, str]],
+    rust_fields: dict[str, list[tuple[str, str]]],
 ) -> list[str]:
     """Compare the merge's correctable fields with those of ``echora_domain`` and the model.
 
     Args:
         python_fields: The field names the merge accepts, by entity message name.
-        rust_fields: The value type variant of each Rust field name, by entity table.
+        rust_fields: The name and value type variant of each Rust field, by entity table.
 
     Returns:
         One line per problem; empty when both lists and the model agree.
     """
-    problems: list[str] = []
-    for entity_table, entity_model in ENTITY_MODELS.items():
-        python_names = set(python_fields.get(entity_model.__name__, ()))
-        value_types = rust_fields.get(entity_table, {})
-        if not python_names and not value_types:
-            problems.append(f"{entity_table}: no correctable fields could be read")
-        problems.extend(
-            f"{entity_table}.{field_name}: correctable only in {list_name}"
-            for list_name, extra_names in (
-                ("anime_field_corrections.py", python_names - value_types.keys()),
-                ("correctable_field.rs", value_types.keys() - python_names),
-            )
-            for field_name in sorted(extra_names)
+    model_names = {entity_model.__name__ for entity_model in ENTITY_MODELS.values()}
+    problems = [
+        f"{entity_name}: unknown entity in {list_name}"
+        for list_name, unknown_entities in (
+            ("anime_field_corrections.py", python_fields.keys() - model_names),
+            ("correctable_field.rs", rust_fields.keys() - ENTITY_MODELS.keys()),
         )
-        for field_name, value_type in value_types.items():
+        for entity_name in sorted(unknown_entities)
+    ]
+    for entity_table, entity_model in ENTITY_MODELS.items():
+        typed_fields = rust_fields.get(entity_table, [])
+        python_counts = Counter(python_fields.get(entity_model.__name__, ()))
+        rust_counts = Counter(field_name for field_name, _ in typed_fields)
+        if not python_counts and not rust_counts:
+            problems.append(f"{entity_table}: no correctable fields could be read")
+        for list_name, name_counts, other_counts in (
+            ("anime_field_corrections.py", python_counts, rust_counts),
+            ("correctable_field.rs", rust_counts, python_counts),
+        ):
+            problems.extend(
+                f"{entity_table}.{field_name}: correctable only in {list_name}"
+                for field_name in sorted(name_counts.keys() - other_counts.keys())
+            )
+            problems.extend(
+                f"{entity_table}.{field_name}: listed more than once in {list_name}"
+                for field_name, listed_count in sorted(name_counts.items())
+                if listed_count > 1
+            )
+        for field_name, value_type in typed_fields:
             model_type = resolve_model_value_type(entity_model, field_name)
             if value_type != model_type:
                 problems.append(

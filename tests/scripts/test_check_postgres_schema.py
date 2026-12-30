@@ -27,9 +27,29 @@ from check_postgres_schema import (  # noqa: E402
     read_python_provider_priority,
     read_rust_correctable_fields,
     read_rust_provider_priority,
+    read_uncommented_source,
     resolve_model_value_type,
-    strip_sql_comments,
 )
+
+YEAR_ENTRY = 'CorrectableField::new("year", ValueType::Integer, ReleaseSchedule),'
+
+
+def _replace_source_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    path_constant: str,
+    listed_text: str,
+    edited_text: str,
+) -> Path:
+    source_path: Path = getattr(check_postgres_schema, path_constant)
+    source_text = source_path.read_text(encoding="utf-8")
+    assert listed_text in source_text
+    edited_path = tmp_path / source_path.name
+    edited_path.write_text(
+        source_text.replace(listed_text, edited_text, 1), encoding="utf-8"
+    )
+    monkeypatch.setattr(check_postgres_schema, path_constant, edited_path)
+    return edited_path
 
 
 def test_extract_lookup_values_handles_column_lists_quotes_and_comments(
@@ -50,7 +70,30 @@ def test_extract_lookup_values_handles_column_lists_quotes_and_comments(
 
     assert lookup_values["anime_type"] == {"TV", "--literal", "O'Brien"}
     assert lookup_values["anime_status"] == {"FINISHED"}
-    assert "--literal" in strip_sql_comments("SELECT '--literal'; -- comment")
+
+
+@pytest.mark.parametrize(
+    ("file_name", "source_text", "expected_words"),
+    [
+        (
+            "001.sql",
+            "SELECT '--kept', 'O''Brien /* kept */'; -- gone\n/* gone\ngone */ END",
+            ["SELECT", "'--kept',", "'O''Brien", "/*", "kept", "*/';", "END"],
+        ),
+        (
+            "rule.rs",
+            'const A: &str = "https://kept"; // gone\n/* gone\ngone */ "\\" // kept"',
+            ["const", "A:", "&str", "=", '"https://kept";', '"\\"', "//", 'kept"'],
+        ),
+    ],
+)
+def test_read_uncommented_source_comment_markers_in_literals_kept(
+    file_name: str, source_text: str, expected_words: list[str], tmp_path: Path
+) -> None:
+    source_path = tmp_path / file_name
+    source_path.write_text(source_text, encoding="utf-8")
+
+    assert read_uncommented_source(source_path).split() == expected_words
 
 
 def test_extract_lookup_values_applies_deletes_and_truncates_in_order(
@@ -248,6 +291,18 @@ def test_read_provider_priorities_repository_files_match() -> None:
     assert find_provider_priority_mismatch(python_priority, rust_priority) == []
 
 
+def test_read_rust_provider_priority_undeclared_list_returns_empty_list(
+    tmp_path: Path,
+) -> None:
+    priority_path = tmp_path / "anime_relation_type.rs"
+    priority_path.write_text(
+        "// const RELATION_PROVIDER_PRIORITY: [Provider; 1] = [Provider::Mal];",
+        encoding="utf-8",
+    )
+
+    assert read_rust_provider_priority(priority_path, RUST_PROVIDER_NAMES_PATH) == []
+
+
 def test_find_provider_priority_mismatch_reordered_or_unread_list_reported() -> None:
     reordered = find_provider_priority_mismatch(["mal", "anilist"], ["anilist", "mal"])
     unread = find_provider_priority_mismatch([], [])
@@ -260,25 +315,30 @@ def test_find_provider_priority_mismatch_reordered_or_unread_list_reported() -> 
     assert len(unread) == 1
 
 
+@pytest.mark.parametrize(
+    ("listed_providers", "edited_providers"),
+    [
+        (
+            "    Provider::Mal,\n    Provider::AniList,\n",
+            "    Provider::AniList,\n    Provider::Mal,\n",
+        ),
+        ("    Provider::Mal,\n", "    // Provider::Mal,\n"),
+        ("    Provider::Mal,\n", "    /* Provider::Mal, */\n"),
+    ],
+)
 def test_main_rust_provider_order_drift_prints_error_and_returns_one(
+    listed_providers: str,
+    edited_providers: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    drifted_rust_path = tmp_path / "anime_relation_type.rs"
-    drifted_rust_path.write_text(
-        RUST_PROVIDER_PRIORITY_PATH.read_text(encoding="utf-8").replace(
-            "    Provider::Mal,\n    Provider::AniList,\n",
-            "    Provider::AniList,\n    Provider::Mal,\n",
-            1,
-        ),
-        encoding="utf-8",
-    )
-    assert drifted_rust_path.read_text(encoding="utf-8") != (
-        RUST_PROVIDER_PRIORITY_PATH.read_text(encoding="utf-8")
-    )
-    monkeypatch.setattr(
-        check_postgres_schema, "RUST_PROVIDER_PRIORITY_PATH", drifted_rust_path
+    _replace_source_file(
+        tmp_path,
+        monkeypatch,
+        "RUST_PROVIDER_PRIORITY_PATH",
+        listed_providers,
+        edited_providers,
     )
 
     assert main() == 1
@@ -292,13 +352,8 @@ def test_read_correctable_fields_repository_files_match() -> None:
     rust_fields = read_rust_correctable_fields(RUST_CORRECTABLE_FIELDS_PATH)
 
     assert rust_fields.keys() == {"anime", "character", "episode"}
-    assert rust_fields["character"] == {"name": "Text", "name_native": "Text"}
-    assert rust_fields["anime"]["aired_dates.aired_to"] == "Timestamp"
-    assert len(rust_fields["anime"]) == RUST_CORRECTABLE_FIELDS_PATH.read_text(
-        encoding="utf-8"
-    ).count("CorrectableField::new(") - len(rust_fields["character"]) - len(
-        rust_fields["episode"]
-    )
+    assert rust_fields["character"] == [("name", "Text"), ("name_native", "Text")]
+    assert ("aired_dates.aired_to", "Timestamp") in rust_fields["anime"]
     assert find_correctable_field_problems(python_fields, rust_fields) == []
 
 
@@ -309,9 +364,9 @@ def test_find_correctable_field_problems_drift_reports_each_field() -> None:
         "Episode": ("title",),
     }
     rust_fields = {
-        "anime": {"title": "Integer", "month": "Integer", "genres": "Text"},
-        "character": {"name": "Text"},
-        "episode": {"title": "Text"},
+        "anime": [("title", "Integer"), ("month", "Integer"), ("genres", "Text")],
+        "character": [("name", "Text")],
+        "episode": [("title", "Text")],
     }
 
     assert find_correctable_field_problems(python_fields, rust_fields) == [
@@ -320,6 +375,45 @@ def test_find_correctable_field_problems_drift_reports_each_field() -> None:
         "anime.month: correctable only in correctable_field.rs",
         "anime.title: correctable_field.rs says Integer, anime.py says Text",
         "anime.genres: correctable_field.rs says Text, anime.py says None",
+    ]
+
+
+def test_find_correctable_field_problems_repeated_name_reported_per_list() -> None:
+    python_fields = {
+        "Anime": ("year", "year"),
+        "Character": ("name",),
+        "Episode": ("title",),
+    }
+    rust_fields = {
+        "anime": [("year", "Integer")],
+        "character": [("name", "Integer"), ("name", "Text")],
+        "episode": [("title", "Text")],
+    }
+
+    assert find_correctable_field_problems(python_fields, rust_fields) == [
+        "anime.year: listed more than once in anime_field_corrections.py",
+        "character.name: listed more than once in correctable_field.rs",
+        "character.name: correctable_field.rs says Integer, anime.py says Text",
+    ]
+
+
+def test_find_correctable_field_problems_unknown_entity_reported_per_list() -> None:
+    python_fields = {
+        "Anime": ("year",),
+        "Character": ("name",),
+        "Episode": ("title",),
+        "Studio": ("name",),
+    }
+    rust_fields = {
+        "anime": [("year", "Integer")],
+        "character": [("name", "Text")],
+        "episode": [("title", "Text")],
+        "season": [("name", "Text")],
+    }
+
+    assert find_correctable_field_problems(python_fields, rust_fields) == [
+        "Studio: unknown entity in anime_field_corrections.py",
+        "season: unknown entity in correctable_field.rs",
     ]
 
 
@@ -348,6 +442,12 @@ def test_find_correctable_field_problems_unread_lists_reported() -> None:
         ("title.child", None),
         ("aired_dates.removed_part", None),
         ("removed_field", None),
+        ("year.", None),
+        (".year", None),
+        ("aired_dates.", None),
+        ("aired_dates.aired_from.", None),
+        ("aired_dates..aired_from", None),
+        ("", None),
     ],
 )
 def test_resolve_model_value_type_anime_field_returns_variant_name(
@@ -371,23 +471,134 @@ def test_read_python_literal_unassigned_constant_returns_none(tmp_path: Path) ->
     assert read_python_provider_priority(module_path) == []
 
 
-def test_main_field_missing_from_rust_prints_error_and_returns_one(
+@pytest.mark.parametrize(
+    ("path_constant", "listed_entry", "edited_entry", "expected_errors"),
+    [
+        (
+            "RUST_CORRECTABLE_FIELDS_PATH",
+            '"name_native"',
+            '"nicknames"',
+            [
+                "character.name_native: correctable only in anime_field_corrections.py",
+                "character.nicknames: correctable only in correctable_field.rs",
+            ],
+        ),
+        (
+            "RUST_CORRECTABLE_FIELDS_PATH",
+            YEAR_ENTRY,
+            f"// {YEAR_ENTRY}",
+            ["anime.year: correctable only in anime_field_corrections.py"],
+        ),
+        (
+            "RUST_CORRECTABLE_FIELDS_PATH",
+            YEAR_ENTRY,
+            f"/* {YEAR_ENTRY} */",
+            ["anime.year: correctable only in anime_field_corrections.py"],
+        ),
+        (
+            "RUST_CORRECTABLE_FIELDS_PATH",
+            YEAR_ENTRY,
+            f"{YEAR_ENTRY}\n    {YEAR_ENTRY}",
+            ["anime.year: listed more than once in correctable_field.rs"],
+        ),
+        (
+            "PYTHON_CORRECTABLE_FIELDS_PATH",
+            '        "year",\n',
+            '        "year",\n        "year",\n',
+            ["anime.year: listed more than once in anime_field_corrections.py"],
+        ),
+        (
+            "PYTHON_CORRECTABLE_FIELDS_PATH",
+            '"Episode": (',
+            '"Episodes": (',
+            [
+                "Episodes: unknown entity in anime_field_corrections.py",
+                "episode.title: correctable only in correctable_field.rs",
+            ],
+        ),
+    ],
+)
+def test_main_correctable_field_drift_prints_error_and_returns_one(
+    path_constant: str,
+    listed_entry: str,
+    edited_entry: str,
+    expected_errors: list[str],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    drifted_rust_path = tmp_path / "correctable_field.rs"
-    drifted_rust_path.write_text(
-        RUST_CORRECTABLE_FIELDS_PATH.read_text(encoding="utf-8").replace(
-            '"name_native"', '"nicknames"', 1
-        ),
-        encoding="utf-8",
-    )
-    monkeypatch.setattr(
-        check_postgres_schema, "RUST_CORRECTABLE_FIELDS_PATH", drifted_rust_path
+    _replace_source_file(
+        tmp_path, monkeypatch, path_constant, listed_entry, edited_entry
     )
 
     assert main() == 1
     error_output = capsys.readouterr().err
-    assert "ERROR: character.name_native: correctable only in" in error_output
-    assert "ERROR: character.nicknames: correctable only in" in error_output
+    for expected_error in expected_errors:
+        assert f"ERROR: {expected_error}" in error_output
+
+
+def test_main_trailing_dot_in_both_lists_prints_error_and_returns_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    for path_constant in (
+        "RUST_CORRECTABLE_FIELDS_PATH",
+        "PYTHON_CORRECTABLE_FIELDS_PATH",
+    ):
+        _replace_source_file(tmp_path, monkeypatch, path_constant, '"year"', '"year."')
+
+    assert main() == 1
+    assert (
+        "ERROR: anime.year.: correctable_field.rs says Integer, anime.py says None"
+        in capsys.readouterr().err
+    )
+
+
+@pytest.mark.parametrize(
+    "edited_entry",
+    [
+        'CorrectableField::new("year", CorrectionValueType::Integer, ReleaseSchedule),',
+        'CorrectableField::new("year", /* whole */ ValueType::Integer, ReleaseSchedule),',
+        'CorrectableField::new(\n"year", // of release\nValueType::Integer,\n'
+        "CorrectableFieldKind::ReleaseSchedule,\n),",
+    ],
+)
+def test_read_rust_correctable_fields_equivalent_spelling_reads_same_fields(
+    edited_entry: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    listed_fields = read_rust_correctable_fields(RUST_CORRECTABLE_FIELDS_PATH)
+    edited_path = _replace_source_file(
+        tmp_path,
+        monkeypatch,
+        "RUST_CORRECTABLE_FIELDS_PATH",
+        YEAR_ENTRY,
+        edited_entry,
+    )
+
+    assert read_rust_correctable_fields(edited_path) == listed_fields
+
+
+@pytest.mark.parametrize(
+    "edited_entry",
+    [
+        "YEAR_FIELD,",
+        "build_field!(year),",
+        "CorrectableField::new(YEAR_NAME, ValueType::Integer, ReleaseSchedule),",
+    ],
+)
+def test_read_rust_correctable_fields_unreadable_entry_raises_value_error(
+    edited_entry: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    edited_path = _replace_source_file(
+        tmp_path,
+        monkeypatch,
+        "RUST_CORRECTABLE_FIELDS_PATH",
+        YEAR_ENTRY,
+        edited_entry,
+    )
+
+    with pytest.raises(ValueError, match="ANIME_FIELDS") as raised_error:
+        read_rust_correctable_fields(edited_path)
+
+    assert edited_entry.rstrip(",") in str(raised_error.value)
