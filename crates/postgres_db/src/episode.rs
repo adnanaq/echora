@@ -3,17 +3,14 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use chrono::{DateTime, Utc};
-use echora_domain::{CharacterRole, EntityType, PageKey, Provider};
-use echora_protos::events_proto::v1::EpisodeAiredNotification;
-use event_bus::{CatalogueChange, EPISODE_AIRED_SUBJECT, catalogue_subject};
-use prost::Message as _;
+use echora_domain::{CatalogueChange, CharacterRole, EntityType, PageKey, Provider};
 use sqlx::{PgPool, Postgres, Transaction};
 use tracing::Level;
 use uuid::Uuid;
 
-use crate::anime::{FieldCorrectionRecord, LoadedSourcePage, decompress_body, to_proto_timestamp};
+use crate::anime::{FieldCorrectionRecord, LoadedSourcePage, decompress_body};
 use crate::anime_details::sort_unique_strings;
-use crate::outbox::{OutboxRow, insert_catalogue_outbox_events, insert_outbox_rows};
+use crate::outbox::{EventEncoder, OutboxEvent, insert_outbox_event, insert_outbox_events};
 use crate::provider_page::{record_page_sources, record_referenced_page_sources};
 use crate::{Error, PageResponse, PageSource};
 use crate::{begin_read_snapshot, read_transaction_time};
@@ -463,8 +460,8 @@ async fn record_episode_save_pages(
 /// ```no_run
 /// # use sqlx::PgPool;
 /// # use uuid::Uuid;
-/// # use postgres_db::{SaveEpisodeInput, SaveEpisodeOutcome, save_episode};
-/// # async fn example(pool: &PgPool, episode_id: Uuid) -> Result<(), postgres_db::Error> {
+/// # use postgres_db::{EventEncoder, SaveEpisodeInput, SaveEpisodeOutcome, save_episode};
+/// # async fn example(pool: &PgPool, episode_id: Uuid, event_encoder: &impl EventEncoder) -> Result<(), postgres_db::Error> {
 /// let input = SaveEpisodeInput {
 ///     episode_id,
 ///     expected_version: 1,
@@ -487,12 +484,12 @@ async fn record_episode_save_pages(
 ///     traceparent: None,
 ///     page_sources: Vec::new(),
 /// };
-/// let first_save = save_episode(pool, &input).await?;
+/// let first_save = save_episode(pool, &input, event_encoder).await?;
 /// assert_eq!(first_save, SaveEpisodeOutcome { has_changed: true, version: 2 });
 ///
 /// // The same merged record saved again writes nothing and keeps the version.
 /// let repeated_input = SaveEpisodeInput { expected_version: 2, ..input };
-/// let repeated_save = save_episode(pool, &repeated_input).await?;
+/// let repeated_save = save_episode(pool, &repeated_input, event_encoder).await?;
 /// assert_eq!(repeated_save, SaveEpisodeOutcome { has_changed: false, version: 2 });
 /// # Ok(())
 /// # }
@@ -507,6 +504,7 @@ async fn record_episode_save_pages(
 pub async fn save_episode(
     pool: &PgPool,
     input: &SaveEpisodeInput,
+    event_encoder: &impl EventEncoder,
 ) -> Result<SaveEpisodeOutcome, Error> {
     validate_save_episode_input(input)?;
 
@@ -583,14 +581,18 @@ pub async fn save_episode(
     } else {
         CatalogueChange::Updated
     };
-    let subject = catalogue_subject(EntityType::Episode, catalogue_change);
-    insert_catalogue_outbox_events(
+    let subject = insert_outbox_event(
         &mut tx,
-        subject,
-        &[(input.episode_id, next_version)],
-        Some(existing.anime_id),
+        OutboxEvent::EntityChanged {
+            entity_type: EntityType::Episode,
+            catalogue_change,
+            entity_id: input.episode_id,
+            version: next_version,
+            anime_id: Some(existing.anime_id),
+        },
         now,
         input.traceparent.as_deref(),
+        event_encoder,
     )
     .await?;
 
@@ -942,14 +944,14 @@ async fn sync_episode_characters(
 /// ```no_run
 /// # use sqlx::PgPool;
 /// # use uuid::Uuid;
-/// # use postgres_db::{mark_episode_aired, MarkEpisodeAiredOutcome};
-/// # async fn example(pool: &PgPool, episode_id: Uuid) -> Result<(), postgres_db::Error> {
+/// # use postgres_db::{EventEncoder, mark_episode_aired, MarkEpisodeAiredOutcome};
+/// # async fn example(pool: &PgPool, episode_id: Uuid, event_encoder: &impl EventEncoder) -> Result<(), postgres_db::Error> {
 /// // The episode aired an hour ago, and no notification was written yet.
-/// let first_call = mark_episode_aired(pool, episode_id, None).await?;
+/// let first_call = mark_episode_aired(pool, episode_id, None, event_encoder).await?;
 /// assert_eq!(first_call, MarkEpisodeAiredOutcome { has_notified: true });
 ///
 /// // The notification is written once, however often episode tracking asks.
-/// let repeated_call = mark_episode_aired(pool, episode_id, None).await?;
+/// let repeated_call = mark_episode_aired(pool, episode_id, None, event_encoder).await?;
 /// assert_eq!(repeated_call, MarkEpisodeAiredOutcome { has_notified: false });
 /// # Ok(())
 /// # }
@@ -963,6 +965,7 @@ pub async fn mark_episode_aired(
     pool: &PgPool,
     episode_id: Uuid,
     traceparent: Option<&str>,
+    event_encoder: &impl EventEncoder,
 ) -> Result<MarkEpisodeAiredOutcome, Error> {
     let mut tx = pool.begin().await?;
     let now = read_transaction_time(&mut tx).await?;
@@ -979,7 +982,7 @@ pub async fn mark_episode_aired(
           AND e.aired_at IS NOT NULL
           AND e.aired_at <= $2
           AND e.aired_notified_at IS NULL
-        RETURNING e.anime_id, a.title AS anime_title, e.episode_number, e.aired_at, e.version
+        RETURNING e.anime_id, a.title AS anime_title, e.episode_number, e.aired_at AS "aired_at!", e.version
         "#,
         episode_id,
         now,
@@ -1013,23 +1016,22 @@ pub async fn mark_episode_aired(
         });
     };
 
-    let event_id = Uuid::now_v7();
-    let notification = EpisodeAiredNotification {
-        event_id: event_id.to_string(),
-        saved_at: Some(to_proto_timestamp(now)),
-        anime_id: row.anime_id.to_string(),
-        anime_title: row.anime_title.unwrap_or_default(),
-        episode_id: episode_id.to_string(),
-        episode_number: row.episode_number,
-        aired_at: row.aired_at.map(to_proto_timestamp),
-    };
-    let outbox_row = OutboxRow {
-        event_id,
-        entity_id: episode_id,
-        version: row.version,
-        payload: notification.encode_to_vec(),
-    };
-    insert_outbox_rows(&mut tx, EPISODE_AIRED_SUBJECT, &[outbox_row], traceparent).await?;
+    let anime_title = row.anime_title.unwrap_or_default();
+    insert_outbox_event(
+        &mut tx,
+        OutboxEvent::EpisodeAired {
+            episode_id,
+            version: row.version,
+            anime_id: row.anime_id,
+            anime_title: &anime_title,
+            episode_number: row.episode_number,
+            aired_at: row.aired_at,
+        },
+        now,
+        traceparent,
+        event_encoder,
+    )
+    .await?;
 
     tx.commit().await?;
     Ok(MarkEpisodeAiredOutcome { has_notified: true })
@@ -1042,14 +1044,14 @@ pub async fn mark_episode_aired(
 /// ```no_run
 /// # use sqlx::PgPool;
 /// # use uuid::Uuid;
-/// # use postgres_db::delete_episode;
-/// # async fn example(pool: &PgPool, episode_id: Uuid) -> Result<(), postgres_db::Error> {
+/// # use postgres_db::{EventEncoder, delete_episode};
+/// # async fn example(pool: &PgPool, episode_id: Uuid, event_encoder: &impl EventEncoder) -> Result<(), postgres_db::Error> {
 /// // The episode is at version 1; the delete raises it once more for `episode.deleted`.
-/// let new_version = delete_episode(pool, episode_id, 1, None).await?;
+/// let new_version = delete_episode(pool, episode_id, 1, None, event_encoder).await?;
 /// assert_eq!(new_version, 2);
 ///
 /// // A deleted episode cannot be deleted again.
-/// let repeated_delete = delete_episode(pool, episode_id, new_version, None).await;
+/// let repeated_delete = delete_episode(pool, episode_id, new_version, None, event_encoder).await;
 /// assert!(repeated_delete.is_err_and(|error| error.is_not_found()));
 /// # Ok(())
 /// # }
@@ -1065,6 +1067,7 @@ pub async fn delete_episode(
     episode_id: Uuid,
     expected_version: i64,
     traceparent: Option<&str>,
+    event_encoder: &impl EventEncoder,
 ) -> Result<i64, Error> {
     let mut tx = pool.begin().await?;
     let existing = sqlx::query!(
@@ -1088,7 +1091,15 @@ pub async fn delete_episode(
     }
 
     let now = read_transaction_time(&mut tx).await?;
-    soft_delete_episodes(&mut tx, existing.anime_id, &[episode_id], now, traceparent).await?;
+    soft_delete_episodes(
+        &mut tx,
+        existing.anime_id,
+        &[episode_id],
+        now,
+        traceparent,
+        event_encoder,
+    )
+    .await?;
 
     tx.commit().await?;
     Ok(existing.version + 1)
@@ -1111,6 +1122,7 @@ pub(crate) async fn soft_delete_episodes(
     episode_ids: &[Uuid],
     now: DateTime<Utc>,
     traceparent: Option<&str>,
+    event_encoder: &impl EventEncoder,
 ) -> Result<Vec<(Uuid, i64)>, Error> {
     if episode_ids.is_empty() {
         return Ok(Vec::new());
@@ -1143,15 +1155,17 @@ pub(crate) async fn soft_delete_episodes(
     .execute(&mut **tx)
     .await?;
 
-    insert_catalogue_outbox_events(
-        tx,
-        catalogue_subject(EntityType::Episode, CatalogueChange::Deleted),
-        &deleted_episodes,
-        Some(anime_id),
-        now,
-        traceparent,
-    )
-    .await?;
+    let events: Vec<OutboxEvent<'_>> = deleted_episodes
+        .iter()
+        .map(|&(episode_id, version)| OutboxEvent::EntityChanged {
+            entity_type: EntityType::Episode,
+            catalogue_change: CatalogueChange::Deleted,
+            entity_id: episode_id,
+            version,
+            anime_id: Some(anime_id),
+        })
+        .collect();
+    insert_outbox_events(tx, &events, now, traceparent, event_encoder).await?;
     Ok(deleted_episodes)
 }
 
@@ -1159,6 +1173,8 @@ pub(crate) async fn soft_delete_episodes(
 mod tests {
     use chrono::TimeDelta;
     use echora_domain::PageKey;
+    use echora_protos::events_proto::v1::EpisodeAiredNotification;
+    use prost::Message as _;
     use sqlx::PgPool;
     use url::Url;
     use uuid::Uuid;
@@ -1166,44 +1182,7 @@ mod tests {
     use super::*;
     use crate::episode_sync::{sync_anime_episodes, validate_anime_episode_references};
     use crate::provider_page::{FetchOutcome, PageObservation, record_page_observation};
-
-    /// `EpisodeAiredNotification` bytes written to the outbox by the encoder this crate used
-    /// before it switched to the generated types.
-    const STORED_EPISODE_AIRED_NOTIFICATION: [u8; 146] = [
-        10, 36, 48, 49, 57, 48, 97, 49, 98, 50, 45, 99, 51, 100, 52, 45, 55, 101, 53, 102, 45, 56,
-        97, 57, 98, 45, 48, 99, 49, 100, 50, 101, 51, 102, 52, 97, 53, 98, 18, 11, 8, 128, 226,
-        207, 170, 6, 16, 149, 154, 239, 58, 26, 36, 48, 49, 57, 48, 97, 49, 98, 50, 45, 99, 51,
-        100, 52, 45, 55, 101, 53, 102, 45, 56, 97, 57, 98, 45, 48, 99, 49, 100, 50, 101, 51, 102,
-        52, 97, 53, 100, 34, 7, 77, 111, 110, 115, 116, 101, 114, 42, 36, 48, 49, 57, 48, 97, 49,
-        98, 50, 45, 99, 51, 100, 52, 45, 55, 101, 53, 102, 45, 56, 97, 57, 98, 45, 48, 99, 49, 100,
-        50, 101, 51, 102, 52, 97, 53, 101, 48, 74, 58, 6, 8, 240, 147, 207, 170, 6,
-    ];
-
-    #[test]
-    fn generated_episode_aired_notification_reads_and_writes_stored_outbox_bytes() {
-        let expected_notification = EpisodeAiredNotification {
-            event_id: "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b".to_owned(),
-            saved_at: Some(to_proto_timestamp(
-                DateTime::from_timestamp(1_700_000_000, 123_456_789).unwrap(),
-            )),
-            anime_id: "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5d".to_owned(),
-            anime_title: "Monster".to_owned(),
-            episode_id: "0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5e".to_owned(),
-            episode_number: 74,
-            aired_at: Some(to_proto_timestamp(
-                DateTime::from_timestamp(1_699_990_000, 0).unwrap(),
-            )),
-        };
-
-        assert_eq!(
-            EpisodeAiredNotification::decode(STORED_EPISODE_AIRED_NOTIFICATION.as_slice()).unwrap(),
-            expected_notification
-        );
-        assert_eq!(
-            expected_notification.encode_to_vec(),
-            STORED_EPISODE_AIRED_NOTIFICATION
-        );
-    }
+    use crate::test_event_encoder::{TestEventEncoder, UncalledEventEncoder};
 
     fn sample_save_episode_input(episode_id: Uuid, expected_version: i64) -> SaveEpisodeInput {
         SaveEpisodeInput {
@@ -1509,7 +1488,9 @@ mod tests {
         );
 
         let (_, episode_id) = seed_anime_and_episode(&pool, None).await;
-        delete_episode(&pool, episode_id, 1, None).await.unwrap();
+        delete_episode(&pool, episode_id, 1, None, &TestEventEncoder)
+            .await
+            .unwrap();
         assert!(
             load_episode(&pool, episode_id)
                 .await
@@ -1598,7 +1579,9 @@ mod tests {
         let (anime_id, episode_id) = seed_anime_and_episode(&pool, None).await;
         let first_merge_input = sample_save_episode_input(episode_id, 1);
 
-        let first_merge_outcome = save_episode(&pool, &first_merge_input).await.unwrap();
+        let first_merge_outcome = save_episode(&pool, &first_merge_input, &TestEventEncoder)
+            .await
+            .unwrap();
         assert!(first_merge_outcome.has_changed);
         assert_eq!(first_merge_outcome.version, 2);
 
@@ -1644,7 +1627,9 @@ mod tests {
 
         let mut unchanged_merge_input = first_merge_input.clone();
         unchanged_merge_input.expected_version = 2;
-        let unchanged_outcome = save_episode(&pool, &unchanged_merge_input).await.unwrap();
+        let unchanged_outcome = save_episode(&pool, &unchanged_merge_input, &UncalledEventEncoder)
+            .await
+            .unwrap();
         assert!(!unchanged_outcome.has_changed);
         assert_eq!(unchanged_outcome.version, 2);
 
@@ -1658,7 +1643,7 @@ mod tests {
         assert!(merge_requested_at.is_none());
 
         assert!(
-            save_episode(&pool, &first_merge_input)
+            save_episode(&pool, &first_merge_input, &TestEventEncoder)
                 .await
                 .unwrap_err()
                 .is_version_conflict()
@@ -1667,7 +1652,9 @@ mod tests {
         let mut changed_merge_input = unchanged_merge_input;
         changed_merge_input.merged_record_hash = "hash-v2".to_owned();
         changed_merge_input.title = "Asteroid Blues (Remastered)".to_owned();
-        let changed_merge_outcome = save_episode(&pool, &changed_merge_input).await.unwrap();
+        let changed_merge_outcome = save_episode(&pool, &changed_merge_input, &TestEventEncoder)
+            .await
+            .unwrap();
         assert!(changed_merge_outcome.has_changed);
         assert_eq!(changed_merge_outcome.version, 3);
 
@@ -1688,25 +1675,32 @@ mod tests {
     async fn mark_episode_aired_notifies_once_and_ignores_future_or_unset(pool: PgPool) {
         let (_, future_episode_id) =
             seed_anime_and_episode(&pool, Some(Utc::now() + TimeDelta::hours(2))).await;
-        let future_episode_outcome = mark_episode_aired(&pool, future_episode_id, None)
-            .await
-            .unwrap();
+        let future_episode_outcome =
+            mark_episode_aired(&pool, future_episode_id, None, &UncalledEventEncoder)
+                .await
+                .unwrap();
         assert!(!future_episode_outcome.has_notified);
 
         let (_, unaired_episode_id) = seed_anime_and_episode(&pool, None).await;
-        let unaired_episode_outcome = mark_episode_aired(&pool, unaired_episode_id, None)
-            .await
-            .unwrap();
+        let unaired_episode_outcome =
+            mark_episode_aired(&pool, unaired_episode_id, None, &UncalledEventEncoder)
+                .await
+                .unwrap();
         assert!(!unaired_episode_outcome.has_notified);
 
         let (anime_id, aired_episode_id) =
             seed_anime_and_episode(&pool, Some(Utc::now() - TimeDelta::minutes(5))).await;
-        let first = mark_episode_aired(&pool, aired_episode_id, Some("00-trace-01"))
-            .await
-            .unwrap();
+        let first = mark_episode_aired(
+            &pool,
+            aired_episode_id,
+            Some("00-trace-01"),
+            &TestEventEncoder,
+        )
+        .await
+        .unwrap();
         assert!(first.has_notified);
 
-        let second = mark_episode_aired(&pool, aired_episode_id, None)
+        let second = mark_episode_aired(&pool, aired_episode_id, None, &UncalledEventEncoder)
             .await
             .unwrap();
         assert!(!second.has_notified);
@@ -1727,6 +1721,26 @@ mod tests {
         assert_eq!(decoded.anime_title, "Cowboy Bebop");
         assert_eq!(decoded.episode_id, aired_episode_id.to_string());
         assert_eq!(decoded.episode_number, 1);
+
+        let (untitled_anime_id, untitled_episode_id) =
+            seed_anime_and_episode(&pool, Some(Utc::now() - TimeDelta::minutes(5))).await;
+        sqlx::query("UPDATE anime SET title = NULL WHERE id = $1")
+            .bind(untitled_anime_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        mark_episode_aired(&pool, untitled_episode_id, None, &TestEventEncoder)
+            .await
+            .unwrap();
+        let untitled_payload: Vec<u8> =
+            sqlx::query_scalar("SELECT payload FROM outbox WHERE entity_id = $1")
+                .bind(untitled_episode_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        let untitled_notification =
+            EpisodeAiredNotification::decode(untitled_payload.as_slice()).unwrap();
+        assert_eq!(untitled_notification.anime_title, "");
     }
 
     #[sqlx::test]
@@ -1749,17 +1763,19 @@ mod tests {
         .unwrap();
 
         assert!(
-            delete_episode(&pool, episode_id, 99, None)
+            delete_episode(&pool, episode_id, 99, None, &TestEventEncoder)
                 .await
                 .unwrap_err()
                 .is_version_conflict()
         );
 
-        let deleted_version = delete_episode(&pool, episode_id, 1, None).await.unwrap();
+        let deleted_version = delete_episode(&pool, episode_id, 1, None, &TestEventEncoder)
+            .await
+            .unwrap();
         assert_eq!(deleted_version, 2);
 
         assert!(
-            delete_episode(&pool, episode_id, 2, None)
+            delete_episode(&pool, episode_id, 2, None, &TestEventEncoder)
                 .await
                 .unwrap_err()
                 .is_not_found()
@@ -1819,6 +1835,7 @@ mod tests {
             std::slice::from_ref(&listed_episode_reference),
             Utc::now(),
             None,
+            &TestEventEncoder,
         )
         .await
         .unwrap();
@@ -1833,6 +1850,7 @@ mod tests {
             std::slice::from_ref(&listed_episode_reference),
             Utc::now(),
             None,
+            &TestEventEncoder,
         )
         .await
         .unwrap();
@@ -1853,6 +1871,7 @@ mod tests {
             std::slice::from_ref(&moved_page_reference),
             Utc::now(),
             None,
+            &TestEventEncoder,
         )
         .await
         .unwrap();
@@ -1896,6 +1915,7 @@ mod tests {
             &[moved_page_reference.clone(), conflicting_page_ref],
             Utc::now(),
             None,
+            &TestEventEncoder,
         )
         .await
         .unwrap_err();
@@ -1918,6 +1938,7 @@ mod tests {
             &[moved_page_reference],
             Utc::now(),
             None,
+            &TestEventEncoder,
         )
         .await
         .unwrap_err();
@@ -1977,6 +1998,7 @@ mod tests {
             &[unchanged_ref.clone(), changed_ref.clone()],
             Utc::now(),
             None,
+            &TestEventEncoder,
         )
         .await
         .unwrap();
@@ -1992,6 +2014,7 @@ mod tests {
             &[unchanged_ref.clone(), changed_ref.clone()],
             Utc::now(),
             None,
+            &TestEventEncoder,
         )
         .await
         .unwrap();
@@ -2032,7 +2055,9 @@ mod tests {
         assert_eq!(versions, (1, 2));
 
         // Soft-delete unchanged_id and restore it via sync_anime_episodes.
-        delete_episode(&pool, unchanged_id, 1, None).await.unwrap();
+        delete_episode(&pool, unchanged_id, 1, None, &TestEventEncoder)
+            .await
+            .unwrap();
         let mut restore_tx = pool.begin().await.unwrap();
         let restore_outcome = sync_anime_episodes(
             &mut restore_tx,
@@ -2040,6 +2065,7 @@ mod tests {
             &[unchanged_ref.clone(), changed_ref.clone()],
             Utc::now(),
             None,
+            &TestEventEncoder,
         )
         .await
         .unwrap();
@@ -2077,6 +2103,7 @@ mod tests {
             &[dup_a, dup_b],
             Utc::now(),
             None,
+            &TestEventEncoder,
         )
         .await
         .unwrap_err();

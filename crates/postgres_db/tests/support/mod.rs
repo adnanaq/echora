@@ -8,6 +8,8 @@
     reason = "a failed setup step stops the test, as a test's own expect does"
 )]
 
+pub mod event_encoder;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{NaiveDate, NaiveTime};
@@ -27,6 +29,8 @@ use postgres_db::{
 use sqlx::PgPool;
 use url::Url;
 use uuid::Uuid;
+
+pub use event_encoder::TestEventEncoder;
 
 /// Inserts a work that exists only as an ID, as the seed load creates it.
 pub async fn insert_unmerged_anime(pool: &PgPool) -> Uuid {

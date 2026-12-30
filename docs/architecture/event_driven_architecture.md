@@ -195,10 +195,6 @@ Each save stores the merged entity in its tables (see [[Database Schema]]) and w
 ```rust
 // crates/postgres_db: save_anime (ECHO-98)
 
-/// Subject of the notice for a work's first merge; the vector service consumes `anime.*`.
-const ANIME_CREATED_SUBJECT: &str = "anime.created";
-/// Subject of the notice for a later change to a work.
-const ANIME_UPDATED_SUBJECT: &str = "anime.updated";
 /// Format prefix of `merged_record_hash` (e.g. `"1:<hash>"`). Raising it makes every entity's next save count as a change.
 const HASH_FORMAT_PREFIX: &str = "1:";
 
@@ -219,10 +215,10 @@ if stored_work.version != expected_version {
 
 if stored_work.merged_record_hash.as_deref() != Some(record_hash.as_str()) {
     let version = expected_version + 1;
-    let subject = if stored_work.merged_at.is_none() {
-        ANIME_CREATED_SUBJECT
+    let catalogue_change = if stored_work.merged_at.is_none() {
+        CatalogueChange::Created
     } else {
-        ANIME_UPDATED_SUBJECT
+        CatalogueChange::Updated
     };
     write_anime_tables(&mut transaction, anime_id, &merged_anime).await?;
     sqlx::query!(
@@ -232,11 +228,20 @@ if stored_work.merged_record_hash.as_deref() != Some(record_hash.as_str()) {
     )
     .execute(&mut *transaction)
     .await?;
-    let notice = CatalogueEvent { entity_id: anime_id.to_string(), version, ..Default::default() };
+    let event_id = Uuid::now_v7();
+    let event = OutboxEvent::EntityChanged {
+        entity_type: EntityType::Anime,
+        catalogue_change,
+        entity_id: anime_id,
+        version,
+        anime_id: None,
+    };
+    // `postgres_service` passes the encoder, which picks the subject and builds the message (ECHO-202)
+    let EncodedEvent { subject, payload } = event_encoder.encode_event(event_id, transaction_time, &event);
     sqlx::query!(
-        "INSERT INTO outbox (subject, entity_id, version, payload, traceparent)
-         VALUES ($1, $2, $3, $4, $5)",
-        subject, anime_id, version, notice.encode_to_vec(), current_traceparent(),
+        "INSERT INTO outbox (id, subject, entity_id, version, payload, traceparent)
+         VALUES ($1, $2, $3, $4, $5, $6)",
+        event_id, subject, anime_id, version, payload, traceparent,
     )
     .execute(&mut *transaction)
     .await?;
@@ -270,7 +275,7 @@ fn map_db_error(error: &postgres_db::Error) -> Status {
 
 The `INTERNAL` branch logs the full error inside the request's trace and sends the caller a fixed message. (~~ECHO-196~~)
 
-**Where the event is built.** Today `postgres_db` builds and encodes the event and picks its subject, as above. `postgres_service` will hand the save an encoder that returns the subject and the encoded payload, and `postgres_db` only stores them. The encoder still runs inside the save's transaction, since the event holds values read under lock (version, database time). (ECHO-202) ~~A change that notifies several works, characters or episodes writes the events of each kind in one statement and keeps their order, since the relay publishes in that order. (ECHO-205)~~ See [[postgres_integration_architecture_decision#Where Each Rule Lives|PostgreSQL Service]].
+**Where the event is built.** ~~`postgres_db` decides which events a save reports, and `postgres_service` hands the save an `EventEncoder` that returns each event's subject and encoded payload, which `postgres_db` stores. The encoder runs inside the save's transaction, since the event holds values read under lock (version, database time). (ECHO-202)~~ ~~A change that notifies several works, characters or episodes writes the events of each kind in one statement and keeps their order, since the relay publishes in that order. (ECHO-205)~~ See [[postgres_integration_architecture_decision#Where Each Rule Lives|PostgreSQL Service]].
 
 `write_anime_tables` writes everything the save stores, in one transaction:
 

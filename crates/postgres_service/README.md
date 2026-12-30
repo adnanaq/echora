@@ -89,7 +89,7 @@ Methods that carry page bodies accept and send messages up to 64 MB, compressed 
 
 ## Outbox Relay
 
-`src/outbox_relay.rs` publishes the outbox rows the saves write to NATS JetStream, in a background task started at startup. It never holds a database transaction open while NATS answers:
+The saves store each event as `ProtoEventEncoder` (`src/event_encoder.rs`) encodes it, in the transaction of the change it reports. `src/outbox_relay.rs` publishes these outbox rows to NATS JetStream, in a background task started at startup. It never holds a database transaction open while NATS answers:
 
 1. **Claim.** Up to 100 unpublished rows are claimed for 30 seconds in one statement (`claim_outbox_rows`). Several relays can run at once without taking the same row.
 2. **Publish.** Every claimed row is sent, then the relay waits for JetStream to answer them all together.
@@ -154,6 +154,7 @@ Pants builds the production image:
 - `src/anime_links_mapping.rs`, `src/anime_mapping.rs`, `src/anime_relations_mapping.rs`, `src/anime_schedule_and_stats_mapping.rs`, `src/episode_mapping.rs` and `src/character_mapping.rs` turn proto messages into `postgres_db` inputs.
 - `src/read_mapping.rs` turns stored entities back into proto messages for the reads.
 - `src/record_hash.rs` hashes the named fields of a merged record, which shows whether a save changes anything.
+- `src/event_encoder.rs` gives each event a save reports its protobuf message and its NATS subject.
 - `src/outbox_relay.rs` publishes the outbox rows to NATS and restarts itself if it exits.
 - `tests/server.rs` starts the built binary and checks how it starts, stops, and ends blocked and unfinished requests.
 

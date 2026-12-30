@@ -17,8 +17,9 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::support::{
-    build_anime_save, build_full_anime_details, build_full_company, build_full_schedule_and_stats,
-    build_full_source_material, build_mal_page_source, insert_unmerged_anime, link_mal_anime_pages,
+    TestEventEncoder, build_anime_save, build_full_anime_details, build_full_company,
+    build_full_schedule_and_stats, build_full_source_material, build_mal_page_source,
+    insert_unmerged_anime, link_mal_anime_pages,
 };
 
 #[sqlx::test(migrations = "./migrations")]
@@ -55,7 +56,9 @@ async fn read_visible_anime_returns_every_saved_field(pool: PgPool) {
         "1",
         "https://myanimelist.net/anime/1/Cowboy_Bebop",
     )];
-    save_anime(&pool, &save_input).await.expect("save anime");
+    save_anime(&pool, &save_input, &TestEventEncoder)
+        .await
+        .expect("save anime");
     sqlx::query("UPDATE anime SET plot = $1, setting = $2, spoilers = $3 WHERE id = $4")
         .bind("Episodic bounties tighten into a syndicate reckoning.")
         .bind("2071 solar system frontier.")
@@ -167,7 +170,7 @@ async fn read_visible_anime_returns_every_saved_field(pool: PgPool) {
     save_input.expected_version = 2;
     save_input.merged_record_hash = "anime-full-v2".to_owned();
     save_input.title = "Cowboy Bebop (Updated)".to_owned();
-    let second_save = save_anime(&pool, &save_input)
+    let second_save = save_anime(&pool, &save_input, &TestEventEncoder)
         .await
         .expect("second save succeeds");
     assert!(second_save.has_changed);
@@ -191,9 +194,13 @@ async fn read_visible_anime_unmerged_or_deleted_returns_not_found(pool: PgPool) 
             .expect_err("unmerged work")
             .is_not_found()
     );
-    save_anime(&pool, &build_anime_save(anime_id, 1, "v1", Vec::new()))
-        .await
-        .expect("save anime");
+    save_anime(
+        &pool,
+        &build_anime_save(anime_id, 1, "v1", Vec::new()),
+        &TestEventEncoder,
+    )
+    .await
+    .expect("save anime");
     sqlx::query("UPDATE anime SET deleted_at = now() WHERE id = $1")
         .bind(anime_id)
         .execute(&pool)
@@ -256,7 +263,9 @@ async fn read_visible_anime_relations_resolve_only_other_visible_works(pool: PgP
             title: None,
         },
     ];
-    save_anime(&pool, &sequel_save).await.expect("save sequel");
+    save_anime(&pool, &sequel_save, &TestEventEncoder)
+        .await
+        .expect("save sequel");
 
     let relation = |relation_type: AnimeRelationType, address: &str| AnimeRelationInput {
         provider: Provider::Mal,
@@ -292,7 +301,9 @@ async fn read_visible_anime_relations_resolve_only_other_visible_works(pool: PgP
         ],
         ..AnimeRelationsAndGraphInput::default()
     };
-    save_anime(&pool, &save_input).await.expect("save work");
+    save_anime(&pool, &save_input, &TestEventEncoder)
+        .await
+        .expect("save work");
 
     let visible_anime = read_visible_anime(&pool, anime_id)
         .await
@@ -379,7 +390,9 @@ async fn read_visible_anime_unheld_target_pages_join_once_a_work_holds_them(pool
         ],
         ..AnimeRelationsAndGraphInput::default()
     };
-    save_anime(&pool, &save_input).await.expect("save work");
+    save_anime(&pool, &save_input, &TestEventEncoder)
+        .await
+        .expect("save work");
 
     let unheld_relations = read_visible_anime(&pool, anime_id)
         .await
@@ -409,6 +422,7 @@ async fn read_visible_anime_unheld_target_pages_join_once_a_work_holds_them(pool
             &pool,
             movie_id,
             &PageKey::new(provider, EntityType::Anime, "7").expect("valid page key"),
+            &TestEventEncoder,
         )
         .await
         .expect("link the movie's page");
@@ -416,7 +430,7 @@ async fn read_visible_anime_unheld_target_pages_join_once_a_work_holds_them(pool
     let mut movie_save = build_anime_save(movie_id, 3, "movie-v1", Vec::new());
     movie_save.title = "The Movie".to_owned();
     movie_save.anime_type = AnimeType::Movie;
-    save_anime(&pool, &movie_save)
+    save_anime(&pool, &movie_save, &TestEventEncoder)
         .await
         .expect("save the movie");
 
@@ -493,12 +507,13 @@ async fn read_visible_anime_related_types_match_graph_edges_from_both_works(pool
             "2",
         ),
     ];
-    save_anime(&pool, &stay_night_save)
+    save_anime(&pool, &stay_night_save, &TestEventEncoder)
         .await
         .expect("save the first work");
     save_anime(
         &pool,
         &build_anime_save(prototype_id, 1, "prototype-v1", Vec::new()),
+        &TestEventEncoder,
     )
     .await
     .expect("save the second work without relations");
@@ -515,7 +530,7 @@ async fn read_visible_anime_related_types_match_graph_edges_from_both_works(pool
     let mut prototype_save = build_anime_save(prototype_id, 2, "prototype-v2", Vec::new());
     prototype_save.relations_and_graph.relations =
         vec![relation(Provider::Mal, AnimeRelationType::Prequel, "1")];
-    save_anime(&pool, &prototype_save)
+    save_anime(&pool, &prototype_save, &TestEventEncoder)
         .await
         .expect("save the second work's relation");
     let opposite_types = vec![vec!["SEQUEL".to_owned()], vec!["PREQUEL".to_owned()]];
@@ -564,7 +579,9 @@ async fn read_visible_anime_partial_source_url_prefers_owner_save_over_partial_s
             "https://myanimelist.net/anime/12/Unheld_Part",
         ),
     ];
-    save_anime(&pool, &part_save).await.expect("save part");
+    save_anime(&pool, &part_save, &TestEventEncoder)
+        .await
+        .expect("save part");
     let part_before_owner = read_visible_anime(&pool, part_id).await.expect("read part");
     assert_eq!(
         part_before_owner.sources,
@@ -584,7 +601,9 @@ async fn read_visible_anime_partial_source_url_prefers_owner_save_over_partial_s
         "10",
         "https://myanimelist.net/anime/10/Whole_Work",
     )];
-    save_anime(&pool, &owner_save).await.expect("save owner");
+    save_anime(&pool, &owner_save, &TestEventEncoder)
+        .await
+        .expect("save owner");
     let part_after_owner = read_visible_anime(&pool, part_id).await.expect("read part");
     assert_eq!(
         part_after_owner.partial_sources,
@@ -621,7 +640,9 @@ async fn read_visible_anime_omits_dead_source_pages_from_sources(pool: PgPool) {
         "1",
         "https://myanimelist.net/anime/1/Cowboy_Bebop",
     )];
-    save_anime(&pool, &save_input).await.expect("save anime");
+    save_anime(&pool, &save_input, &TestEventEncoder)
+        .await
+        .expect("save anime");
 
     let visible_anime = read_visible_anime(&pool, anime_id)
         .await

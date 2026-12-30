@@ -13,8 +13,8 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::support::{
-    build_anime_save, build_character_save, build_episode_save, build_mal_page_source,
-    insert_unmerged_anime, insert_unmerged_character, link_character_page,
+    TestEventEncoder, build_anime_save, build_character_save, build_episode_save,
+    build_mal_page_source, insert_unmerged_anime, insert_unmerged_character, link_character_page,
 };
 
 #[sqlx::test(migrations = "./migrations")]
@@ -39,6 +39,7 @@ async fn read_visible_episode_returns_saved_fields_with_platform_and_character(p
                 list_entries: Vec::new(),
             }],
         ),
+        &TestEventEncoder,
     )
     .await
     .expect("save work");
@@ -66,7 +67,7 @@ async fn read_visible_episode_returns_saved_fields_with_platform_and_character(p
             title: None,
         },
     ];
-    save_character(&pool, &character_save)
+    save_character(&pool, &character_save, &TestEventEncoder)
         .await
         .expect("save character");
 
@@ -114,7 +115,7 @@ async fn read_visible_episode_returns_saved_fields_with_platform_and_character(p
         "1:1",
         "https://myanimelist.net/anime/1/Cowboy_Bebop/episode/1",
     )];
-    save_episode(&pool, &episode_save)
+    save_episode(&pool, &episode_save, &TestEventEncoder)
         .await
         .expect("save episode");
     sqlx::query("UPDATE episode SET spoilers = $1 WHERE id = $2")
@@ -173,9 +174,13 @@ async fn list_visible_episodes_keeps_child_rows_with_their_episode(pool: PgPool)
             list_entries: Vec::new(),
         })
         .collect();
-    save_anime(&pool, &build_anime_save(anime_id, 1, "work-v1", references))
-        .await
-        .expect("save work");
+    save_anime(
+        &pool,
+        &build_anime_save(anime_id, 1, "work-v1", references),
+        &TestEventEncoder,
+    )
+    .await
+    .expect("save work");
     for (episode_id, episode_number) in episode_ids.iter().zip(1..).take(2) {
         let mut episode_save = build_episode_save(
             *episode_id,
@@ -183,7 +188,7 @@ async fn list_visible_episodes_keeps_child_rows_with_their_episode(pool: PgPool)
             &format!("Episode {episode_number}"),
         );
         episode_save.images = vec![format!("https://cdn.example/ep{episode_number}.jpg")];
-        save_episode(&pool, &episode_save)
+        save_episode(&pool, &episode_save, &TestEventEncoder)
             .await
             .expect("save episode");
         sqlx::query("UPDATE episode SET spoilers = $1 WHERE id = $2")
@@ -249,6 +254,7 @@ async fn read_and_list_visible_episodes_omit_dead_source_pages(pool: PgPool) {
                 list_entries: Vec::new(),
             }],
         ),
+        &TestEventEncoder,
     )
     .await
     .expect("save work");
@@ -274,7 +280,7 @@ async fn read_and_list_visible_episodes_omit_dead_source_pages(pool: PgPool) {
         "1:1",
         "https://myanimelist.net/anime/1/Cowboy_Bebop/episode/1",
     )];
-    save_episode(&pool, &episode_save)
+    save_episode(&pool, &episode_save, &TestEventEncoder)
         .await
         .expect("save episode");
 

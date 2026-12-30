@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use crate::episode::{EpisodeListEntry, EpisodeReference, soft_delete_episodes};
 use crate::episode_sync_writes::{apply_episode_sync_plan, lock_unlisted_episodes};
+use crate::outbox::EventEncoder;
 use crate::{Error, PageSource};
 
 /// The episodes a work's save created and the existing ones whose list entries changed.
@@ -135,6 +136,7 @@ pub(crate) async fn sync_anime_episodes(
     episodes: &[EpisodeReference],
     now: DateTime<Utc>,
     traceparent: Option<&str>,
+    event_encoder: &impl EventEncoder,
 ) -> Result<SyncAnimeEpisodesOutcome, Error> {
     let mut created_episode_ids = Vec::new();
     let mut updated_episode_ids = Vec::new();
@@ -145,14 +147,22 @@ pub(crate) async fn sync_anime_episodes(
         let plan = build_episode_sync_plan(tx, anime_id, &sorted_episodes).await?;
 
         let (created_ids, updated_ids) =
-            apply_episode_sync_plan(tx, anime_id, &plan, now, traceparent).await?;
+            apply_episode_sync_plan(tx, anime_id, &plan, now, traceparent, event_encoder).await?;
         created_episode_ids = created_ids;
         updated_episode_ids = updated_ids;
     }
 
     let listed_episode_ids: Vec<Uuid> = episodes.iter().map(|episode| episode.episode_id).collect();
     let unlisted_episode_ids = lock_unlisted_episodes(tx, anime_id, &listed_episode_ids).await?;
-    soft_delete_episodes(tx, anime_id, &unlisted_episode_ids, now, traceparent).await?;
+    soft_delete_episodes(
+        tx,
+        anime_id,
+        &unlisted_episode_ids,
+        now,
+        traceparent,
+        event_encoder,
+    )
+    .await?;
 
     Ok(SyncAnimeEpisodesOutcome {
         created_episode_ids,
@@ -666,6 +676,7 @@ mod tests {
 
     use super::*;
     use crate::episode::delete_episode;
+    use crate::test_event_encoder::TestEventEncoder;
 
     #[sqlx::test(migrations = "./migrations")]
     async fn apply_episode_sync_plan_episode_deleted_after_read_returns_version_conflict(
@@ -700,10 +711,19 @@ mod tests {
         let plan = build_episode_sync_plan(&mut tx, anime_id, &[&episode])
             .await
             .unwrap();
-        delete_episode(&pool, episode_id, 1, None).await.unwrap();
-        let apply_error = apply_episode_sync_plan(&mut tx, anime_id, &plan, Utc::now(), None)
+        delete_episode(&pool, episode_id, 1, None, &TestEventEncoder)
             .await
-            .unwrap_err();
+            .unwrap();
+        let apply_error = apply_episode_sync_plan(
+            &mut tx,
+            anime_id,
+            &plan,
+            Utc::now(),
+            None,
+            &TestEventEncoder,
+        )
+        .await
+        .unwrap_err();
 
         assert!(apply_error.is_version_conflict());
         assert!(apply_error.to_string().contains("was deleted"));

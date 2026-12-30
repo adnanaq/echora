@@ -28,9 +28,9 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::support::{
-    build_anime_save, build_character_save, build_episode_save, build_mal_page_source,
-    build_mal_relation, build_relations, insert_episode_with_mal_page, insert_unmerged_anime,
-    insert_unmerged_character, link_character_page, link_mal_anime_pages,
+    TestEventEncoder, build_anime_save, build_character_save, build_episode_save,
+    build_mal_page_source, build_mal_relation, build_relations, insert_episode_with_mal_page,
+    insert_unmerged_anime, insert_unmerged_character, link_character_page, link_mal_anime_pages,
 };
 
 fn build_success(body: &[u8]) -> FetchOutcome {
@@ -381,7 +381,7 @@ async fn save_anime_page_sources_refuse_duplicate_and_other_entity_pages(pool: P
     for page_sources in refused_page_sources {
         let mut save_input = build_anime_save(anime_id, 1, "v1", Vec::new());
         save_input.page_sources = page_sources;
-        let error = save_anime(&pool, &save_input)
+        let error = save_anime(&pool, &save_input, &TestEventEncoder)
             .await
             .expect_err("invalid page sources must be refused");
         assert!(error.is_invalid_argument(), "{error}");
@@ -403,7 +403,9 @@ async fn save_anime_page_sources_write_owned_pages_on_unchanged_hash(pool: PgPoo
     link_mal_anime_pages(&pool, other_anime_id, &["2"]).await;
 
     let first_save = build_anime_save(anime_id, 1, "same-hash", Vec::new());
-    let first_outcome = save_anime(&pool, &first_save).await.expect("first save");
+    let first_outcome = save_anime(&pool, &first_save, &TestEventEncoder)
+        .await
+        .expect("first save");
     assert_eq!(read_page_source(&pool, "1").await, None);
 
     let mut repeated_save =
@@ -417,7 +419,7 @@ async fn save_anime_page_sources_write_owned_pages_on_unchanged_hash(pool: PgPoo
         build_mal_page_source(EntityType::Anime, "2", "https://example.org/not-owned"),
         build_mal_page_source(EntityType::Anime, "3", "https://example.org/no-page"),
     ];
-    let repeated_outcome = save_anime(&pool, &repeated_save)
+    let repeated_outcome = save_anime(&pool, &repeated_save, &TestEventEncoder)
         .await
         .expect("repeated save");
     assert!(!repeated_outcome.has_changed);
@@ -435,7 +437,7 @@ async fn save_anime_page_sources_write_owned_pages_on_unchanged_hash(pool: PgPoo
         "1",
         "https://myanimelist.net/anime/1/New_Slug",
     )];
-    save_anime(&pool, &renamed_save)
+    save_anime(&pool, &renamed_save, &TestEventEncoder)
         .await
         .expect("renamed save");
     assert_eq!(
@@ -511,7 +513,9 @@ async fn save_anime_relation_url_fills_unheld_page_with_longest_url(pool: PgPool
         build_mal_relation(AnimeRelationType::Prequel, "3", None, None),
     ]);
 
-    save_anime(&pool, &save_input).await.expect("save work");
+    save_anime(&pool, &save_input, &TestEventEncoder)
+        .await
+        .expect("save work");
 
     assert_eq!(
         read_page_source(&pool, "2").await.as_deref(),
@@ -535,7 +539,9 @@ async fn save_anime_relation_url_yields_to_holder_url(pool: PgPool) {
         Some("https://myanimelist.net/anime/2"),
         Some("Named Sequel"),
     )]);
-    let naming_outcome = save_anime(&pool, &naming_save).await.expect("naming save");
+    let naming_outcome = save_anime(&pool, &naming_save, &TestEventEncoder)
+        .await
+        .expect("naming save");
     assert_eq!(
         read_page_source(&pool, "2").await.as_deref(),
         Some("https://myanimelist.net/anime/2")
@@ -552,7 +558,7 @@ async fn save_anime_relation_url_yields_to_holder_url(pool: PgPool) {
         "https://myanimelist.net/anime/2/Sequel",
     )];
     holding_save.page_sources[0].title = Some("Held Sequel".to_owned());
-    let holding_outcome = save_anime(&pool, &holding_save)
+    let holding_outcome = save_anime(&pool, &holding_save, &TestEventEncoder)
         .await
         .expect("holding save");
     assert_eq!(
@@ -576,7 +582,7 @@ async fn save_anime_relation_url_yields_to_holder_url(pool: PgPool) {
         Some("https://myanimelist.net/anime/2/Longer_Other_Slug"),
         Some("Renamed Sequel"),
     )]);
-    save_anime(&pool, &renaming_save)
+    save_anime(&pool, &renaming_save, &TestEventEncoder)
         .await
         .expect("renaming save");
     assert_eq!(
@@ -599,7 +605,7 @@ async fn save_anime_relation_url_yields_to_holder_url(pool: PgPool) {
         source: None,
         title: Some("Sequel Retitled".to_owned()),
     }];
-    save_anime(&pool, &retitling_save)
+    save_anime(&pool, &retitling_save, &TestEventEncoder)
         .await
         .expect("retitling save without URL");
     assert_eq!(
@@ -641,7 +647,7 @@ async fn save_anime_relation_url_skips_page_row_locked_by_other_transaction(pool
 
     tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        save_anime(&pool, &save_input),
+        save_anime(&pool, &save_input, &TestEventEncoder),
     )
     .await
     .expect("save does not wait for the locked page row")
@@ -690,7 +696,7 @@ async fn save_anime_together(pool: &PgPool, anime_saves: Vec<SaveAnimeInput>) {
         let (pool, barrier) = (pool.clone(), Arc::clone(&barrier));
         running_saves.spawn(async move {
             barrier.wait().await;
-            save_anime(&pool, &anime_save).await
+            save_anime(&pool, &anime_save, &TestEventEncoder).await
         });
     }
     for save_outcome in running_saves.join_all().await {
@@ -764,11 +770,13 @@ async fn save_naming_page_changed_by_other_transaction_does_not_wait(pool: PgPoo
     assert_eq!(changed_manga_pages.rows_affected(), 1);
 
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        save_anime(&pool, &anime_save).await.expect("save work");
-        save_character(&pool, &character_save)
+        save_anime(&pool, &anime_save, &TestEventEncoder)
+            .await
+            .expect("save work");
+        save_character(&pool, &character_save, &TestEventEncoder)
             .await
             .expect("save character");
-        save_episode(&pool, &episode_save)
+        save_episode(&pool, &episode_save, &TestEventEncoder)
             .await
             .expect("save episode");
     })
@@ -889,7 +897,7 @@ async fn save_anime_moving_episode_page_changed_by_other_transaction_does_not_wa
 
         tokio::time::timeout(
             std::time::Duration::from_secs(10),
-            save_anime(&pool, &anime_save),
+            save_anime(&pool, &anime_save, &TestEventEncoder),
         )
         .await
         .expect("the save holds episode rows, so it must not wait for the page")
@@ -961,7 +969,8 @@ async fn save_anime_moving_episode_page_waits_for_page_lock_holding_neither_page
         .expect("lock the page as a fetch does");
 
     let save_pool = pool.clone();
-    let running_save = tokio::spawn(async move { save_anime(&save_pool, &anime_save).await });
+    let running_save =
+        tokio::spawn(async move { save_anime(&save_pool, &anime_save, &TestEventEncoder).await });
     wait_until_save_awaits_page_lock(&pool).await;
     sqlx::query(
         "SELECT 1 FROM provider_page
@@ -1016,7 +1025,7 @@ async fn save_anime_listed_episode_page_url_is_stored_on_changed_and_unchanged_h
     };
 
     let first_save = build_anime_save(anime_id, 1, "v1", list_episode_page(None));
-    let saved_version = save_anime(&pool, &first_save)
+    let saved_version = save_anime(&pool, &first_save, &TestEventEncoder)
         .await
         .expect("save without a page URL")
         .version;
@@ -1029,7 +1038,7 @@ async fn save_anime_listed_episode_page_url_is_stored_on_changed_and_unchanged_h
         "v1",
         list_episode_page(Some(episode_url)),
     );
-    let unchanged_outcome = save_anime(&pool, &unchanged_save)
+    let unchanged_outcome = save_anime(&pool, &unchanged_save, &TestEventEncoder)
         .await
         .expect("save the page URL on an unchanged hash");
     assert!(!unchanged_outcome.has_changed);
@@ -1049,7 +1058,7 @@ async fn save_anime_listed_episode_page_url_is_stored_on_changed_and_unchanged_h
         list_episode_page(Some(episode_url)),
     );
     assert!(
-        save_anime(&pool, &changed_save)
+        save_anime(&pool, &changed_save, &TestEventEncoder)
             .await
             .expect("save the page URL on a changed hash")
             .has_changed
@@ -1088,8 +1097,9 @@ async fn save_character_waits_for_manga_page_lock_holding_no_manga_row(pool: PgP
         .expect("lock the manga page as a work's save does");
 
     let save_pool = pool.clone();
-    let running_save =
-        tokio::spawn(async move { save_character(&save_pool, &character_save).await });
+    let running_save = tokio::spawn(async move {
+        save_character(&save_pool, &character_save, &TestEventEncoder).await
+    });
     wait_until_save_awaits_page_lock(&pool).await;
     sqlx::query("SELECT 1 FROM source_material_xref WHERE external_id = '1' FOR UPDATE NOWAIT")
         .execute(&mut *work_tx)
@@ -1155,7 +1165,8 @@ async fn save_anime_waits_for_manga_page_locked_by_other_save(pool: PgPool) {
     let character_tx = hold_manga_page_lock_shared(&pool).await;
 
     let save_pool = pool.clone();
-    let running_save = tokio::spawn(async move { save_anime(&save_pool, &anime_save).await });
+    let running_save =
+        tokio::spawn(async move { save_anime(&save_pool, &anime_save, &TestEventEncoder).await });
     wait_until_save_awaits_page_lock(&pool).await;
     character_tx.commit().await.expect("release the manga page");
 
@@ -1177,7 +1188,7 @@ async fn save_character_does_not_wait_for_other_character_naming_same_manga_page
 
     tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        save_character(&pool, &character_save),
+        save_character(&pool, &character_save, &TestEventEncoder),
     )
     .await
     .expect("characters naming one manga page do not wait for each other")

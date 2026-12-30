@@ -16,8 +16,9 @@ use sqlx::PgPool;
 use url::Url;
 
 use crate::support::{
-    build_anime_save, build_character_save, build_defined_term, build_mal_page_source,
-    insert_unmerged_anime, insert_unmerged_character, link_character_page, link_mal_anime_pages,
+    TestEventEncoder, build_anime_save, build_character_save, build_defined_term,
+    build_mal_page_source, insert_unmerged_anime, insert_unmerged_character, link_character_page,
+    link_mal_anime_pages,
 };
 
 #[sqlx::test(migrations = "./migrations")]
@@ -79,7 +80,9 @@ async fn read_visible_character_lists_only_visible_works_with_titles(pool: PgPoo
             },
         ],
     }];
-    save_anime(&pool, &work_save).await.expect("save work");
+    save_anime(&pool, &work_save, &TestEventEncoder)
+        .await
+        .expect("save work");
 
     let character_id = insert_unmerged_character(&pool, "Spike Spiegel").await;
     link_character_page(&pool, character_id, "mal", "1").await;
@@ -160,7 +163,7 @@ async fn read_visible_character_lists_only_visible_works_with_titles(pool: PgPoo
             }],
         },
     ];
-    save_character(&pool, &character_save)
+    save_character(&pool, &character_save, &TestEventEncoder)
         .await
         .expect("save character");
     sqlx::query("UPDATE character SET description = $1, spoilers = $2 WHERE id = $3")
@@ -271,7 +274,7 @@ async fn read_visible_character_omits_dead_source_pages_from_sources(pool: PgPoo
         "1",
         "https://myanimelist.net/character/1/Spike_Spiegel",
     )];
-    save_character(&pool, &character_save)
+    save_character(&pool, &character_save, &TestEventEncoder)
         .await
         .expect("save character");
 

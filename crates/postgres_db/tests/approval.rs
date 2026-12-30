@@ -19,8 +19,8 @@ use tracing_test::traced_test;
 use uuid::Uuid;
 
 use crate::support::{
-    build_anime_save, build_mal_page_source, insert_episode_with_mal_page, insert_unmerged_anime,
-    insert_unmerged_character, link_character_page, link_mal_anime_pages,
+    TestEventEncoder, build_anime_save, build_mal_page_source, insert_episode_with_mal_page,
+    insert_unmerged_anime, insert_unmerged_character, link_character_page, link_mal_anime_pages,
 };
 
 /// A stored page's `is_dead`, `missing_since` and `missing_answers`.
@@ -262,6 +262,7 @@ async fn decide_approval_approved_refuses_save_of_merge_loaded_before(pool: PgPo
     let stale_save = save_anime(
         &pool,
         &build_anime_save(anime_id, loaded_version, "1:stale", Vec::new()),
+        &TestEventEncoder,
     )
     .await
     .expect_err("the merge loaded the page while it was alive");
@@ -310,6 +311,7 @@ async fn decide_approval_moved_page_requests_merge_of_current_owner(pool: PgPool
         &[],
         &[],
         None,
+        &TestEventEncoder,
     )
     .await
     .expect("move the page");
@@ -780,7 +782,7 @@ async fn decide_approval_concurrent_with_save_never_deadlocks(pool: PgPool) {
 
         let (decide_outcome, save_outcome) = tokio::join!(
             decide_approval(&pool, &approval),
-            save_anime(&pool, &anime_save)
+            save_anime(&pool, &anime_save, &TestEventEncoder)
         );
 
         assert_eq!(
@@ -815,7 +817,7 @@ async fn decide_approval_concurrent_with_page_move_requests_merge_of_one_owner(p
 
         let (decide_outcome, move_outcome) = tokio::join!(
             decide_approval(&pool, &approval),
-            relink_pages(&pool, &page_moves, &[], &[], None)
+            relink_pages(&pool, &page_moves, &[], &[], None, &TestEventEncoder)
         );
 
         move_outcome.expect("move the page");

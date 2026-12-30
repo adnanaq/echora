@@ -13,7 +13,7 @@ Echora's Rust code is one Cargo workspace. The workspace file is `Cargo.toml` at
 | [`temporal_workflows`](temporal_workflows/README.md) | Library | Temporal workflows, activities, task queues, and Worker Versioning helpers |
 | [`update_service`](update_service/README.md) | Binary | Temporal Rust worker process polling the `update-service` and provider queues; the Python Agent Service polls `agent-service` |
 
-`postgres_service` depends on `postgres_db` and `event_bus`. `postgres_db` depends only on `echora_domain`, `echora_protos` and `event_bus`, whose subjects it writes into the outbox, so it can be tested on its own.
+`postgres_service` depends on `postgres_db` and `event_bus`. `postgres_db` depends only on `echora_domain`, and on `echora_protos` in its tests. `postgres_service` passes it the `EventEncoder` that builds the subject and message of each outbox row, so `postgres_db` can be tested on its own.
 
 ## Workspace Rules
 

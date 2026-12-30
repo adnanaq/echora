@@ -4,10 +4,9 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use chrono::{DateTime, Utc};
 use echora_domain::{
-    AnimeRelationType, AnimeStatus, CompanyRole, EntityType, PageKey, Provider,
+    AnimeRelationType, AnimeStatus, CatalogueChange, CompanyRole, EntityType, PageKey, Provider,
     SourceMaterialRelationType, SourceMaterialType,
 };
-use event_bus::{CatalogueChange, catalogue_subject};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -18,6 +17,7 @@ use crate::error::Error;
 use crate::graph_projection::{
     recompute_anime_pair_graph_edges, sync_company_graph_edges, sync_source_material_graph_edges,
 };
+use crate::outbox::{EventEncoder, OutboxEvent, insert_outbox_events};
 use crate::provider_page::PageSource;
 
 /// One provider's statement that a work relates to a target page, stored in
@@ -234,15 +234,15 @@ fn validate_companies(companies: &[AnimeCompanyInput]) -> Result<(), Error> {
 /// # use sqlx::PgPool;
 /// # use uuid::Uuid;
 /// # use echora_domain::{EntityType, PageKey, Provider};
-/// # use postgres_db::link_anime_source_page;
-/// # async fn example(pool: &PgPool, anime_id: Uuid) -> Result<(), Box<dyn std::error::Error>> {
+/// # use postgres_db::{EventEncoder, link_anime_source_page};
+/// # async fn example(pool: &PgPool, anime_id: Uuid, event_encoder: &impl EventEncoder) -> Result<(), Box<dyn std::error::Error>> {
 /// // One other work already lists MAL page 21 as its sequel.
 /// let key = PageKey::new(Provider::Mal, EntityType::Anime, "21")?;
-/// let relating_anime_count = link_anime_source_page(pool, anime_id, &key).await?;
+/// let relating_anime_count = link_anime_source_page(pool, anime_id, &key, event_encoder).await?;
 /// assert_eq!(relating_anime_count, 1, "that work's relation now reaches this one");
 ///
 /// // Linking the same page again changes nothing.
-/// assert_eq!(link_anime_source_page(pool, anime_id, &key).await?, 0);
+/// assert_eq!(link_anime_source_page(pool, anime_id, &key, event_encoder).await?, 0);
 /// # Ok(())
 /// # }
 /// ```
@@ -255,6 +255,7 @@ pub async fn link_anime_source_page(
     pool: &PgPool,
     anime_id: Uuid,
     page_key: &PageKey,
+    event_encoder: &impl EventEncoder,
 ) -> Result<u64, Error> {
     if page_key.entity_type() != EntityType::Anime {
         return Err(Error::invalid_argument(
@@ -263,7 +264,8 @@ pub async fn link_anime_source_page(
     }
 
     let mut tx = pool.begin().await?;
-    let resolved_count = link_anime_source_page_in_tx(&mut tx, anime_id, page_key).await?;
+    let resolved_count =
+        link_anime_source_page_in_tx(&mut tx, anime_id, page_key, event_encoder).await?;
     tx.commit().await?;
     Ok(resolved_count)
 }
@@ -370,6 +372,7 @@ pub(crate) async fn bump_anime_versions_and_notify(
     outbox_anime_ids: &BTreeSet<Uuid>,
     transaction_time: DateTime<Utc>,
     traceparent: Option<&str>,
+    event_encoder: &impl EventEncoder,
 ) -> Result<(), Error> {
     if anime_ids_to_bump.is_empty() {
         return Ok(());
@@ -389,22 +392,24 @@ pub(crate) async fn bump_anime_versions_and_notify(
     .fetch_all(&mut **tx)
     .await?;
 
-    let mut outbox_events: Vec<(Uuid, i64)> = updated_anime_rows
+    let mut updated_works: Vec<(Uuid, i64)> = updated_anime_rows
         .into_iter()
         .filter(|row| row.is_merged && outbox_anime_ids.contains(&row.id))
         .map(|row| (row.id, row.version))
         .collect();
-    outbox_events.sort_unstable_by_key(|(anime_id, _)| *anime_id);
+    updated_works.sort_unstable_by_key(|(anime_id, _)| *anime_id);
 
-    crate::outbox::insert_catalogue_outbox_events(
-        tx,
-        catalogue_subject(EntityType::Anime, CatalogueChange::Updated),
-        &outbox_events,
-        None,
-        transaction_time,
-        traceparent,
-    )
-    .await
+    let events: Vec<OutboxEvent<'_>> = updated_works
+        .into_iter()
+        .map(|(anime_id, version)| OutboxEvent::EntityChanged {
+            entity_type: EntityType::Anime,
+            catalogue_change: CatalogueChange::Updated,
+            entity_id: anime_id,
+            version,
+            anime_id: None,
+        })
+        .collect();
+    insert_outbox_events(tx, &events, transaction_time, traceparent, event_encoder).await
 }
 
 /// Links `page_key` to a work as a source page, so relations pointing at the page now reach the work.
@@ -427,6 +432,7 @@ pub(crate) async fn link_anime_source_page_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
     page_key: &PageKey,
+    event_encoder: &impl EventEncoder,
 ) -> Result<u64, Error> {
     let locked_pages = BTreeSet::from([(page_key.provider(), page_key.address().as_str())]);
     // Lock the page, store its row and discover relating works before locking any anime row,
@@ -515,10 +521,12 @@ pub(crate) async fn link_anime_source_page_in_tx(
         &relating_anime_ids,
         transaction_time,
         None,
+        event_encoder,
     )
     .await?;
 
-    notify_characters_naming_anime_pages(tx, &locked_pages, transaction_time, None).await?;
+    notify_characters_naming_anime_pages(tx, &locked_pages, transaction_time, None, event_encoder)
+        .await?;
     let relating_count = u64::try_from(relating_anime_ids.len()).unwrap_or(u64::MAX);
     let affected_pairs: BTreeSet<(Uuid, Uuid)> = relating_anime_ids
         .into_iter()

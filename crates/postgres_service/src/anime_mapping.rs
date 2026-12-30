@@ -1,5 +1,7 @@
 //! Exhaustive protobuf-to-SQL mapping and canonical hashing for `Anime`.
 
+use std::time::SystemTime;
+
 use chrono::{DateTime, Utc};
 use echora_domain::{
     AnimeImageType, AnimeRating, AnimeSeason, AnimeStatus, AnimeType, EntityType as DbEntityType,
@@ -634,6 +636,14 @@ pub(crate) fn parse_proto_timestamp(
         .ok_or_else(|| Status::invalid_argument(format!("{field_name} is out of range")))
 }
 
+/// Converts a UTC timestamp into a protobuf `Timestamp`.
+///
+/// Uses prost's own conversion from `SystemTime`, which keeps nanoseconds and handles
+/// times before 1970.
+pub(crate) fn to_proto_timestamp(timestamp: DateTime<Utc>) -> prost_types::Timestamp {
+    prost_types::Timestamp::from(SystemTime::from(timestamp))
+}
+
 /// Checks that a work's entity type is `ANIME` or left unset.
 ///
 /// # Errors
@@ -667,6 +677,27 @@ mod tests {
     };
     use crate::test_lookup::assert_lookup_values_exist;
     use uuid::Uuid;
+
+    #[test]
+    fn to_proto_timestamp_keeps_seconds_and_nanos_before_and_after_epoch() {
+        let after_epoch = DateTime::from_timestamp(1_700_000_000, 123_456_789).unwrap();
+        let before_epoch = DateTime::from_timestamp(-86_400, 500_000_000).unwrap();
+
+        assert_eq!(
+            to_proto_timestamp(after_epoch),
+            prost_types::Timestamp {
+                seconds: 1_700_000_000,
+                nanos: 123_456_789
+            }
+        );
+        assert_eq!(
+            to_proto_timestamp(before_epoch),
+            prost_types::Timestamp {
+                seconds: -86_400,
+                nanos: 500_000_000
+            }
+        );
+    }
 
     #[test]
     fn build_defined_term_inputs_defined_term_with_key_and_rank_maps_to_save_input() {

@@ -146,16 +146,16 @@ A field change then fails in this order: the contract script, if `anime.proto` w
 
 ### Where the Rust crates use Protobuf
 
-> **Linear:** ECHO-202, ~~ECHO-207~~, ECHO-210
+> **Linear:** ~~ECHO-202~~, ~~ECHO-207~~, ECHO-210
 
 - `echora_protos` compiles every `.proto` once with prost 0.14 and tonic 0.14. Map fields are `BTreeMap` (`btree_map(["."])`), so a map is always read and encoded in key order. `bytes` fields are the default `Vec<u8>`.
 - `echora_domain` converts `PageKey`, `EntityType` and the enums of the lookup tables, such as `AnimeStatus` and `CharacterRole`, to and from their proto types with `From` and `TryFrom`, behind an optional `proto` feature. This is the pattern the rest of the workspace should follow.
 - `postgres_service` and `update_service::grpc_clients` are gRPC boundaries, so Protobuf belongs there. `update_service` passes `LoadAnimeResponse` fields straight into `MergeAnimeRequest` and the merged record straight into `SaveAnimeRequest`, with no remapping.
 - `temporal_workflows` and `event_bus` use no Protobuf types, apart from `event_bus` naming the event messages in its docs.
-- `postgres_db` uses Protobuf in three files, which end with ECHO-202.
-  - `outbox.rs`, `anime.rs` and `episode.rs` build `CatalogueEvent`, `AnimeStatusChangedNotification` and `EpisodeAiredNotification`.
+- `postgres_db` uses Protobuf only in its tests. (~~ECHO-202~~)
+  - ~~`outbox.rs`, `anime.rs` and `episode.rs` build `CatalogueEvent`, `AnimeStatusChangedNotification` and `EpisodeAiredNotification`.~~ `event_encoder.rs` in `postgres_service` builds them.
   - ~~`lookup_text.rs` implements `LookupText` on proto enums, so storage text is keyed on gRPC types. (ECHO-207)~~
-  - `anime.rs` exports `to_proto_timestamp`.
+  - ~~`anime.rs` exports `to_proto_timestamp`.~~ It is in `anime_mapping.rs` of `postgres_service`.
 
 What works well and stays:
 
@@ -166,7 +166,7 @@ What works well and stays:
 
 What needs attention:
 
-- Protobuf is in the persistence API (H1). Keeping it at the boundaries is the plan (ECHO-202, ~~ECHO-207~~), and the conversions can follow the `proto` feature of `echora_domain`.
+- ~~Protobuf is in the persistence API (H1). Keeping it at the boundaries is the plan (ECHO-202, ECHO-207), and the conversions can follow the `proto` feature of `echora_domain`.~~
 - The service contract has no breaking-change check (M1). Which contract checks and request limits are wanted before launch is still open (ECHO-210). How contracts are checked once services live in separate repositories is ECHO-179.
 - Validation differs by path (L13), and some enum-like values are strings on the wire (L11).
 

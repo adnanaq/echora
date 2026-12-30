@@ -19,7 +19,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::support::{
-    build_anime_save, build_mal_relation, build_relations, insert_unmerged_anime,
+    TestEventEncoder, build_anime_save, build_mal_relation, build_relations, insert_unmerged_anime,
 };
 
 fn build_source_material(title: &str, xrefs: &[(Provider, &str)]) -> AnimeSourceMaterialInput {
@@ -71,7 +71,9 @@ async fn save_anime_with_relations(
     let mut anime_save =
         build_anime_save(anime_id, expected_version, merged_record_hash, Vec::new());
     anime_save.relations_and_graph = relations_and_graph;
-    save_anime(pool, &anime_save).await.map(|_| ())
+    save_anime(pool, &anime_save, &TestEventEncoder)
+        .await
+        .map(|_| ())
 }
 
 async fn count_anime_edges(pool: &PgPool, first_id: Uuid, second_id: Uuid) -> i64 {
@@ -130,17 +132,19 @@ async fn link_anime_source_page_invalid_link_returns_error(pool: PgPool) {
     let anime_page = PageKey::new(Provider::Mal, EntityType::Anime, "21").expect("valid page key");
     let episode_page =
         PageKey::new(Provider::Mal, EntityType::Episode, "21:21").expect("valid page key");
-    link_anime_source_page(&pool, owning_anime_id, &anime_page)
+    link_anime_source_page(&pool, owning_anime_id, &anime_page, &TestEventEncoder)
         .await
         .expect("first link succeeds");
 
-    let episode_error = link_anime_source_page(&pool, owning_anime_id, &episode_page)
-        .await
-        .expect_err("an episode page cannot be a work's source");
-    let missing_error = link_anime_source_page(&pool, Uuid::now_v7(), &anime_page)
-        .await
-        .expect_err("a missing work cannot gain a page");
-    let taken_error = link_anime_source_page(&pool, other_anime_id, &anime_page)
+    let episode_error =
+        link_anime_source_page(&pool, owning_anime_id, &episode_page, &TestEventEncoder)
+            .await
+            .expect_err("an episode page cannot be a work's source");
+    let missing_error =
+        link_anime_source_page(&pool, Uuid::now_v7(), &anime_page, &TestEventEncoder)
+            .await
+            .expect_err("a missing work cannot gain a page");
+    let taken_error = link_anime_source_page(&pool, other_anime_id, &anime_page, &TestEventEncoder)
         .await
         .expect_err("a page has at most one source work");
 
@@ -153,11 +157,11 @@ async fn link_anime_source_page_invalid_link_returns_error(pool: PgPool) {
 async fn link_anime_source_page_repeated_link_resolves_nothing(pool: PgPool) {
     let anime_id = insert_unmerged_anime(&pool).await;
     let anime_page = PageKey::new(Provider::Mal, EntityType::Anime, "21").expect("valid page key");
-    link_anime_source_page(&pool, anime_id, &anime_page)
+    link_anime_source_page(&pool, anime_id, &anime_page, &TestEventEncoder)
         .await
         .expect("first link succeeds");
 
-    let resolved_count = link_anime_source_page(&pool, anime_id, &anime_page)
+    let resolved_count = link_anime_source_page(&pool, anime_id, &anime_page, &TestEventEncoder)
         .await
         .expect("repeated link succeeds");
     let stored_version: i64 = sqlx::query_scalar("SELECT version FROM anime WHERE id = $1")
@@ -180,6 +184,7 @@ async fn save_anime_relation_to_stored_anime_resolves_retypes_then_clears_graph_
         &pool,
         sequel_anime_id,
         &PageKey::new(Provider::Mal, EntityType::Anime, "2").expect("valid page key"),
+        &TestEventEncoder,
     )
     .await
     .expect("link the sequel's page");
@@ -498,21 +503,23 @@ async fn link_anime_source_page_partial_source_links_respect_roles(pool: PgPool)
         .await
         .expect("link the larger work's partial page");
 
-    link_anime_source_page(&pool, linking_anime_id, &shared_page)
+    link_anime_source_page(&pool, linking_anime_id, &shared_page, &TestEventEncoder)
         .await
         .expect("the work's own partial page becomes its source");
     let third_anime_id = insert_unmerged_anime(&pool).await;
-    let taken_error = link_anime_source_page(&pool, third_anime_id, &shared_page)
-        .await
-        .expect_err("the page already has a source work");
+    let taken_error =
+        link_anime_source_page(&pool, third_anime_id, &shared_page, &TestEventEncoder)
+            .await
+            .expect_err("the page already has a source work");
     let second_mal_page =
         PageKey::new(Provider::Mal, EntityType::Anime, "22").expect("valid page key");
     link_partial_source_page(&pool, linking_anime_id, &second_mal_page)
         .await
         .expect("link a second MAL page as a partial source");
-    let second_source_error = link_anime_source_page(&pool, linking_anime_id, &second_mal_page)
-        .await
-        .expect_err("a work holds one source page per provider");
+    let second_source_error =
+        link_anime_source_page(&pool, linking_anime_id, &second_mal_page, &TestEventEncoder)
+            .await
+            .expect_err("a work holds one source page per provider");
     let linking_anime_version: i64 = sqlx::query_scalar("SELECT version FROM anime WHERE id = $1")
         .bind(linking_anime_id)
         .fetch_one(&pool)
@@ -600,6 +607,7 @@ async fn link_anime_source_page_relating_anime_get_version_merge_request_and_eve
         &pool,
         linked_anime_id,
         &PageKey::new(Provider::Mal, EntityType::Anime, "700").expect("valid page key"),
+        &TestEventEncoder,
     )
     .await
     .expect("the page links");
@@ -647,7 +655,7 @@ async fn save_anime_relation_after_target_page_moved_follows_page_and_clears_old
     let first_owner_id = insert_unmerged_anime(&pool).await;
     let second_owner_id = insert_unmerged_anime(&pool).await;
     let moved_page = PageKey::new(Provider::Mal, EntityType::Anime, "701").expect("valid page key");
-    link_anime_source_page(&pool, first_owner_id, &moved_page)
+    link_anime_source_page(&pool, first_owner_id, &moved_page, &TestEventEncoder)
         .await
         .expect("the first owner holds the page");
     let relations = AnimeRelationsAndGraphInput {
@@ -709,6 +717,7 @@ async fn save_anime_relation_to_own_source_page_reaches_no_anime(pool: PgPool) {
         &pool,
         anime_id,
         &PageKey::new(Provider::Mal, EntityType::Anime, "702").expect("valid page key"),
+        &TestEventEncoder,
     )
     .await
     .expect("the work holds its own page");
@@ -761,7 +770,7 @@ async fn link_anime_source_page_while_relating_anime_saves_both_succeed(pool: Pg
             .expect("valid page key");
 
         let (link_outcome, save_outcome) = tokio::join!(
-            link_anime_source_page(&pool, linked_anime_id, &page_key),
+            link_anime_source_page(&pool, linked_anime_id, &page_key, &TestEventEncoder),
             save_anime_with_relations(&pool, relating_anime_id, 2, "relating-v2", relations),
         );
 

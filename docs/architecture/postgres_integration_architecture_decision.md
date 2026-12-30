@@ -167,15 +167,15 @@ Edition 2024, `rust-version = "1.94"`, PostgreSQL 19 in CI.
 | Runtime and types | `tokio` 1.54.1, `chrono` 0.4.45, `uuid` 1.29.3, `bytes` 1.12.2, `sha2` 0.10.9, `udigest` 0.4.0, `flate2` 1.1.11 |
 | Messaging | `async-nats` 0.53.0 |
 
-`postgres_db` depends on `echora_protos`, `prost`, `prost-types` and `event_bus`. `postgres_service` depends on `sqlx`, only to name `PgPool`. It imports the type from `sqlx` itself, since `postgres_db` accepts and returns it but does not re-export another crate's type. **Neither crate depends on Temporal.** `tonic-types` is in the lockfile but is not a direct dependency of either crate.
+`postgres_db` depends on `echora_protos`, `prost` and `prost-types` only for its tests, and not on `event_bus`. `postgres_service` depends on `sqlx`, only to name `PgPool`. It imports the type from `sqlx` itself, since `postgres_db` accepts and returns it but does not re-export another crate's type. **Neither crate depends on Temporal.** `tonic-types` is in the lockfile but is not a direct dependency of either crate.
 
 ## Where Each Rule Lives
 
-> **Linear:** ECHO-202, ~~ECHO-207~~, ECHO-208
+> **Linear:** ~~ECHO-202~~, ~~ECHO-207~~, ECHO-208
 
-`postgres_db` does its database job well: locking, versions, writing only what changed, and saving events in the same transaction. Today it also holds business rules, builds Protobuf events and picks where they are sent. `postgres_service` is mostly a clean gRPC layer. The plan:
+`postgres_db` does its database job well: locking, versions, writing only what changed, and saving events in the same transaction. Today it also holds business rules. `postgres_service` is mostly a clean gRPC layer. The plan:
 
-- **Protobuf leaves `postgres_db`** (ECHO-202), after the tests and smaller changes it depends on: ECHO-195, ~~ECHO-213~~, ~~ECHO-200~~, ~~ECHO-205~~, ~~ECHO-207~~, then ECHO-202. The gRPC API, the NATS events and the Temporal workflows stay the same. The cost is separate database types and the code that maps them. ECHO-177 planned the opposite and is canceled.
+- ~~**Protobuf leaves `postgres_db`** (ECHO-202), after the tests and smaller changes it depends on: ECHO-195, ECHO-213, ECHO-200, ECHO-205, ECHO-207, then ECHO-202. The gRPC API, the NATS events and the Temporal workflows stay the same. The cost is separate database types and the code that maps them. ECHO-177 planned the opposite and is canceled.~~
 - **Business rules move to `echora_domain`** as plain functions (ECHO-208). Transactions stay in `postgres_db`.
 
 The order of the work is in [[Architecture Index#PostgreSQL Service, words and member edits|Architecture Index]].
@@ -191,7 +191,7 @@ In this section and the ones below, `db/` means `crates/postgres_db/src/`, `svc/
 
 ### What `postgres_db` does beyond SQL
 
-ECHO-208 goes through the rules one by one, and ECHO-202 moves the events.
+ECHO-208 goes through the rules one by one. ~~ECHO-202 moves the events.~~
 
 #### Business rules in Rust
 
@@ -235,12 +235,12 @@ ECHO-208 goes through the rules one by one, and ECHO-202 moves the events.
 
 #### Building events
 
-- The crate builds `CatalogueEvent`, `AnimeStatusChangedNotification` and `EpisodeAiredNotification`, picks the NATS subjects from `event_bus`, and decides which events fire, such as `anime.updated` only for merged works.
+- The crate decides which events fire, such as `anime.updated` only for merged works, and describes each as an `OutboxEvent`. ~~`ProtoEventEncoder` in `postgres_service` builds `CatalogueEvent`, `AnimeStatusChangedNotification` and `EpisodeAiredNotification` and picks the NATS subjects from `event_bus`. (ECHO-202)~~
 
 #### Wire format and page content
 
-- The crate depends on `echora_protos`, `prost` and `event_bus`.
-- Its public API includes `to_proto_timestamp` and `compute_responses_hash`.
+- ~~The crate depends on `echora_protos`, `prost` and `event_bus`, and exports `to_proto_timestamp`.~~ Only its tests use Protobuf. (~~ECHO-202~~)
+- Its public API includes `compute_responses_hash`.
 - ~~`LookupText` is implemented on proto enums, so storage text is keyed on gRPC types.~~ The stored texts are kept on the enums of `echora_domain`. (~~ECHO-207~~)
 - Page bodies are gzip-compressed and SHA-256 hashed here.
 
@@ -284,19 +284,19 @@ Most of these rules run on rows read under lock in the same transaction. Page mo
 
 Rules written inside SQL are harder to move. Those that filter rows usually stay in SQL and take their limits as query parameters.
 
-Event building does not have to wait for this. The service can pass an encoder into the save, which runs inside the save's transaction (ECHO-202).
+~~Event building does not have to wait for this. The service passes an encoder into the save, which runs inside the save's transaction (ECHO-202).~~
 
 ### Rules the two crates follow
 
 | # | Rule | Today |
 | --- | --- | --- |
-| R1 | Dependencies point inward and have no cycles | Partial (H1, L15) |
+| R1 | Dependencies point inward and have no cycles | Partial (~~H1~~, L15) |
 | R2 | SQL and driver types stay in the persistence crate | Pass (~~L1~~), with `PgPool` accepted as the one driver type `postgres_service` names |
-| R3 | tonic, prost and Temporal stay out of persistence | tonic and Temporal pass; prost fails (H1) |
+| R3 | tonic, prost and Temporal stay out of persistence | Pass (~~H1~~), with prost used only in the tests of `postgres_db` |
 | R4 | Errors are translated once per boundary and leak no driver text | Pass (~~H2~~) |
 | R5 | One clear transaction owner per use case | Pass |
 | R6 | The public surface is minimal | Partial (M10) |
-| R7 | Protos have one owner and one codegen site, and convert fallibly at the edge | Codegen passes; ownership is mixed (H1) |
+| R7 | Protos have one owner and one codegen site, and convert fallibly at the edge | Pass (~~H1~~) |
 | R8 | Wire and stored formats can change independently | Partial (~~M2~~, ~~M8~~). Corrected values are still stored as Protobuf (ECHO-132) |
 | R9 | One layer owns retries and idempotency | Pass |
 | R10 | Tests exercise contracts, not internals | Mostly pass, see [[#Tests]] |
@@ -328,13 +328,13 @@ None of these loses or corrupts data today. The issue that fixes each one is in 
 
 ### High
 
-**H1. `postgres_db` owns Protobuf types and event routing.** (ECHO-202, ~~ECHO-207~~)
+~~**H1. `postgres_db` owns Protobuf types and event routing.** (ECHO-202, ECHO-207)~~
 
-- Event messages are built and encoded in persistence: `CatalogueEvent` (`db/outbox.rs:15-16`, `413-424`), `AnimeStatusChangedNotification` (`db/anime.rs:694-731`), `EpisodeAiredNotification` (`db/episode.rs:1012-1031`).
-- NATS subjects are chosen there too: `db/anime_relations.rs:388`, `db/episode.rs:1148`, `db/anime_links.rs:1023`, `db/character.rs:1128`.
-- The public API exposes Protobuf: `to_proto_timestamp` (`db/anime.rs:844`) ~~and the `LookupText` trait on proto enums (`db/lookup_text.rs:9-30`)~~.
-- *Effect:* a wire change forces a persistence change, and the storage crate pulls in `prost` and, through `event_bus`, `async-nats`.
-- *Fix:* give `insert_outbox_rows` an already encoded subject and payload, produced by an encoder the caller supplies. ~~Key `LookupText` on domain enums in `echora_domain`.~~
+- ~~Event messages are built and encoded in persistence: `CatalogueEvent` (`db/outbox.rs:15-16`, `413-424`), `AnimeStatusChangedNotification` (`db/anime.rs:694-731`), `EpisodeAiredNotification` (`db/episode.rs:1012-1031`).~~
+- ~~NATS subjects are chosen there too: `db/anime_relations.rs:388`, `db/episode.rs:1148`, `db/anime_links.rs:1023`, `db/character.rs:1128`.~~
+- ~~The public API exposes Protobuf: `to_proto_timestamp` (`db/anime.rs:844`) and the `LookupText` trait on proto enums (`db/lookup_text.rs:9-30`).~~
+- ~~*Effect:* a wire change forces a persistence change, and the storage crate pulls in `prost` and, through `event_bus`, `async-nats`.~~
+- ~~*Fix:* give `insert_outbox_rows` an already encoded subject and payload, produced by an encoder the caller supplies. Key `LookupText` on domain enums in `echora_domain`.~~
 - *Constraint:* the outbox row must still be written in the save's transaction. The event contains values read under lock (version, database time), so the encoder has to run inside that transaction. Moving the insert to after the commit would be a regression.
 
 ~~**H2. Internal error text goes to callers and is never logged.** (ECHO-196)~~
@@ -569,8 +569,8 @@ Coverage was not measured for this baseline. CI requires at least 99% line cover
 
 | Contract | Guard tests |
 | --- | --- |
-| Stored event bytes | `generated_event_types_read_and_write_stored_outbox_bytes`, `generated_episode_aired_notification_reads_and_writes_stored_outbox_bytes` |
-| Event order, version and ID | `load_and_save_anime_enforce_versions_hashes_visibility_and_outbox`, `load_and_save_anime_full_lifecycle`, `save_episode_handles_create_noop_update_and_version_conflict` |
+| Stored event bytes | The `encode_event_*_reads_and_writes_stored_outbox_bytes` tests in `postgres_service` |
+| Event order, version and ID | `save_and_delete_rpcs_store_every_catalogue_event_field_in_order`, `save_anime_changed_status_stores_every_notification_field_after_catalogue_event` and `mark_episode_aired_stores_every_notification_field` in `postgres_service`, `load_and_save_anime_enforce_versions_hashes_visibility_and_outbox`, `load_and_save_anime_full_lifecycle`, `save_episode_handles_create_noop_update_and_version_conflict` |
 | Event and save share one transaction time | `save_anime_timestamps_share_transaction_time`, `save_episode_timestamps_share_transaction_time` |
 | Events for dependent works and characters | `create_anime_links_source_pages_notifies_relating_works_and_characters`, `delete_anime_cleans_links_relations_edges_notifies_dependents_and_supports_retry` |
 | Page key bytes and timestamps | `page_key_proto_keeps_wire_format` in `echora_domain`, `to_proto_timestamp_keeps_seconds_and_nanos_before_and_after_epoch` |
@@ -592,7 +592,7 @@ These pin behaviour that a planned fix changes. A failure here is expected; a fa
 
 | Fix | Tests |
 | --- | --- |
-| H1 | The two stored-byte tests move with the encoder. Their bytes must not change |
+| ~~H1~~ | ~~The two stored-byte tests move with the encoder. Their bytes must not change~~ |
 | ~~H2~~ | ~~None. `every_rpc_database_failure_returns_internal` checks only codes. `display_captured_backtrace_follows_summary` must **not** change. `map_db_error_unique_violation_returns_failed_precondition` needs the constraint name in the message, and `map_db_error_maps_precondition_failed_to_failed_precondition` needs the refusal text, so only the `INTERNAL` message can become fixed text~~ |
 | ~~M2~~ | ~~The two `store_page_*` approval tests, which compare proposal bytes, and `decide_approval_invalid_request_returns_error`~~ |
 | M3 | `error_kind_predicates_match_variants` and `map_db_error_maps_error_kinds_to_expected_grpc_codes` (both pin `PoolTimedOut`), `every_rpc_database_failure_returns_internal`, and `relay_batch_closed_pool_names_claim_step` if the error text changes. `from_database_error_classifies_sqlstate` needs new cases, not changed ones |
@@ -613,7 +613,7 @@ These pin behaviour that a planned fix changes. A failure here is expected; a fa
 | Area | Risk | Reason |
 | --- | --- | --- |
 | Company batching (M9) | High | Sequential behaviour is well covered. Two saves sharing a company or source material at once are not covered at all, and that is where a wrong lock order would show |
-| Moving event encoding (H1) | High | Bytes, order and shared transaction time are covered. A failed save leaving no event is not |
+| ~~Moving event encoding (H1)~~ | ~~High~~ | ~~Bytes, order and shared transaction time are covered. A failed save leaving no event is not~~ |
 | ~~Time limits (M5)~~ | ~~High~~ | ~~No coverage, and most tests cannot give any: `#[sqlx::test]` builds its own pool, so settings made in `connect_pool` reach only the server binary tests~~ |
 | ~~Record hash changes (M8)~~ | ~~High~~ | ~~Hashes are compared only with each other, apart from the empty character. A format change that rewrites every record could pass~~ |
 | ~~Outbox batching (L8)~~ | ~~Medium~~ | ~~Event order is covered for a single entity, but not across several dependents. `tests/outbox.rs` covers the relay, not saving~~ |

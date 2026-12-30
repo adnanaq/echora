@@ -1,6 +1,8 @@
 //! The transactional outbox: writing event rows, and the statements the relay runs.
 //!
-//! A save writes its events here in the same transaction as the change they report. The
+//! A save writes its events here in the same transaction as the change they report. It
+//! describes each one as an [`OutboxEvent`], and the caller's [`EventEncoder`] picks the
+//! subject and the bytes to store, so this crate knows neither the wire format nor NATS. The
 //! PostgreSQL Service's relay then publishes them to NATS in three short statements, none
 //! of which holds a transaction open while NATS answers:
 //!
@@ -12,12 +14,126 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use echora_protos::events_proto::v1::CatalogueEvent;
-use prost::Message as _;
+use echora_domain::{AnimeStatus, CatalogueChange, EntityType};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::{Error, to_proto_timestamp};
+use crate::Error;
+
+/// An event a write reports, before an [`EventEncoder`] turns it into a stored message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboxEvent<'a> {
+    /// A work, an episode or a character was created, updated or deleted.
+    EntityChanged {
+        /// Kind of entity that changed.
+        entity_type: EntityType,
+        /// What happened to the entity.
+        catalogue_change: CatalogueChange,
+        /// The changed entity.
+        entity_id: Uuid,
+        /// The entity's version after the change.
+        version: i64,
+        /// The episode's work. Works and characters have none.
+        anime_id: Option<Uuid>,
+    },
+    /// A merged work's airing status changed.
+    AnimeStatusChanged {
+        /// The work whose status changed.
+        anime_id: Uuid,
+        /// The work's version after the change.
+        version: i64,
+        /// The work's title after the change.
+        anime_title: &'a str,
+        /// Status before the change.
+        previous_status: AnimeStatus,
+        /// Status after the change.
+        current_status: AnimeStatus,
+    },
+    /// An episode's air time passed.
+    EpisodeAired {
+        /// The episode that aired.
+        episode_id: Uuid,
+        /// The episode's version, which an airing does not raise.
+        version: i64,
+        /// The episode's work.
+        anime_id: Uuid,
+        /// The work's title, empty while the work has none.
+        anime_title: &'a str,
+        /// The episode's number within its work.
+        episode_number: i32,
+        /// When the episode aired.
+        aired_at: DateTime<Utc>,
+    },
+}
+
+impl OutboxEvent<'_> {
+    /// Returns the ID and version of the entity the event is about.
+    const fn get_entity_version(&self) -> (Uuid, i64) {
+        match *self {
+            Self::EntityChanged {
+                entity_id, version, ..
+            }
+            | Self::AnimeStatusChanged {
+                anime_id: entity_id,
+                version,
+                ..
+            }
+            | Self::EpisodeAired {
+                episode_id: entity_id,
+                version,
+                ..
+            } => (entity_id, version),
+        }
+    }
+}
+
+/// The subject and bytes an [`EventEncoder`] built for one event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedEvent {
+    /// The NATS subject the relay publishes the event to, such as `anime.updated`.
+    pub subject: &'static str,
+    /// The serialized event.
+    pub payload: Vec<u8>,
+}
+
+/// Turns the events of a write into the messages the outbox stores.
+///
+/// Every function that writes events takes one. It calls the encoder inside its transaction,
+/// after the change it reports, so the message holds the version and time that commit with it.
+///
+/// # Examples
+///
+/// ```
+/// use chrono::{DateTime, Utc};
+/// use postgres_db::{EncodedEvent, EventEncoder, OutboxEvent};
+/// use uuid::Uuid;
+///
+/// /// Stores each event's ID as its message.
+/// struct EventIdEncoder;
+///
+/// impl EventEncoder for EventIdEncoder {
+///     fn encode_event(
+///         &self,
+///         event_id: Uuid,
+///         _saved_at: DateTime<Utc>,
+///         _event: &OutboxEvent<'_>,
+///     ) -> EncodedEvent {
+///         EncodedEvent { subject: "example.event", payload: event_id.into_bytes().to_vec() }
+///     }
+/// }
+/// ```
+pub trait EventEncoder: Sync {
+    /// Builds the subject and message of `event`.
+    ///
+    /// `event_id` is the ID of the outbox row, which the relay also sends as `Nats-Msg-Id`.
+    /// `saved_at` is the transaction time of the write.
+    fn encode_event(
+        &self,
+        event_id: Uuid,
+        saved_at: DateTime<Utc>,
+        event: &OutboxEvent<'_>,
+    ) -> EncodedEvent;
+}
 
 /// An unpublished outbox row a relay claimed, with what it needs to publish it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,7 +142,7 @@ pub struct ClaimedOutboxRow {
     pub outbox_id: Uuid,
     /// The NATS subject, such as `anime.updated`.
     pub subject: String,
-    /// The serialized protobuf event.
+    /// The event's bytes, as the [`EventEncoder`] built them.
     pub payload: Vec<u8>,
     /// The W3C `traceparent` of the save that wrote the row, when it had one.
     pub traceparent: Option<String>,
@@ -313,12 +429,13 @@ pub async fn insert_test_outbox_row(
     let outbox_id = Uuid::now_v7();
     let outbox_row = OutboxRow {
         event_id: outbox_id,
+        subject,
         entity_id: Uuid::now_v7(),
         version: 1,
         payload: payload.to_vec(),
     };
     let mut transaction = pool.begin().await?;
-    insert_outbox_rows(&mut transaction, subject, &[outbox_row], traceparent).await?;
+    insert_outbox_rows(&mut transaction, &[outbox_row], traceparent).await?;
     transaction.commit().await?;
     Ok(outbox_id)
 }
@@ -363,20 +480,40 @@ pub async fn read_outbox_row_state(
     Ok(row_state)
 }
 
-/// One event to write to the outbox.
+/// One row to write to the outbox.
 #[derive(Debug)]
-pub(crate) struct OutboxRow {
-    /// Row ID (`UUIDv7`), which the payload repeats as its `event_id`.
-    pub(crate) event_id: Uuid,
+struct OutboxRow<'a> {
+    /// Row ID (`UUIDv7`), which the message repeats as its `event_id`.
+    event_id: Uuid,
+    /// The NATS subject the relay publishes the row to.
+    subject: &'a str,
     /// The work, episode or character the event is about.
-    pub(crate) entity_id: Uuid,
+    entity_id: Uuid,
     /// The entity's version after the change.
-    pub(crate) version: i64,
-    /// The serialized protobuf event.
-    pub(crate) payload: Vec<u8>,
+    version: i64,
+    /// The serialized event.
+    payload: Vec<u8>,
 }
 
-/// Inserts `outbox_rows` on `subject` in one statement.
+/// Encodes `event` under a new row ID.
+fn build_outbox_row(
+    event: &OutboxEvent<'_>,
+    saved_at: DateTime<Utc>,
+    event_encoder: &impl EventEncoder,
+) -> OutboxRow<'static> {
+    let event_id = Uuid::now_v7();
+    let (entity_id, version) = event.get_entity_version();
+    let EncodedEvent { subject, payload } = event_encoder.encode_event(event_id, saved_at, event);
+    OutboxRow {
+        event_id,
+        subject,
+        entity_id,
+        version,
+        payload,
+    }
+}
+
+/// Inserts `outbox_rows` in one statement.
 ///
 /// The relay publishes rows by ID, so the caller creates each `event_id` in the order the
 /// events are meant to go out. Nothing runs when `outbox_rows` is empty.
@@ -384,16 +521,16 @@ pub(crate) struct OutboxRow {
 /// # Errors
 ///
 /// Returns a database error when the insert fails.
-pub(crate) async fn insert_outbox_rows(
+async fn insert_outbox_rows(
     tx: &mut Transaction<'_, Postgres>,
-    subject: &str,
-    outbox_rows: &[OutboxRow],
+    outbox_rows: &[OutboxRow<'_>],
     traceparent: Option<&str>,
 ) -> Result<(), Error> {
     if outbox_rows.is_empty() {
         return Ok(());
     }
     let event_ids: Vec<Uuid> = outbox_rows.iter().map(|row| row.event_id).collect();
+    let subjects: Vec<&str> = outbox_rows.iter().map(|row| row.subject).collect();
     let entity_ids: Vec<Uuid> = outbox_rows.iter().map(|row| row.entity_id).collect();
     let versions: Vec<i64> = outbox_rows.iter().map(|row| row.version).collect();
     let payloads: Vec<&[u8]> = outbox_rows
@@ -403,13 +540,13 @@ pub(crate) async fn insert_outbox_rows(
     sqlx::query!(
         r#"
         INSERT INTO outbox (id, subject, entity_id, version, payload, traceparent)
-        SELECT event.id, $1, event.entity_id, event.version, event.payload, $2
-        FROM UNNEST($3::uuid[], $4::uuid[], $5::int8[], $6::bytea[])
-          AS event(id, entity_id, version, payload)
+        SELECT event.id, event.subject, event.entity_id, event.version, event.payload, $1
+        FROM UNNEST($2::uuid[], $3::text[], $4::uuid[], $5::int8[], $6::bytea[])
+          AS event(id, subject, entity_id, version, payload)
         "#,
-        subject,
         traceparent,
         &event_ids,
+        &subjects as &[&str],
         &entity_ids,
         &versions,
         &payloads as &[&[u8]],
@@ -419,48 +556,52 @@ pub(crate) async fn insert_outbox_rows(
     Ok(())
 }
 
-/// Writes a `CatalogueEvent` for each entity of `entity_versions`, in one statement.
+/// Encodes and stores `events` in one statement, to be published in their given order.
 ///
-/// Each entry holds the ID of a work, an episode or a character and its new version. The
-/// events are published in the order of `entity_versions`. Episode events carry their
-/// work's ID in `anime_id`.
+/// Nothing runs when `events` is empty.
 ///
 /// # Errors
 ///
 /// Returns a database error when the insert fails.
-pub(crate) async fn insert_catalogue_outbox_events(
+pub(crate) async fn insert_outbox_events(
     tx: &mut Transaction<'_, Postgres>,
-    subject: &str,
-    entity_versions: &[(Uuid, i64)],
-    anime_id: Option<Uuid>,
+    events: &[OutboxEvent<'_>],
     saved_at: DateTime<Utc>,
     traceparent: Option<&str>,
+    event_encoder: &impl EventEncoder,
 ) -> Result<(), Error> {
-    let outbox_rows: Vec<OutboxRow> = entity_versions
+    let outbox_rows: Vec<OutboxRow<'_>> = events
         .iter()
-        .map(|&(entity_id, version)| {
-            let event_id = Uuid::now_v7();
-            let catalogue_event = CatalogueEvent {
-                event_id: event_id.to_string(),
-                saved_at: Some(to_proto_timestamp(saved_at)),
-                entity_id: entity_id.to_string(),
-                version,
-                anime_id: anime_id.map(|id| id.to_string()),
-            };
-            OutboxRow {
-                event_id,
-                entity_id,
-                version,
-                payload: catalogue_event.encode_to_vec(),
-            }
-        })
+        .map(|event| build_outbox_row(event, saved_at, event_encoder))
         .collect();
-    insert_outbox_rows(tx, subject, &outbox_rows, traceparent).await
+    insert_outbox_rows(tx, &outbox_rows, traceparent).await
+}
+
+/// Encodes and stores one event, and returns the subject the encoder gave it.
+///
+/// # Errors
+///
+/// Returns a database error when the insert fails.
+pub(crate) async fn insert_outbox_event(
+    tx: &mut Transaction<'_, Postgres>,
+    event: OutboxEvent<'_>,
+    saved_at: DateTime<Utc>,
+    traceparent: Option<&str>,
+    event_encoder: &impl EventEncoder,
+) -> Result<&'static str, Error> {
+    let outbox_row = build_outbox_row(&event, saved_at, event_encoder);
+    let subject = outbox_row.subject;
+    insert_outbox_rows(tx, &[outbox_row], traceparent).await?;
+    Ok(subject)
 }
 
 #[cfg(test)]
 mod tests {
+    use echora_protos::events_proto::v1::CatalogueEvent;
+    use prost::Message as _;
+
     use super::*;
+    use crate::test_event_encoder::{TestEventEncoder, build_proto_timestamp};
 
     /// The columns a save writes to one outbox row.
     #[derive(sqlx::FromRow)]
@@ -473,7 +614,7 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn insert_catalogue_outbox_events_several_entities_writes_one_statement_in_given_order(
+    async fn insert_outbox_events_several_entities_writes_one_statement_in_given_order(
         pool: PgPool,
     ) {
         let saved_at = DateTime::from_timestamp(1_700_000_000, 123_456_000).expect("valid time");
@@ -484,18 +625,39 @@ mod tests {
             (1..=50).map(|version| (Uuid::now_v7(), version)).collect();
         entity_versions.reverse();
 
-        for (subject, anime_id, row_traceparent) in [
-            ("episode.deleted", Some(work_id), Some(traceparent)),
-            ("character.updated", None, None),
+        for (subject, entity_type, catalogue_change, anime_id, row_traceparent) in [
+            (
+                "episode.deleted",
+                EntityType::Episode,
+                CatalogueChange::Deleted,
+                Some(work_id),
+                Some(traceparent),
+            ),
+            (
+                "character.updated",
+                EntityType::Character,
+                CatalogueChange::Updated,
+                None,
+                None,
+            ),
         ] {
+            let events: Vec<OutboxEvent<'_>> = entity_versions
+                .iter()
+                .map(|&(entity_id, version)| OutboxEvent::EntityChanged {
+                    entity_type,
+                    catalogue_change,
+                    entity_id,
+                    version,
+                    anime_id,
+                })
+                .collect();
             let mut transaction = pool.begin().await.expect("begin transaction");
-            insert_catalogue_outbox_events(
+            insert_outbox_events(
                 &mut transaction,
-                subject,
-                &entity_versions,
-                anime_id,
+                &events,
                 saved_at,
                 row_traceparent,
+                &TestEventEncoder,
             )
             .await
             .expect("insert events");
@@ -529,7 +691,7 @@ mod tests {
                     CatalogueEvent::decode(row.payload.as_slice()).expect("decode stored event"),
                     CatalogueEvent {
                         event_id: row.id.to_string(),
-                        saved_at: Some(to_proto_timestamp(saved_at)),
+                        saved_at: Some(build_proto_timestamp(saved_at)),
                         entity_id: row.entity_id.to_string(),
                         version: row.version,
                         anime_id: anime_id.map(|id| id.to_string()),
@@ -541,8 +703,104 @@ mod tests {
         }
     }
 
+    /// Stores its arguments as the message, under subjects no other code knows.
+    struct ArgumentEncoder;
+
+    impl ArgumentEncoder {
+        fn format_arguments(
+            event_id: Uuid,
+            saved_at: DateTime<Utc>,
+            event: &OutboxEvent<'_>,
+        ) -> String {
+            format!("{event_id} {saved_at:?} {event:?}")
+        }
+    }
+
+    impl EventEncoder for ArgumentEncoder {
+        fn encode_event(
+            &self,
+            event_id: Uuid,
+            saved_at: DateTime<Utc>,
+            event: &OutboxEvent<'_>,
+        ) -> EncodedEvent {
+            EncodedEvent {
+                subject: match event {
+                    OutboxEvent::EntityChanged { .. } => "test.changed",
+                    OutboxEvent::AnimeStatusChanged { .. } => "test.status",
+                    OutboxEvent::EpisodeAired { .. } => "test.aired",
+                },
+                payload: Self::format_arguments(event_id, saved_at, event).into_bytes(),
+            }
+        }
+    }
+
     #[sqlx::test(migrations = "./migrations")]
-    async fn insert_catalogue_outbox_events_no_entities_runs_no_statement(pool: PgPool) {
+    async fn insert_outbox_events_mixed_events_stores_what_encoder_returns_in_one_statement(
+        pool: PgPool,
+    ) {
+        let saved_at = DateTime::from_timestamp(1_700_000_000, 123_456_000).expect("valid time");
+        let anime_id = Uuid::now_v7();
+        let episode_id = Uuid::now_v7();
+        let events = [
+            OutboxEvent::EntityChanged {
+                entity_type: EntityType::Anime,
+                catalogue_change: CatalogueChange::Updated,
+                entity_id: anime_id,
+                version: 4,
+                anime_id: None,
+            },
+            OutboxEvent::AnimeStatusChanged {
+                anime_id,
+                version: 4,
+                anime_title: "Monster",
+                previous_status: AnimeStatus::Ongoing,
+                current_status: AnimeStatus::Finished,
+            },
+            OutboxEvent::EpisodeAired {
+                episode_id,
+                version: 7,
+                anime_id,
+                anime_title: "Monster",
+                episode_number: 74,
+                aired_at: DateTime::UNIX_EPOCH,
+            },
+        ];
+        let mut transaction = pool.begin().await.expect("begin transaction");
+        insert_outbox_events(&mut transaction, &events, saved_at, None, &ArgumentEncoder)
+            .await
+            .expect("insert events");
+        transaction.commit().await.expect("commit events");
+
+        let stored_rows: Vec<(Uuid, String, Uuid, i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT id, subject, entity_id, version, payload FROM outbox ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("read stored rows");
+        assert_eq!(stored_rows.len(), events.len());
+        for ((event_id, subject, entity_id, version, payload), (event, expected_columns)) in
+            stored_rows.into_iter().zip(events.iter().zip([
+                ("test.changed", anime_id, 4),
+                ("test.status", anime_id, 4),
+                ("test.aired", episode_id, 7),
+            ]))
+        {
+            assert_eq!((subject.as_str(), entity_id, version), expected_columns);
+            assert_eq!(
+                String::from_utf8(payload).expect("the message is text"),
+                ArgumentEncoder::format_arguments(event_id, saved_at, event)
+            );
+        }
+        let statement_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(DISTINCT cmin::text) FROM outbox")
+                .fetch_one(&pool)
+                .await
+                .expect("count insert statements");
+        assert_eq!(statement_count, 1);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn insert_outbox_events_no_events_runs_no_statement(pool: PgPool) {
         let mut transaction = pool.begin().await.expect("begin transaction");
         // PostgreSQL refuses every statement after a failed one, so only a call that runs
         // none succeeds here.
@@ -551,24 +809,29 @@ mod tests {
             .await
             .expect_err("the division fails");
 
-        insert_catalogue_outbox_events(
+        insert_outbox_events(
             &mut transaction,
-            "anime.updated",
             &[],
-            None,
             DateTime::UNIX_EPOCH,
             None,
+            &TestEventEncoder,
         )
         .await
         .expect("no events need no statement");
 
-        insert_catalogue_outbox_events(
+        let event = OutboxEvent::EntityChanged {
+            entity_type: EntityType::Anime,
+            catalogue_change: CatalogueChange::Updated,
+            entity_id: Uuid::now_v7(),
+            version: 1,
+            anime_id: None,
+        };
+        insert_outbox_events(
             &mut transaction,
-            "anime.updated",
-            &[(Uuid::now_v7(), 1)],
-            None,
+            &[event],
             DateTime::UNIX_EPOCH,
             None,
+            &TestEventEncoder,
         )
         .await
         .expect_err("an event needs a statement");

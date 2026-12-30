@@ -4,7 +4,7 @@ NATS JetStream access shared by the Echora services. The PostgreSQL Service's ou
 
 ## Subjects
 
-Every catalogue subject names the entity and the change. `catalogue_subject(EntityType, CatalogueChange)` builds it, so no caller writes the text by hand.
+Every catalogue subject names the entity and the change. `catalogue_subject` builds it from the `EntityType` and `CatalogueChange` of [`echora_domain`](../echora_domain/README.md), so no caller writes the text by hand.
 
 | Subject | Message | Stream |
 | --- | --- | --- |

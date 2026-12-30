@@ -1236,9 +1236,10 @@ async fn start_budgeted_fetchers_starts_one_per_provider_and_requests_reach_runn
 #[tokio::test]
 async fn grpc_catalogue_adapter_refused_connection_is_internal_service_unreachable()
 -> anyhow::Result<()> {
-    let closed_port = std::net::TcpListener::bind("127.0.0.1:0")?
-        .local_addr()?
-        .port();
+    // A bound socket that never listens keeps the port closed for the whole test.
+    let closed_socket = tokio::net::TcpSocket::new_v4()?;
+    closed_socket.bind((std::net::Ipv4Addr::LOCALHOST, 0).into())?;
+    let closed_port = closed_socket.local_addr()?.port();
     let channel = Channel::from_shared(format!("http://127.0.0.1:{closed_port}"))?.connect_lazy();
     let adapter = GrpcCatalogueAdapter::new(
         build_postgres_client(channel.clone()),

@@ -14,8 +14,8 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::support::{
-    build_anime_save, build_defined_term, build_full_schedule_and_stats, insert_unmerged_anime,
-    read_row_versions,
+    TestEventEncoder, build_anime_save, build_defined_term, build_full_schedule_and_stats,
+    insert_unmerged_anime, read_row_versions,
 };
 
 async fn count_rows(pool: &PgPool, table: &str) -> i64 {
@@ -57,7 +57,7 @@ async fn save_anime_entries_without_child_lists_store_no_child_rows(pool: PgPool
         ..AnimeScheduleAndStatsInput::default()
     };
 
-    save_anime(&pool, &anime_save)
+    save_anime(&pool, &anime_save, &TestEventEncoder)
         .await
         .expect("the work saves");
 
@@ -135,12 +135,14 @@ async fn save_anime_details_shared_by_two_anime_stored_once_with_labels_per_anim
     save_anime(
         &pool,
         &build_shared_details_save(first_anime_id, 1, "first-v1", "Official"),
+        &TestEventEncoder,
     )
     .await
     .expect("the first work saves");
     save_anime(
         &pool,
         &build_shared_details_save(second_anime_id, 1, "second-v1", "Site"),
+        &TestEventEncoder,
     )
     .await
     .expect("the second work saves");
@@ -204,6 +206,7 @@ async fn save_anime_later_save_without_shared_detail_keeps_stored_value(pool: Pg
     save_anime(
         &pool,
         &build_shared_details_save(first_anime_id, 1, "first-v1", "Official"),
+        &TestEventEncoder,
     )
     .await
     .expect("the first work saves");
@@ -214,7 +217,7 @@ async fn save_anime_later_save_without_shared_detail_keeps_stored_value(pool: Pg
     sparse_save.schedule_and_stats.trailers[0].thumbnail_source = None;
     sparse_save.schedule_and_stats.external_sources[0].language = None;
     sparse_save.schedule_and_stats.external_sources[0].platform = "Official".to_owned();
-    save_anime(&pool, &sparse_save)
+    save_anime(&pool, &sparse_save, &TestEventEncoder)
         .await
         .expect("the second work saves without the shared details");
 
@@ -248,6 +251,7 @@ async fn save_anime_later_save_with_new_shared_detail_replaces_stored_value(pool
     save_anime(
         &pool,
         &build_shared_details_save(first_anime_id, 1, "first-v1", "Official"),
+        &TestEventEncoder,
     )
     .await
     .expect("the first work saves");
@@ -257,7 +261,7 @@ async fn save_anime_later_save_with_new_shared_detail_replaces_stored_value(pool
     corrected_save.schedule_and_stats.trailers[0].title = Some("Franchise PV 2".to_owned());
     corrected_save.schedule_and_stats.external_sources[0].language = Some("en".to_owned());
     corrected_save.schedule_and_stats.external_sources[0].platform = "Official".to_owned();
-    save_anime(&pool, &corrected_save)
+    save_anime(&pool, &corrected_save, &TestEventEncoder)
         .await
         .expect("the second work saves with new shared details");
 
@@ -287,7 +291,7 @@ async fn save_anime_one_url_given_two_platforms_returns_invalid_argument(pool: P
     let mut conflicting_save = build_shared_details_save(anime_id, 1, "conflict-v1", "Official");
     conflicting_save.schedule_and_stats.streaming_sources[0].source = SHARED_LINK.to_owned();
 
-    let save_error = save_anime(&pool, &conflicting_save)
+    let save_error = save_anime(&pool, &conflicting_save, &TestEventEncoder)
         .await
         .expect_err("one URL with two platforms must be refused");
 
@@ -322,7 +326,7 @@ async fn save_anime_songs_stored_as_one_row_per_song_with_their_ranges(pool: PgP
         ..AnimeScheduleAndStatsInput::default()
     };
 
-    save_anime(&pool, &anime_save)
+    save_anime(&pool, &anime_save, &TestEventEncoder)
         .await
         .expect("the work saves");
 
@@ -392,8 +396,8 @@ async fn save_anime_two_anime_sharing_rows_saved_at_once_both_succeed(pool: PgPo
         let second_save = build_many_shared_links_save(second_anime_id, true);
 
         let (first_outcome, second_outcome) = tokio::join!(
-            save_anime(&pool, &first_save),
-            save_anime(&pool, &second_save)
+            save_anime(&pool, &first_save, &TestEventEncoder),
+            save_anime(&pool, &second_save, &TestEventEncoder)
         );
 
         first_outcome.unwrap_or_else(|error| panic!("attempt {attempt}: first save: {error}"));
@@ -437,8 +441,8 @@ async fn save_anime_new_languages_in_crossed_order_saved_at_once_both_succeed(po
             build_crossed_languages_save(second_anime_id, &second_language, &first_language);
 
         let (first_outcome, second_outcome) = tokio::join!(
-            save_anime(&pool, &first_save),
-            save_anime(&pool, &second_save)
+            save_anime(&pool, &first_save, &TestEventEncoder),
+            save_anime(&pool, &second_save, &TestEventEncoder)
         );
 
         first_outcome.unwrap_or_else(|error| panic!("attempt {attempt}: first save: {error}"));
@@ -451,7 +455,7 @@ async fn save_anime_changed_added_and_removed_songs_write_only_their_rows(pool: 
     let anime_id = insert_unmerged_anime(&pool).await;
     let mut anime_save = build_anime_save(anime_id, 1, "songs-v1", Vec::new());
     anime_save.schedule_and_stats = build_full_schedule_and_stats();
-    save_anime(&pool, &anime_save)
+    save_anime(&pool, &anime_save, &TestEventEncoder)
         .await
         .expect("the work saves");
     let before = read_row_versions(&pool, &["anime_theme_song"]).await["anime_theme_song"].clone();
@@ -475,7 +479,7 @@ async fn save_anime_changed_added_and_removed_songs_write_only_their_rows(pool: 
                 range_end: Some(26),
             }],
         });
-    save_anime(&pool, &anime_save)
+    save_anime(&pool, &anime_save, &TestEventEncoder)
         .await
         .expect("the changed work saves");
 
@@ -518,7 +522,7 @@ async fn save_anime_language_code_not_in_canonical_form_is_refused_and_writes_no
         ("external_source.language", bad_link),
         ("subtitle language", bad_subtitle),
     ] {
-        let save_error = save_anime(&pool, &anime_save)
+        let save_error = save_anime(&pool, &anime_save, &TestEventEncoder)
             .await
             .expect_err(&format!("a non-canonical {column} must be refused"));
 
@@ -541,7 +545,7 @@ async fn save_anime_language_code_not_in_canonical_form_is_refused_and_writes_no
         }
     }
 
-    save_anime(&pool, &valid_save)
+    save_anime(&pool, &valid_save, &TestEventEncoder)
         .await
         .expect("the same save with canonical codes is stored");
     assert_eq!(count_rows(&pool, "anime_title").await, 1);
@@ -577,7 +581,7 @@ async fn read_visible_anime_text_lists_sort_by_code_point(pool: PgPool) {
         description: None,
     })
     .into();
-    save_anime(&pool, &anime_save)
+    save_anime(&pool, &anime_save, &TestEventEncoder)
         .await
         .expect("the work saves");
 
@@ -679,7 +683,7 @@ async fn save_anime_images_read_back_in_listed_order_after_every_save(pool: PgPo
             Vec::new(),
         );
         anime_save.details.images = listed_images;
-        save_anime(&pool, &anime_save)
+        save_anime(&pool, &anime_save, &TestEventEncoder)
             .await
             .expect("the work saves");
 
@@ -721,7 +725,7 @@ async fn save_anime_unmoved_images_are_not_rewritten(pool: PgPool) {
         (AnimeImageType::Cover, "b.jpg"),
         (AnimeImageType::Cover, "c.jpg"),
     ]);
-    save_anime(&pool, &anime_save)
+    save_anime(&pool, &anime_save, &TestEventEncoder)
         .await
         .expect("the work saves");
     let read_row_ids = || async {
@@ -737,7 +741,7 @@ async fn save_anime_unmoved_images_are_not_rewritten(pool: PgPool) {
     anime_save.expected_version = 2;
     "images-v2".clone_into(&mut anime_save.merged_record_hash);
     anime_save.details.images.swap(1, 2);
-    save_anime(&pool, &anime_save)
+    save_anime(&pool, &anime_save, &TestEventEncoder)
         .await
         .expect("the reordered work saves");
     let second_rows = read_row_ids().await;
@@ -767,7 +771,7 @@ async fn save_anime_theme_shared_by_works_keeps_best_name_and_known_description(
             defined_term: build_defined_term("viru", name, provider_rank),
             description: description.map(str::to_owned),
         }];
-        save_anime(&pool, &anime_save)
+        save_anime(&pool, &anime_save, &TestEventEncoder)
             .await
             .expect("the work saves");
 
@@ -808,7 +812,7 @@ async fn save_anime_two_works_improving_stored_themes_at_once_keep_both_improvem
         let seeding_anime_id = insert_unmerged_anime(&pool).await;
         let mut seeding_save = build_anime_save(seeding_anime_id, 1, "seed-v1", Vec::new());
         seeding_save.details.themes = build_themes(50, None);
-        save_anime(&pool, &seeding_save)
+        save_anime(&pool, &seeding_save, &TestEventEncoder)
             .await
             .expect("the seeding work saves");
 
@@ -824,8 +828,8 @@ async fn save_anime_two_works_improving_stored_themes_at_once_keep_both_improvem
             .collect();
 
         let (naming_outcome, describing_outcome) = tokio::join!(
-            save_anime(&pool, &naming_save),
-            save_anime(&pool, &describing_save),
+            save_anime(&pool, &naming_save, &TestEventEncoder),
+            save_anime(&pool, &describing_save, &TestEventEncoder),
         );
         naming_outcome.expect("the save with the better name succeeds");
         describing_outcome.expect("the save with the description succeeds");
@@ -859,7 +863,7 @@ async fn save_anime_theme_listed_twice_keeps_best_name_and_first_description(poo
         description: description.map(str::to_owned),
     })
     .into();
-    save_anime(&pool, &anime_save)
+    save_anime(&pool, &anime_save, &TestEventEncoder)
         .await
         .expect("the work saves");
 
@@ -884,7 +888,7 @@ async fn save_anime_term_shared_by_two_works_reads_one_label_from_lowest_rank(po
         build_defined_term("alien", "alien", 103),
         build_defined_term("superpower", "Superpower", 6),
     ];
-    save_anime(&pool, &first_save)
+    save_anime(&pool, &first_save, &TestEventEncoder)
         .await
         .expect("the first work saves");
     let mut second_save = build_anime_save(second_anime_id, 1, "second-v1", Vec::new());
@@ -892,7 +896,7 @@ async fn save_anime_term_shared_by_two_works_reads_one_label_from_lowest_rank(po
         build_defined_term("alien", "Aliens", 2),
         build_defined_term("superpower", "Superpowers", 2),
     ];
-    save_anime(&pool, &second_save)
+    save_anime(&pool, &second_save, &TestEventEncoder)
         .await
         .expect("the second work saves");
 
@@ -917,7 +921,7 @@ async fn save_anime_term_shared_by_two_works_reads_one_label_from_lowest_rank(po
     first_save.expected_version = 2;
     "first-v2".clone_into(&mut first_save.merged_record_hash);
     first_save.details.tags[1] = build_defined_term("superpower", "Super Power", 1);
-    save_anime(&pool, &first_save)
+    save_anime(&pool, &first_save, &TestEventEncoder)
         .await
         .expect("the first work saves a better-ranked spelling");
 
@@ -961,7 +965,7 @@ async fn save_anime_two_works_relabeling_crossed_terms_at_once_both_succeed(pool
         let seeding_anime_id = insert_unmerged_anime(&pool).await;
         let mut seeding_save = build_anime_save(seeding_anime_id, 1, "seed-v1", Vec::new());
         seeding_save.details.tags = build_tags(50);
-        save_anime(&pool, &seeding_save)
+        save_anime(&pool, &seeding_save, &TestEventEncoder)
             .await
             .expect("the seeding work saves");
 
@@ -973,8 +977,8 @@ async fn save_anime_two_works_relabeling_crossed_terms_at_once_both_succeed(pool
         second_save.details.tags = build_tags(2).into_iter().rev().collect();
 
         let (first_outcome, second_outcome) = tokio::join!(
-            save_anime(&pool, &first_save),
-            save_anime(&pool, &second_save),
+            save_anime(&pool, &first_save, &TestEventEncoder),
+            save_anime(&pool, &second_save, &TestEventEncoder),
         );
         first_outcome.expect("the first relabeling save succeeds");
         second_outcome.expect("the second relabeling save succeeds");
@@ -1015,7 +1019,9 @@ async fn save_hiatus(
 ) -> Result<(Option<AnimeHiatusInput>, Vec<AnimeHiatusInput>), postgres_db::Error> {
     anime_save.merged_record_hash = format!("work-v{}", anime_save.expected_version);
     anime_save.schedule_and_stats.hiatus = hiatus.cloned();
-    anime_save.expected_version = save_anime(pool, anime_save).await?.version;
+    anime_save.expected_version = save_anime(pool, anime_save, &TestEventEncoder)
+        .await?
+        .version;
     let visible_anime = read_visible_anime(pool, anime_save.anime_id).await?;
     Ok((visible_anime.hiatus, visible_anime.past_hiatuses))
 }
@@ -1094,9 +1100,13 @@ async fn save_anime_unchanged_hiatuses_are_not_rewritten(pool: PgPool) {
 #[sqlx::test(migrations = "./migrations")]
 async fn read_visible_anime_hiatus_removed_before_start_is_not_past(pool: PgPool) {
     let anime_id = insert_unmerged_anime(&pool).await;
-    save_anime(&pool, &build_anime_save(anime_id, 1, "work-v1", Vec::new()))
-        .await
-        .expect("save anime");
+    save_anime(
+        &pool,
+        &build_anime_save(anime_id, 1, "work-v1", Vec::new()),
+        &TestEventEncoder,
+    )
+    .await
+    .expect("save anime");
     sqlx::query(
         "INSERT INTO anime_hiatus (anime_id, reason, hiatus_from, ended_at)
          SELECT $1, reason, hiatus_from, '2025-03-10 23:30:00+00'

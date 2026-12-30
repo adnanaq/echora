@@ -8,7 +8,7 @@
     reason = "a failed setup step stops the test, as a test's own expect does"
 )]
 
-use std::net::{TcpListener, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -19,6 +19,7 @@ use event_bus::{EventBus, EventStream, delete_streams, read_nats_test_url};
 use postgres_db::{LOCK_TIMEOUT, insert_test_outbox_row, read_outbox_row_state};
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{ConnectOptions as _, PgPool};
+use tokio::net::TcpSocket;
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 use tonic::codegen::http::uri::PathAndQuery;
@@ -67,11 +68,24 @@ impl Drop for ServerProcess {
     }
 }
 
-fn find_free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .expect("reserve a local port")
-        .port()
+/// Reserves a local port for a server until the returned socket is dropped.
+///
+/// The socket shares its address and never listens, so the server can still take the port, and
+/// connecting fails until it does. A listener would not do. A process that another test starts
+/// inherits it for a moment, and it would answer in place of the server.
+fn reserve_port() -> (TcpSocket, u16) {
+    let port_socket = TcpSocket::new_v4().expect("create a socket");
+    port_socket
+        .set_reuseaddr(true)
+        .expect("share the socket's address");
+    port_socket
+        .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .expect("reserve a local port");
+    let port = port_socket
+        .local_addr()
+        .expect("read the reserved port")
+        .port();
+    (port_socket, port)
 }
 
 /// Builds the URL of the test's own throwaway database, credentials included.
@@ -258,7 +272,7 @@ async fn postgres_service_health_check_reports_serving_for_known_names(
     _pool_options: PgPoolOptions,
     connect_options: PgConnectOptions,
 ) {
-    let port = find_free_port();
+    let (_port_socket, port) = reserve_port();
     let mut server = start_server(
         port,
         Some(&build_database_url(&connect_options)),
@@ -297,7 +311,7 @@ async fn postgres_service_shutdown_signal_ends_health_watches_and_finishes_reque
         .await
         .expect("connect to the test database");
     for signal_name in ["TERM", "INT"] {
-        let port = find_free_port();
+        let (_port_socket, port) = reserve_port();
         let mut server = start_server(port, Some(&database_url), "127.0.0.1");
         wait_until_listening(&mut server, port);
         let mut health_client = HealthClient::new(connect_channel(port).await);
@@ -372,8 +386,9 @@ async fn postgres_service_invalid_startup_settings_exit_with_error(
     connect_options: PgConnectOptions,
 ) {
     let database_url = build_database_url(&connect_options);
-    let mut missing_database = start_server(find_free_port(), None, "127.0.0.1");
-    let mut invalid_host = start_server(find_free_port(), Some(&database_url), "not-an-ip");
+    let (_port_socket, port) = reserve_port();
+    let mut missing_database = start_server(port, None, "127.0.0.1");
+    let mut invalid_host = start_server(port, Some(&database_url), "not-an-ip");
 
     let missing_database_status = wait_for_exit(&mut missing_database);
     let invalid_host_status = wait_for_exit(&mut invalid_host);
@@ -391,7 +406,7 @@ async fn postgres_service_startup_creates_streams_on_nats(
     let nats_url = read_nats_test_url();
     let _streams_guard = NATS_STREAMS.lock().await;
     delete_event_streams(&nats_url).await;
-    let port = find_free_port();
+    let (_port_socket, port) = reserve_port();
     let mut server = start_server(port, Some(&database_url), "127.0.0.1");
     wait_until_listening(&mut server, port);
 
@@ -407,7 +422,7 @@ async fn postgres_service_unreachable_nats_still_serves(
     connect_options: PgConnectOptions,
 ) {
     let database_url = build_database_url(&connect_options);
-    let port = find_free_port();
+    let (_port_socket, port) = reserve_port();
     let mut server = start_server_with_settings(
         port,
         Some(&database_url),
@@ -439,12 +454,9 @@ async fn postgres_service_invalid_nats_settings_exit_with_error(
             ("NATS_STREAM_REPLICAS", "6"),
         ],
     ] {
-        let mut server = start_server_with_settings(
-            find_free_port(),
-            Some(&database_url),
-            "127.0.0.1",
-            &invalid_settings,
-        );
+        let (_port_socket, port) = reserve_port();
+        let mut server =
+            start_server_with_settings(port, Some(&database_url), "127.0.0.1", &invalid_settings);
 
         assert!(
             !wait_for_exit(&mut server).success(),
@@ -458,7 +470,7 @@ async fn postgres_service_database_failure_logs_real_error_and_returns_fixed_mes
     pool_options: PgPoolOptions,
     connect_options: PgConnectOptions,
 ) {
-    let port = find_free_port();
+    let (_port_socket, port) = reserve_port();
     let child = build_server_command(
         port,
         Some(&build_database_url(&connect_options)),
@@ -538,7 +550,7 @@ async fn postgres_service_unfinished_request_ends_at_request_timeout(
     connect_options: PgConnectOptions,
 ) {
     let database_url = build_database_url(&connect_options);
-    let port = find_free_port();
+    let (_port_socket, port) = reserve_port();
     let mut server = start_server(port, Some(&database_url), "127.0.0.1");
     wait_until_listening(&mut server, port);
     let server_channel = connect_channel(port).await;
@@ -584,7 +596,7 @@ async fn postgres_service_shorter_caller_limit_ends_call_and_statement_at_lock_t
 ) {
     let caller_limit = Duration::from_secs(1);
     let database_url = build_database_url(&connect_options);
-    let port = find_free_port();
+    let (_port_socket, port) = reserve_port();
     let mut server = start_server(port, Some(&database_url), "127.0.0.1");
     wait_until_listening(&mut server, port);
     let mut client = PostgresServiceClient::new(connect_channel(port).await);
@@ -638,7 +650,7 @@ async fn postgres_service_blocked_requests_keep_relay_publishing_then_recover(
     const REQUEST_CONNECTIONS: usize = 10;
     let _streams_guard = NATS_STREAMS.lock().await;
     let database_url = build_database_url(&connect_options);
-    let port = find_free_port();
+    let (_port_socket, port) = reserve_port();
     let mut server = start_server(port, Some(&database_url), "127.0.0.1");
     wait_until_listening(&mut server, port);
     wait_for_event_streams(&read_nats_test_url()).await;
