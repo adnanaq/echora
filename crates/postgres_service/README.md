@@ -79,7 +79,7 @@ Migrations run on a connection that turns both PostgreSQL limits off, whatever t
 
 ## Traces
 
-Every call of the PostgreSQL Service gets a span named after its method, such as `postgres_service.v1.PostgresService/LoadAnime`, built by `build_request_span` in `src/main.rs`. A request with a `traceparent` header joins the caller's trace, and any other request starts its own. Everything logged during the call is attached to its span, so a failed call shows the real database error in Grafana. Health checks get no span.
+Every call of the PostgreSQL Service gets a span named after its method, such as `postgres_service.v1.PostgresService/LoadAnime`, built by `build_request_span` in `src/request_span.rs`. A request with a `traceparent` header joins the caller's trace, and any other request starts its own. Everything logged during the call is attached to its span, so a failed call shows the real database error in Grafana. Health checks get no span.
 
 The span is kept at every `LOG_LEVEL`. A quieter level only leaves out the quieter events logged inside it.
 
@@ -150,17 +150,23 @@ Pants builds the production image:
 ## Layout
 
 - `src/main.rs` starts the server and waits for a stop signal.
+- `src/lib.rs` exports what `src/main.rs` and the tests in `tests/` use.
+- `src/request_span.rs` builds the span that covers one call.
 - `src/service.rs` holds the gRPC handlers, the status mapping and the dead-page review setting.
 - `src/anime_links_mapping.rs`, `src/anime_mapping.rs`, `src/anime_relations_mapping.rs`, `src/anime_schedule_and_stats_mapping.rs`, `src/episode_mapping.rs` and `src/character_mapping.rs` turn proto messages into `postgres_db` inputs.
 - `src/read_mapping.rs` turns stored entities back into proto messages for the reads.
 - `src/record_hash.rs` hashes the named fields of a merged record, which shows whether a save changes anything.
 - `src/event_encoder.rs` gives each event a save reports its protobuf message and its NATS subject.
 - `src/outbox_relay.rs` publishes the outbox rows to NATS and restarts itself if it exits.
+- `tests/anime.rs`, `tests/episode.rs`, `tests/character.rs`, `tests/provider_page.rs`, `tests/anime_links.rs` and `tests/scheduling.rs` call the methods of each area.
+- `tests/stored_events.rs` checks the outbox events the methods store.
+- `tests/database_failures.rs` checks the answers for unreadable stored data and an unreachable database.
+- `tests/support/mod.rs` holds the builders those tests share.
 - `tests/server.rs` starts the built binary and checks how it starts, stops, and ends blocked and unfinished requests.
 
 ## Tests
 
-The handler tests call each method against a fresh database. The server tests need `DATABASE_URL` too. The relay tests and the server tests also need a NATS server with JetStream in `NATS_TEST_URL`, apart from the dev NATS, since the server tests delete the streams (see [`event_bus`](../event_bus/README.md#tests)).
+The handler tests call each method against a fresh database. A test belongs in `tests/` unless it needs a private item, and then it stays beside the code it checks. The server tests need `DATABASE_URL` too. The relay tests and the server tests also need a NATS server with JetStream in `NATS_TEST_URL`, apart from the dev NATS, since the server tests delete the streams (see [`event_bus`](../event_bus/README.md#tests)).
 
 ```bash
 NATS_TEST_URL=nats://127.0.0.1:4223 cargo test -p postgres_service

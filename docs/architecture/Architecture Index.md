@@ -250,7 +250,7 @@ The order of the refactor of `postgres_db` and `postgres_service`, and of the ta
 | ~~19~~ | ~~ECHO-202~~ | ~~Take Protobuf and event routing out of `postgres_db`~~ | ~~High~~ | ~~ECHO-205~~, ~~ECHO-207~~ | H1 |
 | 20 | ECHO-217 | Character fields and sections as rows. **Before characters are loaded (ECHO-135).** Editing them comes with the rest of ECHO-132. No character type or trait groups | Medium |  | Character fields |
 | 21 | ECHO-218 | Collect the character data we drop today, and clean up field names | Medium | ECHO-217 | Character fields |
-| 22 | ECHO-214 | Clearer tests that depend less on timing | Low |  | Problems in the tests |
+| ~~22~~ | ~~ECHO-214~~ | ~~Clearer tests that depend less on timing~~ | ~~Low~~ |  | Problems in the tests |
 | 23 | ECHO-208 | Separate business rules from SQL and transport code, one rule per pull request. ~~The list of correctable fields~~ | Medium |  | M7, C1, ~~C2~~ |
 | ~~24~~ | ~~ECHO-209~~ | ~~Reads get their own types~~ | ~~Low~~ | ~~ECHO-207~~ | M13 |
 | 25 | ECHO-210 | Research: contract checks and request limits | Low |  | M1, L11, L12, L13 |
