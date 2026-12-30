@@ -628,7 +628,7 @@ These pin behaviour that a planned fix changes. A failure here is expected; a fa
 | ~~Record hash changes (M8)~~ | ~~High~~ | ~~Hashes are compared only with each other, apart from the empty character. A format change that rewrites every record could pass~~ |
 | ~~Outbox batching (L8)~~ | ~~Medium~~ | ~~Event order is covered for a single entity, but not across several dependents. `tests/outbox.rs` covers the relay, not saving~~ |
 | Error mapping (M3, M4) | Medium | Well covered here; the effect on Temporal retries is in another crate. The deadlock tests accept only success or a version conflict, so do not hide `40P01` behind a retry |
-| Character fields as rows (ECHO-217) | Medium | Corrections to `attributes.<name>` work today because each name has one value. As a list they would be ignored (C1), so corrections must change in the same issue |
+| Character fields as rows (ECHO-217) | Medium | The merge refuses corrections to `attributes.<name>`, since the list of correctable fields leaves out maps. Correcting a character's field needs its own table of values, which comes with the edit features |
 | Moving rules to `echora_domain` (M7) | Medium | Broad coverage, but the scheduling rules live in SQL and are tested only through the database |
 | Server settings (L17) | Medium | No test covers compression or message limits in `main.rs` |
 | Hiding test helpers (M10) | Low | `create_anime`, `relink_pages` and `delete_anime` have their own link and deadlock tests |
