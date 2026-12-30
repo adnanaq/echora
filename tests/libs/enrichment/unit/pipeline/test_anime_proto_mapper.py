@@ -3,7 +3,10 @@ from __future__ import annotations
 from datetime import UTC, date, datetime, time
 
 import pytest
-from enrichment.pipeline.anime_field_corrections import apply_field_corrections
+from enrichment.pipeline.anime_field_corrections import (
+    CORRECTABLE_FIELD_NAMES,
+    apply_field_corrections,
+)
 from enrichment.pipeline.anime_proto_mapper import (
     _build_aired_dates,
     _build_broadcast,
@@ -18,6 +21,9 @@ from enrichment.pipeline.anime_proto_mapper import (
 from enrichment.pipeline.proto_enum_maps import build_enum_proto_map
 from google.protobuf import duration_pb2, wrappers_pb2
 from google.protobuf.any_pb2 import Any as AnyProto
+from google.protobuf.descriptor import FieldDescriptor
+from google.protobuf.message import Message
+from google.protobuf.timestamp_pb2 import Timestamp
 from shared_proto.v1 import anime_pb2
 from shared_proto.v1.merge_pb2 import FieldCorrection
 
@@ -381,8 +387,8 @@ def test_apply_field_corrections_handles_nested_enum_message_and_invalid_paths()
                 value=_pack(wrappers_pb2.StringValue(value="22:30:00")),
             ),
             FieldCorrection(
-                field_name="hiatus",
-                value=_pack(anime_pb2.AnimeHiatus(reason="Special broadcast")),
+                field_name="hiatus.reason",
+                value=_pack(wrappers_pb2.StringValue(value="Special broadcast")),
             ),
         ],
     )
@@ -398,21 +404,23 @@ def test_apply_field_corrections_accepts_bare_type_url_without_prefix() -> None:
         type_url="google.protobuf.StringValue",
         value=wrappers_pb2.StringValue(value="Overridden Title").SerializeToString(),
     )
-    raw_hiatus_any = AnyProto(
-        type_url=anime_pb2.AnimeHiatus.DESCRIPTOR.full_name,
-        value=anime_pb2.AnimeHiatus(reason="Bare message type").SerializeToString(),
+    raw_timestamp_any = AnyProto(
+        type_url="google.protobuf.Timestamp",
+        value=Timestamp(seconds=940_000_000).SerializeToString(),
     )
 
     apply_field_corrections(
         anime,
         [
             FieldCorrection(field_name="title", value=raw_string_any),
-            FieldCorrection(field_name="hiatus", value=raw_hiatus_any),
+            FieldCorrection(
+                field_name="aired_dates.aired_from", value=raw_timestamp_any
+            ),
         ],
     )
 
     assert anime.title == "Overridden Title"
-    assert anime.hiatus.reason == "Bare message type"
+    assert anime.aired_dates.aired_from == Timestamp(seconds=940_000_000)
 
 
 def test_enum_proto_maps_cover_every_canonical_enum_member() -> None:
@@ -525,8 +533,20 @@ def test_apply_field_corrections_guards_invalid_paths_types_and_protected_fields
                 value=_pack(wrappers_pb2.StringValue(value="bad-msg")),
             ),
             FieldCorrection(
+                field_name="hiatus",
+                value=_pack(anime_pb2.AnimeHiatus(reason="whole message")),
+            ),
+            FieldCorrection(
+                field_name="aired_dates.aired_from",
+                value=_pack(wrappers_pb2.StringValue(value="1999-10-20")),
+            ),
+            FieldCorrection(
                 field_name="title",
                 value=_pack(anime_pb2.AnimeHiatus(reason="wrong-type")),
+            ),
+            FieldCorrection(
+                field_name="title",
+                value=_pack(Timestamp(seconds=1)),
             ),
             FieldCorrection(
                 field_name="status",
@@ -555,10 +575,14 @@ def test_apply_field_corrections_guards_invalid_paths_types_and_protected_fields
     assert anime.title == "Original"
     assert anime.episode_count == 12
     assert [genre.name for genre in anime.genres] == ["Action"]
-    assert "Ignoring correction for repeated or map field 'genres'" in caplog.messages
+    assert (
+        "Refusing correction of Anime field 'genres', which is not a correctable field"
+        in caplog.messages
+    )
     assert anime.status == anime_pb2.ANIME_STATUS_ONGOING
-    assert anime.titles["en"] == "English Title"
-    assert "ja" not in anime.titles
+    assert not anime.titles
+    assert not anime.HasField("hiatus")
+    assert not anime.HasField("aired_dates")
 
     apply_field_corrections(
         episode,
@@ -588,8 +612,8 @@ def test_apply_field_corrections_guards_invalid_paths_types_and_protected_fields
     assert episode.id == "ep-safe"
     assert episode.anime_id == "anime-safe"
     assert episode.entity_type == anime_pb2.ENTITY_TYPE_EPISODE
-    assert episode.streaming["crunchyroll"] == "https://cr.example/1"
-    assert episode.episode_number == 2
+    assert not episode.streaming
+    assert episode.episode_number == 1
 
     apply_field_corrections(
         character,
@@ -628,16 +652,125 @@ def test_apply_field_corrections_guards_invalid_paths_types_and_protected_fields
     assert character.entity_type == anime_pb2.ENTITY_TYPE_CHARACTER
     assert list(character.roles) == [anime_pb2.CHARACTER_ROLE_MAIN]
     assert list(character.anime_ids) == ["anime-safe"]
-    assert character.attributes["age"] == "19"
-    assert character.spoiler_attributes["bounty"] == "3,000,000,000"
-    assert character.spoilers == "Awakens Gear 5."
+    assert not character.attributes
+    assert not character.spoiler_attributes
+    assert not character.HasField("spoilers")
+
+
+@pytest.mark.parametrize(
+    "field_name",
+    [
+        "year.",
+        ".year",
+        "..year",
+        " year",
+        "Year",
+        "aired_dates..aired_to",
+        ".aired_dates.aired_to",
+        "aired_dates",
+        "broadcast",
+        "score.mean",
+        "broadcast.next_episode_at",
+        "broadcast.next_episode_number",
+        "synopsis",
+        "name",
+    ],
+)
+def test_apply_field_corrections_inexact_or_unlisted_name_leaves_work_unchanged(
+    field_name: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    anime = anime_pb2.Anime(id="work-exact", title="Initial", year=1999)
+    expected_anime = anime_pb2.Anime()
+    expected_anime.CopyFrom(anime)
+
+    apply_field_corrections(
+        anime,
+        [
+            FieldCorrection(field_name=field_name, value=_pack(correction_value))
+            for correction_value in (
+                wrappers_pb2.Int32Value(value=2001),
+                wrappers_pb2.StringValue(value="2001"),
+                wrappers_pb2.DoubleValue(value=2001.0),
+                Timestamp(seconds=1),
+                anime_pb2.AiredDates(aired_to=Timestamp(seconds=1)),
+            )
+        ],
+    )
+
+    assert anime == expected_anime
+    assert (
+        caplog.messages
+        == [
+            f"Refusing correction of Anime field {field_name!r}, "
+            "which is not a correctable field"
+        ]
+        * 5
+    )
+
+
+def _find_field_descriptor(entity: Message, field_name: str) -> FieldDescriptor:
+    message_descriptor = entity.DESCRIPTOR
+    *parent_names, leaf_name = field_name.split(".")
+    for parent_name in parent_names:
+        message_descriptor = message_descriptor.fields_by_name[parent_name].message_type
+    return message_descriptor.fields_by_name[leaf_name]
+
+
+def _build_correction_value(field_descriptor: FieldDescriptor) -> Message:
+    if field_descriptor.type == FieldDescriptor.TYPE_MESSAGE:
+        assert field_descriptor.message_type.full_name == "google.protobuf.Timestamp"
+        return Timestamp(seconds=1_000)
+    if field_descriptor.type == FieldDescriptor.TYPE_BOOL:
+        return wrappers_pb2.BoolValue(value=True)
+    if field_descriptor.type == FieldDescriptor.TYPE_INT32:
+        return wrappers_pb2.Int32Value(value=7)
+    if field_descriptor.type == FieldDescriptor.TYPE_ENUM:
+        return wrappers_pb2.StringValue(
+            value=field_descriptor.enum_type.values_by_number[1].name
+        )
+    assert field_descriptor.type == FieldDescriptor.TYPE_STRING
+    return wrappers_pb2.StringValue(value="corrected")
+
+
+@pytest.mark.parametrize(
+    ("message_name", "field_name"),
+    [
+        (message_name, field_name)
+        for message_name, field_names in CORRECTABLE_FIELD_NAMES.items()
+        for field_name in field_names
+    ],
+)
+def test_apply_field_corrections_every_listed_field_sets_only_named_value(
+    message_name: str, field_name: str
+) -> None:
+    corrected_entity = getattr(anime_pb2, message_name)()
+    field_descriptor = _find_field_descriptor(corrected_entity, field_name)
+    correction_value = _build_correction_value(field_descriptor)
+    assert not field_descriptor.is_repeated
+
+    apply_field_corrections(
+        corrected_entity,
+        [FieldCorrection(field_name=field_name, value=_pack(correction_value))],
+    )
+
+    owner_message = corrected_entity
+    *parent_names, leaf_name = field_name.split(".")
+    for parent_name in parent_names:
+        assert [field.name for field, _ in owner_message.ListFields()] == [parent_name]
+        owner_message = getattr(owner_message, parent_name)
+    ((set_field, stored_value),) = owner_message.ListFields()
+    assert set_field.name == leaf_name
+    if field_descriptor.type == FieldDescriptor.TYPE_ENUM:
+        assert stored_value == 1
+    elif field_descriptor.type == FieldDescriptor.TYPE_MESSAGE:
+        assert stored_value == correction_value
+    else:
+        assert stored_value == getattr(correction_value, "value")
 
 
 def test_apply_field_corrections_newest_approved_at_wins_regardless_of_input_order() -> (
     None
 ):
-    from google.protobuf.timestamp_pb2 import Timestamp
-
     anime = build_anime_proto({"id": "work-order", "title": "Initial"})
     newer = FieldCorrection(
         field_name="title",
@@ -682,6 +815,20 @@ def test_apply_field_corrections_enum_numeric_bool_and_float_values() -> None:
             FieldCorrection(
                 field_name="status",
                 value=_pack(wrappers_pb2.FloatValue(value=1.5)),
+            ),
+            FieldCorrection(
+                field_name="status",
+                value=_pack(
+                    wrappers_pb2.Int32Value(value=anime_pb2.ANIME_STATUS_UNSPECIFIED)
+                ),
+            ),
+            FieldCorrection(
+                field_name="status",
+                value=_pack(wrappers_pb2.StringValue(value="unspecified")),
+            ),
+            FieldCorrection(
+                field_name="status",
+                value=_pack(wrappers_pb2.StringValue(value="ANIME_STATUS_UNSPECIFIED")),
             ),
         ],
     )
