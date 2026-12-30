@@ -110,7 +110,7 @@ fn map_trailers(trailers: Vec<TrailerEntry>) -> Vec<AnimeTrailer> {
         .collect()
 }
 
-/// Converts external links into external source inputs.
+/// Converts external links into the external sources a save stores.
 fn map_external_sources(links: Vec<ExternalLink>) -> Vec<AnimeExternalSource> {
     links
         .into_iter()
@@ -130,7 +130,7 @@ fn map_external_sources(links: Vec<ExternalLink>) -> Vec<AnimeExternalSource> {
         .collect()
 }
 
-/// Converts streaming entries into streaming source inputs with their subtitle languages.
+/// Converts streaming entries into streaming sources with their subtitle languages.
 fn map_streaming_sources(entries: Vec<StreamingEntry>) -> Vec<AnimeStreamingSource> {
     entries
         .into_iter()
@@ -199,7 +199,7 @@ fn map_statistics(
         .collect()
 }
 
-/// Converts one contextual rank into its input.
+/// Converts one contextual rank into the rank a save stores.
 ///
 /// # Errors
 ///
@@ -246,7 +246,7 @@ fn parse_rank_season(season_text: &str) -> Result<AnimeSeason, Status> {
     }
 }
 
-/// Converts the broadcast slot into its input.
+/// Converts the broadcast slot into the one a save stores.
 ///
 /// # Errors
 ///
@@ -293,7 +293,7 @@ fn map_broadcast(broadcast: Broadcast) -> Result<AnimeBroadcast, Status> {
     })
 }
 
-/// Converts the hiatus into its input.
+/// Converts the hiatus into the one a save stores.
 ///
 /// # Errors
 ///
@@ -641,6 +641,67 @@ mod tests {
         let mapped_hiatus = mapped.hiatus.expect("hiatus maps");
         assert!(mapped_hiatus.hiatus_from.is_some());
         assert!(mapped_hiatus.hiatus_until.is_some());
+    }
+
+    #[test]
+    fn map_streaming_sources_same_typed_fields_keep_their_own_values() {
+        assert_eq!(
+            map_streaming_sources(vec![StreamingEntry {
+                platform: "Crunchyroll".to_owned(),
+                source: "https://crunchyroll.com/1".to_owned(),
+                region: Some("US".to_owned()),
+                is_free: Some(false),
+                is_premium_required: Some(true),
+                has_dub: None,
+                subtitle_languages: vec!["en".to_owned()],
+            }]),
+            vec![AnimeStreamingSource {
+                platform: "Crunchyroll".to_owned(),
+                source: "https://crunchyroll.com/1".to_owned(),
+                region: Some("US".to_owned()),
+                is_free: Some(false),
+                is_premium_required: Some(true),
+                has_dub: None,
+                subtitle_languages: vec!["en".to_owned()],
+            }]
+        );
+    }
+
+    #[test]
+    fn map_broadcast_same_typed_fields_keep_their_own_values() {
+        let mapped_broadcast = map_broadcast(Broadcast {
+            day: Some(3),
+            timezone: Some("Asia/Tokyo".to_owned()),
+            jp_time: Some("23:15".to_owned()),
+            sub_time: Some("01:30:00".to_owned()),
+            dub_time: Some("15:45:00".to_owned()),
+            sub_delay_days: Some(1),
+            dub_delay_days: Some(14),
+            premiere_jp: Some(build_timestamp(1_700_000_000)),
+            premiere_sub: Some(build_timestamp(1_700_003_600)),
+            premiere_dub: Some(build_timestamp(1_700_007_200)),
+            next_episode_at: Some(build_timestamp(1_700_604_800)),
+            next_episode_number: Some(5),
+        })
+        .expect("a valid broadcast maps");
+
+        assert_eq!(
+            mapped_broadcast,
+            AnimeBroadcast {
+                weekday: Some(3),
+                timezone: Some("Asia/Tokyo".to_owned()),
+                jp_time: NaiveTime::from_hms_opt(23, 15, 0),
+                sub_time: NaiveTime::from_hms_opt(1, 30, 0),
+                dub_time: NaiveTime::from_hms_opt(15, 45, 0),
+                sub_delay_days: Some(1),
+                dub_delay_days: Some(14),
+                premiere_jp: DateTime::from_timestamp(1_700_000_000, 0),
+                premiere_sub: DateTime::from_timestamp(1_700_003_600, 0),
+                premiere_dub: DateTime::from_timestamp(1_700_007_200, 0),
+                next_episode_at: DateTime::from_timestamp(1_700_604_800, 0),
+                next_episode_number: Some(5),
+            }
+        );
     }
 
     fn build_timestamp(seconds: i64) -> Timestamp {

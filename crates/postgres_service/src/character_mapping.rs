@@ -284,10 +284,8 @@ mod tests {
     use std::collections::BTreeMap;
 
     use echora_domain::{PageKey, Provider};
-    use postgres_db::PageSource;
+    use postgres_db::{PageSource, SourceMaterialXref};
     use url::Url;
-
-    use postgres_db::SourceMaterialXref;
 
     use super::*;
     use crate::record_hash::{assert_each_field_changes_hash, reset_field};

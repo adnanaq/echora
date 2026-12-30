@@ -60,6 +60,7 @@ pub struct CharacterMangaographyInput {
 /// A manga or novel page a character's mangaography names, with its title.
 ///
 /// A page a work relates has no title of its own, since its source material holds one.
+/// Only saves use this type, through [`CharacterMangaographyInput`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MangaographyPage {
     /// The page's identifier and URL.
@@ -610,7 +611,9 @@ fn validate_save_character_input(input: &SaveCharacterInput) -> Result<(), Error
             )));
         }
     }
-    for MangaographyPage { xref, .. } in input.mangaography.iter().flat_map(|entry| &entry.pages) {
+    for MangaographyPage { xref, title: _ } in
+        input.mangaography.iter().flat_map(|entry| &entry.pages)
+    {
         if xref.external_id.trim().is_empty() || xref.url.trim().is_empty() {
             return Err(Error::invalid_argument(format!(
                 "character_mangaography page of {} needs an external ID and a URL, \
@@ -987,7 +990,7 @@ async fn sync_character_mangaography(
     let mut external_ids: Vec<&str> = Vec::with_capacity(page_count);
     let mut roles: Vec<&str> = Vec::with_capacity(page_count);
     for entry in mangaography {
-        for MangaographyPage { xref, .. } in &entry.pages {
+        for MangaographyPage { xref, title: _ } in &entry.pages {
             providers.push(xref.provider.as_str());
             external_ids.push(&xref.external_id);
             roles.push(entry.role.as_str());

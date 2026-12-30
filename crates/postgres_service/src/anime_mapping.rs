@@ -244,7 +244,7 @@ pub fn build_save_anime_input(
     })
 }
 
-/// Converts one list field's defined terms to save inputs.
+/// Converts one list field's defined terms into the terms a save stores.
 ///
 /// # Errors
 ///
@@ -259,7 +259,7 @@ pub(crate) fn build_defined_terms(
         .collect()
 }
 
-/// Converts one defined term to its save input.
+/// Converts one defined term into the term a save stores.
 ///
 /// The merge gives every defined term a key and a rank, so one without them is refused rather
 /// than stored under a made-up key.
@@ -302,7 +302,7 @@ fn build_defined_term(
     })
 }
 
-/// Converts a work's themes to save inputs, each a defined term with its description.
+/// Converts a work's themes into the themes a save stores, each a defined term with its description.
 ///
 /// # Errors
 ///
@@ -703,7 +703,7 @@ mod tests {
     }
 
     #[test]
-    fn build_defined_terms_defined_term_with_key_and_rank_maps_to_save_input() {
+    fn build_defined_terms_defined_term_with_key_and_rank_keeps_every_field() {
         assert_eq!(
             build_defined_terms("genre", vec![build_test_defined_term("scifi", "Sci-Fi", 1)])
                 .expect("a term with a key and a rank maps"),

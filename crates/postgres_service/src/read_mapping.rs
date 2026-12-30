@@ -666,6 +666,7 @@ fn build_related_source_material(
         let related_entry = RelatedSourceMaterial {
             title,
             r#type: SourceMaterialType::from(source_material_type).into(),
+            // The proto message has no field for a page's provider and external ID.
             sources: sort_sources(xrefs.into_iter().map(
                 |SourceMaterialXref {
                      provider: _,
@@ -712,6 +713,7 @@ fn build_company_entries(companies: Vec<AnimeCompany>) -> Vec<CompanyEntry> {
              }| CompanyEntry {
                 name,
                 description,
+                // The proto message has no field for a page's provider.
                 sources: sort_sources(
                     xrefs
                         .into_iter()
@@ -1162,7 +1164,7 @@ mod tests {
             region: Some("US".to_owned()),
             is_free: Some(false),
             is_premium_required: Some(true),
-            has_dub: Some(true),
+            has_dub: None,
             subtitle_languages: vec!["en".to_owned()],
         }];
         record.statistics = vec![AnimeStatistics {
@@ -1285,7 +1287,7 @@ mod tests {
                 region: Some("US".to_owned()),
                 is_free: Some(false),
                 is_premium_required: Some(true),
-                has_dub: Some(true),
+                has_dub: None,
                 subtitle_languages: vec!["en".to_owned()],
             }]
         );
