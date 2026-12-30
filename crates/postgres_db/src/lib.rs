@@ -71,10 +71,13 @@ pub use anime_links::{
 pub use anime_reads::{
     RelatedAnimeSummary, VisibleAnimeRecord, VisibleAnimeRelation, read_visible_anime,
 };
+#[cfg(feature = "test-util")]
+#[doc(inline)]
+pub use anime_relations::link_anime_source_page;
 #[doc(inline)]
 pub use anime_relations::{
     AnimeCompany, AnimeRelationInput, AnimeRelationsAndGraphInput, AnimeSourceMaterial,
-    CompanyXref, SourceMaterialXref, link_anime_source_page,
+    CompanyXref, SourceMaterialXref,
 };
 #[doc(inline)]
 pub use anime_schedule_and_stats::{
@@ -84,21 +87,26 @@ pub use anime_schedule_and_stats::{
 };
 #[doc(inline)]
 pub use approval::{ApprovalDecision, DecideApprovalInput, DecideApprovalOutcome, decide_approval};
+#[cfg(feature = "test-util")]
+#[doc(inline)]
+pub use character::list_character_anime;
 #[doc(inline)]
 pub use character::{
     CharacterAnime, CharacterAppearanceInput, CharacterMangaographyInput, LoadCharacterOutcome,
-    MangaographyPage, SaveCharacterInput, SaveCharacterOutcome, list_character_anime,
-    load_character, save_character,
+    MangaographyPage, SaveCharacterInput, SaveCharacterOutcome, load_character, save_character,
 };
 #[doc(inline)]
 pub use character_reads::{VisibleCharacterRecord, VisibleOgraphyEntry, read_visible_character};
 #[doc(inline)]
 pub use defined_term::DefinedTerm;
+#[cfg(feature = "test-util")]
+#[doc(inline)]
+pub use episode::delete_episode;
 #[doc(inline)]
 pub use episode::{
     EpisodeCharacterInput, EpisodeListEntry, EpisodeReference, EpisodeStreaming, EpisodeTitle,
     LoadEpisodeOutcome, MarkEpisodeAiredOutcome, SaveEpisodeInput, SaveEpisodeOutcome,
-    delete_episode, load_episode, mark_episode_aired, save_episode,
+    load_episode, mark_episode_aired, save_episode,
 };
 #[doc(inline)]
 pub use episode_airing::{
@@ -120,8 +128,7 @@ pub use outbox::{
 pub use outbox::{OutboxRowState, insert_test_outbox_row, read_outbox_row_state};
 #[doc(inline)]
 pub use provider_page::{
-    FetchOutcome, PageObservation, PageResponse, PageSource, compute_responses_hash,
-    record_page_observation,
+    FetchOutcome, PageObservation, PageResponse, PageSource, record_page_observation,
 };
 #[doc(inline)]
 pub use scheduling::{

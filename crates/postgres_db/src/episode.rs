@@ -1062,6 +1062,7 @@ pub async fn mark_episode_aired(
 /// Returns [`Error::is_not_found`] when `episode_id` does not exist or is
 /// already deleted, [`Error::is_version_conflict`] when `expected_version`
 /// does not match, or a database error when persistence fails.
+#[cfg(feature = "test-util")]
 pub async fn delete_episode(
     pool: &PgPool,
     episode_id: Uuid,

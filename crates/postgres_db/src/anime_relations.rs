@@ -1,17 +1,18 @@
 //! Persistence helpers for work relations, source material, and companies.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use echora_domain::{
     AnimeRelationType, AnimeStatus, CatalogueChange, CompanyRole, EntityType, PageKey, Provider,
     SourceMaterialRelationType, SourceMaterialType,
 };
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::advisory_locks::{LockMode, lock_advisory_keys};
 use crate::anime_details::sort_unique_strings;
+#[cfg(feature = "test-util")]
 use crate::character::notify_characters_naming_anime_pages;
 use crate::error::Error;
 use crate::graph_projection::{
@@ -252,8 +253,9 @@ fn validate_companies(companies: &[AnimeCompany]) -> Result<(), Error> {
 ///
 /// Returns [`Error::invalid_argument`] if `page_key.entity_type` is not
 /// [`EntityType::Anime`], or a database error when any query fails.
+#[cfg(feature = "test-util")]
 pub async fn link_anime_source_page(
-    pool: &PgPool,
+    pool: &sqlx::PgPool,
     anime_id: Uuid,
     page_key: &PageKey,
     event_encoder: &impl EventEncoder,
@@ -429,7 +431,8 @@ pub(crate) async fn bump_anime_versions_and_notify(
 ///
 /// Returns a not-found error for a missing or deleted work, an invalid-argument error when
 /// the page is already another work's source page, or a database error when a query fails.
-pub(crate) async fn link_anime_source_page_in_tx(
+#[cfg(feature = "test-util")]
+async fn link_anime_source_page_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
     page_key: &PageKey,
@@ -447,7 +450,7 @@ pub(crate) async fn link_anime_source_page_in_tx(
         anime_ids_to_lock.insert(relating_row.from_anime_id);
     }
     let ordered_lock_ids: Vec<Uuid> = anime_ids_to_lock.into_iter().collect();
-    let locked_active_ids: HashSet<Uuid> = sqlx::query_scalar!(
+    let locked_active_ids: BTreeSet<Uuid> = sqlx::query_scalar!(
         "SELECT id
          FROM anime
          WHERE id = ANY($1)

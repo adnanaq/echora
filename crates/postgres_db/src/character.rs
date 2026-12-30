@@ -1208,6 +1208,7 @@ pub(crate) async fn notify_characters_naming_anime_pages(
 ///
 /// Returns a corrupt-data error when a stored role is unknown, or a database error when the
 /// query fails.
+#[cfg(feature = "test-util")]
 pub async fn list_character_anime(
     pool: &PgPool,
     character_id: Uuid,

@@ -240,7 +240,7 @@ ECHO-208 goes through the rules one by one. ~~ECHO-202 moves the events.~~
 #### Wire format and page content
 
 - ~~The crate depends on `echora_protos`, `prost` and `event_bus`, and exports `to_proto_timestamp`.~~ Only its tests use Protobuf. (~~ECHO-202~~)
-- Its public API includes `compute_responses_hash`.
+- ~~Its public API includes `compute_responses_hash`.~~ (~~ECHO-206~~)
 - ~~`LookupText` is implemented on proto enums, so storage text is keyed on gRPC types.~~ The stored texts are kept on the enums of `echora_domain`. (~~ECHO-207~~)
 - Page bodies are gzip-compressed and SHA-256 hashed here.
 
@@ -305,7 +305,7 @@ Rules written inside SQL are harder to move. Those that filter rows usually stay
 | R3 | tonic, prost and Temporal stay out of persistence | Pass (~~H1~~), with prost used only in the tests of `postgres_db` |
 | R4 | Errors are translated once per boundary and leak no driver text | Pass (~~H2~~) |
 | R5 | One clear transaction owner per use case | Pass |
-| R6 | The public surface is minimal | Partial (M10) |
+| R6 | The public surface is minimal | Pass (~~M10~~) |
 | R7 | Protos have one owner and one codegen site, and convert fallibly at the edge | Pass (~~H1~~) |
 | R8 | Wire and stored formats can change independently | Partial (~~M2~~, ~~M8~~). Corrected values are still stored as Protobuf (ECHO-132) |
 | R9 | One layer owns retries and idempotency | Pass |
@@ -402,7 +402,7 @@ None of these loses or corrupts data today. The issue that fixes each one is in 
 
 **M9. Saving companies runs one query per cross-reference, three times.** (ECHO-134) Locks (`db/anime_relations.rs:1123-1131`), lookups (`1214-1231`) and upserts (`1280-1291`). Source materials in the same file already take their locks in one statement (`818-829`).
 
-**M10. Functions are public only for tests.** (ECHO-206) `link_anime_source_page` (`db/anime_relations.rs:240`), `delete_episode` (`db/episode.rs:1062`), `list_character_anime` (`db/character.rs:1170`) and `compute_responses_hash` (`db/provider_page.rs:461`) have no production caller outside the crate. *Fix:* put them behind the existing `test-util` feature, which `postgres_service` already enables for its tests. Do not simply make `compute_responses_hash` `pub(crate)`: its doctest holds the only fixed value for the page hash, and doctests reach only public items. Move that value to a unit test first.
+~~**M10. Functions are public only for tests.** (ECHO-206)~~ ~~`link_anime_source_page` (`db/anime_relations.rs:240`), `delete_episode` (`db/episode.rs:1062`), `list_character_anime` (`db/character.rs:1170`) and `compute_responses_hash` (`db/provider_page.rs:461`) have no production caller outside the crate. *Fix:* put them behind the existing `test-util` feature, which `postgres_service` already enables for its tests. Do not simply make `compute_responses_hash` `pub(crate)`: its doctest holds the only fixed value for the page hash, and doctests reach only public items. Move that value to a unit test first.~~
 
 **M11. Eleven files and about 58 functions exceed the project's size limits** (ECHO-211) (500 code lines per file, 50 per function).
 
@@ -593,7 +593,7 @@ Coverage was not measured for this baseline. CI requires at least 99% line cover
 | Company and source material identity, one save at a time | `save_anime_shared_xrefs_reuse_stored_source_material_and_company`, `save_anime_xrefs_naming_two_stored_rows_returns_invalid_argument`, `save_anime_and_link_page_persist_relations_xrefs_and_graph_edges` |
 | Real merge output reads back unchanged | `save_anime_recorded_merge_of_real_pages_reads_back_as_merged`, using a recorded enrichment result |
 | What a record hash ignores and tracks | `compute_save_record_hash_*`, `compute_save_character_hash_ignores_order_and_read_fields_and_tracks_content`, the `compute_save_*_each_cleared_field_changes_hash` tests and the `record_hash` unit tests |
-| Fixed hash values | `compute_save_*_keeps_fixed_hash`, and the doctest on `compute_responses_hash` |
+| Fixed hash values | `compute_save_*_keeps_fixed_hash`, `compute_responses_hash_keeps_fixed_hash_and_ignores_order` |
 | Query plan | `read_episode_airing_reads_only_rows_of_its_episode_and_work`. No other query has one |
 
 ### Tests that must be changed on purpose
@@ -611,7 +611,7 @@ These pin behaviour that a planned fix changes. A failure here is expected; a fa
 | ~~M4, skipped~~ | ~~`load_refresh_state_and_record_refresh_cover_all_entities_and_outcomes`, only if the malformed page key is no longer skipped~~ |
 | M7 | Inline tests move with their rule. Many check exact message text, such as `relink_pages_rename_refused_requests_return_meaningful_errors` |
 | ~~M8~~ | ~~The empty-character hash, and the character tests that check the `1:` prefix~~ |
-| M10 | Tests that exercise only a test helper: `link_anime_source_page_*`, `concurrent_link_anime_source_page_on_mutually_related_works_never_deadlocks`, `delete_episode_soft_deletes_cleans_links_and_writes_outbox` |
+| ~~M10~~ | ~~Tests that exercise only a test helper: `link_anime_source_page_*`, `concurrent_link_anime_source_page_on_mutually_related_works_never_deadlocks`, `delete_episode_soft_deletes_cleans_links_and_writes_outbox`~~ |
 | ~~M12~~ | ~~`build_visible_*_unknown_*_returns_internal`, `read_enum_number_*`. With typed records these states cannot be built, so the check moves to decoding~~ |
 | ~~M13~~ | ~~Read tests that compare results with `*Input` values, such as `read_visible_anime_returns_every_saved_field`~~ |
 | ~~L3~~ | ~~`map_entity_type_proto_numbers_return_entity_types`, which pins the `relation_claim` text~~ |
@@ -631,7 +631,7 @@ These pin behaviour that a planned fix changes. A failure here is expected; a fa
 | Character fields as rows (ECHO-217) | Medium | The merge refuses corrections to `attributes.<name>`, since the list of correctable fields leaves out maps. Correcting a character's field needs its own table of values, which comes with the edit features |
 | Moving rules to `echora_domain` (M7) | Medium | Broad coverage, but the scheduling rules live in SQL and are tested only through the database |
 | Server settings (L17) | Medium | No test covers compression or message limits in `main.rs` |
-| Hiding test helpers (M10) | Low | `create_anime`, `relink_pages` and `delete_anime` have their own link and deadlock tests |
+| ~~Hiding test helpers (M10)~~ | ~~Low~~ | ~~`create_anime`, `relink_pages` and `delete_anime` have their own link and deadlock tests~~ |
 
 ### Missing tests
 
@@ -652,11 +652,11 @@ The struck-through ones are built. The others come with the change they protect.
 
 ### Problems in the tests themselves
 
-ECHO-214 fixes these, apart from the test-only functions, which are ECHO-206.
+ECHO-214 fixes these~~, apart from the test-only functions, which are ECHO-206~~.
 
 - `svc/service.rs` holds about 2,600 lines of inline tests, some with raw SQL that repeats schema knowledge. Moving them to `crates/postgres_service/tests/` would help navigation, but tests of private functions must stay inline.
 - `scheduling_and_read_rpcs_cover_success_and_error_paths` calls most of the RPCs in one test, so one early failure hides the rest. Split it before changing scheduling.
-- Test-only public functions (M10) act as fixtures in most integration files and in `svc/service.rs`. `test-util` is the right home.
+- ~~Test-only public functions (M10) act as fixtures in most integration files and in `svc/service.rs`. `test-util` is the right home.~~
 - `save_character_named_page_being_linked_waits_for_link` relies on a 300 ms sleep. On a slow machine it can pass without proving the wait.
 - Using real services instead of mocks is a strength and should stay.
 
