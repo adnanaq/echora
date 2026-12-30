@@ -20,19 +20,22 @@ use CorrectableFieldKind::{EntityDetail, ReleaseSchedule};
 use CorrectionValueType as ValueType;
 
 /// What a correctable field describes, which decides whether its right value can still change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum CorrectableFieldKind {
-    /// What the entity is, such as its title, type or source material. The right value does not
-    /// change.
+    /// What the entity is, such as its title, type or source material.
+    ///
+    /// The right value does not change.
     EntityDetail,
-    /// When a work or episode is released and how much of it there is, such as air dates,
-    /// broadcast times, a hiatus, the status or the episode count. The right value can change
-    /// until the work has finished, so a correction can go out of date.
+    /// When a work or episode is released and how much of it there is.
+    ///
+    /// Air dates, broadcast times, a hiatus, the status and the episode count are such fields.
+    /// The right value can change until the work has finished, so a correction can go out of
+    /// date.
     ReleaseSchedule,
 }
 
 /// What kind of value a correctable field holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum CorrectionValueType {
     /// Free text.
     Text,
@@ -62,7 +65,7 @@ pub enum CorrectionValueType {
 ///
 /// [`crate::EntityType::get_correctable_fields`] lists the fields of an entity type, and
 /// [`crate::EntityType::find_correctable_field`] looks one up by name.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CorrectableField {
     field_name: &'static str,
     value_type: CorrectionValueType,
@@ -184,3 +187,17 @@ pub(crate) const EPISODE_FIELDS: &[CorrectableField] = &[
     CorrectableField::new("title_japanese", ValueType::Text, EntityDetail),
     CorrectableField::new("title_romaji", ValueType::Text, EntityDetail),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_field_parts_are_returned_by_getters() {
+        let year = CorrectableField::new("year", ValueType::Integer, ReleaseSchedule);
+
+        assert_eq!(year.get_field_name(), "year");
+        assert_eq!(year.get_value_type(), ValueType::Integer);
+        assert_eq!(year.get_field_kind(), ReleaseSchedule);
+    }
+}

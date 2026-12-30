@@ -126,7 +126,8 @@ impl EntityType {
     /// assert!(EntityType::Anime.find_correctable_field("aired_dates").is_none());
     /// ```
     #[must_use]
-    pub fn find_correctable_field(self, field_name: &str) -> Option<CorrectableField> {
+    pub fn find_correctable_field(self, field_name: impl AsRef<str>) -> Option<CorrectableField> {
+        let field_name = field_name.as_ref();
         self.get_correctable_fields()
             .iter()
             .copied()
@@ -308,6 +309,18 @@ mod tests {
             let title = entity_type.find_correctable_field("title").unwrap();
             assert_eq!(title.get_value_type(), CorrectionValueType::Text);
             assert_eq!(title.get_field_kind(), CorrectableFieldKind::EntityDetail);
+        }
+    }
+
+    #[test]
+    fn get_correctable_fields_character_fields_are_entity_details() {
+        for field in EntityType::Character.get_correctable_fields() {
+            assert_eq!(
+                field.get_field_kind(),
+                CorrectableFieldKind::EntityDetail,
+                "{} can go out of date",
+                field.get_field_name()
+            );
         }
     }
 
