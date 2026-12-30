@@ -13,6 +13,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::Error;
+use crate::error::ErrorKind;
 
 /// An episode expected to air within the tracking window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,9 +56,9 @@ fn validate_window_days(field_name: &str, days: i32) -> Result<(), Error> {
     if (0..=i32::from(MAX_WINDOW_DAYS)).contains(&days) {
         Ok(())
     } else {
-        Err(Error::invalid_argument(format!(
+        Err(Error::new(ErrorKind::InvalidArgument(format!(
             "{field_name} must be between 0 and {MAX_WINDOW_DAYS}, got {days}"
-        )))
+        ))))
     }
 }
 
@@ -172,7 +173,7 @@ pub async fn list_upcoming_episodes(
 ///
 /// # Errors
 ///
-/// Returns an invalid-argument error when `episode_number` is negative, [`Error::not_found`]
+/// Returns an invalid-argument error when `episode_number` is negative, [`Error::is_not_found`]
 /// when the work is deleted or unmerged, or a database error when the query fails.
 pub async fn read_episode_airing(
     pool: &PgPool,
@@ -180,9 +181,9 @@ pub async fn read_episode_airing(
     episode_number: i32,
 ) -> Result<EpisodeAiringRecord, Error> {
     if episode_number < 0 {
-        return Err(Error::invalid_argument(format!(
+        return Err(Error::new(ErrorKind::InvalidArgument(format!(
             "episode_number must not be negative, got {episode_number}"
-        )));
+        ))));
     }
 
     sqlx::query_as!(
@@ -239,5 +240,5 @@ pub async fn read_episode_airing(
     )
     .fetch_optional(pool)
     .await?
-    .ok_or_else(Error::not_found)
+    .ok_or_else(|| Error::new(ErrorKind::NotFound(None)))
 }

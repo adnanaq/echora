@@ -1,4 +1,4 @@
-//! Integration tests for unreadable stored data and an unreachable database.
+//! Integration tests for unreadable stored data and a database that does not answer.
 
 mod support;
 
@@ -17,7 +17,7 @@ use echora_protos::postgres_service_proto::v1::{
 };
 use echora_protos::shared_proto::v1::EntityType as ProtoEntityType;
 use sqlx::PgPool;
-use tonic::{Code, Request};
+use tonic::{Code, Request, Status};
 use uuid::Uuid;
 
 use crate::support::{
@@ -175,7 +175,7 @@ async fn typed_query_rpcs_unknown_provider_returns_data_loss_without_driver_text
 }
 
 #[sqlx::test(migrations = "../postgres_db/migrations")]
-async fn every_rpc_database_failure_returns_internal(_pool: PgPool) {
+async fn every_rpc_unreachable_database_returns_unavailable(_pool: PgPool) {
     let unreachable_pool = sqlx::postgres::PgPoolOptions::new()
         .acquire_timeout(std::time::Duration::from_millis(200))
         .connect_lazy("postgres://echora@127.0.0.1:1/echora")
@@ -386,9 +386,65 @@ async fn every_rpc_database_failure_returns_internal(_pool: PgPool) {
             .await
             .map(|_| ()),
     ];
+    for rpc_result in &statuses {
+        let status = rpc_result.as_ref().expect_err("no database answers");
+        assert_eq!(
+            status.message(),
+            "no database connection became free in time"
+        );
+    }
     let status_codes: Vec<Code> = statuses
         .into_iter()
         .map(|rpc_result| rpc_result.map_or_else(|status| status.code(), |()| Code::Ok))
         .collect();
-    assert_eq!(status_codes, vec![Code::Internal; 28]);
+    assert_eq!(status_codes, vec![Code::Unavailable; 28]);
+}
+
+/// Loads a work while another transaction holds its table, on connections that set `limit_name`
+/// to 200 ms.
+#[expect(
+    clippy::expect_used,
+    reason = "a failed setup step stops the test, as a test's own expect does"
+)]
+async fn load_locked_anime(pool: &PgPool, limit_name: &str) -> Status {
+    let anime_id = insert_unmerged_anime(pool).await;
+    let connect_options = pool.connect_options().as_ref().clone();
+    let limited_pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_with(connect_options.options([(limit_name, "200")]))
+        .await
+        .expect("connect the limited pool");
+    let mut lock_holder = pool.begin().await.expect("begin");
+    sqlx::query("LOCK TABLE anime IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock_holder)
+        .await
+        .expect("lock the table");
+
+    build_service(limited_pool)
+        .load_anime(Request::new(LoadAnimeRequest {
+            anime_id: anime_id.to_string(),
+        }))
+        .await
+        .expect_err("the table stays locked")
+}
+
+#[sqlx::test(migrations = "../postgres_db/migrations")]
+async fn load_anime_lock_timeout_returns_unavailable_naming_lock(pool: PgPool) {
+    let status = load_locked_anime(&pool, "lock_timeout").await;
+
+    assert_eq!(status.code(), Code::Unavailable);
+    assert_eq!(
+        status.message(),
+        "database row or lock is held by another operation and was not released in time"
+    );
+}
+
+#[sqlx::test(migrations = "../postgres_db/migrations")]
+async fn load_anime_statement_timeout_returns_deadline_exceeded(pool: PgPool) {
+    let status = load_locked_anime(&pool, "statement_timeout").await;
+
+    assert_eq!(status.code(), Code::DeadlineExceeded);
+    assert_eq!(
+        status.message(),
+        "database query was canceled before it finished, usually because it passed its time limit"
+    );
 }

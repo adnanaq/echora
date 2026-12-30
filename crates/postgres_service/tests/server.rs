@@ -704,7 +704,11 @@ async fn postgres_service_blocked_requests_keep_relay_publishing_then_recover(
     assert_eq!(blocked_outcomes.len(), REQUEST_CONNECTIONS);
     for blocked_outcome in blocked_outcomes {
         let lock_failure = blocked_outcome.expect_err("the lock wait ends at its limit");
-        assert_eq!(lock_failure.code(), Code::Internal);
+        assert_eq!(lock_failure.code(), Code::Unavailable);
+        assert_eq!(
+            lock_failure.message(),
+            "database row or lock is held by another operation and was not released in time"
+        );
     }
     assert_eq!(later_request.code(), Code::NotFound);
     assert!(exit_status.success());

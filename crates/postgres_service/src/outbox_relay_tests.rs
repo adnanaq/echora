@@ -581,7 +581,8 @@ async fn relay_batch_closed_pool_names_claim_step(pool: PgPool) {
 
     let batch_text = format!("{batch_error:#}");
     assert!(
-        batch_text.starts_with("cannot claim outbox rows to publish: database error: "),
+        batch_text
+            .starts_with("cannot claim outbox rows to publish: database connections are closed"),
         "{batch_text}"
     );
 }

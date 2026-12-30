@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use crate::episode::{EpisodeListEntry, EpisodeReference, soft_delete_episodes};
 use crate::episode_sync_writes::{apply_episode_sync_plan, lock_unlisted_episodes};
+use crate::error::ErrorKind;
 use crate::outbox::EventEncoder;
 use crate::{Error, PageSource};
 
@@ -72,29 +73,29 @@ pub(crate) fn validate_anime_episode_references(
 ) -> Result<(), Error> {
     for episode in episodes {
         if episode.episode_number < 0 {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "episode {} has negative episode_number {}",
                 episode.episode_id, episode.episode_number
-            )));
+            ))));
         }
         for page_source in &episode.page_sources {
             if page_source.page_key.entity_type() != EntityType::Episode {
-                return Err(Error::invalid_argument(format!(
+                return Err(Error::new(ErrorKind::InvalidArgument(format!(
                     "episode {} page_source {} must have EntityType::Episode, got {}",
                     episode.episode_id,
                     page_source.page_key,
                     page_source.page_key.entity_type()
-                )));
+                ))));
             }
         }
         for entry in &episode.list_entries {
             if let Some(seconds) = entry.duration_seconds
                 && seconds < 0
             {
-                return Err(Error::invalid_argument(format!(
+                return Err(Error::new(ErrorKind::InvalidArgument(format!(
                     "episode {} list entry from {} has negative duration_seconds {seconds}",
                     episode.episode_id, entry.provider
-                )));
+                ))));
             }
         }
     }
@@ -414,10 +415,10 @@ fn classify_episode_changes<'a>(
         match existing_rows.get(&episode.episode_id) {
             None => created_episodes.push(episode),
             Some(metadata) if metadata.anime_id != anime_id => {
-                return Err(Error::invalid_argument(format!(
+                return Err(Error::new(ErrorKind::InvalidArgument(format!(
                     "episode_id {} cannot be updated by anime {}",
                     episode.episode_id, anime_id
-                )));
+                ))));
             }
             Some(metadata) if metadata.is_deleted => restored_episodes.push(episode),
             Some(metadata) => {
@@ -472,11 +473,11 @@ fn assign_page_owners(episodes: &[&EpisodeReference]) -> Result<HashMap<PageKey,
             if let Some(owner_id) = owner_by_page_key.insert(page_key.clone(), episode.episode_id)
                 && owner_id != episode.episode_id
             {
-                return Err(Error::invalid_argument(format!(
+                return Err(Error::new(ErrorKind::InvalidArgument(format!(
                     "episode page {page_key} cannot be linked to both episode {owner_id} and \
                      episode {} in the same save",
                     episode.episode_id
-                )));
+                ))));
             }
         }
     }

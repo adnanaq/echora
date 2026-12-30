@@ -23,6 +23,7 @@ use sqlx::PgPool;
 use sqlx::postgres::types::PgInterval;
 use uuid::Uuid;
 
+use crate::error::ErrorKind;
 use crate::{Error, begin_read_snapshot};
 
 /// Longest wait, in hours, before a failed page or a failed refresh is tried again.
@@ -163,7 +164,7 @@ pub struct DuePageRecord {
 ///
 /// # Errors
 ///
-/// Returns [`Error::not_found`] when the entity does not exist or is deleted, a corrupt-data
+/// Returns [`Error::is_not_found`] when the entity does not exist or is deleted, a corrupt-data
 /// error when a stored provider or entity type is unknown, or a database error when a query
 /// fails.
 pub async fn load_refresh_state(
@@ -194,7 +195,7 @@ pub async fn load_refresh_state(
     .fetch_optional(&mut *tx)
     .await?;
     let Some(entity_row) = entity_row else {
-        return Err(Error::not_found());
+        return Err(Error::new(ErrorKind::NotFound(None)));
     };
 
     let page_rows = sqlx::query!(
@@ -341,7 +342,7 @@ fn resolve_listed_page_key(
 ///
 /// # Errors
 ///
-/// Returns an invalid-argument error when `refresh_after` is negative, [`Error::not_found`]
+/// Returns an invalid-argument error when `refresh_after` is negative, [`Error::is_not_found`]
 /// when the entity does not exist or is deleted, or a database error when the update fails.
 pub async fn record_refresh(
     pool: &PgPool,
@@ -372,7 +373,7 @@ pub async fn record_refresh(
     };
 
     if rows_affected == 0 {
-        return Err(Error::not_found());
+        return Err(Error::new(ErrorKind::NotFound(None)));
     }
     Ok(())
 }
@@ -385,14 +386,14 @@ pub async fn record_refresh(
 /// PostgreSQL's microsecond intervals.
 fn build_refresh_interval(refresh_after: Duration) -> Result<PgInterval, Error> {
     if refresh_after < Duration::zero() {
-        return Err(Error::invalid_argument(format!(
+        return Err(Error::new(ErrorKind::InvalidArgument(format!(
             "refresh_after must not be negative, got {refresh_after}"
-        )));
+        ))));
     }
     PgInterval::try_from(refresh_after).map_err(|conversion_error| {
-        Error::invalid_argument(format!(
+        Error::new(ErrorKind::InvalidArgument(format!(
             "refresh_after {refresh_after} is not a PostgreSQL interval: {conversion_error}"
-        ))
+        )))
     })
 }
 
@@ -556,9 +557,9 @@ fn validate_page_size(field_name: &str, page_size: i32) -> Result<(), Error> {
     if (1..=i32::from(MAX_PAGE_SIZE)).contains(&page_size) {
         Ok(())
     } else {
-        Err(Error::invalid_argument(format!(
+        Err(Error::new(ErrorKind::InvalidArgument(format!(
             "{field_name} must be between 1 and {MAX_PAGE_SIZE}"
-        )))
+        ))))
     }
 }
 
@@ -568,9 +569,9 @@ fn validate_due_query(query: &DueEntitiesQuery) -> Result<(), Error> {
     if !(0..=i32::from(MAX_ON_DEMAND_REFRESH_AGE_YEARS))
         .contains(&query.on_demand_refresh_age_years)
     {
-        return Err(Error::invalid_argument(format!(
+        return Err(Error::new(ErrorKind::InvalidArgument(format!(
             "on_demand_refresh_age_years must be between 0 and {MAX_ON_DEMAND_REFRESH_AGE_YEARS}"
-        )));
+        ))));
     }
     Ok(())
 }

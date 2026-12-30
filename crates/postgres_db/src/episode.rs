@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::anime::{FieldCorrectionRecord, LoadedSourcePage, decompress_body};
 use crate::anime_details::sort_unique_strings;
+use crate::error::ErrorKind;
 use crate::outbox::{EventEncoder, OutboxEvent, insert_outbox_event, insert_outbox_events};
 use crate::provider_page::{record_page_sources, record_referenced_page_sources};
 use crate::{Error, PageResponse, PageSource};
@@ -207,7 +208,7 @@ pub async fn load_episode(pool: &PgPool, episode_id: Uuid) -> Result<LoadEpisode
     )
     .fetch_optional(&mut *tx)
     .await?
-    .ok_or_else(Error::not_found)?;
+    .ok_or_else(|| Error::new(ErrorKind::NotFound(None)))?;
 
     let source_pages = load_episode_pages(&mut tx, episode_id).await?;
     let corrections = load_episode_corrections(&mut tx, episode_id).await?;
@@ -529,19 +530,19 @@ pub async fn save_episode(
     )
     .fetch_optional(&mut *tx)
     .await?
-    .ok_or_else(Error::not_found)?;
+    .ok_or_else(|| Error::new(ErrorKind::NotFound(None)))?;
 
     if existing.version != input.expected_version {
-        return Err(Error::version_conflict(format!(
+        return Err(Error::new(ErrorKind::VersionConflict(format!(
             "expected version {}, stored version {}",
             input.expected_version, existing.version
-        )));
+        ))));
     }
     if existing.episode_number != input.episode_number {
-        return Err(Error::invalid_argument(format!(
+        return Err(Error::new(ErrorKind::InvalidArgument(format!(
             "episode_number {} differs from {}, the number the work's episode list assigned",
             input.episode_number, existing.episode_number
-        )));
+        ))));
     }
 
     if existing.merged_record_hash.as_deref() == Some(input.merged_record_hash.as_str()) {
@@ -619,44 +620,52 @@ pub async fn save_episode(
 /// Returns an invalid-argument error naming the first field that is out of range or empty.
 fn validate_save_episode_input(input: &SaveEpisodeInput) -> Result<(), Error> {
     if input.episode_number < 0 {
-        return Err(Error::invalid_argument("episode_number must be >= 0"));
+        return Err(Error::new(ErrorKind::InvalidArgument(
+            "episode_number must be >= 0".to_owned(),
+        )));
     }
     if input
         .season_number
         .is_some_and(|season_number| season_number <= 0)
     {
-        return Err(Error::invalid_argument("season_number must be > 0"));
+        return Err(Error::new(ErrorKind::InvalidArgument(
+            "season_number must be > 0".to_owned(),
+        )));
     }
     if input.duration_seconds.is_some_and(|seconds| seconds < 0) {
-        return Err(Error::invalid_argument("duration_seconds must be >= 0"));
+        return Err(Error::new(ErrorKind::InvalidArgument(
+            "duration_seconds must be >= 0".to_owned(),
+        )));
     }
     if let Some(score) = input.score
         && !(0.0..EPISODE_SCORE_OVERFLOW).contains(&score)
     {
-        return Err(Error::invalid_argument(format!(
+        return Err(Error::new(ErrorKind::InvalidArgument(format!(
             "episode score must be at least 0 and below {EPISODE_SCORE_OVERFLOW}, got {score}"
-        )));
+        ))));
     }
     if input.merged_record_hash.is_empty() {
-        return Err(Error::invalid_argument(
-            "merged_record_hash must not be empty",
-        ));
+        return Err(Error::new(ErrorKind::InvalidArgument(
+            "merged_record_hash must not be empty".to_owned(),
+        )));
     }
     if input.merge_version < 0 {
-        return Err(Error::invalid_argument("merge_version must be >= 0"));
+        return Err(Error::new(ErrorKind::InvalidArgument(
+            "merge_version must be >= 0".to_owned(),
+        )));
     }
     for title_entry in &input.titles {
         if title_entry.language.trim().is_empty() || title_entry.title.trim().is_empty() {
-            return Err(Error::invalid_argument(
-                "episode_title language and title must not be empty",
-            ));
+            return Err(Error::new(ErrorKind::InvalidArgument(
+                "episode_title language and title must not be empty".to_owned(),
+            )));
         }
     }
     for url in &input.images {
         if url.trim().is_empty() {
-            return Err(Error::invalid_argument(
-                "episode_image url must not be empty",
-            ));
+            return Err(Error::new(ErrorKind::InvalidArgument(
+                "episode_image url must not be empty".to_owned(),
+            )));
         }
     }
     let mut source_by_platform: BTreeMap<&str, &str> = BTreeMap::new();
@@ -665,33 +674,33 @@ fn validate_save_episode_input(input: &SaveEpisodeInput) -> Result<(), Error> {
         let platform = streaming_entry.platform.as_str();
         let source = streaming_entry.source.as_str();
         if platform.trim().is_empty() || source.trim().is_empty() {
-            return Err(Error::invalid_argument(
-                "episode_streaming platform and source must not be empty",
-            ));
+            return Err(Error::new(ErrorKind::InvalidArgument(
+                "episode_streaming platform and source must not be empty".to_owned(),
+            )));
         }
         if source_by_platform
             .insert(platform, source)
             .is_some_and(|known_source| known_source != source)
         {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "episode_streaming platform {platform:?} is given two sources"
-            )));
+            ))));
         }
         if platform_by_source
             .insert(source, platform)
             .is_some_and(|known_platform| known_platform != platform)
         {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "episode_streaming source {source:?} is given two platforms"
-            )));
+            ))));
         }
     }
     for character_entry in &input.characters {
         let character_page_key = &character_entry.character_page_source.page_key;
         if character_page_key.entity_type() != EntityType::Character {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "episode_character must name a character page, not {character_page_key}"
-            )));
+            ))));
         }
     }
     Ok(())
@@ -1008,7 +1017,7 @@ pub async fn mark_episode_aired(
         .await?
         .unwrap_or(false);
         if !exists {
-            return Err(Error::not_found());
+            return Err(Error::new(ErrorKind::NotFound(None)));
         }
         tx.commit().await?;
         return Ok(MarkEpisodeAiredOutcome {
@@ -1087,7 +1096,7 @@ pub async fn delete_episode(
     )
     .fetch_optional(&mut *tx)
     .await?
-    .ok_or_else(Error::not_found)?;
+    .ok_or_else(|| Error::new(ErrorKind::NotFound(None)))?;
     let stored_version = sqlx::query_scalar!(
         "SELECT version
          FROM episode
@@ -1097,12 +1106,12 @@ pub async fn delete_episode(
     )
     .fetch_optional(&mut *tx)
     .await?
-    .ok_or_else(Error::not_found)?;
+    .ok_or_else(|| Error::new(ErrorKind::NotFound(None)))?;
 
     if stored_version != expected_version {
-        return Err(Error::version_conflict(format!(
+        return Err(Error::new(ErrorKind::VersionConflict(format!(
             "expected version {expected_version}, stored version {stored_version}"
-        )));
+        ))));
     }
 
     let now = read_transaction_time(&mut tx).await?;

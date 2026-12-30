@@ -12,6 +12,7 @@ use tracing::Level;
 use uuid::Uuid;
 
 use crate::Error;
+use crate::error::ErrorKind;
 use crate::provider_page::{lock_page_key, mark_page_dead, parse_page_key, reset_missing_answers};
 
 /// What a reviewer decided about an approval request.
@@ -100,10 +101,10 @@ pub async fn decide_approval(
     input: &DecideApprovalInput,
 ) -> Result<DecideApprovalOutcome, Error> {
     if input.decided_by.trim().is_empty() {
-        return Err(Error::invalid_argument(format!(
+        return Err(Error::new(ErrorKind::InvalidArgument(format!(
             "decided_by {:?} must name who decided approval request {}",
             input.decided_by, input.approval_request_id
-        )));
+        ))));
     }
 
     let mut tx = pool.begin().await?;
@@ -168,26 +169,29 @@ async fn read_reviewed_page_key(
         )
     })?
     .ok_or_else(|| {
-        Error::not_found_with_message(format!(
+        Error::new(ErrorKind::NotFound(Some(format!(
             "approval request {approval_request_id} does not exist"
-        ))
+        ))))
     })?;
 
     if approval_request.kind != ApprovalKind::DeadPage {
-        return Err(Error::new_precondition_failed(format!(
+        return Err(Error::new(ErrorKind::PreconditionFailed(format!(
             "approval request {approval_request_id} is a {}; only a {} can be decided",
             approval_request.kind,
             ApprovalKind::DeadPage,
-        )));
+        ))));
     }
     let (Some(provider), Some(entity_type), Some(address)) = (
         approval_request.provider,
         approval_request.entity_type,
         approval_request.address,
     ) else {
-        return Err(Error::corrupt_data(format!(
-            "dead_page approval request {approval_request_id} has no dead_page_review row naming its page"
-        )));
+        return Err(Error::new(ErrorKind::CorruptData {
+            message: format!(
+                "dead_page approval request {approval_request_id} has no dead_page_review row naming its page"
+            ),
+            source: None,
+        }));
     };
     parse_page_key(&provider, &entity_type, &address).map_err(|err| {
         Error::corrupt_data_with_source(
@@ -231,13 +235,13 @@ async fn record_decision(
         )
         .fetch_one(&mut **tx)
         .await?;
-        return Err(Error::new_precondition_failed(format!(
+        return Err(Error::new(ErrorKind::PreconditionFailed(format!(
             "approval request {} cannot be {}; it was already {} by {}",
             input.approval_request_id,
             input.decision.as_str(),
             earlier_decision.status,
             earlier_decision.decided_by.as_deref().unwrap_or("unknown"),
-        )));
+        ))));
     }
     Ok(())
 }

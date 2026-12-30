@@ -2546,6 +2546,8 @@ async fn provider_page_delete_refused_until_its_approval_requests_are_deleted(
     let review_states = read_dead_page_review_states(&pool).await?;
     let delete_page = "DELETE FROM provider_page WHERE address = '21'";
 
+    let repeated_refusal = sqlx::query(delete_page).execute(&pool).await.unwrap_err();
+    assert!(Error::from(repeated_refusal).is_precondition_failed());
     let refusal = sqlx::query(delete_page).execute(&pool).await.unwrap_err();
     let refusal = refusal.as_database_error().unwrap();
     assert_eq!(

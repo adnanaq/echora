@@ -27,6 +27,7 @@ use crate::defined_term::{
     DefinedTerm, DefinedTermTable, build_defined_term_columns, upsert_defined_terms,
     validate_defined_terms,
 };
+use crate::error::ErrorKind;
 use crate::outbox::{EventEncoder, OutboxEvent, insert_outbox_event, insert_outbox_events};
 use crate::provider_page::{
     NamedPageDetails, collect_named_page_details, record_page_sources,
@@ -174,7 +175,7 @@ pub async fn load_character(
     )
     .fetch_optional(&mut *tx)
     .await?
-    .ok_or_else(Error::not_found)?;
+    .ok_or_else(|| Error::new(ErrorKind::NotFound(None)))?;
 
     let source_pages = load_character_pages(&mut tx, character_id).await?;
     let corrections = load_character_corrections(&mut tx, character_id).await?;
@@ -483,13 +484,13 @@ pub async fn save_character(
     )
     .fetch_optional(&mut *tx)
     .await?
-    .ok_or_else(Error::not_found)?;
+    .ok_or_else(|| Error::new(ErrorKind::NotFound(None)))?;
 
     if existing.version != input.expected_version {
-        return Err(Error::version_conflict(format!(
+        return Err(Error::new(ErrorKind::VersionConflict(format!(
             "expected version {}, stored version {}",
             input.expected_version, existing.version
-        )));
+        ))));
     }
 
     if existing.merged_record_hash.as_deref() == Some(input.merged_record_hash.as_str()) {
@@ -565,18 +566,24 @@ pub async fn save_character(
 /// Returns an invalid-argument error naming the first field that is out of range or empty.
 fn validate_save_character_input(input: &SaveCharacterInput) -> Result<(), Error> {
     if input.name.trim().is_empty() {
-        return Err(Error::invalid_argument("character name must not be empty"));
+        return Err(Error::new(ErrorKind::InvalidArgument(
+            "character name must not be empty".to_owned(),
+        )));
     }
     if input.favorites.is_some_and(|favorites| favorites < 0) {
-        return Err(Error::invalid_argument("favorites must be >= 0"));
+        return Err(Error::new(ErrorKind::InvalidArgument(
+            "favorites must be >= 0".to_owned(),
+        )));
     }
     if input.merged_record_hash.is_empty() {
-        return Err(Error::invalid_argument(
-            "merged_record_hash must not be empty",
-        ));
+        return Err(Error::new(ErrorKind::InvalidArgument(
+            "merged_record_hash must not be empty".to_owned(),
+        )));
     }
     if input.merge_version < 0 {
-        return Err(Error::invalid_argument("merge_version must be >= 0"));
+        return Err(Error::new(ErrorKind::InvalidArgument(
+            "merge_version must be >= 0".to_owned(),
+        )));
     }
     validate_defined_terms(&input.traits, "trait")?;
     for (field_name, values) in [
@@ -585,9 +592,9 @@ fn validate_save_character_input(input: &SaveCharacterInput) -> Result<(), Error
         ("images", &input.images),
     ] {
         if values.iter().any(|value| value.trim().is_empty()) {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "character {field_name} must not hold an empty value"
-            )));
+            ))));
         }
     }
     for (field_name, entries) in [
@@ -598,28 +605,28 @@ fn validate_save_character_input(input: &SaveCharacterInput) -> Result<(), Error
             .iter()
             .any(|(name, value)| name.trim().is_empty() || value.trim().is_empty())
         {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "character {field_name} names and values must not be empty"
-            )));
+            ))));
         }
     }
     for appearance in &input.animeography {
         let anime_page_key = &appearance.anime_page_source.page_key;
         if anime_page_key.entity_type() != EntityType::Anime {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "character_animeography must name an anime page, not {anime_page_key}"
-            )));
+            ))));
         }
     }
     for MangaographyPage { xref, title: _ } in
         input.mangaography.iter().flat_map(|entry| &entry.pages)
     {
         if xref.external_id.trim().is_empty() || xref.url.trim().is_empty() {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "character_mangaography page of {} needs an external ID and a URL, \
                  but has {:?} and {:?}",
                 xref.provider, xref.external_id, xref.url
-            )));
+            ))));
         }
     }
     Ok(())

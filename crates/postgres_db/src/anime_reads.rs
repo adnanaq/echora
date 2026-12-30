@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use crate::anime_relation_type::rank_provider_relation;
 use crate::anime_schedule_and_stats::ThemeSongKind;
+use crate::error::ErrorKind;
 use crate::{
     AnimeBroadcast, AnimeCompany, AnimeContextualRank, AnimeExternalSource, AnimeHiatus,
     AnimeImage, AnimeSourceMaterial, AnimeStatistics, AnimeStreamingSource, AnimeTheme,
@@ -212,7 +213,7 @@ pub async fn read_visible_anime(
     .fetch_optional(&mut *tx)
     .await
     .map_err(|err| Error::from_typed_query(err, format_args!("anime {anime_id}")))?
-    .ok_or_else(Error::not_found)?;
+    .ok_or_else(|| Error::new(ErrorKind::NotFound(None)))?;
 
     let classification = read_anime_classification(&mut tx, anime_id).await?;
     let (atmosphere, mood) = read_anime_feel_terms(&mut tx, anime_id).await?;
@@ -496,13 +497,16 @@ async fn read_theme_songs(
             Some(ThemeSongKind::Opening) => opening_themes.push(theme_song),
             Some(ThemeSongKind::Ending) => ending_themes.push(theme_song),
             None => {
-                return Err(Error::corrupt_data(format!(
-                    "song kind {:?} of anime {anime_id} names no theme song list; \
+                return Err(Error::new(ErrorKind::CorruptData {
+                    message: format!(
+                        "song kind {:?} of anime {anime_id} names no theme song list; \
                      expected {} or {}",
-                    song_row.song_kind,
-                    ThemeSongKind::Opening.as_lookup_text(),
-                    ThemeSongKind::Ending.as_lookup_text()
-                )));
+                        song_row.song_kind,
+                        ThemeSongKind::Opening.as_lookup_text(),
+                        ThemeSongKind::Ending.as_lookup_text()
+                    ),
+                    source: None,
+                }));
             }
         }
     }
@@ -521,10 +525,13 @@ async fn read_theme_songs(
 /// rule out.
 fn build_episode_range(range: &PgRange<i32>, song_label: &str) -> Result<EpisodeRange, Error> {
     let undecodable_range = || {
-        Error::corrupt_data(format!(
-            "{song_label} has stored episode range {range:?}; expected an inclusive start and \
+        Error::new(ErrorKind::CorruptData {
+            message: format!(
+                "{song_label} has stored episode range {range:?}; expected an inclusive start and \
              an exclusive or no end, as [start,end) or [start,)"
-        ))
+            ),
+            source: None,
+        })
     };
     let Bound::Included(range_start) = range.start else {
         return Err(undecodable_range());

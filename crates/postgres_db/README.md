@@ -61,11 +61,13 @@ Every paged list takes a `page_size` from 1 to `echora_domain::MAX_PAGE_SIZE`, a
 - `is_version_conflict()` for a stale `expected_version`, or a serialization failure;
 - `is_invalid_argument()` for input that breaks a rule, or text PostgreSQL cannot store, such as a NUL byte;
 - `is_corrupt_data()` for a stored value that cannot be read, such as an unknown provider, an invalid page address or a damaged page body. The message names the entity and field. A column the query itself reads wrongly, such as an unexpected `NULL`, is `is_database()` instead;
-- `is_precondition_failed()` for stored state conflicts, such as a page already owned by another work or a work already deleted with a different merge target;
+- `is_precondition_failed()` for stored state conflicts, such as a page already owned by another work, a work already deleted with a different merge target, or a delete PostgreSQL refuses because other rows name the row;
 - `is_unique_violation()` and `is_foreign_key_violation()` for constraints PostgreSQL enforced;
+- `is_unavailable()` for a failure that passes by itself: no free connection, a lost connection, a database shutdown, a lock timeout or a deadlock. A deadlock is never a version conflict, so it stays visible;
+- `is_statement_timeout()` for a statement PostgreSQL canceled, usually at `statement_timeout`;
 - `is_migration()` and `is_database()` for everything else.
 
-When `RUST_BACKTRACE` is set, the error also captures a backtrace and prints it after the message. `format_without_backtrace()` returns the message alone, for text sent to a caller.
+When `RUST_BACKTRACE` is set, the error also captures a backtrace and prints it after the message. `format_without_backtrace()` returns the message alone, for text sent to a caller. For an unavailable database or a statement timeout it also leaves out the driver's text.
 
 ## Log Events
 
@@ -78,7 +80,7 @@ When `RUST_BACKTRACE` is set, the error also captures a backtrace and prints it 
 ## Features
 
 - `test-util` adds what only tests call. It is never turned on outside tests.
-  - `Error::unique_violation`, `Error::foreign_key_violation` and `Error::precondition_failed` let other crates' tests build those errors.
+  - `Error::not_found`, `Error::invalid_argument`, `Error::corrupt_data`, `Error::version_conflict`, `Error::precondition_failed`, `Error::unique_violation` and `Error::foreign_key_violation` let other crates' tests build those errors.
   - `insert_test_outbox_row`, `read_outbox_row_state` and the `OutboxRowState` it returns are shared by the outbox tests here and the relay's tests in `postgres_service`.
   - `link_anime_source_page` links one page to a work, `delete_episode` soft-deletes one episode, and `list_character_anime` lists the stored works a character appears in. Production links pages through `create_anime` and `relink_pages`, deletes episodes through `save_anime` and `delete_anime`, and lists a character's works through `read_visible_character`.
 

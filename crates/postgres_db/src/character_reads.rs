@@ -7,6 +7,7 @@ use echora_domain::CharacterRole;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::error::ErrorKind;
 use crate::{CharacterAnime, DefinedTerm, Error, begin_read_snapshot};
 
 /// One work, manga or novel in a character's animeography or mangaography.
@@ -84,7 +85,7 @@ pub struct VisibleCharacterRecord {
 ///
 /// # Errors
 ///
-/// Returns [`Error::not_found`] when the character does not exist, is deleted,
+/// Returns [`Error::is_not_found`] when the character does not exist, is deleted,
 /// or has not been merged yet, [`Error::is_corrupt_data`] when a stored role cannot be read, or a
 /// database error if querying PostgreSQL fails.
 pub async fn read_visible_character(
@@ -103,7 +104,7 @@ pub async fn read_visible_character(
     )
     .fetch_optional(&mut *tx)
     .await?
-    .ok_or_else(Error::not_found)?;
+    .ok_or_else(|| Error::new(ErrorKind::NotFound(None)))?;
     let profile = read_character_profile(&mut tx, character_id).await?;
     let sources = sqlx::query_scalar!(
         r#"

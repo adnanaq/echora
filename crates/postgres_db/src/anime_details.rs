@@ -10,7 +10,7 @@ use crate::defined_term::{
     DefinedTerm, DefinedTermTable, build_defined_term_columns, upsert_defined_terms,
     validate_defined_terms,
 };
-use crate::error::Error;
+use crate::error::{Error, ErrorKind};
 
 /// Localized title entry stored in `anime_title`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,9 +69,9 @@ pub struct AnimeDetailsInput {
 pub(crate) fn validate_anime_details(details: &AnimeDetailsInput) -> Result<(), Error> {
     for title_entry in &details.titles {
         if title_entry.language.trim().is_empty() || title_entry.title.trim().is_empty() {
-            return Err(Error::invalid_argument(
-                "anime_title entries require non-empty language and title",
-            ));
+            return Err(Error::new(ErrorKind::InvalidArgument(
+                "anime_title entries require non-empty language and title".to_owned(),
+            )));
         }
     }
 
@@ -88,9 +88,9 @@ pub(crate) fn validate_anime_details(details: &AnimeDetailsInput) -> Result<(), 
 
     for image_entry in &details.images {
         if image_entry.url.trim().is_empty() {
-            return Err(Error::invalid_argument(
-                "anime_image entries require a non-empty url",
-            ));
+            return Err(Error::new(ErrorKind::InvalidArgument(
+                "anime_image entries require a non-empty url".to_owned(),
+            )));
         }
     }
 
@@ -104,9 +104,9 @@ pub(crate) fn validate_anime_details(details: &AnimeDetailsInput) -> Result<(), 
 /// Returns an invalid-argument error naming `field_name` when a name is blank.
 fn validate_non_empty_names(names: &[String], field_name: &str) -> Result<(), Error> {
     if names.iter().any(|name| name.trim().is_empty()) {
-        return Err(Error::invalid_argument(format!(
+        return Err(Error::new(ErrorKind::InvalidArgument(format!(
             "{field_name} entries must be non-empty"
-        )));
+        ))));
     }
     Ok(())
 }

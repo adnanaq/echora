@@ -19,6 +19,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::Error;
+use crate::error::ErrorKind;
 
 /// An event a write reports, before an [`EventEncoder`] turns it into a stored message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,20 +165,20 @@ pub struct ParkedOutboxRow {
 /// Validates that `claim_duration` is positive and fits PostgreSQL's microsecond `INTERVAL`.
 fn validate_claim_duration(claim_duration: Duration) -> Result<(), Error> {
     if claim_duration.is_zero() {
-        return Err(Error::invalid_argument(
-            "claim_duration must be greater than zero, got 0s",
-        ));
+        return Err(Error::new(ErrorKind::InvalidArgument(
+            "claim_duration must be greater than zero, got 0s".to_owned(),
+        )));
     }
     if i64::try_from(claim_duration.as_micros()).is_err() {
-        return Err(Error::invalid_argument(format!(
+        return Err(Error::new(ErrorKind::InvalidArgument(format!(
             "claim_duration {claim_duration:?} exceeds PostgreSQL INTERVAL microsecond range (max {} us)",
             i64::MAX
-        )));
+        ))));
     }
     if !claim_duration.subsec_nanos().is_multiple_of(1_000) {
-        return Err(Error::invalid_argument(format!(
+        return Err(Error::new(ErrorKind::InvalidArgument(format!(
             "claim_duration {claim_duration:?} has sub-microsecond precision, which PostgreSQL INTERVAL does not support"
-        )));
+        ))));
     }
     Ok(())
 }
@@ -308,9 +309,9 @@ pub async fn record_outbox_publish_failures(
     max_failures: i32,
 ) -> Result<Vec<ParkedOutboxRow>, Error> {
     if max_failures < 1 {
-        return Err(Error::invalid_argument(format!(
+        return Err(Error::new(ErrorKind::InvalidArgument(format!(
             "max_failures must be at least 1, got {max_failures}"
-        )));
+        ))));
     }
     if outbox_ids.is_empty() {
         return Ok(Vec::new());

@@ -52,11 +52,19 @@ The server also answers `grpc.health.v1.Health`, for the name `postgres_service.
 | Version conflict | `ABORTED` | Yes, after a fresh load |
 | Not found | `NOT_FOUND` | No |
 | Invalid argument, foreign-key violation | `INVALID_ARGUMENT` | No |
-| Unique violation, precondition failed | `FAILED_PRECONDITION` | No |
+| Unique or exclusion violation, a delete that other rows refuse, precondition failed | `FAILED_PRECONDITION` | No |
 | Corrupt stored data | `DATA_LOSS` | No |
-| Anything else | `INTERNAL` | Yes |
+| Database unavailable: no free connection, a lost connection, a shutdown, a lock timeout or a deadlock | `UNAVAILABLE` | Yes |
+| Statement timeout | `DEADLINE_EXCEEDED` | Yes |
+| Anything else, such as a missing required value | `INTERNAL` | Yes |
 
-A caller's own mistake keeps the error's message, without a backtrace. Corrupt stored data keeps it too, since the message names the entity and field to repair, and the service logs it once, as `postgres_service.stored_data.corrupt`. The request was correct and the same row fails again, so it is neither `INVALID_ARGUMENT` nor retried. For `INTERNAL` the caller only gets `internal database error`, and the service logs the real error once, as `postgres_service.database.failed`.
+A caller's own mistake keeps the error's message, without a backtrace. Corrupt stored data keeps it too, since the message names the entity and field to repair, and the service logs it once, as `postgres_service.stored_data.corrupt`. The request was correct and the same row fails again, so it is neither `INVALID_ARGUMENT` nor retried.
+
+The other failures are the service's own. The caller gets a message without PostgreSQL's text, and the service logs the real error once:
+
+- `UNAVAILABLE` names the cause, such as `no database connection became free in time`. It is logged as `postgres_service.database.unavailable`, so an alert can tell an outage from a bug.
+- `DEADLINE_EXCEEDED` says the query was canceled, and is logged as `postgres_service.statement.canceled`. It is not `UNAVAILABLE`, since a slow query repeated at once is likely to be as slow.
+- `INTERNAL` only says `internal database error`, since it is a fault in the service. It is logged as `postgres_service.database.failed`.
 
 ## Time Limits
 
@@ -64,12 +72,12 @@ A blocked or slow request ends at a known limit and gives its connection back. E
 
 | Limit | Value | What happens | Why this value |
 | --- | --- | --- | --- |
-| Lock wait (`lock_timeout`) | 5 s | PostgreSQL cancels the statement, `INTERNAL` | Saves hold their locks for well under a second, so a longer wait means the holder is stuck. It ends before the statement limit, so the logged error names the lock |
-| Free connection (`acquire_timeout`) | 5 s | The request fails, `INTERNAL` | A pool that stays full is held by slow or blocked statements, so the caller fails early and tries again later |
-| Statement (`statement_timeout`) | 10 s | PostgreSQL cancels the statement, `INTERNAL` | Far above any statement of the largest work's save, and low enough to free a connection soon |
+| Lock wait (`lock_timeout`) | 5 s | PostgreSQL cancels the statement, `UNAVAILABLE` | Saves hold their locks for well under a second, so a longer wait means the holder is stuck. It ends before the statement limit, so the logged error names the lock |
+| Free connection (`acquire_timeout`) | 5 s | The request fails, `UNAVAILABLE` | A pool that stays full is held by slow or blocked statements, so the caller fails early and tries again later |
+| Statement (`statement_timeout`) | 10 s | PostgreSQL cancels the statement, `DEADLINE_EXCEEDED` | Far above any statement of the largest work's save, and low enough to free a connection soon |
 | Request (`Server::timeout`) | 20 s | The request is dropped and its transaction rolled back, `CANCELLED` | Leaves room for a connection wait and a full statement. The Update Service gives up on its shortest calls after 30 s |
 
-Neither PostgreSQL nor `sqlx` runs a canceled statement again. The caller does, since a save is one transaction and has to run from its start. The Update Service retries both statuses. A caller that sends a shorter `grpc-timeout` gets its own limit instead of the 20 seconds. PostgreSQL does not notice that a request was dropped, so a statement still running keeps its connection until it finishes or reaches its own limit.
+Neither PostgreSQL nor `sqlx` runs a canceled statement again. The caller does, since a save is one transaction and has to run from its start. The Update Service retries all three statuses. A caller that sends a shorter `grpc-timeout` gets its own limit instead of the 20 seconds. PostgreSQL does not notice that a request was dropped, so a statement still running keeps its connection until it finishes or reaches its own limit.
 
 `postgres_db::connect_pool` sets the first three on every connection, and `src/main.rs` sets the request limit. A build fails when a changed value breaks their order.
 
