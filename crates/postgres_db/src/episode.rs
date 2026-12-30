@@ -1772,6 +1772,12 @@ mod tests {
         .unwrap();
 
         assert!(
+            delete_episode(&pool, Uuid::now_v7(), 1, None, &TestEventEncoder)
+                .await
+                .unwrap_err()
+                .is_not_found()
+        );
+        assert!(
             delete_episode(&pool, episode_id, 99, None, &TestEventEncoder)
                 .await
                 .unwrap_err()
