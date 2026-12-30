@@ -15,11 +15,12 @@ use echora_domain::{
 use postgres_db::{
     AnimeRelationsAndGraphInput, ApprovalDecision, CharacterAnime, CharacterAppearanceInput,
     CharacterMangaographyInput, DecideApprovalInput, DeleteAnimeInput, EpisodeCharacterInput,
-    EpisodeReference, Error, FetchOutcome, PageMoveInput, PageObservation, PageResponse,
-    PageSource, decide_approval, delete_anime, find_entities_by_pages, list_anime_source_pages,
-    list_character_anime, list_visible_episodes, load_anime, load_character, load_episode,
-    load_refresh_state, read_visible_anime, read_visible_character, read_visible_episode,
-    record_page_observation, relink_pages, save_anime, save_character, save_episode,
+    EpisodeReference, Error, FetchOutcome, MangaographyPage, PageMoveInput, PageObservation,
+    PageResponse, PageSource, decide_approval, delete_anime, find_entities_by_pages,
+    list_anime_source_pages, list_character_anime, list_visible_episodes, load_anime,
+    load_character, load_episode, load_refresh_state, read_visible_anime, read_visible_character,
+    read_visible_episode, record_page_observation, relink_pages, save_anime, save_character,
+    save_episode,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -637,7 +638,11 @@ async fn read_character_role_unknown_value_returns_corrupt_data_naming_entity(po
     }];
     character_save.mangaography = vec![CharacterMangaographyInput {
         role: CharacterRole::Main,
-        xrefs: build_full_source_material().xrefs,
+        pages: build_full_source_material()
+            .xrefs
+            .into_iter()
+            .map(|xref| MangaographyPage { xref, title: None })
+            .collect(),
     }];
     save_character(&pool, &character_save, &TestEventEncoder)
         .await

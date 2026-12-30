@@ -16,7 +16,7 @@ use crate::error::Error;
 
 /// A genre, tag, theme, demographic, content warning or trait, as saved or as read.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DefinedTermInput {
+pub struct DefinedTerm {
     /// Key every spelling of the word shares, such as `superpower`.
     pub key: String,
     /// The spelling saved, or the word's label when read.
@@ -52,9 +52,9 @@ impl DefinedTermColumns<'_> {
 /// repeat keeps the lower rank, then the lower spelling, the same choice the shared row
 /// makes.
 pub(crate) fn build_defined_term_columns<'defined_terms>(
-    defined_terms: impl IntoIterator<Item = &'defined_terms DefinedTermInput>,
+    defined_terms: impl IntoIterator<Item = &'defined_terms DefinedTerm>,
 ) -> DefinedTermColumns<'defined_terms> {
-    let mut best_by_key: BTreeMap<&str, &DefinedTermInput> = BTreeMap::new();
+    let mut best_by_key: BTreeMap<&str, &DefinedTerm> = BTreeMap::new();
     for defined_term in defined_terms {
         best_by_key
             .entry(defined_term.key.as_str())
@@ -86,7 +86,7 @@ pub(crate) fn build_defined_term_columns<'defined_terms>(
 ///
 /// Returns an invalid-argument error naming `field_name` and the refused defined term.
 pub(crate) fn validate_defined_terms<'defined_terms>(
-    defined_terms: impl IntoIterator<Item = &'defined_terms DefinedTermInput>,
+    defined_terms: impl IntoIterator<Item = &'defined_terms DefinedTerm>,
     field_name: &str,
 ) -> Result<(), Error> {
     for defined_term in defined_terms {
@@ -196,12 +196,8 @@ pub(crate) async fn upsert_defined_terms(
 
 /// Builds a term as the merge sends it, for unit tests across the crate.
 #[cfg(test)]
-pub(crate) fn build_test_defined_term(
-    key: &str,
-    name: &str,
-    provider_rank: i16,
-) -> DefinedTermInput {
-    DefinedTermInput {
+pub(crate) fn build_test_defined_term(key: &str, name: &str, provider_rank: i16) -> DefinedTerm {
+    DefinedTerm {
         key: key.to_owned(),
         name: name.to_owned(),
         provider_rank,

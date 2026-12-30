@@ -14,9 +14,9 @@ use echora_domain::{
     CharacterRole, EntityType, PageKey, Provider, SourceMaterialRelationType, SourceMaterialType,
 };
 use postgres_db::{
-    AnimeRelationsAndGraphInput, AnimeSourceMaterialInput, CharacterAnime,
-    CharacterAppearanceInput, CharacterMangaographyInput, FetchOutcome, PageObservation,
-    PageResponse, PageSource, SaveCharacterInput, SaveCharacterOutcome, SourceMaterialXrefInput,
+    AnimeRelationsAndGraphInput, AnimeSourceMaterial, CharacterAnime, CharacterAppearanceInput,
+    CharacterMangaographyInput, FetchOutcome, MangaographyPage, PageObservation, PageResponse,
+    PageSource, SaveCharacterInput, SaveCharacterOutcome, SourceMaterialXref,
     link_anime_source_page, list_character_anime, load_character, record_page_observation,
     save_anime, save_character,
 };
@@ -80,12 +80,14 @@ fn build_mangaography_entry(
 ) -> CharacterMangaographyInput {
     CharacterMangaographyInput {
         role,
-        xrefs: pages
+        pages: pages
             .iter()
-            .map(|&(provider, external_id)| SourceMaterialXrefInput {
-                provider,
-                external_id: external_id.to_owned(),
-                url: format!("https://{provider}.test/manga/{external_id}"),
+            .map(|&(provider, external_id)| MangaographyPage {
+                xref: SourceMaterialXref {
+                    provider,
+                    external_id: external_id.to_owned(),
+                    url: format!("https://{provider}.test/manga/{external_id}"),
+                },
                 title: None,
             })
             .collect(),
@@ -639,10 +641,12 @@ async fn save_character_invalid_fields_return_invalid_argument(pool: PgPool) {
             SaveCharacterInput {
                 mangaography: vec![CharacterMangaographyInput {
                     role: CharacterRole::Main,
-                    xrefs: vec![SourceMaterialXrefInput {
-                        provider: Provider::Mal,
-                        external_id: "13".to_owned(),
-                        url: " ".to_owned(),
+                    pages: vec![MangaographyPage {
+                        xref: SourceMaterialXref {
+                            provider: Provider::Mal,
+                            external_id: "13".to_owned(),
+                            url: " ".to_owned(),
+                        },
                         title: None,
                     }],
                 }],
@@ -1085,7 +1089,7 @@ async fn save_character_mangaography_records_pages_a_work_save_attaches(pool: Pg
         build_mangaography_entry(CharacterRole::Main, &[(Provider::AniList, "30881")]),
         build_mangaography_entry(CharacterRole::Main, &[(Provider::Mal, "881")]),
     ];
-    input.mangaography[0].xrefs[0].title = Some("CROSS EPOCH".to_owned());
+    input.mangaography[0].pages[0].title = Some("CROSS EPOCH".to_owned());
     save_character(&pool, &input, &TestEventEncoder)
         .await
         .expect("save the character");
@@ -1118,7 +1122,7 @@ async fn save_character_mangaography_records_pages_a_work_save_attaches(pool: Pg
     let anime_id = insert_unmerged_anime(&pool).await;
     let mut work_save = build_anime_save(anime_id, 1, "work-v1", Vec::new());
     work_save.relations_and_graph = AnimeRelationsAndGraphInput {
-        source_materials: vec![AnimeSourceMaterialInput {
+        source_materials: vec![AnimeSourceMaterial {
             relation_type: SourceMaterialRelationType::Other,
             title: "Cross Epoch".to_owned(),
             title_english: None,
@@ -1130,17 +1134,15 @@ async fn save_character_mangaography_records_pages_a_work_save_attaches(pool: Pg
             volumes: None,
             images: Vec::new(),
             xrefs: vec![
-                SourceMaterialXrefInput {
+                SourceMaterialXref {
                     provider: Provider::AniList,
                     external_id: "30881".to_owned(),
                     url: "https://anilist.co/manga/30881".to_owned(),
-                    title: None,
                 },
-                SourceMaterialXrefInput {
+                SourceMaterialXref {
                     provider: Provider::Mal,
                     external_id: "881".to_owned(),
                     url: "https://myanimelist.net/manga/881/Cross_Epoch".to_owned(),
-                    title: None,
                 },
             ],
         }],

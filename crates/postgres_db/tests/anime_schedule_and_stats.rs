@@ -5,10 +5,9 @@ mod support;
 use chrono::NaiveDate;
 use echora_domain::{AnimeImageType, Provider};
 use postgres_db::{
-    AnimeDetailsInput, AnimeExternalSourceInput, AnimeHiatusInput, AnimeImageInput,
-    AnimeScheduleAndStatsInput, AnimeStatisticsInput, AnimeStreamingSourceInput, AnimeThemeInput,
-    AnimeThemeSongInput, AnimeTitleInput, AnimeTrailerInput, EpisodeRangeInput, SaveAnimeInput,
-    read_visible_anime, save_anime,
+    AnimeDetailsInput, AnimeExternalSource, AnimeHiatus, AnimeImage, AnimeScheduleAndStatsInput,
+    AnimeStatistics, AnimeStreamingSource, AnimeTheme, AnimeThemeSong, AnimeTitle, AnimeTrailer,
+    EpisodeRange, SaveAnimeInput, read_visible_anime, save_anime,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -30,12 +29,12 @@ async fn save_anime_entries_without_child_lists_store_no_child_rows(pool: PgPool
     let anime_id = insert_unmerged_anime(&pool).await;
     let mut anime_save = build_anime_save(anime_id, 1, "work-v1", Vec::new());
     anime_save.schedule_and_stats = AnimeScheduleAndStatsInput {
-        opening_themes: vec![AnimeThemeSongInput {
+        opening_themes: vec![AnimeThemeSong {
             title: "Opening".to_owned(),
             artist: None,
             episode_ranges: Vec::new(),
         }],
-        streaming_sources: vec![AnimeStreamingSourceInput {
+        streaming_sources: vec![AnimeStreamingSource {
             platform: "Crunchyroll".to_owned(),
             source: "https://example.com/watch".to_owned(),
             region: None,
@@ -44,7 +43,7 @@ async fn save_anime_entries_without_child_lists_store_no_child_rows(pool: PgPool
             has_dub: None,
             subtitle_languages: Vec::new(),
         }],
-        statistics: vec![AnimeStatisticsInput {
+        statistics: vec![AnimeStatistics {
             provider: Provider::Mal,
             score: Some(8.5),
             scored_by: None,
@@ -85,29 +84,29 @@ fn build_shared_details_save(
     let mut anime_save =
         build_anime_save(anime_id, expected_version, merged_record_hash, Vec::new());
     anime_save.details = AnimeDetailsInput {
-        titles: vec![AnimeTitleInput {
+        titles: vec![AnimeTitle {
             language: "de".to_owned(),
             title: "Ein Stück".to_owned(),
         }],
-        themes: vec![AnimeThemeInput {
+        themes: vec![AnimeTheme {
             defined_term: build_defined_term("timetravel", "Time Travel", 1),
             description: Some("Characters move through time.".to_owned()),
         }],
         ..AnimeDetailsInput::default()
     };
     anime_save.schedule_and_stats = AnimeScheduleAndStatsInput {
-        trailers: vec![AnimeTrailerInput {
+        trailers: vec![AnimeTrailer {
             source: SHARED_TRAILER.to_owned(),
             title: Some("Franchise PV".to_owned()),
             thumbnail_source: Some("https://img.example.com/pv.jpg".to_owned()),
         }],
-        external_sources: vec![AnimeExternalSourceInput {
+        external_sources: vec![AnimeExternalSource {
             source: SHARED_LINK.to_owned(),
             platform: "Official Site".to_owned(),
             label: Some(link_label.to_owned()),
             language: Some("ja".to_owned()),
         }],
-        streaming_sources: vec![AnimeStreamingSourceInput {
+        streaming_sources: vec![AnimeStreamingSource {
             platform: "Crunchyroll".to_owned(),
             source: SHARED_STREAM.to_owned(),
             region: None,
@@ -302,12 +301,12 @@ async fn save_anime_one_url_given_two_platforms_returns_invalid_argument(pool: P
 #[sqlx::test(migrations = "./migrations")]
 async fn save_anime_songs_stored_as_one_row_per_song_with_their_ranges(pool: PgPool) {
     let anime_id = insert_unmerged_anime(&pool).await;
-    let build_song = |title: &str, ranges: &[(i32, Option<i32>)]| AnimeThemeSongInput {
+    let build_song = |title: &str, ranges: &[(i32, Option<i32>)]| AnimeThemeSong {
         title: title.to_owned(),
         artist: None,
         episode_ranges: ranges
             .iter()
-            .map(|&(range_start, range_end)| EpisodeRangeInput {
+            .map(|&(range_start, range_end)| EpisodeRange {
                 range_start,
                 range_end,
             })
@@ -355,7 +354,7 @@ fn build_many_shared_links_save(anime_id: Uuid, reverse_order: bool) -> SaveAnim
     }
     anime_save.details.themes = link_numbers
         .iter()
-        .map(|link_number| AnimeThemeInput {
+        .map(|link_number| AnimeTheme {
             defined_term: build_defined_term(
                 &format!("theme{link_number}"),
                 &format!("Theme {link_number}"),
@@ -367,7 +366,7 @@ fn build_many_shared_links_save(anime_id: Uuid, reverse_order: bool) -> SaveAnim
     anime_save.schedule_and_stats = AnimeScheduleAndStatsInput {
         trailers: link_numbers
             .iter()
-            .map(|link_number| AnimeTrailerInput {
+            .map(|link_number| AnimeTrailer {
                 source: format!("https://youtube.com/watch?v={link_number}"),
                 title: Some(format!("PV {link_number}")),
                 thumbnail_source: None,
@@ -375,7 +374,7 @@ fn build_many_shared_links_save(anime_id: Uuid, reverse_order: bool) -> SaveAnim
             .collect(),
         external_sources: link_numbers
             .iter()
-            .map(|link_number| AnimeExternalSourceInput {
+            .map(|link_number| AnimeExternalSource {
                 source: format!("https://example.com/link/{link_number}"),
                 platform: "Wiki".to_owned(),
                 label: None,
@@ -415,11 +414,11 @@ fn build_crossed_languages_save(
     link_language: &str,
 ) -> SaveAnimeInput {
     let mut anime_save = build_anime_save(anime_id, 1, "languages-v1", Vec::new());
-    anime_save.details.titles = vec![AnimeTitleInput {
+    anime_save.details.titles = vec![AnimeTitle {
         language: title_language.to_owned(),
         title: format!("Title in {title_language}"),
     }];
-    anime_save.schedule_and_stats.external_sources = vec![AnimeExternalSourceInput {
+    anime_save.schedule_and_stats.external_sources = vec![AnimeExternalSource {
         source: format!("https://example.com/{anime_id}"),
         platform: "Official Site".to_owned(),
         label: None,
@@ -463,7 +462,7 @@ async fn save_anime_changed_added_and_removed_songs_write_only_their_rows(pool: 
     anime_save.expected_version = 2;
     "songs-v2".clone_into(&mut anime_save.merged_record_hash);
     let opening_themes = &mut anime_save.schedule_and_stats.opening_themes;
-    opening_themes[0].episode_ranges = vec![EpisodeRangeInput {
+    opening_themes[0].episode_ranges = vec![EpisodeRange {
         range_start: 1,
         range_end: Some(3),
     }];
@@ -471,10 +470,10 @@ async fn save_anime_changed_added_and_removed_songs_write_only_their_rows(pool: 
     anime_save
         .schedule_and_stats
         .ending_themes
-        .push(AnimeThemeSongInput {
+        .push(AnimeThemeSong {
             title: "Blue".to_owned(),
             artist: Some("The Seatbelts".to_owned()),
-            episode_ranges: vec![EpisodeRangeInput {
+            episode_ranges: vec![EpisodeRange {
                 range_start: 26,
                 range_end: Some(26),
             }],
@@ -576,7 +575,7 @@ async fn read_visible_anime_text_lists_sort_by_code_point(pool: PgPool) {
         build_defined_term("supernatural", "Supernatural", 1),
         build_defined_term("superpower", "Super Power", 1),
     ]
-    .map(|defined_term| AnimeThemeInput {
+    .map(|defined_term| AnimeTheme {
         defined_term,
         description: None,
     })
@@ -621,10 +620,10 @@ async fn read_stored_images(
     .await
 }
 
-fn build_images(images: &[(AnimeImageType, &str)]) -> Vec<AnimeImageInput> {
+fn build_images(images: &[(AnimeImageType, &str)]) -> Vec<AnimeImage> {
     images
         .iter()
-        .map(|(image_type, url)| AnimeImageInput {
+        .map(|(image_type, url)| AnimeImage {
             image_type: *image_type,
             url: (*url).to_owned(),
         })
@@ -767,7 +766,7 @@ async fn save_anime_theme_shared_by_works_keeps_best_name_and_known_description(
     ] {
         let anime_id = insert_unmerged_anime(&pool).await;
         let mut anime_save = build_anime_save(anime_id, 1, "theme-v1", Vec::new());
-        anime_save.details.themes = vec![AnimeThemeInput {
+        anime_save.details.themes = vec![AnimeTheme {
             defined_term: build_defined_term("viru", name, provider_rank),
             description: description.map(str::to_owned),
         }];
@@ -799,7 +798,7 @@ async fn save_anime_two_works_improving_stored_themes_at_once_keep_both_improvem
         let build_themes = |provider_rank: i16, description: Option<&str>| -> Vec<_> {
             theme_keys
                 .iter()
-                .map(|theme_key| AnimeThemeInput {
+                .map(|theme_key| AnimeTheme {
                     defined_term: build_defined_term(
                         theme_key,
                         &format!("rank {provider_rank}"),
@@ -858,7 +857,7 @@ async fn save_anime_theme_listed_twice_keeps_best_name_and_first_description(poo
         ("Viruses", 7, Some("Outbreaks.")),
         ("Virus", 2, Some("Epidemics.")),
     ]
-    .map(|(name, provider_rank, description)| AnimeThemeInput {
+    .map(|(name, provider_rank, description)| AnimeTheme {
         defined_term: build_defined_term("viru", name, provider_rank),
         description: description.map(str::to_owned),
     })
@@ -872,7 +871,7 @@ async fn save_anime_theme_listed_twice_keeps_best_name_and_first_description(poo
             .await
             .expect("the work reads back")
             .themes,
-        [AnimeThemeInput {
+        [AnimeTheme {
             defined_term: build_defined_term("viru", "Virus", 2),
             description: Some("Outbreaks.".to_owned()),
         }]
@@ -1003,8 +1002,8 @@ fn build_hiatus(
     reason: &str,
     hiatus_from: Option<NaiveDate>,
     hiatus_until: Option<NaiveDate>,
-) -> AnimeHiatusInput {
-    AnimeHiatusInput {
+) -> AnimeHiatus {
+    AnimeHiatus {
         reason: Some(reason.to_owned()),
         hiatus_from,
         hiatus_until,
@@ -1015,8 +1014,8 @@ fn build_hiatus(
 async fn save_hiatus(
     pool: &PgPool,
     anime_save: &mut SaveAnimeInput,
-    hiatus: Option<&AnimeHiatusInput>,
-) -> Result<(Option<AnimeHiatusInput>, Vec<AnimeHiatusInput>), postgres_db::Error> {
+    hiatus: Option<&AnimeHiatus>,
+) -> Result<(Option<AnimeHiatus>, Vec<AnimeHiatus>), postgres_db::Error> {
     anime_save.merged_record_hash = format!("work-v{}", anime_save.expected_version);
     anime_save.schedule_and_stats.hiatus = hiatus.cloned();
     anime_save.expected_version = save_anime(pool, anime_save, &TestEventEncoder)

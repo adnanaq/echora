@@ -4,34 +4,35 @@ use std::collections::BTreeMap;
 
 use echora_domain::AnimeImageType;
 use postgres_db::{
-    AnimeBroadcastInput, AnimeCompanyInput, AnimeContextualRankInput, AnimeExternalSourceInput,
-    AnimeHiatusInput, AnimeImageInput, AnimeSourceMaterialInput, AnimeStatisticsInput,
-    AnimeStreamingSourceInput, AnimeThemeInput, AnimeThemeSongInput, AnimeTrailerInput,
-    DefinedTermInput, VisibleAnimeRecord, VisibleAnimeRelation, VisibleCharacterRecord,
-    VisibleEpisodeCharacter, VisibleEpisodeRecord, VisibleOgraphyEntry,
+    AnimeBroadcast, AnimeCompany, AnimeContextualRank, AnimeExternalSource, AnimeHiatus,
+    AnimeImage, AnimeSourceMaterial, AnimeStatistics, AnimeStreamingSource, AnimeTheme,
+    AnimeThemeSong, AnimeTitle, AnimeTrailer, CharacterAnime, CompanyXref, DefinedTerm,
+    EpisodeRange, EpisodeStreaming, EpisodeTitle, RelatedAnimeSummary, SourceMaterialXref,
+    VisibleAnimeRecord, VisibleAnimeRelation, VisibleCharacterRecord, VisibleEpisodeCharacter,
+    VisibleEpisodeRecord, VisibleOgraphyEntry,
 };
 
 use crate::anime_mapping::to_proto_timestamp;
 use crate::service::postgres_service_proto::v1::{VisibleAnime, VisibleCharacter, VisibleEpisode};
 use crate::service::shared_proto::v1::{
-    AiredDates, Anime, AnimeHiatus, AnimeImages, AnimeRating, AnimeSeason, AnimeStatus, AnimeType,
-    Broadcast, Character, CharacterRole, CompanyEntry, CompanyRole, ContextualRank, DefinedTerm,
-    EntityType as ProtoEntityType, Episode, EpisodeCharacter, EpisodeRange, ExternalLink, Ography,
-    RelatedAnime, RelatedAnimeList, RelatedSourceMaterial, RelatedSourceMaterialList,
-    ScoreCalculations, SourceMaterialType, Statistics, StreamingEntry, ThemeEntry, ThemeSong,
-    TrailerEntry,
+    AiredDates, Anime, AnimeHiatus as ProtoAnimeHiatus, AnimeImages, AnimeRating, AnimeSeason,
+    AnimeStatus, AnimeType, Broadcast, Character, CharacterRole, CompanyEntry, CompanyRole,
+    ContextualRank, DefinedTerm as ProtoDefinedTerm, EntityType as ProtoEntityType, Episode,
+    EpisodeCharacter, EpisodeRange as ProtoEpisodeRange, ExternalLink, Ography, RelatedAnime,
+    RelatedAnimeList, RelatedSourceMaterial, RelatedSourceMaterialList, ScoreCalculations,
+    SourceMaterialType, Statistics, StreamingEntry, ThemeEntry, ThemeSong, TrailerEntry,
 };
 
 /// Converts stored defined terms to proto defined terms: the key, the word's one label and its rank.
-pub(crate) fn build_defined_term_entries(defined_terms: Vec<DefinedTermInput>) -> Vec<DefinedTerm> {
+pub(crate) fn build_defined_term_entries(defined_terms: Vec<DefinedTerm>) -> Vec<ProtoDefinedTerm> {
     defined_terms
         .into_iter()
         .map(
-            |DefinedTermInput {
+            |DefinedTerm {
                  key,
                  name,
                  provider_rank,
-             }| DefinedTerm {
+             }| ProtoDefinedTerm {
                 name,
                 key: Some(key),
                 provider_rank: Some(i32::from(provider_rank)),
@@ -41,15 +42,25 @@ pub(crate) fn build_defined_term_entries(defined_terms: Vec<DefinedTermInput>) -
 }
 
 /// Converts stored themes into [`ThemeEntry`] messages, in the same order.
-fn build_theme_entries(themes: Vec<AnimeThemeInput>) -> Vec<ThemeEntry> {
+fn build_theme_entries(themes: Vec<AnimeTheme>) -> Vec<ThemeEntry> {
     themes
         .into_iter()
-        .map(|theme| ThemeEntry {
-            name: theme.defined_term.name,
-            description: theme.description,
-            key: Some(theme.defined_term.key),
-            provider_rank: Some(i32::from(theme.defined_term.provider_rank)),
-        })
+        .map(
+            |AnimeTheme {
+                 defined_term:
+                     DefinedTerm {
+                         key,
+                         name,
+                         provider_rank,
+                     },
+                 description,
+             }| ThemeEntry {
+                name,
+                description,
+                key: Some(key),
+                provider_rank: Some(i32::from(provider_rank)),
+            },
+        )
         .collect()
 }
 
@@ -58,81 +69,134 @@ fn build_theme_entries(themes: Vec<AnimeThemeInput>) -> Vec<ThemeEntry> {
     clippy::cast_possible_truncation,
     reason = "proto score fields are f32, and stored scores hold two decimals between 0 and 10"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "every record field is destructured by name, so a new field fails the build"
+)]
 pub(crate) fn build_visible_anime(record: VisibleAnimeRecord) -> VisibleAnime {
-    let aired_dates =
-        (record.aired_from.is_some() || record.aired_to.is_some()).then(|| AiredDates {
-            aired_from: record.aired_from.map(to_proto_timestamp),
-            aired_to: record.aired_to.map(to_proto_timestamp),
-        });
-    let score = (record.score_weighted.is_some()
-        || record.score_mean.is_some()
-        || record.score_median.is_some())
-    .then(|| ScoreCalculations {
-        weighted: record.score_weighted.map(|score| score as f32),
-        mean: record.score_mean.map(|score| score as f32),
-        median: record.score_median.map(|score| score as f32),
+    let VisibleAnimeRecord {
+        anime_id,
+        version,
+        next_refresh_at,
+        title,
+        title_english,
+        title_japanese,
+        anime_type,
+        status,
+        rating,
+        season,
+        source_material,
+        year,
+        month,
+        episode_count,
+        duration_seconds,
+        is_nsfw,
+        country_of_origin,
+        synopsis,
+        plot,
+        setting,
+        spoilers,
+        aired_from,
+        aired_to,
+        score_weighted,
+        score_mean,
+        score_median,
+        titles,
+        synonyms,
+        genres,
+        atmosphere,
+        mood,
+        themes,
+        demographics,
+        content_warnings,
+        tags,
+        sources,
+        partial_sources,
+        images,
+        opening_themes,
+        ending_themes,
+        trailers,
+        external_sources,
+        streaming_sources,
+        statistics,
+        broadcast,
+        hiatus,
+        past_hiatuses,
+        related_anime,
+        related_source_material,
+        companies,
+    } = record;
+    let aired_dates = (aired_from.is_some() || aired_to.is_some()).then(|| AiredDates {
+        aired_from: aired_from.map(to_proto_timestamp),
+        aired_to: aired_to.map(to_proto_timestamp),
     });
+    let score =
+        (score_weighted.is_some() || score_mean.is_some() || score_median.is_some()).then(|| {
+            ScoreCalculations {
+                weighted: score_weighted.map(|score| score as f32),
+                mean: score_mean.map(|score| score as f32),
+                median: score_median.map(|score| score as f32),
+            }
+        });
 
     let anime = Anime {
-        id: record.anime_id.to_string(),
+        id: anime_id.to_string(),
         entity_type: ProtoEntityType::Anime as i32,
-        title: record.title,
-        title_english: record.title_english,
-        title_japanese: record.title_japanese,
-        r#type: AnimeType::from(record.anime_type).into(),
-        status: AnimeStatus::from(record.status).into(),
-        rating: Some(AnimeRating::from(record.rating).into()),
-        season: record.season.map(|season| AnimeSeason::from(season).into()),
-        source_material: record
-            .source_material
+        title,
+        title_english,
+        title_japanese,
+        r#type: AnimeType::from(anime_type).into(),
+        status: AnimeStatus::from(status).into(),
+        rating: Some(AnimeRating::from(rating).into()),
+        season: season.map(|season| AnimeSeason::from(season).into()),
+        source_material: source_material
             .map(|source_material| SourceMaterialType::from(source_material).into()),
-        year: record.year.map(i32::from),
-        month: record.month.map(i32::from),
-        episode_count: record.episode_count,
-        duration_seconds: record.duration_seconds,
-        is_nsfw: record.is_nsfw,
-        country_of_origin: record.country_of_origin,
-        synopsis: record.synopsis,
-        plot: record.plot,
-        setting: record.setting,
-        spoilers: record.spoilers,
-        atmosphere: record.atmosphere,
-        mood: record.mood,
-        titles: record
-            .titles
+        year: year.map(i32::from),
+        month: month.map(i32::from),
+        episode_count,
+        duration_seconds,
+        is_nsfw,
+        country_of_origin,
+        synopsis,
+        plot,
+        setting,
+        spoilers,
+        atmosphere,
+        mood,
+        titles: titles
             .into_iter()
-            .map(|title| (title.language, title.title))
+            .map(|AnimeTitle { language, title }| (language, title))
             .collect(),
-        synonyms: record.synonyms,
-        genres: build_defined_term_entries(record.genres),
-        themes: build_theme_entries(record.themes),
-        demographics: build_defined_term_entries(record.demographics),
-        content_warnings: build_defined_term_entries(record.content_warnings),
-        tags: build_defined_term_entries(record.tags),
-        sources: record.sources,
-        partial_sources: record.partial_sources,
-        images: Some(build_anime_images(record.images)),
-        opening_themes: build_theme_songs(record.opening_themes),
-        ending_themes: build_theme_songs(record.ending_themes),
-        trailers: build_trailers(record.trailers),
-        external_sources: build_external_links(record.external_sources),
-        streaming_sources: build_streaming_entries(record.streaming_sources),
-        statistics: build_statistics(record.statistics),
-        broadcast: record.broadcast.map(build_broadcast),
-        hiatus: record.hiatus.map(build_hiatus),
+        synonyms,
+        genres: build_defined_term_entries(genres),
+        themes: build_theme_entries(themes),
+        demographics: build_defined_term_entries(demographics),
+        content_warnings: build_defined_term_entries(content_warnings),
+        tags: build_defined_term_entries(tags),
+        sources,
+        partial_sources,
+        images: Some(build_anime_images(images)),
+        opening_themes: build_theme_songs(opening_themes),
+        ending_themes: build_theme_songs(ending_themes),
+        trailers: build_trailers(trailers),
+        external_sources: build_external_links(external_sources),
+        streaming_sources: build_streaming_entries(streaming_sources),
+        statistics: build_statistics(statistics),
+        broadcast: broadcast.map(build_broadcast),
+        hiatus: hiatus.map(build_hiatus),
         aired_dates,
         score,
-        related_anime: build_related_anime(record.related_anime),
-        related_source_material: build_related_source_material(record.related_source_material),
-        companies: build_company_entries(record.companies),
+        related_anime: build_related_anime(related_anime),
+        related_source_material: build_related_source_material(related_source_material),
+        companies: build_company_entries(companies),
         production_staff: None,
     };
 
     VisibleAnime {
         anime: Some(anime),
-        version: record.version,
-        next_refresh_at: record.next_refresh_at.map(to_proto_timestamp),
-        past_hiatuses: record.past_hiatuses.into_iter().map(build_hiatus).collect(),
+        version,
+        next_refresh_at: next_refresh_at.map(to_proto_timestamp),
+        past_hiatuses: past_hiatuses.into_iter().map(build_hiatus).collect(),
     }
 }
 
@@ -142,48 +206,68 @@ pub(crate) fn build_visible_anime(record: VisibleAnimeRecord) -> VisibleAnime {
     reason = "proto score fields are f32, and stored scores hold two decimals between 0 and 10"
 )]
 pub(crate) fn build_visible_episode(record: VisibleEpisodeRecord) -> VisibleEpisode {
-    let characters = record
-        .characters
+    let VisibleEpisodeRecord {
+        episode_id,
+        anime_id,
+        version,
+        next_refresh_at,
+        episode_number,
+        season_number,
+        title,
+        title_japanese,
+        title_romaji,
+        synopsis,
+        spoilers,
+        aired_at,
+        duration_seconds,
+        is_filler,
+        is_recap,
+        score,
+        titles,
+        images,
+        streaming,
+        sources,
+        characters,
+    } = record;
+    let characters = characters
         .into_iter()
         .map(build_episode_character)
         .collect();
 
     let episode = Episode {
-        aired_at: record.aired_at.map(to_proto_timestamp),
-        anime_id: Some(record.anime_id.to_string()),
-        duration_seconds: record.duration_seconds,
-        episode_number: record.episode_number,
-        is_filler: record.is_filler,
-        id: Some(record.episode_id.to_string()),
+        aired_at: aired_at.map(to_proto_timestamp),
+        anime_id: Some(anime_id.to_string()),
+        duration_seconds,
+        episode_number,
+        is_filler,
+        id: Some(episode_id.to_string()),
         entity_type: ProtoEntityType::Episode as i32,
-        is_recap: record.is_recap,
-        score: record.score.map(|score| score as f32),
-        season_number: record.season_number,
-        synopsis: record.synopsis,
-        spoilers: record.spoilers,
-        title: record.title,
-        title_japanese: record.title_japanese,
-        title_romaji: record.title_romaji,
-        images: record.images,
-        streaming: record
-            .streaming
+        is_recap,
+        score: score.map(|score| score as f32),
+        season_number,
+        synopsis,
+        spoilers,
+        title,
+        title_japanese,
+        title_romaji,
+        images,
+        streaming: streaming
             .into_iter()
-            .map(|streaming| (streaming.platform, streaming.source))
+            .map(|EpisodeStreaming { platform, source }| (platform, source))
             .collect(),
-        sources: record.sources,
+        sources,
         characters,
         staff: Vec::new(),
-        titles: record
-            .titles
+        titles: titles
             .into_iter()
-            .map(|title| (title.language, title.title))
+            .map(|EpisodeTitle { language, title }| (language, title))
             .collect(),
     };
 
     VisibleEpisode {
         episode: Some(episode),
-        version: record.version,
-        next_refresh_at: record.next_refresh_at.map(to_proto_timestamp),
+        version,
+        next_refresh_at: next_refresh_at.map(to_proto_timestamp),
     }
 }
 
@@ -192,42 +276,62 @@ pub(crate) fn build_visible_episode(record: VisibleEpisodeRecord) -> VisibleEpis
 /// `roles` lists each distinct role once, in the order of the character's most prominent role
 /// per work, and `anime_ids` lists the visible works in the same order.
 pub(crate) fn build_visible_character(record: VisibleCharacterRecord) -> VisibleCharacter {
+    let VisibleCharacterRecord {
+        character_id,
+        version,
+        next_refresh_at,
+        name,
+        name_native,
+        description,
+        spoilers,
+        favorites,
+        name_variations,
+        nicknames,
+        traits,
+        images,
+        attributes,
+        spoiler_attributes,
+        sources,
+        anime,
+        animeography,
+        mangaography,
+    } = record;
     let mut roles = Vec::new();
-    let mut anime_ids = Vec::with_capacity(record.anime.len());
-    for character_anime in record.anime {
-        let role = CharacterRole::from(character_anime.role).into();
+    let mut anime_ids = Vec::with_capacity(anime.len());
+    for CharacterAnime { anime_id, role } in anime {
+        let role = CharacterRole::from(role).into();
         if !roles.contains(&role) {
             roles.push(role);
         }
-        anime_ids.push(character_anime.anime_id.to_string());
+        anime_ids.push(anime_id.to_string());
     }
 
     let character = Character {
-        description: record.description,
-        favorites: record.favorites.map(i64::from),
-        id: Some(record.character_id.to_string()),
+        description,
+        favorites: favorites.map(i64::from),
+        id: Some(character_id.to_string()),
         entity_type: ProtoEntityType::Character as i32,
-        name: record.name,
-        name_native: record.name_native,
+        name,
+        name_native,
         roles,
         anime_ids,
-        animeography: build_ography(record.animeography),
-        traits: build_defined_term_entries(record.traits),
-        images: record.images,
-        mangaography: build_ography(record.mangaography),
-        name_variations: record.name_variations,
-        nicknames: record.nicknames,
-        sources: record.sources,
+        animeography: build_ography(animeography),
+        traits: build_defined_term_entries(traits),
+        images,
+        mangaography: build_ography(mangaography),
+        name_variations,
+        nicknames,
+        sources,
         voice_actors: Vec::new(),
-        attributes: record.attributes,
-        spoiler_attributes: record.spoiler_attributes,
-        spoilers: record.spoilers,
+        attributes,
+        spoiler_attributes,
+        spoilers,
     };
 
     VisibleCharacter {
         character: Some(character),
-        version: record.version,
-        next_refresh_at: record.next_refresh_at.map(to_proto_timestamp),
+        version,
+        next_refresh_at: next_refresh_at.map(to_proto_timestamp),
     }
 }
 
@@ -236,10 +340,15 @@ pub(crate) fn build_visible_character(record: VisibleCharacterRecord) -> Visible
 /// The name is the visible character's, or otherwise the name the character's page gives,
 /// and is empty while neither is stored.
 fn build_episode_character(episode_character: VisibleEpisodeCharacter) -> EpisodeCharacter {
+    let VisibleEpisodeCharacter {
+        name,
+        role,
+        sources,
+    } = episode_character;
     EpisodeCharacter {
-        name: episode_character.name.unwrap_or_default(),
-        role: CharacterRole::from(episode_character.role).into(),
-        sources: episode_character.sources,
+        name: name.unwrap_or_default(),
+        role: CharacterRole::from(role).into(),
+        sources,
         voice_actors: Vec::new(),
     }
 }
@@ -251,18 +360,24 @@ fn build_episode_character(episode_character: VisibleEpisodeCharacter) -> Episod
 fn build_ography(ography_entries: Vec<VisibleOgraphyEntry>) -> Vec<Ography> {
     ography_entries
         .into_iter()
-        .map(|ography_entry| Ography {
-            title: ography_entry.title.unwrap_or_default(),
-            role: CharacterRole::from(ography_entry.role).into(),
-            sources: ography_entry.sources,
-        })
+        .map(
+            |VisibleOgraphyEntry {
+                 title,
+                 role,
+                 sources,
+             }| Ography {
+                title: title.unwrap_or_default(),
+                role: CharacterRole::from(role).into(),
+                sources,
+            },
+        )
         .collect()
 }
 
 /// Groups a work's images into cover, poster and banner lists.
-fn build_anime_images(anime_images: Vec<AnimeImageInput>) -> AnimeImages {
+fn build_anime_images(anime_images: Vec<AnimeImage>) -> AnimeImages {
     let mut images = AnimeImages::default();
-    for AnimeImageInput { image_type, url } in anime_images {
+    for AnimeImage { image_type, url } in anime_images {
         let image_list = match image_type {
             AnimeImageType::Cover => &mut images.covers,
             AnimeImageType::Poster => &mut images.posters,
@@ -274,62 +389,95 @@ fn build_anime_images(anime_images: Vec<AnimeImageInput>) -> AnimeImages {
 }
 
 /// Converts stored opening or ending theme songs into protobuf [`ThemeSong`] entries.
-fn build_theme_songs(songs: Vec<AnimeThemeSongInput>) -> Vec<ThemeSong> {
+fn build_theme_songs(songs: Vec<AnimeThemeSong>) -> Vec<ThemeSong> {
     songs
         .into_iter()
-        .map(|song| ThemeSong {
-            title: song.title,
-            artist: song.artist,
-            episodes: song
-                .episode_ranges
-                .into_iter()
-                .map(|range| EpisodeRange {
-                    range_start: range.range_start,
-                    range_end: range.range_end,
-                })
-                .collect(),
-        })
+        .map(
+            |AnimeThemeSong {
+                 title,
+                 artist,
+                 episode_ranges,
+             }| ThemeSong {
+                title,
+                artist,
+                episodes: episode_ranges
+                    .into_iter()
+                    .map(
+                        |EpisodeRange {
+                             range_start,
+                             range_end,
+                         }| ProtoEpisodeRange {
+                            range_start,
+                            range_end,
+                        },
+                    )
+                    .collect(),
+            },
+        )
         .collect()
 }
 
-/// Converts stored trailer inputs into protobuf [`TrailerEntry`] messages.
-fn build_trailers(trailers: Vec<AnimeTrailerInput>) -> Vec<TrailerEntry> {
+/// Converts stored trailers into protobuf [`TrailerEntry`] messages.
+fn build_trailers(trailers: Vec<AnimeTrailer>) -> Vec<TrailerEntry> {
     trailers
         .into_iter()
-        .map(|trailer| TrailerEntry {
-            title: trailer.title,
-            thumbnail_source: trailer.thumbnail_source,
-            source: Some(trailer.source),
-        })
+        .map(
+            |AnimeTrailer {
+                 source,
+                 title,
+                 thumbnail_source,
+             }| TrailerEntry {
+                title,
+                thumbnail_source,
+                source: Some(source),
+            },
+        )
         .collect()
 }
 
 /// Converts stored external links into protobuf [`ExternalLink`] messages.
-fn build_external_links(sources: Vec<AnimeExternalSourceInput>) -> Vec<ExternalLink> {
+fn build_external_links(sources: Vec<AnimeExternalSource>) -> Vec<ExternalLink> {
     sources
         .into_iter()
-        .map(|source| ExternalLink {
-            platform: source.platform,
-            source: source.source,
-            label: source.label,
-            language: source.language,
-        })
+        .map(
+            |AnimeExternalSource {
+                 source,
+                 platform,
+                 label,
+                 language,
+             }| ExternalLink {
+                platform,
+                source,
+                label,
+                language,
+            },
+        )
         .collect()
 }
 
 /// Converts stored streaming sources into protobuf [`StreamingEntry`] messages.
-fn build_streaming_entries(sources: Vec<AnimeStreamingSourceInput>) -> Vec<StreamingEntry> {
+fn build_streaming_entries(sources: Vec<AnimeStreamingSource>) -> Vec<StreamingEntry> {
     sources
         .into_iter()
-        .map(|source| StreamingEntry {
-            platform: source.platform,
-            source: source.source,
-            region: source.region,
-            is_free: source.is_free,
-            is_premium_required: source.is_premium_required,
-            has_dub: source.has_dub,
-            subtitle_languages: source.subtitle_languages,
-        })
+        .map(
+            |AnimeStreamingSource {
+                 platform,
+                 source,
+                 region,
+                 is_free,
+                 is_premium_required,
+                 has_dub,
+                 subtitle_languages,
+             }| StreamingEntry {
+                platform,
+                source,
+                region,
+                is_free,
+                is_premium_required,
+                has_dub,
+                subtitle_languages,
+            },
+        )
         .collect()
 }
 
@@ -338,77 +486,104 @@ fn build_streaming_entries(sources: Vec<AnimeStreamingSourceInput>) -> Vec<Strea
     clippy::cast_possible_truncation,
     reason = "proto score fields are f32, and stored scores hold two decimals between 0 and 10"
 )]
-fn build_statistics(stats: Vec<AnimeStatisticsInput>) -> BTreeMap<String, Statistics> {
+fn build_statistics(stats: Vec<AnimeStatistics>) -> BTreeMap<String, Statistics> {
     stats
         .into_iter()
-        .map(|stat| {
-            let contextual_ranks = stat
-                .contextual_ranks
-                .into_iter()
-                .map(build_contextual_rank)
-                .collect();
-            (
-                stat.provider.as_str().to_owned(),
-                Statistics {
-                    score: stat.score.map(|val| val as f32),
-                    scored_by: stat.scored_by.map(i64::from),
-                    members: stat.members.map(i64::from),
-                    favorites: stat.favorites.map(i64::from),
-                    rank: stat.rank.map(i64::from),
-                    popularity: stat.popularity.map(i64::from),
-                    contextual_ranks,
-                },
-            )
-        })
+        .map(
+            |AnimeStatistics {
+                 provider,
+                 score,
+                 scored_by,
+                 members,
+                 favorites,
+                 rank,
+                 popularity,
+                 contextual_ranks,
+             }| {
+                let contextual_ranks = contextual_ranks
+                    .into_iter()
+                    .map(build_contextual_rank)
+                    .collect();
+                (
+                    provider.as_str().to_owned(),
+                    Statistics {
+                        score: score.map(|val| val as f32),
+                        scored_by: scored_by.map(i64::from),
+                        members: members.map(i64::from),
+                        favorites: favorites.map(i64::from),
+                        rank: rank.map(i64::from),
+                        popularity: popularity.map(i64::from),
+                        contextual_ranks,
+                    },
+                )
+            },
+        )
         .collect()
 }
 
 /// Converts a single contextual ranking entry into a protobuf [`ContextualRank`].
-fn build_contextual_rank(rank: AnimeContextualRankInput) -> ContextualRank {
+fn build_contextual_rank(rank: AnimeContextualRank) -> ContextualRank {
+    let AnimeContextualRank {
+        context,
+        rank,
+        is_all_time,
+        format,
+        season,
+        year,
+    } = rank;
     ContextualRank {
-        context: rank.context,
-        rank: rank.rank,
-        is_all_time: rank.is_all_time,
-        format: rank.format,
-        season: rank.season.map(|season| season.as_str().to_owned()),
-        year: rank.year.map(i32::from),
+        context,
+        rank,
+        is_all_time,
+        format,
+        season: season.map(|season| season.as_str().to_owned()),
+        year: year.map(i32::from),
     }
 }
 
 /// Converts a stored broadcast schedule into a protobuf [`Broadcast`].
-fn build_broadcast(broadcast: AnimeBroadcastInput) -> Broadcast {
+fn build_broadcast(broadcast: AnimeBroadcast) -> Broadcast {
+    let AnimeBroadcast {
+        weekday,
+        timezone,
+        jp_time,
+        sub_time,
+        dub_time,
+        sub_delay_days,
+        dub_delay_days,
+        premiere_jp,
+        premiere_sub,
+        premiere_dub,
+        next_episode_at,
+        next_episode_number,
+    } = broadcast;
     Broadcast {
-        day: broadcast.weekday.map(i32::from),
-        timezone: broadcast.timezone,
-        jp_time: broadcast
-            .jp_time
-            .map(|time| time.format("%H:%M:%S").to_string()),
-        sub_time: broadcast
-            .sub_time
-            .map(|time| time.format("%H:%M:%S").to_string()),
-        dub_time: broadcast
-            .dub_time
-            .map(|time| time.format("%H:%M:%S").to_string()),
-        sub_delay_days: broadcast.sub_delay_days,
-        dub_delay_days: broadcast.dub_delay_days,
-        premiere_jp: broadcast.premiere_jp.map(to_proto_timestamp),
-        premiere_sub: broadcast.premiere_sub.map(to_proto_timestamp),
-        premiere_dub: broadcast.premiere_dub.map(to_proto_timestamp),
-        next_episode_at: broadcast.next_episode_at.map(to_proto_timestamp),
-        next_episode_number: broadcast.next_episode_number,
+        day: weekday.map(i32::from),
+        timezone,
+        jp_time: jp_time.map(|time| time.format("%H:%M:%S").to_string()),
+        sub_time: sub_time.map(|time| time.format("%H:%M:%S").to_string()),
+        dub_time: dub_time.map(|time| time.format("%H:%M:%S").to_string()),
+        sub_delay_days,
+        dub_delay_days,
+        premiere_jp: premiere_jp.map(to_proto_timestamp),
+        premiere_sub: premiere_sub.map(to_proto_timestamp),
+        premiere_dub: premiere_dub.map(to_proto_timestamp),
+        next_episode_at: next_episode_at.map(to_proto_timestamp),
+        next_episode_number,
     }
 }
 
-/// Converts a stored hiatus into a protobuf [`AnimeHiatus`].
-fn build_hiatus(hiatus: AnimeHiatusInput) -> AnimeHiatus {
-    AnimeHiatus {
-        reason: hiatus.reason,
-        hiatus_from: hiatus
-            .hiatus_from
-            .map(|date| date.format("%Y-%m-%d").to_string()),
-        hiatus_until: hiatus
-            .hiatus_until
-            .map(|date| date.format("%Y-%m-%d").to_string()),
+/// Converts a stored hiatus into a protobuf [`AnimeHiatus`](ProtoAnimeHiatus).
+fn build_hiatus(hiatus: AnimeHiatus) -> ProtoAnimeHiatus {
+    let AnimeHiatus {
+        reason,
+        hiatus_from,
+        hiatus_until,
+    } = hiatus;
+    ProtoAnimeHiatus {
+        reason,
+        hiatus_from: hiatus_from.map(|date| date.format("%Y-%m-%d").to_string()),
+        hiatus_until: hiatus_until.map(|date| date.format("%Y-%m-%d").to_string()),
     }
 }
 
@@ -426,15 +601,23 @@ fn build_related_anime(relations: Vec<VisibleAnimeRelation>) -> BTreeMap<String,
     } in relations
     {
         let related_entry = match target_anime {
-            Some(target_anime) => RelatedAnime {
-                title: target_anime.title,
-                r#type: AnimeType::from(target_anime.anime_type).into(),
+            // The proto message has no field for the related work's ID.
+            Some(RelatedAnimeSummary {
+                anime_id: _,
+                title,
+                anime_type,
+                status,
+                year,
+                episode_count,
+            }) => RelatedAnime {
+                title,
+                r#type: AnimeType::from(anime_type).into(),
                 sources: target_page_sources,
-                status: Some(AnimeStatus::from(target_anime.status).into()),
-                year: target_anime.year.map(i32::from),
+                status: Some(AnimeStatus::from(status).into()),
+                year: year.map(i32::from),
                 score: None,
                 images: Vec::new(),
-                episode_count: Some(target_anime.episode_count),
+                episode_count: Some(episode_count),
             },
             None => RelatedAnime {
                 title: target_page_title.unwrap_or_default(),
@@ -462,24 +645,42 @@ fn build_related_anime(relations: Vec<VisibleAnimeRelation>) -> BTreeMap<String,
     reason = "proto score fields are f32, and stored scores hold two decimals between 0 and 10"
 )]
 fn build_related_source_material(
-    source_materials: Vec<AnimeSourceMaterialInput>,
+    source_materials: Vec<AnimeSourceMaterial>,
 ) -> BTreeMap<String, RelatedSourceMaterialList> {
     let mut related_source_material: BTreeMap<String, RelatedSourceMaterialList> = BTreeMap::new();
-    for source_material in source_materials {
+    // The proto message has no field for the English and Japanese titles.
+    for AnimeSourceMaterial {
+        relation_type,
+        title,
+        title_english: _,
+        title_japanese: _,
+        source_material_type,
+        status,
+        score,
+        chapters,
+        volumes,
+        images,
+        xrefs,
+    } in source_materials
+    {
         let related_entry = RelatedSourceMaterial {
-            title: source_material.title,
-            r#type: SourceMaterialType::from(source_material.source_material_type).into(),
-            sources: sort_sources(source_material.xrefs.into_iter().map(|xref| xref.url)),
-            status: source_material
-                .status
-                .map(|status| AnimeStatus::from(status).into()),
-            score: source_material.score.map(|score| score as f32),
-            images: source_material.images,
-            chapters: source_material.chapters,
-            volumes: source_material.volumes,
+            title,
+            r#type: SourceMaterialType::from(source_material_type).into(),
+            sources: sort_sources(xrefs.into_iter().map(
+                |SourceMaterialXref {
+                     provider: _,
+                     external_id: _,
+                     url,
+                 }| url,
+            )),
+            status: status.map(|status| AnimeStatus::from(status).into()),
+            score: score.map(|score| score as f32),
+            images,
+            chapters,
+            volumes,
         };
         related_source_material
-            .entry(source_material.relation_type.as_str().to_owned())
+            .entry(relation_type.as_str().to_owned())
             .or_default()
             .items
             .push(related_entry);
@@ -499,29 +700,34 @@ fn sort_sources(urls: impl Iterator<Item = String>) -> Vec<String> {
 }
 
 /// Converts a work's companies into [`CompanyEntry`] messages, one per company.
-fn build_company_entries(companies: Vec<AnimeCompanyInput>) -> Vec<CompanyEntry> {
+fn build_company_entries(companies: Vec<AnimeCompany>) -> Vec<CompanyEntry> {
     companies
         .into_iter()
-        .map(|company| CompanyEntry {
-            name: company.name,
-            description: company.description,
-            sources: sort_sources(company.xrefs.into_iter().map(|xref| xref.url)),
-            roles: company
-                .roles
-                .into_iter()
-                .map(|role| CompanyRole::from(role).into())
-                .collect(),
-        })
+        .map(
+            |AnimeCompany {
+                 name,
+                 description,
+                 roles,
+                 xrefs,
+             }| CompanyEntry {
+                name,
+                description,
+                sources: sort_sources(
+                    xrefs
+                        .into_iter()
+                        .map(|CompanyXref { provider: _, url }| url),
+                ),
+                roles: roles
+                    .into_iter()
+                    .map(|role| CompanyRole::from(role).into())
+                    .collect(),
+            },
+        )
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
-    use postgres_db::{
-        CharacterAnime, CompanyXrefInput, EpisodeStreamingInput, RelatedAnimeSummary,
-        SourceMaterialXrefInput,
-    };
-
     use uuid::Uuid;
 
     use super::*;
@@ -573,11 +779,11 @@ mod tests {
             sources: vec!["https://myanimelist.net/anime/1/Cowboy_Bebop".to_owned()],
             partial_sources: Vec::new(),
             images: vec![
-                AnimeImageInput {
+                AnimeImage {
                     image_type: AnimeImageType::Cover,
                     url: "https://cdn.example/cover.jpg".to_owned(),
                 },
-                AnimeImageInput {
+                AnimeImage {
                     image_type: AnimeImageType::Banner,
                     url: "https://cdn.example/banner.jpg".to_owned(),
                 },
@@ -629,7 +835,7 @@ mod tests {
                 target_anime: None,
             },
         ];
-        record.related_source_material = vec![AnimeSourceMaterialInput {
+        record.related_source_material = vec![AnimeSourceMaterial {
             relation_type: echora_domain::SourceMaterialRelationType::Adaptation,
             title: "Manga".to_owned(),
             title_english: None,
@@ -640,21 +846,20 @@ mod tests {
             chapters: Some(10),
             volumes: None,
             images: vec!["https://cdn.example/manga.jpg".to_owned()],
-            xrefs: vec![SourceMaterialXrefInput {
+            xrefs: vec![SourceMaterialXref {
                 provider: echora_domain::Provider::Mal,
                 external_id: "100".to_owned(),
                 url: "https://myanimelist.net/manga/100".to_owned(),
-                title: None,
             }],
         }];
-        record.companies = vec![AnimeCompanyInput {
+        record.companies = vec![AnimeCompany {
             name: "Sunrise".to_owned(),
             description: Some("Studio".to_owned()),
             roles: vec![
                 echora_domain::CompanyRole::Producer,
                 echora_domain::CompanyRole::Studio,
             ],
-            xrefs: vec![CompanyXrefInput {
+            xrefs: vec![CompanyXref {
                 provider: echora_domain::Provider::Mal,
                 url: "https://myanimelist.net/anime/producer/14".to_owned(),
             }],
@@ -754,12 +959,12 @@ mod tests {
             is_filler: false,
             is_recap: false,
             score: None,
-            titles: vec![postgres_db::EpisodeTitleInput {
+            titles: vec![EpisodeTitle {
                 language: "en".to_owned(),
                 title: "Asteroid Blues".to_owned(),
             }],
             images: Vec::new(),
-            streaming: vec![EpisodeStreamingInput {
+            streaming: vec![EpisodeStreaming {
                 platform: "Crunchyroll".to_owned(),
                 source: "https://crunchyroll.com/cb/1".to_owned(),
             }],
@@ -916,42 +1121,42 @@ mod tests {
         record.aired_from = Some(aired_from);
         record.score_weighted = Some(8.5);
         record.score_median = Some(9.0);
-        record.titles = vec![postgres_db::AnimeTitleInput {
+        record.titles = vec![AnimeTitle {
             language: "ja".to_owned(),
             title: "カウボーイビバップ".to_owned(),
         }];
-        record.themes = vec![postgres_db::AnimeThemeInput {
-            defined_term: DefinedTermInput {
+        record.themes = vec![AnimeTheme {
+            defined_term: DefinedTerm {
                 key: "space".to_owned(),
                 name: "Space".to_owned(),
                 provider_rank: 2,
             },
             description: Some("Outer space".to_owned()),
         }];
-        record.images = vec![AnimeImageInput {
+        record.images = vec![AnimeImage {
             image_type: AnimeImageType::Poster,
             url: "https://cdn.example/poster.jpg".to_owned(),
         }];
-        record.opening_themes = vec![AnimeThemeSongInput {
+        record.opening_themes = vec![AnimeThemeSong {
             title: "Tank!".to_owned(),
             artist: Some("The Seatbelts".to_owned()),
-            episode_ranges: vec![postgres_db::EpisodeRangeInput {
+            episode_ranges: vec![EpisodeRange {
                 range_start: 1,
                 range_end: Some(26),
             }],
         }];
-        record.trailers = vec![AnimeTrailerInput {
+        record.trailers = vec![AnimeTrailer {
             source: "https://youtube.com/watch?v=1".to_owned(),
             title: Some("PV".to_owned()),
             thumbnail_source: Some("https://img.youtube.com/1.jpg".to_owned()),
         }];
-        record.external_sources = vec![AnimeExternalSourceInput {
+        record.external_sources = vec![AnimeExternalSource {
             source: "https://cowboy-bebop.net".to_owned(),
             platform: "Official".to_owned(),
             label: Some("Official Site".to_owned()),
             language: Some("ja".to_owned()),
         }];
-        record.streaming_sources = vec![AnimeStreamingSourceInput {
+        record.streaming_sources = vec![AnimeStreamingSource {
             platform: "Crunchyroll".to_owned(),
             source: "https://crunchyroll.com/cb".to_owned(),
             region: Some("US".to_owned()),
@@ -960,7 +1165,7 @@ mod tests {
             has_dub: Some(true),
             subtitle_languages: vec!["en".to_owned()],
         }];
-        record.statistics = vec![AnimeStatisticsInput {
+        record.statistics = vec![AnimeStatistics {
             provider: echora_domain::Provider::Mal,
             score: Some(8.75),
             scored_by: Some(1000),
@@ -968,7 +1173,7 @@ mod tests {
             favorites: Some(500),
             rank: Some(40),
             popularity: Some(45),
-            contextual_ranks: vec![AnimeContextualRankInput {
+            contextual_ranks: vec![AnimeContextualRank {
                 context: "SPRING 1998".to_owned(),
                 rank: 1,
                 is_all_time: Some(false),
@@ -977,7 +1182,7 @@ mod tests {
                 year: Some(1998),
             }],
         }];
-        record.broadcast = Some(AnimeBroadcastInput {
+        record.broadcast = Some(AnimeBroadcast {
             weekday: Some(5),
             timezone: Some("Asia/Tokyo".to_owned()),
             jp_time: chrono::NaiveTime::from_hms_opt(1, 30, 0),
@@ -991,12 +1196,12 @@ mod tests {
             next_episode_at: Some(aired_from),
             next_episode_number: Some(2),
         });
-        record.hiatus = Some(AnimeHiatusInput {
+        record.hiatus = Some(AnimeHiatus {
             reason: Some("Recap week".to_owned()),
             hiatus_from: chrono::NaiveDate::from_ymd_opt(1998, 6, 1),
             hiatus_until: chrono::NaiveDate::from_ymd_opt(1998, 6, 8),
         });
-        record.past_hiatuses = vec![AnimeHiatusInput {
+        record.past_hiatuses = vec![AnimeHiatus {
             reason: None,
             hiatus_from: chrono::NaiveDate::from_ymd_opt(1998, 4, 10),
             hiatus_until: None,
@@ -1005,7 +1210,7 @@ mod tests {
         let visible_anime = build_visible_anime(record);
         assert_eq!(
             visible_anime.past_hiatuses,
-            vec![AnimeHiatus {
+            vec![ProtoAnimeHiatus {
                 reason: None,
                 hiatus_from: Some("1998-04-10".to_owned()),
                 hiatus_until: None,
@@ -1048,7 +1253,7 @@ mod tests {
             vec![ThemeSong {
                 title: "Tank!".to_owned(),
                 artist: Some("The Seatbelts".to_owned()),
-                episodes: vec![EpisodeRange {
+                episodes: vec![ProtoEpisodeRange {
                     range_start: 1,
                     range_end: Some(26),
                 }],
@@ -1125,11 +1330,248 @@ mod tests {
         );
         assert_eq!(
             anime.hiatus,
-            Some(AnimeHiatus {
+            Some(ProtoAnimeHiatus {
                 reason: Some("Recap week".to_owned()),
                 hiatus_from: Some("1998-06-01".to_owned()),
                 hiatus_until: Some("1998-06-08".to_owned()),
             })
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one record gives every field that shares a type its own value"
+    )]
+    fn build_visible_anime_same_typed_fields_keep_their_own_values() {
+        let build_term = |key: &str| DefinedTerm {
+            key: key.to_owned(),
+            name: key.to_uppercase(),
+            provider_rank: 1,
+        };
+        let build_time = |day: u32| {
+            chrono::NaiveDate::from_ymd_opt(1998, 4, day)
+                .expect("valid date")
+                .and_time(chrono::NaiveTime::MIN)
+                .and_utc()
+        };
+        let mut record = build_anime_record(
+            echora_domain::AnimeType::Tv,
+            echora_domain::AnimeRating::Unknown,
+        );
+        record.next_refresh_at = Some(build_time(1));
+        record.title_english = Some("English title".to_owned());
+        record.title_japanese = Some("Japanese title".to_owned());
+        record.duration_seconds = Some(1440);
+        record.is_nsfw = Some(false);
+        record.country_of_origin = Some("JP".to_owned());
+        record.synopsis = Some("Synopsis".to_owned());
+        record.aired_from = Some(build_time(2));
+        record.aired_to = Some(build_time(3));
+        record.score_weighted = Some(7.5);
+        record.score_mean = Some(8.0);
+        record.score_median = Some(8.5);
+        record.synonyms = vec!["Synonym".to_owned()];
+        record.genres = vec![build_term("genre")];
+        record.demographics = vec![build_term("demographic")];
+        record.content_warnings = vec![build_term("warning")];
+        record.tags = vec![build_term("tag")];
+        record.partial_sources = vec!["https://anidb.net/anime/23".to_owned()];
+        record.ending_themes = vec![AnimeThemeSong {
+            title: "The Real Folk Blues".to_owned(),
+            artist: None,
+            episode_ranges: Vec::new(),
+        }];
+        record.broadcast = Some(AnimeBroadcast {
+            weekday: None,
+            timezone: None,
+            jp_time: None,
+            sub_time: None,
+            dub_time: None,
+            sub_delay_days: None,
+            dub_delay_days: None,
+            premiere_jp: Some(build_time(4)),
+            premiere_sub: Some(build_time(5)),
+            premiere_dub: Some(build_time(6)),
+            next_episode_at: Some(build_time(7)),
+            next_episode_number: None,
+        });
+
+        let visible_anime = build_visible_anime(record);
+        assert_eq!(visible_anime.version, 3);
+        assert_eq!(
+            visible_anime.next_refresh_at,
+            Some(to_proto_timestamp(build_time(1)))
+        );
+        let anime = visible_anime.anime.expect("anime");
+        assert_eq!(anime.title_english.as_deref(), Some("English title"));
+        assert_eq!(anime.title_japanese.as_deref(), Some("Japanese title"));
+        assert_eq!(anime.year, Some(1998));
+        assert_eq!(anime.month, Some(4));
+        assert_eq!(anime.episode_count, 26);
+        assert_eq!(anime.duration_seconds, Some(1440));
+        assert_eq!(anime.is_nsfw, Some(false));
+        assert_eq!(anime.country_of_origin.as_deref(), Some("JP"));
+        assert_eq!(anime.synopsis.as_deref(), Some("Synopsis"));
+        assert_eq!(
+            anime.aired_dates,
+            Some(AiredDates {
+                aired_from: Some(to_proto_timestamp(build_time(2))),
+                aired_to: Some(to_proto_timestamp(build_time(3))),
+            })
+        );
+        assert_eq!(
+            anime.score,
+            Some(ScoreCalculations {
+                weighted: Some(7.5),
+                mean: Some(8.0),
+                median: Some(8.5),
+            })
+        );
+        assert_eq!(anime.synonyms, vec!["Synonym"]);
+        for (terms, expected_key) in [
+            (&anime.genres, "genre"),
+            (&anime.demographics, "demographic"),
+            (&anime.content_warnings, "warning"),
+            (&anime.tags, "tag"),
+        ] {
+            let term_keys: Vec<_> = terms.iter().map(|term| term.key.as_deref()).collect();
+            assert_eq!(term_keys, vec![Some(expected_key)]);
+        }
+        assert_eq!(
+            anime.sources,
+            vec!["https://myanimelist.net/anime/1/Cowboy_Bebop"]
+        );
+        assert_eq!(anime.partial_sources, vec!["https://anidb.net/anime/23"]);
+        assert_eq!(anime.opening_themes, Vec::new());
+        assert_eq!(anime.ending_themes[0].title, "The Real Folk Blues");
+        let broadcast = anime.broadcast.expect("broadcast");
+        assert_eq!(
+            [
+                broadcast.premiere_jp,
+                broadcast.premiere_sub,
+                broadcast.premiere_dub,
+                broadcast.next_episode_at,
+            ],
+            [4, 5, 6, 7].map(|day| Some(to_proto_timestamp(build_time(day))))
+        );
+    }
+
+    #[test]
+    fn build_visible_episode_same_typed_fields_keep_their_own_values() {
+        let episode_id = Uuid::now_v7();
+        let anime_id = Uuid::now_v7();
+        let aired_at = chrono::Utc::now();
+        let next_refresh_at = aired_at + chrono::Duration::days(1);
+        let visible_episode = build_visible_episode(VisibleEpisodeRecord {
+            episode_id,
+            anime_id,
+            version: 4,
+            next_refresh_at: Some(next_refresh_at),
+            episode_number: 5,
+            season_number: Some(2),
+            title: "Title".to_owned(),
+            title_japanese: Some("Japanese title".to_owned()),
+            title_romaji: Some("Romaji title".to_owned()),
+            synopsis: Some("Synopsis".to_owned()),
+            spoilers: Some("Spoilers".to_owned()),
+            aired_at: Some(aired_at),
+            duration_seconds: Some(1440),
+            is_filler: true,
+            is_recap: false,
+            score: Some(8.5),
+            titles: Vec::new(),
+            images: vec!["https://cdn.example/still.jpg".to_owned()],
+            streaming: Vec::new(),
+            sources: vec!["https://myanimelist.net/anime/1/Cowboy_Bebop/episode/5".to_owned()],
+            characters: Vec::new(),
+        });
+
+        assert_eq!(
+            visible_episode,
+            VisibleEpisode {
+                episode: Some(Episode {
+                    id: Some(episode_id.to_string()),
+                    anime_id: Some(anime_id.to_string()),
+                    entity_type: ProtoEntityType::Episode as i32,
+                    episode_number: 5,
+                    season_number: Some(2),
+                    title: "Title".to_owned(),
+                    title_japanese: Some("Japanese title".to_owned()),
+                    title_romaji: Some("Romaji title".to_owned()),
+                    synopsis: Some("Synopsis".to_owned()),
+                    spoilers: Some("Spoilers".to_owned()),
+                    aired_at: Some(to_proto_timestamp(aired_at)),
+                    duration_seconds: Some(1440),
+                    is_filler: true,
+                    is_recap: false,
+                    score: Some(8.5),
+                    images: vec!["https://cdn.example/still.jpg".to_owned()],
+                    sources: vec![
+                        "https://myanimelist.net/anime/1/Cowboy_Bebop/episode/5".to_owned()
+                    ],
+                    ..Episode::default()
+                }),
+                version: 4,
+                next_refresh_at: Some(to_proto_timestamp(next_refresh_at)),
+            }
+        );
+    }
+
+    #[test]
+    fn build_visible_character_same_typed_fields_keep_their_own_values() {
+        let character_id = Uuid::now_v7();
+        let visible_character = build_visible_character(VisibleCharacterRecord {
+            character_id,
+            version: 4,
+            next_refresh_at: None,
+            name: "Name".to_owned(),
+            name_native: Some("Native name".to_owned()),
+            description: Some("Description".to_owned()),
+            spoilers: Some("Spoilers".to_owned()),
+            favorites: Some(10),
+            name_variations: vec!["Variation".to_owned()],
+            nicknames: vec!["Nickname".to_owned()],
+            traits: vec![DefinedTerm {
+                key: "cool".to_owned(),
+                name: "Cool".to_owned(),
+                provider_rank: 2,
+            }],
+            images: vec!["https://cdn.example/spike.jpg".to_owned()],
+            attributes: BTreeMap::from([("age".to_owned(), "27".to_owned())]),
+            spoiler_attributes: BTreeMap::new(),
+            sources: vec!["https://myanimelist.net/character/1".to_owned()],
+            anime: Vec::new(),
+            animeography: Vec::new(),
+            mangaography: Vec::new(),
+        });
+
+        assert_eq!(
+            visible_character,
+            VisibleCharacter {
+                character: Some(Character {
+                    id: Some(character_id.to_string()),
+                    entity_type: ProtoEntityType::Character as i32,
+                    name: "Name".to_owned(),
+                    name_native: Some("Native name".to_owned()),
+                    description: Some("Description".to_owned()),
+                    spoilers: Some("Spoilers".to_owned()),
+                    favorites: Some(10),
+                    name_variations: vec!["Variation".to_owned()],
+                    nicknames: vec!["Nickname".to_owned()],
+                    traits: vec![ProtoDefinedTerm {
+                        name: "Cool".to_owned(),
+                        key: Some("cool".to_owned()),
+                        provider_rank: Some(2),
+                    }],
+                    images: vec!["https://cdn.example/spike.jpg".to_owned()],
+                    attributes: BTreeMap::from([("age".to_owned(), "27".to_owned())]),
+                    sources: vec!["https://myanimelist.net/character/1".to_owned()],
+                    ..Character::default()
+                }),
+                version: 4,
+                next_refresh_at: None,
+            }
         );
     }
 }

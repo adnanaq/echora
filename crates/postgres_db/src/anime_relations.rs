@@ -40,23 +40,21 @@ pub struct AnimeRelationInput {
 
 /// External cross-reference identifying a `source_material` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SourceMaterialXrefInput {
+pub struct SourceMaterialXref {
     /// The provider the identifier belongs to.
     pub provider: Provider,
     /// Provider-local identifier for the source material.
     pub external_id: String,
     /// Canonical provider URL for the source material.
     pub url: String,
-    /// The title the provider's page gives, when the save knows it.
-    ///
-    /// A character's mangaography gives it, so a page no work has related yet reads with a
-    /// title; a work's save leaves it out, since its source material holds the title.
-    pub title: Option<String>,
 }
 
 /// Related source material entry and its link to the anime.
+///
+/// Every work relating the source material shares its details, so a read can give what another
+/// work's save stored.
 #[derive(Debug, Clone, PartialEq)]
-pub struct AnimeSourceMaterialInput {
+pub struct AnimeSourceMaterial {
     /// How the source material relates to the work.
     pub relation_type: SourceMaterialRelationType,
     /// Primary title.
@@ -78,12 +76,12 @@ pub struct AnimeSourceMaterialInput {
     /// Image URLs stored in `source_material_image`.
     pub images: Vec<String>,
     /// Cross-references used to match or create the `source_material` row.
-    pub xrefs: Vec<SourceMaterialXrefInput>,
+    pub xrefs: Vec<SourceMaterialXref>,
 }
 
 /// External cross-reference identifying a `company` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CompanyXrefInput {
+pub struct CompanyXref {
     /// The provider whose site holds the company page.
     pub provider: Provider,
     /// Canonical company page URL on `provider`.
@@ -91,8 +89,11 @@ pub struct CompanyXrefInput {
 }
 
 /// Company entry and its roles on an anime.
+///
+/// Every work crediting the company shares its details, so a read can give what another work's
+/// save stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AnimeCompanyInput {
+pub struct AnimeCompany {
     /// Company display name.
     pub name: String,
     /// Optional company description.
@@ -100,7 +101,7 @@ pub struct AnimeCompanyInput {
     /// What the company did on this work.
     pub roles: Vec<CompanyRole>,
     /// Cross-references used to match or create the `company` row.
-    pub xrefs: Vec<CompanyXrefInput>,
+    pub xrefs: Vec<CompanyXref>,
 }
 
 /// Relations, source material, and companies saved with a work.
@@ -109,9 +110,9 @@ pub struct AnimeRelationsAndGraphInput {
     /// Each provider's statements that the work relates to another work's page.
     pub relations: Vec<AnimeRelationInput>,
     /// Linked source materials.
-    pub source_materials: Vec<AnimeSourceMaterialInput>,
+    pub source_materials: Vec<AnimeSourceMaterial>,
     /// Linked companies.
-    pub companies: Vec<AnimeCompanyInput>,
+    pub companies: Vec<AnimeCompany>,
 }
 
 /// Validates relations, source materials, and companies.
@@ -144,7 +145,7 @@ pub(crate) fn validate_relations_and_graph(
 ///
 /// Returns an invalid-argument error for a blank title, a score outside 0 to 10, a negative
 /// count, or no valid cross-reference.
-fn validate_source_materials(source_materials: &[AnimeSourceMaterialInput]) -> Result<(), Error> {
+fn validate_source_materials(source_materials: &[AnimeSourceMaterial]) -> Result<(), Error> {
     for material in source_materials {
         if material.title.trim().is_empty() {
             return Err(Error::invalid_argument(format!(
@@ -192,7 +193,7 @@ fn validate_source_materials(source_materials: &[AnimeSourceMaterialInput]) -> R
 /// # Errors
 ///
 /// Returns an invalid-argument error for a blank name, no role, or no valid cross-reference.
-fn validate_companies(companies: &[AnimeCompanyInput]) -> Result<(), Error> {
+fn validate_companies(companies: &[AnimeCompany]) -> Result<(), Error> {
     for company in companies {
         if company.name.trim().is_empty() {
             return Err(Error::invalid_argument("company requires a non-empty name"));
@@ -763,7 +764,7 @@ async fn read_relation_target_ids(
 /// Returns a database error when the lock query fails.
 pub(crate) async fn lock_source_material_xrefs<'a>(
     tx: &mut Transaction<'_, Postgres>,
-    xrefs: impl IntoIterator<Item = &'a SourceMaterialXrefInput>,
+    xrefs: impl IntoIterator<Item = &'a SourceMaterialXref>,
     lock_mode: LockMode,
 ) -> Result<(), Error> {
     let lock_keys: Vec<String> = xrefs
@@ -786,7 +787,7 @@ pub(crate) async fn lock_source_material_xrefs<'a>(
 async fn sync_anime_source_materials(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-    materials: &[AnimeSourceMaterialInput],
+    materials: &[AnimeSourceMaterial],
 ) -> Result<Vec<Uuid>, Error> {
     // The pages are locked before their rows are read, so two saves cannot both find a page
     // missing and create its source material twice.
@@ -797,7 +798,7 @@ async fn sync_anime_source_materials(
     )
     .await?;
 
-    let mut ordered_materials: Vec<&AnimeSourceMaterialInput> = materials.iter().collect();
+    let mut ordered_materials: Vec<&AnimeSourceMaterial> = materials.iter().collect();
     ordered_materials.sort_by_key(|material| {
         material
             .xrefs
@@ -807,7 +808,7 @@ async fn sync_anime_source_materials(
     });
 
     // Resolve canonical IDs for every material first, rejecting conflicting owners.
-    let mut resolved_materials: Vec<(Option<Uuid>, &AnimeSourceMaterialInput)> =
+    let mut resolved_materials: Vec<(Option<Uuid>, &AnimeSourceMaterial)> =
         Vec::with_capacity(ordered_materials.len());
     let mut existing_ids: BTreeSet<Uuid> = BTreeSet::new();
     for material in ordered_materials {
@@ -882,7 +883,7 @@ async fn sync_anime_source_materials(
 /// Returns a database error when a query fails.
 async fn resolve_existing_source_material_id(
     tx: &mut Transaction<'_, Postgres>,
-    xrefs: &[SourceMaterialXrefInput],
+    xrefs: &[SourceMaterialXref],
 ) -> Result<Option<Uuid>, Error> {
     let mut resolved_ids: BTreeSet<Uuid> = BTreeSet::new();
     for xref in xrefs {
@@ -918,9 +919,9 @@ async fn resolve_existing_source_material_id(
 async fn upsert_source_material_by_xref(
     tx: &mut Transaction<'_, Postgres>,
     existing_id: Option<Uuid>,
-    material: &AnimeSourceMaterialInput,
+    material: &AnimeSourceMaterial,
 ) -> Result<Uuid, Error> {
-    let mut sorted_xrefs: Vec<&SourceMaterialXrefInput> = material.xrefs.iter().collect();
+    let mut sorted_xrefs: Vec<&SourceMaterialXref> = material.xrefs.iter().collect();
     sorted_xrefs.sort_by(|left, right| {
         (left.provider.as_str(), &left.external_id)
             .cmp(&(right.provider.as_str(), &right.external_id))
@@ -1049,7 +1050,7 @@ async fn sync_source_material_images(
 async fn sync_anime_companies(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-    companies: &[AnimeCompanyInput],
+    companies: &[AnimeCompany],
 ) -> Result<Vec<(Uuid, CompanyRole)>, Error> {
     // Lock all company xref keys in sorted order before touching shared rows so
     // concurrent saves cannot deadlock or create duplicate company rows.
@@ -1069,7 +1070,7 @@ async fn sync_anime_companies(
         .await?;
     }
 
-    let mut ordered_companies: Vec<&AnimeCompanyInput> = companies.iter().collect();
+    let mut ordered_companies: Vec<&AnimeCompany> = companies.iter().collect();
     ordered_companies.sort_by_key(|company| {
         company
             .xrefs
@@ -1079,7 +1080,7 @@ async fn sync_anime_companies(
     });
 
     // Resolve canonical company IDs first, rejecting conflicting owners.
-    let mut resolved_companies: Vec<(Option<Uuid>, &AnimeCompanyInput)> =
+    let mut resolved_companies: Vec<(Option<Uuid>, &AnimeCompany)> =
         Vec::with_capacity(ordered_companies.len());
     let mut existing_ids: BTreeSet<Uuid> = BTreeSet::new();
     for company in ordered_companies {
@@ -1150,7 +1151,7 @@ async fn sync_anime_companies(
 /// Returns a database error when a query fails.
 async fn resolve_existing_company_id(
     tx: &mut Transaction<'_, Postgres>,
-    xrefs: &[CompanyXrefInput],
+    xrefs: &[CompanyXref],
 ) -> Result<Option<Uuid>, Error> {
     let mut resolved_ids: BTreeSet<Uuid> = BTreeSet::new();
     for xref in xrefs {
@@ -1181,9 +1182,9 @@ async fn resolve_existing_company_id(
 async fn upsert_company_by_xref(
     tx: &mut Transaction<'_, Postgres>,
     existing_id: Option<Uuid>,
-    company: &AnimeCompanyInput,
+    company: &AnimeCompany,
 ) -> Result<Uuid, Error> {
-    let mut sorted_xrefs: Vec<&CompanyXrefInput> = company.xrefs.iter().collect();
+    let mut sorted_xrefs: Vec<&CompanyXref> = company.xrefs.iter().collect();
     sorted_xrefs.sort_by(|left, right| {
         (left.provider.as_str(), &left.url).cmp(&(right.provider.as_str(), &right.url))
     });
@@ -1250,7 +1251,7 @@ mod tests {
                     title: None,
                 },
             }],
-            source_materials: vec![AnimeSourceMaterialInput {
+            source_materials: vec![AnimeSourceMaterial {
                 relation_type: SourceMaterialRelationType::Adaptation,
                 title: "Source Manga".to_owned(),
                 title_english: None,
@@ -1261,18 +1262,17 @@ mod tests {
                 chapters: Some(10),
                 volumes: Some(2),
                 images: Vec::new(),
-                xrefs: vec![SourceMaterialXrefInput {
+                xrefs: vec![SourceMaterialXref {
                     provider: Provider::Mal,
                     external_id: "13".to_owned(),
                     url: "https://myanimelist.net/manga/13".to_owned(),
-                    title: None,
                 }],
             }],
-            companies: vec![AnimeCompanyInput {
+            companies: vec![AnimeCompany {
                 name: "Studio X".to_owned(),
                 description: None,
                 roles: vec![CompanyRole::Studio],
-                xrefs: vec![CompanyXrefInput {
+                xrefs: vec![CompanyXref {
                     provider: Provider::Mal,
                     url: "https://myanimelist.net/anime/producer/1".to_owned(),
                 }],

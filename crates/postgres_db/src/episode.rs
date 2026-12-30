@@ -59,7 +59,7 @@ pub struct EpisodeReference {
 
 /// Localized episode title stored in `episode_title`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EpisodeTitleInput {
+pub struct EpisodeTitle {
     /// BCP 47 language code (primary key component).
     pub language: String,
     /// Localized title text.
@@ -69,7 +69,7 @@ pub struct EpisodeTitleInput {
 /// Episode streaming link stored in `episode_streaming`, with its platform in
 /// `external_source`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EpisodeStreamingInput {
+pub struct EpisodeStreaming {
     /// Streaming platform name, the key of `Episode.streaming`.
     pub platform: String,
     /// Direct episode URL on `platform`.
@@ -135,11 +135,11 @@ pub struct SaveEpisodeInput {
     /// Episode score (`>= 0`), if known.
     pub score: Option<f64>,
     /// Localized titles.
-    pub titles: Vec<EpisodeTitleInput>,
+    pub titles: Vec<EpisodeTitle>,
     /// Episode image URLs.
     pub images: Vec<String>,
     /// Episode streaming links.
-    pub streaming: Vec<EpisodeStreamingInput>,
+    pub streaming: Vec<EpisodeStreaming>,
     /// Character appearances in this episode.
     pub characters: Vec<EpisodeCharacterInput>,
     /// Version-prefixed canonical hash of the merged episode record.
@@ -772,7 +772,7 @@ async fn update_episode_row(
 async fn sync_episode_titles(
     tx: &mut Transaction<'_, Postgres>,
     episode_id: Uuid,
-    titles: &[EpisodeTitleInput],
+    titles: &[EpisodeTitle],
 ) -> Result<(), Error> {
     let titles_by_language: BTreeMap<&str, &str> = titles
         .iter()
@@ -852,7 +852,7 @@ async fn upsert_episode_shared_rows(
 async fn sync_episode_streaming(
     tx: &mut Transaction<'_, Postgres>,
     episode_id: Uuid,
-    streaming: &[EpisodeStreamingInput],
+    streaming: &[EpisodeStreaming],
 ) -> Result<(), Error> {
     let sources: Vec<&str> = streaming
         .iter()
@@ -1199,11 +1199,11 @@ mod tests {
             is_recap: false,
             score: Some(8.75),
             titles: vec![
-                EpisodeTitleInput {
+                EpisodeTitle {
                     language: "ja".to_owned(),
                     title: "アステロイド・ブルース".to_owned(),
                 },
-                EpisodeTitleInput {
+                EpisodeTitle {
                     language: "en".to_owned(),
                     title: "Asteroid Blues".to_owned(),
                 },
@@ -1213,7 +1213,7 @@ mod tests {
                 "https://cdn.example.com/ep1-a.jpg".to_owned(),
                 "https://cdn.example.com/ep1-b.jpg".to_owned(),
             ],
-            streaming: vec![EpisodeStreamingInput {
+            streaming: vec![EpisodeStreaming {
                 platform: "crunchyroll".to_owned(),
                 source: "https://crunchyroll.com/watch/1".to_owned(),
             }],
@@ -1328,7 +1328,7 @@ mod tests {
         );
 
         let mut bad_title = sample_save_episode_input(id, 0);
-        bad_title.titles.push(EpisodeTitleInput {
+        bad_title.titles.push(EpisodeTitle {
             language: String::new(),
             title: "Test".to_owned(),
         });
@@ -1347,7 +1347,7 @@ mod tests {
         );
 
         let mut bad_stream = sample_save_episode_input(id, 0);
-        bad_stream.streaming.push(EpisodeStreamingInput {
+        bad_stream.streaming.push(EpisodeStreaming {
             platform: "netflix".to_owned(),
             source: String::new(),
         });
@@ -1377,7 +1377,7 @@ mod tests {
     fn validate_save_episode_input_conflicting_streaming_links_return_invalid_argument() {
         let id = Uuid::now_v7();
         let mut repeated_stream = sample_save_episode_input(id, 0);
-        repeated_stream.streaming.push(EpisodeStreamingInput {
+        repeated_stream.streaming.push(EpisodeStreaming {
             platform: "crunchyroll".to_owned(),
             source: "https://crunchyroll.com/watch/1".to_owned(),
         });
@@ -1387,12 +1387,10 @@ mod tests {
         );
 
         let mut two_sources_one_platform = sample_save_episode_input(id, 0);
-        two_sources_one_platform
-            .streaming
-            .push(EpisodeStreamingInput {
-                platform: "crunchyroll".to_owned(),
-                source: "https://crunchyroll.com/watch/other".to_owned(),
-            });
+        two_sources_one_platform.streaming.push(EpisodeStreaming {
+            platform: "crunchyroll".to_owned(),
+            source: "https://crunchyroll.com/watch/other".to_owned(),
+        });
         assert!(
             validate_save_episode_input(&two_sources_one_platform)
                 .unwrap_err()
@@ -1400,12 +1398,10 @@ mod tests {
         );
 
         let mut two_platforms_one_source = sample_save_episode_input(id, 0);
-        two_platforms_one_source
-            .streaming
-            .push(EpisodeStreamingInput {
-                platform: "funimation".to_owned(),
-                source: "https://crunchyroll.com/watch/1".to_owned(),
-            });
+        two_platforms_one_source.streaming.push(EpisodeStreaming {
+            platform: "funimation".to_owned(),
+            source: "https://crunchyroll.com/watch/1".to_owned(),
+        });
         assert!(
             validate_save_episode_input(&two_platforms_one_source)
                 .unwrap_err()

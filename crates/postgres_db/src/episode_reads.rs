@@ -7,7 +7,7 @@ use echora_domain::{CharacterRole, LookupValueError};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
-use crate::{EpisodeStreamingInput, EpisodeTitleInput, Error, begin_read_snapshot};
+use crate::{EpisodeStreaming, EpisodeTitle, Error, begin_read_snapshot};
 
 /// Visible episode record returned by [`read_visible_episode`] and [`list_visible_episodes`].
 #[derive(Debug, Clone, PartialEq)]
@@ -45,11 +45,11 @@ pub struct VisibleEpisodeRecord {
     /// Episode score.
     pub score: Option<f64>,
     /// Localized titles.
-    pub titles: Vec<EpisodeTitleInput>,
+    pub titles: Vec<EpisodeTitle>,
     /// Episode images.
     pub images: Vec<String>,
     /// Streaming links with their platforms.
-    pub streaming: Vec<EpisodeStreamingInput>,
+    pub streaming: Vec<EpisodeStreaming>,
     /// URLs of the episode's source pages, where a merge chose one.
     pub sources: Vec<String>,
     /// Characters appearing in the episode.
@@ -94,9 +94,9 @@ struct EpisodeRow {
 /// Child rows of the episodes one read returns, keyed by episode ID.
 #[derive(Default)]
 struct EpisodeDetails {
-    titles: BTreeMap<Uuid, Vec<EpisodeTitleInput>>,
+    titles: BTreeMap<Uuid, Vec<EpisodeTitle>>,
     images: BTreeMap<Uuid, Vec<String>>,
-    streaming: BTreeMap<Uuid, Vec<EpisodeStreamingInput>>,
+    streaming: BTreeMap<Uuid, Vec<EpisodeStreaming>>,
     sources: BTreeMap<Uuid, Vec<String>>,
     characters: BTreeMap<Uuid, Vec<VisibleEpisodeCharacter>>,
 }
@@ -268,7 +268,7 @@ async fn read_episode_titles_and_images(
             .titles
             .entry(title_row.episode_id)
             .or_default()
-            .push(EpisodeTitleInput {
+            .push(EpisodeTitle {
                 language: title_row.language,
                 title: title_row.title,
             });
@@ -315,7 +315,7 @@ async fn read_episode_streaming(
             .streaming
             .entry(streaming_row.episode_id)
             .or_default()
-            .push(EpisodeStreamingInput {
+            .push(EpisodeStreaming {
                 platform: streaming_row.platform,
                 source: streaming_row.source,
             });

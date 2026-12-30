@@ -10,9 +10,9 @@ mod support;
 use chrono::{DateTime, Duration, Utc};
 use echora_domain::{AnimeStatus, CharacterRole, EntityType, PageKey, Provider};
 use postgres_db::{
-    AnimeTitleInput, EpisodeCharacterInput, EpisodeListEntry, EpisodeReference,
-    EpisodeStreamingInput, EpisodeTitleInput, PageSource, SaveEpisodeInput, delete_episode,
-    list_upcoming_episodes, load_anime, load_episode, mark_episode_aired, save_anime, save_episode,
+    AnimeTitle, EpisodeCharacterInput, EpisodeListEntry, EpisodeReference, EpisodeStreaming,
+    EpisodeTitle, PageSource, SaveEpisodeInput, delete_episode, list_upcoming_episodes, load_anime,
+    load_episode, mark_episode_aired, save_anime, save_episode,
 };
 use sqlx::PgPool;
 use tracing_test::traced_test;
@@ -200,7 +200,7 @@ async fn save_episode_title_language_not_in_canonical_form_is_refused_and_writes
 ) {
     let (_, episode_id) = insert_episode_with_mal_page(&pool, 1, "21:1").await;
     let mut episode_save = build_episode_save(episode_id, 1, "episode-v1");
-    episode_save.titles = vec![EpisodeTitleInput {
+    episode_save.titles = vec![EpisodeTitle {
         language: "ja_JP".to_owned(),
         title: "アステロイド・ブルース".to_owned(),
     }];
@@ -224,12 +224,12 @@ async fn save_episode_empty_lists_removes_previous_rows(pool: PgPool) {
         .await
         .expect("work save creates the episode");
     let mut filled_save = build_episode_save(episode_id, 1, "episode-v1");
-    filled_save.titles = vec![EpisodeTitleInput {
+    filled_save.titles = vec![EpisodeTitle {
         language: "en".to_owned(),
         title: "Placeholder".to_owned(),
     }];
     filled_save.images = vec!["https://example.com/placeholder.jpg".to_owned()];
-    filled_save.streaming = vec![EpisodeStreamingInput {
+    filled_save.streaming = vec![EpisodeStreaming {
         platform: "crunchyroll".to_owned(),
         source: "https://example.com/watch/1".to_owned(),
     }];
@@ -549,12 +549,12 @@ async fn save_anime_and_save_episode_sharing_new_language_at_once_both_succeed(p
             is_recap: None,
         }];
         let mut anime_save = build_anime_save(anime_id, 2, "work-v2", vec![changed_reference]);
-        anime_save.details.titles = vec![AnimeTitleInput {
+        anime_save.details.titles = vec![AnimeTitle {
             language: new_language.clone(),
             title: "Work title".to_owned(),
         }];
         let mut episode_save = build_episode_save(episode_id, 1, "episode-v1");
-        episode_save.titles = vec![EpisodeTitleInput {
+        episode_save.titles = vec![EpisodeTitle {
             language: new_language,
             title: "Episode title".to_owned(),
         }];
@@ -1253,11 +1253,11 @@ async fn save_episode_with_every_detail(pool: &PgPool) -> SaveEpisodeInput {
     let (_, episode_id) = insert_episode_with_mal_page(pool, 1, "21:1").await;
     let mut episode_save = build_episode_save(episode_id, 1, "1:asteroid-blues-v1");
     episode_save.titles = vec![
-        EpisodeTitleInput {
+        EpisodeTitle {
             language: "en".to_owned(),
             title: "Asteroid Blues".to_owned(),
         },
-        EpisodeTitleInput {
+        EpisodeTitle {
             language: "ja".to_owned(),
             title: "アステロイド・ブルース".to_owned(),
         },
@@ -1267,11 +1267,11 @@ async fn save_episode_with_every_detail(pool: &PgPool) -> SaveEpisodeInput {
         "https://cdn.example/episode-1-b.jpg".to_owned(),
     ];
     episode_save.streaming = vec![
-        EpisodeStreamingInput {
+        EpisodeStreaming {
             platform: "crunchyroll".to_owned(),
             source: "https://example.com/watch/1".to_owned(),
         },
-        EpisodeStreamingInput {
+        EpisodeStreaming {
             platform: "netflix".to_owned(),
             source: "https://example.com/netflix/1".to_owned(),
         },

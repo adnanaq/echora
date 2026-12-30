@@ -7,14 +7,14 @@ use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::defined_term::{
-    DefinedTermInput, DefinedTermTable, build_defined_term_columns, upsert_defined_terms,
+    DefinedTerm, DefinedTermTable, build_defined_term_columns, upsert_defined_terms,
     validate_defined_terms,
 };
 use crate::error::Error;
 
 /// Localized title entry stored in `anime_title`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AnimeTitleInput {
+pub struct AnimeTitle {
     /// BCP 47 language code (for example `"en"` or `"ja"`).
     pub language: String,
     /// Localized work title in that language.
@@ -23,16 +23,16 @@ pub struct AnimeTitleInput {
 
 /// Theme entry, linked to the work in `anime_theme` and described once in `theme`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AnimeThemeInput {
+pub struct AnimeTheme {
     /// The theme's key, name and rank.
-    pub defined_term: DefinedTermInput,
+    pub defined_term: DefinedTerm,
     /// Optional theme description, shared by every work with the theme.
     pub description: Option<String>,
 }
 
 /// Image URL entry stored in `anime_image`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AnimeImageInput {
+pub struct AnimeImage {
     /// The image list the image belongs to.
     pub image_type: AnimeImageType,
     /// Image URL.
@@ -43,21 +43,21 @@ pub struct AnimeImageInput {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AnimeDetailsInput {
     /// Localized titles keyed by BCP 47 language code.
-    pub titles: Vec<AnimeTitleInput>,
+    pub titles: Vec<AnimeTitle>,
     /// Alternative titles and synonyms.
     pub synonyms: Vec<String>,
     /// Genres, each linked by key to its row in `genre`.
-    pub genres: Vec<DefinedTermInput>,
+    pub genres: Vec<DefinedTerm>,
     /// Tags, each linked by key to its row in `tag`.
-    pub tags: Vec<DefinedTermInput>,
+    pub tags: Vec<DefinedTerm>,
     /// Target demographics, each linked by key to its row in `demographic`.
-    pub demographics: Vec<DefinedTermInput>,
+    pub demographics: Vec<DefinedTerm>,
     /// Content warnings, each linked by key to its row in `content_warning`.
-    pub content_warnings: Vec<DefinedTermInput>,
+    pub content_warnings: Vec<DefinedTerm>,
     /// Work themes with optional descriptions, each linked by key to its row in `theme`.
-    pub themes: Vec<AnimeThemeInput>,
+    pub themes: Vec<AnimeTheme>,
     /// Cover, poster, and banner image URLs, the best of each type first.
-    pub images: Vec<AnimeImageInput>,
+    pub images: Vec<AnimeImage>,
 }
 
 /// Validates localized titles, classification lists, themes, and images.
@@ -219,7 +219,7 @@ pub(crate) fn sort_unique_strings<'values>(
 async fn sync_anime_titles(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-    titles: &[AnimeTitleInput],
+    titles: &[AnimeTitle],
 ) -> Result<(), Error> {
     let titles_by_language: BTreeMap<&str, &str> = titles
         .iter()
@@ -390,7 +390,7 @@ async fn sync_anime_content_warnings(
 /// Returns a database error when the statement fails.
 async fn upsert_shared_themes(
     tx: &mut Transaction<'_, Postgres>,
-    themes: &[AnimeThemeInput],
+    themes: &[AnimeTheme],
 ) -> Result<(), Error> {
     if themes.is_empty() {
         return Ok(());
@@ -481,7 +481,7 @@ async fn sync_anime_themes(
 async fn sync_anime_images(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-    images: &[AnimeImageInput],
+    images: &[AnimeImage],
 ) -> Result<(), Error> {
     let (image_types, urls): (Vec<&str>, Vec<&str>) = images
         .iter()
@@ -527,11 +527,11 @@ mod tests {
     fn validate_anime_details_checks_all_fields() {
         let valid = AnimeDetailsInput {
             titles: vec![
-                AnimeTitleInput {
+                AnimeTitle {
                     language: "en".to_owned(),
                     title: "Cowboy Bebop".to_owned(),
                 },
-                AnimeTitleInput {
+                AnimeTitle {
                     language: "ja".to_owned(),
                     title: "カウボーイビバップ".to_owned(),
                 },
@@ -544,20 +544,20 @@ mod tests {
             tags: vec![build_test_defined_term("space", "Space", 2)],
             demographics: vec![build_test_defined_term("seinen", "Seinen", 1)],
             content_warnings: vec![build_test_defined_term("violence", "Violence", 2)],
-            themes: vec![AnimeThemeInput {
+            themes: vec![AnimeTheme {
                 defined_term: build_test_defined_term("spacewestern", "Space Western", 1),
                 description: Some("Jazz and bounty hunting.".to_owned()),
             }],
             images: vec![
-                AnimeImageInput {
+                AnimeImage {
                     image_type: AnimeImageType::Cover,
                     url: "https://example.com/cover.jpg".to_owned(),
                 },
-                AnimeImageInput {
+                AnimeImage {
                     image_type: AnimeImageType::Poster,
                     url: "https://example.com/poster.jpg".to_owned(),
                 },
-                AnimeImageInput {
+                AnimeImage {
                     image_type: AnimeImageType::Banner,
                     url: "https://example.com/banner.jpg".to_owned(),
                 },
@@ -636,11 +636,11 @@ mod tests {
 
         let populated = AnimeDetailsInput {
             titles: vec![
-                AnimeTitleInput {
+                AnimeTitle {
                     language: "en".to_owned(),
                     title: "Cowboy Bebop".to_owned(),
                 },
-                AnimeTitleInput {
+                AnimeTitle {
                     language: "ja".to_owned(),
                     title: "カウボーイビバップ".to_owned(),
                 },
@@ -654,16 +654,16 @@ mod tests {
             tags: vec![build_test_defined_term("space", "Space", 2)],
             demographics: vec![build_test_defined_term("seinen", "Seinen", 1)],
             content_warnings: vec![build_test_defined_term("violence", "Violence", 2)],
-            themes: vec![AnimeThemeInput {
+            themes: vec![AnimeTheme {
                 defined_term: build_test_defined_term("bountyhunter", "Bounty Hunters", 1),
                 description: Some("2071 solar system.".to_owned()),
             }],
             images: vec![
-                AnimeImageInput {
+                AnimeImage {
                     image_type: AnimeImageType::Cover,
                     url: "https://example.com/cover.jpg".to_owned(),
                 },
-                AnimeImageInput {
+                AnimeImage {
                     image_type: AnimeImageType::Cover,
                     url: "https://example.com/cover.jpg".to_owned(),
                 },

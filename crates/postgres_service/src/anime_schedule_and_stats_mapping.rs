@@ -6,9 +6,9 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, NaiveDate, NaiveTime};
 use echora_domain::AnimeSeason;
 use postgres_db::{
-    AnimeBroadcastInput, AnimeContextualRankInput, AnimeExternalSourceInput, AnimeHiatusInput,
-    AnimeScheduleAndStatsInput, AnimeStatisticsInput, AnimeStreamingSourceInput,
-    AnimeThemeSongInput, AnimeTrailerInput, EpisodeRangeInput,
+    AnimeBroadcast, AnimeContextualRank, AnimeExternalSource, AnimeHiatus,
+    AnimeScheduleAndStatsInput, AnimeStatistics, AnimeStreamingSource, AnimeThemeSong,
+    AnimeTrailer, EpisodeRange,
 };
 use tonic::Status;
 
@@ -16,8 +16,8 @@ use crate::anime_mapping::parse_proto_timestamp;
 use crate::record_hash::{HashedRecord, RecordFields};
 use crate::service::parse_provider;
 use crate::service::shared_proto::v1::{
-    AnimeHiatus, Broadcast, ContextualRank, EpisodeRange, ExternalLink, Statistics, StreamingEntry,
-    ThemeSong, TrailerEntry,
+    AnimeHiatus as ProtoAnimeHiatus, Broadcast, ContextualRank, EpisodeRange as ProtoEpisodeRange,
+    ExternalLink, Statistics, StreamingEntry, ThemeSong, TrailerEntry,
 };
 
 #[expect(
@@ -37,7 +37,7 @@ pub(crate) fn build_schedule_and_stats(
     streaming_sources: Vec<StreamingEntry>,
     statistics: BTreeMap<String, Statistics>,
     broadcast: Option<Broadcast>,
-    hiatus: Option<AnimeHiatus>,
+    hiatus: Option<ProtoAnimeHiatus>,
 ) -> Result<AnimeScheduleAndStatsInput, Status> {
     let mapped_opening_themes = map_theme_songs(opening_themes);
     let mapped_ending_themes = map_theme_songs(ending_themes);
@@ -60,8 +60,8 @@ pub(crate) fn build_schedule_and_stats(
     })
 }
 
-/// Converts opening or ending songs into theme song inputs.
-fn map_theme_songs(songs: Vec<ThemeSong>) -> Vec<AnimeThemeSongInput> {
+/// Converts opening or ending songs into the theme songs a save stores.
+fn map_theme_songs(songs: Vec<ThemeSong>) -> Vec<AnimeThemeSong> {
     songs
         .into_iter()
         .map(
@@ -69,16 +69,16 @@ fn map_theme_songs(songs: Vec<ThemeSong>) -> Vec<AnimeThemeSongInput> {
                  title,
                  artist,
                  episodes,
-             }| AnimeThemeSongInput {
+             }| AnimeThemeSong {
                 title,
                 artist,
                 episode_ranges: episodes
                     .into_iter()
                     .map(
-                        |EpisodeRange {
+                        |ProtoEpisodeRange {
                              range_start,
                              range_end,
-                         }| EpisodeRangeInput {
+                         }| EpisodeRange {
                             range_start,
                             range_end,
                         },
@@ -89,8 +89,8 @@ fn map_theme_songs(songs: Vec<ThemeSong>) -> Vec<AnimeThemeSongInput> {
         .collect()
 }
 
-/// Converts trailer entries into trailer inputs.
-fn map_trailers(trailers: Vec<TrailerEntry>) -> Vec<AnimeTrailerInput> {
+/// Converts trailer entries into the trailers a save stores.
+fn map_trailers(trailers: Vec<TrailerEntry>) -> Vec<AnimeTrailer> {
     trailers
         .into_iter()
         .filter_map(
@@ -100,7 +100,7 @@ fn map_trailers(trailers: Vec<TrailerEntry>) -> Vec<AnimeTrailerInput> {
                  thumbnail_source,
              }| {
                 let source = source.filter(|value| !value.trim().is_empty())?;
-                Some(AnimeTrailerInput {
+                Some(AnimeTrailer {
                     source,
                     title,
                     thumbnail_source,
@@ -111,7 +111,7 @@ fn map_trailers(trailers: Vec<TrailerEntry>) -> Vec<AnimeTrailerInput> {
 }
 
 /// Converts external links into external source inputs.
-fn map_external_sources(links: Vec<ExternalLink>) -> Vec<AnimeExternalSourceInput> {
+fn map_external_sources(links: Vec<ExternalLink>) -> Vec<AnimeExternalSource> {
     links
         .into_iter()
         .map(
@@ -120,7 +120,7 @@ fn map_external_sources(links: Vec<ExternalLink>) -> Vec<AnimeExternalSourceInpu
                  source,
                  label,
                  language,
-             }| AnimeExternalSourceInput {
+             }| AnimeExternalSource {
                 source,
                 platform,
                 label,
@@ -131,7 +131,7 @@ fn map_external_sources(links: Vec<ExternalLink>) -> Vec<AnimeExternalSourceInpu
 }
 
 /// Converts streaming entries into streaming source inputs with their subtitle languages.
-fn map_streaming_sources(entries: Vec<StreamingEntry>) -> Vec<AnimeStreamingSourceInput> {
+fn map_streaming_sources(entries: Vec<StreamingEntry>) -> Vec<AnimeStreamingSource> {
     entries
         .into_iter()
         .map(
@@ -143,7 +143,7 @@ fn map_streaming_sources(entries: Vec<StreamingEntry>) -> Vec<AnimeStreamingSour
                  is_premium_required,
                  has_dub,
                  subtitle_languages,
-             }| AnimeStreamingSourceInput {
+             }| AnimeStreamingSource {
                 platform,
                 source,
                 region,
@@ -156,7 +156,7 @@ fn map_streaming_sources(entries: Vec<StreamingEntry>) -> Vec<AnimeStreamingSour
         .collect()
 }
 
-/// Converts each provider's statistics into statistics inputs with contextual ranks.
+/// Converts each provider's statistics into stored statistics with contextual ranks.
 ///
 /// # Errors
 ///
@@ -164,7 +164,7 @@ fn map_streaming_sources(entries: Vec<StreamingEntry>) -> Vec<AnimeStreamingSour
 /// a contextual rank with a year that does not fit in an `i16` or an unknown season.
 fn map_statistics(
     statistics: BTreeMap<String, Statistics>,
-) -> Result<Vec<AnimeStatisticsInput>, Status> {
+) -> Result<Vec<AnimeStatistics>, Status> {
     statistics
         .into_iter()
         .map(
@@ -184,7 +184,7 @@ fn map_statistics(
                     .into_iter()
                     .map(map_contextual_rank)
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(AnimeStatisticsInput {
+                Ok(AnimeStatistics {
                     provider: parse_provider(&provider, "anime.statistics")?,
                     score: score.map(f64::from),
                     scored_by: opt_i64_to_i32(scored_by, "statistics.scored_by")?,
@@ -204,7 +204,7 @@ fn map_statistics(
 /// # Errors
 ///
 /// Returns `INVALID_ARGUMENT` for a year that does not fit in an `i16`, or an unknown season.
-fn map_contextual_rank(rank_entry: ContextualRank) -> Result<AnimeContextualRankInput, Status> {
+fn map_contextual_rank(rank_entry: ContextualRank) -> Result<AnimeContextualRank, Status> {
     let ContextualRank {
         rank,
         context,
@@ -221,7 +221,7 @@ fn map_contextual_rank(rank_entry: ContextualRank) -> Result<AnimeContextualRank
         .transpose()?;
     let rank_season = season.as_deref().map(parse_rank_season).transpose()?;
 
-    Ok(AnimeContextualRankInput {
+    Ok(AnimeContextualRank {
         context,
         rank,
         is_all_time,
@@ -251,7 +251,7 @@ fn parse_rank_season(season_text: &str) -> Result<AnimeSeason, Status> {
 /// # Errors
 ///
 /// Returns `INVALID_ARGUMENT` for an invalid weekday, time or timestamp.
-fn map_broadcast(broadcast: Broadcast) -> Result<AnimeBroadcastInput, Status> {
+fn map_broadcast(broadcast: Broadcast) -> Result<AnimeBroadcast, Status> {
     let Broadcast {
         day,
         timezone,
@@ -267,7 +267,7 @@ fn map_broadcast(broadcast: Broadcast) -> Result<AnimeBroadcastInput, Status> {
         next_episode_number,
     } = broadcast;
 
-    Ok(AnimeBroadcastInput {
+    Ok(AnimeBroadcast {
         weekday: day.map(validate_iso_weekday).transpose()?,
         timezone,
         jp_time: jp_time.as_deref().map(parse_time_of_day).transpose()?,
@@ -298,14 +298,14 @@ fn map_broadcast(broadcast: Broadcast) -> Result<AnimeBroadcastInput, Status> {
 /// # Errors
 ///
 /// Returns `INVALID_ARGUMENT` for a date that is not ISO 8601.
-fn map_hiatus(hiatus: AnimeHiatus) -> Result<AnimeHiatusInput, Status> {
-    let AnimeHiatus {
+fn map_hiatus(hiatus: ProtoAnimeHiatus) -> Result<AnimeHiatus, Status> {
+    let ProtoAnimeHiatus {
         reason,
         hiatus_from,
         hiatus_until,
     } = hiatus;
 
-    Ok(AnimeHiatusInput {
+    Ok(AnimeHiatus {
         reason,
         hiatus_from: hiatus_from
             .as_deref()
@@ -388,7 +388,7 @@ impl HashedRecord for ThemeSong {
     }
 }
 
-impl HashedRecord for EpisodeRange {
+impl HashedRecord for ProtoEpisodeRange {
     fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
         let Self {
             range_start,
@@ -519,7 +519,7 @@ impl HashedRecord for Broadcast {
     }
 }
 
-impl HashedRecord for AnimeHiatus {
+impl HashedRecord for ProtoAnimeHiatus {
     fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
         let Self {
             reason,
@@ -564,7 +564,7 @@ mod tests {
             vec![ThemeSong {
                 title: "OP1".to_owned(),
                 artist: Some("Artist".to_owned()),
-                episodes: vec![EpisodeRange {
+                episodes: vec![ProtoEpisodeRange {
                     range_start: 1,
                     range_end: Some(12),
                 }],
@@ -612,7 +612,7 @@ mod tests {
                 next_episode_number: Some(5),
                 ..build_broadcast()
             }),
-            Some(AnimeHiatus {
+            Some(ProtoAnimeHiatus {
                 reason: Some("Break".to_owned()),
                 hiatus_from: Some("2024-05-01".to_owned()),
                 hiatus_until: Some("2024-05-15".to_owned()),
@@ -686,7 +686,7 @@ mod tests {
     fn map_schedule_parts(
         statistics: Option<Statistics>,
         broadcast: Option<Broadcast>,
-        hiatus: Option<AnimeHiatus>,
+        hiatus: Option<ProtoAnimeHiatus>,
     ) -> Result<AnimeScheduleAndStatsInput, Status> {
         build_schedule_and_stats(
             Vec::new(),
@@ -767,7 +767,7 @@ mod tests {
             map_schedule_parts(
                 None,
                 None,
-                Some(AnimeHiatus {
+                Some(ProtoAnimeHiatus {
                     reason: None,
                     hiatus_from: Some("2024-13-01".to_owned()),
                     hiatus_until: None,
@@ -776,7 +776,7 @@ mod tests {
             map_schedule_parts(
                 None,
                 None,
-                Some(AnimeHiatus {
+                Some(ProtoAnimeHiatus {
                     reason: None,
                     hiatus_from: None,
                     hiatus_until: Some("soon".to_owned()),

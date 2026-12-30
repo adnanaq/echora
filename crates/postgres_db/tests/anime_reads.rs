@@ -8,9 +8,8 @@ use echora_domain::{
     Provider, SourceMaterialType,
 };
 use postgres_db::{
-    AnimeHiatusInput, AnimeRelationInput, AnimeRelationsAndGraphInput, PageSource,
-    RelatedAnimeSummary, VisibleAnimeRelation, link_anime_source_page, read_visible_anime,
-    save_anime,
+    AnimeHiatus, AnimeRelationInput, AnimeRelationsAndGraphInput, PageSource, RelatedAnimeSummary,
+    VisibleAnimeRelation, link_anime_source_page, read_visible_anime, save_anime,
 };
 use sqlx::PgPool;
 use url::Url;
@@ -158,7 +157,7 @@ async fn read_visible_anime_returns_every_saved_field(pool: PgPool) {
     assert_eq!(visible_anime.hiatus, saved_schedule.hiatus);
     assert_eq!(
         visible_anime.past_hiatuses,
-        [AnimeHiatusInput {
+        [AnimeHiatus {
             reason: Some("Broadcast break".to_owned()),
             hiatus_from: NaiveDate::from_ymd_opt(1998, 5, 1),
             hiatus_until: NaiveDate::from_ymd_opt(1998, 5, 8),

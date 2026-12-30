@@ -17,11 +17,10 @@ use uuid::Uuid;
 use crate::anime_relation_type::rank_provider_relation;
 use crate::anime_schedule_and_stats::ThemeSongKind;
 use crate::{
-    AnimeBroadcastInput, AnimeCompanyInput, AnimeContextualRankInput, AnimeExternalSourceInput,
-    AnimeHiatusInput, AnimeImageInput, AnimeSourceMaterialInput, AnimeStatisticsInput,
-    AnimeStreamingSourceInput, AnimeThemeInput, AnimeThemeSongInput, AnimeTitleInput,
-    AnimeTrailerInput, CompanyXrefInput, DefinedTermInput, EpisodeRangeInput, Error,
-    SourceMaterialXrefInput, begin_read_snapshot,
+    AnimeBroadcast, AnimeCompany, AnimeContextualRank, AnimeExternalSource, AnimeHiatus,
+    AnimeImage, AnimeSourceMaterial, AnimeStatistics, AnimeStreamingSource, AnimeTheme,
+    AnimeThemeSong, AnimeTitle, AnimeTrailer, CompanyXref, DefinedTerm, EpisodeRange, Error,
+    SourceMaterialXref, begin_read_snapshot,
 };
 
 /// A related work that a work's own pages list, with its target page URLs.
@@ -115,53 +114,53 @@ pub struct VisibleAnimeRecord {
     /// Median aggregate score.
     pub score_median: Option<f64>,
     /// Localized titles by language code.
-    pub titles: Vec<AnimeTitleInput>,
+    pub titles: Vec<AnimeTitle>,
     /// Alternate titles.
     pub synonyms: Vec<String>,
     /// Genres, each with its one label.
-    pub genres: Vec<DefinedTermInput>,
+    pub genres: Vec<DefinedTerm>,
     /// Atmosphere feel terms.
     pub atmosphere: Vec<String>,
     /// Mood feel terms.
     pub mood: Vec<String>,
     /// Themes.
-    pub themes: Vec<AnimeThemeInput>,
+    pub themes: Vec<AnimeTheme>,
     /// Demographics, each with its one label.
-    pub demographics: Vec<DefinedTermInput>,
+    pub demographics: Vec<DefinedTerm>,
     /// Content warnings, each with its one label.
-    pub content_warnings: Vec<DefinedTermInput>,
+    pub content_warnings: Vec<DefinedTerm>,
     /// Descriptive tags, each with its one label.
-    pub tags: Vec<DefinedTermInput>,
+    pub tags: Vec<DefinedTerm>,
     /// URLs of the pages merged into this work, where a merge chose one.
     pub sources: Vec<String>,
     /// URLs of the partial-source pages, where the merge of each page's owner chose one.
     pub partial_sources: Vec<String>,
     /// Cover, poster and banner image links.
-    pub images: Vec<AnimeImageInput>,
+    pub images: Vec<AnimeImage>,
     /// Opening theme songs.
-    pub opening_themes: Vec<AnimeThemeSongInput>,
+    pub opening_themes: Vec<AnimeThemeSong>,
     /// Ending theme songs.
-    pub ending_themes: Vec<AnimeThemeSongInput>,
+    pub ending_themes: Vec<AnimeThemeSong>,
     /// Trailers.
-    pub trailers: Vec<AnimeTrailerInput>,
+    pub trailers: Vec<AnimeTrailer>,
     /// External links.
-    pub external_sources: Vec<AnimeExternalSourceInput>,
+    pub external_sources: Vec<AnimeExternalSource>,
     /// Streaming sources.
-    pub streaming_sources: Vec<AnimeStreamingSourceInput>,
+    pub streaming_sources: Vec<AnimeStreamingSource>,
     /// Per-provider statistics with their contextual ranks.
-    pub statistics: Vec<AnimeStatisticsInput>,
+    pub statistics: Vec<AnimeStatistics>,
     /// Broadcast schedule, if present.
-    pub broadcast: Option<AnimeBroadcastInput>,
+    pub broadcast: Option<AnimeBroadcast>,
     /// Current hiatus, if present.
-    pub hiatus: Option<AnimeHiatusInput>,
+    pub hiatus: Option<AnimeHiatus>,
     /// Ended hiatuses that had started, newest first.
-    pub past_hiatuses: Vec<AnimeHiatusInput>,
+    pub past_hiatuses: Vec<AnimeHiatus>,
     /// Related works.
     pub related_anime: Vec<VisibleAnimeRelation>,
     /// Related source material, with its cross-references and images.
-    pub related_source_material: Vec<AnimeSourceMaterialInput>,
+    pub related_source_material: Vec<AnimeSourceMaterial>,
     /// Companies with their roles and cross-references.
-    pub companies: Vec<AnimeCompanyInput>,
+    pub companies: Vec<AnimeCompany>,
 }
 
 /// Reads one merged, undeleted work and all of its detail rows.
@@ -284,21 +283,21 @@ pub async fn read_visible_anime(
 
 /// Titles, classification lists and images of one work.
 struct AnimeClassification {
-    titles: Vec<AnimeTitleInput>,
+    titles: Vec<AnimeTitle>,
     synonyms: Vec<String>,
-    genres: Vec<DefinedTermInput>,
-    themes: Vec<AnimeThemeInput>,
-    demographics: Vec<DefinedTermInput>,
-    content_warnings: Vec<DefinedTermInput>,
-    tags: Vec<DefinedTermInput>,
-    images: Vec<AnimeImageInput>,
+    genres: Vec<DefinedTerm>,
+    themes: Vec<AnimeTheme>,
+    demographics: Vec<DefinedTerm>,
+    content_warnings: Vec<DefinedTerm>,
+    tags: Vec<DefinedTerm>,
+    images: Vec<AnimeImage>,
 }
 
 /// Trailers, external links and streaming sources of one work.
 struct AnimeLinks {
-    trailers: Vec<AnimeTrailerInput>,
-    external_sources: Vec<AnimeExternalSourceInput>,
-    streaming_sources: Vec<AnimeStreamingSourceInput>,
+    trailers: Vec<AnimeTrailer>,
+    external_sources: Vec<AnimeExternalSource>,
+    streaming_sources: Vec<AnimeStreamingSource>,
 }
 
 /// Reads localized titles, classification lists and images of a work.
@@ -307,7 +306,7 @@ async fn read_anime_classification(
     anime_id: Uuid,
 ) -> Result<AnimeClassification, Error> {
     let titles = sqlx::query_as!(
-        AnimeTitleInput,
+        AnimeTitle,
         r#"SELECT language, title FROM anime_title WHERE anime_id = $1 ORDER BY language COLLATE "C""#,
         anime_id
     )
@@ -320,7 +319,7 @@ async fn read_anime_classification(
     .fetch_all(&mut **tx)
     .await?;
     let genres = sqlx::query_as!(
-        DefinedTermInput,
+        DefinedTerm,
         r#"SELECT genre.key, genre.name, genre.provider_rank
          FROM anime_genre JOIN genre ON genre.key = anime_genre.genre_key
          WHERE anime_genre.anime_id = $1 ORDER BY genre.key COLLATE "C""#,
@@ -334,8 +333,8 @@ async fn read_anime_classification(
          WHERE anime_theme.anime_id = $1 ORDER BY theme.key COLLATE "C""#,
         anime_id
     )
-    .map(|theme_row| AnimeThemeInput {
-        defined_term: DefinedTermInput {
+    .map(|theme_row| AnimeTheme {
+        defined_term: DefinedTerm {
             key: theme_row.key,
             name: theme_row.name,
             provider_rank: theme_row.provider_rank,
@@ -345,7 +344,7 @@ async fn read_anime_classification(
     .fetch_all(&mut **tx)
     .await?;
     let demographics = sqlx::query_as!(
-        DefinedTermInput,
+        DefinedTerm,
         r#"SELECT demographic.key, demographic.name, demographic.provider_rank
          FROM anime_demographic JOIN demographic ON demographic.key = anime_demographic.demographic_key
          WHERE anime_demographic.anime_id = $1 ORDER BY demographic.key COLLATE "C""#,
@@ -354,7 +353,7 @@ async fn read_anime_classification(
     .fetch_all(&mut **tx)
     .await?;
     let content_warnings = sqlx::query_as!(
-        DefinedTermInput,
+        DefinedTerm,
         r#"SELECT content_warning.key, content_warning.name, content_warning.provider_rank
          FROM anime_content_warning JOIN content_warning ON content_warning.key = anime_content_warning.content_warning_key
          WHERE anime_content_warning.anime_id = $1 ORDER BY content_warning.key COLLATE "C""#,
@@ -363,7 +362,7 @@ async fn read_anime_classification(
     .fetch_all(&mut **tx)
     .await?;
     let tags = sqlx::query_as!(
-        DefinedTermInput,
+        DefinedTerm,
         r#"SELECT tag.key, tag.name, tag.provider_rank
          FROM anime_tag JOIN tag ON tag.key = anime_tag.tag_key
          WHERE anime_tag.anime_id = $1 ORDER BY tag.key COLLATE "C""#,
@@ -372,7 +371,7 @@ async fn read_anime_classification(
     .fetch_all(&mut **tx)
     .await?;
     let images = sqlx::query_as!(
-        AnimeImageInput,
+        AnimeImage,
         r#"SELECT image_type AS "image_type!: AnimeImageType", source AS url FROM anime_image
            WHERE anime_id = $1 ORDER BY image_type COLLATE "C", position"#,
         anime_id
@@ -465,7 +464,7 @@ async fn read_anime_page_sources(
 async fn read_theme_songs(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-) -> Result<(Vec<AnimeThemeSongInput>, Vec<AnimeThemeSongInput>), Error> {
+) -> Result<(Vec<AnimeThemeSong>, Vec<AnimeThemeSong>), Error> {
     let song_rows = sqlx::query!(
         r#"SELECT song_kind, title, artist,
                   ARRAY(SELECT unnest(episodes)) AS "episode_ranges!: Vec<PgRange<i32>>"
@@ -484,11 +483,11 @@ async fn read_theme_songs(
             "{} song {:?} of anime {anime_id}",
             song_row.song_kind, song_row.title
         );
-        let theme_song = AnimeThemeSongInput {
+        let theme_song = AnimeThemeSong {
             episode_ranges: song_row
                 .episode_ranges
                 .iter()
-                .map(|range| build_episode_range_input(range, &song_label))
+                .map(|range| build_episode_range(range, &song_label))
                 .collect::<Result<_, _>>()?,
             title: song_row.title,
             artist: song_row.artist,
@@ -520,10 +519,7 @@ async fn read_theme_songs(
 /// Returns a corrupt-data error naming `song_label` and the range for a range without an inclusive
 /// start or with an inclusive end, which the column's check and PostgreSQL's canonical form
 /// rule out.
-fn build_episode_range_input(
-    range: &PgRange<i32>,
-    song_label: &str,
-) -> Result<EpisodeRangeInput, Error> {
+fn build_episode_range(range: &PgRange<i32>, song_label: &str) -> Result<EpisodeRange, Error> {
     let undecodable_range = || {
         Error::corrupt_data(format!(
             "{song_label} has stored episode range {range:?}; expected an inclusive start and \
@@ -538,7 +534,7 @@ fn build_episode_range_input(
         Bound::Unbounded => None,
         Bound::Included(_) => return Err(undecodable_range()),
     };
-    Ok(EpisodeRangeInput {
+    Ok(EpisodeRange {
         range_start,
         range_end,
     })
@@ -550,7 +546,7 @@ async fn read_anime_links(
     anime_id: Uuid,
 ) -> Result<AnimeLinks, Error> {
     let trailers = sqlx::query_as!(
-        AnimeTrailerInput,
+        AnimeTrailer,
         r#"
         SELECT anime_trailer.source, trailer.title, trailer.thumbnail_source
         FROM anime_trailer
@@ -564,7 +560,7 @@ async fn read_anime_links(
     .fetch_all(&mut **tx)
     .await?;
     let external_sources = sqlx::query_as!(
-        AnimeExternalSourceInput,
+        AnimeExternalSource,
         r#"
         SELECT link.source, external_source.platform, link.label, external_source.language
         FROM anime_external_source link
@@ -605,7 +601,7 @@ async fn read_anime_links(
     .await?;
     let streaming_sources = streaming_rows
         .into_iter()
-        .map(|streaming| AnimeStreamingSourceInput {
+        .map(|streaming| AnimeStreamingSource {
             platform: streaming.platform,
             source: streaming.source,
             region: streaming.region,
@@ -631,7 +627,7 @@ async fn read_anime_links(
 async fn read_anime_statistics(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-) -> Result<Vec<AnimeStatisticsInput>, Error> {
+) -> Result<Vec<AnimeStatistics>, Error> {
     let rank_rows = sqlx::query!(
         r#"SELECT provider AS "provider!: Provider", context, rank, is_all_time, format,
                   season AS "season: AnimeSeason", year
@@ -646,12 +642,12 @@ async fn read_anime_statistics(
     .map_err(|err| {
         Error::from_typed_query(err, format_args!("contextual rank of anime {anime_id}"))
     })?;
-    let mut ranks_by_provider: BTreeMap<Provider, Vec<AnimeContextualRankInput>> = BTreeMap::new();
+    let mut ranks_by_provider: BTreeMap<Provider, Vec<AnimeContextualRank>> = BTreeMap::new();
     for rank_row in rank_rows {
         ranks_by_provider
             .entry(rank_row.provider)
             .or_default()
-            .push(AnimeContextualRankInput {
+            .push(AnimeContextualRank {
                 context: rank_row.context,
                 rank: rank_row.rank,
                 is_all_time: rank_row.is_all_time,
@@ -672,7 +668,7 @@ async fn read_anime_statistics(
     .map_err(|err| Error::from_typed_query(err, format_args!("statistics of anime {anime_id}")))?;
     Ok(statistics_rows
         .into_iter()
-        .map(|statistics_row| AnimeStatisticsInput {
+        .map(|statistics_row| AnimeStatistics {
             contextual_ranks: ranks_by_provider
                 .remove(&statistics_row.provider)
                 .unwrap_or_default(),
@@ -691,9 +687,9 @@ async fn read_anime_statistics(
 async fn read_anime_broadcast(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-) -> Result<Option<AnimeBroadcastInput>, Error> {
+) -> Result<Option<AnimeBroadcast>, Error> {
     let broadcast = sqlx::query_as!(
-        AnimeBroadcastInput,
+        AnimeBroadcast,
         "SELECT weekday, timezone, jp_time, sub_time, dub_time,
                 sub_delay_days, dub_delay_days, premiere_jp, premiere_sub, premiere_dub,
                 next_episode_at, next_episode_number
@@ -711,7 +707,7 @@ async fn read_anime_broadcast(
 async fn read_anime_hiatuses(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-) -> Result<(Option<AnimeHiatusInput>, Vec<AnimeHiatusInput>), Error> {
+) -> Result<(Option<AnimeHiatus>, Vec<AnimeHiatus>), Error> {
     let hiatus_rows = sqlx::query!(
         r#"SELECT reason, hiatus_from, hiatus_until, ended_at IS NULL AS "is_current!"
            FROM anime_hiatus
@@ -728,7 +724,7 @@ async fn read_anime_hiatuses(
     let mut current_hiatus = None;
     let mut past_hiatuses = Vec::new();
     for hiatus_row in hiatus_rows {
-        let hiatus = AnimeHiatusInput {
+        let hiatus = AnimeHiatus {
             reason: hiatus_row.reason,
             hiatus_from: hiatus_row.hiatus_from,
             hiatus_until: hiatus_row.hiatus_until,
@@ -948,7 +944,7 @@ impl RelatedAnimeRelations {
 async fn read_related_source_material(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-) -> Result<Vec<AnimeSourceMaterialInput>, Error> {
+) -> Result<Vec<AnimeSourceMaterial>, Error> {
     let material_rows = sqlx::query!(
         r#"
         SELECT relation.relation_type AS "relation_type!: SourceMaterialRelationType",
@@ -987,7 +983,7 @@ async fn read_related_source_material(
     })?;
     Ok(material_rows
         .into_iter()
-        .map(|material_row| AnimeSourceMaterialInput {
+        .map(|material_row| AnimeSourceMaterial {
             relation_type: material_row.relation_type,
             title: material_row.title,
             title_english: material_row.title_english,
@@ -1003,11 +999,10 @@ async fn read_related_source_material(
                 .into_iter()
                 .zip(material_row.xref_external_ids)
                 .zip(material_row.xref_sources)
-                .map(|((provider, external_id), url)| SourceMaterialXrefInput {
+                .map(|((provider, external_id), url)| SourceMaterialXref {
                     provider,
                     external_id,
                     url,
-                    title: None,
                 })
                 .collect(),
         })
@@ -1018,7 +1013,7 @@ async fn read_related_source_material(
 async fn read_anime_companies(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-) -> Result<Vec<AnimeCompanyInput>, Error> {
+) -> Result<Vec<AnimeCompany>, Error> {
     let company_rows = sqlx::query!(
         r#"
         SELECT company.name, company.description,
@@ -1044,7 +1039,7 @@ async fn read_anime_companies(
     .map_err(|err| Error::from_typed_query(err, format_args!("company of anime {anime_id}")))?;
     Ok(company_rows
         .into_iter()
-        .map(|company_row| AnimeCompanyInput {
+        .map(|company_row| AnimeCompany {
             name: company_row.name,
             description: company_row.description,
             roles: company_row.roles,
@@ -1052,7 +1047,7 @@ async fn read_anime_companies(
                 .xref_providers
                 .into_iter()
                 .zip(company_row.xref_sources)
-                .map(|(provider, url)| CompanyXrefInput { provider, url })
+                .map(|(provider, url)| CompanyXref { provider, url })
                 .collect(),
         })
         .collect())
@@ -1063,7 +1058,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn build_episode_range_input_stored_ranges_return_inclusive_episode_numbers() {
+    fn build_episode_range_stored_ranges_return_inclusive_episode_numbers() {
         let closed_range = PgRange {
             start: Bound::Included(1),
             end: Bound::Excluded(13),
@@ -1074,17 +1069,17 @@ mod tests {
         };
 
         assert_eq!(
-            build_episode_range_input(&closed_range, "opening song \"Tank!\"")
+            build_episode_range(&closed_range, "opening song \"Tank!\"")
                 .expect("a canonical range decodes"),
-            EpisodeRangeInput {
+            EpisodeRange {
                 range_start: 1,
                 range_end: Some(12),
             }
         );
         assert_eq!(
-            build_episode_range_input(&open_range, "opening song \"Tank!\"")
+            build_episode_range(&open_range, "opening song \"Tank!\"")
                 .expect("an open range decodes"),
-            EpisodeRangeInput {
+            EpisodeRange {
                 range_start: 14,
                 range_end: None,
             }
@@ -1092,7 +1087,7 @@ mod tests {
     }
 
     #[test]
-    fn build_episode_range_input_non_canonical_range_returns_corrupt_data_naming_song() {
+    fn build_episode_range_non_canonical_range_returns_corrupt_data_naming_song() {
         let non_canonical_ranges = [
             PgRange {
                 start: Bound::Unbounded,
@@ -1108,7 +1103,7 @@ mod tests {
             },
         ];
         for range in non_canonical_ranges {
-            let range_error = build_episode_range_input(&range, "opening song \"Tank!\"")
+            let range_error = build_episode_range(&range, "opening song \"Tank!\"")
                 .expect_err("a non-canonical range must be refused");
             assert!(range_error.is_corrupt_data());
             let decode_error = range_error.to_string();

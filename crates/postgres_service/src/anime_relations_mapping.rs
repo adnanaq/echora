@@ -8,8 +8,8 @@ use echora_domain::{
     SourceMaterialRelationType, SourceMaterialType,
 };
 use postgres_db::{
-    AnimeCompanyInput, AnimeRelationInput, AnimeRelationsAndGraphInput, AnimeSourceMaterialInput,
-    CompanyXrefInput, PageSource, SourceMaterialXrefInput,
+    AnimeCompany, AnimeRelationInput, AnimeRelationsAndGraphInput, AnimeSourceMaterial,
+    CompanyXref, PageSource, SourceMaterialXref,
 };
 use tonic::Status;
 use tracing::Level;
@@ -130,14 +130,14 @@ fn map_relation_claim(
     }))
 }
 
-/// Converts related source material into source material inputs with cross-references.
+/// Converts related source material into source materials with cross-references.
 ///
 /// # Errors
 ///
 /// Returns `INVALID_ARGUMENT` for an unknown relation type, material type or status.
 fn map_related_source_material(
     related_source_material: BTreeMap<String, RelatedSourceMaterialList>,
-) -> Result<Vec<AnimeSourceMaterialInput>, Status> {
+) -> Result<Vec<AnimeSourceMaterial>, Status> {
     let mut source_materials = Vec::new();
     for (raw_relation_type, RelatedSourceMaterialList { items }) in related_source_material {
         let relation_type = parse_source_material_relation_type(&raw_relation_type)?;
@@ -160,14 +160,14 @@ fn map_related_source_material(
                 })
                 .transpose()?
                 .flatten();
-            let xrefs: Vec<SourceMaterialXrefInput> = sources
+            let xrefs: Vec<SourceMaterialXref> = sources
                 .into_iter()
-                .filter_map(|source_url| build_source_material_xref_from_url(source_url, ""))
+                .filter_map(build_source_material_xref_from_url)
                 .collect();
             if xrefs.is_empty() {
                 continue;
             }
-            source_materials.push(AnimeSourceMaterialInput {
+            source_materials.push(AnimeSourceMaterial {
                 relation_type,
                 title,
                 title_english: None,
@@ -185,12 +185,12 @@ fn map_related_source_material(
     Ok(source_materials)
 }
 
-/// Converts a work's companies into company inputs with cross-references.
+/// Converts a work's company entries into companies with cross-references.
 ///
 /// # Errors
 ///
 /// Returns `INVALID_ARGUMENT` for an unknown company role.
-fn map_companies(companies: Vec<CompanyEntry>) -> Result<Vec<AnimeCompanyInput>, Status> {
+fn map_companies(companies: Vec<CompanyEntry>) -> Result<Vec<AnimeCompany>, Status> {
     let mut anime_companies = Vec::new();
     for CompanyEntry {
         name,
@@ -205,17 +205,17 @@ fn map_companies(companies: Vec<CompanyEntry>) -> Result<Vec<AnimeCompanyInput>,
                 map_optional_enum_number(role_number, "company.roles").transpose()
             })
             .collect::<Result<_, _>>()?;
-        let xrefs: Vec<CompanyXrefInput> = sources
+        let xrefs: Vec<CompanyXref> = sources
             .into_iter()
             .filter_map(|url| {
                 let page_url = Url::parse(&url).ok()?;
-                find_url_provider(&page_url).map(|provider| CompanyXrefInput { provider, url })
+                find_url_provider(&page_url).map(|provider| CompanyXref { provider, url })
             })
             .collect();
         if company_roles.is_empty() || xrefs.is_empty() {
             continue;
         }
-        anime_companies.push(AnimeCompanyInput {
+        anime_companies.push(AnimeCompany {
             name,
             description,
             roles: company_roles,
@@ -297,21 +297,18 @@ pub(crate) fn build_page_source_from_url(
     })
 }
 
-/// Builds the cross-reference a manga or novel page URL names, with the page's title.
+/// Builds the cross-reference a manga or novel page URL names.
 ///
-/// An empty `page_title` gives none. A URL that names no manga or novel page, or text that
-/// is not a URL, gives `None`.
+/// A URL that names no manga or novel page, or text that is not a URL, gives `None`.
 pub(crate) fn build_source_material_xref_from_url(
     source_url: String,
-    page_title: &str,
-) -> Option<SourceMaterialXrefInput> {
+) -> Option<SourceMaterialXref> {
     let page_url = Url::parse(&source_url).ok()?;
     let (provider, external_id) = parse_source_material_target_from_url(&page_url)?;
-    Some(SourceMaterialXrefInput {
+    Some(SourceMaterialXref {
         provider,
         external_id,
         url: source_url,
-        title: parse_page_title(page_title),
     })
 }
 

@@ -853,7 +853,7 @@ mod tests {
         FetchOutcome, PageObservation, PageResponse, record_page_observation,
     };
     use crate::test_event_encoder::{TestEventEncoder, UncalledEventEncoder};
-    use crate::{AnimeImageInput, AnimeThemeInput, AnimeTitleInput};
+    use crate::{AnimeImage, AnimeTheme, AnimeTitle};
     use echora_domain::AnimeImageType;
     use echora_protos::events_proto::v1::{AnimeStatusChangedNotification, CatalogueEvent};
     use echora_protos::shared_proto::v1::AnimeStatus as ProtoAnimeStatus;
@@ -891,7 +891,7 @@ mod tests {
             page_sources: Vec::new(),
             partial_page_sources: Vec::new(),
             details: AnimeDetailsInput {
-                titles: vec![AnimeTitleInput {
+                titles: vec![AnimeTitle {
                     language: "en".to_owned(),
                     title: "Monster".to_owned(),
                 }],
@@ -911,7 +911,7 @@ mod tests {
                 content_warnings: vec![crate::defined_term::build_test_defined_term(
                     "violence", "Violence", 2,
                 )],
-                themes: vec![AnimeThemeInput {
+                themes: vec![AnimeTheme {
                     defined_term: crate::defined_term::build_test_defined_term(
                         "psychological",
                         "Psychological",
@@ -919,7 +919,7 @@ mod tests {
                     ),
                     description: None,
                 }],
-                images: vec![AnimeImageInput {
+                images: vec![AnimeImage {
                     image_type: AnimeImageType::Cover,
                     url: "https://example.com/monster.jpg".to_owned(),
                 }],
