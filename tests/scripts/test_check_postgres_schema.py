@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from common.models.anime import Anime, Episode
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 
@@ -10,17 +11,23 @@ import check_postgres_schema  # noqa: E402
 from check_postgres_schema import (  # noqa: E402
     ENUM_TABLE_MAP,
     MIGRATIONS_DIR,
+    PYTHON_CORRECTABLE_FIELDS_PATH,
     PYTHON_PROVIDER_PRIORITY_PATH,
+    RUST_CORRECTABLE_FIELDS_PATH,
     RUST_PROVIDER_NAMES_PATH,
     RUST_PROVIDER_PRIORITY_PATH,
     extract_lookup_values,
+    find_correctable_field_problems,
     find_lookup_mismatches,
     find_naming_problems,
     find_provider_priority_mismatch,
     main,
     make_singular,
+    read_python_literal,
     read_python_provider_priority,
+    read_rust_correctable_fields,
     read_rust_provider_priority,
+    resolve_model_value_type,
     strip_sql_comments,
 )
 
@@ -216,6 +223,7 @@ def test_main_matching_schema_reports_every_check(
     assert "lookup tables match anime.py enums" in output
     assert "follows the naming rule" in output
     assert "rank providers in the Enrichment Service's order" in output
+    assert "list the same correctable fields" in output
 
 
 def test_main_stale_exception_prints_error_and_returns_one(
@@ -275,3 +283,111 @@ def test_main_rust_provider_order_drift_prints_error_and_returns_one(
 
     assert main() == 1
     assert "ERROR: provider order differs" in capsys.readouterr().err
+
+
+def test_read_correctable_fields_repository_files_match() -> None:
+    python_fields = read_python_literal(
+        PYTHON_CORRECTABLE_FIELDS_PATH, "CORRECTABLE_FIELD_NAMES"
+    )
+    rust_fields = read_rust_correctable_fields(RUST_CORRECTABLE_FIELDS_PATH)
+
+    assert rust_fields.keys() == {"anime", "character", "episode"}
+    assert rust_fields["character"] == {"name": "Text", "name_native": "Text"}
+    assert rust_fields["anime"]["aired_dates.aired_to"] == "Timestamp"
+    assert len(rust_fields["anime"]) == RUST_CORRECTABLE_FIELDS_PATH.read_text(
+        encoding="utf-8"
+    ).count("CorrectableField::new(") - len(rust_fields["character"]) - len(
+        rust_fields["episode"]
+    )
+    assert find_correctable_field_problems(python_fields, rust_fields) == []
+
+
+def test_find_correctable_field_problems_drift_reports_each_field() -> None:
+    python_fields = {
+        "Anime": ("title", "year"),
+        "Character": ("name",),
+        "Episode": ("title",),
+    }
+    rust_fields = {
+        "anime": {"title": "Integer", "month": "Integer", "genres": "Text"},
+        "character": {"name": "Text"},
+        "episode": {"title": "Text"},
+    }
+
+    assert find_correctable_field_problems(python_fields, rust_fields) == [
+        "anime.year: correctable only in anime_field_corrections.py",
+        "anime.genres: correctable only in correctable_field.rs",
+        "anime.month: correctable only in correctable_field.rs",
+        "anime.title: correctable_field.rs says Integer, anime.py says Text",
+        "anime.genres: correctable_field.rs says Text, anime.py says None",
+    ]
+
+
+def test_find_correctable_field_problems_unread_lists_reported() -> None:
+    assert find_correctable_field_problems({}, {}) == [
+        "anime: no correctable fields could be read",
+        "episode: no correctable fields could be read",
+        "character: no correctable fields could be read",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("field_name", "value_type"),
+    [
+        ("title", "Text"),
+        ("country_of_origin", "Text"),
+        ("year", "Integer"),
+        ("is_nsfw", "Boolean"),
+        ("status", "AnimeStatus"),
+        ("aired_dates.aired_from", "Timestamp"),
+        ("hiatus.hiatus_from", "Date"),
+        ("broadcast.jp_time", "TimeOfDay"),
+        ("genres", None),
+        ("titles", None),
+        ("aired_dates", None),
+        ("title.child", None),
+        ("aired_dates.removed_part", None),
+        ("removed_field", None),
+    ],
+)
+def test_resolve_model_value_type_anime_field_returns_variant_name(
+    field_name: str, value_type: str | None
+) -> None:
+    assert resolve_model_value_type(Anime, field_name) == value_type
+
+
+def test_resolve_model_value_type_episode_date_returns_timestamp() -> None:
+    assert resolve_model_value_type(Episode, "aired_at") == "Timestamp"
+
+
+def test_read_python_literal_unassigned_constant_returns_none(tmp_path: Path) -> None:
+    module_path = tmp_path / "constants.py"
+    module_path.write_text(
+        "import re\nPRIORITY: tuple[str, ...]\nOTHER = 1\n", encoding="utf-8"
+    )
+
+    assert read_python_literal(module_path, "PRIORITY") is None
+    assert read_python_literal(module_path, "OTHER") == 1
+    assert read_python_provider_priority(module_path) == []
+
+
+def test_main_field_missing_from_rust_prints_error_and_returns_one(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    drifted_rust_path = tmp_path / "correctable_field.rs"
+    drifted_rust_path.write_text(
+        RUST_CORRECTABLE_FIELDS_PATH.read_text(encoding="utf-8").replace(
+            '"name_native"', '"nicknames"', 1
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        check_postgres_schema, "RUST_CORRECTABLE_FIELDS_PATH", drifted_rust_path
+    )
+
+    assert main() == 1
+    error_output = capsys.readouterr().err
+    assert "ERROR: character.name_native: correctable only in" in error_output
+    assert "ERROR: character.nicknames: correctable only in" in error_output
