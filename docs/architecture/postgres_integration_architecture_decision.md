@@ -305,7 +305,7 @@ Rules written inside SQL are harder to move. Those that filter rows usually stay
 | R3 | tonic, prost and Temporal stay out of persistence | Pass (~~H1~~), with prost used only in the tests of `postgres_db` |
 | R4 | Errors are translated once per boundary and leak no driver text | Pass (~~H2~~) |
 | R5 | One clear transaction owner per use case | Pass |
-| R6 | The public surface is minimal | Pass (~~M10~~) |
+| R6 | The public surface is minimal | Partial (~~M10~~). `Error::not_found`, `invalid_argument`, `corrupt_data` and `version_conflict` are public, but other crates call them only in tests (ECHO-198) |
 | R7 | Protos have one owner and one codegen site, and convert fallibly at the edge | Pass (~~H1~~) |
 | R8 | Wire and stored formats can change independently | Partial (~~M2~~, ~~M8~~). Corrected values are still stored as Protobuf (ECHO-132) |
 | R9 | One layer owns retries and idempotency | Pass |
@@ -365,7 +365,7 @@ None of these loses or corrupts data today. The issue that fixes each one is in 
 - ~~The table has only `UNIQUE (id, kind)` and a non-unique partial index on `created_at` (migration `20261118000002`). Only the page's advisory lock prevents duplicates.~~
 - ~~*Fix:* store the page as columns in a side table, `dead_page_review`, with a unique index on the open rows. `approval_request.proposal` becomes empty for this kind. AI drafts already use a side table, and suggested edits get one too (ECHO-132). A unique index on the encoded bytes would stop duplicates but still depend on the byte encoding. The tables are in [[Database Schema#Approval, Corrections, AI Values and Outbox|Database Schema]].~~
 
-**M3. Temporary database failures look like bugs.** (ECHO-198)
+**M3. Temporary database failures look like bugs.** (ECHO-198) The same change puts the four `Error` constructors in R6 behind `test-util`, with `pub(crate)` ones for the crate itself, as `precondition_failed` has.
 
 - `db/error.rs:353-385` classifies `40001` but not `40P01` (deadlock). `PoolTimedOut`, `PoolClosed` and `Io` also become `INTERNAL`. `23001` (a delete that `ON DELETE RESTRICT` refuses), `23502` and `23P01` are unclassified.
 - *Effect today is small:* `update_service` retries `INTERNAL` and `UNAVAILABLE` alike, and `crates/postgres_service/README.md:56` documents "anything else" as `INTERNAL` and retried. The cost is in alerting and for any future caller.

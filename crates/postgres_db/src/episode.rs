@@ -1039,9 +1039,11 @@ pub async fn mark_episode_aired(
 
 /// Soft-deletes an episode, removes its page links, and writes `episode.deleted`.
 ///
-/// The episode's work is locked before the episode, the order [`relink_pages`] and a work's
-/// save use, so a delete running beside one of them waits instead of deadlocking.
+/// The episode's work is locked before the episode, the order [`relink_pages`],
+/// [`delete_anime`] and a work's save use, so a delete running beside one of them waits
+/// instead of deadlocking.
 ///
+/// [`delete_anime`]: crate::delete_anime
 /// [`relink_pages`]: crate::relink_pages
 ///
 /// # Examples

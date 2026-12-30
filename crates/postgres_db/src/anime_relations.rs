@@ -7,6 +7,8 @@ use echora_domain::{
     AnimeRelationType, AnimeStatus, CatalogueChange, CompanyRole, EntityType, PageKey, Provider,
     SourceMaterialRelationType, SourceMaterialType,
 };
+#[cfg(feature = "test-util")]
+use sqlx::PgPool;
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
@@ -255,7 +257,7 @@ fn validate_companies(companies: &[AnimeCompany]) -> Result<(), Error> {
 /// [`EntityType::Anime`], or a database error when any query fails.
 #[cfg(feature = "test-util")]
 pub async fn link_anime_source_page(
-    pool: &sqlx::PgPool,
+    pool: &PgPool,
     anime_id: Uuid,
     page_key: &PageKey,
     event_encoder: &impl EventEncoder,
