@@ -265,10 +265,12 @@ fn map_db_error(error: &postgres_db::Error) -> Status {
         Code::InvalidArgument
     } else if error.is_unique_violation() || error.is_precondition_failed() {
         Code::FailedPrecondition
+    } else if error.is_corrupt_data() {
+        Code::DataLoss // Logged, and the message names the entity and field
     } else if error.is_unavailable() {
         Code::Unavailable // Logged, and the message names the cause (ECHO-198)
     } else if error.is_statement_timeout() {
-        Code::DeadlineExceeded
+        Code::DeadlineExceeded // Logged (ECHO-198)
     } else {
         // Logs the full error here, then hides it from the caller (ECHO-196)
         return Status::internal(INTERNAL_ERROR_MESSAGE);

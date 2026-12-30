@@ -370,7 +370,7 @@ None of these loses or corrupts data today. The issue that fixes each one is in 
 - ~~`db/error.rs:353-385` classifies `40001` but not `40P01` (deadlock). `PoolTimedOut`, `PoolClosed` and `Io` also become `INTERNAL`. `23001` (a delete that `ON DELETE RESTRICT` refuses), `23502` and `23P01` are unclassified.~~
 - ~~*Effect today is small:* `update_service` retries `INTERNAL` and `UNAVAILABLE` alike, and `crates/postgres_service/README.md:56` documents "anything else" as `INTERNAL` and retried. The cost is in alerting and for any future caller.~~
 - ~~*Fix:* add an `is_unavailable()` class that maps to `UNAVAILABLE`, and update the README table and the tests that pin the old mapping.~~
-- ~~A statement timeout (`57014`) has its own class, `is_statement_timeout()`, and returns `DEADLINE_EXCEEDED`. `23001` and `23P01` return `FAILED_PRECONDITION`. `23502` stays `INTERNAL`, since a missing value is a fault in the service. (ECHO-198)~~
+- ~~A statement timeout (`57014`) has its own class, `is_statement_timeout()`, and returns `DEADLINE_EXCEEDED`. `23001` and `23P01` return `FAILED_PRECONDITION`. `23502` stays `INTERNAL`, since a missing value is a fault in the service. Behind PgBouncer, `53300` and a `FATAL` `08P01` return `UNAVAILABLE`, while an `ERROR` `08P01`, a wrong number of parameters, stays `INTERNAL`. (ECHO-198)~~
 
 ~~**M4. Corrupt stored data is reported in three different ways.** (ECHO-199)~~
 
