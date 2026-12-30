@@ -2570,23 +2570,24 @@ async fn link_anime_source_page_concurrent_with_save_of_page_never_deadlocks(poo
 
 /// Waits until `waiting_count` connections of this test's database are blocked on a lock.
 async fn wait_until_locks_are_awaited(pool: &PgPool, waiting_count: i64) {
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            let blocked_count: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM pg_stat_activity
-                 WHERE datname = current_database() AND wait_event_type = 'Lock'",
-            )
-            .fetch_one(pool)
-            .await
-            .expect("count the blocked connections");
-            if blocked_count == waiting_count {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let blocked_count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("count the blocked connections");
+        if blocked_count == waiting_count {
+            return;
         }
-    })
-    .await
-    .expect("the connections wait for a lock");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{blocked_count} of {waiting_count} connections are blocked on a lock"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
 }
 
 #[sqlx::test(migrations = "./migrations")]
@@ -2626,7 +2627,7 @@ async fn delete_episode_concurrent_with_relink_of_source_page_never_deadlocks(po
         .execute(&mut *link_tx)
         .await
         .expect("hold the page link");
-    let relink = tokio::spawn({
+    let relink_task = tokio::spawn({
         let pool = pool.clone();
         async move {
             let page_move = PageMoveInput {
@@ -2639,18 +2640,18 @@ async fn delete_episode_concurrent_with_relink_of_source_page_never_deadlocks(po
         }
     });
     wait_until_locks_are_awaited(&pool, 1).await;
-    let delete = tokio::spawn({
+    let delete_task = tokio::spawn({
         let pool = pool.clone();
         async move { delete_episode(&pool, episode_id, 1, None, &TestEventEncoder).await }
     });
     wait_until_locks_are_awaited(&pool, 2).await;
     link_tx.commit().await.expect("release the page link");
 
-    relink
+    relink_task
         .await
         .expect("join the relink")
         .expect("the relink completes");
-    let delete_error = delete
+    let delete_error = delete_task
         .await
         .expect("join the delete")
         .expect_err("the relink raised the episode's version");

@@ -1187,25 +1187,30 @@ mod tests {
 
     #[test]
     fn compute_responses_hash_keeps_fixed_hash_and_ignores_order() {
-        let first = PageResponse {
+        let main_response = PageResponse {
             request_name: "main".to_owned(),
             content_type: "application/json".to_owned(),
             body: b"{}".to_vec(),
         };
-        let second = PageResponse {
+        let characters_response = PageResponse {
             request_name: "characters".to_owned(),
             content_type: "application/json".to_owned(),
             body: b"[]".to_vec(),
         };
 
         assert_eq!(
-            compute_responses_hash(std::slice::from_ref(&first)),
+            compute_responses_hash(std::slice::from_ref(&main_response)),
             "10adfb9736ff0c549610edd040821b900d0f192a44dac409b4b0c0cd2115e0f3"
         );
-        assert_eq!(
-            compute_responses_hash(&[first.clone(), second.clone()]),
-            compute_responses_hash(&[second, first])
-        );
+        for page_responses in [
+            [main_response.clone(), characters_response.clone()],
+            [characters_response, main_response],
+        ] {
+            assert_eq!(
+                compute_responses_hash(&page_responses),
+                "beb301583193616942cf0a96f161819d0a62720ad94e67223947de4c50425765"
+            );
+        }
     }
 
     #[test]
