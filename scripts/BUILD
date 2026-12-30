@@ -17,9 +17,11 @@ python_sources(
         # The schema check reads these files as text, so Pants cannot infer them from imports.
         "check_postgres_schema.py": {
             "dependencies": [
+                "//crates/echora_domain:correctable_field",
                 "//crates/echora_domain:provider",
                 "//crates/postgres_db:anime_relation_type",
                 "//crates/postgres_db:migrations",
+                "//libs/enrichment/src/enrichment/pipeline/anime_field_corrections.py",
                 "//libs/enrichment/src/enrichment/pipeline/relationship_merger.py",
             ],
         },

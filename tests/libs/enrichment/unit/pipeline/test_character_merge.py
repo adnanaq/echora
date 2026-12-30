@@ -259,6 +259,10 @@ def test_merge_character_across_providers_and_apply_corrections() -> None:
                     value=_pack_string("Monkey D. Luffy (Corrected)"),
                 ),
                 FieldCorrection(
+                    field_name="name_native",
+                    value=_pack_string("モンキー・D・ルフィ (修正)"),
+                ),
+                FieldCorrection(
                     field_name="favorites",
                     value=_pack_int64(200000),
                 ),
@@ -269,7 +273,8 @@ def test_merge_character_across_providers_and_apply_corrections() -> None:
     assert char.id == char_id
     assert char.entity_type == anime_pb2.ENTITY_TYPE_CHARACTER
     assert char.name == "Monkey D. Luffy (Corrected)"
-    assert char.favorites == 200000
+    assert char.name_native == "モンキー・D・ルフィ (修正)"
+    assert char.favorites == 150000
     assert char.attributes["blood_type"] == "F"
     assert char.attributes["height"] == "172-174"
     assert "Joy Boy" in char.spoiler_attributes.values()

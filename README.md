@@ -366,14 +366,16 @@ The canonical model in `libs/common/src/common/models/anime.py` is the one sourc
 - `scripts/check_anime_model_proto_contract.py` compares `anime.py` with `protos/shared_proto/v1/anime.proto`, field by field.
 - `scripts/check_postgres_schema.py` compares `anime.py` with the PostgreSQL migrations in `crates/postgres_db/migrations/`:
   - each lookup table holds exactly the values of its enum;
-  - every stored field of `Anime`, `Episode` and `Character` has the table or column the naming rule in `docs/architecture/Database Schema.md` (Naming Rule) gives it. Fields the rule cannot derive, or that are not stored yet, are listed with their reason in the script's `FIELD_EXCEPTIONS`.
+  - every stored field of `Anime`, `Episode` and `Character` has the table or column the naming rule in `docs/architecture/Database Schema.md` (Naming Rule) gives it. Fields the rule cannot derive, or that are not stored yet, are listed with their reason in the script's `FIELD_EXCEPTIONS`;
+  - the PostgreSQL Service ranks the providers of related anime in the Enrichment Service's order;
+  - the merge and `crates/echora_domain` list the same fields a correction may override, with the value types of `anime.py`.
 
 ```bash
 PYTHONPATH=libs/common/src uv run --only-group model-checks python scripts/check_anime_model_proto_contract.py
 PYTHONPATH=libs/common/src uv run --only-group model-checks python scripts/check_postgres_schema.py
 ```
 
-`.github/workflows/postgres-schema-check.yml` runs the schema check whenever the model, the migrations or the script change.
+`.github/workflows/postgres-schema-check.yml` runs the schema check whenever the model, the migrations, the provider order, the correctable fields or the script change.
 
 ### Running Scripts
 

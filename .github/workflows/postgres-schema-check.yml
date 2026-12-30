@@ -6,7 +6,9 @@ on:
       - "libs/common/src/common/models/anime.py"
       - "crates/postgres_db/migrations/**"
       - "crates/postgres_db/src/anime_relation_type.rs"
+      - "crates/echora_domain/src/correctable_field.rs"
       - "crates/echora_domain/src/provider.rs"
+      - "libs/enrichment/src/enrichment/pipeline/anime_field_corrections.py"
       - "libs/enrichment/src/enrichment/pipeline/relationship_merger.py"
       - "scripts/check_postgres_schema.py"
       - "tests/scripts/test_check_postgres_schema.py"
@@ -19,7 +21,9 @@ on:
       - "libs/common/src/common/models/anime.py"
       - "crates/postgres_db/migrations/**"
       - "crates/postgres_db/src/anime_relation_type.rs"
+      - "crates/echora_domain/src/correctable_field.rs"
       - "crates/echora_domain/src/provider.rs"
+      - "libs/enrichment/src/enrichment/pipeline/anime_field_corrections.py"
       - "libs/enrichment/src/enrichment/pipeline/relationship_merger.py"
       - "scripts/check_postgres_schema.py"
       - "tests/scripts/test_check_postgres_schema.py"
@@ -40,5 +44,5 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v5
 
-      - name: Check lookup tables, stored field names and the provider order
+      - name: Check lookup tables, stored field names, the provider order and correctable fields
         run: PYTHONPATH=libs/common/src uv run --locked --only-group model-checks python scripts/check_postgres_schema.py

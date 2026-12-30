@@ -6,6 +6,11 @@ files(
 )
 
 files(
+    name="correctable_field",
+    sources=["src/correctable_field.rs"],
+)
+
+files(
     name="provider",
     sources=["src/provider.rs"],
 )

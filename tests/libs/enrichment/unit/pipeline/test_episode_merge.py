@@ -182,12 +182,17 @@ def test_merge_episode_with_mal_and_kitsu_pages_and_corrections() -> None:
                 field_name="episode_number",
                 value=_pack_int32(2),
             ),
+            FieldCorrection(
+                field_name="duration_seconds",
+                value=_pack_int32(1500),
+            ),
         ],
     )
     resp = merge_episode_pages(req)
     ep = resp.episode
 
-    assert ep.episode_number == 2
+    assert ep.episode_number == 1
+    assert ep.duration_seconds == 1500
     assert ep.season_number == 1
     assert ep.title == "Corrected Episode Title"
     assert ep.title_japanese == "俺はルフィ!"

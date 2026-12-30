@@ -6,6 +6,8 @@
 //! - [`Provider`]: an external site whose anime pages the catalogue stores.
 //! - [`EntityType`]: the kind of catalogue entity, a work, character or episode, which is
 //!   also what a provider page describes, and the names of its AI-only fields.
+//! - [`CorrectableField`]: one field that an approved correction may override, with its
+//!   [`CorrectionValueType`] and [`CorrectableFieldKind`]. [`EntityType`] lists and finds them.
 //! - [`CatalogueChange`]: what happened to an entity, which its catalogue event reports.
 //! - [`ApprovalKind`]: the category of an item queued in the approval workflow.
 //! - [`AnimeType`], [`AnimeStatus`], [`AnimeRating`], [`AnimeSeason`], [`SourceMaterialType`],
@@ -49,6 +51,7 @@
 
 mod approval_kind;
 mod catalogue_change;
+mod correctable_field;
 mod entity_type;
 mod error;
 mod list_limits;
@@ -64,6 +67,8 @@ mod sql;
 pub use approval_kind::{ApprovalKind, ApprovalKindError};
 #[doc(inline)]
 pub use catalogue_change::CatalogueChange;
+#[doc(inline)]
+pub use correctable_field::{CorrectableField, CorrectableFieldKind, CorrectionValueType};
 #[doc(inline)]
 pub use entity_type::EntityType;
 #[doc(inline)]

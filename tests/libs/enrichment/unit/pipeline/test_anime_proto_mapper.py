@@ -3,7 +3,17 @@ from __future__ import annotations
 from datetime import UTC, date, datetime, time
 
 import pytest
-from enrichment.pipeline.anime_field_corrections import apply_field_corrections
+from common.models.anime import (
+    AnimeRating,
+    AnimeRelationType,
+    AnimeSeason,
+    AnimeStatus,
+    AnimeType,
+    CharacterRole,
+    CompanyRole,
+    EntityType,
+    SourceMaterialType,
+)
 from enrichment.pipeline.anime_proto_mapper import (
     _build_aired_dates,
     _build_broadcast,
@@ -16,16 +26,7 @@ from enrichment.pipeline.anime_proto_mapper import (
     to_proto_timestamp,
 )
 from enrichment.pipeline.proto_enum_maps import build_enum_proto_map
-from google.protobuf import duration_pb2, wrappers_pb2
-from google.protobuf.any_pb2 import Any as AnyProto
 from shared_proto.v1 import anime_pb2
-from shared_proto.v1.merge_pb2 import FieldCorrection
-
-
-def _pack(msg: object) -> AnyProto:
-    packed = AnyProto()
-    packed.Pack(msg)  # type: ignore[arg-type]
-    return packed
 
 
 def test_timestamp_and_date_time_formatters() -> None:
@@ -344,89 +345,7 @@ def test_build_anime_proto_word_without_key_or_rank_leaves_both_unset(
     assert not entry.HasField("provider_rank")
 
 
-def test_apply_field_corrections_handles_nested_enum_message_and_invalid_paths() -> (
-    None
-):
-    anime = build_anime_proto({"id": "work-1", "title": "Initial", "status": "ONGOING"})
-
-    apply_field_corrections(
-        anime,
-        [
-            FieldCorrection(
-                field_name="", value=_pack(wrappers_pb2.StringValue(value="x"))
-            ),
-            FieldCorrection(field_name="title"),
-            FieldCorrection(
-                field_name="title",
-                value=_pack(duration_pb2.Duration(seconds=10)),
-            ),
-            FieldCorrection(
-                field_name=".",
-                value=_pack(wrappers_pb2.StringValue(value="ignored")),
-            ),
-            FieldCorrection(
-                field_name="missing_nested.field",
-                value=_pack(wrappers_pb2.StringValue(value="ignored")),
-            ),
-            FieldCorrection(
-                field_name="unknown_leaf",
-                value=_pack(wrappers_pb2.StringValue(value="ignored")),
-            ),
-            FieldCorrection(
-                field_name="status",
-                value=_pack(wrappers_pb2.StringValue(value="finished")),
-            ),
-            FieldCorrection(
-                field_name="broadcast.jp_time",
-                value=_pack(wrappers_pb2.StringValue(value="22:30:00")),
-            ),
-            FieldCorrection(
-                field_name="hiatus",
-                value=_pack(anime_pb2.AnimeHiatus(reason="Special broadcast")),
-            ),
-        ],
-    )
-
-    assert anime.status == anime_pb2.ANIME_STATUS_FINISHED
-    assert anime.broadcast.jp_time == "22:30:00"
-    assert anime.hiatus.reason == "Special broadcast"
-
-
-def test_apply_field_corrections_accepts_bare_type_url_without_prefix() -> None:
-    anime = build_anime_proto({"id": "work-2", "title": "Initial", "status": "ONGOING"})
-    raw_string_any = AnyProto(
-        type_url="google.protobuf.StringValue",
-        value=wrappers_pb2.StringValue(value="Overridden Title").SerializeToString(),
-    )
-    raw_hiatus_any = AnyProto(
-        type_url=anime_pb2.AnimeHiatus.DESCRIPTOR.full_name,
-        value=anime_pb2.AnimeHiatus(reason="Bare message type").SerializeToString(),
-    )
-
-    apply_field_corrections(
-        anime,
-        [
-            FieldCorrection(field_name="title", value=raw_string_any),
-            FieldCorrection(field_name="hiatus", value=raw_hiatus_any),
-        ],
-    )
-
-    assert anime.title == "Overridden Title"
-    assert anime.hiatus.reason == "Bare message type"
-
-
 def test_enum_proto_maps_cover_every_canonical_enum_member() -> None:
-    from common.models.anime import (
-        AnimeRating,
-        AnimeRelationType,
-        AnimeSeason,
-        AnimeStatus,
-        AnimeType,
-        CharacterRole,
-        CompanyRole,
-        EntityType,
-        SourceMaterialType,
-    )
     from enrichment.pipeline.proto_enum_maps import (
         ANIME_RATING_MAP,
         ANIME_RELATION_TYPE_MAP,
@@ -470,235 +389,12 @@ def test_enum_proto_maps_cover_every_canonical_enum_member() -> None:
     assert pg13_anime.rating == anime_pb2.ANIME_RATING_PG13
 
 
-def test_apply_field_corrections_guards_invalid_paths_types_and_protected_fields(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    anime = build_anime_proto(
-        {
-            "id": "anime-safe",
-            "title": "Original",
-            "episode_count": 12,
-            "genres": [{"name": "Action", "key": "action", "provider_rank": 1}],
-            "status": "ONGOING",
-        }
-    )
-    episode = anime_pb2.Episode(
-        id="ep-safe",
-        anime_id="anime-safe",
-        entity_type=anime_pb2.ENTITY_TYPE_EPISODE,
-        episode_number=1,
-        title="Ep 1",
-    )
-    character = anime_pb2.Character(
-        id="char-safe",
-        entity_type=anime_pb2.ENTITY_TYPE_CHARACTER,
-        name="Luffy",
-        roles=[anime_pb2.CHARACTER_ROLE_MAIN],
-        anime_ids=["anime-safe"],
-    )
-
-    apply_field_corrections(
-        anime,
-        [
-            FieldCorrection(
-                field_name="title.child",
-                value=_pack(wrappers_pb2.StringValue(value="x")),
-            ),
-            FieldCorrection(
-                field_name="opening_themes.title",
-                value=_pack(wrappers_pb2.StringValue(value="x")),
-            ),
-            FieldCorrection(
-                field_name="related_anime.SEQUEL",
-                value=_pack(wrappers_pb2.StringValue(value="x")),
-            ),
-            FieldCorrection(
-                field_name="episode_count",
-                value=_pack(wrappers_pb2.StringValue(value="not-int")),
-            ),
-            FieldCorrection(
-                field_name="genres",
-                value=_pack(wrappers_pb2.StringValue(value="Comedy")),
-            ),
-            FieldCorrection(
-                field_name="hiatus",
-                value=_pack(wrappers_pb2.StringValue(value="bad-msg")),
-            ),
-            FieldCorrection(
-                field_name="title",
-                value=_pack(anime_pb2.AnimeHiatus(reason="wrong-type")),
-            ),
-            FieldCorrection(
-                field_name="status",
-                value=_pack(wrappers_pb2.StringValue(value="NOT_A_STATUS")),
-            ),
-            FieldCorrection(
-                field_name="id",
-                value=_pack(wrappers_pb2.StringValue(value="hijacked")),
-            ),
-            FieldCorrection(
-                field_name="entity_type",
-                value=_pack(wrappers_pb2.StringValue(value="CHARACTER")),
-            ),
-            FieldCorrection(
-                field_name="titles.en",
-                value=_pack(wrappers_pb2.StringValue(value="English Title")),
-            ),
-            FieldCorrection(
-                field_name="titles.ja",
-                value=_pack(wrappers_pb2.Int32Value(value=123)),
-            ),
-        ],
-    )
-    assert anime.id == "anime-safe"
-    assert anime.entity_type == anime_pb2.ENTITY_TYPE_ANIME
-    assert anime.title == "Original"
-    assert anime.episode_count == 12
-    assert [genre.name for genre in anime.genres] == ["Action"]
-    assert "Ignoring correction for repeated or map field 'genres'" in caplog.messages
-    assert anime.status == anime_pb2.ANIME_STATUS_ONGOING
-    assert anime.titles["en"] == "English Title"
-    assert "ja" not in anime.titles
-
-    apply_field_corrections(
-        episode,
-        [
-            FieldCorrection(
-                field_name="id",
-                value=_pack(wrappers_pb2.StringValue(value="hijacked-ep")),
-            ),
-            FieldCorrection(
-                field_name="anime_id",
-                value=_pack(wrappers_pb2.StringValue(value="hijacked-anime")),
-            ),
-            FieldCorrection(
-                field_name="entity_type",
-                value=_pack(wrappers_pb2.StringValue(value="ANIME")),
-            ),
-            FieldCorrection(
-                field_name="streaming.crunchyroll",
-                value=_pack(wrappers_pb2.StringValue(value="https://cr.example/1")),
-            ),
-            FieldCorrection(
-                field_name="episode_number",
-                value=_pack(wrappers_pb2.Int32Value(value=2)),
-            ),
-        ],
-    )
-    assert episode.id == "ep-safe"
-    assert episode.anime_id == "anime-safe"
-    assert episode.entity_type == anime_pb2.ENTITY_TYPE_EPISODE
-    assert episode.streaming["crunchyroll"] == "https://cr.example/1"
-    assert episode.episode_number == 2
-
-    apply_field_corrections(
-        character,
-        [
-            FieldCorrection(
-                field_name="id",
-                value=_pack(wrappers_pb2.StringValue(value="hijacked-char")),
-            ),
-            FieldCorrection(
-                field_name="entity_type",
-                value=_pack(wrappers_pb2.StringValue(value="ANIME")),
-            ),
-            FieldCorrection(
-                field_name="roles",
-                value=_pack(wrappers_pb2.StringValue(value="BACKGROUND")),
-            ),
-            FieldCorrection(
-                field_name="anime_ids",
-                value=_pack(wrappers_pb2.StringValue(value="other")),
-            ),
-            FieldCorrection(
-                field_name="attributes.age",
-                value=_pack(wrappers_pb2.StringValue(value="19")),
-            ),
-            FieldCorrection(
-                field_name="spoiler_attributes.bounty",
-                value=_pack(wrappers_pb2.StringValue(value="3,000,000,000")),
-            ),
-            FieldCorrection(
-                field_name="spoilers",
-                value=_pack(wrappers_pb2.StringValue(value="Awakens Gear 5.")),
-            ),
-        ],
-    )
-    assert character.id == "char-safe"
-    assert character.entity_type == anime_pb2.ENTITY_TYPE_CHARACTER
-    assert list(character.roles) == [anime_pb2.CHARACTER_ROLE_MAIN]
-    assert list(character.anime_ids) == ["anime-safe"]
-    assert character.attributes["age"] == "19"
-    assert character.spoiler_attributes["bounty"] == "3,000,000,000"
-    assert character.spoilers == "Awakens Gear 5."
-
-
-def test_apply_field_corrections_newest_approved_at_wins_regardless_of_input_order() -> (
-    None
-):
-    from google.protobuf.timestamp_pb2 import Timestamp
-
-    anime = build_anime_proto({"id": "work-order", "title": "Initial"})
-    newer = FieldCorrection(
-        field_name="title",
-        value=_pack(wrappers_pb2.StringValue(value="Newer Title")),
-        approved_at=Timestamp(seconds=200, nanos=0),
-    )
-    older = FieldCorrection(
-        field_name="title",
-        value=_pack(wrappers_pb2.StringValue(value="Older Title")),
-        approved_at=Timestamp(seconds=100, nanos=0),
-    )
-
-    apply_field_corrections(anime, [newer, older])
-
-    assert anime.title == "Newer Title"
-
-
 def test_build_enum_proto_map_missing_member_raises_value_error() -> None:
-    from common.models.anime import EntityType
-
     with pytest.raises(ValueError, match="Incomplete proto mapping for EntityType"):
         build_enum_proto_map(
             EntityType,
             {EntityType.ANIME: anime_pb2.ENTITY_TYPE_ANIME},
         )
-
-
-def test_apply_field_corrections_enum_numeric_bool_and_float_values() -> None:
-    anime = build_anime_proto({"id": "work-enum", "status": "ONGOING"})
-
-    apply_field_corrections(
-        anime,
-        [
-            FieldCorrection(
-                field_name="status",
-                value=_pack(wrappers_pb2.BoolValue(value=True)),
-            ),
-            FieldCorrection(
-                field_name="status",
-                value=_pack(wrappers_pb2.Int32Value(value=9999)),
-            ),
-            FieldCorrection(
-                field_name="status",
-                value=_pack(wrappers_pb2.FloatValue(value=1.5)),
-            ),
-        ],
-    )
-    assert anime.status == anime_pb2.ANIME_STATUS_ONGOING
-
-    apply_field_corrections(
-        anime,
-        [
-            FieldCorrection(
-                field_name="status",
-                value=_pack(
-                    wrappers_pb2.Int32Value(value=anime_pb2.ANIME_STATUS_FINISHED)
-                ),
-            )
-        ],
-    )
-    assert anime.status == anime_pb2.ANIME_STATUS_FINISHED
 
 
 def test_sort_anime_proto_lists_reversed_nested_collections_produce_identical_bytes() -> (

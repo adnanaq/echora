@@ -251,12 +251,12 @@ The order of the refactor of `postgres_db` and `postgres_service`, and of the ta
 | 20 | ECHO-217 | Character fields and sections as rows. **Before characters are loaded (ECHO-135).** Editing them comes with the rest of ECHO-132. No character type or trait groups | Medium |  | Character fields |
 | 21 | ECHO-218 | Collect the character data we drop today, and clean up field names | Medium | ECHO-217 | Character fields |
 | 22 | ECHO-214 | Clearer tests that depend less on timing | Low |  | Problems in the tests |
-| 23 | ECHO-208 | Move business rules to `echora_domain`, starting with the list of correctable fields | Medium |  | M7, C1, C2 |
+| 23 | ECHO-208 | Separate business rules from SQL and transport code, one rule per pull request. ~~The list of correctable fields~~ | Medium |  | M7, C1, ~~C2~~ |
 | 24 | ECHO-209 | Reads get their own types | Low | ~~ECHO-207~~ | M13 |
 | 25 | ECHO-210 | Research: contract checks and request limits | Low |  | M1, L11, L12, L13 |
 | 26 | ECHO-212 | Research: which speed changes are worth making | Low | ECHO-136 | L17, performance options |
 | 27 | ECHO-211 | Split the oversized files | Low | ~~ECHO-202~~, ECHO-208 | M11, L15 |
-| 28 | ECHO-132 | **Later.** The rest: write corrections, and refuse those the merge cannot apply | Not set | ECHO-208, for the shared field list | C1, C2, C4 |
+| 28 | ECHO-132 | **Later.** The rest: write corrections, and refuse those the merge cannot apply | Not set | ~~ECHO-208, for the shared field list~~ | C1, C4 |
 | 29 | ECHO-219 | **Later.** Approved edits can add and remove an anime's words (tags, genres, themes, demographics) and synonyms | Medium | ECHO-132 | C1 |
 | 30 | ECHO-222 | **Later.** Approved edits can add and remove a character's nicknames, name variations and traits. Can start as soon as ECHO-219 is done | Medium | ECHO-219 | C1 |
 | 31 | ECHO-221 | **Later.** Sections of text for anime and episodes. Can start as soon as ECHO-217 is done | Medium | ECHO-217 | Sections |

@@ -176,7 +176,7 @@ Edition 2024, `rust-version = "1.94"`, PostgreSQL 19 in CI.
 `postgres_db` does its database job well: locking, versions, writing only what changed, and saving events in the same transaction. Today it also holds business rules. `postgres_service` is mostly a clean gRPC layer. The plan:
 
 - ~~**Protobuf leaves `postgres_db`** (ECHO-202), after the tests and smaller changes it depends on: ECHO-195, ECHO-213, ECHO-200, ECHO-205, ECHO-207, then ECHO-202. The gRPC API, the NATS events and the Temporal workflows stay the same. The cost is separate database types and the code that maps them. ECHO-177 planned the opposite and is canceled.~~
-- **Business rules move to `echora_domain`** as plain functions (ECHO-208). Transactions stay in `postgres_db`.
+- **Business rules become plain functions without SQL** (ECHO-208), one rule per pull request. A rule goes to `echora_domain` when several services need it or it describes the fields every service shares, and otherwise stays in its own crate as a separate module. Transactions stay in `postgres_db`. [[#How the rules move]] lists where each rule goes.
 
 The order of the work is in [[Architecture Index#PostgreSQL Service, words and member edits|Architecture Index]].
 
@@ -280,7 +280,17 @@ ECHO-208 goes through the rules one by one. ~~ECHO-202 moves the events.~~
 Most of these rules run on rows read under lock in the same transaction. Page moves, the episode diff and a pair's relation type all depend on locked state. There are two known ways to move them.
 
 - **The service owns the transaction.** `postgres_db` exposes functions that take a transaction, and the service reads, decides and writes. The service then handles `sqlx` transaction types ([discussion](https://redlib.hbubli.cc/r/rust/comments/1g78uo7/web_service_with_actix_sqlx_how_to_abstract_the/lsply87)), and the lock order is spread over two crates.
-- **The rules become plain functions in `echora_domain`. This is the choice.** `postgres_db` keeps the transaction and the lock order and calls the rules. They can move one at a time.
+- **The rules become plain functions over plain values. This is the choice.** `postgres_db` keeps the transaction and the lock order and calls the rules. They can move one at a time.
+
+Where each rule goes (ECHO-208):
+
+| Rule | Place |
+| --- | --- |
+| ~~Fields a correction may override~~ | ~~`echora_domain`, beside the AI-only field names~~ |
+| Wait before a failed refresh or page fetch is tried again | `echora_domain`, replacing the copies in `postgres_db` and `temporal_workflows`. The SQL keeps its formula and takes the limits as parameters |
+| Relation ranking | Stays in `db/anime_relation_type.rs`, which holds no SQL |
+| Dead-page limits and page ownership planning | Modules of `postgres_db` that hold no SQL |
+| Provider URL parsing | A module of `postgres_service` |
 
 Rules written inside SQL are harder to move. Those that filter rows usually stay in SQL and take their limits as query parameters.
 
@@ -382,11 +392,11 @@ None of these loses or corrupts data today. The issue that fixes each one is in 
 - `decompress_body` (`db/anime.rs:819-826`) has no output limit.
 - A work's pages measured 1.6 MB at the median and 6.6 MB at most, so a stall is short, see [[update_service#How page bodies travel|Update Service]]. *Fix:* fetch the rows, end the transaction, then decompress in `spawn_blocking` with a size limit.
 
-**M7. Domain rules live in the wrong crates.** (ECHO-208)
+**M7. Domain rules are mixed with SQL and transport code.** (ECHO-208)
 
 - In `postgres_db`: relation ranking (`db/anime_relation_type.rs`), page ownership planning (`db/anime_links.rs:1067-1407`, `1971-2181`), dead-page thresholds (`db/provider_page.rs:24-35`), refresh backoff (`db/scheduling.rs:30-38`), and policies written inside SQL (`db/scheduling.rs:642-736`, `db/episode_airing.rs:201-209`, `db/episode.rs:717-719`). [[#What `postgres_db` does beyond SQL]] has the full list.
 - In `postgres_service`: provider URL parsing (`svc/anime_relations_mapping.rs:329-464`).
-- *Fix:* move pure decisions to `echora_domain` as functions over plain values. Keep locking, reading and writing in `postgres_db`.
+- *Fix:* make each decision a function over plain values, in the place [[#How the rules move]] gives it. Keep locking, reading and writing in `postgres_db`.
 
 ~~**M8. Change detection hashes Protobuf bytes.** (ECHO-213)~~
 
@@ -469,7 +479,7 @@ Every finding was reproduced on the branch before it was accepted. "Also on main
 
 - ~~**Unreadable stored data.** It returns `DATA_LOSS`, which is not retried. `LoadRefreshState` and `ListDuePages` skip a malformed page key with a warning, so the other pages are still fetched. (ECHO-199)~~
 - **Contract checks and request limits.** Which of them are wanted before launch. (ECHO-210)
-- **Dropped companies.** A company with no role or no link is dropped silently today. Whether that is logged, or intended. (ECHO-208)
+- **Dropped companies.** A company with no role or no link is dropped silently today. It stays dropped, and a warning will name the work and the company. (ECHO-208)
 
 ## Built-in Features to Use
 
@@ -618,7 +628,7 @@ These pin behaviour that a planned fix changes. A failure here is expected; a fa
 | ~~Record hash changes (M8)~~ | ~~High~~ | ~~Hashes are compared only with each other, apart from the empty character. A format change that rewrites every record could pass~~ |
 | ~~Outbox batching (L8)~~ | ~~Medium~~ | ~~Event order is covered for a single entity, but not across several dependents. `tests/outbox.rs` covers the relay, not saving~~ |
 | Error mapping (M3, M4) | Medium | Well covered here; the effect on Temporal retries is in another crate. The deadlock tests accept only success or a version conflict, so do not hide `40P01` behind a retry |
-| Character fields as rows (ECHO-217) | Medium | Corrections to `attributes.<name>` work today because each name has one value. As a list they would be ignored (C1), so corrections must change in the same issue |
+| Character fields as rows (ECHO-217) | Medium | The merge refuses corrections to `attributes.<name>`, since the list of correctable fields leaves out maps. Correcting a character's field needs its own table of values, which comes with the edit features |
 | Moving rules to `echora_domain` (M7) | Medium | Broad coverage, but the scheduling rules live in SQL and are tested only through the database |
 | Server settings (L17) | Medium | No test covers compression or message limits in `main.rs` |
 | Hiding test helpers (M10) | Low | `create_anime`, `relink_pages` and `delete_anime` have their own link and deadlock tests |
