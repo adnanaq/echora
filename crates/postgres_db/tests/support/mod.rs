@@ -546,3 +546,29 @@ pub async fn count_outbox_events(pool: &PgPool, entity_id: Uuid) -> i64 {
         .await
         .expect("count outbox events")
 }
+
+/// Waits until a save in this test's database is blocked on an advisory lock.
+pub async fn wait_until_save_awaits_page_lock(pool: &PgPool) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let is_save_waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                     SELECT 1 FROM pg_locks page_lock
+                     JOIN pg_database database ON database.oid = page_lock.database
+                     WHERE database.datname = current_database()
+                       AND page_lock.locktype = 'advisory'
+                       AND NOT page_lock.granted
+                 )",
+            )
+            .fetch_one(pool)
+            .await
+            .expect("read waiting locks");
+            if is_save_waiting {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a save waits for the page lock");
+}

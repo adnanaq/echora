@@ -28,7 +28,7 @@ use crate::support::event_encoder::UncalledEventEncoder;
 use crate::support::{
     TestEventEncoder, build_anime_save, build_defined_term, count_outbox_events,
     insert_unmerged_anime, insert_unmerged_character, link_character_page, link_mal_anime_pages,
-    read_row_versions, refuse_commits_after_update,
+    read_row_versions, refuse_commits_after_update, wait_until_save_awaits_page_lock,
 };
 
 fn build_character_save(
@@ -1066,7 +1066,7 @@ async fn save_character_named_page_being_linked_waits_for_link(pool: PgPool) {
         let pool = pool.clone();
         async move { save_character(&pool, &input, &TestEventEncoder).await }
     });
-    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    wait_until_save_awaits_page_lock(&pool).await;
     let was_waiting = !save_task.is_finished();
     page_link.rollback().await.expect("end the page link");
     let saved = save_task

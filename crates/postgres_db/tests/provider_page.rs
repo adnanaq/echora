@@ -31,6 +31,7 @@ use crate::support::{
     TestEventEncoder, build_anime_save, build_character_save, build_episode_save,
     build_mal_page_source, build_mal_relation, build_relations, insert_episode_with_mal_page,
     insert_unmerged_anime, insert_unmerged_character, link_character_page, link_mal_anime_pages,
+    wait_until_save_awaits_page_lock,
 };
 
 fn build_success(body: &[u8]) -> FetchOutcome {
@@ -914,32 +915,6 @@ async fn save_anime_moving_episode_page_changed_by_other_transaction_does_not_wa
                 .expect("read the page's episode");
         assert_eq!(holder_id, new_episode_id);
     }
-}
-
-/// Waits until a save in this test's database is blocked on an advisory lock.
-async fn wait_until_save_awaits_page_lock(pool: &PgPool) {
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            let is_save_waiting: bool = sqlx::query_scalar(
-                "SELECT EXISTS (
-                     SELECT 1 FROM pg_locks page_lock
-                     JOIN pg_database database ON database.oid = page_lock.database
-                     WHERE database.datname = current_database()
-                       AND page_lock.locktype = 'advisory'
-                       AND NOT page_lock.granted
-                 )",
-            )
-            .fetch_one(pool)
-            .await
-            .expect("read waiting locks");
-            if is_save_waiting {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("a save waits for the page lock");
 }
 
 #[sqlx::test(migrations = "./migrations")]
