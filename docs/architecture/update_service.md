@@ -342,10 +342,10 @@ Starting values, tuned once real runs are measured:
 
 ### gRPC status codes are the retry contract
 
-> **Linear:** ECHO-196, ECHO-198, ~~ECHO-199~~
+> **Linear:** ECHO-196, ~~ECHO-198~~, ~~ECHO-199~~
 
 - Temporal owns retries: `RetryPolicy` with 5 attempts in `temporal_workflows` ([retry policies](https://docs.temporal.io/encyclopedia/retry-policies)). Neither `postgres_db` nor `postgres_service` retries requests. The outbox relay's own retry loop is separate and appropriate.
-- `map_grpc_status` (`crates/update_service/src/grpc_clients.rs`) turns status codes into retryable or non-retryable failures, and `temporal_workflows` turns those into `ApplicationFailure` ([Rust activities](https://docs.temporal.io/develop/rust/activities/basics)). A change to which status the PostgreSQL Service returns for temporary failures (ECHO-198) therefore changes the server and this client together. Unreadable stored data arrives as `DATA_LOSS` and is not retried, since the row stays unreadable until it is repaired. (~~ECHO-199~~)
+- `map_grpc_status` (`crates/update_service/src/grpc_clients.rs`) turns status codes into retryable or non-retryable failures, and `temporal_workflows` turns those into `ApplicationFailure` ([Rust activities](https://docs.temporal.io/develop/rust/activities/basics)). The PostgreSQL Service returns `UNAVAILABLE` for a temporary database failure and `DEADLINE_EXCEEDED` for a statement timeout, and both are retried. (~~ECHO-198~~) Unreadable stored data arrives as `DATA_LOSS` and is not retried, since the row stays unreadable until it is repaired. (~~ECHO-199~~)
 - The status message becomes the activity's failure message. Internal errors have a fixed message, so database text stays out of workflow history. (~~ECHO-196~~)
 - The backoff in `crates/postgres_db/src/scheduling.rs` decides when an entity is next due, over days. It is not a request retry and does not duplicate Temporal.
 

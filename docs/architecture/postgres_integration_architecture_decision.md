@@ -305,7 +305,7 @@ Rules written inside SQL are harder to move. Those that filter rows usually stay
 | R3 | tonic, prost and Temporal stay out of persistence | Pass (~~H1~~), with prost used only in the tests of `postgres_db` |
 | R4 | Errors are translated once per boundary and leak no driver text | Pass (~~H2~~) |
 | R5 | One clear transaction owner per use case | Pass |
-| R6 | The public surface is minimal | Partial (~~M10~~). `Error::not_found`, `invalid_argument`, `corrupt_data` and `version_conflict` are public, but other crates call them only in tests (ECHO-198) |
+| R6 | The public surface is minimal | Pass (~~M10~~, ~~M3~~) |
 | R7 | Protos have one owner and one codegen site, and convert fallibly at the edge | Pass (~~H1~~) |
 | R8 | Wire and stored formats can change independently | Partial (~~M2~~, ~~M8~~). Corrected values are still stored as Protobuf (ECHO-132) |
 | R9 | One layer owns retries and idempotency | Pass |
@@ -365,11 +365,12 @@ None of these loses or corrupts data today. The issue that fixes each one is in 
 - ~~The table has only `UNIQUE (id, kind)` and a non-unique partial index on `created_at` (migration `20261118000002`). Only the page's advisory lock prevents duplicates.~~
 - ~~*Fix:* store the page as columns in a side table, `dead_page_review`, with a unique index on the open rows. `approval_request.proposal` becomes empty for this kind. AI drafts already use a side table, and suggested edits get one too (ECHO-132). A unique index on the encoded bytes would stop duplicates but still depend on the byte encoding. The tables are in [[Database Schema#Approval, Corrections, AI Values and Outbox|Database Schema]].~~
 
-**M3. Temporary database failures look like bugs.** (ECHO-198) The same change puts the four `Error` constructors in R6 behind `test-util`, with `pub(crate)` ones for the crate itself, as `precondition_failed` has.
+~~**M3. Temporary database failures look like bugs.** (ECHO-198) The same change puts the four `Error` constructors in R6 behind `test-util`, with `pub(crate)` ones for the crate itself, as `precondition_failed` has.~~
 
-- `db/error.rs:353-385` classifies `40001` but not `40P01` (deadlock). `PoolTimedOut`, `PoolClosed` and `Io` also become `INTERNAL`. `23001` (a delete that `ON DELETE RESTRICT` refuses), `23502` and `23P01` are unclassified.
-- *Effect today is small:* `update_service` retries `INTERNAL` and `UNAVAILABLE` alike, and `crates/postgres_service/README.md:56` documents "anything else" as `INTERNAL` and retried. The cost is in alerting and for any future caller.
-- *Fix:* add an `is_unavailable()` class that maps to `UNAVAILABLE`, and update the README table and the tests that pin the old mapping.
+- ~~`db/error.rs:353-385` classifies `40001` but not `40P01` (deadlock). `PoolTimedOut`, `PoolClosed` and `Io` also become `INTERNAL`. `23001` (a delete that `ON DELETE RESTRICT` refuses), `23502` and `23P01` are unclassified.~~
+- ~~*Effect today is small:* `update_service` retries `INTERNAL` and `UNAVAILABLE` alike, and `crates/postgres_service/README.md:56` documents "anything else" as `INTERNAL` and retried. The cost is in alerting and for any future caller.~~
+- ~~*Fix:* add an `is_unavailable()` class that maps to `UNAVAILABLE`, and update the README table and the tests that pin the old mapping.~~
+- ~~A statement timeout (`57014`) has its own class, `is_statement_timeout()`, and returns `DEADLINE_EXCEEDED`. `23001` and `23P01` return `FAILED_PRECONDITION`. `23502` stays `INTERNAL`, since a missing value is a fault in the service. (ECHO-198)~~
 
 ~~**M4. Corrupt stored data is reported in three different ways.** (ECHO-199)~~
 
@@ -499,7 +500,7 @@ Each row was checked against documentation or source for the pinned version.
 | --- | --- | --- | --- |
 | ~~`db/provider_page.rs:919-951`~~ | ~~`SELECT EXISTS`, then `INSERT`, comparing encoded bytes~~ | ~~A side table with the page's columns and a unique index `WHERE approval_status = 'open'`. A foreign key with `ON UPDATE CASCADE` keeps its status equal to the request's~~ | ~~[Partial indexes](https://www.postgresql.org/docs/19/indexes-partial.html), [foreign keys](https://www.postgresql.org/docs/19/ddl-constraints.html#DDL-CONSTRAINTS-FK)~~ |
 | ~~`db/lib.rs:128-134`~~ | ~~No time limits~~ | ~~`PgConnectOptions::options` with `statement_timeout` and `lock_timeout`; `PoolOptions::acquire_timeout` (30 s by default)~~ | ~~[`PgConnectOptions`](https://docs.rs/sqlx/0.9.1/sqlx/postgres/struct.PgConnectOptions.html), [`PoolOptions`](https://docs.rs/sqlx/0.9.1/sqlx/pool/struct.PoolOptions.html), [PostgreSQL timeouts](https://www.postgresql.org/docs/19/runtime-config-client.html)~~ |
-| `db/error.rs:353-385` | Two hand-checked codes | `DatabaseError::kind()` covers unique, foreign key, not-null, check and exclusion. `40P01`, `55P03` and `57014` still need `code()` | [`DatabaseError`](https://docs.rs/sqlx/0.9.1/sqlx/error/trait.DatabaseError.html), [error codes](https://www.postgresql.org/docs/19/errcodes-appendix.html) |
+| ~~`db/error.rs:353-385`~~ | ~~Two hand-checked codes~~ | ~~`DatabaseError::kind()` covers unique, foreign key, not-null, check and exclusion. `40P01`, `55P03` and `57014` still need `code()`~~ | ~~[`DatabaseError`](https://docs.rs/sqlx/0.9.1/sqlx/error/trait.DatabaseError.html), [error codes](https://www.postgresql.org/docs/19/errcodes-appendix.html)~~ |
 | `db/anime_relations.rs:1123-1131`, `1214-1231`, `1280-1291` | Query per cross-reference | One statement over `UNNEST($1::text[], $2::text[])`. The upserts can keep `ON CONFLICT DO SELECT` (new in PostgreSQL 19, already used here) | [`INSERT`](https://www.postgresql.org/docs/19/sql-insert.html), [array functions](https://www.postgresql.org/docs/19/functions-array.html) |
 | `db/anime.rs:275`, `db/episode.rs:269`, `db/character.rs:216` | Read text, then `.parse()` | Column override `AS "provider!: Provider"`, using the `Type` and `Decode` already in `echora_domain/src/sql.rs` | [`sqlx::Type`](https://docs.rs/sqlx/0.9.1/sqlx/trait.Type.html) |
 | ~~`db/graph_projection.rs:12-32`~~ | ~~Hand-written FNV-1a~~ | ~~`hashtextextended`, already used for the crate's other locks. It changes the lock keys, so old and new servers would not exclude each other during a rolling deployment. That is safe before launch, so it is part of ECHO-203~~ | ~~[Advisory lock functions](https://www.postgresql.org/docs/19/functions-admin.html)~~ |
@@ -605,7 +606,7 @@ These pin behaviour that a planned fix changes. A failure here is expected; a fa
 | ~~H1~~ | ~~The two stored-byte tests move with the encoder. Their bytes must not change~~ |
 | ~~H2~~ | ~~None. `every_rpc_database_failure_returns_internal` checks only codes. `display_captured_backtrace_follows_summary` must **not** change. `map_db_error_unique_violation_returns_failed_precondition` needs the constraint name in the message, and `map_db_error_maps_precondition_failed_to_failed_precondition` needs the refusal text, so only the `INTERNAL` message can become fixed text~~ |
 | ~~M2~~ | ~~The two `store_page_*` approval tests, which compare proposal bytes, and `decide_approval_invalid_request_returns_error`~~ |
-| M3 | `error_kind_predicates_match_variants` and `map_db_error_maps_error_kinds_to_expected_grpc_codes` (both pin `PoolTimedOut`), `every_rpc_database_failure_returns_internal`, and `relay_batch_closed_pool_names_claim_step` if the error text changes. `from_database_error_classifies_sqlstate` needs new cases, not changed ones |
+| ~~M3~~ | ~~`error_kind_predicates_match_variants` and `map_db_error_maps_error_kinds_to_expected_grpc_codes` (both pin `PoolTimedOut`), `every_rpc_database_failure_returns_internal`, and `relay_batch_closed_pool_names_claim_step` if the error text changes. `from_database_error_classifies_sqlstate` needs new cases, not changed ones~~ |
 | ~~M4, reported as `INVALID_ARGUMENT`~~ | ~~`load_anime_stored_invalid_episode_address_returns_invalid_argument`, `load_anime_stored_episode_page_url_not_url_returns_invalid_argument`, `helpers_reject_unknown_values_and_corrupt_gzip`~~ |
 | ~~M4, reported as a database or decode error~~ | ~~`decide_approval_invalid_request_returns_error`, `build_episode_range_input_non_canonical_range_returns_decode_error_naming_song`, `approval_kind_decode_rejects_unknown_stored_value`~~ |
 | ~~M4, skipped~~ | ~~`load_refresh_state_and_record_refresh_cover_all_entities_and_outcomes`, only if the malformed page key is no longer skipped~~ |
@@ -627,7 +628,7 @@ These pin behaviour that a planned fix changes. A failure here is expected; a fa
 | ~~Time limits (M5)~~ | ~~High~~ | ~~No coverage, and most tests cannot give any: `#[sqlx::test]` builds its own pool, so settings made in `connect_pool` reach only the server binary tests~~ |
 | ~~Record hash changes (M8)~~ | ~~High~~ | ~~Hashes are compared only with each other, apart from the empty character. A format change that rewrites every record could pass~~ |
 | ~~Outbox batching (L8)~~ | ~~Medium~~ | ~~Event order is covered for a single entity, but not across several dependents. `tests/outbox.rs` covers the relay, not saving~~ |
-| Error mapping (M3, M4) | Medium | Well covered here; the effect on Temporal retries is in another crate. The deadlock tests accept only success or a version conflict, so do not hide `40P01` behind a retry |
+| ~~Error mapping (M3, M4)~~ | ~~Medium~~ | ~~Well covered here; the effect on Temporal retries is in another crate. The deadlock tests accept only success or a version conflict, so do not hide `40P01` behind a retry~~ |
 | Character fields as rows (ECHO-217) | Medium | The merge refuses corrections to `attributes.<name>`, since the list of correctable fields leaves out maps. Correcting a character's field needs its own table of values, which comes with the edit features |
 | Moving rules to `echora_domain` (M7) | Medium | Broad coverage, but the scheduling rules live in SQL and are tested only through the database |
 | Server settings (L17) | Medium | No test covers compression or message limits in `main.rs` |
@@ -638,7 +639,7 @@ These pin behaviour that a planned fix changes. A failure here is expected; a fa
 The struck-through ones are built. The others come with the change they protect.
 
 1. ~~An `INTERNAL` status contains no driver text, and the server logs the error. (ECHO-196)~~
-2. `40P01`, `23001`, `23502`, `23P01`, `55P03` and `57014` are classified as intended. (ECHO-198)
+2. ~~`40P01`, `23001`, `23502`, `23P01`, `55P03` and `57014` are classified as intended. (ECHO-198)~~
 3. ~~A blocked statement ends at the configured limit and its connection returns to the pool. The test must use `connect_pool`, not the pool from `#[sqlx::test]`. (ECHO-197)~~
 4. ~~The database refuses a second open review for one page, without relying on the advisory lock. (ECHO-200)~~
 5. ~~A fixed hash for a filled-in anime, episode and character. (ECHO-195)~~
