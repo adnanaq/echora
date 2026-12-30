@@ -7,6 +7,7 @@ use echora_domain::{CharacterRole, LookupValueError};
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::error::ErrorKind;
 use crate::{EpisodeStreaming, EpisodeTitle, Error, begin_read_snapshot};
 
 /// Visible episode record returned by [`read_visible_episode`] and [`list_visible_episodes`].
@@ -119,7 +120,7 @@ struct EpisodeDetails {
 ///
 /// # Errors
 ///
-/// Returns [`Error::not_found`] when the episode does not exist, is deleted,
+/// Returns [`Error::is_not_found`] when the episode does not exist, is deleted,
 /// or has not been merged yet, [`Error::is_corrupt_data`] when a stored character role cannot be
 /// read, or a database error if querying PostgreSQL fails.
 pub async fn read_visible_episode(
@@ -142,7 +143,7 @@ pub async fn read_visible_episode(
     )
     .fetch_optional(&mut *tx)
     .await?
-    .ok_or_else(Error::not_found)?;
+    .ok_or_else(|| Error::new(ErrorKind::NotFound(None)))?;
     let mut details = read_episode_details(&mut tx, &[episode_row.id]).await?;
     tx.commit().await?;
     Ok(build_episode_record(episode_row, &mut details))

@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use sqlx::{Postgres, Transaction};
 
-use crate::error::Error;
+use crate::error::{Error, ErrorKind};
 
 /// A genre, tag, theme, demographic, content warning or trait, as saved or as read.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,16 +91,16 @@ pub(crate) fn validate_defined_terms<'defined_terms>(
 ) -> Result<(), Error> {
     for defined_term in defined_terms {
         if defined_term.key.trim().is_empty() || defined_term.name.trim().is_empty() {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "{field_name} entries require a non-empty key and name, got key {:?} and name {:?}",
                 defined_term.key, defined_term.name
-            )));
+            ))));
         }
         if defined_term.provider_rank < 1 {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "{field_name} {:?} has provider_rank {}; it must be at least 1",
                 defined_term.key, defined_term.provider_rank
-            )));
+            ))));
         }
     }
     Ok(())

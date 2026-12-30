@@ -25,6 +25,7 @@ use crate::anime_relations::{
 use crate::character::notify_characters_naming_anime_pages;
 use crate::episode::soft_delete_episodes;
 use crate::episode_sync::release_lost_source_episodes;
+use crate::error::ErrorKind;
 use crate::graph_projection::recompute_anime_pair_graph_edges;
 use crate::outbox::{EventEncoder, OutboxEvent, insert_outbox_event};
 use crate::provider_page::parse_page_key;
@@ -269,11 +270,11 @@ pub async fn list_anime_source_pages(
         return Ok(Vec::new());
     }
     if anime_ids.len() > usize::from(MAX_PAGE_SIZE) {
-        return Err(Error::invalid_argument(format!(
+        return Err(Error::new(ErrorKind::InvalidArgument(format!(
             "anime_ids names {} works, but one request lists the source pages of at most \
              {MAX_PAGE_SIZE}; split the works into batches",
             anime_ids.len()
-        )));
+        ))));
     }
     let mut transaction = begin_read_snapshot(pool).await?;
     let source_rows = sqlx::query!(
@@ -758,9 +759,9 @@ pub async fn delete_anime(
         merged_into_anime_id,
     } = *input;
     if merged_into_anime_id == Some(anime_id) {
-        return Err(Error::invalid_argument(format!(
+        return Err(Error::new(ErrorKind::InvalidArgument(format!(
             "anime {anime_id} cannot be merged into itself"
-        )));
+        ))));
     }
 
     for _attempt in 0..MAX_DELETE_LOCK_ATTEMPTS {
@@ -843,9 +844,9 @@ pub async fn delete_anime(
         });
     }
 
-    Err(Error::version_conflict(format!(
+    Err(Error::new(ErrorKind::VersionConflict(format!(
         "source pages of anime {anime_id} changed concurrently during delete"
-    )))
+    ))))
 }
 
 /// Locks `anime_id`, optional `merged_into_anime_id`, and all relating works in ascending ID order.
@@ -892,54 +893,54 @@ fn validate_delete_state(
     merged_into_anime_id: Option<Uuid>,
 ) -> Result<DeleteDecision, Error> {
     let Some(target_row) = locked_by_id.get(&anime_id) else {
-        return Err(Error::not_found_with_message(format!(
+        return Err(Error::new(ErrorKind::NotFound(Some(format!(
             "anime {anime_id} not found"
-        )));
+        )))));
     };
 
     if target_row.deleted_at.is_some() {
         if target_row.merged_into_anime_id != merged_into_anime_id {
-            return Err(Error::new_precondition_failed(format!(
+            return Err(Error::new(ErrorKind::PreconditionFailed(format!(
                 "anime {anime_id} is already deleted with merged_into_anime_id {:?}, cannot delete with {:?}",
                 target_row.merged_into_anime_id, merged_into_anime_id
-            )));
+            ))));
         }
         if expected_version.checked_add(1) == Some(target_row.version) {
             return Ok(DeleteDecision::AlreadyDeleted {
                 version: target_row.version,
             });
         }
-        return Err(Error::version_conflict(format!(
+        return Err(Error::new(ErrorKind::VersionConflict(format!(
             "anime {anime_id} is already deleted at version {}, expected version {expected_version}",
             target_row.version
-        )));
+        ))));
     }
 
     if target_row.version != expected_version {
-        return Err(Error::version_conflict(format!(
+        return Err(Error::new(ErrorKind::VersionConflict(format!(
             "version conflict for anime {anime_id}: expected version {expected_version}, stored version {}",
             target_row.version
-        )));
+        ))));
     }
 
     if let Some(survivor_id) = merged_into_anime_id {
         let Some(survivor_row) = locked_by_id.get(&survivor_id) else {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "merged_into_anime_id {survivor_id} does not exist"
-            )));
+            ))));
         };
         if survivor_row.deleted_at.is_some() {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "merged_into_anime_id {survivor_id} is already deleted"
-            )));
+            ))));
         }
     }
 
     let next_version = target_row.version.checked_add(1).ok_or_else(|| {
-        Error::invalid_argument(format!(
+        Error::new(ErrorKind::InvalidArgument(format!(
             "anime {anime_id} version {} cannot be incremented",
             target_row.version
-        ))
+        )))
     })?;
     Ok(DeleteDecision::Proceed { next_version })
 }
@@ -1106,16 +1107,16 @@ fn validate_new_works(new_works: &[NewAnimeInput]) -> Result<Vec<ValidatedNewWor
 
     for new_work in new_works {
         if new_work.anime_id.get_version() != Some(Version::SortRand) {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "anime_id {} must be a UUIDv7",
                 new_work.anime_id
-            )));
+            ))));
         }
         if !seen_anime_ids.insert(new_work.anime_id) {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "duplicate anime_id {} in create_anime request",
                 new_work.anime_id
-            )));
+            ))));
         }
 
         let mut source_by_provider: HashMap<Provider, &PageKey> =
@@ -1123,31 +1124,31 @@ fn validate_new_works(new_works: &[NewAnimeInput]) -> Result<Vec<ValidatedNewWor
         let mut deduplicated_sources: BTreeSet<&PageKey> = BTreeSet::new();
         for source_page in &new_work.source_pages {
             if source_page.entity_type() != EntityType::Anime {
-                return Err(Error::invalid_argument(format!(
+                return Err(Error::new(ErrorKind::InvalidArgument(format!(
                     "source page {source_page} for anime {} must have EntityType::Anime",
                     new_work.anime_id
-                )));
+                ))));
             }
             if let Some(&existing_for_provider) = source_by_provider.get(&source_page.provider())
                 && existing_for_provider != source_page
             {
-                return Err(Error::invalid_argument(format!(
+                return Err(Error::new(ErrorKind::InvalidArgument(format!(
                     "anime {} lists multiple source pages for provider {}: {} and {}",
                     new_work.anime_id,
                     source_page.provider(),
                     existing_for_provider,
                     source_page
-                )));
+                ))));
             }
             source_by_provider.insert(source_page.provider(), source_page);
 
             if let Some(&other_anime_id) = claimed_source_pages.get(source_page)
                 && other_anime_id != new_work.anime_id
             {
-                return Err(Error::invalid_argument(format!(
+                return Err(Error::new(ErrorKind::InvalidArgument(format!(
                     "source page {source_page} is claimed by both anime {other_anime_id} and {}",
                     new_work.anime_id
-                )));
+                ))));
             }
             claimed_source_pages.insert(source_page, new_work.anime_id);
             deduplicated_sources.insert(source_page);
@@ -1156,10 +1157,10 @@ fn validate_new_works(new_works: &[NewAnimeInput]) -> Result<Vec<ValidatedNewWor
         let mut deduplicated_partials: BTreeSet<&PageKey> = BTreeSet::new();
         for partial_page in &new_work.partial_source_pages {
             if partial_page.entity_type() != EntityType::Anime {
-                return Err(Error::invalid_argument(format!(
+                return Err(Error::new(ErrorKind::InvalidArgument(format!(
                     "partial source page {partial_page} for anime {} must have EntityType::Anime",
                     new_work.anime_id
-                )));
+                ))));
             }
             if !deduplicated_sources.contains(partial_page) {
                 deduplicated_partials.insert(partial_page);
@@ -1188,54 +1189,54 @@ fn validate_page_moves(page_moves: &[PageMoveInput]) -> Result<(), Error> {
 
     for page_move in page_moves {
         if page_move.page_key.entity_type() != EntityType::Anime {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "page move key {} must have EntityType::Anime",
                 page_move.page_key
-            )));
+            ))));
         }
         if let Some(from_id) = page_move.from_anime_id
             && !claimed_outgoing_links.insert((&page_move.page_key, from_id))
         {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "duplicate outgoing move for page {} from anime {from_id}",
                 page_move.page_key
-            )));
+            ))));
         }
         if page_move.is_partial_source {
             if !partial_move_destinations.insert((&page_move.page_key, page_move.to_anime_id)) {
-                return Err(Error::invalid_argument(format!(
+                return Err(Error::new(ErrorKind::InvalidArgument(format!(
                     "duplicate partial-source move for page {} to anime {}",
                     page_move.page_key, page_move.to_anime_id
-                )));
+                ))));
             }
         } else {
             if let Some(previous_target) =
                 source_move_targets.insert(&page_move.page_key, page_move.to_anime_id)
             {
-                return Err(Error::invalid_argument(format!(
+                return Err(Error::new(ErrorKind::InvalidArgument(format!(
                     "duplicate source move for page {} (targets {previous_target} and {})",
                     page_move.page_key, page_move.to_anime_id
-                )));
+                ))));
             }
             if let Some(previous_page) = source_target_providers.insert(
                 (page_move.to_anime_id, page_move.page_key.provider()),
                 &page_move.page_key,
             ) {
-                return Err(Error::invalid_argument(format!(
+                return Err(Error::new(ErrorKind::InvalidArgument(format!(
                     "anime {} cannot receive multiple source pages for provider {}: {previous_page} and {}",
                     page_move.to_anime_id,
                     page_move.page_key.provider(),
                     page_move.page_key
-                )));
+                ))));
             }
         }
     }
 
     for &(partial_page, destination_id) in &partial_move_destinations {
         if source_move_targets.get(partial_page) == Some(&destination_id) {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "page {partial_page} cannot be moved as both source and partial source of anime {destination_id}"
-            )));
+            ))));
         }
     }
 
@@ -1261,32 +1262,32 @@ fn validate_page_renames(
         } = page_rename;
         for page_key in [old_page_key, new_page_key] {
             if page_key.entity_type() != EntityType::Anime {
-                return Err(Error::invalid_argument(format!(
+                return Err(Error::new(ErrorKind::InvalidArgument(format!(
                     "page rename {old_page_key} -> {new_page_key} names {page_key}, \
                      but renames take only work pages (entity type anime)"
-                )));
+                ))));
             }
         }
         if old_page_key.provider() != new_page_key.provider() {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "page rename {old_page_key} -> {new_page_key} changes provider from {} to {}; \
                  a rename keeps its provider, a page of another provider is linked with a move",
                 old_page_key.provider(),
                 new_page_key.provider()
-            )));
+            ))));
         }
         if old_page_key == new_page_key {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "page rename {old_page_key} -> {new_page_key} names the same page twice"
-            )));
+            ))));
         }
         for page_key in [old_page_key, new_page_key] {
             if !named_pages.insert(page_key) {
-                return Err(Error::invalid_argument(format!(
+                return Err(Error::new(ErrorKind::InvalidArgument(format!(
                     "page {page_key} is named by page rename {old_page_key} -> {new_page_key} \
                      and by another move or rename in the same request; each page may be \
                      named once"
-                )));
+                ))));
             }
         }
     }
@@ -1331,11 +1332,11 @@ fn check_page_rename_ownership(
         new_page_key.address().as_str(),
     );
     if let (Some(old_owner_id), Some(new_owner_id)) = (old_owner_id, new_owner_id) {
-        return Err(Error::new_precondition_failed(format!(
+        return Err(Error::new(ErrorKind::PreconditionFailed(format!(
             "page {old_page_key} of work {old_owner_id} cannot be renamed to \
              {new_page_key}, since {new_page_key} is already the source page of work \
              {new_owner_id}; move one of the pages first"
-        )));
+        ))));
     }
     let old_partials = partial_holders
         .get(&(old_page_key.provider(), old_page_key.address().as_str()))
@@ -1347,10 +1348,10 @@ fn check_page_rename_ownership(
         if new_owner_id.is_some() || !new_partials.is_empty() {
             return Ok(None);
         }
-        return Err(Error::new_precondition_failed(format!(
+        return Err(Error::new(ErrorKind::PreconditionFailed(format!(
             "page {old_page_key} cannot be renamed to {new_page_key}, since neither page \
              belongs to any work"
-        )));
+        ))));
     }
     Ok(Some(
         old_owner_id
@@ -1416,24 +1417,24 @@ fn validate_relink_create_anime_ids(
     let mut sorted_ids = BTreeSet::new();
     for &anime_id in create_anime_ids {
         if anime_id.get_version() != Some(Version::SortRand) {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "create_anime_ids entry {anime_id} must be a UUIDv7"
-            )));
+            ))));
         }
         if !sorted_ids.insert(anime_id) {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "duplicate anime_id {anime_id} in relink_pages create_anime_ids"
-            )));
+            ))));
         }
         if !source_receivers.contains(&anime_id) {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "create_anime_ids entry {anime_id} must receive at least one source page move"
-            )));
+            ))));
         }
         if outgoing_works.contains(&anime_id) {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "create_anime_ids entry {anime_id} cannot also be a from_anime_id"
-            )));
+            ))));
         }
     }
     Ok(sorted_ids.into_iter().collect())
@@ -1824,10 +1825,10 @@ async fn insert_created_work_links<'a>(
         .fetch_optional(&mut **transaction)
         .await?;
         if let Some(conflict_row) = existing_conflict {
-            return Err(Error::new_precondition_failed(format!(
+            return Err(Error::new(ErrorKind::PreconditionFailed(format!(
                 "source page {}:anime:{} is already owned by anime {}",
                 conflict_row.provider, conflict_row.address, conflict_row.anime_id
-            )));
+            ))));
         }
         insert_anime_source_links(transaction, &source_links).await?;
     }
@@ -1893,14 +1894,14 @@ async fn lock_anime_rows_for_relink(
     for &anime_id in referenced_anime_ids {
         match status_by_id.get(&anime_id) {
             None => {
-                return Err(Error::not_found_with_message(format!(
+                return Err(Error::new(ErrorKind::NotFound(Some(format!(
                     "anime {anime_id} not found"
-                )));
+                )))));
             }
             Some(Some(_)) => {
-                return Err(Error::new_precondition_failed(format!(
+                return Err(Error::new(ErrorKind::PreconditionFailed(format!(
                     "anime {anime_id} is already deleted"
-                )));
+                ))));
             }
             Some(None) => {}
         }
@@ -2059,10 +2060,10 @@ fn plan_source_moves<'a>(
                         || "unowned".to_owned(),
                         |from_id| format!("anime {from_id}"),
                     );
-                    return Err(Error::new_precondition_failed(format!(
+                    return Err(Error::new(ErrorKind::PreconditionFailed(format!(
                         "source page {} is owned by anime {actual_owner}, expected {expected_description}",
                         page_move.page_key
-                    )));
+                    ))));
                 }
                 mutation_plan
                     .removed_source_pages
@@ -2074,10 +2075,10 @@ fn plan_source_moves<'a>(
                     let source_holds_partial =
                         has_partial_link(current_partial_links, from_id, provider, page_address);
                     if !source_holds_partial {
-                        return Err(Error::new_precondition_failed(format!(
+                        return Err(Error::new(ErrorKind::PreconditionFailed(format!(
                             "page {} is not linked to anime {from_id}",
                             page_move.page_key
-                        )));
+                        ))));
                     }
                     mutation_plan
                         .removed_partial_links
@@ -2168,10 +2169,10 @@ fn plan_partial_moves<'a>(
         }
 
         if planned_owner == Some(page_move.to_anime_id) {
-            return Err(Error::new_precondition_failed(format!(
+            return Err(Error::new(ErrorKind::PreconditionFailed(format!(
                 "page {} is already a source page of anime {} and cannot also be its partial source",
                 page_move.page_key, page_move.to_anime_id
-            )));
+            ))));
         }
 
         if let Some(from_id) = page_move.from_anime_id {
@@ -2179,10 +2180,10 @@ fn plan_partial_moves<'a>(
                 if destination_holds_partial {
                     continue;
                 }
-                return Err(Error::new_precondition_failed(format!(
+                return Err(Error::new(ErrorKind::PreconditionFailed(format!(
                     "page {} is not linked to anime {from_id}",
                     page_move.page_key
-                )));
+                ))));
             }
             let source_holds_partial =
                 has_partial_link(current_partial_links, from_id, provider, page_address);
@@ -2194,10 +2195,10 @@ fn plan_partial_moves<'a>(
             } else if destination_holds_partial {
                 continue;
             } else {
-                return Err(Error::new_precondition_failed(format!(
+                return Err(Error::new(ErrorKind::PreconditionFailed(format!(
                     "partial-source page {} is not linked to anime {from_id}",
                     page_move.page_key
-                )));
+                ))));
             }
         }
 

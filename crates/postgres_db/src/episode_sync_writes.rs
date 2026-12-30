@@ -13,6 +13,7 @@ use crate::episode::{EpisodeReference, soft_delete_episodes};
 use crate::episode_sync::{
     ChangedEpisode, SyncPlan, normalize_list_entries, select_desired_page_keys,
 };
+use crate::error::ErrorKind;
 use crate::outbox::EventEncoder;
 
 /// Locks the pages and episodes the plan writes, then applies its writes.
@@ -159,10 +160,10 @@ async fn lock_planned_episodes(
             } else {
                 "restored"
             };
-            return Err(Error::version_conflict(format!(
+            return Err(Error::new(ErrorKind::VersionConflict(format!(
                 "episode {} was {change} while its work was being saved",
                 row.id
-            )));
+            ))));
         }
     }
     Ok(())
@@ -531,10 +532,10 @@ async fn verify_batch_page_ownership(
             desired_owners.get(&(row.provider.as_str(), row.address.as_str()))
             && row.episode_id != desired_episode_id
         {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "episode page {}:episode:{} already belongs to episode {} and cannot be linked to episode {desired_episode_id}",
                 row.provider, row.address, row.episode_id
-            )));
+            ))));
         }
     }
     Ok(())

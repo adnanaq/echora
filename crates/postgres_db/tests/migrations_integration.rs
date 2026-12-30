@@ -2546,8 +2546,8 @@ async fn provider_page_delete_refused_until_its_approval_requests_are_deleted(
     let review_states = read_dead_page_review_states(&pool).await?;
     let delete_page = "DELETE FROM provider_page WHERE address = '21'";
 
-    let refusal = sqlx::query(delete_page).execute(&pool).await.unwrap_err();
-    let refusal = refusal.as_database_error().unwrap();
+    let refused_delete = sqlx::query(delete_page).execute(&pool).await.unwrap_err();
+    let refusal = refused_delete.as_database_error().unwrap();
     assert_eq!(
         refusal.message(),
         format!(
@@ -2593,6 +2593,7 @@ async fn provider_page_delete_refused_until_its_approval_requests_are_deleted(
     let foreign_key_refusal = foreign_key_refusal.as_database_error().unwrap();
     assert_eq!(foreign_key_refusal.code(), refusal.code());
     assert_eq!(foreign_key_refusal.constraint(), refusal.constraint());
+    assert!(Error::from(refused_delete).is_precondition_failed());
     transaction.rollback().await?;
 
     sqlx::query("DELETE FROM approval_request WHERE id = ANY($1)")

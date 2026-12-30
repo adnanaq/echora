@@ -16,7 +16,7 @@ use crate::advisory_locks::{LockMode, lock_advisory_keys};
 use crate::anime_details::sort_unique_strings;
 #[cfg(feature = "test-util")]
 use crate::character::notify_characters_naming_anime_pages;
-use crate::error::Error;
+use crate::error::{Error, ErrorKind};
 use crate::graph_projection::{
     recompute_anime_pair_graph_edges, sync_company_graph_edges, sync_source_material_graph_edges,
 };
@@ -130,10 +130,10 @@ pub(crate) fn validate_relations_and_graph(
     for relation in &input.relations {
         let target_page_key = &relation.target_page_source.page_key;
         if target_page_key.entity_type() != EntityType::Anime {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "relation from {} targets {target_page_key}, which is not a work page",
                 relation.provider
-            )));
+            ))));
         }
     }
 
@@ -151,40 +151,40 @@ pub(crate) fn validate_relations_and_graph(
 fn validate_source_materials(source_materials: &[AnimeSourceMaterial]) -> Result<(), Error> {
     for material in source_materials {
         if material.title.trim().is_empty() {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "source_material related as {} requires a non-empty title",
                 material.relation_type
-            )));
+            ))));
         }
         if let Some(score) = material.score
             && (!(0.0..=10.0).contains(&score) || score.is_nan())
         {
-            return Err(Error::invalid_argument(
-                "source_material score must be between 0 and 10",
-            ));
+            return Err(Error::new(ErrorKind::InvalidArgument(
+                "source_material score must be between 0 and 10".to_owned(),
+            )));
         }
         if [material.chapters, material.volumes]
             .into_iter()
             .flatten()
             .any(|count| count < 0)
         {
-            return Err(Error::invalid_argument(
-                "source_material chapters and volumes must be >= 0",
-            ));
+            return Err(Error::new(ErrorKind::InvalidArgument(
+                "source_material chapters and volumes must be >= 0".to_owned(),
+            )));
         }
         if material.xrefs.is_empty() {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "source_material {:?} requires at least one cross-reference",
                 material.title
-            )));
+            ))));
         }
         for xref in &material.xrefs {
             if xref.external_id.trim().is_empty() || xref.url.trim().is_empty() {
-                return Err(Error::invalid_argument(format!(
+                return Err(Error::new(ErrorKind::InvalidArgument(format!(
                     "cross-reference of source_material {:?} to {} needs an external ID and a \
                      URL, but has {:?} and {:?}",
                     material.title, xref.provider, xref.external_id, xref.url
-                )));
+                ))));
             }
         }
     }
@@ -199,26 +199,28 @@ fn validate_source_materials(source_materials: &[AnimeSourceMaterial]) -> Result
 fn validate_companies(companies: &[AnimeCompany]) -> Result<(), Error> {
     for company in companies {
         if company.name.trim().is_empty() {
-            return Err(Error::invalid_argument("company requires a non-empty name"));
+            return Err(Error::new(ErrorKind::InvalidArgument(
+                "company requires a non-empty name".to_owned(),
+            )));
         }
         if company.roles.is_empty() {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "company {:?} requires at least one role",
                 company.name
-            )));
+            ))));
         }
         if company.xrefs.is_empty() {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "company {:?} requires at least one cross-reference",
                 company.name
-            )));
+            ))));
         }
         for xref in &company.xrefs {
             if xref.url.trim().is_empty() {
-                return Err(Error::invalid_argument(format!(
+                return Err(Error::new(ErrorKind::InvalidArgument(format!(
                     "cross-reference of company {:?} to {} requires a non-empty URL",
                     company.name, xref.provider
-                )));
+                ))));
             }
         }
     }
@@ -253,7 +255,7 @@ fn validate_companies(companies: &[AnimeCompany]) -> Result<(), Error> {
 ///
 /// # Errors
 ///
-/// Returns [`Error::invalid_argument`] if `page_key.entity_type` is not
+/// Returns [`Error::is_invalid_argument`] if `page_key.entity_type` is not
 /// [`EntityType::Anime`], or a database error when any query fails.
 #[cfg(feature = "test-util")]
 pub async fn link_anime_source_page(
@@ -263,9 +265,9 @@ pub async fn link_anime_source_page(
     event_encoder: &impl EventEncoder,
 ) -> Result<u64, Error> {
     if page_key.entity_type() != EntityType::Anime {
-        return Err(Error::invalid_argument(
-            "link_anime_source_page requires EntityType::Anime",
-        ));
+        return Err(Error::new(ErrorKind::InvalidArgument(
+            "link_anime_source_page requires EntityType::Anime".to_owned(),
+        )));
     }
 
     let mut tx = pool.begin().await?;
@@ -466,7 +468,7 @@ async fn link_anime_source_page_in_tx(
     .into_iter()
     .collect();
     if !locked_active_ids.contains(&anime_id) {
-        return Err(Error::not_found());
+        return Err(Error::new(ErrorKind::NotFound(None)));
     }
 
     let source_owner_id: Option<Uuid> = sqlx::query_scalar!(
@@ -481,11 +483,11 @@ async fn link_anime_source_page_in_tx(
     .await?;
     match source_owner_id {
         Some(owner_id) if owner_id != anime_id => {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "source page {}:{} is already linked to another work",
                 page_key.provider(),
                 page_key.address()
-            )));
+            ))));
         }
         Some(_) => return Ok(0),
         None => {}
@@ -906,9 +908,9 @@ async fn resolve_existing_source_material_id(
         }
     }
     if resolved_ids.len() > 1 {
-        return Err(Error::invalid_argument(
-            "source_material xrefs resolve to conflicting source_material rows",
-        ));
+        return Err(Error::new(ErrorKind::InvalidArgument(
+            "source_material xrefs resolve to conflicting source_material rows".to_owned(),
+        )));
     }
     Ok(resolved_ids.into_iter().next())
 }
@@ -1172,9 +1174,9 @@ async fn resolve_existing_company_id(
         }
     }
     if resolved_ids.len() > 1 {
-        return Err(Error::invalid_argument(
-            "company xrefs resolve to conflicting company rows",
-        ));
+        return Err(Error::new(ErrorKind::InvalidArgument(
+            "company xrefs resolve to conflicting company rows".to_owned(),
+        )));
     }
     Ok(resolved_ids.into_iter().next())
 }

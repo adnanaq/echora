@@ -16,6 +16,7 @@ use uuid::Uuid;
 
 use crate::Error;
 use crate::approval::ApprovalDecision;
+use crate::error::ErrorKind;
 
 /// Minimum consecutive 404 observations required before a page is considered dead.
 const MIN_NOT_FOUND_OBSERVATIONS: i32 = 2;
@@ -83,14 +84,14 @@ pub(crate) async fn record_page_sources(
             page_key.address()
         );
         if page_key.entity_type() != entity_type {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "page source {page_label} is not a {entity_type} page"
-            )));
+            ))));
         }
         if !seen_page_keys.insert(page_key) {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "page source {page_label} is given twice"
-            )));
+            ))));
         }
     }
 
@@ -469,23 +470,23 @@ fn prepare_outcome(outcome: FetchOutcome) -> Result<PreparedOutcome, Error> {
     match outcome {
         FetchOutcome::Success { responses } => {
             if responses.is_empty() {
-                return Err(Error::invalid_argument(
-                    "successful fetch outcome must contain at least one response",
-                ));
+                return Err(Error::new(ErrorKind::InvalidArgument(
+                    "successful fetch outcome must contain at least one response".to_owned(),
+                )));
             }
 
             let mut seen_names = HashSet::with_capacity(responses.len());
             for response in &responses {
                 if response.request_name.is_empty() || response.content_type.is_empty() {
-                    return Err(Error::invalid_argument(
-                        "page response request_name and content_type must not be empty",
-                    ));
+                    return Err(Error::new(ErrorKind::InvalidArgument(
+                        "page response request_name and content_type must not be empty".to_owned(),
+                    )));
                 }
                 if !seen_names.insert(response.request_name.as_str()) {
-                    return Err(Error::invalid_argument(format!(
+                    return Err(Error::new(ErrorKind::InvalidArgument(format!(
                         "duplicate page response request_name: {:?}",
                         response.request_name
-                    )));
+                    ))));
                 }
             }
 
@@ -573,10 +574,10 @@ pub async fn record_page_observation(
     let mut tx = pool.begin().await?;
     let transaction_time = crate::read_transaction_time(&mut tx).await?;
     if observation.observed_at > transaction_time + MAX_FETCH_CLOCK_AHEAD {
-        return Err(Error::invalid_argument(format!(
+        return Err(Error::new(ErrorKind::InvalidArgument(format!(
             "fetch time {} is later than the database clock {transaction_time}",
             observation.observed_at
-        )));
+        ))));
     }
     let existing_page = lock_existing_page(&mut tx, &observation.page_key).await?;
 

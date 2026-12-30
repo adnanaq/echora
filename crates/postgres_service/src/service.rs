@@ -78,10 +78,12 @@ const INTERNAL_ERROR_MESSAGE: &str = "internal database error";
 
 /// Maps a `postgres_db::Error` into a `tonic::Status` in one place.
 ///
-/// A rule violation is the caller's to fix, so it never maps to `INTERNAL`, which callers retry.
+/// A rule violation is the caller's to fix, so it never maps to a status that callers retry.
 /// - A version conflict is `ABORTED`, so the merge loads, merges and saves again.
 /// - A unique violation is `FAILED_PRECONDITION`, since stored rows already hold the key,
 ///   such as an undeleted episode with the same number.
+/// - A failed precondition is `FAILED_PRECONDITION` too, such as a delete that rows still
+///   naming the row refuse.
 /// - A foreign-key violation is `INVALID_ARGUMENT`, since the request names a value the
 ///   lookup tables do not have.
 ///
@@ -89,7 +91,12 @@ const INTERNAL_ERROR_MESSAGE: &str = "internal database error";
 /// service's own failure, logged here in full.
 /// - Corrupt stored data is `DATA_LOSS`, which callers do not retry, since reading the row again
 ///   fails the same way. The message names the entity and field, so the row can be repaired.
-/// - Anything else is `INTERNAL` with a fixed message, so database details stay on the server.
+/// - An unavailable database is `UNAVAILABLE`, which callers retry. The message names the cause.
+/// - A statement timeout is `DEADLINE_EXCEEDED`, since a slow statement repeated at once is likely
+///   to be as slow.
+/// - Anything else is `INTERNAL` with a fixed message, since it is a fault in the service.
+///
+/// For the last three, the driver's own text stays on the server.
 #[must_use]
 pub(crate) fn map_db_error(err: &postgres_db::Error) -> Status {
     let code = if err.is_version_conflict() {
@@ -108,6 +115,22 @@ pub(crate) fn map_db_error(err: &postgres_db::Error) -> Status {
             "stored data cannot be read: {{error.message}}",
         );
         Code::DataLoss
+    } else if err.is_unavailable() {
+        tracing::event!(
+            name: "postgres_service.database.unavailable",
+            Level::ERROR,
+            error.message = %err,
+            "the database is unavailable: {{error.message}}",
+        );
+        Code::Unavailable
+    } else if err.is_statement_timeout() {
+        tracing::event!(
+            name: "postgres_service.statement.canceled",
+            Level::ERROR,
+            error.message = %err,
+            "a database statement was canceled: {{error.message}}",
+        );
+        Code::DeadlineExceeded
     } else {
         tracing::event!(
             name: "postgres_service.database.failed",
@@ -1287,7 +1310,10 @@ pub fn read_providers_without_review(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::{Arc, Mutex};
+
     use echora_domain::EntityType;
+    use tracing_subscriber::layer::{Context, SubscriberExt as _};
     use tracing_test::traced_test;
 
     use super::*;
@@ -1316,12 +1342,74 @@ mod tests {
         );
         assert_eq!(
             map_db_error(&postgres_db::Error::from(sqlx::Error::PoolTimedOut)).code(),
+            tonic::Code::Unavailable
+        );
+        assert_eq!(
+            map_db_error(&postgres_db::Error::statement_timeout("canceled")).code(),
+            tonic::Code::DeadlineExceeded
+        );
+        assert_eq!(
+            map_db_error(&postgres_db::Error::from(sqlx::Error::WorkerCrashed)).code(),
             tonic::Code::Internal
         );
         assert_eq!(
             map_db_error(&postgres_db::Error::corrupt_data("status of anime 1")).code(),
             tonic::Code::DataLoss
         );
+    }
+
+    /// Records the name of every event, which formatted log lines leave out.
+    #[derive(Clone, Default)]
+    struct EventNameRecorder(Arc<Mutex<Vec<&'static str>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EventNameRecorder {
+        fn on_event(&self, event: &tracing::Event<'_>, _context: Context<'_, S>) {
+            let mut event_names = self.0.lock().expect("lock the event names");
+            event_names.push(event.metadata().name());
+        }
+    }
+
+    #[test]
+    fn map_db_error_service_failures_log_distinct_event_names() {
+        for (service_failure, event_name) in [
+            (
+                postgres_db::Error::corrupt_data("status of anime 1"),
+                "postgres_service.stored_data.corrupt",
+            ),
+            (
+                postgres_db::Error::from(sqlx::Error::PoolTimedOut),
+                "postgres_service.database.unavailable",
+            ),
+            (
+                postgres_db::Error::statement_timeout("canceled"),
+                "postgres_service.statement.canceled",
+            ),
+            (
+                postgres_db::Error::from(sqlx::Error::WorkerCrashed),
+                "postgres_service.database.failed",
+            ),
+        ] {
+            let name_recorder = EventNameRecorder::default();
+            let subscriber = tracing_subscriber::registry().with(name_recorder.clone());
+
+            tracing::subscriber::with_default(subscriber, || {
+                let _ = map_db_error(&service_failure);
+            });
+
+            let event_names = name_recorder.0.lock().expect("lock the event names");
+            assert_eq!(*event_names, [event_name], "{service_failure}");
+        }
+    }
+
+    fn check_one_error_logged(log_lines: &[&str], expected_text: &str) -> Result<(), String> {
+        match log_lines {
+            [error_line] if error_line.contains("ERROR") && error_line.contains(expected_text) => {
+                Ok(())
+            }
+            _ => Err(format!(
+                "expected one error with {expected_text:?}, found {log_lines:?}"
+            )),
+        }
     }
 
     #[traced_test]
@@ -1334,37 +1422,55 @@ mod tests {
         let expected_message =
             "corrupt stored data: status \"AIRING\" of anime 1 has no proto value";
         assert_eq!(status.message(), expected_message);
-        logs_assert(|log_lines: &[&str]| match log_lines {
-            [error_line] if error_line.contains("ERROR") && error_line.contains("of anime 1") => {
-                Ok(())
-            }
-            _ => Err(format!(
-                "expected one error naming the value, found {log_lines:?}"
-            )),
-        });
+        logs_assert(|log_lines: &[&str]| check_one_error_logged(log_lines, "of anime 1"));
     }
 
     #[traced_test]
     #[test]
     fn map_db_error_database_failure_logs_error_and_returns_fixed_message() {
-        let database_failure = postgres_db::Error::from(sqlx::Error::PoolTimedOut);
+        let database_failure = postgres_db::Error::from(sqlx::Error::WorkerCrashed);
 
         let status = map_db_error(&database_failure);
 
         assert_eq!(status.code(), tonic::Code::Internal);
         assert_eq!(status.message(), "internal database error");
         logs_assert(|log_lines: &[&str]| {
-            let [error_line] = log_lines else {
-                return Err(format!("expected one log line, found {log_lines:?}"));
-            };
-            if error_line.contains("ERROR")
-                && error_line.contains(&sqlx::Error::PoolTimedOut.to_string())
-            {
-                Ok(())
-            } else {
-                Err(format!("the log line misses the real error: {error_line}"))
-            }
+            check_one_error_logged(log_lines, &sqlx::Error::WorkerCrashed.to_string())
         });
+    }
+
+    #[traced_test]
+    #[test]
+    fn map_db_error_unavailable_database_logs_error_and_names_cause() {
+        let full_pool = postgres_db::Error::from(sqlx::Error::PoolTimedOut);
+
+        let status = map_db_error(&full_pool);
+
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(
+            status.message(),
+            "no database connection became free in time"
+        );
+        logs_assert(|log_lines: &[&str]| {
+            check_one_error_logged(log_lines, &sqlx::Error::PoolTimedOut.to_string())
+        });
+    }
+
+    #[traced_test]
+    #[test]
+    fn map_db_error_statement_timeout_logs_error_and_hides_driver_text() {
+        let driver_text = "canceling statement due to statement timeout";
+        let canceled_statement = postgres_db::Error::statement_timeout(driver_text);
+
+        let status = map_db_error(&canceled_statement);
+
+        assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
+        assert_eq!(
+            status.message(),
+            "database query was canceled before it finished, \
+             usually because it passed its time limit"
+        );
+        logs_assert(|log_lines: &[&str]| check_one_error_logged(log_lines, driver_text));
     }
 
     #[traced_test]

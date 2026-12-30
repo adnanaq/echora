@@ -11,7 +11,7 @@ use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::anime::MIN_ANIME_YEAR;
-use crate::error::Error;
+use crate::error::{Error, ErrorKind};
 
 /// Episode range (`[range_start, range_end]`) for a theme song.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,21 +210,21 @@ fn validate_theme_songs(kind: ThemeSongKind, theme_songs: &[AnimeThemeSong]) -> 
     let mut seen_songs = BTreeSet::new();
     for song in theme_songs {
         if song.title.trim().is_empty() {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "{} song {} has title {:?}; expected a non-empty title",
                 kind.as_lookup_text(),
                 describe_song_artist(song.artist.as_deref()),
                 song.title,
-            )));
+            ))));
         }
         if !seen_songs.insert((song.title.as_str(), song.artist.as_deref())) {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "{} song {:?} {} is listed more than once; the merge joins one song's entries \
                  into one",
                 kind.as_lookup_text(),
                 song.title,
                 describe_song_artist(song.artist.as_deref()),
-            )));
+            ))));
         }
         validate_episode_ranges(kind, song)?;
     }
@@ -262,26 +262,26 @@ fn validate_episode_ranges(kind: ThemeSongKind, song: &AnimeThemeSong) -> Result
                 .map_or_else(String::new, |range_end| range_end.to_string()),
         );
         if range.range_start < 0 {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "{range_text} must start at 0 or later"
-            )));
+            ))));
         }
         if let Some(range_end) = range.range_end
             && (range_end < range.range_start || range_end == i32::MAX)
         {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "{range_text} must end at or after its start and before {}",
                 i32::MAX
-            )));
+            ))));
         }
         if let Some(previous) = previous_end
             && previous
                 .is_none_or(|previous| i64::from(range.range_start) <= i64::from(previous) + 1)
         {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "{range_text} must start after the previous range ends plus one; the merge \
                  sorts a song's ranges and joins the ones that touch"
-            )));
+            ))));
         }
         previous_end = Some(range.range_end);
     }
@@ -303,38 +303,40 @@ fn validate_trailers_and_links(
         .iter()
         .any(|trailer| trailer.source.trim().is_empty())
     {
-        return Err(Error::invalid_argument("trailer source must be non-empty"));
+        return Err(Error::new(ErrorKind::InvalidArgument(
+            "trailer source must be non-empty".to_owned(),
+        )));
     }
     for link in external_sources {
         if link.source.trim().is_empty() || link.platform.trim().is_empty() {
-            return Err(Error::invalid_argument(
-                "external source url and platform must be non-empty",
-            ));
+            return Err(Error::new(ErrorKind::InvalidArgument(
+                "external source url and platform must be non-empty".to_owned(),
+            )));
         }
         if link
             .language
             .as_deref()
             .is_some_and(|language| language.trim().is_empty())
         {
-            return Err(Error::invalid_argument(
-                "external source language must be non-empty when set",
-            ));
+            return Err(Error::new(ErrorKind::InvalidArgument(
+                "external source language must be non-empty when set".to_owned(),
+            )));
         }
     }
     for entry in streaming_sources {
         if entry.source.trim().is_empty() || entry.platform.trim().is_empty() {
-            return Err(Error::invalid_argument(
-                "streaming source url and platform must be non-empty",
-            ));
+            return Err(Error::new(ErrorKind::InvalidArgument(
+                "streaming source url and platform must be non-empty".to_owned(),
+            )));
         }
         if entry
             .subtitle_languages
             .iter()
             .any(|language| language.trim().is_empty())
         {
-            return Err(Error::invalid_argument(
-                "streaming subtitle_languages must be non-empty",
-            ));
+            return Err(Error::new(ErrorKind::InvalidArgument(
+                "streaming subtitle_languages must be non-empty".to_owned(),
+            )));
         }
     }
     let mut platform_by_source: BTreeMap<&str, &str> = BTreeMap::new();
@@ -350,9 +352,9 @@ fn validate_trailers_and_links(
         if let Some(known_platform) = platform_by_source.insert(source, platform)
             && known_platform != platform
         {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "external source {source:?} is given two platforms, {known_platform:?} and {platform:?}"
-            )));
+            ))));
         }
     }
     Ok(())
@@ -369,25 +371,27 @@ fn validate_statistics(statistics: &[AnimeStatistics]) -> Result<(), Error> {
         if let Some(score) = stats.score
             && (!(0.0..=10.0).contains(&score) || score.is_nan())
         {
-            return Err(Error::invalid_argument(
-                "statistics score must be between 0 and 10",
-            ));
+            return Err(Error::new(ErrorKind::InvalidArgument(
+                "statistics score must be between 0 and 10".to_owned(),
+            )));
         }
         if [stats.scored_by, stats.members, stats.favorites]
             .into_iter()
             .flatten()
             .any(|count| count < 0)
         {
-            return Err(Error::invalid_argument("statistics counts must be >= 0"));
+            return Err(Error::new(ErrorKind::InvalidArgument(
+                "statistics counts must be >= 0".to_owned(),
+            )));
         }
         if [stats.rank, stats.popularity]
             .into_iter()
             .flatten()
             .any(|rank| rank <= 0)
         {
-            return Err(Error::invalid_argument(
-                "statistics rank and popularity must be > 0",
-            ));
+            return Err(Error::new(ErrorKind::InvalidArgument(
+                "statistics rank and popularity must be > 0".to_owned(),
+            )));
         }
         validate_contextual_ranks(stats)?;
     }
@@ -407,16 +411,16 @@ fn validate_contextual_ranks(stats: &AnimeStatistics) -> Result<(), Error> {
     let mut seen_rankings = BTreeSet::new();
     for contextual in &stats.contextual_ranks {
         if contextual.context.trim().is_empty() || contextual.rank <= 0 {
-            return Err(Error::invalid_argument(
-                "contextual rank requires non-empty context and rank > 0",
-            ));
+            return Err(Error::new(ErrorKind::InvalidArgument(
+                "contextual rank requires non-empty context and rank > 0".to_owned(),
+            )));
         }
         if let Some(year) = contextual.year
             && year < MIN_ANIME_YEAR
         {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "contextual rank year {year} must be >= {MIN_ANIME_YEAR}"
-            )));
+            ))));
         }
         let ranking_key = (
             contextual.context.as_str(),
@@ -425,7 +429,7 @@ fn validate_contextual_ranks(stats: &AnimeStatistics) -> Result<(), Error> {
             contextual.season,
         );
         if !seen_rankings.insert(ranking_key) {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "{provider} gives contextual rank {context:?} with format {format}, year {year} \
                  and season {season} more than once; each must differ in context, format, year \
                  or season",
@@ -436,7 +440,7 @@ fn validate_contextual_ranks(stats: &AnimeStatistics) -> Result<(), Error> {
                     .year
                     .map_or_else(|| "none".to_owned(), |year| year.to_string()),
                 season = contextual.season.map_or("none", AnimeSeason::as_str),
-            )));
+            ))));
         }
     }
     Ok(())
@@ -451,16 +455,16 @@ fn validate_broadcast(broadcast: &AnimeBroadcast) -> Result<(), Error> {
     if let Some(weekday) = broadcast.weekday
         && !(1..=7).contains(&weekday)
     {
-        return Err(Error::invalid_argument(
-            "broadcast weekday must be between 1 and 7",
-        ));
+        return Err(Error::new(ErrorKind::InvalidArgument(
+            "broadcast weekday must be between 1 and 7".to_owned(),
+        )));
     }
     if let Some(next_episode) = broadcast.next_episode_number
         && next_episode < 0
     {
-        return Err(Error::invalid_argument(
-            "broadcast next_episode_number must be >= 0",
-        ));
+        return Err(Error::new(ErrorKind::InvalidArgument(
+            "broadcast next_episode_number must be >= 0".to_owned(),
+        )));
     }
     Ok(())
 }
@@ -1445,7 +1449,7 @@ mod tests {
         assert_eq!(
             validate_schedule_and_stats(&repeated_songs)
                 .expect_err("a repeated song must be refused")
-                .to_string(),
+                .format_without_backtrace(),
             "invalid argument: opening song \"Opening\" with no artist is listed more than once; the merge joins \
              one song's entries into one"
         );
@@ -1453,7 +1457,7 @@ mod tests {
         assert_eq!(
             validate_schedule_and_stats(&repeated_songs)
                 .expect_err("a repeated song must be refused")
-                .to_string(),
+                .format_without_backtrace(),
             "invalid argument: ending song \"Opening\" by \"The Seatbelts\" is listed more than once; the merge \
              joins one song's entries into one"
         );

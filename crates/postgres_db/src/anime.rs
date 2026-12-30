@@ -20,6 +20,7 @@ use crate::anime_schedule_and_stats::{sync_schedule_and_stats, validate_schedule
 use crate::episode_sync::{
     load_known_episodes, sync_anime_episodes, validate_anime_episode_references,
 };
+use crate::error::ErrorKind;
 use crate::outbox::{EventEncoder, OutboxEvent, insert_outbox_events};
 use crate::provider_page::{record_page_sources, record_referenced_page_sources};
 use crate::{
@@ -214,7 +215,7 @@ pub async fn load_anime(pool: &PgPool, anime_id: Uuid) -> Result<LoadAnimeOutcom
     )
     .fetch_optional(&mut *tx)
     .await?
-    .ok_or_else(Error::not_found)?;
+    .ok_or_else(|| Error::new(ErrorKind::NotFound(None)))?;
 
     let (source_pages, partial_source_pages) = load_linked_pages(&mut tx, anime_id).await?;
     let corrections = load_anime_corrections(&mut tx, anime_id).await?;
@@ -531,13 +532,13 @@ async fn save_anime_in_tx(
     )
     .fetch_optional(&mut **tx)
     .await?
-    .ok_or_else(Error::not_found)?;
+    .ok_or_else(|| Error::new(ErrorKind::NotFound(None)))?;
 
     if existing_anime.version != input.expected_version {
-        return Err(Error::version_conflict(format!(
+        return Err(Error::new(ErrorKind::VersionConflict(format!(
             "expected version {}, stored version {}",
             input.expected_version, existing_anime.version
-        )));
+        ))));
     }
 
     let episode_page_sources = input
@@ -770,36 +771,43 @@ fn is_country_code(country: &str) -> bool {
 /// Returns an invalid-argument error naming the first field that is out of range or empty.
 fn validate_save_input(input: &SaveAnimeInput) -> Result<(), Error> {
     if input.title.trim().is_empty() {
-        return Err(Error::invalid_argument("anime title must not be empty"));
+        return Err(Error::new(ErrorKind::InvalidArgument(
+            "anime title must not be empty".to_owned(),
+        )));
     }
     if let Some(year) = input.year
         && year < MIN_ANIME_YEAR
     {
-        return Err(Error::invalid_argument(format!(
+        return Err(Error::new(ErrorKind::InvalidArgument(format!(
             "year {year} must be >= {MIN_ANIME_YEAR}"
-        )));
+        ))));
     }
     if let Some(month) = input.month
         && !(MIN_MONTH..=MAX_MONTH).contains(&month)
     {
-        return Err(Error::invalid_argument(format!(
+        return Err(Error::new(ErrorKind::InvalidArgument(format!(
             "month {month} must be between 1 and 12"
-        )));
+        ))));
     }
     if input.episode_count < 0 {
-        return Err(Error::invalid_argument("episode_count must be >= 0"));
+        return Err(Error::new(ErrorKind::InvalidArgument(
+            "episode_count must be >= 0".to_owned(),
+        )));
     }
     if let Some(duration) = input.duration_seconds
         && duration < 0
     {
-        return Err(Error::invalid_argument("duration_seconds must be >= 0"));
+        return Err(Error::new(ErrorKind::InvalidArgument(
+            "duration_seconds must be >= 0".to_owned(),
+        )));
     }
     if let Some(country) = input.country_of_origin.as_deref()
         && !is_country_code(country)
     {
-        return Err(Error::invalid_argument(
-            "country_of_origin must be an ISO 3166-1 alpha-2 code of two uppercase letters",
-        ));
+        return Err(Error::new(ErrorKind::InvalidArgument(
+            "country_of_origin must be an ISO 3166-1 alpha-2 code of two uppercase letters"
+                .to_owned(),
+        )));
     }
     for (name, score) in [
         ("score_weighted", input.score_weighted),
@@ -809,9 +817,9 @@ fn validate_save_input(input: &SaveAnimeInput) -> Result<(), Error> {
         if let Some(val) = score
             && !(MIN_SCORE..=MAX_SCORE).contains(&val)
         {
-            return Err(Error::invalid_argument(format!(
+            return Err(Error::new(ErrorKind::InvalidArgument(format!(
                 "{name} must be between 0 and 10"
-            )));
+            ))));
         }
     }
     validate_anime_details(&input.details)?;
