@@ -948,7 +948,7 @@ async fn save_anime_moving_episode_page_waits_for_page_lock_holding_neither_page
     let save_pool = pool.clone();
     let running_save =
         tokio::spawn(async move { save_anime(&save_pool, &anime_save, &TestEventEncoder).await });
-    wait_until_save_awaits_page_lock(&pool).await;
+    wait_until_save_awaits_page_lock(&pool, &running_save).await;
     sqlx::query(
         "SELECT 1 FROM provider_page
          WHERE entity_type = 'episode' AND address = '1:1' FOR UPDATE NOWAIT",
@@ -1079,7 +1079,7 @@ async fn save_character_waits_for_manga_page_lock_holding_no_manga_row(pool: PgP
     let running_save = tokio::spawn(async move {
         save_character(&save_pool, &character_save, &TestEventEncoder).await
     });
-    wait_until_save_awaits_page_lock(&pool).await;
+    wait_until_save_awaits_page_lock(&pool, &running_save).await;
     sqlx::query("SELECT 1 FROM source_material_xref WHERE external_id = '1' FOR UPDATE NOWAIT")
         .execute(&mut *work_tx)
         .await
@@ -1145,7 +1145,7 @@ async fn save_anime_waits_for_manga_page_locked_by_other_save(pool: PgPool) {
     let save_pool = pool.clone();
     let running_save =
         tokio::spawn(async move { save_anime(&save_pool, &anime_save, &TestEventEncoder).await });
-    wait_until_save_awaits_page_lock(&pool).await;
+    wait_until_save_awaits_page_lock(&pool, &running_save).await;
     character_tx.commit().await.expect("release the manga page");
 
     running_save

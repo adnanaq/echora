@@ -1066,7 +1066,7 @@ async fn save_character_named_page_being_linked_waits_for_link(pool: PgPool) {
         let pool = pool.clone();
         async move { save_character(&pool, &input, &TestEventEncoder).await }
     });
-    wait_until_save_awaits_page_lock(&pool).await;
+    wait_until_save_awaits_page_lock(&pool, &save_task).await;
     let was_waiting = !save_task.is_finished();
     page_link.rollback().await.expect("end the page link");
     let saved = save_task
