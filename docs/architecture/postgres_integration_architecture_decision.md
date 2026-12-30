@@ -290,13 +290,13 @@ Rules written inside SQL are harder to move. Those that filter rows usually stay
 
 | # | Rule | Today |
 | --- | --- | --- |
-| R1 | Dependencies point inward and have no cycles | Partial (H1, L15) |
+| R1 | Dependencies point inward and have no cycles | Partial (~~H1~~, L15) |
 | R2 | SQL and driver types stay in the persistence crate | Pass (~~L1~~), with `PgPool` accepted as the one driver type `postgres_service` names |
-| R3 | tonic, prost and Temporal stay out of persistence | tonic and Temporal pass; prost fails (H1) |
+| R3 | tonic, prost and Temporal stay out of persistence | Pass (~~H1~~), with prost used only in the tests of `postgres_db` |
 | R4 | Errors are translated once per boundary and leak no driver text | Pass (~~H2~~) |
 | R5 | One clear transaction owner per use case | Pass |
 | R6 | The public surface is minimal | Partial (M10) |
-| R7 | Protos have one owner and one codegen site, and convert fallibly at the edge | Codegen passes; ownership is mixed (H1) |
+| R7 | Protos have one owner and one codegen site, and convert fallibly at the edge | Pass (~~H1~~) |
 | R8 | Wire and stored formats can change independently | Partial (~~M2~~, ~~M8~~). Corrected values are still stored as Protobuf (ECHO-132) |
 | R9 | One layer owns retries and idempotency | Pass |
 | R10 | Tests exercise contracts, not internals | Mostly pass, see [[#Tests]] |
@@ -613,7 +613,7 @@ These pin behaviour that a planned fix changes. A failure here is expected; a fa
 | Area | Risk | Reason |
 | --- | --- | --- |
 | Company batching (M9) | High | Sequential behaviour is well covered. Two saves sharing a company or source material at once are not covered at all, and that is where a wrong lock order would show |
-| Moving event encoding (H1) | High | Bytes, order and shared transaction time are covered. A failed save leaving no event is not |
+| ~~Moving event encoding (H1)~~ | ~~High~~ | ~~Bytes, order and shared transaction time are covered. A failed save leaving no event is not~~ |
 | ~~Time limits (M5)~~ | ~~High~~ | ~~No coverage, and most tests cannot give any: `#[sqlx::test]` builds its own pool, so settings made in `connect_pool` reach only the server binary tests~~ |
 | ~~Record hash changes (M8)~~ | ~~High~~ | ~~Hashes are compared only with each other, apart from the empty character. A format change that rewrites every record could pass~~ |
 | ~~Outbox batching (L8)~~ | ~~Medium~~ | ~~Event order is covered for a single entity, but not across several dependents. `tests/outbox.rs` covers the relay, not saving~~ |

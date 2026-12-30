@@ -852,7 +852,7 @@ mod tests {
     use crate::provider_page::{
         FetchOutcome, PageObservation, PageResponse, record_page_observation,
     };
-    use crate::test_event_encoder::TestEventEncoder;
+    use crate::test_event_encoder::{TestEventEncoder, UncalledEventEncoder};
     use crate::{AnimeImageInput, AnimeThemeInput, AnimeTitleInput};
     use echora_domain::AnimeImageType;
     use echora_protos::events_proto::v1::{AnimeStatusChangedNotification, CatalogueEvent};
@@ -1195,7 +1195,7 @@ mod tests {
         .unwrap();
 
         let unchanged_input = sample_save_input(anime_id, 2);
-        let unchanged_save = save_anime(&pool, &unchanged_input, &TestEventEncoder)
+        let unchanged_save = save_anime(&pool, &unchanged_input, &UncalledEventEncoder)
             .await
             .unwrap();
         assert!(!unchanged_save.has_changed);

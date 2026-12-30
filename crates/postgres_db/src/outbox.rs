@@ -62,7 +62,7 @@ pub enum OutboxEvent<'a> {
         /// The episode's number within its work.
         episode_number: i32,
         /// When the episode aired.
-        aired_at: Option<DateTime<Utc>>,
+        aired_at: DateTime<Utc>,
     },
 }
 
@@ -701,6 +701,102 @@ mod tests {
                 assert_eq!(row.traceparent.as_deref(), row_traceparent, "{subject}");
             }
         }
+    }
+
+    /// Stores its arguments as the message, under subjects no other code knows.
+    struct ArgumentEncoder;
+
+    impl ArgumentEncoder {
+        fn format_arguments(
+            event_id: Uuid,
+            saved_at: DateTime<Utc>,
+            event: &OutboxEvent<'_>,
+        ) -> String {
+            format!("{event_id} {saved_at:?} {event:?}")
+        }
+    }
+
+    impl EventEncoder for ArgumentEncoder {
+        fn encode_event(
+            &self,
+            event_id: Uuid,
+            saved_at: DateTime<Utc>,
+            event: &OutboxEvent<'_>,
+        ) -> EncodedEvent {
+            EncodedEvent {
+                subject: match event {
+                    OutboxEvent::EntityChanged { .. } => "test.changed",
+                    OutboxEvent::AnimeStatusChanged { .. } => "test.status",
+                    OutboxEvent::EpisodeAired { .. } => "test.aired",
+                },
+                payload: Self::format_arguments(event_id, saved_at, event).into_bytes(),
+            }
+        }
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn insert_outbox_events_mixed_events_stores_what_encoder_returns_in_one_statement(
+        pool: PgPool,
+    ) {
+        let saved_at = DateTime::from_timestamp(1_700_000_000, 123_456_000).expect("valid time");
+        let anime_id = Uuid::now_v7();
+        let episode_id = Uuid::now_v7();
+        let events = [
+            OutboxEvent::EntityChanged {
+                entity_type: EntityType::Anime,
+                catalogue_change: CatalogueChange::Updated,
+                entity_id: anime_id,
+                version: 4,
+                anime_id: None,
+            },
+            OutboxEvent::AnimeStatusChanged {
+                anime_id,
+                version: 4,
+                anime_title: "Monster",
+                previous_status: AnimeStatus::Ongoing,
+                current_status: AnimeStatus::Finished,
+            },
+            OutboxEvent::EpisodeAired {
+                episode_id,
+                version: 7,
+                anime_id,
+                anime_title: "Monster",
+                episode_number: 74,
+                aired_at: DateTime::UNIX_EPOCH,
+            },
+        ];
+        let mut transaction = pool.begin().await.expect("begin transaction");
+        insert_outbox_events(&mut transaction, &events, saved_at, None, &ArgumentEncoder)
+            .await
+            .expect("insert events");
+        transaction.commit().await.expect("commit events");
+
+        let stored_rows: Vec<(Uuid, String, Uuid, i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT id, subject, entity_id, version, payload FROM outbox ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("read stored rows");
+        assert_eq!(stored_rows.len(), events.len());
+        for ((event_id, subject, entity_id, version, payload), (event, expected_columns)) in
+            stored_rows.into_iter().zip(events.iter().zip([
+                ("test.changed", anime_id, 4),
+                ("test.status", anime_id, 4),
+                ("test.aired", episode_id, 7),
+            ]))
+        {
+            assert_eq!((subject.as_str(), entity_id, version), expected_columns);
+            assert_eq!(
+                String::from_utf8(payload).expect("the message is text"),
+                ArgumentEncoder::format_arguments(event_id, saved_at, event)
+            );
+        }
+        let statement_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(DISTINCT cmin::text) FROM outbox")
+                .fetch_one(&pool)
+                .await
+                .expect("count insert statements");
+        assert_eq!(statement_count, 1);
     }
 
     #[sqlx::test(migrations = "./migrations")]

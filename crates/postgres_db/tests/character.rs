@@ -24,6 +24,7 @@ use sqlx::PgPool;
 use url::Url;
 use uuid::Uuid;
 
+use crate::support::event_encoder::UncalledEventEncoder;
 use crate::support::{
     TestEventEncoder, build_anime_save, build_defined_term, count_outbox_events,
     insert_unmerged_anime, insert_unmerged_character, link_character_page, link_mal_anime_pages,
@@ -377,7 +378,7 @@ async fn save_character_unchanged_hash_writes_nothing_and_clears_merge_request(p
     let mut repeated_input = build_character_save(character_id, 2, "same-hash");
     repeated_input.name = "Changed name with the same hash".to_owned();
     repeated_input.merge_version = 2;
-    let repeated = save_character(&pool, &repeated_input, &TestEventEncoder)
+    let repeated = save_character(&pool, &repeated_input, &UncalledEventEncoder)
         .await
         .expect("repeated save");
 

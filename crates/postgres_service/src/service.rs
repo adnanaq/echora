@@ -1359,6 +1359,19 @@ mod tests {
         }
     }
 
+    /// Builds the first save of a work whose sequel is the work on `WORK_PAGE_ADDRESS`.
+    fn build_relating_save_request(anime_id: Uuid) -> SaveAnimeRequest {
+        let mut relating_save = build_anime_save_request(anime_id, 1);
+        relating_save.relation_claims = vec![shared_proto::v1::RelationClaim {
+            provider: "mal".to_owned(),
+            relation_type: shared_proto::v1::AnimeRelationType::Sequel as i32,
+            target_page: Some(build_page_key(ProtoEntityType::Anime, WORK_PAGE_ADDRESS)),
+            source: format!("https://myanimelist.net/anime/{WORK_PAGE_ADDRESS}"),
+            title: "Placeholder Work".to_owned(),
+        }];
+        relating_save
+    }
+
     fn build_listed_episode(episode_id: Uuid) -> EpisodeReference {
         EpisodeReference {
             episode_id: episode_id.to_string(),
@@ -1455,6 +1468,48 @@ mod tests {
         .fetch_all(pool)
         .await
         .expect("read the outbox rows")
+    }
+
+    /// Compares every stored event with its `(subject, entity ID, version, work ID, trace number)`.
+    async fn assert_catalogue_events(
+        pool: &PgPool,
+        expected_events: &[(&str, Uuid, i64, Option<Uuid>, u8)],
+    ) {
+        let stored_events = read_stored_events(pool).await;
+        let stored_subjects: Vec<&str> = stored_events
+            .iter()
+            .map(|stored_event| stored_event.subject.as_str())
+            .collect();
+        let expected_subjects: Vec<&str> = expected_events
+            .iter()
+            .map(|&(subject, ..)| subject)
+            .collect();
+        assert_eq!(
+            stored_subjects, expected_subjects,
+            "events keep their order"
+        );
+        for (stored_event, &(subject, entity_id, version, anime_id, trace_number)) in
+            stored_events.iter().zip(expected_events)
+        {
+            assert_eq!(stored_event.entity_id, entity_id, "{subject}");
+            assert_eq!(stored_event.version, version, "{subject}");
+            assert_eq!(
+                stored_event.traceparent,
+                Some(build_traceparent(trace_number)),
+                "{subject}"
+            );
+            assert_eq!(
+                CatalogueEvent::decode(stored_event.payload.as_slice()).expect("decode the event"),
+                CatalogueEvent {
+                    event_id: stored_event.id.to_string(),
+                    saved_at: Some(stored_event.build_saved_at()),
+                    entity_id: entity_id.to_string(),
+                    version,
+                    anime_id: anime_id.map(|id| id.to_string()),
+                },
+                "{subject}"
+            );
+        }
     }
 
     fn build_traceparent(trace_number: u8) -> String {
@@ -2431,14 +2486,7 @@ mod tests {
         let mut second_save = build_anime_save_request(deleted_work_id, 2);
         second_save.episodes = vec![build_listed_episode(episode_id)];
         second_save.anime.as_mut().expect("work is set").title = "Renamed Work".to_owned();
-        let mut relating_save = build_anime_save_request(relating_work_id, 1);
-        relating_save.relation_claims = vec![shared_proto::v1::RelationClaim {
-            provider: "mal".to_owned(),
-            relation_type: shared_proto::v1::AnimeRelationType::Sequel as i32,
-            target_page: Some(build_page_key(ProtoEntityType::Anime, WORK_PAGE_ADDRESS)),
-            source: format!("https://myanimelist.net/anime/{WORK_PAGE_ADDRESS}"),
-            title: "Placeholder Work".to_owned(),
-        }];
+        let relating_save = build_relating_save_request(relating_work_id);
         for (anime_save, trace_number) in [(first_save, 2), (second_save, 3), (relating_save, 4)] {
             service
                 .save_anime(build_traced_request(anime_save, trace_number))
@@ -2494,38 +2542,86 @@ mod tests {
             ("character.updated", character_id, 3, None, 8),
             ("anime.deleted", deleted_work_id, 4, None, 8),
         ];
-        let stored_events = read_stored_events(&pool).await;
-        let stored_subjects: Vec<&str> = stored_events
-            .iter()
-            .map(|stored_event| stored_event.subject.as_str())
-            .collect();
-        assert_eq!(
-            stored_subjects,
-            expected_events.map(|(subject, ..)| subject),
-            "events keep their order"
-        );
-        for (stored_event, (subject, entity_id, version, anime_id, trace_number)) in
-            stored_events.iter().zip(expected_events)
-        {
-            assert_eq!(stored_event.entity_id, entity_id, "{subject}");
-            assert_eq!(stored_event.version, version, "{subject}");
-            assert_eq!(
-                stored_event.traceparent,
-                Some(build_traceparent(trace_number)),
-                "{subject}"
-            );
-            assert_eq!(
-                CatalogueEvent::decode(stored_event.payload.as_slice()).expect("decode the event"),
-                CatalogueEvent {
-                    event_id: stored_event.id.to_string(),
-                    saved_at: Some(stored_event.build_saved_at()),
-                    entity_id: entity_id.to_string(),
-                    version,
-                    anime_id: anime_id.map(|id| id.to_string()),
-                },
-                "{subject}"
-            );
+        assert_catalogue_events(&pool, &expected_events).await;
+    }
+
+    #[sqlx::test(migrations = "../postgres_db/migrations")]
+    async fn save_character_create_and_relink_rpcs_store_every_field_of_dependent_events(
+        pool: PgPool,
+    ) {
+        let service = build_service(pool.clone());
+        let relating_work_id = insert_unmerged_anime(&pool).await;
+        let character_id = insert_character_with_page(&pool, "40").await;
+        service
+            .save_anime(build_traced_request(
+                build_relating_save_request(relating_work_id),
+                1,
+            ))
+            .await
+            .expect("save the relating work");
+        let mut renamed_character = build_character_save_request(character_id);
+        renamed_character.expected_version = 2;
+        renamed_character
+            .character
+            .as_mut()
+            .expect("character is set")
+            .name = "Renamed Character".to_owned();
+        for (character_save, trace_number) in [
+            (build_character_save_request(character_id), 2),
+            (renamed_character, 3),
+        ] {
+            service
+                .save_character(build_traced_request(character_save, trace_number))
+                .await
+                .expect("save the character");
         }
+
+        let first_owner_id = Uuid::now_v7();
+        let second_owner_id = Uuid::now_v7();
+        let work_page = build_page_key(ProtoEntityType::Anime, WORK_PAGE_ADDRESS);
+        service
+            .create_anime(build_traced_request(
+                CreateAnimeRequest {
+                    new_works: vec![postgres_service_proto::v1::NewAnime {
+                        anime_id: first_owner_id.to_string(),
+                        source_pages: vec![work_page.clone()],
+                        partial_source_pages: Vec::new(),
+                    }],
+                },
+                4,
+            ))
+            .await
+            .expect("create the work that owns the named page");
+        service
+            .relink_pages(build_traced_request(
+                RelinkPagesRequest {
+                    page_moves: vec![postgres_service_proto::v1::PageMove {
+                        page_key: Some(work_page),
+                        from_anime_id: first_owner_id.to_string(),
+                        to_anime_id: second_owner_id.to_string(),
+                        is_partial_source: false,
+                    }],
+                    page_renames: Vec::new(),
+                    create_anime_ids: vec![second_owner_id.to_string()],
+                },
+                5,
+            ))
+            .await
+            .expect("move the named page to a new work");
+
+        assert_catalogue_events(
+            &pool,
+            &[
+                ("anime.created", relating_work_id, 2, None, 1),
+                ("character.created", character_id, 2, None, 2),
+                ("character.updated", character_id, 3, None, 3),
+                ("anime.updated", relating_work_id, 3, None, 4),
+                ("character.updated", character_id, 4, None, 4),
+                ("anime.updated", relating_work_id, 4, None, 5),
+                ("character.updated", character_id, 5, None, 5),
+            ],
+        )
+        .await;
     }
 
     #[sqlx::test(migrations = "../postgres_db/migrations")]
@@ -2564,6 +2660,12 @@ mod tests {
             ],
             "only a changed status is notified"
         );
+        let statement_count: i64 =
+            sqlx::query_scalar("SELECT COUNT(DISTINCT cmin::text) FROM outbox WHERE version = 4")
+                .fetch_one(&pool)
+                .await
+                .expect("count insert statements");
+        assert_eq!(statement_count, 1, "one insert writes both events");
         let stored_notification = &stored_events[3];
         assert_eq!(stored_notification.entity_id, anime_id);
         assert_eq!(stored_notification.version, 4);

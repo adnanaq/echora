@@ -34,7 +34,7 @@ use tracing_test::traced_test;
 use url::Url;
 use uuid::Uuid;
 
-use crate::support::event_encoder::build_proto_timestamp;
+use crate::support::event_encoder::{UncalledEventEncoder, build_proto_timestamp};
 use crate::support::{
     TestEventEncoder, build_anime_save, build_episode_save, build_mal_page_source,
     insert_unmerged_anime, insert_unmerged_character, link_character_page,
@@ -594,10 +594,14 @@ async fn create_anime_empty_and_idempotent_retry_skips_existing_works(pool: PgPo
     .expect("create work without pages");
     assert_eq!(created_empty, vec![empty_work_id]);
 
-    let created_all_existing =
-        create_anime(&pool, &[first_work, second_work], None, &TestEventEncoder)
-            .await
-            .expect("full retry skips all works");
+    let created_all_existing = create_anime(
+        &pool,
+        &[first_work, second_work],
+        None,
+        &UncalledEventEncoder,
+    )
+    .await
+    .expect("full retry skips all works");
     assert_eq!(created_all_existing, Vec::<Uuid>::new());
 }
 
@@ -2153,7 +2157,7 @@ async fn delete_anime_cleans_links_relations_edges_notifies_dependents_and_suppo
             merged_into_anime_id: Some(survivor_work_id),
         },
         Some(traceparent),
-        &TestEventEncoder,
+        &UncalledEventEncoder,
     )
     .await
     .expect("idempotent retry succeeds");
@@ -4205,7 +4209,7 @@ async fn relink_pages_rename_of_partial_only_page_renames_holders_and_runs_with_
         }],
         &[],
         None,
-        &TestEventEncoder,
+        &UncalledEventEncoder,
     )
     .await
     .expect("retry partial-only rename");
@@ -4276,7 +4280,7 @@ async fn relink_pages_create_anime_ids_creates_split_work_atomically_and_rolls_b
         &[],
         &[split_work_id],
         None,
-        &TestEventEncoder,
+        &UncalledEventEncoder,
     )
     .await
     .expect("retrying atomic split relink is a no-op");

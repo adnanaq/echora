@@ -80,7 +80,7 @@ impl EventEncoder for ProtoEventEncoder {
                     anime_title: anime_title.to_owned(),
                     episode_id: episode_id.to_string(),
                     episode_number,
-                    aired_at: aired_at.map(to_proto_timestamp),
+                    aired_at: Some(to_proto_timestamp(aired_at)),
                 }
                 .encode_to_vec(),
             },
@@ -144,6 +144,7 @@ mod tests {
             },
         );
 
+        assert_eq!(encoded_event.subject, "episode.updated");
         assert_eq!(encoded_event.payload, STORED_CATALOGUE_EVENT);
         assert_eq!(
             CatalogueEvent::decode(STORED_CATALOGUE_EVENT.as_slice()).unwrap(),
@@ -243,7 +244,7 @@ mod tests {
                 anime_id: ANIME_ID,
                 anime_title: "Monster",
                 episode_number: 74,
-                aired_at: Some(aired_at),
+                aired_at,
             },
         );
 

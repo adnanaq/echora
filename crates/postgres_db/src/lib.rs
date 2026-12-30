@@ -39,6 +39,9 @@ mod graph_projection;
 mod outbox;
 mod provider_page;
 mod scheduling;
+// Lets the encoder the unit and integration tests share name this crate the same way in both.
+#[cfg(test)]
+extern crate self as postgres_db;
 #[cfg(test)]
 #[path = "../tests/support/event_encoder.rs"]
 mod test_event_encoder;

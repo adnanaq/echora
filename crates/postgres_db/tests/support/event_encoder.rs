@@ -6,10 +6,9 @@ use echora_protos::events_proto::v1::{
     AnimeStatusChangedNotification, CatalogueEvent, EpisodeAiredNotification,
 };
 use echora_protos::shared_proto::v1::AnimeStatus as ProtoAnimeStatus;
+use postgres_db::{EncodedEvent, EventEncoder, OutboxEvent};
 use prost::Message as _;
 use uuid::Uuid;
-
-use super::{EncodedEvent, EventEncoder, OutboxEvent};
 
 /// Encodes events as their protobuf messages, so tests can decode what a save passed on.
 #[derive(Debug)]
@@ -86,11 +85,26 @@ impl EventEncoder for TestEventEncoder {
                     anime_title: anime_title.to_owned(),
                     episode_id: episode_id.to_string(),
                     episode_number,
-                    aired_at: aired_at.map(build_proto_timestamp),
+                    aired_at: Some(build_proto_timestamp(aired_at)),
                 }
                 .encode_to_vec(),
             },
         }
+    }
+}
+
+/// Fails the test when a call that changes nothing encodes an event.
+#[derive(Debug)]
+pub struct UncalledEventEncoder;
+
+impl EventEncoder for UncalledEventEncoder {
+    fn encode_event(
+        &self,
+        _event_id: Uuid,
+        _saved_at: DateTime<Utc>,
+        event: &OutboxEvent<'_>,
+    ) -> EncodedEvent {
+        panic!("nothing changed, but {event:?} was encoded");
     }
 }
 

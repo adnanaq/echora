@@ -982,7 +982,7 @@ pub async fn mark_episode_aired(
           AND e.aired_at IS NOT NULL
           AND e.aired_at <= $2
           AND e.aired_notified_at IS NULL
-        RETURNING e.anime_id, a.title AS anime_title, e.episode_number, e.aired_at, e.version
+        RETURNING e.anime_id, a.title AS anime_title, e.episode_number, e.aired_at AS "aired_at!", e.version
         "#,
         episode_id,
         now,
@@ -1182,7 +1182,7 @@ mod tests {
     use super::*;
     use crate::episode_sync::{sync_anime_episodes, validate_anime_episode_references};
     use crate::provider_page::{FetchOutcome, PageObservation, record_page_observation};
-    use crate::test_event_encoder::TestEventEncoder;
+    use crate::test_event_encoder::{TestEventEncoder, UncalledEventEncoder};
 
     fn sample_save_episode_input(episode_id: Uuid, expected_version: i64) -> SaveEpisodeInput {
         SaveEpisodeInput {
@@ -1627,7 +1627,7 @@ mod tests {
 
         let mut unchanged_merge_input = first_merge_input.clone();
         unchanged_merge_input.expected_version = 2;
-        let unchanged_outcome = save_episode(&pool, &unchanged_merge_input, &TestEventEncoder)
+        let unchanged_outcome = save_episode(&pool, &unchanged_merge_input, &UncalledEventEncoder)
             .await
             .unwrap();
         assert!(!unchanged_outcome.has_changed);
@@ -1676,14 +1676,14 @@ mod tests {
         let (_, future_episode_id) =
             seed_anime_and_episode(&pool, Some(Utc::now() + TimeDelta::hours(2))).await;
         let future_episode_outcome =
-            mark_episode_aired(&pool, future_episode_id, None, &TestEventEncoder)
+            mark_episode_aired(&pool, future_episode_id, None, &UncalledEventEncoder)
                 .await
                 .unwrap();
         assert!(!future_episode_outcome.has_notified);
 
         let (_, unaired_episode_id) = seed_anime_and_episode(&pool, None).await;
         let unaired_episode_outcome =
-            mark_episode_aired(&pool, unaired_episode_id, None, &TestEventEncoder)
+            mark_episode_aired(&pool, unaired_episode_id, None, &UncalledEventEncoder)
                 .await
                 .unwrap();
         assert!(!unaired_episode_outcome.has_notified);
@@ -1700,7 +1700,7 @@ mod tests {
         .unwrap();
         assert!(first.has_notified);
 
-        let second = mark_episode_aired(&pool, aired_episode_id, None, &TestEventEncoder)
+        let second = mark_episode_aired(&pool, aired_episode_id, None, &UncalledEventEncoder)
             .await
             .unwrap();
         assert!(!second.has_notified);
