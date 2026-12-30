@@ -1,8 +1,20 @@
 from __future__ import annotations
 
 from datetime import UTC, date, datetime, time
+from enum import StrEnum
 
 import pytest
+from common.models.anime import (
+    AnimeRating,
+    AnimeRelationType,
+    AnimeSeason,
+    AnimeStatus,
+    AnimeType,
+    CharacterRole,
+    CompanyRole,
+    EntityType,
+    SourceMaterialType,
+)
 from enrichment.pipeline.anime_field_corrections import (
     CORRECTABLE_FIELD_NAMES,
     apply_field_corrections,
@@ -424,17 +436,6 @@ def test_apply_field_corrections_accepts_bare_type_url_without_prefix() -> None:
 
 
 def test_enum_proto_maps_cover_every_canonical_enum_member() -> None:
-    from common.models.anime import (
-        AnimeRating,
-        AnimeRelationType,
-        AnimeSeason,
-        AnimeStatus,
-        AnimeType,
-        CharacterRole,
-        CompanyRole,
-        EntityType,
-        SourceMaterialType,
-    )
     from enrichment.pipeline.proto_enum_maps import (
         ANIME_RATING_MAP,
         ANIME_RELATION_TYPE_MAP,
@@ -768,6 +769,123 @@ def test_apply_field_corrections_every_listed_field_sets_only_named_value(
         assert stored_value == getattr(correction_value, "value")
 
 
+@pytest.mark.parametrize(
+    ("field_name", "correction_value"),
+    [
+        (field_name, correction_value)
+        for field_name, accepted_types in (
+            ("title", (wrappers_pb2.StringValue,)),
+            ("episode_count", (wrappers_pb2.Int32Value,)),
+            ("is_nsfw", (wrappers_pb2.BoolValue,)),
+            ("status", (wrappers_pb2.Int32Value,)),
+            ("aired_dates.aired_from", (Timestamp,)),
+            ("broadcast.day", (wrappers_pb2.Int32Value,)),
+            ("broadcast.premiere_jp", (Timestamp,)),
+            ("hiatus.reason", (wrappers_pb2.StringValue,)),
+        )
+        for correction_value in (
+            wrappers_pb2.StringValue(value="1"),
+            wrappers_pb2.Int32Value(value=0),
+            wrappers_pb2.Int32Value(value=2),
+            wrappers_pb2.Int64Value(value=2),
+            wrappers_pb2.Int64Value(value=2**40),
+            wrappers_pb2.BoolValue(value=False),
+            wrappers_pb2.BoolValue(value=True),
+            wrappers_pb2.FloatValue(value=2.0),
+            wrappers_pb2.DoubleValue(value=2.0),
+            Timestamp(seconds=2),
+        )
+        if not isinstance(correction_value, accepted_types)
+    ],
+)
+def test_apply_field_corrections_mismatched_value_refused_with_warning(
+    field_name: str, correction_value: Message, caplog: pytest.LogCaptureFixture
+) -> None:
+    anime = anime_pb2.Anime(
+        title="Merged",
+        episode_count=12,
+        is_nsfw=True,
+        status=anime_pb2.ANIME_STATUS_ONGOING,
+        aired_dates=anime_pb2.AiredDates(aired_from=Timestamp(seconds=1)),
+    )
+    expected_anime = anime_pb2.Anime()
+    expected_anime.CopyFrom(anime)
+
+    apply_field_corrections(
+        anime, [FieldCorrection(field_name=field_name, value=_pack(correction_value))]
+    )
+
+    assert anime == expected_anime
+    (warning,) = caplog.messages
+    assert warning.startswith("Ignoring ")
+    assert f"for field {field_name!r}, expected " in warning
+
+
+@pytest.mark.parametrize(
+    ("field_name", "enum_member"),
+    [
+        (field_name, enum_member)
+        for field_name, enum_class in (
+            ("rating", AnimeRating),
+            ("season", AnimeSeason),
+            ("source_material", SourceMaterialType),
+            ("status", AnimeStatus),
+            ("type", AnimeType),
+        )
+        for enum_member in enum_class
+    ],
+)
+def test_apply_field_corrections_every_enum_name_sets_its_number(
+    field_name: str, enum_member: StrEnum
+) -> None:
+    anime = anime_pb2.Anime()
+
+    apply_field_corrections(
+        anime,
+        [
+            FieldCorrection(
+                field_name=field_name,
+                value=_pack(wrappers_pb2.StringValue(value=enum_member.name)),
+            )
+        ],
+    )
+
+    expected_anime = build_anime_proto({field_name: enum_member})
+    assert getattr(anime, field_name) == getattr(expected_anime, field_name) != 0
+
+
+@pytest.mark.parametrize(
+    ("field_name", "enum_member", "enum_name"),
+    [
+        ("rating", AnimeRating.PG13, "AnimeRating"),
+        ("source_material", SourceMaterialType.KOMA_4, "SourceMaterialType"),
+    ],
+)
+def test_apply_field_corrections_enum_lookup_text_refused_with_warning(
+    field_name: str,
+    enum_member: StrEnum,
+    enum_name: str,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    anime = anime_pb2.Anime()
+
+    apply_field_corrections(
+        anime,
+        [
+            FieldCorrection(
+                field_name=field_name,
+                value=_pack(wrappers_pb2.StringValue(value=enum_member.value)),
+            )
+        ],
+    )
+
+    assert anime == anime_pb2.Anime()
+    assert caplog.messages == [
+        f"Ignoring invalid enum correction {enum_member.value!r} "
+        f"for field {field_name!r}, expected a name or number of {enum_name}"
+    ]
+
+
 def test_apply_field_corrections_newest_approved_at_wins_regardless_of_input_order() -> (
     None
 ):
@@ -789,8 +907,6 @@ def test_apply_field_corrections_newest_approved_at_wins_regardless_of_input_ord
 
 
 def test_build_enum_proto_map_missing_member_raises_value_error() -> None:
-    from common.models.anime import EntityType
-
     with pytest.raises(ValueError, match="Incomplete proto mapping for EntityType"):
         build_enum_proto_map(
             EntityType,
