@@ -11,10 +11,10 @@
 //!   wrong with the row, so its claim is released and it is sent again after the batch's pause.
 //! - **Row refused** by JetStream with a permanent `4xx` contract rejection, oversized payload,
 //!   or on a subject no stream holds. The refusal is counted, and a row refused
-//!   [`RELAY_MAX_FAILURES`] times is parked and alerted on.
+//!   `RELAY_MAX_FAILURES` times is parked and alerted on.
 //!
 //! The service runs [`OutboxRelay::run`] under [`supervise_outbox_relay`], which spawns each
-//! relay run in a [`tokio::task::JoinSet`] so panics restart after [`RELAY_FAILURE_WAIT`] and
+//! relay run in a [`tokio::task::JoinSet`] so panics restart after `RELAY_FAILURE_WAIT` and
 //! cancelling the supervisor aborts the child task cleanly.
 
 use std::convert::Infallible;
@@ -206,7 +206,7 @@ impl BatchOutcome {
 
 /// Publishes outbox rows to NATS JetStream, one batch at a time.
 #[derive(Debug, Clone)]
-pub(crate) struct OutboxRelay {
+pub struct OutboxRelay {
     pool: PgPool,
     jetstream: jetstream::Context,
     parked_rows: Counter<u64>,
@@ -217,7 +217,8 @@ impl OutboxRelay {
     ///
     /// The parked-rows counter is recorded as 0 at once, so its series exists before any row
     /// is parked.
-    pub(crate) fn new(pool: PgPool, jetstream: jetstream::Context, meter: &Meter) -> Self {
+    #[must_use]
+    pub fn new(pool: PgPool, jetstream: jetstream::Context, meter: &Meter) -> Self {
         let parked_rows = meter
             .u64_counter(ROWS_PARKED_METRIC)
             .with_description("Outbox rows parked after too many refused sends")
@@ -235,8 +236,8 @@ impl OutboxRelay {
     /// Publishes batches until the task is stopped, pausing when idle and after a failure.
     ///
     /// A failed batch is logged as `outbox.relay.failed` and tried again after
-    /// [`RELAY_FAILURE_WAIT`], so one PostgreSQL or NATS outage never stops the relay.
-    pub(crate) async fn run(self) -> Infallible {
+    /// `RELAY_FAILURE_WAIT`, so one PostgreSQL or NATS outage never stops the relay.
+    pub async fn run(self) -> Infallible {
         loop {
             match self.relay_batch().await {
                 Ok(0) => tokio::time::sleep(RELAY_IDLE_WAIT).await,
@@ -430,10 +431,8 @@ impl OutboxRelay {
 /// Each relay task runs inside a [`JoinSet`], so a panic inside `start_relay` or the task it
 /// returns ends only that task and is logged here as the error `outbox.relay.restarted`, and
 /// dropping the supervisor aborts the running child task cleanly. A new task starts after
-/// [`RELAY_FAILURE_WAIT`], so a relay that fails at once is not restarted in a tight loop.
-pub(crate) async fn supervise_outbox_relay<StartRelay, RelayTask>(
-    start_relay: StartRelay,
-) -> Infallible
+/// `RELAY_FAILURE_WAIT`, so a relay that fails at once is not restarted in a tight loop.
+pub async fn supervise_outbox_relay<StartRelay, RelayTask>(start_relay: StartRelay) -> Infallible
 where
     StartRelay: Fn() -> RelayTask + Clone + Send + 'static,
     RelayTask: Future<Output = Infallible> + Send + 'static,

@@ -47,7 +47,7 @@ const ANIME_HASH_FORMAT: u16 = 6;
     clippy::too_many_lines,
     reason = "every Anime field is destructured by name, so a new proto field fails the build"
 )]
-pub fn build_save_anime_input(
+pub(crate) fn build_save_anime_input(
     request: SaveAnimeRequest,
     traceparent: Option<String>,
 ) -> Result<SaveAnimeInput, Status> {
@@ -401,7 +401,7 @@ fn build_anime_details(
 /// stores, without those [`map_relation_claims`] left out. The order of the claims and of the
 /// episodes does not count.
 #[must_use]
-pub fn compute_save_record_hash(
+pub(crate) fn compute_save_record_hash(
     anime: &Anime,
     relation_claims: &[RelationClaim],
     episodes: &[EpisodeReference],

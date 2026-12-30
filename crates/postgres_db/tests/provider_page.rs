@@ -31,6 +31,7 @@ use crate::support::{
     TestEventEncoder, build_anime_save, build_character_save, build_episode_save,
     build_mal_page_source, build_mal_relation, build_relations, insert_episode_with_mal_page,
     insert_unmerged_anime, insert_unmerged_character, link_character_page, link_mal_anime_pages,
+    wait_until_save_awaits_page_lock,
 };
 
 fn build_success(body: &[u8]) -> FetchOutcome {
@@ -916,32 +917,6 @@ async fn save_anime_moving_episode_page_changed_by_other_transaction_does_not_wa
     }
 }
 
-/// Waits until a save in this test's database is blocked on an advisory lock.
-async fn wait_until_save_awaits_page_lock(pool: &PgPool) {
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        loop {
-            let is_save_waiting: bool = sqlx::query_scalar(
-                "SELECT EXISTS (
-                     SELECT 1 FROM pg_locks page_lock
-                     JOIN pg_database database ON database.oid = page_lock.database
-                     WHERE database.datname = current_database()
-                       AND page_lock.locktype = 'advisory'
-                       AND NOT page_lock.granted
-                 )",
-            )
-            .fetch_one(pool)
-            .await
-            .expect("read waiting locks");
-            if is_save_waiting {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("a save waits for the page lock");
-}
-
 #[sqlx::test(migrations = "./migrations")]
 async fn save_anime_moving_episode_page_waits_for_page_lock_holding_neither_page_nor_episode(
     pool: PgPool,
@@ -973,7 +948,7 @@ async fn save_anime_moving_episode_page_waits_for_page_lock_holding_neither_page
     let save_pool = pool.clone();
     let running_save =
         tokio::spawn(async move { save_anime(&save_pool, &anime_save, &TestEventEncoder).await });
-    wait_until_save_awaits_page_lock(&pool).await;
+    wait_until_save_awaits_page_lock(&pool, &running_save).await;
     sqlx::query(
         "SELECT 1 FROM provider_page
          WHERE entity_type = 'episode' AND address = '1:1' FOR UPDATE NOWAIT",
@@ -1104,7 +1079,7 @@ async fn save_character_waits_for_manga_page_lock_holding_no_manga_row(pool: PgP
     let running_save = tokio::spawn(async move {
         save_character(&save_pool, &character_save, &TestEventEncoder).await
     });
-    wait_until_save_awaits_page_lock(&pool).await;
+    wait_until_save_awaits_page_lock(&pool, &running_save).await;
     sqlx::query("SELECT 1 FROM source_material_xref WHERE external_id = '1' FOR UPDATE NOWAIT")
         .execute(&mut *work_tx)
         .await
@@ -1170,7 +1145,7 @@ async fn save_anime_waits_for_manga_page_locked_by_other_save(pool: PgPool) {
     let save_pool = pool.clone();
     let running_save =
         tokio::spawn(async move { save_anime(&save_pool, &anime_save, &TestEventEncoder).await });
-    wait_until_save_awaits_page_lock(&pool).await;
+    wait_until_save_awaits_page_lock(&pool, &running_save).await;
     character_tx.commit().await.expect("release the manga page");
 
     running_save

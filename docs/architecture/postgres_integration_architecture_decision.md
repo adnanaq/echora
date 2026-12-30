@@ -140,7 +140,7 @@ echora/
     │   ├── migrations/              # sqlx migrations, the only schema source (ECHO-93)
     │   └── src/outbox.rs            # ~~writes outbox rows, and claims, marks and parks them for the relay (ECHO-106)~~
     ├── temporal_workflows/          # ~~workflows and activities, see Update Service (ECHO-95)~~
-    ├── postgres_service/            # main.rs and gRPC handlers over postgres_db (ECHO-87)
+    ├── postgres_service/            # main.rs, and lib.rs with the gRPC handlers over postgres_db (ECHO-87)
     │   └── src/outbox_relay.rs      # ~~relay task that publishes outbox rows to NATS, restarted if it exits (ECHO-106)~~
     └── update_service/              # ~~main.rs: Temporal worker running temporal_workflows (ECHO-95)~~
 ```
@@ -652,12 +652,12 @@ The struck-through ones are built. The others come with the change they protect.
 
 ### Problems in the tests themselves
 
-ECHO-214 fixes these~~, apart from the test-only functions, which are ECHO-206~~.
+~~ECHO-214 fixes these, apart from the test-only functions, which are ECHO-206.~~
 
-- `svc/service.rs` holds about 2,600 lines of inline tests, some with raw SQL that repeats schema knowledge. Moving them to `crates/postgres_service/tests/` would help navigation, but tests of private functions must stay inline.
-- `scheduling_and_read_rpcs_cover_success_and_error_paths` calls most of the RPCs in one test, so one early failure hides the rest. Split it before changing scheduling.
+- ~~`svc/service.rs` holds about 2,600 lines of inline tests, some with raw SQL that repeats schema knowledge. Moving them to `crates/postgres_service/tests/` would help navigation, but tests of private functions must stay inline.~~
+- ~~`scheduling_and_read_rpcs_cover_success_and_error_paths` calls most of the RPCs in one test, so one early failure hides the rest. Split it before changing scheduling.~~
 - ~~Test-only public functions (M10) act as fixtures in most integration files and in `svc/service.rs`. `test-util` is the right home.~~
-- `save_character_named_page_being_linked_waits_for_link` relies on a 300 ms sleep. On a slow machine it can pass without proving the wait.
+- ~~`save_character_named_page_being_linked_waits_for_link` relies on a 300 ms sleep. On a slow machine it can pass without proving the wait.~~
 - Using real services instead of mocks is a strength and should stay.
 
 ## Security

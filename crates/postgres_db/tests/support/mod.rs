@@ -3,7 +3,7 @@
 //! Each test binary compiles this module on its own and uses only part of it.
 
 #![allow(dead_code, reason = "each test binary uses only some of these helpers")]
-#![allow(
+#![expect(
     clippy::expect_used,
     reason = "a failed setup step stops the test, as a test's own expect does"
 )]
@@ -26,6 +26,7 @@ use postgres_db::{
     SourceMaterialXref,
 };
 use sqlx::PgPool;
+use tokio::task::JoinHandle;
 use url::Url;
 use uuid::Uuid;
 
@@ -545,4 +546,39 @@ pub async fn count_outbox_events(pool: &PgPool, entity_id: Uuid) -> i64 {
         .fetch_one(pool)
         .await
         .expect("count outbox events")
+}
+
+/// Waits until `running_save` is blocked on an advisory lock in this test's database.
+///
+/// Fails at once when the save ends without waiting.
+pub async fn wait_until_save_awaits_page_lock<SaveOutcome>(
+    pool: &PgPool,
+    running_save: &JoinHandle<SaveOutcome>,
+) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let is_save_waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                     SELECT 1 FROM pg_locks page_lock
+                     JOIN pg_database database ON database.oid = page_lock.database
+                     WHERE database.datname = current_database()
+                       AND page_lock.locktype = 'advisory'
+                       AND NOT page_lock.granted
+                 )",
+            )
+            .fetch_one(pool)
+            .await
+            .expect("read waiting locks");
+            if is_save_waiting {
+                break;
+            }
+            assert!(
+                !running_save.is_finished(),
+                "the save ended without waiting for the page lock"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("a save waits for the page lock");
 }
