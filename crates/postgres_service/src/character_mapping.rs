@@ -7,12 +7,11 @@
 
 use echora_domain::{CharacterRole, EntityType as DbEntityType};
 use postgres_db::{
-    CharacterAppearanceInput, CharacterMangaographyInput, SaveCharacterInput,
-    SourceMaterialXrefInput,
+    CharacterAppearanceInput, CharacterMangaographyInput, MangaographyPage, SaveCharacterInput,
 };
 use tonic::Status;
 
-use crate::anime_mapping::build_defined_term_inputs;
+use crate::anime_mapping::build_defined_terms;
 use crate::anime_relations_mapping::{
     build_page_source_from_url, build_source_material_xref_from_url, find_entity_type_text,
     parse_anime_target_from_url,
@@ -21,7 +20,7 @@ use crate::record_hash::{HashedRecord, RecordFields, compute_record_hash};
 use crate::service::postgres_service_proto::v1::SaveCharacterRequest;
 use crate::service::shared_proto::v1::{Character, Ography, VoiceActor};
 use crate::service::{
-    map_enum_number, parse_page_sources, parse_uuid_arg, validate_body_entity_id,
+    map_enum_number, parse_page_sources, parse_page_title, parse_uuid_arg, validate_body_entity_id,
     validate_merge_version,
 };
 
@@ -96,7 +95,7 @@ pub fn build_save_character_input(
         favorites,
         name_variations,
         nicknames,
-        traits: build_defined_term_inputs("trait", traits)?,
+        traits: build_defined_terms("trait", traits)?,
         images,
         attributes,
         spoiler_attributes,
@@ -164,14 +163,19 @@ fn map_character_mangaography(
     } in mangaography
     {
         let mapped_role: CharacterRole = map_enum_number(role, "character.mangaography.role")?;
-        let xrefs: Vec<SourceMaterialXrefInput> = sources
+        let title = parse_page_title(&title);
+        let pages: Vec<MangaographyPage> = sources
             .into_iter()
-            .filter_map(|source_url| build_source_material_xref_from_url(source_url, &title))
+            .filter_map(build_source_material_xref_from_url)
+            .map(|xref| MangaographyPage {
+                xref,
+                title: title.clone(),
+            })
             .collect();
-        if !xrefs.is_empty() {
+        if !pages.is_empty() {
             entries.push(CharacterMangaographyInput {
                 role: mapped_role,
-                xrefs,
+                pages,
             });
         }
     }
@@ -280,7 +284,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use echora_domain::{PageKey, Provider};
-    use postgres_db::PageSource;
+    use postgres_db::{PageSource, SourceMaterialXref};
     use url::Url;
 
     use super::*;
@@ -416,21 +420,57 @@ mod tests {
             input.mangaography,
             vec![CharacterMangaographyInput {
                 role: echora_domain::CharacterRole::Main,
-                xrefs: vec![
-                    SourceMaterialXrefInput {
-                        provider: Provider::Mal,
-                        external_id: "13".to_owned(),
-                        url: "https://myanimelist.net/manga/13/One_Piece".to_owned(),
-                        title: Some("One Piece".to_owned()),
+                pages: vec![
+                    MangaographyPage {
+                        xref: SourceMaterialXref {
+                            provider: Provider::Mal,
+                            external_id: "13".to_owned(),
+                            url: "https://myanimelist.net/manga/13/One_Piece".to_owned(),
+                        },
+                        title: Some("One Piece".to_owned())
                     },
-                    SourceMaterialXrefInput {
-                        provider: Provider::AniList,
-                        external_id: "30013".to_owned(),
-                        url: "https://anilist.co/manga/30013".to_owned(),
-                        title: Some("One Piece".to_owned()),
+                    MangaographyPage {
+                        xref: SourceMaterialXref {
+                            provider: Provider::AniList,
+                            external_id: "30013".to_owned(),
+                            url: "https://anilist.co/manga/30013".to_owned(),
+                        },
+                        title: Some("One Piece".to_owned())
                     },
                 ],
             },]
+        );
+    }
+
+    #[test]
+    fn map_character_mangaography_untitled_entry_keeps_page_without_title() {
+        let entries = map_character_mangaography(vec![
+            build_ography(
+                "",
+                CharacterRole::Main,
+                &["https://myanimelist.net/manga/13/One_Piece"],
+            ),
+            build_ography(
+                "Not a manga page",
+                CharacterRole::Main,
+                &["https://myanimelist.net/anime/21/One_Piece", "not a URL"],
+            ),
+        ])
+        .expect("map the mangaography");
+
+        assert_eq!(
+            entries,
+            vec![CharacterMangaographyInput {
+                role: echora_domain::CharacterRole::Main,
+                pages: vec![MangaographyPage {
+                    xref: SourceMaterialXref {
+                        provider: Provider::Mal,
+                        external_id: "13".to_owned(),
+                        url: "https://myanimelist.net/manga/13/One_Piece".to_owned(),
+                    },
+                    title: None,
+                }],
+            }]
         );
     }
 

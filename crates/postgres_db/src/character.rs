@@ -21,12 +21,10 @@ use uuid::Uuid;
 use crate::advisory_locks::LockMode;
 use crate::anime::{FieldCorrectionRecord, LoadedSourcePage, decompress_body};
 use crate::anime_details::sort_unique_strings;
-use crate::anime_relations::{
-    SourceMaterialXrefInput, lock_anime_pages, lock_source_material_xrefs,
-};
+use crate::anime_relations::{SourceMaterialXref, lock_anime_pages, lock_source_material_xrefs};
 use crate::begin_read_snapshot;
 use crate::defined_term::{
-    DefinedTermInput, DefinedTermTable, build_defined_term_columns, upsert_defined_terms,
+    DefinedTerm, DefinedTermTable, build_defined_term_columns, upsert_defined_terms,
     validate_defined_terms,
 };
 use crate::outbox::{EventEncoder, OutboxEvent, insert_outbox_event, insert_outbox_events};
@@ -55,8 +53,22 @@ pub struct CharacterAppearanceInput {
 pub struct CharacterMangaographyInput {
     /// The character's role there.
     pub role: CharacterRole,
-    /// The manga's or novel's provider pages, with their URLs.
-    pub xrefs: Vec<SourceMaterialXrefInput>,
+    /// The manga's or novel's provider pages, with their URLs and titles.
+    pub pages: Vec<MangaographyPage>,
+}
+
+/// A manga or novel page a character's mangaography names, with its title.
+///
+/// A page a work relates has no title of its own, since its source material holds one.
+/// Only saves use this type, through [`CharacterMangaographyInput`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MangaographyPage {
+    /// The page's identifier and URL.
+    pub xref: SourceMaterialXref,
+    /// The title the provider's page gives, when the save knows it.
+    ///
+    /// A page no work has related yet reads with this title.
+    pub title: Option<String>,
 }
 
 /// One anime a character appears in, with the strongest role its pages give there.
@@ -97,7 +109,7 @@ pub struct SaveCharacterInput {
     /// Nicknames.
     pub nicknames: Vec<String>,
     /// Traits, each linked by key to its row in the shared `trait` table.
-    pub traits: Vec<DefinedTermInput>,
+    pub traits: Vec<DefinedTerm>,
     /// Image URLs.
     pub images: Vec<String>,
     /// Biographical attributes by name (for example `"Age"`).
@@ -392,7 +404,7 @@ async fn record_character_save_pages(
 /// # use uuid::Uuid;
 /// # use echora_domain::{CharacterRole, EntityType, PageKey, Provider};
 /// # use postgres_db::{
-/// #     CharacterAppearanceInput, DefinedTermInput, EventEncoder, PageSource,
+/// #     CharacterAppearanceInput, DefinedTerm, EventEncoder, PageSource,
 /// #     SaveCharacterInput, SaveCharacterOutcome, save_character,
 /// # };
 /// # async fn example(pool: &PgPool, character_id: Uuid, event_encoder: &impl EventEncoder) -> Result<(), Box<dyn std::error::Error>> {
@@ -404,7 +416,7 @@ async fn record_character_save_pages(
 ///     favorites: Some(150_000),
 ///     name_variations: vec!["Luffy".to_owned()],
 ///     nicknames: vec!["Straw Hat".to_owned()],
-///     traits: vec![DefinedTermInput {
+///     traits: vec![DefinedTerm {
 ///         key: "rubber".to_owned(),
 ///         name: "Rubber".to_owned(),
 ///         provider_rank: 1,
@@ -599,7 +611,9 @@ fn validate_save_character_input(input: &SaveCharacterInput) -> Result<(), Error
             )));
         }
     }
-    for xref in input.mangaography.iter().flat_map(|entry| &entry.xrefs) {
+    for MangaographyPage { xref, title: _ } in
+        input.mangaography.iter().flat_map(|entry| &entry.pages)
+    {
         if xref.external_id.trim().is_empty() || xref.url.trim().is_empty() {
             return Err(Error::invalid_argument(format!(
                 "character_mangaography page of {} needs an external ID and a URL, \
@@ -636,24 +650,25 @@ async fn record_mangaography_pages(
 ) -> Result<(), Error> {
     lock_source_material_xrefs(
         tx,
-        mangaography.iter().flat_map(|entry| entry.xrefs.iter()),
+        mangaography
+            .iter()
+            .flat_map(|entry| &entry.pages)
+            .map(|page| &page.xref),
         LockMode::Shared,
     )
     .await?;
-    let details_by_page = collect_named_page_details(
-        mangaography
-            .iter()
-            .flat_map(|entry| entry.xrefs.iter())
-            .map(|xref| {
+    let details_by_page =
+        collect_named_page_details(mangaography.iter().flat_map(|entry| &entry.pages).map(
+            |MangaographyPage { xref, title }| {
                 (
                     (xref.provider.as_str(), xref.external_id.as_str()),
                     NamedPageDetails {
                         source: Some(xref.url.as_str()),
-                        title: xref.title.as_deref(),
+                        title: title.as_deref(),
                     },
                 )
-            }),
-    );
+            },
+        ));
     if details_by_page.is_empty() {
         return Ok(());
     }
@@ -970,12 +985,12 @@ async fn sync_character_mangaography(
     character_id: Uuid,
     mangaography: &[CharacterMangaographyInput],
 ) -> Result<(), Error> {
-    let page_count: usize = mangaography.iter().map(|entry| entry.xrefs.len()).sum();
+    let page_count: usize = mangaography.iter().map(|entry| entry.pages.len()).sum();
     let mut providers: Vec<&str> = Vec::with_capacity(page_count);
     let mut external_ids: Vec<&str> = Vec::with_capacity(page_count);
     let mut roles: Vec<&str> = Vec::with_capacity(page_count);
     for entry in mangaography {
-        for xref in &entry.xrefs {
+        for MangaographyPage { xref, title: _ } in &entry.pages {
             providers.push(xref.provider.as_str());
             external_ids.push(&xref.external_id);
             roles.push(entry.role.as_str());

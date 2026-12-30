@@ -17,11 +17,11 @@ use echora_domain::{
 };
 use echora_protos::events_proto::v1::CatalogueEvent;
 use postgres_db::{
-    AnimeCompanyInput, AnimeRelationInput, AnimeRelationsAndGraphInput, AnimeSourceMaterialInput,
-    AnimeSourcePageRecord, CharacterAppearanceInput, CompanyXrefInput, DeleteAnimeInput,
+    AnimeCompany, AnimeRelationInput, AnimeRelationsAndGraphInput, AnimeSourceMaterial,
+    AnimeSourcePageRecord, CharacterAppearanceInput, CompanyXref, DeleteAnimeInput,
     DeleteAnimeOutcome, DueEntitiesQuery, EpisodeListEntry, EpisodeReference, FetchOutcome,
     NewAnimeInput, PageMoveInput, PageObservation, PageOwnerRecord, PageRenameInput, PageResponse,
-    PageSource, SaveAnimeInput, SaveCharacterInput, SaveEpisodeInput, SourceMaterialXrefInput,
+    PageSource, SaveAnimeInput, SaveCharacterInput, SaveEpisodeInput, SourceMaterialXref,
     create_anime, delete_anime, delete_episode, find_entities_by_pages, link_anime_source_page,
     list_anime_source_pages, list_character_anime, list_due_entities, list_requested_merges,
     load_anime, read_visible_anime, read_visible_episode, record_page_observation, relink_pages,
@@ -1980,7 +1980,7 @@ async fn delete_anime_cleans_links_relations_edges_notifies_dependents_and_suppo
             Provider::Mal,
             "1202",
         )],
-        source_materials: vec![AnimeSourceMaterialInput {
+        source_materials: vec![AnimeSourceMaterial {
             relation_type: SourceMaterialRelationType::Adaptation,
             title: "Manga 1201".to_owned(),
             title_english: None,
@@ -1991,18 +1991,17 @@ async fn delete_anime_cleans_links_relations_edges_notifies_dependents_and_suppo
             chapters: None,
             volumes: None,
             images: Vec::new(),
-            xrefs: vec![SourceMaterialXrefInput {
+            xrefs: vec![SourceMaterialXref {
                 provider: Provider::Mal,
                 external_id: "1201".to_owned(),
                 url: "https://myanimelist.net/manga/1201".to_owned(),
-                title: None,
             }],
         }],
-        companies: vec![AnimeCompanyInput {
+        companies: vec![AnimeCompany {
             name: "Studio 1201".to_owned(),
             description: None,
             roles: vec![CompanyRole::Studio],
-            xrefs: vec![CompanyXrefInput {
+            xrefs: vec![CompanyXref {
                 provider: Provider::Mal,
                 url: "https://myanimelist.net/anime/producer/1201".to_owned(),
             }],

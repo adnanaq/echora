@@ -4,7 +4,7 @@ mod support;
 
 use echora_domain::{CharacterRole, EntityType, PageKey, Provider};
 use postgres_db::{
-    EpisodeCharacterInput, EpisodeReference, EpisodeStreamingInput, EpisodeTitleInput, PageSource,
+    EpisodeCharacterInput, EpisodeReference, EpisodeStreaming, EpisodeTitle, PageSource,
     VisibleEpisodeCharacter, list_visible_episodes, read_visible_episode, save_anime,
     save_character, save_episode,
 };
@@ -72,12 +72,12 @@ async fn read_visible_episode_returns_saved_fields_with_platform_and_character(p
         .expect("save character");
 
     let mut episode_save = build_episode_save(episode_id, 1, "Asteroid Blues");
-    episode_save.titles = vec![EpisodeTitleInput {
+    episode_save.titles = vec![EpisodeTitle {
         language: "en".to_owned(),
         title: "Asteroid Blues".to_owned(),
     }];
     episode_save.images = vec!["https://cdn.example/ep1.jpg".to_owned()];
-    episode_save.streaming = vec![EpisodeStreamingInput {
+    episode_save.streaming = vec![EpisodeStreaming {
         platform: "Crunchyroll".to_owned(),
         source: "https://crunchyroll.com/cb/1".to_owned(),
     }];

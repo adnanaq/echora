@@ -18,13 +18,12 @@ use echora_domain::{
     CompanyRole, EntityType, PageKey, Provider, SourceMaterialRelationType, SourceMaterialType,
 };
 use postgres_db::{
-    AnimeBroadcastInput, AnimeCompanyInput, AnimeContextualRankInput, AnimeDetailsInput,
-    AnimeExternalSourceInput, AnimeHiatusInput, AnimeImageInput, AnimeRelationInput,
-    AnimeRelationsAndGraphInput, AnimeScheduleAndStatsInput, AnimeSourceMaterialInput,
-    AnimeStatisticsInput, AnimeStreamingSourceInput, AnimeThemeInput, AnimeThemeSongInput,
-    AnimeTitleInput, AnimeTrailerInput, CompanyXrefInput, DefinedTermInput, EpisodeRangeInput,
+    AnimeBroadcast, AnimeCompany, AnimeContextualRank, AnimeDetailsInput, AnimeExternalSource,
+    AnimeHiatus, AnimeImage, AnimeRelationInput, AnimeRelationsAndGraphInput,
+    AnimeScheduleAndStatsInput, AnimeSourceMaterial, AnimeStatistics, AnimeStreamingSource,
+    AnimeTheme, AnimeThemeSong, AnimeTitle, AnimeTrailer, CompanyXref, DefinedTerm, EpisodeRange,
     EpisodeReference, PageSource, SaveAnimeInput, SaveCharacterInput, SaveEpisodeInput,
-    SourceMaterialXrefInput,
+    SourceMaterialXref,
 };
 use sqlx::PgPool;
 use url::Url;
@@ -288,8 +287,8 @@ pub async fn read_row_versions<'table>(
 }
 
 /// Builds a genre, tag, demographic, content warning or trait as the merge sends it.
-pub fn build_defined_term(key: &str, name: &str, provider_rank: i16) -> DefinedTermInput {
-    DefinedTermInput {
+pub fn build_defined_term(key: &str, name: &str, provider_rank: i16) -> DefinedTerm {
+    DefinedTerm {
         key: key.to_owned(),
         name: name.to_owned(),
         provider_rank,
@@ -299,7 +298,7 @@ pub fn build_defined_term(key: &str, name: &str, provider_rank: i16) -> DefinedT
 /// Builds work details with a value in every detail table.
 pub fn build_full_anime_details() -> AnimeDetailsInput {
     AnimeDetailsInput {
-        titles: vec![AnimeTitleInput {
+        titles: vec![AnimeTitle {
             language: "en".to_owned(),
             title: "Cowboy Bebop".to_owned(),
         }],
@@ -308,16 +307,16 @@ pub fn build_full_anime_details() -> AnimeDetailsInput {
         tags: vec![build_defined_term("space", "Space", 2)],
         demographics: vec![build_defined_term("shounen", "Shounen", 1)],
         content_warnings: vec![build_defined_term("violence", "Violence", 2)],
-        themes: vec![AnimeThemeInput {
+        themes: vec![AnimeTheme {
             defined_term: build_defined_term("space", "Space", 1),
             description: Some("Outer space setting".to_owned()),
         }],
         images: vec![
-            AnimeImageInput {
+            AnimeImage {
                 image_type: AnimeImageType::Banner,
                 url: "https://cdn.example/banner.jpg".to_owned(),
             },
-            AnimeImageInput {
+            AnimeImage {
                 image_type: AnimeImageType::Cover,
                 url: "https://cdn.example/cover.jpg".to_owned(),
             },
@@ -326,8 +325,8 @@ pub fn build_full_anime_details() -> AnimeDetailsInput {
 }
 
 /// Builds a manga the work adapts, named by two providers, with an image.
-pub fn build_full_source_material() -> AnimeSourceMaterialInput {
-    AnimeSourceMaterialInput {
+pub fn build_full_source_material() -> AnimeSourceMaterial {
+    AnimeSourceMaterial {
         relation_type: SourceMaterialRelationType::Adaptation,
         source_material_type: SourceMaterialType::Koma4,
         title: "Cowboy Bebop Manga".to_owned(),
@@ -339,29 +338,27 @@ pub fn build_full_source_material() -> AnimeSourceMaterialInput {
         volumes: Some(3),
         images: vec!["https://cdn.example/manga.jpg".to_owned()],
         xrefs: vec![
-            SourceMaterialXrefInput {
+            SourceMaterialXref {
                 provider: Provider::AniList,
                 external_id: "30100".to_owned(),
                 url: "https://anilist.co/manga/30100".to_owned(),
-                title: None,
             },
-            SourceMaterialXrefInput {
+            SourceMaterialXref {
                 provider: Provider::Mal,
                 external_id: "100".to_owned(),
                 url: "https://myanimelist.net/manga/100".to_owned(),
-                title: None,
             },
         ],
     }
 }
 
 /// Builds a studio that is also a producer of the work.
-pub fn build_full_company() -> AnimeCompanyInput {
-    AnimeCompanyInput {
+pub fn build_full_company() -> AnimeCompany {
+    AnimeCompany {
         name: "Sunrise".to_owned(),
         description: Some("Studio".to_owned()),
         roles: vec![CompanyRole::Producer, CompanyRole::Studio],
-        xrefs: vec![CompanyXrefInput {
+        xrefs: vec![CompanyXref {
             provider: Provider::Mal,
             url: "https://myanimelist.net/anime/producer/14".to_owned(),
         }],
@@ -369,22 +366,22 @@ pub fn build_full_company() -> AnimeCompanyInput {
 }
 
 /// Builds two openings, one with two episode ranges and one with none, out of the merge's order.
-pub fn build_opening_themes() -> Vec<AnimeThemeSongInput> {
+pub fn build_opening_themes() -> Vec<AnimeThemeSong> {
     vec![
-        AnimeThemeSongInput {
+        AnimeThemeSong {
             title: "Tank! (TV edit)".to_owned(),
             artist: None,
             episode_ranges: Vec::new(),
         },
-        AnimeThemeSongInput {
+        AnimeThemeSong {
             title: "Tank!".to_owned(),
             artist: Some("The Seatbelts".to_owned()),
             episode_ranges: vec![
-                EpisodeRangeInput {
+                EpisodeRange {
                     range_start: 1,
                     range_end: Some(12),
                 },
-                EpisodeRangeInput {
+                EpisodeRange {
                     range_start: 14,
                     range_end: Some(26),
                 },
@@ -403,45 +400,45 @@ pub fn build_opening_themes() -> Vec<AnimeThemeSongInput> {
 pub fn build_full_schedule_and_stats() -> AnimeScheduleAndStatsInput {
     AnimeScheduleAndStatsInput {
         opening_themes: build_opening_themes(),
-        ending_themes: vec![AnimeThemeSongInput {
+        ending_themes: vec![AnimeThemeSong {
             title: "The Real Folk Blues".to_owned(),
             artist: None,
-            episode_ranges: vec![EpisodeRangeInput {
+            episode_ranges: vec![EpisodeRange {
                 range_start: 1,
                 range_end: None,
             }],
         }],
         trailers: vec![
-            AnimeTrailerInput {
+            AnimeTrailer {
                 source: "https://youtube.com/watch?v=1".to_owned(),
                 title: Some("PV".to_owned()),
                 thumbnail_source: None,
             },
-            AnimeTrailerInput {
+            AnimeTrailer {
                 source: "https://youtube.com/watch?v=b2".to_owned(),
                 title: None,
                 thumbnail_source: None,
             },
-            AnimeTrailerInput {
+            AnimeTrailer {
                 source: "https://youtube.com/watch?v=Z9".to_owned(),
                 title: None,
                 thumbnail_source: None,
             },
         ],
         external_sources: vec![
-            AnimeExternalSourceInput {
+            AnimeExternalSource {
                 source: "https://cowboy-bebop.net".to_owned(),
                 platform: "Official".to_owned(),
                 label: Some("Official Site".to_owned()),
                 language: Some("ja".to_owned()),
             },
-            AnimeExternalSourceInput {
+            AnimeExternalSource {
                 source: "https://web.archive.org/cowboy-bebop.net".to_owned(),
                 platform: "archive".to_owned(),
                 label: None,
                 language: None,
             },
-            AnimeExternalSourceInput {
+            AnimeExternalSource {
                 source: "https://animenewsnetwork.com/cowboy-bebop".to_owned(),
                 platform: "ANN".to_owned(),
                 label: None,
@@ -449,7 +446,7 @@ pub fn build_full_schedule_and_stats() -> AnimeScheduleAndStatsInput {
             },
         ],
         streaming_sources: vec![
-            AnimeStreamingSourceInput {
+            AnimeStreamingSource {
                 platform: "Netflix".to_owned(),
                 source: "https://netflix.com/cb".to_owned(),
                 region: None,
@@ -458,7 +455,7 @@ pub fn build_full_schedule_and_stats() -> AnimeScheduleAndStatsInput {
                 has_dub: None,
                 subtitle_languages: Vec::new(),
             },
-            AnimeStreamingSourceInput {
+            AnimeStreamingSource {
                 platform: "Crunchyroll".to_owned(),
                 source: "https://crunchyroll.com/cb".to_owned(),
                 region: Some("US".to_owned()),
@@ -468,7 +465,7 @@ pub fn build_full_schedule_and_stats() -> AnimeScheduleAndStatsInput {
                 subtitle_languages: vec!["de".to_owned(), "en".to_owned()],
             },
         ],
-        statistics: vec![AnimeStatisticsInput {
+        statistics: vec![AnimeStatistics {
             provider: Provider::Mal,
             score: Some(8.75),
             scored_by: Some(1000),
@@ -477,7 +474,7 @@ pub fn build_full_schedule_and_stats() -> AnimeScheduleAndStatsInput {
             rank: Some(40),
             popularity: Some(45),
             contextual_ranks: vec![
-                AnimeContextualRankInput {
+                AnimeContextualRank {
                     context: "highest rated".to_owned(),
                     rank: 4,
                     is_all_time: Some(false),
@@ -485,7 +482,7 @@ pub fn build_full_schedule_and_stats() -> AnimeScheduleAndStatsInput {
                     season: None,
                     year: Some(1998),
                 },
-                AnimeContextualRankInput {
+                AnimeContextualRank {
                     context: "highest rated".to_owned(),
                     rank: 1,
                     is_all_time: Some(false),
@@ -493,7 +490,7 @@ pub fn build_full_schedule_and_stats() -> AnimeScheduleAndStatsInput {
                     season: Some(AnimeSeason::Spring),
                     year: Some(1998),
                 },
-                AnimeContextualRankInput {
+                AnimeContextualRank {
                     context: "highest rated".to_owned(),
                     rank: 4,
                     is_all_time: Some(false),
@@ -503,7 +500,7 @@ pub fn build_full_schedule_and_stats() -> AnimeScheduleAndStatsInput {
                 },
             ],
         }],
-        broadcast: Some(AnimeBroadcastInput {
+        broadcast: Some(AnimeBroadcast {
             weekday: Some(5),
             timezone: Some("Asia/Tokyo".to_owned()),
             jp_time: NaiveTime::from_hms_opt(1, 0, 0),
@@ -517,7 +514,7 @@ pub fn build_full_schedule_and_stats() -> AnimeScheduleAndStatsInput {
             next_episode_at: None,
             next_episode_number: None,
         }),
-        hiatus: Some(AnimeHiatusInput {
+        hiatus: Some(AnimeHiatus {
             reason: Some("Recap week".to_owned()),
             hiatus_from: NaiveDate::from_ymd_opt(1998, 6, 1),
             hiatus_until: NaiveDate::from_ymd_opt(1998, 6, 8),

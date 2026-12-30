@@ -252,7 +252,7 @@ The order of the refactor of `postgres_db` and `postgres_service`, and of the ta
 | 21 | ECHO-218 | Collect the character data we drop today, and clean up field names | Medium | ECHO-217 | Character fields |
 | 22 | ECHO-214 | Clearer tests that depend less on timing | Low |  | Problems in the tests |
 | 23 | ECHO-208 | Separate business rules from SQL and transport code, one rule per pull request. ~~The list of correctable fields~~ | Medium |  | M7, C1, ~~C2~~ |
-| 24 | ECHO-209 | Reads get their own types | Low | ~~ECHO-207~~ | M13 |
+| ~~24~~ | ~~ECHO-209~~ | ~~Reads get their own types~~ | ~~Low~~ | ~~ECHO-207~~ | M13 |
 | 25 | ECHO-210 | Research: contract checks and request limits | Low |  | M1, L11, L12, L13 |
 | 26 | ECHO-212 | Research: which speed changes are worth making | Low | ECHO-136 | L17, performance options |
 | 27 | ECHO-211 | Split the oversized files | Low | ~~ECHO-202~~, ECHO-208 | M11, L15 |

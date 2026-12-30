@@ -8,9 +8,9 @@ use echora_domain::{
     CharacterRole, EntityType, PageKey, Provider, SourceMaterialRelationType, SourceMaterialType,
 };
 use postgres_db::{
-    AnimeSourceMaterialInput, CharacterAnime, CharacterAppearanceInput, CharacterMangaographyInput,
-    PageSource, SourceMaterialXrefInput, VisibleOgraphyEntry, read_visible_character, save_anime,
-    save_character,
+    AnimeSourceMaterial, CharacterAnime, CharacterAppearanceInput, CharacterMangaographyInput,
+    MangaographyPage, PageSource, SourceMaterialXref, VisibleOgraphyEntry, read_visible_character,
+    save_anime, save_character,
 };
 use sqlx::PgPool;
 use url::Url;
@@ -54,7 +54,7 @@ async fn read_visible_character_lists_only_visible_works_with_titles(pool: PgPoo
             title: None,
         },
     ];
-    work_save.relations_and_graph.source_materials = vec![AnimeSourceMaterialInput {
+    work_save.relations_and_graph.source_materials = vec![AnimeSourceMaterial {
         relation_type: SourceMaterialRelationType::Adaptation,
         source_material_type: SourceMaterialType::Manga,
         title: "Cowboy Bebop Manga".to_owned(),
@@ -66,17 +66,15 @@ async fn read_visible_character_lists_only_visible_works_with_titles(pool: PgPoo
         volumes: None,
         images: Vec::new(),
         xrefs: vec![
-            SourceMaterialXrefInput {
+            SourceMaterialXref {
                 provider: Provider::AniList,
                 external_id: "30100".to_owned(),
                 url: "https://anilist.co/manga/30100".to_owned(),
-                title: None,
             },
-            SourceMaterialXrefInput {
+            SourceMaterialXref {
                 provider: Provider::Mal,
                 external_id: "100".to_owned(),
                 url: "https://myanimelist.net/manga/100".to_owned(),
-                title: None,
             },
         ],
     }];
@@ -137,28 +135,34 @@ async fn read_visible_character_lists_only_visible_works_with_titles(pool: PgPoo
     character_save.mangaography = vec![
         CharacterMangaographyInput {
             role: CharacterRole::Main,
-            xrefs: vec![SourceMaterialXrefInput {
-                provider: Provider::Mal,
-                external_id: "100".to_owned(),
-                url: "https://myanimelist.net/manga/100".to_owned(),
+            pages: vec![MangaographyPage {
+                xref: SourceMaterialXref {
+                    provider: Provider::Mal,
+                    external_id: "100".to_owned(),
+                    url: "https://myanimelist.net/manga/100".to_owned(),
+                },
                 title: Some("Manga 100".to_owned()),
             }],
         },
         CharacterMangaographyInput {
             role: CharacterRole::Background,
-            xrefs: vec![SourceMaterialXrefInput {
-                provider: Provider::Mal,
-                external_id: "999".to_owned(),
-                url: "https://myanimelist.net/manga/999/Shooting_Star_Bebop".to_owned(),
+            pages: vec![MangaographyPage {
+                xref: SourceMaterialXref {
+                    provider: Provider::Mal,
+                    external_id: "999".to_owned(),
+                    url: "https://myanimelist.net/manga/999/Shooting_Star_Bebop".to_owned(),
+                },
                 title: Some("Shooting Star Bebop".to_owned()),
             }],
         },
         CharacterMangaographyInput {
             role: CharacterRole::Supporting,
-            xrefs: vec![SourceMaterialXrefInput {
-                provider: Provider::AniList,
-                external_id: "30100".to_owned(),
-                url: "https://anilist.co/manga/30100".to_owned(),
+            pages: vec![MangaographyPage {
+                xref: SourceMaterialXref {
+                    provider: Provider::AniList,
+                    external_id: "30100".to_owned(),
+                    url: "https://anilist.co/manga/30100".to_owned(),
+                },
                 title: None,
             }],
         },

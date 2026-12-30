@@ -12,8 +12,8 @@ use echora_domain::{
     SourceMaterialType,
 };
 use postgres_db::{
-    AnimeCompanyInput, AnimeRelationsAndGraphInput, AnimeSourceMaterialInput, CompanyXrefInput,
-    Error, SourceMaterialXrefInput, link_anime_source_page, save_anime,
+    AnimeCompany, AnimeRelationsAndGraphInput, AnimeSourceMaterial, CompanyXref, Error,
+    SourceMaterialXref, link_anime_source_page, save_anime,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -22,8 +22,8 @@ use crate::support::{
     TestEventEncoder, build_anime_save, build_mal_relation, build_relations, insert_unmerged_anime,
 };
 
-fn build_source_material(title: &str, xrefs: &[(Provider, &str)]) -> AnimeSourceMaterialInput {
-    AnimeSourceMaterialInput {
+fn build_source_material(title: &str, xrefs: &[(Provider, &str)]) -> AnimeSourceMaterial {
+    AnimeSourceMaterial {
         relation_type: SourceMaterialRelationType::Adaptation,
         title: title.to_owned(),
         title_english: None,
@@ -36,24 +36,23 @@ fn build_source_material(title: &str, xrefs: &[(Provider, &str)]) -> AnimeSource
         images: Vec::new(),
         xrefs: xrefs
             .iter()
-            .map(|(provider, external_id)| SourceMaterialXrefInput {
+            .map(|(provider, external_id)| SourceMaterialXref {
                 provider: *provider,
                 external_id: (*external_id).to_owned(),
                 url: format!("https://example.com/{provider}/{external_id}"),
-                title: None,
             })
             .collect(),
     }
 }
 
-fn build_company(name: &str, xref_urls: &[(Provider, &str)]) -> AnimeCompanyInput {
-    AnimeCompanyInput {
+fn build_company(name: &str, xref_urls: &[(Provider, &str)]) -> AnimeCompany {
+    AnimeCompany {
         name: name.to_owned(),
         description: None,
         roles: vec![CompanyRole::Studio],
         xrefs: xref_urls
             .iter()
-            .map(|(provider, url)| CompanyXrefInput {
+            .map(|(provider, url)| CompanyXref {
                 provider: *provider,
                 url: (*url).to_owned(),
             })

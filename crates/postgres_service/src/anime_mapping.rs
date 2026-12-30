@@ -8,8 +8,7 @@ use echora_domain::{
     SourceMaterialType,
 };
 use postgres_db::{
-    AnimeDetailsInput, AnimeImageInput, AnimeThemeInput, AnimeTitleInput, DefinedTermInput,
-    SaveAnimeInput,
+    AnimeDetailsInput, AnimeImage, AnimeTheme, AnimeTitle, DefinedTerm, SaveAnimeInput,
 };
 use tonic::Status;
 
@@ -22,8 +21,8 @@ use crate::episode_mapping::build_episode_references;
 use crate::record_hash::{HashedRecord, RecordFields, compute_record_hash};
 use crate::service::postgres_service_proto::v1::SaveAnimeRequest;
 use crate::service::shared_proto::v1::{
-    AiredDates, Anime, AnimeImages, DefinedTerm, EpisodeReference, ProductionStaff, RelationClaim,
-    ScoreCalculations, StaffMember, StaffMemberList, ThemeEntry,
+    AiredDates, Anime, AnimeImages, DefinedTerm as ProtoDefinedTerm, EpisodeReference,
+    ProductionStaff, RelationClaim, ScoreCalculations, StaffMember, StaffMemberList, ThemeEntry,
 };
 use crate::service::{
     map_enum_number, map_optional_enum_number, parse_page_sources, parse_uuid_arg,
@@ -183,11 +182,11 @@ pub fn build_save_anime_input(
     let details = build_anime_details(
         titles,
         synonyms,
-        build_defined_term_inputs("genre", genres)?,
-        build_defined_term_inputs("tag", tags)?,
-        build_defined_term_inputs("demographic", demographics)?,
-        build_defined_term_inputs("content_warning", content_warnings)?,
-        build_theme_inputs(themes)?,
+        build_defined_terms("genre", genres)?,
+        build_defined_terms("tag", tags)?,
+        build_defined_terms("demographic", demographics)?,
+        build_defined_terms("content_warning", content_warnings)?,
+        build_themes(themes)?,
         images,
     );
 
@@ -245,22 +244,22 @@ pub fn build_save_anime_input(
     })
 }
 
-/// Converts one list field's defined terms to save inputs.
+/// Converts one list field's defined terms into the terms a save stores.
 ///
 /// # Errors
 ///
-/// Returns `INVALID_ARGUMENT` for the first defined term [`build_defined_term_input`] refuses.
-pub(crate) fn build_defined_term_inputs(
+/// Returns `INVALID_ARGUMENT` for the first defined term [`build_defined_term`] refuses.
+pub(crate) fn build_defined_terms(
     field_name: &str,
-    defined_terms: Vec<DefinedTerm>,
-) -> Result<Vec<DefinedTermInput>, Status> {
+    defined_terms: Vec<ProtoDefinedTerm>,
+) -> Result<Vec<DefinedTerm>, Status> {
     defined_terms
         .into_iter()
-        .map(|defined_term| build_defined_term_input(field_name, defined_term))
+        .map(|defined_term| build_defined_term(field_name, defined_term))
         .collect()
 }
 
-/// Converts one defined term to its save input.
+/// Converts one defined term into the term a save stores.
 ///
 /// The merge gives every defined term a key and a rank, so one without them is refused rather
 /// than stored under a made-up key.
@@ -269,11 +268,11 @@ pub(crate) fn build_defined_term_inputs(
 ///
 /// Returns `INVALID_ARGUMENT` naming the field and the defined term when its key or rank is
 /// missing, or its rank does not fit a `smallint`.
-fn build_defined_term_input(
+fn build_defined_term(
     field_name: &str,
-    defined_term: DefinedTerm,
-) -> Result<DefinedTermInput, Status> {
-    let DefinedTerm {
+    defined_term: ProtoDefinedTerm,
+) -> Result<DefinedTerm, Status> {
+    let ProtoDefinedTerm {
         name,
         key,
         provider_rank,
@@ -296,19 +295,19 @@ fn build_defined_term_input(
             i16::MAX
         ))
     })?;
-    Ok(DefinedTermInput {
+    Ok(DefinedTerm {
         key,
         name,
         provider_rank,
     })
 }
 
-/// Converts a work's themes to save inputs, each a defined term with its description.
+/// Converts a work's themes into the themes a save stores, each a defined term with its description.
 ///
 /// # Errors
 ///
-/// Returns `INVALID_ARGUMENT` for the first theme [`build_defined_term_input`] refuses.
-fn build_theme_inputs(themes: Vec<ThemeEntry>) -> Result<Vec<AnimeThemeInput>, Status> {
+/// Returns `INVALID_ARGUMENT` for the first theme [`build_defined_term`] refuses.
+fn build_themes(themes: Vec<ThemeEntry>) -> Result<Vec<AnimeTheme>, Status> {
     themes
         .into_iter()
         .map(
@@ -318,15 +317,15 @@ fn build_theme_inputs(themes: Vec<ThemeEntry>) -> Result<Vec<AnimeThemeInput>, S
                  key,
                  provider_rank,
              }| {
-                let defined_term = build_defined_term_input(
+                let defined_term = build_defined_term(
                     "theme",
-                    DefinedTerm {
+                    ProtoDefinedTerm {
                         name,
                         key,
                         provider_rank,
                     },
                 )?;
-                Ok(AnimeThemeInput {
+                Ok(AnimeTheme {
                     defined_term,
                     description,
                 })
@@ -337,8 +336,12 @@ fn build_theme_inputs(themes: Vec<ThemeEntry>) -> Result<Vec<AnimeThemeInput>, S
 
 /// Builds a defined term as the merge sends it, for unit tests across the crate.
 #[cfg(test)]
-pub(crate) fn build_test_defined_term(key: &str, name: &str, provider_rank: i32) -> DefinedTerm {
-    DefinedTerm {
+pub(crate) fn build_test_defined_term(
+    key: &str,
+    name: &str,
+    provider_rank: i32,
+) -> ProtoDefinedTerm {
+    ProtoDefinedTerm {
         name: name.to_owned(),
         key: Some(key.to_owned()),
         provider_rank: Some(provider_rank),
@@ -353,16 +356,16 @@ pub(crate) fn build_test_defined_term(key: &str, name: &str, provider_rank: i32)
 fn build_anime_details(
     titles: std::collections::BTreeMap<String, String>,
     synonyms: Vec<String>,
-    genres: Vec<DefinedTermInput>,
-    tags: Vec<DefinedTermInput>,
-    demographics: Vec<DefinedTermInput>,
-    content_warnings: Vec<DefinedTermInput>,
-    themes: Vec<AnimeThemeInput>,
+    genres: Vec<DefinedTerm>,
+    tags: Vec<DefinedTerm>,
+    demographics: Vec<DefinedTerm>,
+    content_warnings: Vec<DefinedTerm>,
+    themes: Vec<AnimeTheme>,
     images: Option<AnimeImages>,
 ) -> AnimeDetailsInput {
     let mapped_titles = titles
         .into_iter()
-        .map(|(language, title)| AnimeTitleInput { language, title })
+        .map(|(language, title)| AnimeTitle { language, title })
         .collect();
     let mapped_images = match images {
         Some(AnimeImages {
@@ -374,7 +377,7 @@ fn build_anime_details(
             .map(|url| (AnimeImageType::Cover, url))
             .chain(posters.into_iter().map(|url| (AnimeImageType::Poster, url)))
             .chain(banners.into_iter().map(|url| (AnimeImageType::Banner, url)))
-            .map(|(image_type, url)| AnimeImageInput { image_type, url })
+            .map(|(image_type, url)| AnimeImage { image_type, url })
             .collect(),
         None => Vec::new(),
     };
@@ -508,7 +511,7 @@ impl HashedRecord for Anime {
     }
 }
 
-impl HashedRecord for DefinedTerm {
+impl HashedRecord for ProtoDefinedTerm {
     fn add_hashed_fields(&self, fields: &mut RecordFields<'_, '_>) {
         let Self {
             name,
@@ -700,11 +703,11 @@ mod tests {
     }
 
     #[test]
-    fn build_defined_term_inputs_defined_term_with_key_and_rank_maps_to_save_input() {
+    fn build_defined_terms_defined_term_with_key_and_rank_keeps_every_field() {
         assert_eq!(
-            build_defined_term_inputs("genre", vec![build_test_defined_term("scifi", "Sci-Fi", 1)])
+            build_defined_terms("genre", vec![build_test_defined_term("scifi", "Sci-Fi", 1)])
                 .expect("a term with a key and a rank maps"),
-            vec![DefinedTermInput {
+            vec![DefinedTerm {
                 key: "scifi".to_owned(),
                 name: "Sci-Fi".to_owned(),
                 provider_rank: 1,
@@ -713,10 +716,10 @@ mod tests {
     }
 
     #[test]
-    fn build_defined_term_inputs_missing_key_or_rank_or_oversized_rank_is_refused() {
+    fn build_defined_terms_missing_key_or_rank_or_oversized_rank_is_refused() {
         for (term, expected_message) in [
             (
-                DefinedTerm {
+                ProtoDefinedTerm {
                     name: "Sci-Fi".to_owned(),
                     key: None,
                     provider_rank: Some(1),
@@ -724,7 +727,7 @@ mod tests {
                 "genre \"Sci-Fi\" has no key",
             ),
             (
-                DefinedTerm {
+                ProtoDefinedTerm {
                     name: "Sci-Fi".to_owned(),
                     key: Some("  ".to_owned()),
                     provider_rank: Some(1),
@@ -732,7 +735,7 @@ mod tests {
                 "genre \"Sci-Fi\" has no key",
             ),
             (
-                DefinedTerm {
+                ProtoDefinedTerm {
                     name: "Sci-Fi".to_owned(),
                     key: Some("scifi".to_owned()),
                     provider_rank: None,
@@ -748,8 +751,7 @@ mod tests {
                 "genre \"scifi\" has provider_rank -40000; it must be between 1 and 32767",
             ),
         ] {
-            let status =
-                build_defined_term_inputs("genre", vec![term]).expect_err("the term is refused");
+            let status = build_defined_terms("genre", vec![term]).expect_err("the term is refused");
             assert_eq!(status.code(), Code::InvalidArgument);
             assert!(
                 status.message().contains(expected_message),
@@ -760,8 +762,8 @@ mod tests {
     }
 
     #[test]
-    fn build_theme_inputs_theme_without_key_is_refused() {
-        let status = build_theme_inputs(vec![ThemeEntry {
+    fn build_themes_theme_without_key_is_refused() {
+        let status = build_themes(vec![ThemeEntry {
             name: "Space".to_owned(),
             ..ThemeEntry::default()
         }])
@@ -1167,7 +1169,7 @@ mod tests {
         assert_eq!(input.details.titles.len(), 1);
         assert_eq!(input.details.titles[0].language, "de");
         assert_eq!(input.details.synonyms, vec!["MONSTER"]);
-        let list_keys_and_ranks = |defined_terms: &[DefinedTermInput]| -> Vec<(String, i16)> {
+        let list_keys_and_ranks = |defined_terms: &[DefinedTerm]| -> Vec<(String, i16)> {
             defined_terms
                 .iter()
                 .map(|defined_term| (defined_term.key.clone(), defined_term.provider_rank))
@@ -1191,8 +1193,8 @@ mod tests {
         );
         assert_eq!(
             input.details.themes,
-            [AnimeThemeInput {
-                defined_term: DefinedTermInput {
+            [AnimeTheme {
+                defined_term: DefinedTerm {
                     key: "psychological".to_owned(),
                     name: "Psychological".to_owned(),
                     provider_rank: 2,

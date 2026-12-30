@@ -60,7 +60,7 @@ pub use anime::{
     load_anime, save_anime,
 };
 #[doc(inline)]
-pub use anime_details::{AnimeDetailsInput, AnimeImageInput, AnimeThemeInput, AnimeTitleInput};
+pub use anime_details::{AnimeDetailsInput, AnimeImage, AnimeTheme, AnimeTitle};
 #[doc(inline)]
 pub use anime_links::{
     AnimeSourcePageRecord, DeleteAnimeInput, DeleteAnimeOutcome, NewAnimeInput, PageMoveInput,
@@ -73,31 +73,32 @@ pub use anime_reads::{
 };
 #[doc(inline)]
 pub use anime_relations::{
-    AnimeCompanyInput, AnimeRelationInput, AnimeRelationsAndGraphInput, AnimeSourceMaterialInput,
-    CompanyXrefInput, SourceMaterialXrefInput, link_anime_source_page,
+    AnimeCompany, AnimeRelationInput, AnimeRelationsAndGraphInput, AnimeSourceMaterial,
+    CompanyXref, SourceMaterialXref, link_anime_source_page,
 };
 #[doc(inline)]
 pub use anime_schedule_and_stats::{
-    AnimeBroadcastInput, AnimeContextualRankInput, AnimeExternalSourceInput, AnimeHiatusInput,
-    AnimeScheduleAndStatsInput, AnimeStatisticsInput, AnimeStreamingSourceInput,
-    AnimeThemeSongInput, AnimeTrailerInput, EpisodeRangeInput,
+    AnimeBroadcast, AnimeContextualRank, AnimeExternalSource, AnimeHiatus,
+    AnimeScheduleAndStatsInput, AnimeStatistics, AnimeStreamingSource, AnimeThemeSong,
+    AnimeTrailer, EpisodeRange,
 };
 #[doc(inline)]
 pub use approval::{ApprovalDecision, DecideApprovalInput, DecideApprovalOutcome, decide_approval};
 #[doc(inline)]
 pub use character::{
     CharacterAnime, CharacterAppearanceInput, CharacterMangaographyInput, LoadCharacterOutcome,
-    SaveCharacterInput, SaveCharacterOutcome, list_character_anime, load_character, save_character,
+    MangaographyPage, SaveCharacterInput, SaveCharacterOutcome, list_character_anime,
+    load_character, save_character,
 };
 #[doc(inline)]
 pub use character_reads::{VisibleCharacterRecord, VisibleOgraphyEntry, read_visible_character};
 #[doc(inline)]
-pub use defined_term::DefinedTermInput;
+pub use defined_term::DefinedTerm;
 #[doc(inline)]
 pub use episode::{
-    EpisodeCharacterInput, EpisodeListEntry, EpisodeReference, EpisodeStreamingInput,
-    EpisodeTitleInput, LoadEpisodeOutcome, MarkEpisodeAiredOutcome, SaveEpisodeInput,
-    SaveEpisodeOutcome, delete_episode, load_episode, mark_episode_aired, save_episode,
+    EpisodeCharacterInput, EpisodeListEntry, EpisodeReference, EpisodeStreaming, EpisodeTitle,
+    LoadEpisodeOutcome, MarkEpisodeAiredOutcome, SaveEpisodeInput, SaveEpisodeOutcome,
+    delete_episode, load_episode, mark_episode_aired, save_episode,
 };
 #[doc(inline)]
 pub use episode_airing::{

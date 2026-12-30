@@ -15,10 +15,10 @@ use echora_domain::{
     SourceMaterialType,
 };
 use postgres_db::{
-    AnimeSourceMaterialInput, CharacterAppearanceInput, CharacterMangaographyInput,
-    EpisodeCharacterInput, EpisodeReference, FetchOutcome, PageObservation, PageResponse,
-    PageSource, SaveAnimeInput, SourceMaterialXrefInput, record_page_observation, save_anime,
-    save_character, save_episode,
+    AnimeSourceMaterial, CharacterAppearanceInput, CharacterMangaographyInput,
+    EpisodeCharacterInput, EpisodeReference, FetchOutcome, MangaographyPage, PageObservation,
+    PageResponse, PageSource, SaveAnimeInput, SourceMaterialXref, record_page_observation,
+    save_anime, save_character, save_episode,
 };
 use sqlx::{PgPool, Postgres, Transaction};
 use tokio::sync::Barrier;
@@ -726,10 +726,12 @@ async fn save_naming_page_changed_by_other_transaction_does_not_wait(pool: PgPoo
     }];
     character_save.mangaography = vec![CharacterMangaographyInput {
         role: CharacterRole::Main,
-        xrefs: vec![SourceMaterialXrefInput {
-            provider: Provider::Mal,
-            external_id: "4".to_owned(),
-            url: "https://myanimelist.net/manga/4".to_owned(),
+        pages: vec![MangaographyPage {
+            xref: SourceMaterialXref {
+                provider: Provider::Mal,
+                external_id: "4".to_owned(),
+                url: "https://myanimelist.net/manga/4".to_owned(),
+            },
             title: Some("Cowboy Bebop".to_owned()),
         }],
     }];
@@ -1071,10 +1073,12 @@ async fn save_anime_listed_episode_page_url_is_stored_on_changed_and_unchanged_h
 
 #[sqlx::test(migrations = "./migrations")]
 async fn save_character_waits_for_manga_page_lock_holding_no_manga_row(pool: PgPool) {
-    let build_xref = |external_id: &str| SourceMaterialXrefInput {
-        provider: Provider::Mal,
-        external_id: external_id.to_owned(),
-        url: format!("https://myanimelist.net/manga/{external_id}"),
+    let build_page = |external_id: &str| MangaographyPage {
+        xref: SourceMaterialXref {
+            provider: Provider::Mal,
+            external_id: external_id.to_owned(),
+            url: format!("https://myanimelist.net/manga/{external_id}"),
+        },
         title: Some(format!("Manga {external_id}")),
     };
     sqlx::query(
@@ -1088,7 +1092,7 @@ async fn save_character_waits_for_manga_page_lock_holding_no_manga_row(pool: PgP
     let mut character_save = build_character_save(character_id, "Spike");
     character_save.mangaography = vec![CharacterMangaographyInput {
         role: CharacterRole::Main,
-        xrefs: vec![build_xref("1"), build_xref("2")],
+        pages: vec![build_page("1"), build_page("2")],
     }];
     let mut work_tx = pool.begin().await.expect("begin work transaction");
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('source_material_xref:mal:2', 0))")
@@ -1136,12 +1140,11 @@ async fn hold_manga_page_lock_shared(pool: &PgPool) -> Transaction<'static, Post
     character_tx
 }
 
-fn build_manga_xref() -> SourceMaterialXrefInput {
-    SourceMaterialXrefInput {
+fn build_manga_xref() -> SourceMaterialXref {
+    SourceMaterialXref {
         provider: Provider::Mal,
         external_id: "1".to_owned(),
         url: "https://myanimelist.net/manga/1".to_owned(),
-        title: Some("Monster".to_owned()),
     }
 }
 
@@ -1149,7 +1152,7 @@ fn build_manga_xref() -> SourceMaterialXrefInput {
 async fn save_anime_waits_for_manga_page_locked_by_other_save(pool: PgPool) {
     let anime_id = insert_unmerged_anime(&pool).await;
     let mut anime_save = build_anime_save(anime_id, 1, "v1", Vec::new());
-    anime_save.relations_and_graph.source_materials = vec![AnimeSourceMaterialInput {
+    anime_save.relations_and_graph.source_materials = vec![AnimeSourceMaterial {
         relation_type: SourceMaterialRelationType::Adaptation,
         title: "Monster".to_owned(),
         title_english: None,
@@ -1182,7 +1185,10 @@ async fn save_character_does_not_wait_for_other_character_naming_same_manga_page
     let mut character_save = build_character_save(character_id, "Johan");
     character_save.mangaography = vec![CharacterMangaographyInput {
         role: CharacterRole::Main,
-        xrefs: vec![build_manga_xref()],
+        pages: vec![MangaographyPage {
+            xref: build_manga_xref(),
+            title: Some("Monster".to_owned()),
+        }],
     }];
     let other_character_tx = hold_manga_page_lock_shared(&pool).await;
 

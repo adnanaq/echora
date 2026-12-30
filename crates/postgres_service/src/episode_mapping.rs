@@ -2,8 +2,8 @@
 
 use echora_domain::{CharacterRole, EntityType as DbEntityType};
 use postgres_db::{
-    EpisodeCharacterInput, EpisodeListEntry, EpisodeReference, EpisodeStreamingInput,
-    EpisodeTitleInput, PageSource, SaveEpisodeInput,
+    EpisodeCharacterInput, EpisodeListEntry, EpisodeReference, EpisodeStreaming, EpisodeTitle,
+    PageSource, SaveEpisodeInput,
 };
 use tonic::Status;
 
@@ -200,7 +200,7 @@ pub fn build_save_episode_input(
 
     let mapped_titles = titles
         .into_iter()
-        .map(|(language, title_value)| EpisodeTitleInput {
+        .map(|(language, title_value)| EpisodeTitle {
             language,
             title: title_value,
         })
@@ -208,7 +208,7 @@ pub fn build_save_episode_input(
 
     let mapped_streaming = streaming
         .into_iter()
-        .map(|(platform, source)| EpisodeStreamingInput { platform, source })
+        .map(|(platform, source)| EpisodeStreaming { platform, source })
         .collect();
 
     let mapped_characters = map_episode_characters(characters)?;

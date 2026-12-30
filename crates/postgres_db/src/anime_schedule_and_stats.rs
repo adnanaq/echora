@@ -15,7 +15,7 @@ use crate::error::Error;
 
 /// Episode range (`[range_start, range_end]`) for a theme song.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EpisodeRangeInput {
+pub struct EpisodeRange {
     /// First episode number (`>= 0`).
     pub range_start: i32,
     /// Last episode number (`>= range_start`), or `None` while still in use.
@@ -24,18 +24,18 @@ pub struct EpisodeRangeInput {
 
 /// Opening or ending theme song, stored as one `anime_theme_song` row of its list.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AnimeThemeSongInput {
+pub struct AnimeThemeSong {
     /// Song title.
     pub title: String,
     /// Performing artist, if known.
     pub artist: Option<String>,
     /// Episode ranges where this theme song is used.
-    pub episode_ranges: Vec<EpisodeRangeInput>,
+    pub episode_ranges: Vec<EpisodeRange>,
 }
 
 /// Trailer, linked to the work in `anime_trailer` and described once in `trailer`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AnimeTrailerInput {
+pub struct AnimeTrailer {
     /// Trailer video URL.
     pub source: String,
     /// Optional trailer title.
@@ -47,7 +47,7 @@ pub struct AnimeTrailerInput {
 /// External source, linked to the work in `anime_external_source` and described once in
 /// `external_source`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AnimeExternalSourceInput {
+pub struct AnimeExternalSource {
     /// Destination URL.
     pub source: String,
     /// Canonical platform name from the URL's host.
@@ -61,7 +61,7 @@ pub struct AnimeExternalSourceInput {
 /// Streaming source stored in `anime_streaming_source`, with its platform in
 /// `external_source`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AnimeStreamingSourceInput {
+pub struct AnimeStreamingSource {
     /// Streaming platform name.
     pub platform: String,
     /// Watch URL.
@@ -80,7 +80,7 @@ pub struct AnimeStreamingSourceInput {
 
 /// Contextual ranking entry stored in `anime_statistics_contextual_rank`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AnimeContextualRankInput {
+pub struct AnimeContextualRank {
     /// Ranking context description.
     pub context: String,
     /// Positive rank (`> 0`).
@@ -97,7 +97,7 @@ pub struct AnimeContextualRankInput {
 
 /// Per-provider statistics stored in `anime_statistics`.
 #[derive(Debug, Clone, PartialEq)]
-pub struct AnimeStatisticsInput {
+pub struct AnimeStatistics {
     /// The provider that reports the statistics.
     pub provider: Provider,
     /// Provider score (`0.0..=10.0`).
@@ -113,12 +113,12 @@ pub struct AnimeStatisticsInput {
     /// Popularity rank (`> 0`).
     pub popularity: Option<i32>,
     /// Contextual ranks reported by this provider.
-    pub contextual_ranks: Vec<AnimeContextualRankInput>,
+    pub contextual_ranks: Vec<AnimeContextualRank>,
 }
 
 /// Broadcast schedule and premiere timestamps stored in `anime_broadcast`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AnimeBroadcastInput {
+pub struct AnimeBroadcast {
     /// ISO weekday (`1..=7`), if known.
     pub weekday: Option<i16>,
     /// IANA timezone name (for example `"Asia/Tokyo"`).
@@ -147,7 +147,7 @@ pub struct AnimeBroadcastInput {
 
 /// One hiatus of a work, stored as one `anime_hiatus` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AnimeHiatusInput {
+pub struct AnimeHiatus {
     /// Reason for the hiatus, if stated.
     pub reason: Option<String>,
     /// Hiatus start date, if known.
@@ -160,21 +160,21 @@ pub struct AnimeHiatusInput {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AnimeScheduleAndStatsInput {
     /// Opening theme songs.
-    pub opening_themes: Vec<AnimeThemeSongInput>,
+    pub opening_themes: Vec<AnimeThemeSong>,
     /// Ending theme songs.
-    pub ending_themes: Vec<AnimeThemeSongInput>,
+    pub ending_themes: Vec<AnimeThemeSong>,
     /// Trailers.
-    pub trailers: Vec<AnimeTrailerInput>,
+    pub trailers: Vec<AnimeTrailer>,
     /// External sources: official sites, social media and wikis.
-    pub external_sources: Vec<AnimeExternalSourceInput>,
+    pub external_sources: Vec<AnimeExternalSource>,
     /// Streaming sources.
-    pub streaming_sources: Vec<AnimeStreamingSourceInput>,
+    pub streaming_sources: Vec<AnimeStreamingSource>,
     /// Per-provider statistics and contextual ranks.
-    pub statistics: Vec<AnimeStatisticsInput>,
+    pub statistics: Vec<AnimeStatistics>,
     /// Broadcast slot and premiere dates.
-    pub broadcast: Option<AnimeBroadcastInput>,
+    pub broadcast: Option<AnimeBroadcast>,
     /// Current hiatus, if any.
-    pub hiatus: Option<AnimeHiatusInput>,
+    pub hiatus: Option<AnimeHiatus>,
 }
 
 /// Checks a work's songs, links, streaming, statistics and broadcast before any write.
@@ -206,10 +206,7 @@ pub(crate) fn validate_schedule_and_stats(input: &AnimeScheduleAndStatsInput) ->
 ///
 /// Returns an invalid-argument error for a blank title, a song listed twice, or an invalid
 /// episode range (see [`validate_episode_ranges`]).
-fn validate_theme_songs(
-    kind: ThemeSongKind,
-    theme_songs: &[AnimeThemeSongInput],
-) -> Result<(), Error> {
+fn validate_theme_songs(kind: ThemeSongKind, theme_songs: &[AnimeThemeSong]) -> Result<(), Error> {
     let mut seen_songs = BTreeSet::new();
     for song in theme_songs {
         if song.title.trim().is_empty() {
@@ -252,7 +249,7 @@ fn describe_song_artist(artist: Option<&str>) -> String {
 ///
 /// Returns an invalid-argument error for a negative start, an end before its start or at
 /// `i32::MAX`, or a range that does not start after the previous range's end plus one.
-fn validate_episode_ranges(kind: ThemeSongKind, song: &AnimeThemeSongInput) -> Result<(), Error> {
+fn validate_episode_ranges(kind: ThemeSongKind, song: &AnimeThemeSong) -> Result<(), Error> {
     let mut previous_end: Option<Option<i32>> = None;
     for range in &song.episode_ranges {
         let range_text = format!(
@@ -298,9 +295,9 @@ fn validate_episode_ranges(kind: ThemeSongKind, song: &AnimeThemeSongInput) -> R
 /// Returns an invalid-argument error for a blank URL or platform, a blank language code, or
 /// one URL given two different platforms.
 fn validate_trailers_and_links(
-    trailers: &[AnimeTrailerInput],
-    external_sources: &[AnimeExternalSourceInput],
-    streaming_sources: &[AnimeStreamingSourceInput],
+    trailers: &[AnimeTrailer],
+    external_sources: &[AnimeExternalSource],
+    streaming_sources: &[AnimeStreamingSource],
 ) -> Result<(), Error> {
     if trailers
         .iter()
@@ -367,7 +364,7 @@ fn validate_trailers_and_links(
 ///
 /// Returns an invalid-argument error for a score outside 0 to 10, a negative count, a rank or
 /// popularity below 1, or an invalid contextual rank (see [`validate_contextual_ranks`]).
-fn validate_statistics(statistics: &[AnimeStatisticsInput]) -> Result<(), Error> {
+fn validate_statistics(statistics: &[AnimeStatistics]) -> Result<(), Error> {
     for stats in statistics {
         if let Some(score) = stats.score
             && (!(0.0..=10.0).contains(&score) || score.is_nan())
@@ -406,7 +403,7 @@ fn validate_statistics(statistics: &[AnimeStatisticsInput]) -> Result<(), Error>
 ///
 /// Returns an invalid-argument error for a contextual rank with no context, a rank below 1 or
 /// a year too early, or for two ranks with the same context, format, year and season.
-fn validate_contextual_ranks(stats: &AnimeStatisticsInput) -> Result<(), Error> {
+fn validate_contextual_ranks(stats: &AnimeStatistics) -> Result<(), Error> {
     let mut seen_rankings = BTreeSet::new();
     for contextual in &stats.contextual_ranks {
         if contextual.context.trim().is_empty() || contextual.rank <= 0 {
@@ -450,7 +447,7 @@ fn validate_contextual_ranks(stats: &AnimeStatisticsInput) -> Result<(), Error> 
 /// # Errors
 ///
 /// Returns an invalid-argument error for a weekday outside 1 to 7 or a negative episode number.
-fn validate_broadcast(broadcast: &AnimeBroadcastInput) -> Result<(), Error> {
+fn validate_broadcast(broadcast: &AnimeBroadcast) -> Result<(), Error> {
     if let Some(weekday) = broadcast.weekday
         && !(1..=7).contains(&weekday)
     {
@@ -542,7 +539,7 @@ impl ThemeSongKind {
 ///
 /// The end is stored exclusive, `range_end + 1`, the canonical form PostgreSQL gives a
 /// discrete range, and a range still in use has no upper bound.
-fn build_episode_range(range: &EpisodeRangeInput) -> PgRange<i32> {
+fn build_stored_episode_range(range: &EpisodeRange) -> PgRange<i32> {
     PgRange {
         start: Bound::Included(range.range_start),
         end: range
@@ -566,7 +563,7 @@ async fn sync_theme_songs(
     anime_id: Uuid,
     input: &AnimeScheduleAndStatsInput,
 ) -> Result<(), Error> {
-    let listed_songs: Vec<(ThemeSongKind, &AnimeThemeSongInput)> = input
+    let listed_songs: Vec<(ThemeSongKind, &AnimeThemeSong)> = input
         .opening_themes
         .iter()
         .map(|song| (ThemeSongKind::Opening, song))
@@ -595,7 +592,7 @@ async fn sync_theme_songs(
         .flat_map(|((_, song), song_number)| {
             song.episode_ranges
                 .iter()
-                .map(move |range| (song_number, build_episode_range(range)))
+                .map(move |range| (song_number, build_stored_episode_range(range)))
         })
         .unzip();
 
@@ -645,8 +642,8 @@ async fn sync_theme_songs(
 /// A link's platform and language win over a streaming entry for the same URL, since a
 /// link names the page's language.
 fn collect_external_source_details<'input>(
-    external_sources: &'input [AnimeExternalSourceInput],
-    streaming_sources: &'input [AnimeStreamingSourceInput],
+    external_sources: &'input [AnimeExternalSource],
+    streaming_sources: &'input [AnimeStreamingSource],
 ) -> BTreeMap<&'input str, (&'input str, Option<&'input str>)> {
     let mut url_details: BTreeMap<&str, (&str, Option<&str>)> = streaming_sources
         .iter()
@@ -715,9 +712,9 @@ pub(crate) async fn upsert_external_sources(
 /// Returns a database error when a query fails.
 async fn upsert_trailers(
     tx: &mut Transaction<'_, Postgres>,
-    trailers: &[AnimeTrailerInput],
+    trailers: &[AnimeTrailer],
 ) -> Result<(), Error> {
-    let deduplicated_trailers: BTreeMap<&str, &AnimeTrailerInput> = trailers
+    let deduplicated_trailers: BTreeMap<&str, &AnimeTrailer> = trailers
         .iter()
         .map(|trailer| (trailer.source.as_str(), trailer))
         .collect();
@@ -765,7 +762,7 @@ async fn upsert_trailers(
 async fn sync_anime_trailers(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-    trailers: &[AnimeTrailerInput],
+    trailers: &[AnimeTrailer],
 ) -> Result<(), Error> {
     let sources: Vec<&str> = trailers
         .iter()
@@ -798,7 +795,7 @@ async fn sync_anime_trailers(
 async fn sync_anime_external_sources(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-    external_sources: &[AnimeExternalSourceInput],
+    external_sources: &[AnimeExternalSource],
 ) -> Result<(), Error> {
     let labels_by_source: BTreeMap<&str, Option<&str>> = external_sources
         .iter()
@@ -838,13 +835,12 @@ async fn sync_anime_external_sources(
 async fn sync_anime_streaming_sources(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-    streaming_sources: &[AnimeStreamingSourceInput],
+    streaming_sources: &[AnimeStreamingSource],
 ) -> Result<(), Error> {
-    let streaming_by_key: BTreeMap<(&str, Option<&str>), &AnimeStreamingSourceInput> =
-        streaming_sources
-            .iter()
-            .map(|entry| ((entry.source.as_str(), entry.region.as_deref()), entry))
-            .collect();
+    let streaming_by_key: BTreeMap<(&str, Option<&str>), &AnimeStreamingSource> = streaming_sources
+        .iter()
+        .map(|entry| ((entry.source.as_str(), entry.region.as_deref()), entry))
+        .collect();
     let sources: Vec<&str> = streaming_by_key.keys().map(|(source, _)| *source).collect();
     let regions: Vec<Option<&str>> = streaming_by_key.keys().map(|(_, region)| *region).collect();
     let free_flags: Vec<Option<bool>> = streaming_by_key
@@ -953,7 +949,7 @@ struct StatisticsColumns<'input> {
 }
 
 impl<'input> StatisticsColumns<'input> {
-    fn push_statistics(&mut self, stats: &'input AnimeStatisticsInput) {
+    fn push_statistics(&mut self, stats: &'input AnimeStatistics) {
         self.providers.push(stats.provider.as_str());
         self.scores.push(stats.score);
         self.scored_by_counts.push(stats.scored_by);
@@ -977,7 +973,7 @@ struct ContextualRankColumns<'input> {
 }
 
 impl<'input> ContextualRankColumns<'input> {
-    fn push_contextual_rank(&mut self, provider: Provider, rank: &'input AnimeContextualRankInput) {
+    fn push_contextual_rank(&mut self, provider: Provider, rank: &'input AnimeContextualRank) {
         self.providers.push(provider.as_str());
         self.contexts.push(&rank.context);
         self.ranks.push(rank.rank);
@@ -1000,9 +996,9 @@ impl<'input> ContextualRankColumns<'input> {
 async fn sync_statistics(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-    statistics: &[AnimeStatisticsInput],
+    statistics: &[AnimeStatistics],
 ) -> Result<(), Error> {
-    let statistics_by_provider: BTreeMap<&str, &AnimeStatisticsInput> = statistics
+    let statistics_by_provider: BTreeMap<&str, &AnimeStatistics> = statistics
         .iter()
         .map(|stats| (stats.provider.as_str(), stats))
         .collect();
@@ -1061,7 +1057,7 @@ async fn sync_statistics(
 async fn sync_contextual_ranks<'input>(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-    statistics: impl Iterator<Item = &'input AnimeStatisticsInput>,
+    statistics: impl Iterator<Item = &'input AnimeStatistics>,
 ) -> Result<(), Error> {
     let mut columns = ContextualRankColumns::default();
     for stats in statistics {
@@ -1117,7 +1113,7 @@ async fn sync_contextual_ranks<'input>(
 async fn upsert_or_delete_broadcast(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-    broadcast: Option<&AnimeBroadcastInput>,
+    broadcast: Option<&AnimeBroadcast>,
 ) -> Result<(), Error> {
     let Some(broadcast_row) = broadcast else {
         sqlx::query!("DELETE FROM anime_broadcast WHERE anime_id = $1", anime_id)
@@ -1192,7 +1188,7 @@ async fn upsert_or_delete_broadcast(
 async fn sync_hiatus(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-    hiatus: Option<&AnimeHiatusInput>,
+    hiatus: Option<&AnimeHiatus>,
 ) -> Result<(), Error> {
     sqlx::query!(
         "UPDATE anime_hiatus
@@ -1237,27 +1233,27 @@ mod tests {
 
     fn build_valid_schedule_and_stats() -> AnimeScheduleAndStatsInput {
         AnimeScheduleAndStatsInput {
-            opening_themes: vec![AnimeThemeSongInput {
+            opening_themes: vec![AnimeThemeSong {
                 title: "Opening".to_owned(),
                 artist: None,
-                episode_ranges: vec![EpisodeRangeInput {
+                episode_ranges: vec![EpisodeRange {
                     range_start: 1,
                     range_end: Some(12),
                 }],
             }],
             ending_themes: Vec::new(),
-            trailers: vec![AnimeTrailerInput {
+            trailers: vec![AnimeTrailer {
                 source: "https://example.com/trailer".to_owned(),
                 title: None,
                 thumbnail_source: None,
             }],
-            external_sources: vec![AnimeExternalSourceInput {
+            external_sources: vec![AnimeExternalSource {
                 source: "https://example.com".to_owned(),
                 platform: "Official".to_owned(),
                 label: None,
                 language: Some("ja".to_owned()),
             }],
-            streaming_sources: vec![AnimeStreamingSourceInput {
+            streaming_sources: vec![AnimeStreamingSource {
                 platform: "Crunchyroll".to_owned(),
                 source: "https://example.com/watch".to_owned(),
                 region: None,
@@ -1266,7 +1262,7 @@ mod tests {
                 has_dub: None,
                 subtitle_languages: vec!["en".to_owned()],
             }],
-            statistics: vec![AnimeStatisticsInput {
+            statistics: vec![AnimeStatistics {
                 provider: Provider::Mal,
                 score: Some(8.5),
                 scored_by: Some(10),
@@ -1274,7 +1270,7 @@ mod tests {
                 favorites: Some(3),
                 rank: Some(1),
                 popularity: Some(2),
-                contextual_ranks: vec![AnimeContextualRankInput {
+                contextual_ranks: vec![AnimeContextualRank {
                     context: "highest rated all time".to_owned(),
                     rank: 1,
                     is_all_time: Some(true),
@@ -1283,7 +1279,7 @@ mod tests {
                     year: Some(2004),
                 }],
             }],
-            broadcast: Some(AnimeBroadcastInput {
+            broadcast: Some(AnimeBroadcast {
                 weekday: Some(7),
                 timezone: None,
                 jp_time: None,
@@ -1306,7 +1302,7 @@ mod tests {
         let valid_schedule = build_valid_schedule_and_stats();
         assert!(validate_schedule_and_stats(&valid_schedule).is_ok());
 
-        let ranking_differences: Vec<fn(&mut AnimeContextualRankInput)> = vec![
+        let ranking_differences: Vec<fn(&mut AnimeContextualRank)> = vec![
             |rank| rank.season = Some(AnimeSeason::Fall),
             |rank| rank.format = Some("TV".to_owned()),
             |rank| rank.year = Some(2005),
@@ -1389,12 +1385,10 @@ mod tests {
                 input.opening_themes.push(same_title_other_artist);
             },
             |input| {
-                input.opening_themes[0]
-                    .episode_ranges
-                    .push(EpisodeRangeInput {
-                        range_start: 14,
-                        range_end: None,
-                    });
+                input.opening_themes[0].episode_ranges.push(EpisodeRange {
+                    range_start: 14,
+                    range_end: None,
+                });
             },
         ];
         for allow_variation in allowed_song_variations {
@@ -1413,21 +1407,17 @@ mod tests {
                 input.opening_themes.push(repeated_song);
             },
             |input| {
-                input.opening_themes[0]
-                    .episode_ranges
-                    .push(EpisodeRangeInput {
-                        range_start: 5,
-                        range_end: Some(6),
-                    });
+                input.opening_themes[0].episode_ranges.push(EpisodeRange {
+                    range_start: 5,
+                    range_end: Some(6),
+                });
             },
             |input| {
                 input.opening_themes[0].episode_ranges[0].range_end = None;
-                input.opening_themes[0]
-                    .episode_ranges
-                    .push(EpisodeRangeInput {
-                        range_start: 20,
-                        range_end: Some(25),
-                    });
+                input.opening_themes[0].episode_ranges.push(EpisodeRange {
+                    range_start: 20,
+                    range_end: Some(25),
+                });
             },
             |input| {
                 let mut ending_theme = input.opening_themes[0].clone();
@@ -1471,7 +1461,7 @@ mod tests {
         let mut touching_ranges = valid_schedule.clone();
         touching_ranges.opening_themes[0]
             .episode_ranges
-            .push(EpisodeRangeInput {
+            .push(EpisodeRange {
                 range_start: 13,
                 range_end: Some(20),
             });

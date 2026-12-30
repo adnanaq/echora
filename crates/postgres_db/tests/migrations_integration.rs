@@ -12,12 +12,11 @@ use echora_domain::{
 };
 use echora_protos::shared_proto::v1::StringList;
 use postgres_db::{
-    AnimeBroadcastInput, AnimeCompanyInput, AnimeContextualRankInput, AnimeDetailsInput,
-    AnimeExternalSourceInput, AnimeHiatusInput, AnimeImageInput, AnimeRelationInput,
-    AnimeRelationsAndGraphInput, AnimeScheduleAndStatsInput, AnimeSourceMaterialInput,
-    AnimeStatisticsInput, AnimeStreamingSourceInput, AnimeThemeInput, AnimeThemeSongInput,
-    AnimeTitleInput, AnimeTrailerInput, CompanyXrefInput, EpisodeRangeInput, Error, FetchOutcome,
-    PageObservation, PageResponse, PageSource, SaveAnimeInput, SourceMaterialXrefInput,
+    AnimeBroadcast, AnimeCompany, AnimeContextualRank, AnimeDetailsInput, AnimeExternalSource,
+    AnimeHiatus, AnimeImage, AnimeRelationInput, AnimeRelationsAndGraphInput,
+    AnimeScheduleAndStatsInput, AnimeSourceMaterial, AnimeStatistics, AnimeStreamingSource,
+    AnimeTheme, AnimeThemeSong, AnimeTitle, AnimeTrailer, CompanyXref, EpisodeRange, Error,
+    FetchOutcome, PageObservation, PageResponse, PageSource, SaveAnimeInput, SourceMaterialXref,
     connect_pool, link_anime_source_page, load_anime, record_page_observation, run_migrations,
     save_anime,
 };
@@ -977,11 +976,11 @@ async fn save_anime_replaces_names_classification_themes_and_images(
         partial_page_sources: Vec::new(),
         details: AnimeDetailsInput {
             titles: vec![
-                AnimeTitleInput {
+                AnimeTitle {
                     language: "de".to_owned(),
                     title: "Monster DE".to_owned(),
                 },
-                AnimeTitleInput {
+                AnimeTitle {
                     language: "fr".to_owned(),
                     title: "Monster FR".to_owned(),
                 },
@@ -995,16 +994,16 @@ async fn save_anime_replaces_names_classification_themes_and_images(
             tags: vec![build_defined_term("crime", "Crime", 2)],
             demographics: vec![build_defined_term("seinen", "Seinen", 1)],
             content_warnings: vec![build_defined_term("violence", "Violence", 2)],
-            themes: vec![AnimeThemeInput {
+            themes: vec![AnimeTheme {
                 defined_term: build_defined_term("psychological", "Psychological", 1),
                 description: Some("Cat and mouse".to_owned()),
             }],
             images: vec![
-                AnimeImageInput {
+                AnimeImage {
                     image_type: AnimeImageType::Cover,
                     url: "https://example.com/cover.jpg".to_owned(),
                 },
-                AnimeImageInput {
+                AnimeImage {
                     image_type: AnimeImageType::Poster,
                     url: "https://example.com/poster.jpg".to_owned(),
                 },
@@ -1056,7 +1055,7 @@ async fn save_anime_replaces_names_classification_themes_and_images(
         merged_record_hash: "details-v2".to_owned(),
         partial_page_sources: Vec::new(),
         details: AnimeDetailsInput {
-            titles: vec![AnimeTitleInput {
+            titles: vec![AnimeTitle {
                 language: "es".to_owned(),
                 title: "Monster ES".to_owned(),
             }],
@@ -1065,11 +1064,11 @@ async fn save_anime_replaces_names_classification_themes_and_images(
             tags: vec![build_defined_term("police", "Police", 2)],
             demographics: Vec::new(),
             content_warnings: Vec::new(),
-            themes: vec![AnimeThemeInput {
+            themes: vec![AnimeTheme {
                 defined_term: build_defined_term("medical", "Medical", 1),
                 description: None,
             }],
-            images: vec![AnimeImageInput {
+            images: vec![AnimeImage {
                 image_type: AnimeImageType::Banner,
                 url: "https://example.com/banner.jpg".to_owned(),
             }],
@@ -1192,27 +1191,27 @@ async fn save_anime_stores_songs_links_streaming_stats_broadcast_and_hiatus(
         partial_page_sources: Vec::new(),
         details: AnimeDetailsInput::default(),
         schedule_and_stats: AnimeScheduleAndStatsInput {
-            opening_themes: vec![AnimeThemeSongInput {
+            opening_themes: vec![AnimeThemeSong {
                 title: "Grain".to_owned(),
                 artist: Some("Kuniaki Haishima".to_owned()),
-                episode_ranges: vec![EpisodeRangeInput {
+                episode_ranges: vec![EpisodeRange {
                     range_start: 1,
                     range_end: Some(74),
                 }],
             }],
             ending_themes: Vec::new(),
-            trailers: vec![AnimeTrailerInput {
+            trailers: vec![AnimeTrailer {
                 source: "https://youtube.com/watch?v=1".to_owned(),
                 title: Some("PV 1".to_owned()),
                 thumbnail_source: None,
             }],
-            external_sources: vec![AnimeExternalSourceInput {
+            external_sources: vec![AnimeExternalSource {
                 source: "https://official.example.com".to_owned(),
                 platform: "Official Site".to_owned(),
                 label: Some("JP".to_owned()),
                 language: Some("ja".to_owned()),
             }],
-            streaming_sources: vec![AnimeStreamingSourceInput {
+            streaming_sources: vec![AnimeStreamingSource {
                 platform: "Netflix".to_owned(),
                 source: "https://netflix.com/title/1".to_owned(),
                 region: Some("US".to_owned()),
@@ -1221,7 +1220,7 @@ async fn save_anime_stores_songs_links_streaming_stats_broadcast_and_hiatus(
                 has_dub: Some(true),
                 subtitle_languages: vec!["en".to_owned(), "es".to_owned()],
             }],
-            statistics: vec![AnimeStatisticsInput {
+            statistics: vec![AnimeStatistics {
                 provider: Provider::Mal,
                 score: Some(8.88),
                 scored_by: Some(400_000),
@@ -1229,7 +1228,7 @@ async fn save_anime_stores_songs_links_streaming_stats_broadcast_and_hiatus(
                 favorites: Some(50_000),
                 rank: Some(25),
                 popularity: Some(120),
-                contextual_ranks: vec![AnimeContextualRankInput {
+                contextual_ranks: vec![AnimeContextualRank {
                     context: "highest rated".to_owned(),
                     rank: 1,
                     is_all_time: Some(true),
@@ -1238,7 +1237,7 @@ async fn save_anime_stores_songs_links_streaming_stats_broadcast_and_hiatus(
                     year: Some(2004),
                 }],
             }],
-            broadcast: Some(AnimeBroadcastInput {
+            broadcast: Some(AnimeBroadcast {
                 weekday: Some(3),
                 timezone: Some("Asia/Tokyo".to_owned()),
                 jp_time: Some(jp_time),
@@ -1252,7 +1251,7 @@ async fn save_anime_stores_songs_links_streaming_stats_broadcast_and_hiatus(
                 next_episode_at: None,
                 next_episode_number: Some(2),
             }),
-            hiatus: Some(AnimeHiatusInput {
+            hiatus: Some(AnimeHiatus {
                 reason: Some("Golden Week".to_owned()),
                 hiatus_from: Some(hiatus_start),
                 hiatus_until: None,
@@ -1284,7 +1283,7 @@ async fn save_anime_stores_songs_links_streaming_stats_broadcast_and_hiatus(
     assert_eq!(hiatus_count_after_same, 1);
 
     let mut third_schedule = first_input.schedule_and_stats.clone();
-    third_schedule.hiatus = Some(AnimeHiatusInput {
+    third_schedule.hiatus = Some(AnimeHiatus {
         reason: Some("Golden Week".to_owned()),
         hiatus_from: Some(hiatus_start),
         hiatus_until: Some(hiatus_end),
@@ -1451,7 +1450,7 @@ async fn save_anime_and_link_page_persist_relations_xrefs_and_graph_edges(
                     title: None,
                 },
             }],
-            source_materials: vec![AnimeSourceMaterialInput {
+            source_materials: vec![AnimeSourceMaterial {
                 relation_type: SourceMaterialRelationType::Adaptation,
                 title: "Source Manga".to_owned(),
                 title_english: None,
@@ -1462,18 +1461,17 @@ async fn save_anime_and_link_page_persist_relations_xrefs_and_graph_edges(
                 chapters: Some(100),
                 volumes: Some(10),
                 images: vec!["https://example.com/manga.jpg".to_owned()],
-                xrefs: vec![SourceMaterialXrefInput {
+                xrefs: vec![SourceMaterialXref {
                     provider: Provider::Mal,
                     external_id: manga_id_ext.clone(),
                     url: format!("https://myanimelist.net/manga/{manga_id_ext}"),
-                    title: None,
                 }],
             }],
-            companies: vec![AnimeCompanyInput {
+            companies: vec![AnimeCompany {
                 name: "Madhouse".to_owned(),
                 description: None,
                 roles: vec![CompanyRole::Studio, CompanyRole::Producer],
-                xrefs: vec![CompanyXrefInput {
+                xrefs: vec![CompanyXref {
                     provider: Provider::Mal,
                     url: company_url.clone(),
                 }],
@@ -1552,11 +1550,11 @@ async fn save_anime_and_link_page_persist_relations_xrefs_and_graph_edges(
         relations_and_graph: AnimeRelationsAndGraphInput {
             relations: Vec::new(),
             source_materials: Vec::new(),
-            companies: vec![AnimeCompanyInput {
+            companies: vec![AnimeCompany {
                 name: "Madhouse".to_owned(),
                 description: None,
                 roles: vec![CompanyRole::Studio],
-                xrefs: vec![CompanyXrefInput {
+                xrefs: vec![CompanyXref {
                     provider: Provider::Mal,
                     url: company_url.clone(),
                 }],
@@ -1597,9 +1595,8 @@ async fn save_anime_and_episode_lifecycle_load_save_mark_aired_and_delete(
     pool: PgPool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use postgres_db::{
-        EpisodeCharacterInput, EpisodeListEntry, EpisodeReference, EpisodeStreamingInput,
-        EpisodeTitleInput, SaveEpisodeInput, delete_episode, load_episode, mark_episode_aired,
-        save_episode,
+        EpisodeCharacterInput, EpisodeListEntry, EpisodeReference, EpisodeStreaming, EpisodeTitle,
+        SaveEpisodeInput, delete_episode, load_episode, mark_episode_aired, save_episode,
     };
 
     let anime_id = Uuid::now_v7();
@@ -1759,12 +1756,12 @@ async fn save_anime_and_episode_lifecycle_load_save_mark_aired_and_delete(
         is_filler: false,
         is_recap: false,
         score: Some(8.75),
-        titles: vec![EpisodeTitleInput {
+        titles: vec![EpisodeTitle {
             language: "en".to_owned(),
             title: "Herr Dr. Tenma".to_owned(),
         }],
         images: vec!["https://example.com/ep1.jpg".to_owned()],
-        streaming: vec![EpisodeStreamingInput {
+        streaming: vec![EpisodeStreaming {
             platform: "crunchyroll".to_owned(),
             source: "https://crunchyroll.com/watch/1".to_owned(),
         }],

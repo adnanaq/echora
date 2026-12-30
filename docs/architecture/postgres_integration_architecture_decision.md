@@ -448,7 +448,7 @@ Every finding was reproduced on the branch before it was accepted. "Also on main
 | N8. The theme song kind error lists no accepted values | Correct. Also on main | Fixed |
 | N9. The lookup enums have no `AsRef<str>` | Optional. No caller needs it | Not changed |
 
-**M13. Write models double as read models.** (ECHO-209) `*Input` types are returned from reads (`db/anime_reads.rs:15-21`, `60-159`; `db/episode_reads.rs:47-51`; `svc/read_mapping.rs:5-11`). One field is always empty on that path: `title: None` at `db/anime_reads.rs:918`.
+~~**M13. Write models double as read models.** (ECHO-209)~~ ~~`*Input` types are returned from reads (`db/anime_reads.rs:15-21`, `60-159`; `db/episode_reads.rs:47-51`; `svc/read_mapping.rs:5-11`). One field is always empty on that path: `title: None` at `db/anime_reads.rs:918`.~~
 
 ### Low
 
@@ -613,7 +613,7 @@ These pin behaviour that a planned fix changes. A failure here is expected; a fa
 | ~~M8~~ | ~~The empty-character hash, and the character tests that check the `1:` prefix~~ |
 | M10 | Tests that exercise only a test helper: `link_anime_source_page_*`, `concurrent_link_anime_source_page_on_mutually_related_works_never_deadlocks`, `delete_episode_soft_deletes_cleans_links_and_writes_outbox` |
 | ~~M12~~ | ~~`build_visible_*_unknown_*_returns_internal`, `read_enum_number_*`. With typed records these states cannot be built, so the check moves to decoding~~ |
-| M13 | Read tests that compare results with `*Input` values, such as `read_visible_anime_returns_every_saved_field` |
+| ~~M13~~ | ~~Read tests that compare results with `*Input` values, such as `read_visible_anime_returns_every_saved_field`~~ |
 | ~~L3~~ | ~~`map_entity_type_proto_numbers_return_entity_types`, which pins the `relation_claim` text~~ |
 | ~~L4~~ | ~~`build_page_observation_unset_or_unknown_key_value_lists_accepted_values`, which pins the `invalid argument: ` prefix added by the detour~~ |
 | ~~L5~~ | ~~`sort_unique_strings_deduplicates_and_sorts` and `sort_unique_returns_sorted_values_once` become one test~~ |
