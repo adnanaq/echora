@@ -2077,6 +2077,9 @@ CREATE TABLE episode (
 -- One undeleted episode per number: a removed episode does not block its number being listed again
 CREATE UNIQUE INDEX episode_number_uniq ON episode(anime_id, episode_number) WHERE deleted_at IS NULL;
 
+-- ~~Loads and saves of a work read its deleted episodes too, which episode_number_uniq leaves out~~ (~~ECHO-319~~)
+CREATE INDEX episode_anime_id_idx ON episode(anime_id);
+
 CREATE INDEX episode_merge_requested_idx ON episode(merge_requested_at) WHERE merge_requested_at IS NOT NULL;
 
 CREATE INDEX episode_refresh_order_idx
@@ -2086,8 +2089,13 @@ CREATE INDEX episode_refresh_order_idx
 CREATE VIEW episode_visible AS
   SELECT * FROM episode WHERE merged_at IS NOT NULL AND deleted_at IS NULL;
 
--- Episode tracking reads the episodes airing in the next week
-CREATE INDEX episode_aired_at_idx ON episode(aired_at) WHERE aired_at IS NOT NULL;
+-- ~~Episode tracking reads the merged episodes that air soon and have no aired notification yet~~ (~~ECHO-319~~)
+CREATE INDEX episode_aired_at_idx
+  ON episode(aired_at)
+  WHERE aired_at IS NOT NULL
+    AND merged_at IS NOT NULL
+    AND deleted_at IS NULL
+    AND aired_notified_at IS NULL;
 
 CREATE TABLE episode_title (  -- (ECHO-103) (ECHO-133)
   episode_id  uuid NOT NULL REFERENCES episode(id) ON DELETE CASCADE,
