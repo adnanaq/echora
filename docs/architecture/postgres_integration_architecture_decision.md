@@ -75,7 +75,7 @@ Temporal retries failed activities, and NATS delivers events at least once, so e
 
 ### Read time limits
 
-A read a visitor waits for gets its own time limit in the database, so a slow query is stopped before the caller gives up. `begin_timed_read_snapshot(pool, timeout)` opens the usual read snapshot and sets `statement_timeout` for that transaction only. (ECHO-241)
+A read a visitor waits for gets its own time limit in the database, so a slow query is stopped before the caller gives up. `begin_timed_snapshot_transaction(pool, timeout)` opens the usual read snapshot and sets `statement_timeout` for that transaction only. (ECHO-241)
 
 | Reads | Limit |
 |---|---|

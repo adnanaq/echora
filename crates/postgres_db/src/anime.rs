@@ -198,8 +198,9 @@ pub struct SaveAnimeOutcome {
 /// # Errors
 ///
 /// Returns [`Error::is_not_found`] when `anime_id` does not exist or is deleted,
-/// [`Error::is_corrupt_data`] when a stored page key, URL or body cannot be read, or a database
-/// error when a query fails.
+/// [`Error::is_corrupt_data`] when a stored page key or URL cannot be read or a stored body is
+/// damaged or over [`MAX_PAGE_BODY_BYTES`](crate::MAX_PAGE_BODY_BYTES), or a database error when
+/// a query fails.
 pub async fn load_anime(pool: &PgPool, anime_id: Uuid) -> Result<LoadAnimeOutcome, Error> {
     // Read version, linked page metadata, response bodies, and corrections from
     // one consistent snapshot so concurrent store_page calls cannot mix fields.

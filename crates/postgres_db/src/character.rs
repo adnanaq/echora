@@ -161,8 +161,9 @@ pub struct SaveCharacterOutcome {
 /// # Errors
 ///
 /// Returns [`Error::is_not_found`] when `character_id` does not exist or is deleted,
-/// [`Error::is_corrupt_data`] when a stored page key or body cannot be read, or a database error
-/// when a query fails.
+/// [`Error::is_corrupt_data`] when a stored page key cannot be read or a stored body is damaged
+/// or over [`MAX_PAGE_BODY_BYTES`](crate::MAX_PAGE_BODY_BYTES), or a database error when a query
+/// fails.
 pub async fn load_character(
     pool: &PgPool,
     character_id: Uuid,
@@ -257,7 +258,7 @@ async fn load_character_pages(
 /// # Errors
 ///
 /// Returns a database error when the query fails, or a corrupt-data error when a stored page's
-/// provider or entity type is unknown.
+/// provider is unknown.
 async fn load_character_responses_by_page(
     tx: &mut Transaction<'_, Postgres>,
     character_id: Uuid,

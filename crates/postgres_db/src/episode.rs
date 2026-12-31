@@ -196,8 +196,9 @@ pub struct MarkEpisodeAiredOutcome {
 /// # Errors
 ///
 /// Returns [`Error::is_not_found`] when `episode_id` does not exist or is deleted,
-/// [`Error::is_corrupt_data`] when a stored page key, provider or body cannot be read, or a
-/// database error when a query fails.
+/// [`Error::is_corrupt_data`] when a stored page key or provider cannot be read or a stored body
+/// is damaged or over [`MAX_PAGE_BODY_BYTES`](crate::MAX_PAGE_BODY_BYTES), or a database error
+/// when a query fails.
 pub async fn load_episode(pool: &PgPool, episode_id: Uuid) -> Result<LoadEpisodeOutcome, Error> {
     let mut tx = begin_snapshot_transaction(pool).await?;
 
@@ -296,7 +297,7 @@ async fn load_episode_pages(
 /// # Errors
 ///
 /// Returns a database error when the query fails, or a corrupt-data error when a stored page's
-/// provider or entity type is unknown.
+/// provider is unknown.
 async fn load_episode_responses_by_page(
     tx: &mut Transaction<'_, Postgres>,
     episode_id: Uuid,
