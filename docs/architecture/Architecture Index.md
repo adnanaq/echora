@@ -241,7 +241,7 @@ The order of the refactor of `postgres_db` and `postgres_service`, and of the ta
 | ~~10~~ | ~~ECHO-199~~ | ~~One error for unreadable stored data~~ | ~~Medium~~ |  | M4 |
 | ~~11~~ | ~~ECHO-200~~ | ~~A dead-page review stores its page as columns, and the database allows one open review per page~~ | ~~Medium~~ |  | M2 |
 | 12 | ECHO-132 | **Tables only:** text values, correction history, who made each change, and the columns of a suggested edit. **Before the first real correction.** The rest comes later | Not set |  | C3, C5, C8 |
-| 13 | ECHO-204 | Limit decompressed size, and move heavy work off the async threads | Medium |  | M6 |
+| ~~13~~ | ~~ECHO-204~~ | ~~Limit decompressed size, and move heavy work off the async threads~~ | ~~Medium~~ |  | M6 |
 | ~~14~~ | ~~ECHO-213~~ | ~~Record hashes no longer depend on Protobuf bytes~~ | ~~Medium~~ |  | M8 |
 | ~~15~~ | ~~ECHO-205~~ | ~~Write a save's events in one statement per kind of entity~~ | ~~Low~~ |  | L8 |
 | ~~16~~ | ~~ECHO-215~~ | ~~Wake the outbox relay when a save commits~~ | ~~Low~~ | ~~ECHO-205~~ | L14 |

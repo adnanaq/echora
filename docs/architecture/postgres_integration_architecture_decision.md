@@ -386,12 +386,12 @@ None of these loses or corrupts data today. The issue that fixes each one is in 
 - ~~The caller gives up after 30 seconds on its shortest calls, but a blocked statement can hold one of 10 connections (`svc/main.rs:73`) for longer. The outbox relay shares that pool.~~
 - ~~*Fix:* set a lock limit, a statement limit and a request limit, each shorter than the next and all below those 30 seconds. Migrations need their own connection without a statement limit, or a long one is cancelled at startup.~~
 
-**M6. Compression and hashing run on async worker threads.** (ECHO-204)
+~~**M6. Compression and hashing run on async worker threads.** (ECHO-204)~~
 
-- Decompression runs while the read snapshot is open: `db/anime.rs:346`, `db/episode.rs:319`, `db/character.rs:265`.
-- Compression and SHA-256 run in `db/provider_page.rs:532-540`.
-- `decompress_body` (`db/anime.rs:819-826`) has no output limit.
-- A work's pages measured 1.6 MB at the median and 6.6 MB at most, so a stall is short, see [[update_service#How page bodies travel|Update Service]]. *Fix:* fetch the rows, end the transaction, then decompress in `spawn_blocking` with a size limit.
+- ~~Decompression runs while the read snapshot is open: `db/anime.rs:346`, `db/episode.rs:319`, `db/character.rs:265`.~~
+- ~~Compression and SHA-256 run in `db/provider_page.rs:532-540`.~~
+- ~~`decompress_body` (`db/anime.rs:819-826`) has no output limit.~~
+- ~~A work's pages measured 1.6 MB at the median and 6.6 MB at most, so a stall is short, see [[update_service#How page bodies travel|Update Service]]. *Fix:* fetch the rows, end the transaction, then decompress in `spawn_blocking` with a size limit.~~
 
 **M7. Domain rules are mixed with SQL and transport code.** (ECHO-208)
 
@@ -491,8 +491,8 @@ Each row was checked against documentation or source for the pinned version.
 | Where | Today | Built-in | Reference |
 | --- | --- | --- | --- |
 | ~~`db/provider_page.rs:475-480`~~ | ~~Loop writing `{byte:02x}`~~ | ~~`format!("{digest:x}")`, from `LowerHex` on the digest's `GenericArray`. The three hash functions in `svc/` already do this~~ | ~~[`LowerHex`](https://doc.rust-lang.org/std/fmt/trait.LowerHex.html), `generic-array` 0.14~~ |
-| `db/anime.rs:819-826` | `read_to_end` with no limit | `std::io::Read::take(limit)`, with an error when the limit is reached | [`Read::take`](https://doc.rust-lang.org/std/io/trait.Read.html#method.take) |
-| `db/anime.rs:346`, `db/provider_page.rs:532-540` | CPU work on async workers | `tokio::task::spawn_blocking`, with a semaphore to limit parallel work | [tokio 1.54.1](https://docs.rs/tokio/1.54.1/tokio/task/fn.spawn_blocking.html) |
+| ~~`db/anime.rs:819-826`~~ | ~~`read_to_end` with no limit~~ | ~~`std::io::Read::take(limit)`, with an error when the limit is reached~~ | ~~[`Read::take`](https://doc.rust-lang.org/std/io/trait.Read.html#method.take)~~ |
+| ~~`db/anime.rs:346`, `db/provider_page.rs:532-540`~~ | ~~CPU work on async workers~~ | ~~`tokio::task::spawn_blocking`, with a semaphore to limit parallel work~~ | ~~[tokio 1.54.1](https://docs.rs/tokio/1.54.1/tokio/task/fn.spawn_blocking.html)~~ |
 
 ### SQL and PostgreSQL
 
@@ -536,7 +536,7 @@ None of these were benchmarked. Measure before doing any of them for speed. ECHO
 | --- | --- | --- |
 | Batch the company statements (M9, ECHO-134) | Three round trips instead of three per cross-reference | Must keep the sorted lock order, or saves can deadlock. No test covers two saves sharing a company at once, see [[#Regression risk]] |
 | ~~Batch outbox inserts (L8, ECHO-205)~~ | ~~One round trip per kind of entity a change notifies~~ | ~~Must keep insertion order, since the relay publishes in that order~~ |
-| Decompress after the snapshot ends (M6, ECHO-204) | Shorter transactions, no stalled workers | Holds compressed rows in memory briefly |
+| ~~Decompress after the snapshot ends (M6, ECHO-204)~~ | ~~Shorter transactions, no stalled workers~~ | ~~Holds compressed rows in memory briefly~~ |
 | `Bytes` for page bodies (ECHO-212) | No body copy when decoding | Field type changes for every Rust caller |
 | Combine reads in `read_visible_anime` (about 17 to 23 queries in sequence, ECHO-212) | Fewer round trips | Larger queries that are harder to read; a snapshot uses one connection, so they cannot run in parallel |
 | Replace correlated subqueries (`db/anime_reads.rs:878-886`, `934-939`) with a join (ECHO-212) | Fewer index lookups | Check with `EXPLAIN ANALYZE` first |
@@ -643,7 +643,7 @@ The struck-through ones are built. The others come with the change they protect.
 3. ~~A blocked statement ends at the configured limit and its connection returns to the pool. The test must use `connect_pool`, not the pool from `#[sqlx::test]`. (ECHO-197)~~
 4. ~~The database refuses a second open review for one page, without relying on the advisory lock. (ECHO-200)~~
 5. ~~A fixed hash for a filled-in anime, episode and character. (ECHO-195)~~
-6. An oversized gzip body is refused. (ECHO-204)
+6. ~~An oversized gzip body is refused. (ECHO-204)~~
 7. ~~Health status by service name, and on shutdown. (ECHO-201)~~
 8. ~~A failed save leaves no outbox row. Existing rollback tests check entity rows only. (ECHO-195)~~
 9. Two concurrent saves sharing several companies and source materials, listed in opposite orders, both succeed and create each shared row once. (ECHO-134)
