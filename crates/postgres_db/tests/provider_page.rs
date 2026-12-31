@@ -16,10 +16,10 @@ use echora_domain::{
 };
 use postgres_db::{
     AnimeSourceMaterial, CharacterAppearanceInput, CharacterMangaographyInput,
-    EpisodeCharacterInput, EpisodeReference, FetchOutcome, LoadedSourcePage, MangaographyPage,
-    PageObservation, PageResponse, PageSource, SaveAnimeInput, SourceMaterialXref, load_anime,
-    load_character, load_episode, record_page_observation, save_anime, save_character,
-    save_episode,
+    EpisodeCharacterInput, EpisodeReference, FetchOutcome, LoadedSourcePage, MAX_PAGE_BODY_BYTES,
+    MangaographyPage, PageObservation, PageResponse, PageSource, SaveAnimeInput,
+    SourceMaterialXref, load_anime, load_character, load_episode, record_page_observation,
+    save_anime, save_character, save_episode,
 };
 use sqlx::{PgPool, Postgres, Transaction};
 use tokio::sync::Barrier;
@@ -30,9 +30,10 @@ use uuid::Uuid;
 
 use crate::support::{
     TestEventEncoder, build_anime_save, build_character_save, build_episode_save,
-    build_mal_page_source, build_mal_relation, build_relations, insert_entities_with_mal_pages,
-    insert_episode_with_mal_page, insert_unmerged_anime, insert_unmerged_character,
-    link_character_page, link_mal_anime_pages, wait_until_save_awaits_page_lock,
+    build_mal_page_key, build_mal_page_source, build_mal_relation, build_relations,
+    insert_entities_with_mal_pages, insert_episode_with_mal_page, insert_unmerged_anime,
+    insert_unmerged_character, link_character_page, link_mal_anime_pages, store_page_body,
+    wait_until_save_awaits_page_lock,
 };
 
 fn build_success(body: &[u8]) -> FetchOutcome {
@@ -1217,6 +1218,45 @@ fn assert_named_responses(source_pages: &[LoadedSourcePage], expected_keys: &[&s
             });
         assert_eq!(page.responses, expected_responses, "{}", page.page_key);
     }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn record_page_observation_body_size_limit_stores_loadable_body_and_refuses_larger_one(
+    pool: PgPool,
+) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    link_mal_anime_pages(&pool, anime_id, &["21"]).await;
+    let page_key = build_mal_page_key(EntityType::Anime, "21");
+    let mut body = vec![0; MAX_PAGE_BODY_BYTES];
+    store_page_body(&pool, &page_key, body.clone()).await;
+
+    body.push(0);
+    let size_error = record_page_observation(
+        &pool,
+        PageObservation {
+            page_key,
+            observed_at: Utc::now(),
+            outcome: build_success(&body),
+        },
+    )
+    .await
+    .expect_err("the body is one byte too large");
+    assert!(size_error.is_invalid_argument(), "{size_error}");
+    assert!(
+        size_error.to_string().contains(
+            "body of page response \"main\" has 67108865 bytes, expected at most 67108864"
+        ),
+        "{size_error}"
+    );
+
+    body.pop();
+    let loaded_work = load_anime(&pool, anime_id).await.expect("load the work");
+    let loaded_body = &loaded_work.source_pages[0].responses[0].body;
+    assert!(
+        *loaded_body == body,
+        "the body came back changed, with {} bytes",
+        loaded_body.len()
+    );
 }
 
 #[sqlx::test(migrations = "./migrations")]

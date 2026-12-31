@@ -41,7 +41,7 @@ const MIN_MISSING_DURATION: TimeDelta = TimeDelta::days(1);
 /// through.
 const MAX_FETCH_CLOCK_AHEAD: TimeDelta = TimeDelta::minutes(5);
 
-/// Largest page body, in decompressed bytes, that a load accepts.
+/// Largest page body, in decompressed bytes, that is stored or loaded.
 ///
 /// Gzip can shrink a body about a thousandfold, so a small damaged or hostile one could
 /// otherwise use up the service's memory. The limit must be at least the gRPC server's message
@@ -680,7 +680,8 @@ fn decompress_page(page: CompressedPage) -> Result<LoadedSourcePage, Error> {
 /// # Errors
 ///
 /// Returns an invalid-argument error for a successful fetch with no responses, a blank
-/// request name or content type, or a repeated request name.
+/// request name or content type, a repeated request name, or a body over
+/// [`MAX_PAGE_BODY_BYTES`].
 async fn prepare_outcome(outcome: FetchOutcome) -> Result<PreparedOutcome, Error> {
     match outcome {
         FetchOutcome::Success { responses } => {
@@ -701,6 +702,14 @@ async fn prepare_outcome(outcome: FetchOutcome) -> Result<PreparedOutcome, Error
                     return Err(Error::new(ErrorKind::InvalidArgument(format!(
                         "duplicate page response request_name: {:?}",
                         response.request_name
+                    ))));
+                }
+                if response.body.len() > MAX_PAGE_BODY_BYTES {
+                    return Err(Error::new(ErrorKind::InvalidArgument(format!(
+                        "body of page response {:?} has {} bytes, expected at most \
+                         {MAX_PAGE_BODY_BYTES}",
+                        response.request_name,
+                        response.body.len()
                     ))));
                 }
             }
@@ -782,7 +791,8 @@ async fn prepare_outcome(outcome: FetchOutcome) -> Result<PreparedOutcome, Error
 ///
 /// Returns an invalid-argument error for a fetch time more than five minutes ahead of the
 /// database's clock, for a successful fetch with no responses, a blank request name or
-/// content type, or a repeated request name, and a database error when a query fails.
+/// content type, a repeated request name, or a body over [`MAX_PAGE_BODY_BYTES`], and a
+/// database error when a query fails.
 pub async fn record_page_observation(
     pool: &PgPool,
     observation: PageObservation,
