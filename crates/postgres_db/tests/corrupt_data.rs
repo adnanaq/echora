@@ -7,20 +7,24 @@
 
 mod support;
 
+use std::io::Write as _;
+
 use chrono::Utc;
 use echora_domain::{
     AnimeRelationType, AnimeSeason, CharacterRole, EntityType, PageKey, Provider,
     SourceMaterialType,
 };
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use postgres_db::{
     AnimeRelationsAndGraphInput, ApprovalDecision, CharacterAnime, CharacterAppearanceInput,
     CharacterMangaographyInput, DecideApprovalInput, DeleteAnimeInput, EpisodeCharacterInput,
-    EpisodeReference, Error, FetchOutcome, MangaographyPage, PageMoveInput, PageObservation,
-    PageResponse, PageSource, decide_approval, delete_anime, find_entities_by_pages,
-    list_anime_source_pages, list_character_anime, list_visible_episodes, load_anime,
-    load_character, load_episode, load_refresh_state, read_visible_anime, read_visible_character,
-    read_visible_episode, record_page_observation, relink_pages, save_anime, save_character,
-    save_episode,
+    EpisodeReference, Error, FetchOutcome, MAX_PAGE_BODY_BYTES, MangaographyPage, PageMoveInput,
+    PageObservation, PageResponse, PageSource, decide_approval, delete_anime,
+    find_entities_by_pages, list_anime_source_pages, list_character_anime, list_visible_episodes,
+    load_anime, load_character, load_episode, load_refresh_state, read_visible_anime,
+    read_visible_character, read_visible_episode, record_page_observation, relink_pages,
+    save_anime, save_character, save_episode,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -44,6 +48,15 @@ fn assert_corrupt_data(read_error: &Error, expected_texts: &[&str]) {
             "expected {expected_text:?} in {read_error}"
         );
     }
+}
+
+/// Compresses zeros that decompress to one byte more than a load accepts.
+fn compress_oversized_body() -> Vec<u8> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(&vec![0; MAX_PAGE_BODY_BYTES + 1])
+        .expect("compress the body");
+    encoder.finish().expect("finish the body")
 }
 
 async fn store_page_body(pool: &PgPool, page_key: &PageKey) {
@@ -88,7 +101,7 @@ async fn link_unknown_provider_page(pool: &PgPool, anime_id: Uuid) {
 }
 
 #[sqlx::test(migrations = "./migrations")]
-async fn load_entity_body_not_gzip_returns_corrupt_data_naming_page(pool: PgPool) {
+async fn load_entity_unreadable_body_returns_corrupt_data_naming_page(pool: PgPool) {
     let anime_id = insert_unmerged_anime(&pool).await;
     link_mal_anime_pages(&pool, anime_id, &["21"]).await;
     let (_, episode_id) = insert_episode_with_mal_page(&pool, 1, "21:1").await;
@@ -101,19 +114,38 @@ async fn load_entity_body_not_gzip_returns_corrupt_data_naming_page(pool: PgPool
     ] {
         store_page_body(&pool, &build_mal_page_key(entity_type, address)).await;
     }
-    sqlx::query("UPDATE provider_page_response SET body = 'not gzip'")
-        .execute(&pool)
-        .await
-        .expect("damage the stored bodies");
+    let oversized_body = compress_oversized_body();
+    assert!(
+        oversized_body.len() < MAX_PAGE_BODY_BYTES / 900,
+        "the stored body is small, got {} bytes",
+        oversized_body.len()
+    );
 
-    let anime_error = load_anime(&pool, anime_id).await.expect_err("bad body");
-    assert_corrupt_data(&anime_error, &["\"main\"", "mal:anime:21"]);
-    let episode_error = load_episode(&pool, episode_id).await.expect_err("bad body");
-    assert_corrupt_data(&episode_error, &["\"main\"", "mal:episode:21:1"]);
-    let character_error = load_character(&pool, character_id)
-        .await
-        .expect_err("bad body");
-    assert_corrupt_data(&character_error, &["\"main\"", "mal:character:40"]);
+    for (unreadable_body, expected_reason) in [
+        (b"not gzip".to_vec(), "unexpected end of file"),
+        (oversized_body, "decompresses to more than 67108864 bytes"),
+    ] {
+        sqlx::query("UPDATE provider_page_response SET body = $1")
+            .bind(unreadable_body)
+            .execute(&pool)
+            .await
+            .expect("damage the stored bodies");
+
+        let anime_error = load_anime(&pool, anime_id).await.expect_err("bad body");
+        assert_corrupt_data(&anime_error, &["\"main\"", "mal:anime:21", expected_reason]);
+        let episode_error = load_episode(&pool, episode_id).await.expect_err("bad body");
+        assert_corrupt_data(
+            &episode_error,
+            &["\"main\"", "mal:episode:21:1", expected_reason],
+        );
+        let character_error = load_character(&pool, character_id)
+            .await
+            .expect_err("bad body");
+        assert_corrupt_data(
+            &character_error,
+            &["\"main\"", "mal:character:40", expected_reason],
+        );
+    }
 }
 
 #[sqlx::test(migrations = "./migrations")]

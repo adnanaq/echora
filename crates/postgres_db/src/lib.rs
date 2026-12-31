@@ -130,7 +130,8 @@ pub use outbox::{
 pub use outbox::{OutboxRowState, insert_test_outbox_row, read_outbox_row_state};
 #[doc(inline)]
 pub use provider_page::{
-    FetchOutcome, PageObservation, PageResponse, PageSource, record_page_observation,
+    FetchOutcome, MAX_PAGE_BODY_BYTES, PageObservation, PageResponse, PageSource,
+    record_page_observation,
 };
 #[doc(inline)]
 pub use scheduling::{

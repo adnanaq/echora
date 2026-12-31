@@ -61,7 +61,7 @@ Every paged list takes a `page_size` from 1 to `echora_domain::MAX_PAGE_SIZE`, a
 - `is_not_found()` for a missing or deleted entity;
 - `is_version_conflict()` for a stale `expected_version`, or a serialization failure;
 - `is_invalid_argument()` for input that breaks a rule, or text PostgreSQL cannot store, such as a NUL byte;
-- `is_corrupt_data()` for a stored value that cannot be read, such as an unknown provider, an invalid page address or a damaged page body. The message names the entity and field. A column the query itself reads wrongly, such as an unexpected `NULL`, is `is_database()` instead;
+- `is_corrupt_data()` for a stored value that cannot be read, such as an unknown provider, an invalid page address, a damaged page body or one that decompresses to more than `MAX_PAGE_BODY_BYTES` (64 MiB). The message names the entity and field. A column the query itself reads wrongly, such as an unexpected `NULL`, is `is_database()` instead;
 - `is_precondition_failed()` for stored state conflicts, such as a page already owned by another work, a work already deleted with a different merge target, a delete PostgreSQL refuses because other rows name the row, or an exclusion violation;
 - `is_unique_violation()` and `is_foreign_key_violation()` for constraints PostgreSQL enforced;
 - `is_unavailable()` for a failure that passes by itself: no free connection, a lost connection, PostgreSQL's connection limit, a connection PgBouncer closed, a database shutdown, a lock timeout or a deadlock. A deadlock is never a version conflict, so it stays visible. PgBouncer reports its own failures as `08P01` with severity `FATAL`. PostgreSQL sends the same code as `ERROR` for a wrong number of parameters, which is a fault in this crate and stays `is_database()`;

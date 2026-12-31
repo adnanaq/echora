@@ -32,6 +32,14 @@ const MIN_MISSING_DURATION: TimeDelta = TimeDelta::days(1);
 /// through.
 const MAX_FETCH_CLOCK_AHEAD: TimeDelta = TimeDelta::minutes(5);
 
+/// Largest page body, in decompressed bytes, that a load accepts.
+///
+/// Gzip can shrink a body about a thousandfold, so a small damaged or hostile one could
+/// otherwise use up the service's memory. The limit must be at least the gRPC server's message
+/// limit, or a body `StorePage` accepted could never be loaded again. Every load holds each of
+/// its bodies in memory, so a higher value also raises the memory one load can use.
+pub const MAX_PAGE_BODY_BYTES: usize = 64 * 1024 * 1024;
+
 /// A provider page with its URL.
 ///
 /// A merge chooses the URL of each page its entity holds; a save that only names a page

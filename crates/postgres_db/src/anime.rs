@@ -22,7 +22,9 @@ use crate::episode_sync::{
 };
 use crate::error::ErrorKind;
 use crate::outbox::{EventEncoder, OutboxEvent, insert_outbox_events};
-use crate::provider_page::{record_page_sources, record_referenced_page_sources};
+use crate::provider_page::{
+    MAX_PAGE_BODY_BYTES, record_page_sources, record_referenced_page_sources,
+};
 use crate::{
     AnimeDetailsInput, AnimeRelationsAndGraphInput, AnimeScheduleAndStatsInput, EpisodeReference,
     Error, PageResponse, PageSource,
@@ -834,21 +836,25 @@ fn validate_save_input(input: &SaveAnimeInput) -> Result<(), Error> {
 /// # Errors
 ///
 /// Returns a corrupt-data error naming the response and the page when the body is not valid
-/// gzip.
+/// gzip or decompresses to more than [`MAX_PAGE_BODY_BYTES`].
 pub(crate) fn decompress_body(
     compressed: &[u8],
     request_name: &str,
     page_key: impl fmt::Display,
 ) -> Result<Vec<u8>, Error> {
+    let name_body = || format!("body of response {request_name:?} of page {page_key}");
     let mut body = Vec::new();
+    // One byte past the limit tells a body over it from one exactly at it.
     GzDecoder::new(compressed)
+        .take(MAX_PAGE_BODY_BYTES as u64 + 1)
         .read_to_end(&mut body)
-        .map_err(|err| {
-            Error::corrupt_data_with_source(
-                format!("body of response {request_name:?} of page {page_key}"),
-                err,
-            )
-        })?;
+        .map_err(|err| Error::corrupt_data_with_source(name_body(), err))?;
+    if body.len() > MAX_PAGE_BODY_BYTES {
+        return Err(Error::corrupt_data_with_source(
+            name_body(),
+            format!("decompresses to more than {MAX_PAGE_BODY_BYTES} bytes"),
+        ));
+    }
     Ok(body)
 }
 
@@ -1061,6 +1067,35 @@ mod tests {
                     .is_some_and(<dyn std::error::Error>::is::<std::io::Error>)
             );
         }
+    }
+
+    #[test]
+    fn decompress_body_size_limit_accepts_body_at_limit_and_refuses_one_byte_more() {
+        let compress_zeros = |byte_count| {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+            encoder
+                .write_all(&vec![0; byte_count])
+                .expect("compress the body");
+            encoder.finish().expect("finish the body")
+        };
+        let decompressed_body =
+            decompress_body(&compress_zeros(MAX_PAGE_BODY_BYTES), "main", "mal:anime:21")
+                .expect("a body at the limit loads");
+        assert_eq!(decompressed_body.len(), MAX_PAGE_BODY_BYTES);
+
+        let size_error = decompress_body(
+            &compress_zeros(MAX_PAGE_BODY_BYTES + 1),
+            "main",
+            "mal:anime:21",
+        )
+        .expect_err("the body is one byte too large");
+        assert!(size_error.is_corrupt_data(), "{size_error}");
+        assert!(
+            size_error
+                .to_string()
+                .contains("decompresses to more than 67108864 bytes"),
+            "{size_error}"
+        );
     }
 
     #[sqlx::test]

@@ -93,7 +93,7 @@ The span is kept at every `LOG_LEVEL`. A quieter level only leaves out the quiet
 
 ## Messages
 
-Methods that carry page bodies accept and send messages up to 64 MB, compressed with gzip. Only a larger message gets `RESOURCE_EXHAUSTED`. The largest message seen is recorded as the `postgres_service.grpc.max_message_bytes` metric.
+Methods that carry page bodies accept and send messages up to 64 MB, compressed with gzip. Only a larger message gets `RESOURCE_EXHAUSTED`. A stored body that decompresses to more than 64 MiB counts as corrupt stored data. The largest message seen is recorded as the `postgres_service.grpc.max_message_bytes` metric.
 
 ## Outbox Relay
 
