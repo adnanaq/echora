@@ -81,7 +81,7 @@ Neither PostgreSQL nor `sqlx` runs a canceled statement again. The caller does, 
 
 `postgres_db::connect_pool` sets the first three on every connection, and `src/main.rs` sets the request limit. A build fails when a changed value breaks their order.
 
-Requests share 10 connections, and the outbox relay has one of its own, so blocked requests never stop events from being published.
+Requests share 10 connections, and the outbox relay has two of its own, so blocked requests never stop events from being published. One of the two listens for new events and stays open. `statement_timeout` does not end it, since a session that waits for notifications runs no statement.
 
 Migrations run on a connection that turns both PostgreSQL limits off, whatever the role or database sets, since building an index can take minutes and a second service starting at the same time waits for the first. A migration that changes a table in use sets its own `lock_timeout`, so it does not hold up every other query while it waits.
 
@@ -103,12 +103,14 @@ The saves store each event as `ProtoEventEncoder` (`src/event_encoder.rs`) encod
 2. **Publish.** Every claimed row is sent, then the relay waits for JetStream to answer them all together.
 3. **Mark.** Confirmed rows are marked published in one statement, whatever happened to the rest of the batch.
 
+An idle relay waits for PostgreSQL to tell it that new rows were committed (`pg_notify` in the insert, `LISTEN` in the relay). It also looks for rows every 10 seconds, because a notification sent while its connection is down is lost, and because a claim that runs out sends none. When the connection is cut, the relay connects again and looks for rows at once.
+
 Each message carries the row ID as `Nats-Msg-Id`, so JetStream drops a row published twice, and the stream `EventStream::for_subject` names for its subject as `Nats-Expected-Stream`. A notification also carries the 24-hour `Nats-TTL` of `NOTIFICATION_EVENTS`, and a row with a stored `traceparent` sends it as a header.
 
 A row NATS did not confirm is handled by why:
 
 - **NATS unavailable** (a timeout, a lost connection, too many unconfirmed publishes, or no stream yet for a known subject after a NATS restart). The row's claim is released and it is sent again after the 5-second pause. It does not count as a failure, so an outage never parks rows.
-- **Row refused** (JetStream refused it, it is larger than the server accepts, or no stream holds its subject). Its `publish_failures` goes up and it is tried again when its claim runs out. After 10 refusals it is parked.
+- **Row refused** (JetStream refused it, it is larger than the server accepts, or no stream holds its subject). Its `publish_failures` goes up and it is tried again at the first look for rows after its claim runs out. After 10 refusals it is parked.
 
 Parked rows stay in the table until someone fixes the cause and clears `parked_at` and `publish_failures`. Each is logged as an error and counted in `outbox.relay.rows_parked` (`outbox_relay_rows_parked_total` in Prometheus), which the relay records as 0 when it starts so the `OutboxRowParked` alert sees the first park after a restart.
 
@@ -118,12 +120,17 @@ The relay runs under `supervise_outbox_relay`, which starts it again 5 seconds a
 | --- | --- | --- |
 | `outbox.publish.failed` | Warning | A row was refused, with the reason JetStream or the relay gave |
 | `outbox.relay.failed` | Warning | A batch failed: a database statement, or NATS unavailable for some rows, with how many and the first failure |
+| `outbox.listener.failed` | Warning | The relay cannot listen for new rows. It keeps finding them every 10 seconds and tries to listen again |
 | `outbox.row.parked` | Error | A row reached 10 refusals and was parked |
 | `outbox.relay.restarted` | Error | The relay task exited or panicked, and restarts after 5 seconds |
 
 ## Configuration
 
-`DATABASE_URL` is required. The service also reads the shared settings described in [`common`](../common/README.md), such as `POSTGRES_SERVICE_HOST`, `POSTGRES_SERVICE_PORT`, `NATS_URL`, `LOG_LEVEL` and the `OTEL_*` switches.
+`DATABASE_URL` is required.
+
+`DATABASE_DIRECT_URL` is the address the migrations and the outbox relay use, and it defaults to `DATABASE_URL`. Set it to PostgreSQL's own address when `DATABASE_URL` points to PgBouncer in transaction mode, which supports neither the session lock migrations hold nor `LISTEN` ([PgBouncer features](https://www.pgbouncer.org/features.html)). Without it, the relay finds events only every 10 seconds, and no error says so. Each replica opens 2 connections to this address.
+
+The service also reads the shared settings described in [`common`](../common/README.md), such as `POSTGRES_SERVICE_HOST`, `POSTGRES_SERVICE_PORT`, `NATS_URL`, `LOG_LEVEL` and the `OTEL_*` switches.
 
 At startup the service connects to NATS through [`event_bus`](../event_bus/README.md) and keeps that connection for its whole run. After every successful connect it sets up the `ANIME_EVENTS`, `ANIME_DLQ` and `NOTIFICATION_EVENTS` streams with `NATS_STREAM_REPLICAS` copies, retrying every 5 seconds until JetStream accepts them, so reads and saves never wait for NATS and a NATS restart gets its streams back. Saved events wait in the outbox until the relay can publish them. A malformed or blank `NATS_URL`, or a replica count outside 1 to 5, stops the service at startup.
 

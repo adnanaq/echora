@@ -321,8 +321,11 @@ const RELAY_BATCH_SIZE: u32 = 100;
 /// `Nats-Msg-Id`, so each stream's duplicate window must outlast it.
 const RELAY_CLAIM: Duration = Duration::from_secs(30);
 
-/// Wait when no row is due, so an idle relay does not query PostgreSQL in a tight loop.
-const RELAY_IDLE_WAIT: Duration = Duration::from_secs(1);
+/// Longest an idle relay waits for a notification before it looks for rows itself. ~~(ECHO-215)~~
+///
+/// A row whose notification was lost, or whose claim ran out, waits up to this long. A longer
+/// interval delays those rows more, and a shorter one runs more queries that find nothing.
+const RELAY_POLL_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Wait after a failed batch or a relay restart, so an outage is not retried in a tight loop.
 const RELAY_FAILURE_WAIT: Duration = Duration::from_secs(5);
@@ -382,7 +385,9 @@ async fn relay_batch(&self) -> anyhow::Result<usize> {
 - ~~**Shutdown needs no step of its own.** When the service stops, the relay stops wherever it is. A row published but not yet marked is claimed again after its claim runs out and dropped by JetStream as a duplicate, and a row not yet published is simply sent later. (ECHO-106)~~
 - ~~**Order.** Rows are published in `id` order within a batch, but a retried row can arrive after newer ones. Consumers do not rely on order, since every event carries a version. (ECHO-106)~~
 - Published rows older than the stream's retention are deleted by a daily job. (ECHO-116)
-- **Waking the relay on commit.** The relay polls every second, so an event waits up to a second. A save can wake it with `pg_notify`, read through `PgListener`, with polling kept as a slower fallback, since notifications are lost while disconnected. Whether this is worth it is still open, since it saves at most about a second per event. (ECHO-215)
+- ~~**Waking the relay on commit.** The insert of the outbox rows calls `pg_notify`, which PostgreSQL delivers once per transaction and only if it commits. An idle relay waits for it through `PgListener` and then publishes everything that is waiting. It also looks for rows every `RELAY_POLL_INTERVAL`, since notifications are lost while its connection is down and an expired claim sends none. (ECHO-215)~~
+- ~~**Notifying commits wait for each other.** PostgreSQL commits transactions that notify one at a time, so their rate is limited by how fast the disk confirms a commit. (ECHO-215)~~
+- ~~**The relay connects to PostgreSQL directly.** PgBouncer's transaction mode does not support `LISTEN`, so the relay uses `DATABASE_DIRECT_URL`, as the migrations do. (ECHO-215)~~
 
 ### 3. The vector service reacts
 
