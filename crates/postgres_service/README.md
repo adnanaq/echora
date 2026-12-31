@@ -103,7 +103,7 @@ The saves store each event as `ProtoEventEncoder` (`src/event_encoder.rs`) encod
 2. **Publish.** Every claimed row is sent, then the relay waits for JetStream to answer them all together.
 3. **Mark.** Confirmed rows are marked published in one statement, whatever happened to the rest of the batch.
 
-An idle relay waits for PostgreSQL to tell it that new rows were committed (`pg_notify` in the insert, `LISTEN` in the relay). It also looks for rows every 10 seconds, because a notification sent while its connection is down is lost, and because a claim that runs out sends none. When the connection is cut, the relay connects again and looks for rows at once.
+An idle relay waits for PostgreSQL to tell it that new rows were committed (`pg_notify` in the insert, `LISTEN` in the relay). It also looks for rows every 10 seconds, because a notification sent while its connection is down is lost, and because a claim that runs out sends none. When the connection is cut, the relay connects again and looks for rows at once. It reads notifications the whole time, even while NATS is down, because PostgreSQL keeps unread ones and refuses saves once its notification queue is full.
 
 Each message carries the row ID as `Nats-Msg-Id`, so JetStream drops a row published twice, and the stream `EventStream::for_subject` names for its subject as `Nats-Expected-Stream`. A notification also carries the 24-hour `Nats-TTL` of `NOTIFICATION_EVENTS`, and a row with a stored `traceparent` sends it as a header.
 

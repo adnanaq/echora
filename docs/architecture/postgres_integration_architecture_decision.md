@@ -326,7 +326,7 @@ Sources: [Rust API Guidelines checklist](https://rust-lang.github.io/api-guideli
 | Types that check their value | `Address` and `PageKey` in `echora_domain`, `StreamReplicas` in `event_bus` | `EntityUuid`, `CanonicalEmail`, `SessionTokenHash`, `OtpPurpose`, `SafeModePolicy`, `ChangeOrigin` |
 | Opaque errors, mapped once | `common`, `postgres_db` and `temporal_workflows` errors, mapped in `map_db_error` and `map_grpc_status` | Private kind, `Backtrace` and `is_*()` checks, with one mapper per transport |
 | Exhaustive proto mapping | `echora_domain/src/proto.rs` for lookup values and `postgres_service/src/anime_mapping.rs` for messages, with `wildcard_enum_match_arm = "deny"` | The mappers of both services |
-| Outbox with a supervised relay | `postgres_db/src/outbox.rs` and `postgres_service/src/outbox_relay.rs`, on a pool of two connections | A separate pool or worker for the job that folds watch counters |
+| Outbox with a supervised relay | `postgres_db/src/outbox.rs` and `postgres_service/src/outbox_relay.rs`, with one connection for its statements and one that listens | A separate pool or worker for the job that folds watch counters |
 | One lock order, version checks | `postgres_db/src/advisory_locks.rs`, `expected_version`, `record_hash` | Any watchlist or merge change that locks several rows |
 | Settings from a lookup, telemetry flushed on drop | `from_env`, `from_sources` and `from_lookup` in `common/src/config.rs`, and `TelemetryGuard` | `BackendSettings` and `UsersSettings` |
 | Waking a task on an event | `Arc<Notify>` in `event_bus/src/connection.rs`, read by `keep_streams_ready` | The task that probes PostgreSQL while the backend's Core breaker is open |
