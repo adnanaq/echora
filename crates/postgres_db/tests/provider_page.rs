@@ -30,9 +30,9 @@ use uuid::Uuid;
 
 use crate::support::{
     TestEventEncoder, build_anime_save, build_character_save, build_episode_save,
-    build_mal_page_source, build_mal_relation, build_relations, insert_episode_with_mal_page,
-    insert_unmerged_anime, insert_unmerged_character, link_character_page, link_mal_anime_pages,
-    wait_until_save_awaits_page_lock,
+    build_mal_page_source, build_mal_relation, build_relations, insert_entities_with_mal_pages,
+    insert_episode_with_mal_page, insert_unmerged_anime, insert_unmerged_character,
+    link_character_page, link_mal_anime_pages, wait_until_save_awaits_page_lock,
 };
 
 fn build_success(body: &[u8]) -> FetchOutcome {
@@ -1221,11 +1221,7 @@ fn assert_named_responses(source_pages: &[LoadedSourcePage], expected_keys: &[&s
 
 #[sqlx::test(migrations = "./migrations")]
 async fn load_entity_several_pages_returns_own_responses_of_each_page_in_order(pool: PgPool) {
-    let anime_id = insert_unmerged_anime(&pool).await;
-    link_mal_anime_pages(&pool, anime_id, &["21"]).await;
-    let (_, episode_id) = insert_episode_with_mal_page(&pool, 1, "21:1").await;
-    let character_id = insert_unmerged_character(&pool, "Luffy").await;
-    link_character_page(&pool, character_id, "mal", "40").await;
+    let (anime_id, episode_id, character_id) = insert_entities_with_mal_pages(&pool).await;
     link_character_page(&pool, character_id, "anilist", "40").await;
     for (entity_type, entity_id, address) in
         [("anime", anime_id, "22"), ("episode", episode_id, "221")]

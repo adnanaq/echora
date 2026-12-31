@@ -10,7 +10,7 @@ publish.workspace = true
 workspace = true
 
 [features]
-# Error constructors and outbox row test helpers for callers' tests.
+# Error constructors, outbox row and page body helpers for callers' tests.
 test-util = []
 
 [dependencies]
@@ -19,7 +19,7 @@ echora_domain = { workspace = true, features = ["sqlx"] }
 flate2 = { workspace = true, features = ["rust_backend"] }
 sha2 = { workspace = true, features = ["std"] }
 sqlx = { workspace = true, features = ["runtime-tokio", "tls-rustls", "postgres", "migrate", "macros", "chrono", "uuid"] }
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["rt", "sync"] }
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true

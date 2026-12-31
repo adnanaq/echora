@@ -19,8 +19,9 @@ use tracing_test::traced_test;
 use uuid::Uuid;
 
 use crate::support::{
-    TestEventEncoder, build_anime_save, build_mal_page_source, insert_episode_with_mal_page,
-    insert_unmerged_anime, insert_unmerged_character, link_character_page, link_mal_anime_pages,
+    TestEventEncoder, build_anime_save, build_mal_page_key, build_mal_page_source,
+    insert_episode_with_mal_page, insert_unmerged_anime, insert_unmerged_character,
+    link_character_page, link_mal_anime_pages,
 };
 
 /// A stored page's `is_dead`, `missing_since` and `missing_answers`.
@@ -28,10 +29,6 @@ type MissingState = (bool, Option<DateTime<Utc>>, i32);
 
 /// A refused decision, the check its error passes, and text its message holds.
 type RefusedDecision = (DecideApprovalInput, fn(&Error) -> bool, &'static str);
-
-fn build_mal_page_key(entity_type: EntityType, address: &str) -> PageKey {
-    PageKey::new(Provider::Mal, entity_type, address).expect("valid page key")
-}
 
 fn build_decision(approval_request_id: i64, decision: ApprovalDecision) -> DecideApprovalInput {
     DecideApprovalInput {

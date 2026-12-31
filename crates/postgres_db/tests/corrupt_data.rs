@@ -7,24 +7,17 @@
 
 mod support;
 
-use std::io::Write as _;
-
-use chrono::Utc;
 use echora_domain::{
-    AnimeRelationType, AnimeSeason, CharacterRole, EntityType, PageKey, Provider,
-    SourceMaterialType,
+    AnimeRelationType, AnimeSeason, CharacterRole, EntityType, SourceMaterialType,
 };
-use flate2::Compression;
-use flate2::write::GzEncoder;
 use postgres_db::{
     AnimeRelationsAndGraphInput, ApprovalDecision, CharacterAnime, CharacterAppearanceInput,
     CharacterMangaographyInput, DecideApprovalInput, DeleteAnimeInput, EpisodeCharacterInput,
-    EpisodeReference, Error, FetchOutcome, MAX_PAGE_BODY_BYTES, MangaographyPage, PageMoveInput,
-    PageObservation, PageResponse, PageSource, decide_approval, delete_anime,
-    find_entities_by_pages, list_anime_source_pages, list_character_anime, list_visible_episodes,
-    load_anime, load_character, load_episode, load_refresh_state, read_visible_anime,
-    read_visible_character, read_visible_episode, record_page_observation, relink_pages,
-    save_anime, save_character, save_episode,
+    EpisodeReference, Error, MAX_PAGE_BODY_BYTES, MangaographyPage, PageMoveInput, PageSource,
+    compress_page_body, decide_approval, delete_anime, find_entities_by_pages,
+    list_anime_source_pages, list_character_anime, list_visible_episodes, load_anime,
+    load_character, load_episode, load_refresh_state, read_visible_anime, read_visible_character,
+    read_visible_episode, relink_pages, save_anime, save_character, save_episode,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -32,13 +25,11 @@ use uuid::Uuid;
 use crate::support::{
     TestEventEncoder, build_anime_save, build_character_save, build_episode_save,
     build_full_anime_details, build_full_company, build_full_schedule_and_stats,
-    build_full_source_material, build_mal_relation, build_relations, insert_episode_with_mal_page,
+    build_full_source_material, build_linked_page_keys, build_mal_page_key, build_mal_relation,
+    build_relations, insert_entities_with_mal_pages, insert_episode_with_mal_page,
     insert_unmerged_anime, insert_unmerged_character, link_character_page, link_mal_anime_pages,
+    store_page_body,
 };
-
-fn build_mal_page_key(entity_type: EntityType, address: &str) -> PageKey {
-    PageKey::new(Provider::Mal, entity_type, address).expect("valid page key")
-}
 
 fn assert_corrupt_data(read_error: &Error, expected_texts: &[&str]) {
     assert!(read_error.is_corrupt_data(), "{read_error}");
@@ -48,34 +39,6 @@ fn assert_corrupt_data(read_error: &Error, expected_texts: &[&str]) {
             "expected {expected_text:?} in {read_error}"
         );
     }
-}
-
-/// Compresses zeros that decompress to one byte more than a load accepts.
-fn compress_oversized_body() -> Vec<u8> {
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-    encoder
-        .write_all(&vec![0; MAX_PAGE_BODY_BYTES + 1])
-        .expect("compress the body");
-    encoder.finish().expect("finish the body")
-}
-
-async fn store_page_body(pool: &PgPool, page_key: &PageKey) {
-    record_page_observation(
-        pool,
-        PageObservation {
-            page_key: page_key.clone(),
-            observed_at: Utc::now(),
-            outcome: FetchOutcome::Success {
-                responses: vec![PageResponse {
-                    request_name: "main".to_owned(),
-                    content_type: "application/json".to_owned(),
-                    body: b"{}".to_vec(),
-                }],
-            },
-        },
-    )
-    .await
-    .expect("store the page");
 }
 
 /// Links a page of a provider the lookup table lists and the code does not know.
@@ -102,19 +65,11 @@ async fn link_unknown_provider_page(pool: &PgPool, anime_id: Uuid) {
 
 #[sqlx::test(migrations = "./migrations")]
 async fn load_entity_unreadable_body_returns_corrupt_data_naming_page(pool: PgPool) {
-    let anime_id = insert_unmerged_anime(&pool).await;
-    link_mal_anime_pages(&pool, anime_id, &["21"]).await;
-    let (_, episode_id) = insert_episode_with_mal_page(&pool, 1, "21:1").await;
-    let character_id = insert_unmerged_character(&pool, "Luffy").await;
-    link_character_page(&pool, character_id, "mal", "40").await;
-    for (entity_type, address) in [
-        (EntityType::Anime, "21"),
-        (EntityType::Episode, "21:1"),
-        (EntityType::Character, "40"),
-    ] {
-        store_page_body(&pool, &build_mal_page_key(entity_type, address)).await;
+    let (anime_id, episode_id, character_id) = insert_entities_with_mal_pages(&pool).await;
+    for page_key in build_linked_page_keys() {
+        store_page_body(&pool, &page_key, b"{}".to_vec()).await;
     }
-    let oversized_body = compress_oversized_body();
+    let oversized_body = compress_page_body(&vec![0; MAX_PAGE_BODY_BYTES + 1]);
     assert!(
         oversized_body.len() < MAX_PAGE_BODY_BYTES / 900,
         "the stored body is small, got {} bytes",

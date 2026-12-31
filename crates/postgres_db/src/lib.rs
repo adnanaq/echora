@@ -133,6 +133,9 @@ pub use provider_page::{
     FetchOutcome, MAX_PAGE_BODY_BYTES, PageObservation, PageResponse, PageSource,
     record_page_observation,
 };
+#[cfg(feature = "test-util")]
+#[doc(inline)]
+pub use provider_page::{compress_page_body, hold_page_body_jobs};
 #[doc(inline)]
 pub use scheduling::{
     DueCursor, DueEntitiesQuery, DueEntityRecord, DuePageRecord, EntityPageRecord,
