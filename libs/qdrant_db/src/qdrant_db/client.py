@@ -297,7 +297,7 @@ class QdrantClient(VectorDBClient):
             documents: Documents with vectors and payloads to upsert.
             batch_size: Number of points per upsert request.
             max_retries: Retry attempts per batch for transient failures.
-            retry_delay: Initial backoff delay in seconds (doubles each retry).
+            retry_delay: Longest wait before the first retry, in seconds.
 
         Returns:
             Batch operation summary.
@@ -353,7 +353,7 @@ class QdrantClient(VectorDBClient):
             updates: Requested vector updates.
             dedup_policy: Duplicate handling strategy.
             max_retries: Retry attempts for transient failures.
-            retry_delay: Initial retry backoff delay in seconds.
+            retry_delay: Longest wait before the first retry, in seconds.
 
         Returns:
             Batch operation summary.
@@ -415,7 +415,7 @@ class QdrantClient(VectorDBClient):
             mode: ``merge`` or ``overwrite`` update mode.
             dedup_policy: Duplicate handling strategy.
             max_retries: Retry attempts for transient failures.
-            retry_delay: Initial retry backoff delay in seconds.
+            retry_delay: Longest wait before the first retry, in seconds.
 
         Returns:
             Batch operation summary.
@@ -615,7 +615,7 @@ class QdrantClient(VectorDBClient):
             operation: Zero-argument async callable performing the Qdrant call.
             error_message: Message used when wrapping non-recoverable failures.
             max_retries: Retry attempts for transient failures.
-            retry_delay: Initial backoff delay in seconds.
+            retry_delay: Longest wait before the first retry, in seconds.
 
         Raises:
             PermanentQdrantError: If retries are exhausted or a permanent error occurs.
