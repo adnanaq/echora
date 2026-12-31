@@ -233,7 +233,7 @@ What exists today, and what the plan above still needs:
 - **Episodes and characters** are processed by the stage 2 and stage 5 scripts (`process_stage2_episodes.py`, `process_stage5_characters.py`), which are removed afterwards. (ECHO-123)
   - ~~Episode processing moves into `MergeEpisode`. (ECHO-109)~~
   - ~~Character processing moves into `MergeCharacter`. (ECHO-110)~~
-- **Failed calls retry at the same moment.** The shared retry helper waits exactly 1, 2 or 4 seconds, so callers that fail together also retry together. The provider word maps are built again for every lookup. (ECHO-323)
+- ~~**Failed calls retry at the same moment.** The shared retry helper waits exactly 1, 2 or 4 seconds, so callers that fail together also retry together. The provider word maps are built again for every lookup. (ECHO-323)~~
 - **`utils/deduplication.py` in `libs/enrichment` has no caller.** Its semantic functions are removed first (ECHO-148). Only a test and the package's `__init__.py` use the other two, so the whole file can go.
 
 ### Not measured yet
