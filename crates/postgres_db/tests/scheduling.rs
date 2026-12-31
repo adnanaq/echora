@@ -12,9 +12,10 @@ use echora_domain::{
     EntityType, MAX_ON_DEMAND_REFRESH_AGE_YEARS, MAX_PAGE_SIZE, MAX_WINDOW_DAYS, PageKey, Provider,
 };
 use postgres_db::{
-    DueCursor, DueEntitiesQuery, RefreshOutcome, list_due_entities, list_due_pages,
-    list_entity_versions, list_requested_merges, list_upcoming_episodes, load_refresh_state,
-    read_episode_airing, record_refresh, save_anime,
+    DueCursor, DueEntitiesQuery, RefreshOutcome, SaveEpisodeInput, delete_episode,
+    list_due_entities, list_due_pages, list_entity_versions, list_requested_merges,
+    list_upcoming_episodes, load_refresh_state, mark_episode_aired, read_episode_airing,
+    record_refresh, save_anime, save_episode,
 };
 use sqlx::PgPool;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -22,8 +23,8 @@ use tracing_test::traced_test;
 use uuid::Uuid;
 
 use crate::support::{
-    TestEventEncoder, build_anime_save, insert_unmerged_anime, insert_unmerged_character,
-    link_character_page,
+    TestEventEncoder, build_anime_save, build_episode_save, insert_unmerged_anime,
+    insert_unmerged_character, link_character_page, read_scan_counts,
 };
 
 #[expect(
@@ -2076,6 +2077,135 @@ async fn list_upcoming_episodes_work_on_hiatus_is_listed_once_time_is_near(pool:
 }
 
 #[sqlx::test(migrations = "./migrations")]
+async fn list_upcoming_episodes_reads_no_notified_unmerged_or_deleted_episode(
+    pool_options: PgPoolOptions,
+    connect_options: PgConnectOptions,
+) {
+    // One connection, since PostgreSQL reports a session's own scans only once it flushes them.
+    let pool = pool_options
+        .max_connections(1)
+        .connect_with(connect_options)
+        .await
+        .expect("connect one session");
+    let now = read_transaction_now(&pool).await;
+    let anime_id = insert_unmerged_anime(&pool).await;
+    merge_test_anime(&pool, anime_id, "ONGOING").await;
+    let upcoming_episode =
+        insert_test_episode(&pool, anime_id, 1, Some(now + Duration::days(1)), true).await;
+    for fill_statement in [
+        "INSERT INTO anime (id, title, type, status, merged_at)
+         SELECT uuidv7(), 'Filler', 'TV', 'ONGOING', now() FROM generate_series(1, 2000)",
+        // Every episode airs in the window, and each has one reason not to be listed.
+        "INSERT INTO episode (id, anime_id, episode_number, aired_at,
+                              aired_notified_at, merged_at, deleted_at)
+         SELECT uuidv7(), work.id, number, now() + interval '1 day',
+                CASE WHEN number % 3 = 0 THEN now() END,
+                CASE WHEN number % 3 <> 1 THEN now() END,
+                CASE WHEN number % 3 = 2 THEN now() END
+         FROM anime work, generate_series(2, 10) AS number",
+        "ANALYZE",
+    ] {
+        sqlx::query(fill_statement)
+            .execute(&pool)
+            .await
+            .expect("fill the catalogue");
+    }
+    let (full_scan_before, index_before) = read_scan_counts(&pool, "episode").await;
+
+    let listed_episodes = list_upcoming_episodes(&pool, 7, 3)
+        .await
+        .expect("list upcoming episodes");
+
+    let (full_scan_after, index_after) = read_scan_counts(&pool, "episode").await;
+    assert_eq!(
+        listed_episodes
+            .iter()
+            .map(|episode| episode.episode_id)
+            .collect::<Vec<_>>(),
+        vec![Some(upcoming_episode)]
+    );
+    assert_eq!(full_scan_after, full_scan_before, "episode was scanned");
+    // The query reads one row, and the planner may probe a few more.
+    assert!(
+        index_after - index_before <= 10,
+        "episode read {} rows",
+        index_after - index_before
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn list_upcoming_episodes_follows_episode_through_merge_airing_postponement_and_delete(
+    pool_options: PgPoolOptions,
+    connect_options: PgConnectOptions,
+) {
+    // PostgreSQL reads a table this small in full, which would leave the index untested.
+    let pool = pool_options
+        .connect_with(connect_options.options([("enable_seqscan", "off")]))
+        .await
+        .expect("connect with full scans turned off");
+    let now = read_transaction_now(&pool).await;
+    let anime_id = insert_unmerged_anime(&pool).await;
+    merge_test_anime(&pool, anime_id, "ONGOING").await;
+    let aired_at = now - Duration::hours(1);
+    let episode_id = insert_test_episode(&pool, anime_id, 1, Some(aired_at), false).await;
+    assert!(list_upcoming_air_times(&pool).await.is_empty(), "unmerged");
+
+    let first_save = SaveEpisodeInput {
+        aired_at: Some(aired_at),
+        ..build_episode_save(episode_id, 1, "Episode 1")
+    };
+    let first_outcome = save_episode(&pool, &first_save, &TestEventEncoder)
+        .await
+        .expect("first merge of the episode");
+    assert_eq!(
+        list_upcoming_air_times(&pool).await,
+        vec![aired_at],
+        "merged"
+    );
+
+    mark_episode_aired(&pool, episode_id, None, &TestEventEncoder)
+        .await
+        .expect("announce the episode");
+    assert!(list_upcoming_air_times(&pool).await.is_empty(), "announced");
+
+    let postponed_to = now + Duration::days(3);
+    let postponed_save = SaveEpisodeInput {
+        expected_version: first_outcome.version,
+        aired_at: Some(postponed_to),
+        merged_record_hash: "1:postponed".to_owned(),
+        ..first_save
+    };
+    let postponed_outcome = save_episode(&pool, &postponed_save, &TestEventEncoder)
+        .await
+        .expect("postpone the episode");
+    assert_eq!(
+        list_upcoming_air_times(&pool).await,
+        vec![postponed_to],
+        "postponed"
+    );
+
+    delete_episode(
+        &pool,
+        episode_id,
+        postponed_outcome.version,
+        None,
+        &TestEventEncoder,
+    )
+    .await
+    .expect("delete the episode");
+    assert!(list_upcoming_air_times(&pool).await.is_empty(), "deleted");
+}
+
+async fn list_upcoming_air_times(pool: &PgPool) -> Vec<chrono::DateTime<Utc>> {
+    list_upcoming_episodes(pool, 7, 3)
+        .await
+        .expect("list upcoming episodes")
+        .into_iter()
+        .map(|episode| episode.expected_air_at)
+        .collect()
+}
+
+#[sqlx::test(migrations = "./migrations")]
 async fn list_upcoming_episodes_rerun_of_aired_episode_is_not_listed(pool: PgPool) {
     let now = read_transaction_now(&pool).await;
     let anime_id = insert_unmerged_anime(&pool).await;
@@ -2277,22 +2407,6 @@ async fn read_episode_airing_reports_hiatus_rollover_and_verified_refresh(pool: 
     assert_eq!(merged_airing.aired_at, Some(ep_aired));
     assert_eq!(merged_airing.expected_air_at, Some(ep_aired));
     assert!(merged_airing.has_aired_notification);
-}
-
-/// Reads how many rows full scans and index scans have read from `table` so far.
-async fn read_scan_counts(pool: &PgPool, table: &str) -> (i64, i64) {
-    sqlx::query("SELECT pg_stat_force_next_flush()")
-        .execute(pool)
-        .await
-        .expect("flush this session's statistics");
-    sqlx::query_as(
-        "SELECT seq_tup_read, COALESCE(idx_tup_fetch, 0)
-         FROM pg_stat_user_tables WHERE relname = $1",
-    )
-    .bind(table)
-    .fetch_one(pool)
-    .await
-    .expect("read scan counts")
 }
 
 #[sqlx::test(migrations = "./migrations")]

@@ -15,13 +15,14 @@ use postgres_db::{
     delete_episode, load_anime, read_visible_anime, save_anime,
 };
 use sqlx::PgPool;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use uuid::Uuid;
 
 use crate::support::{
     TestEventEncoder, build_anime_save, build_defined_term, build_full_anime_details,
     build_full_company, build_full_schedule_and_stats, build_full_source_material,
     build_mal_relation, count_outbox_events, insert_unmerged_anime, link_mal_anime_pages,
-    read_row_versions, refuse_commits_after_update,
+    read_row_versions, read_scan_counts, refuse_commits_after_update,
 };
 
 #[sqlx::test(migrations = "./migrations")]
@@ -80,6 +81,96 @@ async fn load_anime_returns_undeleted_then_deleted_known_episodes(pool: PgPool) 
         loaded_anime.known_episodes,
         vec![listed_episode, removed_episode]
     );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn load_anime_and_save_anime_read_only_episodes_of_their_work(
+    pool_options: PgPoolOptions,
+    connect_options: PgConnectOptions,
+) {
+    // One connection, since PostgreSQL reports a session's own scans only once it flushes them.
+    let pool = pool_options
+        .max_connections(1)
+        .connect_with(connect_options)
+        .await
+        .expect("connect one session");
+    let anime_id = insert_unmerged_anime(&pool).await;
+    let listed_episode = build_mal_episode(1, Some("21:1"));
+    let deleted_episode = build_mal_episode(2, None);
+    save_anime(
+        &pool,
+        &build_anime_save(
+            anime_id,
+            1,
+            "work-v1",
+            vec![listed_episode.clone(), deleted_episode.clone()],
+        ),
+        &TestEventEncoder,
+    )
+    .await
+    .expect("work save creates both episodes");
+    delete_episode(
+        &pool,
+        deleted_episode.episode_id,
+        1,
+        None,
+        &TestEventEncoder,
+    )
+    .await
+    .expect("delete episode 2");
+    for fill_statement in [
+        "INSERT INTO anime (id) SELECT uuidv7() FROM generate_series(1, 2000)",
+        "INSERT INTO episode (id, anime_id, episode_number)
+         SELECT uuidv7(), work.id, number FROM anime work, generate_series(3, 12) AS number
+         WHERE work.merged_at IS NULL",
+        "ANALYZE",
+    ] {
+        sqlx::query(fill_statement)
+            .execute(&pool)
+            .await
+            .expect("fill the catalogue");
+    }
+    let counts_before_load = read_scan_counts(&pool, "episode").await;
+
+    let loaded_anime = load_anime(&pool, anime_id).await.expect("load the work");
+
+    let counts_after_load = read_scan_counts(&pool, "episode").await;
+    assert_eq!(
+        loaded_anime.known_episodes,
+        vec![listed_episode.clone(), deleted_episode]
+    );
+
+    let new_episode = build_mal_episode(3, None);
+    save_anime(
+        &pool,
+        &build_anime_save(
+            anime_id,
+            loaded_anime.version,
+            "work-v2",
+            vec![listed_episode, new_episode.clone()],
+        ),
+        &TestEventEncoder,
+    )
+    .await
+    .expect("second save adds episode 3");
+
+    let counts_after_save = read_scan_counts(&pool, "episode").await;
+    assert!(!read_is_deleted(&pool, new_episode.episode_id).await);
+    for (operation, counts_before, counts_after) in [
+        ("load", counts_before_load, counts_after_load),
+        ("save", counts_after_load, counts_after_save),
+    ] {
+        assert_eq!(
+            counts_after.0, counts_before.0,
+            "{operation} scanned episode"
+        );
+        // Several statements read the work's two or three episodes, out of 20,000 rows.
+        assert!(
+            counts_after.1 - counts_before.1 <= 50,
+            "{operation} read {} episode rows",
+            counts_after.1 - counts_before.1
+        );
+    }
 }
 
 #[sqlx::test(migrations = "./migrations")]

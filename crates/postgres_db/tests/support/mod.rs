@@ -333,6 +333,22 @@ pub async fn read_row_versions<'table>(
     versions_by_table
 }
 
+/// Reads how many rows full scans and index scans have read from `table` so far.
+pub async fn read_scan_counts(pool: &PgPool, table: &str) -> (i64, i64) {
+    sqlx::query("SELECT pg_stat_force_next_flush()")
+        .execute(pool)
+        .await
+        .expect("flush this session's statistics");
+    sqlx::query_as(
+        "SELECT seq_tup_read, COALESCE(idx_tup_fetch, 0)
+         FROM pg_stat_user_tables WHERE relname = $1",
+    )
+    .bind(table)
+    .fetch_one(pool)
+    .await
+    .expect("read scan counts")
+}
+
 /// Builds a genre, tag, demographic, content warning or trait as the merge sends it.
 pub fn build_defined_term(key: &str, name: &str, provider_rank: i16) -> DefinedTerm {
     DefinedTerm {

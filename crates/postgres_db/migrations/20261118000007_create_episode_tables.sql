@@ -35,6 +35,9 @@ CREATE UNIQUE INDEX episode_number_uniq
   ON episode(anime_id, episode_number)
   WHERE deleted_at IS NULL;
 
+-- Loads and saves of a work read its deleted episodes too, which episode_number_uniq leaves out.
+CREATE INDEX episode_anime_id_idx ON episode(anime_id);
+
 CREATE INDEX episode_merge_requested_idx
   ON episode(merge_requested_at)
   WHERE merge_requested_at IS NOT NULL;
@@ -43,9 +46,13 @@ CREATE INDEX episode_refresh_order_idx
   ON episode((coalesce(next_refresh_at, '-infinity'::timestamptz)), id)
   WHERE deleted_at IS NULL;
 
+-- Merged episodes that have an air date and no aired notification yet.
 CREATE INDEX episode_aired_at_idx
   ON episode(aired_at)
-  WHERE aired_at IS NOT NULL;
+  WHERE aired_at IS NOT NULL
+    AND merged_at IS NOT NULL
+    AND deleted_at IS NULL
+    AND aired_notified_at IS NULL;
 
 CREATE VIEW episode_visible AS
   SELECT *
