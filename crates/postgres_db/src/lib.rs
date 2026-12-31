@@ -130,8 +130,12 @@ pub use outbox::{
 pub use outbox::{OutboxRowState, insert_test_outbox_row, read_outbox_row_state};
 #[doc(inline)]
 pub use provider_page::{
-    FetchOutcome, PageObservation, PageResponse, PageSource, record_page_observation,
+    FetchOutcome, MAX_PAGE_BODY_BYTES, PageObservation, PageResponse, PageSource,
+    record_page_observation,
 };
+#[cfg(feature = "test-util")]
+#[doc(inline)]
+pub use provider_page::{compress_page_body, hold_page_body_jobs};
 #[doc(inline)]
 pub use scheduling::{
     DueCursor, DueEntitiesQuery, DueEntityRecord, DuePageRecord, EntityPageRecord,
@@ -270,7 +274,7 @@ pub async fn run_migrations(database_url: &str) -> Result<(), Error> {
 /// # Errors
 ///
 /// Returns a database error when no connection can be acquired or the transaction cannot begin.
-pub(crate) async fn begin_read_snapshot(
+pub(crate) async fn begin_snapshot_transaction(
     pool: &PgPool,
 ) -> Result<Transaction<'static, Postgres>, Error> {
     Ok(pool

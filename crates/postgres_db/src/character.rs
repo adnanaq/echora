@@ -19,10 +19,10 @@ use tracing::Level;
 use uuid::Uuid;
 
 use crate::advisory_locks::LockMode;
-use crate::anime::{FieldCorrectionRecord, LoadedSourcePage, decompress_body};
+use crate::anime::{FieldCorrectionRecord, LoadedSourcePage};
 use crate::anime_details::sort_unique_strings;
 use crate::anime_relations::{SourceMaterialXref, lock_anime_pages, lock_source_material_xrefs};
-use crate::begin_read_snapshot;
+use crate::begin_snapshot_transaction;
 use crate::defined_term::{
     DefinedTerm, DefinedTermTable, build_defined_term_columns, upsert_defined_terms,
     validate_defined_terms,
@@ -30,10 +30,10 @@ use crate::defined_term::{
 use crate::error::ErrorKind;
 use crate::outbox::{EventEncoder, OutboxEvent, insert_outbox_event, insert_outbox_events};
 use crate::provider_page::{
-    NamedPageDetails, collect_named_page_details, record_page_sources,
-    record_referenced_page_sources,
+    CompressedPage, CompressedResponse, NamedPageDetails, collect_named_page_details,
+    decompress_pages, record_page_sources, record_referenced_page_sources,
 };
-use crate::{Error, PageResponse, PageSource};
+use crate::{Error, PageSource};
 
 /// A work a character's pages name, by the work's page, with the character's role there.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,13 +161,14 @@ pub struct SaveCharacterOutcome {
 /// # Errors
 ///
 /// Returns [`Error::is_not_found`] when `character_id` does not exist or is deleted,
-/// [`Error::is_corrupt_data`] when a stored page key or body cannot be read, or a database error
-/// when a query fails.
+/// [`Error::is_corrupt_data`] when a stored page key cannot be read or a stored body is damaged
+/// or over [`MAX_PAGE_BODY_BYTES`](crate::MAX_PAGE_BODY_BYTES), or a database error when a query
+/// fails.
 pub async fn load_character(
     pool: &PgPool,
     character_id: Uuid,
 ) -> Result<LoadCharacterOutcome, Error> {
-    let mut tx = begin_read_snapshot(pool).await?;
+    let mut tx = begin_snapshot_transaction(pool).await?;
 
     let version = sqlx::query_scalar!(
         "SELECT version FROM character WHERE id = $1 AND deleted_at IS NULL",
@@ -183,7 +184,7 @@ pub async fn load_character(
 
     Ok(LoadCharacterOutcome {
         version,
-        source_pages,
+        source_pages: decompress_pages(source_pages).await?,
         corrections,
     })
 }
@@ -195,11 +196,11 @@ pub async fn load_character(
 /// # Errors
 ///
 /// Returns a database error when a query fails, or a corrupt-data error when a stored page key
-/// or body cannot be read.
+/// cannot be read.
 async fn load_character_pages(
     tx: &mut Transaction<'_, Postgres>,
     character_id: Uuid,
-) -> Result<Vec<LoadedSourcePage>, Error> {
+) -> Result<Vec<CompressedPage>, Error> {
     let linked_rows = sqlx::query!(
         r#"
         SELECT
@@ -241,7 +242,7 @@ async fn load_character_pages(
         let responses = responses_by_page
             .remove(&(row.provider, row.address))
             .unwrap_or_default();
-        pages.push(LoadedSourcePage {
+        pages.push(CompressedPage {
             page_key,
             fetched_at,
             is_dead: row.is_dead,
@@ -252,16 +253,16 @@ async fn load_character_pages(
     Ok(pages)
 }
 
-/// Loads the decompressed responses of a character's pages, grouped by page.
+/// Loads the compressed responses of a character's pages, grouped by page.
 ///
 /// # Errors
 ///
 /// Returns a database error when the query fails, or a corrupt-data error when a stored page's
-/// provider or entity type is unknown or a stored body cannot be decompressed.
+/// provider is unknown.
 async fn load_character_responses_by_page(
     tx: &mut Transaction<'_, Postgres>,
     character_id: Uuid,
-) -> Result<HashMap<(Provider, String), Vec<PageResponse>>, Error> {
+) -> Result<HashMap<(Provider, String), Vec<CompressedResponse>>, Error> {
     let response_rows = sqlx::query!(
         r#"
         SELECT
@@ -289,20 +290,16 @@ async fn load_character_responses_by_page(
         )
     })?;
 
-    let mut responses_by_page: HashMap<(Provider, String), Vec<PageResponse>> = HashMap::new();
+    let mut responses_by_page: HashMap<(Provider, String), Vec<CompressedResponse>> =
+        HashMap::new();
     for row in response_rows {
-        let body = decompress_body(
-            &row.body,
-            &row.request_name,
-            format_args!("{}:character:{}", row.provider, row.address),
-        )?;
         responses_by_page
             .entry((row.provider, row.address))
             .or_default()
-            .push(PageResponse {
+            .push(CompressedResponse {
                 request_name: row.request_name,
                 content_type: row.content_type,
-                body,
+                compressed_body: row.body,
             });
     }
     Ok(responses_by_page)

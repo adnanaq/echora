@@ -1,15 +1,12 @@
 //! Work loading and version-checked saving, with the save's outbox events.
 
 use std::collections::HashMap;
-use std::fmt;
-use std::io::Read as _;
 
 use chrono::{DateTime, Utc};
 use echora_domain::{
     AnimeRating, AnimeSeason, AnimeStatus, AnimeType, CatalogueChange, EntityType, PageKey,
     Provider, SourceMaterialType,
 };
-use flate2::read::GzDecoder;
 use sqlx::{PgPool, Postgres, Transaction};
 use tracing::Level;
 use uuid::Uuid;
@@ -22,12 +19,15 @@ use crate::episode_sync::{
 };
 use crate::error::ErrorKind;
 use crate::outbox::{EventEncoder, OutboxEvent, insert_outbox_events};
-use crate::provider_page::{record_page_sources, record_referenced_page_sources};
+use crate::provider_page::{
+    CompressedPage, CompressedResponse, decompress_pages, record_page_sources,
+    record_referenced_page_sources,
+};
 use crate::{
     AnimeDetailsInput, AnimeRelationsAndGraphInput, AnimeScheduleAndStatsInput, EpisodeReference,
     Error, PageResponse, PageSource,
 };
-use crate::{begin_read_snapshot, read_transaction_time};
+use crate::{begin_snapshot_transaction, read_transaction_time};
 
 /// Minimum valid release year stored in `anime.year`.
 pub(crate) const MIN_ANIME_YEAR: i16 = 1900;
@@ -198,12 +198,13 @@ pub struct SaveAnimeOutcome {
 /// # Errors
 ///
 /// Returns [`Error::is_not_found`] when `anime_id` does not exist or is deleted,
-/// [`Error::is_corrupt_data`] when a stored page key, URL or body cannot be read, or a database
-/// error when a query fails.
+/// [`Error::is_corrupt_data`] when a stored page key or URL cannot be read or a stored body is
+/// damaged or over [`MAX_PAGE_BODY_BYTES`](crate::MAX_PAGE_BODY_BYTES), or a database error when
+/// a query fails.
 pub async fn load_anime(pool: &PgPool, anime_id: Uuid) -> Result<LoadAnimeOutcome, Error> {
     // Read version, linked page metadata, response bodies, and corrections from
     // one consistent snapshot so concurrent store_page calls cannot mix fields.
-    let mut tx = begin_read_snapshot(pool).await?;
+    let mut tx = begin_snapshot_transaction(pool).await?;
 
     let version = sqlx::query_scalar!(
         r#"
@@ -224,7 +225,7 @@ pub async fn load_anime(pool: &PgPool, anime_id: Uuid) -> Result<LoadAnimeOutcom
 
     Ok(LoadAnimeOutcome {
         version,
-        source_pages,
+        source_pages: decompress_pages(source_pages).await?,
         partial_source_pages,
         corrections,
         known_episodes,
@@ -238,11 +239,11 @@ pub async fn load_anime(pool: &PgPool, anime_id: Uuid) -> Result<LoadAnimeOutcom
 /// # Errors
 ///
 /// Returns a database error when a query fails, or a corrupt-data error when a stored page key
-/// no longer passes validation or a stored body cannot be decompressed.
+/// no longer passes validation.
 async fn load_linked_pages(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-) -> Result<(Vec<LoadedSourcePage>, Vec<PageKey>), Error> {
+) -> Result<(Vec<CompressedPage>, Vec<PageKey>), Error> {
     let source_rows = sqlx::query!(
         r#"
         SELECT
@@ -279,7 +280,7 @@ async fn load_linked_pages(
         let responses = responses_by_page
             .remove(&(row.provider, row.entity_type, row.address))
             .unwrap_or_default();
-        source_pages.push(LoadedSourcePage {
+        source_pages.push(CompressedPage {
             page_key,
             fetched_at,
             is_dead: row.is_dead,
@@ -317,16 +318,16 @@ async fn load_linked_pages(
     Ok((source_pages, partial_source_pages))
 }
 
-/// Loads the decompressed responses of a work's source pages, grouped by page.
+/// Loads the compressed responses of a work's source pages, grouped by page.
 ///
 /// # Errors
 ///
 /// Returns a database error when the query fails, or a corrupt-data error when a stored page's
-/// provider or entity type is unknown or a stored body cannot be decompressed.
+/// provider or entity type is unknown.
 async fn load_source_responses_by_page(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-) -> Result<HashMap<(Provider, EntityType, String), Vec<PageResponse>>, Error> {
+) -> Result<HashMap<(Provider, EntityType, String), Vec<CompressedResponse>>, Error> {
     let response_rows = sqlx::query!(
         r#"
         SELECT
@@ -355,21 +356,16 @@ async fn load_source_responses_by_page(
         )
     })?;
 
-    let mut responses_by_page: HashMap<(Provider, EntityType, String), Vec<PageResponse>> =
+    let mut responses_by_page: HashMap<(Provider, EntityType, String), Vec<CompressedResponse>> =
         HashMap::new();
     for row in response_rows {
-        let body = decompress_body(
-            &row.body,
-            &row.request_name,
-            format_args!("{}:anime:{}", row.provider, row.address),
-        )?;
         responses_by_page
             .entry((row.provider, row.entity_type, row.address))
             .or_default()
-            .push(PageResponse {
+            .push(CompressedResponse {
                 request_name: row.request_name,
                 content_type: row.content_type,
-                body,
+                compressed_body: row.body,
             });
     }
     Ok(responses_by_page)
@@ -829,33 +825,8 @@ fn validate_save_input(input: &SaveAnimeInput) -> Result<(), Error> {
     Ok(())
 }
 
-/// Decompresses the stored gzip body of response `request_name` of page `page_key`.
-///
-/// # Errors
-///
-/// Returns a corrupt-data error naming the response and the page when the body is not valid
-/// gzip.
-pub(crate) fn decompress_body(
-    compressed: &[u8],
-    request_name: &str,
-    page_key: impl fmt::Display,
-) -> Result<Vec<u8>, Error> {
-    let mut body = Vec::new();
-    GzDecoder::new(compressed)
-        .read_to_end(&mut body)
-        .map_err(|err| {
-            Error::corrupt_data_with_source(
-                format!("body of response {request_name:?} of page {page_key}"),
-                err,
-            )
-        })?;
-    Ok(body)
-}
-
 #[cfg(test)]
 mod tests {
-    use std::io::Write as _;
-
     use super::*;
     use crate::provider_page::{
         FetchOutcome, PageObservation, PageResponse, record_page_observation,
@@ -865,8 +836,6 @@ mod tests {
     use echora_domain::AnimeImageType;
     use echora_protos::events_proto::v1::{AnimeStatusChangedNotification, CatalogueEvent};
     use echora_protos::shared_proto::v1::AnimeStatus as ProtoAnimeStatus;
-    use flate2::Compression;
-    use flate2::write::GzEncoder;
     use prost::Message as _;
 
     fn sample_save_input(anime_id: Uuid, expected_version: i64) -> SaveAnimeInput {
@@ -1027,38 +996,6 @@ mod tests {
             assert!(
                 unknown_status.parse::<AnimeStatus>().is_err(),
                 "{unknown_status:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn decompress_body_damaged_gzip_returns_corrupt_data_keeping_decoder_error() {
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-        encoder
-            .write_all(b"{\"mal_id\":21}")
-            .expect("compress the body");
-        let compressed = encoder.finish().expect("finish the body");
-        assert_eq!(
-            decompress_body(&compressed, "main", "mal:anime:21")
-                .ok()
-                .as_deref(),
-            Some(b"{\"mal_id\":21}".as_slice())
-        );
-
-        let truncated = &compressed[..compressed.len() - 1];
-        let mut wrong_checksum = compressed.clone();
-        let checksum_start = wrong_checksum.len() - 8;
-        wrong_checksum[checksum_start] ^= 0xff;
-        for damaged_body in [b"not-gzip".as_slice(), b"", truncated, &wrong_checksum] {
-            let decode_error = decompress_body(damaged_body, "main", "mal:anime:21")
-                .expect_err("the body is damaged");
-            assert!(decode_error.is_corrupt_data(), "{damaged_body:?}");
-            assert!(decode_error.to_string().starts_with(
-                "corrupt stored data: body of response \"main\" of page mal:anime:21: "
-            ));
-            assert!(
-                std::error::Error::source(&decode_error)
-                    .is_some_and(<dyn std::error::Error>::is::<std::io::Error>)
             );
         }
     }

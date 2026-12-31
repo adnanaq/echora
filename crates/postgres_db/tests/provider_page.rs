@@ -16,8 +16,9 @@ use echora_domain::{
 };
 use postgres_db::{
     AnimeSourceMaterial, CharacterAppearanceInput, CharacterMangaographyInput,
-    EpisodeCharacterInput, EpisodeReference, FetchOutcome, MangaographyPage, PageObservation,
-    PageResponse, PageSource, SaveAnimeInput, SourceMaterialXref, record_page_observation,
+    EpisodeCharacterInput, EpisodeReference, FetchOutcome, LoadedSourcePage, MAX_PAGE_BODY_BYTES,
+    MangaographyPage, PageObservation, PageResponse, PageSource, SaveAnimeInput,
+    SourceMaterialXref, load_anime, load_character, load_episode, record_page_observation,
     save_anime, save_character, save_episode,
 };
 use sqlx::{PgPool, Postgres, Transaction};
@@ -29,8 +30,9 @@ use uuid::Uuid;
 
 use crate::support::{
     TestEventEncoder, build_anime_save, build_character_save, build_episode_save,
-    build_mal_page_source, build_mal_relation, build_relations, insert_episode_with_mal_page,
-    insert_unmerged_anime, insert_unmerged_character, link_character_page, link_mal_anime_pages,
+    build_mal_page_key, build_mal_page_source, build_mal_relation, build_relations,
+    insert_entities_with_mal_pages, insert_episode_with_mal_page, insert_unmerged_anime,
+    insert_unmerged_character, link_character_page, link_mal_anime_pages, store_page_body,
     wait_until_save_awaits_page_lock,
 };
 
@@ -1178,4 +1180,140 @@ async fn save_character_does_not_wait_for_other_character_naming_same_manga_page
         .commit()
         .await
         .expect("release the manga page");
+}
+
+/// Stores three responses for a page, given out of name order, whose bodies name the page.
+async fn store_named_responses(pool: &PgPool, page_key: &PageKey) {
+    let responses = ["main", "episodes", "characters"]
+        .map(|request_name| PageResponse {
+            request_name: request_name.to_owned(),
+            content_type: format!("text/{request_name}"),
+            body: format!("{page_key} {request_name}").into_bytes(),
+        })
+        .to_vec();
+    record_page_observation(
+        pool,
+        PageObservation {
+            page_key: page_key.clone(),
+            observed_at: Utc::now(),
+            outcome: FetchOutcome::Success { responses },
+        },
+    )
+    .await
+    .expect("store the page");
+}
+
+fn assert_named_responses(source_pages: &[LoadedSourcePage], expected_keys: &[&str]) {
+    let loaded_keys: Vec<String> = source_pages
+        .iter()
+        .map(|page| page.page_key.to_string())
+        .collect();
+    assert_eq!(loaded_keys, expected_keys);
+    for page in source_pages {
+        let expected_responses =
+            ["characters", "episodes", "main"].map(|request_name| PageResponse {
+                request_name: request_name.to_owned(),
+                content_type: format!("text/{request_name}"),
+                body: format!("{} {request_name}", page.page_key).into_bytes(),
+            });
+        assert_eq!(page.responses, expected_responses, "{}", page.page_key);
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn record_page_observation_body_size_limit_stores_loadable_body_and_refuses_larger_one(
+    pool: PgPool,
+) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    link_mal_anime_pages(&pool, anime_id, &["21"]).await;
+    let page_key = build_mal_page_key(EntityType::Anime, "21");
+    let mut body = vec![0; MAX_PAGE_BODY_BYTES];
+    store_page_body(&pool, &page_key, body.clone()).await;
+
+    body.push(0);
+    let size_error = record_page_observation(
+        &pool,
+        PageObservation {
+            page_key,
+            observed_at: Utc::now(),
+            outcome: build_success(&body),
+        },
+    )
+    .await
+    .expect_err("the body is one byte too large");
+    assert!(size_error.is_invalid_argument(), "{size_error}");
+    assert!(
+        size_error.to_string().contains(
+            "body of page response \"main\" has 67108865 bytes, expected at most 67108864"
+        ),
+        "{size_error}"
+    );
+
+    body.pop();
+    let loaded_work = load_anime(&pool, anime_id).await.expect("load the work");
+    let loaded_body = &loaded_work.source_pages[0].responses[0].body;
+    assert!(
+        *loaded_body == body,
+        "the body came back changed, with {} bytes",
+        loaded_body.len()
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn load_entity_several_pages_returns_own_responses_of_each_page_in_order(pool: PgPool) {
+    let (anime_id, episode_id, character_id) = insert_entities_with_mal_pages(&pool).await;
+    link_character_page(&pool, character_id, "anilist", "40").await;
+    for (entity_type, entity_id, address) in
+        [("anime", anime_id, "22"), ("episode", episode_id, "221")]
+    {
+        sqlx::query(
+            "INSERT INTO provider_page (provider, entity_type, address)
+             VALUES ('anilist', $1, $2)",
+        )
+        .bind(entity_type)
+        .bind(address)
+        .execute(&pool)
+        .await
+        .expect("insert the page");
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO {entity_type}_source ({entity_type}_id, provider, entity_type, address)
+             VALUES ($1, 'anilist', $2, $3)"
+        )))
+        .bind(entity_id)
+        .bind(entity_type)
+        .bind(address)
+        .execute(&pool)
+        .await
+        .expect("link the page");
+    }
+    for page_text in [
+        "mal:anime:21",
+        "anilist:anime:22",
+        "mal:episode:21:1",
+        "anilist:episode:221",
+        "mal:character:40",
+        "anilist:character:40",
+    ] {
+        store_named_responses(&pool, &page_text.parse().expect("valid page key")).await;
+    }
+
+    let anime_outcome = load_anime(&pool, anime_id).await.expect("load the work");
+    assert_named_responses(
+        &anime_outcome.source_pages,
+        &["anilist:anime:22", "mal:anime:21"],
+    );
+    let episode_outcome = load_episode(&pool, episode_id)
+        .await
+        .expect("load the episode");
+    assert_named_responses(
+        &episode_outcome.source_pages,
+        &["anilist:episode:221", "mal:episode:21:1"],
+    );
+    let character_outcome = load_character(&pool, character_id)
+        .await
+        .expect("load the character");
+    assert_named_responses(
+        &character_outcome.source_pages,
+        &["anilist:character:40", "mal:character:40"],
+    );
 }

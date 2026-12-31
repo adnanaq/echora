@@ -16,6 +16,7 @@ use echora_protos::postgres_service_proto::v1::{
     RelinkPagesRequest, StorePageRequest,
 };
 use echora_protos::shared_proto::v1::EntityType as ProtoEntityType;
+use postgres_db::{MAX_PAGE_BODY_BYTES, compress_page_body};
 use sqlx::PgPool;
 use tonic::{Code, Request, Status};
 use uuid::Uuid;
@@ -23,7 +24,8 @@ use uuid::Uuid;
 use crate::support::{
     EPISODE_PAGE_ADDRESS, WORK_PAGE_ADDRESS, build_anime_save_request,
     build_character_save_request, build_episode_save_request, build_listed_episode,
-    build_main_response, build_page_key, build_proto_timestamp, build_service, build_stored_page,
+    build_main_response, build_page_key, build_proto_timestamp, build_service,
+    build_store_page_request, build_stored_page, create_anime_with_pages, create_listed_episode,
     insert_character_with_page, insert_unmerged_anime,
 };
 
@@ -122,6 +124,81 @@ async fn read_rpcs_unreadable_stored_value_returns_data_loss_naming_entity(pool:
         assert_eq!(status.code(), Code::DataLoss, "{status}");
         assert!(status.message().starts_with("corrupt stored data: "));
         assert!(status.message().contains(&expected_field), "{status}");
+    }
+}
+
+#[sqlx::test(migrations = "../postgres_db/migrations")]
+async fn load_rpcs_unreadable_body_returns_data_loss_naming_page(pool: PgPool) {
+    let service = build_service(pool.clone());
+    let anime_id = Uuid::now_v7();
+    let anime_page = build_page_key(ProtoEntityType::Anime, WORK_PAGE_ADDRESS);
+    create_anime_with_pages(&service, anime_id, vec![anime_page.clone()]).await;
+    let (_, episode_id) = create_listed_episode(&service, &pool).await;
+    let character_id = insert_character_with_page(&pool, "40").await;
+    for page_key in [
+        anime_page,
+        build_page_key(ProtoEntityType::Episode, EPISODE_PAGE_ADDRESS),
+        build_page_key(ProtoEntityType::Character, "40"),
+    ] {
+        service
+            .store_page(build_store_page_request(page_key))
+            .await
+            .expect("store the page");
+    }
+
+    for (unreadable_body, expected_reason) in [
+        (b"not gzip".to_vec(), "unexpected end of file"),
+        (
+            compress_page_body(&vec![0; MAX_PAGE_BODY_BYTES + 1]),
+            "decompresses to more than 67108864 bytes",
+        ),
+    ] {
+        sqlx::query("UPDATE provider_page_response SET body = $1")
+            .bind(unreadable_body)
+            .execute(&pool)
+            .await
+            .expect("damage the stored bodies");
+
+        let refused_loads = [
+            (
+                service
+                    .load_anime(Request::new(LoadAnimeRequest {
+                        anime_id: anime_id.to_string(),
+                    }))
+                    .await
+                    .err(),
+                format!("mal:anime:{WORK_PAGE_ADDRESS}"),
+            ),
+            (
+                service
+                    .load_episode(Request::new(LoadEpisodeRequest {
+                        episode_id: episode_id.to_string(),
+                    }))
+                    .await
+                    .err(),
+                format!("mal:episode:{EPISODE_PAGE_ADDRESS}"),
+            ),
+            (
+                service
+                    .load_character(Request::new(LoadCharacterRequest {
+                        character_id: character_id.to_string(),
+                    }))
+                    .await
+                    .err(),
+                "mal:character:40".to_owned(),
+            ),
+        ];
+        for (refused_status, page_text) in refused_loads {
+            let status = refused_status.expect("the stored body is unreadable");
+            assert_eq!(status.code(), Code::DataLoss, "{status}");
+            assert_eq!(
+                status.message(),
+                format!(
+                    "corrupt stored data: body of response \"main\" of page {page_text}: \
+                     {expected_reason}"
+                )
+            );
+        }
     }
 }
 

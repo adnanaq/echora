@@ -60,8 +60,8 @@ Every paged list takes a `page_size` from 1 to `echora_domain::MAX_PAGE_SIZE`, a
 
 - `is_not_found()` for a missing or deleted entity;
 - `is_version_conflict()` for a stale `expected_version`, or a serialization failure;
-- `is_invalid_argument()` for input that breaks a rule, or text PostgreSQL cannot store, such as a NUL byte;
-- `is_corrupt_data()` for a stored value that cannot be read, such as an unknown provider, an invalid page address or a damaged page body. The message names the entity and field. A column the query itself reads wrongly, such as an unexpected `NULL`, is `is_database()` instead;
+- `is_invalid_argument()` for input that breaks a rule, such as a page body over `MAX_PAGE_BODY_BYTES` (64 MiB), or text PostgreSQL cannot store, such as a NUL byte;
+- `is_corrupt_data()` for a stored value that cannot be read, such as an unknown provider, an invalid page address, a damaged page body or one that decompresses to more than `MAX_PAGE_BODY_BYTES`. The message names the entity and field. A column the query itself reads wrongly, such as an unexpected `NULL`, is `is_database()` instead;
 - `is_precondition_failed()` for stored state conflicts, such as a page already owned by another work, a work already deleted with a different merge target, a delete PostgreSQL refuses because other rows name the row, or an exclusion violation;
 - `is_unique_violation()` and `is_foreign_key_violation()` for constraints PostgreSQL enforced;
 - `is_unavailable()` for a failure that passes by itself: no free connection, a lost connection, PostgreSQL's connection limit, a connection PgBouncer closed, a database shutdown, a lock timeout or a deadlock. A deadlock is never a version conflict, so it stays visible. PgBouncer reports its own failures as `08P01` with severity `FATAL`. PostgreSQL sends the same code as `ERROR` for a wrong number of parameters, which is a fault in this crate and stays `is_database()`;
@@ -83,6 +83,7 @@ When `RUST_BACKTRACE` is set, the error also captures a backtrace and prints it 
 - `test-util` adds what only tests call. It is never turned on outside tests.
   - `Error::not_found`, `Error::invalid_argument`, `Error::corrupt_data`, `Error::version_conflict`, `Error::precondition_failed`, `Error::unique_violation`, `Error::foreign_key_violation` and `Error::statement_timeout` let other crates' tests build those errors.
   - `insert_test_outbox_row`, `read_outbox_row_state` and the `OutboxRowState` it returns are shared by the outbox tests here and the relay's tests in `postgres_service`.
+  - `compress_page_body` compresses a body as it is stored, for tests that put a damaged or oversized one in the database, and `hold_page_body_jobs` keeps every page body job from starting.
   - `link_anime_source_page` links one page to a work, `delete_episode` soft-deletes one episode, and `list_character_anime` lists the stored works a character appears in. Production links pages through `create_anime` and `relink_pages`, deletes episodes through `save_anime` and `delete_anime`, and lists a character's works through `read_visible_character`.
 
 ## Tests
@@ -91,6 +92,7 @@ Unit tests sit beside the code they test. Integration tests are in `tests/`, one
 
 - A test fails when PostgreSQL would cut a table, index or constraint name at its 63-byte limit, so a long generated name is named explicitly in its migration.
 - `#[sqlx::test]` builds its own pool without time limits, so `tests/connection_limits.rs` opens the pools it checks with `connect_pool`.
+- The number of page body jobs is limited for the whole process, so the tests that take every job are alone in `tests/page_body_job_limit.rs`.
 - Saves that share rows are tested running at the same moment, so a change to the lock order shows up as a deadlock in the tests.
 
 ```bash

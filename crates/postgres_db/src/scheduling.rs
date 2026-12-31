@@ -24,7 +24,7 @@ use sqlx::postgres::types::PgInterval;
 use uuid::Uuid;
 
 use crate::error::ErrorKind;
-use crate::{Error, begin_read_snapshot};
+use crate::{Error, begin_snapshot_transaction};
 
 /// Longest wait, in hours, before a failed page or a failed refresh is tried again.
 ///
@@ -172,7 +172,7 @@ pub async fn load_refresh_state(
     entity_type: EntityType,
     entity_id: Uuid,
 ) -> Result<RefreshStateRecord, Error> {
-    let mut tx = begin_read_snapshot(pool).await?;
+    let mut tx = begin_snapshot_transaction(pool).await?;
     let entity_row = sqlx::query!(
         r#"
         SELECT merge_version,

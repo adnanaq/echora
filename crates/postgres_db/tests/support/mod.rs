@@ -12,7 +12,7 @@ pub mod event_encoder;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{NaiveDate, NaiveTime};
+use chrono::{NaiveDate, NaiveTime, Utc};
 use echora_domain::{
     AnimeImageType, AnimeRating, AnimeRelationType, AnimeSeason, AnimeStatus, AnimeType,
     CompanyRole, EntityType, PageKey, Provider, SourceMaterialRelationType, SourceMaterialType,
@@ -22,14 +22,15 @@ use postgres_db::{
     AnimeHiatus, AnimeImage, AnimeRelationInput, AnimeRelationsAndGraphInput,
     AnimeScheduleAndStatsInput, AnimeSourceMaterial, AnimeStatistics, AnimeStreamingSource,
     AnimeTheme, AnimeThemeSong, AnimeTitle, AnimeTrailer, CompanyXref, DefinedTerm, EpisodeRange,
-    EpisodeReference, PageSource, SaveAnimeInput, SaveCharacterInput, SaveEpisodeInput,
-    SourceMaterialXref,
+    EpisodeReference, FetchOutcome, PageObservation, PageResponse, PageSource, SaveAnimeInput,
+    SaveCharacterInput, SaveEpisodeInput, SourceMaterialXref, record_page_observation,
 };
 use sqlx::PgPool;
 use tokio::task::JoinHandle;
 use url::Url;
 use uuid::Uuid;
 
+#[allow(unused_imports, reason = "some test binaries save nothing")]
 pub use event_encoder::TestEventEncoder;
 
 /// Inserts a work that exists only as an ID, as the seed load creates it.
@@ -137,6 +138,51 @@ pub async fn link_mal_anime_pages(pool: &PgPool, anime_id: Uuid, source_addresse
         .await
         .expect("link source page");
     }
+}
+
+/// Inserts an unmerged work, episode and character, each linked to its page of
+/// [`build_linked_page_keys`], which is never fetched.
+///
+/// Returns the work's, the episode's and the character's IDs.
+pub async fn insert_entities_with_mal_pages(pool: &PgPool) -> (Uuid, Uuid, Uuid) {
+    let anime_id = insert_unmerged_anime(pool).await;
+    link_mal_anime_pages(pool, anime_id, &["21"]).await;
+    let (_, episode_id) = insert_episode_with_mal_page(pool, 1, "21:1").await;
+    let character_id = insert_unmerged_character(pool, "Luffy").await;
+    link_character_page(pool, character_id, "mal", "40").await;
+    (anime_id, episode_id, character_id)
+}
+
+pub fn build_linked_page_keys() -> [PageKey; 3] {
+    [
+        build_mal_page_key(EntityType::Anime, "21"),
+        build_mal_page_key(EntityType::Episode, "21:1"),
+        build_mal_page_key(EntityType::Character, "40"),
+    ]
+}
+
+pub fn build_mal_page_key(entity_type: EntityType, address: &str) -> PageKey {
+    PageKey::new(Provider::Mal, entity_type, address).expect("valid page key")
+}
+
+/// Stores a successful fetch of `page_key` with `body` as its only response, `main`.
+pub async fn store_page_body(pool: &PgPool, page_key: &PageKey, body: Vec<u8>) {
+    record_page_observation(
+        pool,
+        PageObservation {
+            page_key: page_key.clone(),
+            observed_at: Utc::now(),
+            outcome: FetchOutcome::Success {
+                responses: vec![PageResponse {
+                    request_name: "main".to_owned(),
+                    content_type: "application/json".to_owned(),
+                    body,
+                }],
+            },
+        },
+    )
+    .await
+    .expect("store the page");
 }
 
 /// Builds MAL's claim that a work relates as `relation_type` to the work page at `address`,

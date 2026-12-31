@@ -29,7 +29,7 @@ use crate::error::ErrorKind;
 use crate::graph_projection::recompute_anime_pair_graph_edges;
 use crate::outbox::{EventEncoder, OutboxEvent, insert_outbox_event};
 use crate::provider_page::parse_page_key;
-use crate::{Error, begin_read_snapshot, read_transaction_time};
+use crate::{Error, begin_snapshot_transaction, read_transaction_time};
 
 /// Maximum retry attempts when a work's source pages change concurrently before delete locks settle.
 const MAX_DELETE_LOCK_ATTEMPTS: usize = 3;
@@ -229,7 +229,7 @@ pub async fn find_entities_by_pages(
         return Ok(Vec::new());
     }
 
-    let mut transaction = begin_read_snapshot(pool).await?;
+    let mut transaction = begin_snapshot_transaction(pool).await?;
     let page_owners = query_page_owner_records(&mut transaction, page_keys).await?;
     transaction.commit().await?;
     Ok(page_owners)
@@ -276,7 +276,7 @@ pub async fn list_anime_source_pages(
             anime_ids.len()
         ))));
     }
-    let mut transaction = begin_read_snapshot(pool).await?;
+    let mut transaction = begin_snapshot_transaction(pool).await?;
     let source_rows = sqlx::query!(
         r#"
         SELECT link.anime_id,

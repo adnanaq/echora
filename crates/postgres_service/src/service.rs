@@ -12,8 +12,8 @@ use opentelemetry::global;
 use opentelemetry::metrics::Gauge;
 use postgres_db::{
     ApprovalDecision, DecideApprovalInput, DueCursor, DueEntitiesQuery, EpisodeListEntry,
-    FetchOutcome, FieldCorrectionRecord, LoadedSourcePage, PageObservation, PageResponse,
-    PageSource, RefreshOutcome, create_anime, decide_approval, delete_anime,
+    FetchOutcome, FieldCorrectionRecord, LoadedSourcePage, MAX_PAGE_BODY_BYTES, PageObservation,
+    PageResponse, PageSource, RefreshOutcome, create_anime, decide_approval, delete_anime,
     find_entities_by_pages, list_anime_source_pages, list_due_entities, list_due_pages,
     list_entity_versions, list_requested_merges, list_upcoming_episodes, list_visible_episodes,
     load_anime, load_character, load_episode, load_refresh_state, mark_episode_aired,
@@ -72,6 +72,11 @@ use shared_proto::v1::{
 
 /// Maximum gRPC message size (64 MiB) for RPCs carrying raw provider page bodies.
 pub const MAX_PAGE_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
+
+const _: () = assert!(
+    MAX_PAGE_BODY_BYTES >= MAX_PAGE_MESSAGE_BYTES,
+    "MAX_PAGE_BODY_BYTES must not be below MAX_PAGE_MESSAGE_BYTES, or StorePage could store a body that no load can read"
+);
 
 /// Message of every `INTERNAL` status that [`map_db_error`] returns.
 const INTERNAL_ERROR_MESSAGE: &str = "internal database error";
