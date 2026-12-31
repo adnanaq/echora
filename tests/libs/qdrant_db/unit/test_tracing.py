@@ -11,7 +11,7 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
 )
 from opentelemetry.trace import StatusCode
 from qdrant_client import AsyncQdrantClient
-from qdrant_client.http.models import CollectionsResponse, CountResult
+from qdrant_client.http.models import CountResult
 from qdrant_db import QdrantClient
 from qdrant_db.collection.manager import QdrantCollectionManager
 from qdrant_db.errors import PermanentQdrantError
@@ -41,7 +41,6 @@ def _manager(async_client: AsyncQdrantClient) -> QdrantCollectionManager:
 def _async_client() -> AsyncQdrantClient:
     async_client = create_autospec(AsyncQdrantClient, instance=True)
     async_client.collection_exists.return_value = False
-    async_client.get_collections.return_value = CollectionsResponse(collections=[])
     async_client.get_collection.return_value = SimpleNamespace(
         model_dump=lambda mode: {}
     )
@@ -106,7 +105,11 @@ async def test_qdrant_span_awaited_call_spans_full_duration(
 CLIENT_CALLS: list[
     tuple[str, Callable[[QdrantClient], Awaitable[object]], list[str]]
 ] = [
-    ("health_check", lambda client: client.health_check(), ["qdrant.get_collections"]),
+    (
+        "health_check",
+        lambda client: client.health_check(),
+        ["qdrant.collection_exists"],
+    ),
     (
         "get_stats",
         lambda client: client.get_stats(),

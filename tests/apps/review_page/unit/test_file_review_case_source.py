@@ -62,6 +62,25 @@ def _case_answer(case_name: str, answer: object) -> review_cases_pb2.CaseAnswer:
     return case_answer
 
 
+def _write_run_result(data_dir: Path, seed_file: str) -> None:
+    run_result = SeedCleaningRunResult(
+        seed_file=seed_file,
+        started_at=datetime(2026, 11, 1, tzinfo=UTC),
+        finished_at=datetime(2026, 11, 1, tzinfo=UTC),
+        correction_counts={},
+        corrected_entry_counts={},
+        linked_page_counts={},
+        rejected_answer_case_names=(),
+        conflicting_linked_page_keys=(),
+        unused_answer_case_names=(),
+        held_back_entries={},
+        case_names=(),
+        new_case_names=(),
+        original_answers={},
+    )
+    replace_file_lines(data_dir / "review_run.json", [run_result.model_dump_json()])
+
+
 @pytest.fixture
 def data_dir(tmp_path, review_case_lines) -> Path:
     data_dir = tmp_path / "seed_cleaning"
@@ -395,6 +414,34 @@ def test_file_review_case_source_get_last_run_result_reads_result_file(
     ] == [("review cases open", 4)]
 
 
+def test_file_review_case_source_get_last_run_result_unchanged_file_reuses_message(
+    source, data_dir
+) -> None:
+    _write_run_result(data_dir, "assets/seed_data/seed.json")
+    assert source.get_last_run_result() is source.get_last_run_result()
+
+
+def test_file_review_case_source_get_last_run_result_replaced_file_reads_new_result(
+    source, data_dir
+) -> None:
+    _write_run_result(data_dir, "assets/seed_data/old.json")
+    first_run_result = source.get_last_run_result()
+    _write_run_result(data_dir, "assets/seed_data/new.json")
+    assert (first_run_result.seed_file, source.get_last_run_result().seed_file) == (
+        "assets/seed_data/old.json",
+        "assets/seed_data/new.json",
+    )
+
+
+def test_file_review_case_source_get_last_run_result_removed_file_gives_none(
+    source, data_dir
+) -> None:
+    _write_run_result(data_dir, "assets/seed_data/seed.json")
+    source.get_last_run_result()
+    (data_dir / "review_run.json").unlink()
+    assert source.get_last_run_result() is None
+
+
 def test_file_review_case_source_start_run_delegates_to_run_client(
     data_dir,
 ) -> None:
@@ -443,24 +490,7 @@ def test_file_review_case_source_start_run_without_known_seed_file_raises(
 def test_file_review_case_source_start_run_uses_seed_file_of_last_run(
     data_dir,
 ) -> None:
-    (data_dir / "review_run.json").write_text(
-        SeedCleaningRunResult(
-            seed_file="assets/seed_data/last.json",
-            started_at=datetime(2026, 11, 1, tzinfo=UTC),
-            finished_at=datetime(2026, 11, 1, tzinfo=UTC),
-            correction_counts={},
-            corrected_entry_counts={},
-            linked_page_counts={},
-            rejected_answer_case_names=(),
-            conflicting_linked_page_keys=(),
-            unused_answer_case_names=(),
-            held_back_entries={},
-            case_names=(),
-            new_case_names=(),
-            original_answers={},
-        ).model_dump_json(),
-        encoding="utf-8",
-    )
+    _write_run_result(data_dir, "assets/seed_data/last.json")
     run_client = create_autospec(SeedCleaningRunClient, instance=True)
     run_client.start_run.return_value = review_cases_pb2.RunState(is_running=True)
     source = FileReviewCaseSource(data_dir, run_client=run_client)

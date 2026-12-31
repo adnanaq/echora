@@ -196,18 +196,18 @@ class QdrantClient(VectorDBClient):
         return client
 
     async def health_check(self) -> bool:
-        """Check Qdrant reachability using a lightweight collection request.
+        """Check that Qdrant responds and holds the collection.
 
         Returns:
-            ``True`` when Qdrant responds, else ``False``.
+            ``True`` when Qdrant responds and the collection exists, else ``False``.
         """
-        try:
-            with qdrant_span("get_collections"):
-                await self._async_client.get_collections()
-            return True
-        except Exception:
-            logger.exception("Health check failed")
-            return False
+        is_healthy = await self.collection_exists()
+        if not is_healthy:
+            logger.error(
+                f"Health check failed: collection {self.collection_name!r} is missing "
+                "or Qdrant does not answer"
+            )
+        return is_healthy
 
     async def get_stats(self) -> dict[str, Any]:
         """Return full collection statistics and schema.
@@ -216,6 +216,8 @@ class QdrantClient(VectorDBClient):
         config fields not present in the SDK response. The result includes
         all nested config (HNSW, optimizer, WAL, quantization, payload schema,
         vector and sparse vector definitions) alongside operational counts.
+        ``total_documents`` is approximate, because an exact count visits every
+        point.
 
         Returns:
             Dictionary with all ``CollectionInfo`` fields plus
@@ -234,7 +236,7 @@ class QdrantClient(VectorDBClient):
                 count_result = await self._async_client.count(
                     collection_name=self.collection_name,
                     count_filter=None,
-                    exact=True,
+                    exact=False,
                 )
             stats = collection_info.model_dump(mode="json")
             stats.update(
@@ -297,7 +299,7 @@ class QdrantClient(VectorDBClient):
             documents: Documents with vectors and payloads to upsert.
             batch_size: Number of points per upsert request.
             max_retries: Retry attempts per batch for transient failures.
-            retry_delay: Initial backoff delay in seconds (doubles each retry).
+            retry_delay: Longest wait before the first retry, in seconds.
 
         Returns:
             Batch operation summary.
@@ -353,7 +355,7 @@ class QdrantClient(VectorDBClient):
             updates: Requested vector updates.
             dedup_policy: Duplicate handling strategy.
             max_retries: Retry attempts for transient failures.
-            retry_delay: Initial retry backoff delay in seconds.
+            retry_delay: Longest wait before the first retry, in seconds.
 
         Returns:
             Batch operation summary.
@@ -415,7 +417,7 @@ class QdrantClient(VectorDBClient):
             mode: ``merge`` or ``overwrite`` update mode.
             dedup_policy: Duplicate handling strategy.
             max_retries: Retry attempts for transient failures.
-            retry_delay: Initial retry backoff delay in seconds.
+            retry_delay: Longest wait before the first retry, in seconds.
 
         Returns:
             Batch operation summary.
@@ -615,7 +617,7 @@ class QdrantClient(VectorDBClient):
             operation: Zero-argument async callable performing the Qdrant call.
             error_message: Message used when wrapping non-recoverable failures.
             max_retries: Retry attempts for transient failures.
-            retry_delay: Initial backoff delay in seconds.
+            retry_delay: Longest wait before the first retry, in seconds.
 
         Raises:
             PermanentQdrantError: If retries are exhausted or a permanent error occurs.

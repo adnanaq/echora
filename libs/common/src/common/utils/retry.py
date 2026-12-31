@@ -6,14 +6,17 @@ service raises its own error types. Each rule reads ``<rule>: <reason>``.
 - Required error check: the caller passes ``is_transient_error``, such as
   ``common.utils.transient_errors.is_transient_service_error``, so this
   shared library imports no service client, such as Qdrant's.
-- Doubling delay: each retry waits twice as long as the one before, so a
-  struggling service gets more time to recover.
+- Doubling delay: the longest wait doubles with each retry, so a struggling
+  service gets more time to recover.
+- Random wait: each wait is a random time between half of the longest wait and
+  the longest wait, so callers that fail together do not all retry together.
 - Last error raised: once the retries are used up, or the error check refuses
   an error, that error is raised unchanged, so the caller handles it as usual.
 """
 
 import asyncio
 import logging
+import random
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -44,15 +47,20 @@ async def retry_with_backoff[OperationResult](
 ) -> OperationResult:
     """Run an async operation, retrying transient errors with exponential backoff.
 
+    Retry number ``attempt`` waits at most ``retry_delay * 2 ** (attempt - 1)``
+    seconds and at least half of that. With the default settings, no wait is
+    longer than 4 seconds.
+
     Args:
         operation: Async callable to execute.
         is_transient_error: Decides whether an error is worth another attempt.
         max_retries: Number of retry attempts after the first call.
-        retry_delay: Delay before the first retry, in seconds.
+        retry_delay: Longest wait before the first retry, in seconds.
         operation_args: Positional arguments passed to ``operation``.
         operation_kwargs: Keyword arguments passed to ``operation``.
         on_retry: Callback run before each retry, with ``attempt``,
-            ``max_retries``, ``error`` and ``delay``.
+            ``max_retries``, ``error`` and ``delay``, the seconds this retry
+            waits.
 
     Returns:
         The value ``operation`` returns.
@@ -77,10 +85,11 @@ async def retry_with_backoff[OperationResult](
                 if attempt > max_retries:
                     logger.exception(f"Max retries ({max_retries}) exceeded")
                 raise
-            delay = retry_delay * (2 ** (attempt - 1))
+            longest_delay = retry_delay * (2 ** (attempt - 1))
+            delay = random.uniform(longest_delay / 2, longest_delay)  # noqa: S311
             logger.warning(
                 f"Transient error on attempt {attempt}/{max_retries + 1}: {error}. "
-                f"Retrying in {delay}s..."
+                f"Retrying in {delay:.2f}s..."
             )
             if on_retry:
                 on_retry(

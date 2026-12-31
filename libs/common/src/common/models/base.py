@@ -1,7 +1,10 @@
 """Base classes for the canonical anime, character and episode models."""
 
 import logging
+from collections.abc import Mapping
 from enum import StrEnum
+from functools import cache
+from types import MappingProxyType
 from typing import Self
 
 from pydantic import BaseModel, ConfigDict
@@ -17,6 +20,23 @@ class StrictFieldsModel(BaseModel):
     """
 
     model_config = ConfigDict(extra="forbid")
+
+
+@cache
+def _build_provider_words[CanonicalValue: ProviderMappedEnum](
+    enum: type[CanonicalValue],
+) -> Mapping[str, CanonicalValue]:
+    """Build the provider words of an enum once and keep them for later lookups.
+
+    Every lookup shares the kept words, so they are read-only.
+
+    Args:
+        enum: Enum whose ``provider_value_map`` lists the words.
+
+    Returns:
+        Each provider word, in lower case, with the canonical value it means.
+    """
+    return MappingProxyType(enum.provider_value_map())
 
 
 class ProviderMappedEnum(StrEnum):
@@ -46,7 +66,7 @@ class ProviderMappedEnum(StrEnum):
         for canonical in cls:
             if canonical.value == value:
                 return canonical
-        return cls.provider_value_map().get(value.strip().lower())
+        return _build_provider_words(cls).get(value.strip().lower())
 
     @classmethod
     def provider_value_or_fallback(cls, value: object, fallback: Self) -> Self:

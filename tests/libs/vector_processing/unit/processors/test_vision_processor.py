@@ -789,10 +789,9 @@ class TestRetryLogic:
         assert len(result) == 1
         assert attempt_count == 3  # 3 total attempts (initial + 2 retries)
 
-        # Verify exact exponential backoff delays passed to asyncio.sleep
         assert len(sleep_delays) == 2, "Should have 2 backoff sleeps"
-        assert sleep_delays[0] == pytest.approx(0.5), "First retry should wait 0.5s"
-        assert sleep_delays[1] == pytest.approx(1.0), "Second retry should wait 1.0s"
+        assert 0.25 <= sleep_delays[0] <= 0.5
+        assert 0.5 <= sleep_delays[1] <= 1.0
 
     @pytest.mark.asyncio
     async def test_gives_up_after_max_retries(

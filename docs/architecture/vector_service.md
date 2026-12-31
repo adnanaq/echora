@@ -65,7 +65,7 @@ related:
 - **A text that does not fit in GPU memory is retried unchanged.** One text is tried 9 times, and a batch of 4 texts 7 times, before the batch is made smaller. (ECHO-114)
 - **The Anime-Planet statistics indexes match no stored record.** They are named `statistics.animeplanet.*`, while records use `anime_planet`. The filter test uses the wrong name too. (ECHO-290)
 - **Reindexing holds every work's vectors in memory before writing**, about 4 GB for 36,101 works, estimated from 200 works. (ECHO-121)
-- **The health check counts every point exactly**, which takes 55 ms at 1.32 million points. The collection info gives the count in 1.4 ms. (ECHO-321)
+- ~~**The health check counts every point exactly**, which takes 55 ms at 1.32 million points. The collection info gives the count in 1.4 ms. (ECHO-321)~~
 - **Text searches never use the embedding cache.** One short query takes 4.5 ms on the GPU and 77 ms on 4 CPU threads. A dense vector is 22,730 bytes as JSON and 4,096 as binary, and reading it back from Redis takes 0.17 against 0.04 ms. How often queries repeat is not known yet.
 
 ### Not measured yet

@@ -274,7 +274,7 @@ class VisionProcessor:
         ) -> None:
             logger.debug(
                 f"Download attempt {attempt}/{max_retries + 1} "
-                f"failed for {url}, retrying in {delay}s: {error}"
+                f"failed for {url}, retrying in {delay:.2f}s: {error}"
             )
 
         async with semaphore:
