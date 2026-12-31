@@ -89,7 +89,7 @@ flowchart TD
 
 What the rules cannot settle becomes a review case, answered on the review page. Answers are kept across runs and seed releases. The result is a list of seed corrections, and the cleaned seed is the release with those corrections applied. The release itself is never edited.
 
-The review page reads the whole review file three times for every saved answer, which takes 83 ms with 2,068 cases. Only the read under the file lock is needed. The run summary is read again on every page load. (ECHO-322)
+~~The review page reads the whole review file three times for every saved answer, which takes 83 ms with 2,068 cases. Only the read under the file lock is needed. The run summary is read again on every page load. (ECHO-322)~~
 
 The run ends by writing the cleaned seed to `cleaned_seed.jsonl` in its data folder, one line per work with its source page keys and its partial-source page keys (`work_matching.WorkPageKeys`). Entries keep the seed's order, an entry left without pages is dropped, and new entries come last. That file is what the load step reads, and discovery feeds the load works of the same shape. (~~ECHO-92~~)
 
