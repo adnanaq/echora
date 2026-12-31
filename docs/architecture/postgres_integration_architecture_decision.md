@@ -326,7 +326,7 @@ Sources: [Rust API Guidelines checklist](https://rust-lang.github.io/api-guideli
 | Types that check their value | `Address` and `PageKey` in `echora_domain`, `StreamReplicas` in `event_bus` | `EntityUuid`, `CanonicalEmail`, `SessionTokenHash`, `OtpPurpose`, `SafeModePolicy`, `ChangeOrigin` |
 | Opaque errors, mapped once | `common`, `postgres_db` and `temporal_workflows` errors, mapped in `map_db_error` and `map_grpc_status` | Private kind, `Backtrace` and `is_*()` checks, with one mapper per transport |
 | Exhaustive proto mapping | `echora_domain/src/proto.rs` for lookup values and `postgres_service/src/anime_mapping.rs` for messages, with `wildcard_enum_match_arm = "deny"` | The mappers of both services |
-| Outbox with a supervised relay | `postgres_db/src/outbox.rs` and `postgres_service/src/outbox_relay.rs`, on a pool of one connection | A separate pool or worker for the job that folds watch counters |
+| Outbox with a supervised relay | `postgres_db/src/outbox.rs` and `postgres_service/src/outbox_relay.rs`, with one connection for its statements and one that listens | A separate pool or worker for the job that folds watch counters |
 | One lock order, version checks | `postgres_db/src/advisory_locks.rs`, `expected_version`, `record_hash` | Any watchlist or merge change that locks several rows |
 | Settings from a lookup, telemetry flushed on drop | `from_env`, `from_sources` and `from_lookup` in `common/src/config.rs`, and `TelemetryGuard` | `BackendSettings` and `UsersSettings` |
 | Waking a task on an event | `Arc<Notify>` in `event_bus/src/connection.rs`, read by `keep_streams_ready` | The task that probes PostgreSQL while the backend's Core breaker is open |
@@ -468,7 +468,7 @@ Every finding was reproduced on the branch before it was accepted. "Also on main
 | L11 | Weak wire types: provider, season and IDs as strings; no `reserved` statements | `protos/postgres_service/v1/postgres_service.proto`, `protos/shared_proto/v1/*.proto` | ECHO-210 |
 | L12 | Several RPCs return lists with no page limit | `ListEpisodes`, `ListUpcomingEpisodes`; batch size also unbounded in `CreateAnime`, `RelinkPages`, `FindEntitiesByPages` | ECHO-210 |
 | L13 | Three rules for `merge_version`: above 0, at least 0, and unchecked | `svc/service.rs:1100-1105`; `db/episode.rs:633`, `db/character.rs:542`; anime save | ECHO-210 |
-| L14 | The outbox relay polls every second, so an event waits up to a second | `svc/outbox_relay.rs` | ECHO-215 |
+| ~~L14~~ | ~~The outbox relay polls every second, so an event waits up to a second~~ | ~~`svc/outbox_relay.rs`~~ | ~~ECHO-215~~ |
 | L15 | `service.rs` and the mapping modules import each other | `svc/service.rs`, `svc/*_mapping.rs` | ECHO-211 |
 | ~~L16~~ | ~~Health is registered under the health service's own name, and is not set to "not serving" on shutdown. The Docker probe checks only the empty name, so it works today~~ | ~~`svc/main.rs:92-95`, `docker/docker-compose.dev.yml:363`~~ | ~~ECHO-201~~ |
 | L17 | Page bodies are decompressed for the reply and then gzip-compressed again by tonic | `db/anime.rs:346`, `svc/main.rs:103-104` | ECHO-212 |
@@ -504,7 +504,7 @@ Each row was checked against documentation or source for the pinned version.
 | `db/anime_relations.rs:1123-1131`, `1214-1231`, `1280-1291` | Query per cross-reference | One statement over `UNNEST($1::text[], $2::text[])`. The upserts can keep `ON CONFLICT DO SELECT` (new in PostgreSQL 19, already used here) | [`INSERT`](https://www.postgresql.org/docs/19/sql-insert.html), [array functions](https://www.postgresql.org/docs/19/functions-array.html) |
 | `db/anime.rs:275`, `db/episode.rs:269`, `db/character.rs:216` | Read text, then `.parse()` | Column override `AS "provider!: Provider"`, using the `Type` and `Decode` already in `echora_domain/src/sql.rs` | [`sqlx::Type`](https://docs.rs/sqlx/0.9.1/sqlx/trait.Type.html) |
 | ~~`db/graph_projection.rs:12-32`~~ | ~~Hand-written FNV-1a~~ | ~~`hashtextextended`, already used for the crate's other locks. It changes the lock keys, so old and new servers would not exclude each other during a rolling deployment. That is safe before launch, so it is part of ECHO-203~~ | ~~[Advisory lock functions](https://www.postgresql.org/docs/19/functions-admin.html)~~ |
-| `svc/outbox_relay.rs` | Polling every second | `PgListener` with `pg_notify`. Polling stays as a slower fallback, since notifications are lost while disconnected (ECHO-215) | [`PgListener`](https://docs.rs/sqlx/0.9.1/sqlx/postgres/struct.PgListener.html), [`NOTIFY`](https://www.postgresql.org/docs/19/sql-notify.html) |
+| ~~`svc/outbox_relay.rs`~~ | ~~Polling every second~~ | ~~`PgListener` with `pg_notify`. Polling stays as a slower fallback, since notifications are lost while disconnected (ECHO-215)~~ | ~~[`PgListener`](https://docs.rs/sqlx/0.9.1/sqlx/postgres/struct.PgListener.html), [`NOTIFY`](https://www.postgresql.org/docs/19/sql-notify.html)~~ |
 
 **Checked and left alone:**
 

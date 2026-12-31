@@ -10,7 +10,10 @@
 
 use std::time::{Duration, Instant};
 
-use postgres_db::{ACQUIRE_TIMEOUT, LOCK_TIMEOUT, STATEMENT_TIMEOUT, connect_pool, run_migrations};
+use postgres_db::{
+    ACQUIRE_TIMEOUT, LOCK_TIMEOUT, OutboxListener, STATEMENT_TIMEOUT, connect_pool,
+    insert_test_outbox_row, run_migrations,
+};
 use sqlx::error::DatabaseError;
 use sqlx::migrate::Migrate as _;
 use sqlx::{ConnectOptions as _, PgPool};
@@ -106,6 +109,45 @@ async fn connect_pool_slow_statement_ends_at_statement_timeout(pool: PgPool) {
     assert_eq!(sqlstate, QUERY_CANCELED);
     assert_ended_at_limit(elapsed, STATEMENT_TIMEOUT);
     assert_pool_usable(&limited_pool).await;
+}
+
+async fn read_listener_session(pool: &PgPool) -> i32 {
+    sqlx::query_scalar(
+        "SELECT pid FROM pg_stat_activity
+         WHERE datname = current_database() AND query LIKE 'LISTEN %'",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("read the listener's session")
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn connect_pool_idle_listener_outlives_statement_timeout(pool: PgPool) {
+    let limited_pool = connect_limited_pool(&pool).await;
+    let mut listener = OutboxListener::connect(&limited_pool)
+        .await
+        .expect("listen");
+    let first_session = read_listener_session(&pool).await;
+
+    let idle_wait = timeout(
+        STATEMENT_TIMEOUT + Duration::from_secs(1),
+        listener.wait_for_rows(),
+    )
+    .await;
+    insert_test_outbox_row(&pool, "anime.updated", b"notice", None)
+        .await
+        .expect("insert outbox row");
+    timeout(LIMIT_TOLERANCE, listener.wait_for_rows())
+        .await
+        .expect("the notification arrives")
+        .expect("the listener still works");
+
+    assert!(idle_wait.is_err(), "nothing ends an idle listener's wait");
+    assert_eq!(
+        read_listener_session(&pool).await,
+        first_session,
+        "the listener kept its connection"
+    );
 }
 
 #[sqlx::test(migrations = false)]

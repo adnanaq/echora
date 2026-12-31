@@ -13,6 +13,9 @@
 //!   or on a subject no stream holds. The refusal is counted, and a row refused
 //!   `RELAY_MAX_FAILURES` times is parked and alerted on.
 //!
+//! An idle relay wakes when a transaction that wrote rows commits. It also looks for rows every
+//! `RELAY_POLL_INTERVAL`, which finds expired claims and rows whose notification was lost.
+//!
 //! The service runs [`OutboxRelay::run`] under [`supervise_outbox_relay`], which spawns each
 //! relay run in a [`tokio::task::JoinSet`] so panics restart after `RELAY_FAILURE_WAIT` and
 //! cancelling the supervisor aborts the child task cleanly.
@@ -35,10 +38,11 @@ use event_bus::EventStream;
 use futures::future::join_all;
 use opentelemetry::metrics::{Counter, Meter};
 use postgres_db::{
-    ClaimedOutboxRow, ParkedOutboxRow, claim_outbox_rows, mark_outbox_rows_published,
-    record_outbox_publish_failures, release_outbox_claims,
+    ClaimedOutboxRow, OutboxListener, ParkedOutboxRow, claim_outbox_rows,
+    mark_outbox_rows_published, record_outbox_publish_failures, release_outbox_claims,
 };
 use sqlx::PgPool;
+use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tracing::Level;
 use uuid::Uuid;
@@ -57,8 +61,11 @@ const RELAY_BATCH_SIZE: u32 = 100;
 /// `Nats-Msg-Id`, so each stream's duplicate window must outlast it.
 const RELAY_CLAIM: Duration = Duration::from_secs(30);
 
-/// Wait when no row is due, so an idle relay does not query PostgreSQL in a tight loop.
-const RELAY_IDLE_WAIT: Duration = Duration::from_secs(1);
+/// Longest an idle relay waits for a notification before it looks for rows itself.
+///
+/// A row whose notification was lost, or whose claim ran out, waits up to this long. A longer
+/// interval delays those rows more, and a shorter one runs more queries that find nothing.
+const RELAY_POLL_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Wait after a failed batch or a relay restart, so an outage is not retried in a tight loop.
 const RELAY_FAILURE_WAIT: Duration = Duration::from_secs(5);
@@ -215,6 +222,9 @@ pub struct OutboxRelay {
 impl OutboxRelay {
     /// Creates a relay that reads `pool`, publishes through `jetstream` and counts parked rows in `meter`.
     ///
+    /// A running relay uses one connection of `pool` for its statements, and opens one more with
+    /// the same settings to listen for new rows.
+    ///
     /// The parked-rows counter is recorded as 0 at once, so its series exists before any row
     /// is parked.
     #[must_use]
@@ -235,12 +245,25 @@ impl OutboxRelay {
 
     /// Publishes batches until the task is stopped, pausing when idle and after a failure.
     ///
+    /// The relay listens for new rows the whole time, also while it publishes and while NATS is
+    /// down, so its notifications never pile up in PostgreSQL. While it cannot listen, it finds
+    /// rows by polling.
+    pub async fn run(self) -> Infallible {
+        let committed_rows = Notify::new();
+        tokio::select! {
+            never = self.publish_batches(&committed_rows) => never,
+            never = self.listen_for_rows(&committed_rows) => never,
+        }
+    }
+
+    /// Publishes batch after batch, waiting for `committed_rows` or the next poll when idle.
+    ///
     /// A failed batch is logged as `outbox.relay.failed` and tried again after
     /// `RELAY_FAILURE_WAIT`, so one PostgreSQL or NATS outage never stops the relay.
-    pub async fn run(self) -> Infallible {
+    async fn publish_batches(&self, committed_rows: &Notify) -> Infallible {
         loop {
             match self.relay_batch().await {
-                Ok(0) => tokio::time::sleep(RELAY_IDLE_WAIT).await,
+                Ok(0) => wait_for_outbox_rows(committed_rows).await,
                 Ok(_) => {}
                 Err(batch_error) => {
                     tracing::event!(
@@ -253,6 +276,33 @@ impl OutboxRelay {
                     tokio::time::sleep(RELAY_FAILURE_WAIT).await;
                 }
             }
+        }
+    }
+
+    /// Signals `committed_rows` whenever rows may be waiting, listening again after a failure.
+    ///
+    /// A failure is logged as `outbox.listener.failed` and listening starts again after
+    /// `RELAY_FAILURE_WAIT`.
+    async fn listen_for_rows(&self, committed_rows: &Notify) -> Infallible {
+        loop {
+            let Err(listen_error) = self.signal_committed_rows(committed_rows).await;
+            log_listener_failure(&listen_error);
+            tokio::time::sleep(RELAY_FAILURE_WAIT).await;
+        }
+    }
+
+    /// Signals `committed_rows` once listening has started and at every report after that.
+    ///
+    /// The first signal covers rows committed before the listener was connected. [`Notify`]
+    /// keeps one signal however many arrive during a batch, and one claim covers them all.
+    async fn signal_committed_rows(
+        &self,
+        committed_rows: &Notify,
+    ) -> Result<Infallible, postgres_db::Error> {
+        let mut listener = OutboxListener::connect(&self.pool).await?;
+        loop {
+            committed_rows.notify_one();
+            listener.wait_for_rows().await?;
         }
     }
 
@@ -426,6 +476,12 @@ impl OutboxRelay {
     }
 }
 
+/// Waits until `committed_rows` is signaled or `RELAY_POLL_INTERVAL` has passed.
+async fn wait_for_outbox_rows(committed_rows: &Notify) {
+    // Both outcomes mean the same, that it is time to look for rows.
+    let _ = tokio::time::timeout(RELAY_POLL_INTERVAL, committed_rows.notified()).await;
+}
+
 /// Runs the relay task `start_relay` returns, and starts a new one whenever it exits.
 ///
 /// Each relay task runs inside a [`JoinSet`], so a panic inside `start_relay` or the task it
@@ -482,6 +538,17 @@ fn build_outbox_message(
         message = message.header(TRACEPARENT_NATS_HEADER, traceparent);
     }
     message
+}
+
+/// Logs that the relay cannot listen for new rows and finds them by polling until it can.
+fn log_listener_failure(listen_error: &postgres_db::Error) {
+    tracing::event!(
+        name: "outbox.listener.failed",
+        Level::WARN,
+        error.message = %listen_error,
+        poll.interval_seconds = RELAY_POLL_INTERVAL.as_secs_f64(),
+        "outbox relay cannot listen for new rows and looks for them every {{poll.interval_seconds}} s until it can: {{error.message}}",
+    );
 }
 
 /// Logs one outbox row that was refused or cannot be sent as it is.

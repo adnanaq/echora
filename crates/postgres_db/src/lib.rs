@@ -11,8 +11,9 @@
 //! - **Versions.** A save names the version it loaded and fails when another save came first.
 //!   A save that changes nothing raises no version.
 //! - **Outbox.** A change and the event that reports it commit together. The caller's
-//!   [`EventEncoder`] turns each event into its subject and message, and a relay claims the
-//!   stored events with [`claim_outbox_rows`] and publishes them.
+//!   [`EventEncoder`] turns each event into its subject and message. An [`OutboxListener`]
+//!   reports new events to a relay, which claims them with [`claim_outbox_rows`] and publishes
+//!   them.
 //! - **Page ownership.** Fetched provider pages are stored as received, each work page belongs
 //!   to at most one work, and moving a page notifies every entity built from it.
 //! - **Refresh scheduling.** The crate records when each entity is due and lists what is.
@@ -120,8 +121,9 @@ pub use episode_reads::{
 pub use error::Error;
 #[doc(inline)]
 pub use outbox::{
-    ClaimedOutboxRow, EncodedEvent, EventEncoder, OutboxEvent, ParkedOutboxRow, claim_outbox_rows,
-    mark_outbox_rows_published, record_outbox_publish_failures, release_outbox_claims,
+    ClaimedOutboxRow, EncodedEvent, EventEncoder, OutboxEvent, OutboxListener, ParkedOutboxRow,
+    claim_outbox_rows, mark_outbox_rows_published, record_outbox_publish_failures,
+    release_outbox_claims,
 };
 #[cfg(feature = "test-util")]
 #[doc(inline)]

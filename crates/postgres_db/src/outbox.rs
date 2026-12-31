@@ -10,16 +10,23 @@
 //! - [`mark_outbox_rows_published`] records the rows NATS confirmed;
 //! - [`record_outbox_publish_failures`] counts refused rows and parks those that reached the
 //!   limit, and [`release_outbox_claims`] hands back rows NATS could not be reached for.
+//!
+//! Each insert also notifies every [`OutboxListener`], so a relay learns of new rows when their
+//! transaction commits.
 
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use echora_domain::{AnimeStatus, CatalogueChange, EntityType};
+use sqlx::postgres::PgListener;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::Error;
 use crate::error::ErrorKind;
+
+/// PostgreSQL notification channel that reports new outbox rows.
+const OUTBOX_CHANNEL: &str = "outbox";
 
 /// An event a write reports, before an [`EventEncoder`] turns it into a stored message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,6 +188,89 @@ fn validate_claim_duration(claim_duration: Duration) -> Result<(), Error> {
         ))));
     }
     Ok(())
+}
+
+/// Reports when transactions that wrote outbox rows commit.
+///
+/// The listener opens one connection of its own, with the settings of the pool it was created
+/// from, so it never takes a connection that pool's statements need. That pool must connect to
+/// PostgreSQL directly or through a pooler in session mode, since `PgBouncer`'s transaction mode
+/// does not support `LISTEN`.
+///
+/// Call [`wait_for_rows`](Self::wait_for_rows) again as soon as it returns, however busy the
+/// caller is. PostgreSQL keeps every notification a listener has not read, and once its queue is
+/// full every commit that wrote outbox rows fails.
+///
+/// # Examples
+///
+/// ```no_run
+/// # async fn example(pool: &sqlx::PgPool) -> Result<(), postgres_db::Error> {
+/// let mut listener = postgres_db::OutboxListener::connect(pool).await?;
+/// // Rows committed before the listener was connected are not reported.
+/// let waiting_rows =
+///     postgres_db::claim_outbox_rows(pool, 100, std::time::Duration::from_secs(30)).await?;
+/// listener.wait_for_rows().await?;
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug)]
+pub struct OutboxListener {
+    pool: PgPool,
+    listener: PgListener,
+}
+
+impl OutboxListener {
+    /// Connects a listener with the settings of `pool` and starts listening.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error when `pool` is closed, when no connection opens within its
+    /// acquire timeout, or when the `LISTEN` statement fails.
+    pub async fn connect(pool: &PgPool) -> Result<Self, Error> {
+        let listener = pool
+            .close_event()
+            .do_until(async {
+                let listener_pool = pool
+                    .options()
+                    .clone()
+                    .max_connections(1)
+                    .connect_lazy_with(pool.connect_options().as_ref().clone());
+                let mut listener = PgListener::connect_with(&listener_pool).await?;
+                // An eager reconnect retries some network errors without a pause.
+                listener.eager_reconnect(false);
+                listener.listen(OUTBOX_CHANNEL).await?;
+                Ok::<_, sqlx::Error>(listener)
+            })
+            .await??;
+        Ok(Self {
+            pool: pool.clone(),
+            listener,
+        })
+    }
+
+    /// Waits until outbox rows may be waiting.
+    ///
+    /// That is when a transaction that wrote rows commits, which is reported once however many
+    /// rows it wrote. It is also when a lost connection was replaced, since rows may have been
+    /// committed in between.
+    ///
+    /// A canceled wait can lose the report of a replaced connection, so run it to its end.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error when the pool the listener was created from is closed, or when a
+    /// lost connection cannot be replaced. Drop the listener then, and connect a new one.
+    pub async fn wait_for_rows(&mut self) -> Result<(), Error> {
+        let notification = self
+            .pool
+            .close_event()
+            .do_until(self.listener.try_recv())
+            .await??;
+        if notification.is_none() {
+            *self = Self::connect(&self.pool).await?;
+        }
+        Ok(())
+    }
 }
 
 /// Claims up to `row_limit` unpublished rows for `claim_duration` and returns them in ID order.
@@ -514,10 +604,12 @@ fn build_outbox_row(
     }
 }
 
-/// Inserts `outbox_rows` in one statement.
+/// Inserts `outbox_rows` and notifies the relays, in one statement.
 ///
 /// The relay publishes rows by ID, so the caller creates each `event_id` in the order the
-/// events are meant to go out. Nothing runs when `outbox_rows` is empty.
+/// events are meant to go out. PostgreSQL sends the notification when the transaction commits,
+/// and only once if the transaction inserts rows several times. Nothing runs when `outbox_rows`
+/// is empty.
 ///
 /// # Errors
 ///
@@ -540,10 +632,13 @@ async fn insert_outbox_rows(
         .collect();
     sqlx::query!(
         r#"
-        INSERT INTO outbox (id, subject, entity_id, version, payload, traceparent)
-        SELECT event.id, event.subject, event.entity_id, event.version, event.payload, $1
-        FROM UNNEST($2::uuid[], $3::text[], $4::uuid[], $5::int8[], $6::bytea[])
-          AS event(id, subject, entity_id, version, payload)
+        WITH inserted AS (
+            INSERT INTO outbox (id, subject, entity_id, version, payload, traceparent)
+            SELECT event.id, event.subject, event.entity_id, event.version, event.payload, $1
+            FROM UNNEST($2::uuid[], $3::text[], $4::uuid[], $5::int8[], $6::bytea[])
+              AS event(id, subject, entity_id, version, payload)
+        )
+        SELECT pg_notify($7, '')
         "#,
         traceparent,
         &event_ids,
@@ -551,6 +646,7 @@ async fn insert_outbox_rows(
         &entity_ids,
         &versions,
         &payloads as &[&[u8]],
+        OUTBOX_CHANNEL,
     )
     .execute(&mut **tx)
     .await?;
@@ -798,6 +894,52 @@ mod tests {
                 .await
                 .expect("count insert statements");
         assert_eq!(statement_count, 1);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn insert_outbox_events_notifies_once_per_commit_and_never_on_rollback(pool: PgPool) {
+        let mut listener = PgListener::connect_with(&pool).await.expect("connect");
+        listener.listen(OUTBOX_CHANNEL).await.expect("listen");
+        let event = OutboxEvent::EntityChanged {
+            entity_type: EntityType::Anime,
+            catalogue_change: CatalogueChange::Updated,
+            entity_id: Uuid::now_v7(),
+            version: 1,
+            anime_id: None,
+        };
+        for is_committed in [false, true] {
+            let mut transaction = pool.begin().await.expect("begin transaction");
+            for _ in 0..3 {
+                insert_outbox_events(
+                    &mut transaction,
+                    &[event, event],
+                    DateTime::UNIX_EPOCH,
+                    None,
+                    &TestEventEncoder,
+                )
+                .await
+                .expect("insert events");
+            }
+            if is_committed {
+                transaction.commit().await.expect("commit events");
+            } else {
+                transaction.rollback().await.expect("roll back events");
+            }
+        }
+        // Notifications arrive in commit order, so this one ends the list.
+        sqlx::query("SELECT pg_notify($1, 'last')")
+            .bind(OUTBOX_CHANNEL)
+            .execute(&pool)
+            .await
+            .expect("send the last notification");
+
+        let mut payloads = Vec::new();
+        while payloads.last().is_none_or(|payload| payload != "last") {
+            let notification = listener.recv().await.expect("receive a notification");
+            payloads.push(notification.payload().to_owned());
+        }
+
+        assert_eq!(payloads, ["", "last"]);
     }
 
     #[sqlx::test(migrations = "./migrations")]

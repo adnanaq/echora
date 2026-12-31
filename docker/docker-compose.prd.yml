@@ -322,6 +322,8 @@ services:
       - POSTGRES_SERVICE_HOST=0.0.0.0
       - POSTGRES_SERVICE_PORT=8004
       - DATABASE_URL=${DATABASE_URL:?set DATABASE_URL in .env}
+      # PostgreSQL's own address, needed once DATABASE_URL points to PgBouncer.
+      - DATABASE_DIRECT_URL=${DATABASE_DIRECT_URL:-${DATABASE_URL}}
       # Not in depends_on: the service starts without NATS and sets up the streams once it answers.
       - NATS_URL=${NATS_URL:-nats://nats:4222}
       # Copies of each event stream; 1 for the single NATS node, 3 for the cluster (P-ECHO-21).

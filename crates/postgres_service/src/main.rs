@@ -1,5 +1,6 @@
 //! Entry point for the Echora PostgreSQL gRPC service.
 
+use std::env::VarError;
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -36,14 +37,14 @@ const STREAM_SETUP_RETRY_WAIT: Duration = Duration::from_secs(5);
 
 /// Most connections the gRPC handlers use at once.
 ///
-/// Each replica opens this many plus [`RELAY_CONNECTIONS`], and all replicas together must stay
-/// below PostgreSQL's `max_connections`, 100 by default.
+/// Each replica opens this many plus the relay's two, and all replicas together must stay below
+/// PostgreSQL's `max_connections`, 100 by default.
 const REQUEST_CONNECTIONS: u32 = 10;
 
-/// Connections kept for the outbox relay, which runs one statement at a time.
+/// Connections kept for the outbox relay's statements, which run one at a time.
 ///
 /// They are apart from [`REQUEST_CONNECTIONS`], so blocked requests never stop saved events
-/// from being published.
+/// from being published. The relay opens one more connection to listen for new rows.
 const RELAY_CONNECTIONS: u32 = 1;
 
 /// Longest a request may take, from its headers to its answer.
@@ -77,12 +78,29 @@ async fn main() -> anyhow::Result<()> {
     let listen_addr = settings.postgres_service_addr()?;
     let database_url =
         std::env::var("DATABASE_URL").context("DATABASE_URL must be set for postgres_service")?;
+    // Migrations hold a session lock and the relay listens, and neither works through PgBouncer
+    // in transaction mode.
+    let (direct_url_variable, direct_database_url) = match std::env::var("DATABASE_DIRECT_URL") {
+        Err(VarError::NotPresent) => ("DATABASE_URL", database_url.clone()),
+        configured_url => (
+            "DATABASE_DIRECT_URL",
+            configured_url.context("invalid environment variable DATABASE_DIRECT_URL")?,
+        ),
+    };
+    let describe_direct_failure =
+        || format!("cannot use the database address in {direct_url_variable}");
     let interrupt_signal = signal(SignalKind::interrupt())?;
     let terminate_signal = signal(SignalKind::terminate())?;
 
-    run_migrations(&database_url).await?;
-    let request_pool = connect_pool(&database_url, REQUEST_CONNECTIONS).await?;
-    let relay_pool = connect_pool(&database_url, RELAY_CONNECTIONS).await?;
+    run_migrations(&direct_database_url)
+        .await
+        .with_context(describe_direct_failure)?;
+    let request_pool = connect_pool(&database_url, REQUEST_CONNECTIONS)
+        .await
+        .context("cannot use the database address in DATABASE_URL")?;
+    let relay_pool = connect_pool(&direct_database_url, RELAY_CONNECTIONS)
+        .await
+        .with_context(describe_direct_failure)?;
 
     // Reads and saves never wait for NATS, since saved rows wait in the outbox until it answers.
     // The connection lives as long as `event_bus`, and the streams are set up after every connect.
