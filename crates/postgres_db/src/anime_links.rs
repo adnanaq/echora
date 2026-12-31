@@ -1577,8 +1577,49 @@ async fn apply_page_renames(
     .execute(&mut **transaction)
     .await?;
 
+    rename_statistics_history(transaction, provider_names, old_addresses, new_addresses).await?;
     rename_relation_targets(transaction, provider_names, old_addresses, new_addresses).await?;
     rename_character_appearances(transaction, provider_names, old_addresses, new_addresses).await
+}
+
+/// Moves the statistics history of each old page to its new page.
+///
+/// A fetch time the new page already has a row for keeps that row.
+///
+/// # Errors
+///
+/// Returns a database error when the statement fails.
+async fn rename_statistics_history(
+    transaction: &mut Transaction<'_, Postgres>,
+    provider_names: &[&str],
+    old_addresses: &[&str],
+    new_addresses: &[&str],
+) -> Result<(), Error> {
+    sqlx::query!(
+        "WITH moved AS (
+             DELETE FROM provider_page_statistics_history history
+             USING UNNEST($1::text[], $2::text[], $3::text[])
+                   AS renamed(provider, old_address, new_address)
+             WHERE history.provider = renamed.provider
+               AND history.entity_type = 'anime'
+               AND history.address = renamed.old_address
+             RETURNING history.*, renamed.new_address
+         )
+         INSERT INTO provider_page_statistics_history (
+             provider, entity_type, address, fetched_at, score, scored_by, members, favorites,
+             rank, popularity
+         )
+         SELECT provider, entity_type, new_address, fetched_at, score, scored_by, members,
+                favorites, rank, popularity
+         FROM moved
+         ON CONFLICT (provider, entity_type, address, fetched_at) DO NOTHING",
+        provider_names as &[&str],
+        old_addresses as &[&str],
+        new_addresses as &[&str],
+    )
+    .execute(&mut **transaction)
+    .await?;
+    Ok(())
 }
 
 /// Moves relations naming each old page to its new page.
