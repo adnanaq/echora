@@ -57,3 +57,21 @@ related:
 
 - **`crates/echora_protos/build.rs`:** Add `vector_search.proto` (Milestone 1) and `agent_service.proto` (Milestone 3) to centralized Tonic codegen (currently missing both). (ECHO-250, ECHO-258)
 - **`vector_search.proto` (`R-03`, `R-18`, `R-19`, `SDR-04`):** Milestone 1 migrates `VectorSearchService.Search` to real gRPC statuses (`INVALID_ARGUMENT`, `UNAVAILABLE`, `INTERNAL`) with `google.rpc.ErrorInfo { reason, domain }` and **deletes `SearchResponse.error`** (renumbered without `reserved` pre-production, updating `scripts/populate_vector_observability.py`; follow-up PR converts `vector_admin.proto` + `enrichment_service.proto` and deletes `shared_proto/v1/error.proto`), adds **`optional int32 offset`** (validating `offset >= 0`, `limit >= 1`, `offset + limit <= 100` with descriptive `INVALID_ARGUMENT` + `ErrorInfo.reason` instead of `_normalize_limit` clamping; replacing `QdrantConfig.prefetch_limit_multiplier` with one fixed staging-calibrated `prefetch_limit >= 100` + 5-page walk test with mid-page hydration miss), and adds `company_ids` & `themes` payload indexes in `libs/common/src/common/config/qdrant_config.py` (plus `is_nsfw` indexed on episode & character points when those entity consumers ship, updated via Qdrant `set_payload` on flag flips). Milestone 2/4 add additive fields onto `SearchRequest` (`similar_to_entity_id`, `modality`, `named_vector_weights`, `direction_axes`) — keeping all similarity & Movie Tuner scoring strictly inside `VectorService`. (ECHO-290, ECHO-255, ECHO-294, ECHO-295)
+
+## Known Limits of Today's Service
+
+- **Shutdown leaves callers waiting.** `RequestBatcher.close()` never answers requests in a running batch. With 60 waiting requests, 40 never got an answer. (ECHO-114)
+- **A cancelled request frees its embedding slot while the model still runs.** With a limit of 1, four cancelled requests led to 5 model calls at once. This affects indexing batches, and searches when batching is off. (ECHO-114)
+- **A text that does not fit in GPU memory is retried unchanged.** One text is tried 9 times, and a batch of 4 texts 7 times, before the batch is made smaller. (ECHO-114)
+- **The Anime-Planet statistics indexes match no stored record.** They are named `statistics.animeplanet.*`, while records use `anime_planet`. The filter test uses the wrong name too. (ECHO-290)
+- **Reindexing holds every work's vectors in memory before writing**, about 4 GB for 36,101 works, estimated from 200 works. (ECHO-121)
+- **The health check counts every point exactly**, which takes 55 ms at 1.32 million points. The collection info gives the count in 1.4 ms. (ECHO-321)
+- **Text searches never use the embedding cache.** One short query takes 4.5 ms on the GPU and 77 ms on 4 CPU threads. A dense vector is 22,730 bytes as JSON and 4,096 as binary, and reading it back from Redis takes 0.17 against 0.04 ms. How often queries repeat is not known yet.
+
+### Not measured yet
+
+- **Waiting requests.** `RequestBatcher` has no limit on waiting requests and still computes requests whose caller has gone. Check the memory and the wait when requests arrive faster than the model answers.
+- **Character pictures.** `_create_character_points` embeds the pictures of one character at a time. Time it against embedding a whole cast together.
+- **Image downloads.** `image_downloader.py` decodes pictures on the event loop, and its cache folder has no size limit. Check how long decoding holds up other requests.
+- **Statistics indexes.** Measure what the per-provider statistics indexes cost across 1.32 million points, and which of them any search uses.
+- **A wait in the request batcher.** Both Compose files set the wait to 0. With a wait set, a full batch still waits the whole time, so fix that before turning it on.

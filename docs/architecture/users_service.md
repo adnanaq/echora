@@ -79,6 +79,7 @@ flowchart LR
    - **Step 1 — Preview Checklist (`franchiseChainPreview`, pure read):** (ECHO-252, ECHO-314)
      - Arguments: `animeId: ID!`, `direction: ChainDirection!` (`FORWARD` | `BACKWARD` | `BOTH`), `includeTypes: [AnimeType!]` (e.g., `[TV]` to exclude `MOVIE`, `OVA`, `SPECIAL`, `CM`), `includeEdgeTypes: [GraphEdgeType!]` (defaults to `[SEQUEL]`/`[PREQUEL]`, opt-in `SIDE_STORY`/`SPIN_OFF`/`SUMMARY`). (ECHO-314)
      - `crates/backend` walks `PostgresService.FindReachable` over `graph_edge`, hydrates each node's `AnimeCard` and existing `viewerEntry`, and returns an ordered `[FranchiseChainNode!]!` checklist (showing hop depth, edge type, format, and whether the user already has it on their list). (ECHO-252, ECHO-314)
+     - **Open point:** the limit of 5 hops cuts long series. Among 7,914 works in sequel and prequel chains read from MAL, 802 have works of their chain more than 5 hops away, and the longest chains hold 62, 32 and 28 works. Ordering by hops does not give the watch order when both directions are walked. In 20 cases the next TV season is reached only through a film, so `includeTypes` has to be applied after the walk. (ECHO-252, ECHO-314)
    - **Step 2 — Atomic Bulk Save (`bulkUpsertWatchlistEntries`, single mutation):** (ECHO-247, ECHO-314)
      - User checks/unchecks items in the UI modal; frontend sends the explicit confirmed `animeIds: [ID!]!` (max 100), chosen `WatchStatus`, and `skipExisting: Boolean!` to `crates/backend` → delegated atomically to `UsersService.BulkUpsertEntries`. (ECHO-247, ECHO-314)
 5. **4-Stage Hybrid Personalized Recommender (Works Accurately With Zero Opt-In Bio — Dense `BEST_SCORE` + Sparse Affinity + Graph + TypeSafe Jev):** (ECHO-260, ECHO-269, ECHO-314)
@@ -126,6 +127,17 @@ flowchart LR
        ```
    - **Stage 4 — Grounded Provenance, Async Pre-Computation & Objective Evaluation:** Recomputed asynchronously via Temporal (on list import/updates + daily schedule) so homepage reads (`discoveryFeed.recommendedForYou`) serve from `UsersService`/Redis in **`< 30 ms`** with grounded provenance (`clusterLabel`, `seedAnimeTitles`, `signals`, plus optional 1-sentence grounded `explanation`). Evaluated offline via **holdout testing on imported lists** (hiding 20% of high-rated `COMPLETED` & `DROPPED` works to track `NDCG@10`, `Recall@20`, **Drop-Avoidance Rate**, and **Average Recommendation Popularity / long-tail coverage**) and online via watchlist adds, completion rate, and `dismissRecommendation` feedback. (ECHO-269, ECHO-314)
 
+
+---
+
+### Later: measuring the recommender
+
+No recommender code or user lists exist yet, so none of this has been measured.
+
+- **Taste clusters.** Check on real lists that the clusters are stable between runs, and decide what a user with fewer than three liked works gets.
+- **Rating lift.** Check whether one highly rated work with a rare tag dominates a user's results.
+- **Long lists.** Time the search with 2,000 and 15,000 watched works excluded inside Qdrant, and compare it with fetching more results and removing the watched ones afterwards.
+- **Daily cost.** Count the Jev calls for one user's recalculation and multiply by the active users, before choosing who is recalculated each day.
 
 ---
 
@@ -322,6 +334,7 @@ Raising a counter inside each edit would make everyone who watches the same new 
   3. Delete the claimed rows.
 - The fixed order prevents deadlocks. A bare `DELETE ... ORDER BY` does not guarantee one. `40P01` is still retried with growing waits.
 - Only one fold runs at a time. A Temporal schedule starts it and skips a run while the last one is still going.
+- **Open point:** one claim of 5,000 rows every 60 seconds folds at most 83 rows a second, so a large import can leave a growing backlog. One claim takes about 21 ms, so a run has time to repeat until fewer than 5,000 rows are left. (ECHO-247)
 - The weekly full count checks that nothing has drifted.
 - A merge locks the two works in ID order, smaller first.
 - A counter can be up to `60 s` behind. The user's own entry is always current.
@@ -348,6 +361,7 @@ Raising a counter inside each edit would make everyone who watches the same new 
 - **Email codes use a Lua script**, run with `redis::Script`. It checks the attempts left, compares the 32-byte digest and deletes the challenge on a match or on the fifth attempt, all in one step, so two requests cannot use one code. Lua's `==` does not take constant time, so the script compares byte by byte with `bit.bxor`.
 - The `ConnectionManager` has explicit response timeouts, so a slow Valkey fails a request instead of holding it.
 - The sets `user:<user_id>:sessions` and `email:<email_hash>:keys` are updated in the same pipeline or script that creates a key, and expire too. Erasure and "Sign out all devices" read them and never use `SCAN`.
+  - **Open point:** a set expires as a whole, so expired members stay as long as new keys keep renewing it. After 20,000 sign-ins a set still held all 20,000 members, while a sorted set scored by expiry time held the 360 live ones. (ECHO-245)
 - Tests against a separate test database (`16–31`) cover two verifications at once, an expired browser cookie, a wrong purpose and erasure.
 
 ### Undoing a merge — ECHO-247, ECHO-243

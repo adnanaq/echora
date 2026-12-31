@@ -234,6 +234,7 @@ The password comes from the environment file, never from the compose file. The d
 - **Workflow timeouts**: long-running workflows continue as new instead of growing one history.
   - The daily sweep continues as new between pages, and when Temporal suggests it while waiting for its refreshes to drain. (~~ECHO-117~~)
   - The seed load continues as new between batches. (~~ECHO-120~~)
+  - **Open point:** refreshes do not continue as new. A normal refresh adds about 28 events per cycle. Constant merge requests keep the merge loop inside one cycle running, and 76 merges in 23 seconds reached 11,826 events while Temporal suggested continuing as new. A check between cycles would not have run. (ECHO-320)
 - **Payload size**: activities pass only IDs, keys and flags, never page bodies or merged records. See [[update_service#Only references pass through Temporal|Update Service]]. (~~ECHO-111~~)
 
 ---

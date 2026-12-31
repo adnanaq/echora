@@ -530,11 +530,21 @@ No Temporal built-in is missing, because neither crate uses Temporal and neither
 
 ## Performance Options
 
-None of these were benchmarked. Measure before doing any of them for speed. ECHO-212 decides which are worth making, with the benchmark of ECHO-136 (`docs/postgres_service_benchmark_plan.md`).
+Rows without a number were not benchmarked. Measure those before doing any of them for speed. The numbers are medians on a laptop with 36,101 works, 452,129 episodes and simulated characters. ECHO-212 decides which are worth making, with the benchmark of ECHO-136 (`docs/postgres_service_benchmark_plan.md`).
 
 | Option | Gain | Trade-off |
 | --- | --- | --- |
-| Batch the company statements (M9, ECHO-134) | Three round trips instead of three per cross-reference | Must keep the sorted lock order, or saves can deadlock. No test covers two saves sharing a company at once, see [[#Regression risk]] |
+| Batch the company statements (M9, ECHO-134) | Three round trips instead of three per cross-reference. For 44 company pages the locks and lookups fall from 3.3 to 0.3 ms, and from 25.2 to 1.6 ms with eight saves at once | Must keep the sorted lock order, or saves can deadlock. No test covers two saves sharing a company at once, see [[#Regression risk]] |
+| Index `episode(anime_id)` (ECHO-319) | No index starts with the work, so every load and save of a work reads the whole table. With the index, a changed `SaveAnime` falls from 44.1 to 13.4 ms and `LoadAnime` from 57.6 to 26.9 ms | 4 MB. An index that also holds the episode numbers is no faster in practice and takes 29 MB |
+| Index for a provider's due pages, on work pages only (ECHO-319) | `list_due_pages` falls from 47 to 0.10 ms with half the pages due, and from 32 to 9 ms with none due | 9.5 MB. PostgreSQL uses it only when the query also says `entity_type = 'anime'`. The query runs about ten times a day |
+| Narrower index for upcoming episodes (ECHO-319) | 0.20 to 0.12 ms, and the index shrinks from 9.2 MB to 168 kB | Must match the query's condition |
+| Two queries in `list_due_entities`, one for due entities and one for a raised `merge_version` (ECHO-212) | With 2.26 million episodes and nothing due, 294 to 0.6 ms | At today's size the slowest case is 387 ms, far below the 10 s limit. One combined query does not help, and takes 1.7 s after a version is raised |
+| Recompute related works' edges in one statement (ECHO-212) | 18.0 to 10.1 ms for 70 related works, 132 to 68 ms for 477 | A version written with `OR` was slower on a batch of 500 works, 3,336 against 1,219 ms |
+| Joins in place of the company subqueries (ECHO-212) | None, 0.26 ms either way | Harder to read |
+| Set the next refresh of finished works to `infinity` (ECHO-212) | The daily sweep may no longer read past them | Every place that reads or sets the next refresh must handle the value |
+| Add `id` to the `*_merge_requested_idx` indexes and leave out deleted rows (ECHO-212) | Fewer rows read when listing requested merges | Larger index entries, and the query must match the index's condition |
+| Join a character's works once in `read_visible_character`, which joins them twice in a row (ECHO-212) | One join less | None known |
+| Look up partial links by page in `read_partial_holders_by_page`, which checks every link for every page | 0.85 ms with today's 157 links, 215 ms with 20,000 | Worth doing only when partial links grow into the thousands |
 | ~~Batch outbox inserts (L8, ECHO-205)~~ | ~~One round trip per kind of entity a change notifies~~ | ~~Must keep insertion order, since the relay publishes in that order~~ |
 | ~~Decompress after the snapshot ends (M6, ECHO-204)~~ | ~~Shorter transactions, no stalled workers~~ | ~~Holds compressed rows in memory briefly~~ |
 | `Bytes` for page bodies (ECHO-212) | No body copy when decoding | Field type changes for every Rust caller |
@@ -543,6 +553,15 @@ None of these were benchmarked. Measure before doing any of them for speed. ECHO
 | ~~Separate pool for the relay (ECHO-197)~~ | ~~A busy service cannot starve the relay~~ | ~~One more connection per replica~~ |
 
 **Strengths to keep:** one owned transaction per use case with a documented lock order, read-only repeatable-read snapshots, a lease-fenced outbox using `FOR UPDATE SKIP LOCKED`, no open transaction during NATS calls, compile-checked SQL, and writes that touch only changed rows.
+
+### Kept simple on purpose
+
+- **Advisory locks.** `lock_advisory_keys` takes all its locks in one statement and one fixed order, so it needs one round trip and two callers cannot deadlock.
+- **Episode sync.** `episode_sync.rs` reads in bulk, compares in memory and writes only the changed rows.
+- **Saving lists.** Rows are deleted, inserted and updated in place, and unchanged rows are not written. This avoids the full scans of `MERGE` and needless dead rows.
+- **Record hashes.** `record_hash.rs` hashes ordered maps, so the hash never depends on the order of a `HashMap`. Its cost is small beside the database and the network.
+- **Relation types of a pair.** `resolve_pair_relation_types` loops over at most 180 relations, and usually 2 to 10.
+- **Fixed lists.** `provider.rs`, `entity_type.rs` and `streams.rs` search lists of at most 29 entries, where a loop is as good as a map.
 
 ## Tests
 

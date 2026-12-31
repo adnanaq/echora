@@ -1844,6 +1844,16 @@ Follows `crates/common/src/config.rs` (`CommonSettings` env → `.env` → valid
    - In-process Tonic mock servers (`127.0.0.1:0`) verify real HTTP/2 timeouts, `.ready()` hang protection, 1-retry with jitter on `UNAVAILABLE`, W3C `traceparent` header propagation (`GAP-10`), and **one hung-call breaker test per timeout failure kind** (transport error, `UNAVAILABLE`, local `Elapsed`, `DEADLINE_EXCEEDED`, and Tonic `CANCELLED` `"Timeout expired"`), asserting the Core breaker counts each, both the **Browse breaker** (tested with slow `BrowseAnime` **and** slow `SuggestAnimeTitles`, `H-01`) and the **Graph breaker** stay completely isolated from Core and `/health/upstream`, `/health/upstream` stays `503` across elapsed cooldowns until the background `GetAnimeRedirect(RECOVERY_PROBE_ANIME_ID)` probe succeeds, and anti-flap probe backoff (`10 s → 60 s`) doubles on quick re-trips and resets after a sustained closed window (`SDR-03`). (ECHO-263)
    - Concurrency tests over `moka` verify the per-key single-flight stale-refresh guard (asserting `N` concurrent stale hits issue exactly `1` `PostgresService` call) and Bounded Stale-on-Error fallback when the mock `PostgresService` returns `UNAVAILABLE`. (ECHO-263)
 
+#### Later: measured once the backend runs
+
+These need the running backend, so no result exists for them yet.
+
+- **Memory of the per-IP limits.** Send requests from 2 million distinct IPv6 addresses, first spread over many `/64` networks and then inside one, and watch the pod's memory. A plain map of 5 million addresses took 212 MB in a spike, so the limiter's own entries should be measured too. More than 100 MB means the map needs a size cap or one entry per `/64`.
+- **Many cached pages expiring together.** Let several hundred different pages pass 45 seconds at the same moment and count the refreshes running at once. More than 32 means the background refreshes need a limit of their own.
+- **The circuit breaker at launch traffic.** At 2.3 requests a second, 20 calls take about 9 seconds. Fail half the calls at that rate and check that the breaker opens, then check that old failures stop counting once the service recovers.
+- **Load more after a repeated search.** Fetch two pages of 20 for a few hundred real queries while other searches share the batch, and count repeated and missing works. In a spike an unchanged query vector gave the same pages every time, while a slightly changed one gave repeats and gaps. That spike used random vectors, so its counts say nothing about real searches.
+- **What the page cache counts.** Fill the cache with real detail pages and compare the pod's memory with `BACKEND_L1_MAX_BYTES`. The byte budget only holds if the size of an entry includes the text and lists inside it.
+
 ### 6.6 Phase 6 Trade-Off Analysis & Decisions (`[Decided]`)
 
 #### `Decision 6.1` — Workspace Crate Split (`crates/backend_core` + `crates/backend`) — `[Decided]` → Option A — ECHO-233

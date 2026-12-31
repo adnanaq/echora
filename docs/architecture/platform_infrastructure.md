@@ -78,6 +78,9 @@ related:
 | **Sparse `text_sparse_vector` + Payload Indexes (`company_ids`, `themes`, `episode_count`, ...)** | `1.32M` | `~1.20 GB` | **`~1.20 GB`** | `~1.20 GB` |
 | **Total Raw → Recommended RAM (+30% headroom)** | — | `10.9 GB` → `14–16 GB` | **`6.5 GB` → `8–10 GB RAM`** *(~8–10 GB disk)* | `4.3 GB` → `6–8 GB` *(~15 GB NVMe)* |
 
+- **Open point:** the `image_vector` row counts one picture per point. With about 3.5 pictures a work and 1.5 a character it needs about 2 GB as `Float16` instead of 1.24 GB. The planned average image vector adds about 1.24 GB more, before its index. (ECHO-290, ECHO-55)
+- **Open point:** compare the memory and accuracy of `Float16` and `Int8` on 1.32 million real points before the production cluster is sized.
+
 #### B. PostgreSQL, Redis, `moka`, NATS & Temporal Sizing — ECHO-239, ECHO-240, ECHO-265, ECHO-272
 
 | Component | Storage Footprint | Target RAM Budget | Connection / Concurrency Sizing |
@@ -539,6 +542,7 @@ Because distributed sharding breaks cross-shard joins, global sorts, and simple 
 1. **Vertical Scaling + `PgBouncer`** (Launch: single Postgres node handles `1–4 TB` active data; `catalogue_db` is only `~10–36 GB` even in 5 years). (ECHO-240, ECHO-272)
 2. **Streaming Read Replicas (`-ro`)** (Growth: 95%+ of Echora traffic is reads). (ECHO-272, ECHO-273)
 3. **Declarative Table Partitioning on 1 Node** (Scale `500k–1M+` users: hash-partition `user_watchlist_entry` by `user_id` on the dedicated `users_db` server to keep indexes & `VACUUM` fast without distributed overhead). (ECHO-313)
+   - **Open point:** whether `user_watchlist_entry` is split by user from the start. Test it before the table is created, since splitting a filled table later means moving its rows.
 4. **True Multi-Node Sharding (ONLY when single-node writes or multi-TB RAM/disk hit a hard wall):** (ECHO-313)
    - **`catalogue_db`:** **Never needs sharding** (`~350–400` new anime/yr; `< 100 GB` even over decades). (ECHO-313)
    - **`users_db`:** Only past multi-million active users / write saturation → **`Citus` sharded by `user_id`** (natural shard key: Alice's watchlist queries only hit Alice's shard). (ECHO-313)
