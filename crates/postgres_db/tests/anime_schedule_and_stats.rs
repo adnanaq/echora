@@ -1,20 +1,28 @@
 //! Integration tests for work songs, streaming and statistics against PostgreSQL.
 
+#![expect(
+    clippy::expect_used,
+    reason = "a failed setup step stops the test, as a test's own expect does"
+)]
+
 mod support;
 
-use chrono::NaiveDate;
-use echora_domain::{AnimeImageType, Provider};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
+use echora_domain::{AnimeImageType, EntityType, Provider};
 use postgres_db::{
-    AnimeDetailsInput, AnimeExternalSource, AnimeHiatus, AnimeImage, AnimeScheduleAndStatsInput,
-    AnimeStatistics, AnimeStreamingSource, AnimeTheme, AnimeThemeSong, AnimeTitle, AnimeTrailer,
-    EpisodeRange, SaveAnimeInput, read_visible_anime, save_anime,
+    AnimeContextualRank, AnimeDetailsInput, AnimeExternalSource, AnimeHiatus, AnimeImage,
+    AnimeScheduleAndStatsInput, AnimeStatistics, AnimeStreamingSource, AnimeTheme, AnimeThemeSong,
+    AnimeTitle, AnimeTrailer, EpisodeRange, FetchOutcome, PageMoveInput, PageObservation,
+    PageRenameInput, PageResponse, SaveAnimeInput, read_visible_anime, record_page_observation,
+    relink_pages, save_anime,
 };
 use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::support::{
     TestEventEncoder, build_anime_save, build_defined_term, build_full_schedule_and_stats,
-    insert_unmerged_anime, read_row_versions,
+    build_mal_page_key, insert_unmerged_anime, link_mal_anime_pages, read_row_versions,
+    read_scan_counts, refuse_commits_after_update,
 };
 
 async fn count_rows(pool: &PgPool, table: &str) -> i64 {
@@ -1168,4 +1176,510 @@ async fn anime_hiatus_second_current_or_repeated_start_is_refused(pool: PgPool) 
             Some(expected_constraint)
         );
     }
+}
+
+/// One `provider_page_statistics_history` row: its page's address, the days from the first fetch,
+/// then the score, scorers, members, favorites, rank and popularity.
+type StatisticsHistoryRow = (
+    String,
+    i32,
+    Option<f64>,
+    Option<i32>,
+    Option<i32>,
+    Option<i32>,
+    Option<i32>,
+    Option<i32>,
+);
+
+fn compute_fetch_time(days_after_first_fetch: i64) -> DateTime<Utc> {
+    NaiveDate::from_ymd_opt(2026, 1, 1)
+        .and_then(|first_day| first_day.and_hms_micro_opt(3, 4, 5, 678_901))
+        .expect("valid fetch time")
+        .and_utc()
+        + Duration::days(days_after_first_fetch)
+}
+
+async fn store_mal_fetch(pool: &PgPool, address: &str, days_after_first_fetch: i64) {
+    record_page_observation(
+        pool,
+        PageObservation {
+            page_key: build_mal_page_key(EntityType::Anime, address),
+            observed_at: compute_fetch_time(days_after_first_fetch),
+            outcome: FetchOutcome::Success {
+                responses: vec![PageResponse {
+                    request_name: "main".to_owned(),
+                    content_type: "application/json".to_owned(),
+                    body: format!("{address} on day {days_after_first_fetch}").into_bytes(),
+                }],
+            },
+        },
+    )
+    .await
+    .expect("store the fetch");
+}
+
+fn build_statistics(
+    provider: Provider,
+    score: Option<f64>,
+    members: Option<i32>,
+) -> AnimeStatistics {
+    AnimeStatistics {
+        provider,
+        score,
+        scored_by: None,
+        members,
+        favorites: None,
+        rank: None,
+        popularity: None,
+        contextual_ranks: Vec::new(),
+    }
+}
+
+/// Builds a save at the work's stored version, with a hash no earlier save used.
+async fn build_next_save(pool: &PgPool, anime_id: Uuid) -> SaveAnimeInput {
+    let stored_version: i64 = sqlx::query_scalar("SELECT version FROM anime WHERE id = $1")
+        .bind(anime_id)
+        .fetch_one(pool)
+        .await
+        .expect("read the version");
+    build_anime_save(
+        anime_id,
+        stored_version,
+        &format!("work-v{stored_version}"),
+        Vec::new(),
+    )
+}
+
+async fn save_statistics(pool: &PgPool, anime_id: Uuid, statistics: Vec<AnimeStatistics>) {
+    let mut anime_save = build_next_save(pool, anime_id).await;
+    anime_save.schedule_and_stats.statistics = statistics;
+    let outcome = save_anime(pool, &anime_save, &TestEventEncoder)
+        .await
+        .expect("the statistics save");
+    assert!(outcome.has_changed);
+}
+
+async fn read_statistics_history(pool: &PgPool) -> Vec<StatisticsHistoryRow> {
+    sqlx::query_as(
+        "SELECT address, extract(day FROM fetched_at - $1)::int4, score::float8, scored_by,
+                members, favorites, rank, popularity
+         FROM provider_page_statistics_history
+         ORDER BY address, fetched_at",
+    )
+    .bind(compute_fetch_time(0))
+    .fetch_all(pool)
+    .await
+    .expect("read the statistics history")
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_each_changed_number_adds_one_history_row_per_fetch(pool: PgPool) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    link_mal_anime_pages(&pool, anime_id, &["21"]).await;
+    let mut mal_statistics = AnimeStatistics {
+        provider: Provider::Mal,
+        score: Some(8.75),
+        scored_by: Some(1000),
+        members: Some(5000),
+        favorites: Some(500),
+        rank: Some(40),
+        popularity: Some(45),
+        contextual_ranks: Vec::new(),
+    };
+    let number_changes: [fn(&mut AnimeStatistics); 9] = [
+        |_| {},
+        |_| {},
+        |statistics| statistics.score = Some(8.76),
+        |statistics| statistics.scored_by = Some(1001),
+        |statistics| statistics.members = Some(4999),
+        |statistics| statistics.favorites = Some(501),
+        |statistics| statistics.rank = Some(39),
+        |statistics| statistics.popularity = Some(44),
+        |statistics| statistics.rank = None,
+    ];
+
+    for (fetch_day, change_number) in (0..).zip(number_changes) {
+        store_mal_fetch(&pool, "21", fetch_day).await;
+        change_number(&mut mal_statistics);
+        save_statistics(&pool, anime_id, vec![mal_statistics.clone()]).await;
+    }
+
+    let build_row = |fetch_day, score, scored_by, members, favorites, rank, popularity| {
+        (
+            "21".to_owned(),
+            fetch_day,
+            Some(score),
+            Some(scored_by),
+            Some(members),
+            Some(favorites),
+            rank,
+            Some(popularity),
+        )
+    };
+    assert_eq!(
+        read_statistics_history(&pool).await,
+        vec![
+            build_row(0, 8.75, 1000, 5000, 500, Some(40), 45),
+            build_row(2, 8.76, 1000, 5000, 500, Some(40), 45),
+            build_row(3, 8.76, 1001, 5000, 500, Some(40), 45),
+            build_row(4, 8.76, 1001, 4999, 500, Some(40), 45),
+            build_row(5, 8.76, 1001, 4999, 501, Some(40), 45),
+            build_row(6, 8.76, 1001, 4999, 501, Some(39), 45),
+            build_row(7, 8.76, 1001, 4999, 501, Some(39), 44),
+            build_row(8, 8.76, 1001, 4999, 501, None, 44),
+        ],
+        "day 1 changed nothing, so it adds no row"
+    );
+    let stored_fetch_time: DateTime<Utc> = sqlx::query_scalar(
+        "SELECT min(fetched_at) FROM provider_page_statistics_history WHERE address = '21'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("read the first fetch time");
+    assert_eq!(stored_fetch_time, compute_fetch_time(0));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_second_merge_of_one_fetch_keeps_its_history_row(pool: PgPool) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    link_mal_anime_pages(&pool, anime_id, &["21"]).await;
+    store_mal_fetch(&pool, "21", 0).await;
+
+    for score in [8.1, 8.2] {
+        save_statistics(
+            &pool,
+            anime_id,
+            vec![build_statistics(Provider::Mal, Some(score), None)],
+        )
+        .await;
+    }
+
+    assert_eq!(
+        read_statistics_history(&pool).await,
+        vec![("21".to_owned(), 0, Some(8.1), None, None, None, None, None)]
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_score_change_lost_to_rounding_adds_no_history_row(pool: PgPool) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    link_mal_anime_pages(&pool, anime_id, &["21"]).await;
+
+    for (fetch_day, score) in (0..).zip([8.123, 8.121]) {
+        store_mal_fetch(&pool, "21", fetch_day).await;
+        save_statistics(
+            &pool,
+            anime_id,
+            vec![build_statistics(Provider::Mal, Some(score), None)],
+        )
+        .await;
+    }
+
+    assert_eq!(
+        read_statistics_history(&pool).await,
+        vec![("21".to_owned(), 0, Some(8.12), None, None, None, None, None)]
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_provider_without_numbers_adds_history_row_once_they_vanish(pool: PgPool) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    link_mal_anime_pages(&pool, anime_id, &["21"]).await;
+    let mut ranked_only = build_statistics(Provider::Mal, None, None);
+    ranked_only.contextual_ranks = vec![AnimeContextualRank {
+        context: "highest rated".to_owned(),
+        rank: 4,
+        is_all_time: None,
+        format: None,
+        season: None,
+        year: None,
+    }];
+    let scored = build_statistics(Provider::Mal, Some(8.1), None);
+    let statistics_by_fetch = [
+        vec![ranked_only.clone()],
+        vec![scored.clone()],
+        vec![ranked_only],
+        vec![scored],
+        Vec::new(),
+        Vec::new(),
+    ];
+
+    for (fetch_day, statistics) in (0..).zip(statistics_by_fetch) {
+        store_mal_fetch(&pool, "21", fetch_day).await;
+        save_statistics(&pool, anime_id, statistics).await;
+    }
+
+    let build_row = |fetch_day, score| {
+        (
+            "21".to_owned(),
+            fetch_day,
+            score,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    };
+    assert_eq!(
+        read_statistics_history(&pool).await,
+        vec![
+            build_row(1, Some(8.1)),
+            build_row(2, None),
+            build_row(3, Some(8.1)),
+            build_row(4, None),
+        ]
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_changed_provider_adds_history_row_for_that_provider_only(pool: PgPool) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    link_mal_anime_pages(&pool, anime_id, &["21"]).await;
+    sqlx::raw_sql(
+        "INSERT INTO provider_page (provider, entity_type, address, fetched_at, responses_hash)
+         VALUES ('anilist', 'anime', '30', now(), 'hash')",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert the AniList page");
+    sqlx::query(
+        "INSERT INTO anime_source (anime_id, provider, address) VALUES ($1, 'anilist', '30')",
+    )
+    .bind(anime_id)
+    .execute(&pool)
+    .await
+    .expect("link the AniList page");
+
+    for (fetch_day, members) in (0..).zip([10, 11]) {
+        store_mal_fetch(&pool, "21", fetch_day).await;
+        sqlx::query("UPDATE provider_page SET fetched_at = now() WHERE provider = 'anilist'")
+            .execute(&pool)
+            .await
+            .expect("fetch the AniList page again");
+        save_statistics(
+            &pool,
+            anime_id,
+            vec![
+                build_statistics(Provider::Mal, Some(8.1), Some(members)),
+                build_statistics(Provider::AniList, Some(7.9), Some(20)),
+            ],
+        )
+        .await;
+    }
+
+    let rows_by_provider: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT provider, count(*) FROM provider_page_statistics_history
+         GROUP BY provider ORDER BY provider",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("count the history rows");
+    assert_eq!(
+        rows_by_provider,
+        vec![("anilist".to_owned(), 1), ("mal".to_owned(), 2)]
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_numbers_lost_with_dead_or_unfetched_page_add_no_history_row(pool: PgPool) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    link_mal_anime_pages(&pool, anime_id, &["21"]).await;
+    let mal_statistics = vec![build_statistics(Provider::Mal, Some(8.1), None)];
+    store_mal_fetch(&pool, "21", 0).await;
+    save_statistics(&pool, anime_id, mal_statistics.clone()).await;
+    let first_history = read_statistics_history(&pool).await;
+    assert_eq!(first_history.len(), 1);
+
+    sqlx::query(
+        "UPDATE provider_page SET is_dead = true, fetched_at = fetched_at + interval '1 day'",
+    )
+    .execute(&pool)
+    .await
+    .expect("mark the page dead");
+    save_statistics(&pool, anime_id, Vec::new()).await;
+    assert_eq!(read_statistics_history(&pool).await, first_history);
+
+    sqlx::query(
+        "UPDATE provider_page SET is_dead = false, fetched_at = NULL, responses_hash = NULL",
+    )
+    .execute(&pool)
+    .await
+    .expect("make the page unfetched");
+    save_statistics(&pool, anime_id, mal_statistics).await;
+    save_statistics(&pool, anime_id, Vec::new()).await;
+    assert_eq!(read_statistics_history(&pool).await, first_history);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_page_moved_to_other_work_continues_its_history(pool: PgPool) {
+    let losing_anime_id = insert_unmerged_anime(&pool).await;
+    let gaining_anime_id = insert_unmerged_anime(&pool).await;
+    link_mal_anime_pages(&pool, losing_anime_id, &["21"]).await;
+    let mal_statistics = vec![build_statistics(Provider::Mal, Some(8.1), Some(10))];
+    store_mal_fetch(&pool, "21", 0).await;
+    save_statistics(&pool, losing_anime_id, mal_statistics.clone()).await;
+
+    relink_pages(
+        &pool,
+        &[PageMoveInput {
+            page_key: build_mal_page_key(EntityType::Anime, "21"),
+            from_anime_id: Some(losing_anime_id),
+            to_anime_id: gaining_anime_id,
+            is_partial_source: false,
+        }],
+        &[],
+        &[],
+        None,
+        &TestEventEncoder,
+    )
+    .await
+    .expect("move the page");
+    save_statistics(&pool, losing_anime_id, Vec::new()).await;
+    save_statistics(&pool, gaining_anime_id, mal_statistics).await;
+
+    let build_row = |fetch_day, members| {
+        (
+            "21".to_owned(),
+            fetch_day,
+            Some(8.1),
+            None,
+            Some(members),
+            None,
+            None,
+            None,
+        )
+    };
+    assert_eq!(
+        read_statistics_history(&pool).await,
+        vec![build_row(0, 10)],
+        "the move brings no new fetch"
+    );
+
+    store_mal_fetch(&pool, "21", 1).await;
+    save_statistics(
+        &pool,
+        gaining_anime_id,
+        vec![build_statistics(Provider::Mal, Some(8.1), Some(12))],
+    )
+    .await;
+    assert_eq!(
+        read_statistics_history(&pool).await,
+        vec![build_row(0, 10), build_row(1, 12)]
+    );
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_failed_commit_leaves_no_history_row(pool: PgPool) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    link_mal_anime_pages(&pool, anime_id, &["21"]).await;
+    store_mal_fetch(&pool, "21", 0).await;
+    let mut anime_save = build_next_save(&pool, anime_id).await;
+    anime_save.score_weighted = Some(8.0);
+    anime_save.schedule_and_stats.statistics =
+        vec![build_statistics(Provider::Mal, Some(8.1), None)];
+    refuse_commits_after_update(&pool, "anime").await;
+
+    let save_error = save_anime(&pool, &anime_save, &TestEventEncoder)
+        .await
+        .expect_err("the commit fails");
+
+    assert!(
+        save_error.to_string().contains("refused at commit"),
+        "{save_error}"
+    );
+    for table in ["provider_page_statistics_history", "anime_score_history"] {
+        assert_eq!(count_rows(&pool, table).await, 0, "{table}");
+    }
+
+    sqlx::raw_sql("DROP TRIGGER refuse_commit ON anime")
+        .execute(&pool)
+        .await
+        .expect("allow commits");
+    save_anime(&pool, &anime_save, &TestEventEncoder)
+        .await
+        .expect("the retry saves");
+    for table in ["provider_page_statistics_history", "anime_score_history"] {
+        assert_eq!(count_rows(&pool, table).await, 1, "{table}");
+    }
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_and_page_rename_read_no_other_page_or_history_row(pool: PgPool) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    link_mal_anime_pages(&pool, anime_id, &["21"]).await;
+    store_mal_fetch(&pool, "21", 0).await;
+    let mut fill_connection = pool.acquire().await.expect("take a connection");
+    for fill_statement in [
+        "INSERT INTO anime (id) SELECT uuidv7() FROM generate_series(1, 20000)",
+        "INSERT INTO provider_page (provider, entity_type, address, fetched_at, responses_hash)
+         SELECT 'mal', 'anime', number::text, now(), 'hash'
+         FROM generate_series(100001, 120000) AS number",
+        "INSERT INTO anime_source (anime_id, provider, address)
+         SELECT work.id, 'mal', (100000 + row_number() OVER ())::text
+         FROM anime work WHERE NOT EXISTS (SELECT 1 FROM anime_source link WHERE link.anime_id = work.id)",
+        "INSERT INTO anime_statistics (anime_id, provider, members)
+         SELECT anime_id, provider, 1 FROM anime_source WHERE address <> '21'",
+        "INSERT INTO provider_page_statistics_history (provider, entity_type, address, fetched_at, members)
+         SELECT provider, entity_type, address, fetched_at, 1 FROM provider_page WHERE address <> '21'",
+        "ANALYZE",
+        "SELECT pg_stat_force_next_flush()",
+    ] {
+        sqlx::query(fill_statement)
+            .execute(&mut *fill_connection)
+            .await
+            .expect("fill the catalogue");
+    }
+    drop(fill_connection);
+    let read_tables = [
+        "provider_page",
+        "anime_source",
+        "anime_statistics",
+        "provider_page_statistics_history",
+    ];
+    let mut counts_before = Vec::with_capacity(read_tables.len());
+    for table in read_tables {
+        counts_before.push(read_scan_counts(&pool, table).await);
+    }
+
+    let mut anime_save = build_next_save(&pool, anime_id).await;
+    anime_save.schedule_and_stats.statistics =
+        vec![build_statistics(Provider::Mal, Some(8.1), None)];
+    save_anime(&pool, &anime_save, &TestEventEncoder)
+        .await
+        .expect("the work saves");
+    relink_pages(
+        &pool,
+        &[],
+        &[PageRenameInput {
+            old_page_key: build_mal_page_key(EntityType::Anime, "21"),
+            new_page_key: build_mal_page_key(EntityType::Anime, "22"),
+        }],
+        &[],
+        None,
+        &TestEventEncoder,
+    )
+    .await
+    .expect("rename the page");
+
+    let mut counts_after = Vec::with_capacity(read_tables.len());
+    for table in read_tables {
+        counts_after.push(read_scan_counts(&pool, table).await);
+    }
+    for ((table, before), after) in read_tables.into_iter().zip(counts_before).zip(counts_after) {
+        assert_eq!(after.0, before.0, "{table} was scanned");
+        assert!(
+            after.1 - before.1 <= 50,
+            "{table}: {} rows read",
+            after.1 - before.1
+        );
+    }
+    let moved_history: Vec<String> = sqlx::query_scalar(
+        "SELECT address FROM provider_page_statistics_history WHERE fetched_at = $1",
+    )
+    .bind(compute_fetch_time(0))
+    .fetch_all(&pool)
+    .await
+    .expect("read the moved history");
+    assert_eq!(moved_history, vec!["22".to_owned()]);
 }

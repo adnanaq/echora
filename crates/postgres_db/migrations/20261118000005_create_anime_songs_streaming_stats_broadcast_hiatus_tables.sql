@@ -87,6 +87,22 @@ CREATE TABLE anime_statistics (
   PRIMARY KEY (anime_id, provider)
 );
 
+-- How each provider's numbers moved over time, one row per fetch that changed them. Keyed by the
+-- provider's page, so the history stays with the page when it moves to another work.
+CREATE TABLE provider_page_statistics_history (
+  provider     text NOT NULL,
+  entity_type  text NOT NULL,
+  address      text NOT NULL,
+  fetched_at   timestamptz NOT NULL,
+  score        numeric(4,2),
+  scored_by    int,
+  members      int,
+  favorites    int,
+  rank         int,
+  popularity   int,
+  PRIMARY KEY (provider, entity_type, address, fetched_at)
+);
+
 -- Statistics.contextual_ranks. A provider can give one context for a year and again for a
 -- season of it, such as AniList's "highest rated" for 2011 and for Fall 2011, so a ranking is
 -- the context together with its format, year and season. Any of those three can be absent,

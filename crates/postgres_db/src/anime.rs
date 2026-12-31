@@ -626,6 +626,9 @@ async fn upsert_anime_shared_rows(
 
 /// Writes the work's own columns, its new version and its merge metadata.
 ///
+/// The same statement adds an `anime_score_history` row when one of the three scores changed,
+/// compared as the columns store them, so a difference that rounds away adds none.
+///
 /// # Errors
 ///
 /// Returns a database error when a query fails.
@@ -637,35 +640,51 @@ async fn update_anime_row(
 ) -> Result<(), Error> {
     sqlx::query!(
         r#"
-        UPDATE anime
-        SET
-            title = $2,
-            title_english = $3,
-            title_japanese = $4,
-            type = $5,
-            status = $6,
-            rating = $7,
-            season = $8,
-            source_material = $9,
-            year = $10,
-            month = $11,
-            episode_count = $12,
-            duration_seconds = $13,
-            is_nsfw = $14,
-            -- sqlx maps no domain parameter; the column's country_code still checks it
-            country_of_origin = $15::text,
-            aired_from = $16,
-            aired_to = $17,
-            score_weighted = $18::float8::numeric(4, 2),
-            score_mean = $19::float8::numeric(4, 2),
-            score_median = $20::float8::numeric(4, 2),
-            version = $21,
-            merged_record_hash = $22,
-            merge_version = $23,
-            merge_requested_at = NULL,
-            merged_at = COALESCE(merged_at, $24),
-            updated_at = $24
-        WHERE id = $1
+        WITH updated_anime AS (
+            UPDATE anime
+            SET
+                title = $2,
+                title_english = $3,
+                title_japanese = $4,
+                type = $5,
+                status = $6,
+                rating = $7,
+                season = $8,
+                source_material = $9,
+                year = $10,
+                month = $11,
+                episode_count = $12,
+                duration_seconds = $13,
+                is_nsfw = $14,
+                -- sqlx maps no domain parameter; the column's country_code still checks it
+                country_of_origin = $15::text,
+                aired_from = $16,
+                aired_to = $17,
+                score_weighted = $18::float8::numeric(4, 2),
+                score_mean = $19::float8::numeric(4, 2),
+                score_median = $20::float8::numeric(4, 2),
+                version = $21,
+                merged_record_hash = $22,
+                merge_version = $23,
+                merge_requested_at = NULL,
+                merged_at = COALESCE(merged_at, $24),
+                updated_at = $24
+            WHERE id = $1
+            RETURNING
+                new.id,
+                new.score_weighted,
+                new.score_mean,
+                new.score_median,
+                (old.score_weighted, old.score_mean, old.score_median)
+                  IS DISTINCT FROM (new.score_weighted, new.score_mean, new.score_median)
+                  AS has_changed_score
+        )
+        INSERT INTO anime_score_history (
+            anime_id, recorded_at, score_weighted, score_mean, score_median
+        )
+        SELECT id, $24, score_weighted, score_mean, score_median
+        FROM updated_anime
+        WHERE has_changed_score
         "#,
         input.anime_id,
         input.title,

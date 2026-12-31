@@ -63,6 +63,16 @@ CREATE VIEW anime_visible AS
   FROM anime
   WHERE merged_at IS NOT NULL AND deleted_at IS NULL;
 
+-- How a work's own scores moved over time, one row per save that changed them.
+CREATE TABLE anime_score_history (
+  anime_id        uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+  recorded_at     timestamptz NOT NULL,
+  score_weighted  numeric(4, 2),
+  score_mean      numeric(4, 2),
+  score_median    numeric(4, 2),
+  PRIMARY KEY (anime_id, recorded_at)
+);
+
 -- Anime.sources: the pages merged into each work. A page is the source of at most
 -- one work, and a work has at most one source page per provider.
 CREATE TABLE anime_source (

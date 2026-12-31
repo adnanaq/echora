@@ -994,6 +994,14 @@ impl<'input> ContextualRankColumns<'input> {
 /// them by cascade, inserts new providers and updates a provider's numbers only when one
 /// differs. The second syncs every provider's ranks at once (see [`sync_contextual_ranks`]).
 ///
+/// The first statement also adds a `provider_page_statistics_history` row for each provider whose
+/// numbers it changed, under the work's source page of that provider and the page's fetch time:
+///
+/// - A new provider with no numbers, only contextual ranks, adds none.
+/// - A provider the merge no longer lists adds a row with every number empty.
+/// - A dead or never fetched page adds none, since no fetch of it reported the change.
+/// - A fetch that already has a row keeps it.
+///
 /// # Errors
 ///
 /// Returns a database error when a statement fails.
@@ -1013,26 +1021,54 @@ async fn sync_statistics(
     sqlx::query!(
         "WITH removed AS (
              DELETE FROM anime_statistics WHERE anime_id = $1 AND provider <> ALL($2::text[])
+             RETURNING provider
+         ),
+         written AS (
+             INSERT INTO anime_statistics AS stored (
+                 anime_id, provider, score, scored_by, members, favorites, rank, popularity
+             )
+             SELECT $1, provider, ROUND(score::numeric, 2), scored_by, members, favorites, rank,
+                    popularity
+             FROM UNNEST($2::text[], $3::float8[], $4::int4[], $5::int4[], $6::int4[], $7::int4[],
+                         $8::int4[])
+               AS entry(provider, score, scored_by, members, favorites, rank, popularity)
+             ON CONFLICT (anime_id, provider) DO UPDATE
+               SET score = excluded.score,
+                   scored_by = excluded.scored_by,
+                   members = excluded.members,
+                   favorites = excluded.favorites,
+                   rank = excluded.rank,
+                   popularity = excluded.popularity
+               WHERE (stored.score, stored.scored_by, stored.members, stored.favorites,
+                      stored.rank, stored.popularity)
+                     IS DISTINCT FROM (excluded.score, excluded.scored_by, excluded.members,
+                                       excluded.favorites, excluded.rank, excluded.popularity)
+             RETURNING new.provider, new.score, new.scored_by, new.members, new.favorites,
+                       new.rank, new.popularity, old.provider IS NULL AS is_new_provider
+         ),
+         changed AS (
+             SELECT provider, score, scored_by, members, favorites, rank, popularity
+             FROM written
+             WHERE NOT is_new_provider
+                OR num_nonnulls(score, scored_by, members, favorites, rank, popularity) > 0
+             UNION ALL
+             SELECT provider, NULL, NULL, NULL, NULL, NULL, NULL FROM removed
          )
-         INSERT INTO anime_statistics AS stored (
-             anime_id, provider, score, scored_by, members, favorites, rank, popularity
+         INSERT INTO provider_page_statistics_history (
+             provider, entity_type, address, fetched_at, score, scored_by, members, favorites,
+             rank, popularity
          )
-         SELECT $1, provider, ROUND(score::numeric, 2), scored_by, members, favorites, rank,
-                popularity
-         FROM UNNEST($2::text[], $3::float8[], $4::int4[], $5::int4[], $6::int4[], $7::int4[],
-                     $8::int4[])
-           AS entry(provider, score, scored_by, members, favorites, rank, popularity)
-         ON CONFLICT (anime_id, provider) DO UPDATE
-           SET score = excluded.score,
-               scored_by = excluded.scored_by,
-               members = excluded.members,
-               favorites = excluded.favorites,
-               rank = excluded.rank,
-               popularity = excluded.popularity
-           WHERE (stored.score, stored.scored_by, stored.members, stored.favorites, stored.rank,
-                  stored.popularity)
-                 IS DISTINCT FROM (excluded.score, excluded.scored_by, excluded.members,
-                                   excluded.favorites, excluded.rank, excluded.popularity)",
+         SELECT page.provider, page.entity_type, page.address, page.fetched_at, changed.score,
+                changed.scored_by, changed.members, changed.favorites, changed.rank,
+                changed.popularity
+         FROM changed
+         JOIN anime_source link ON link.anime_id = $1 AND link.provider = changed.provider
+         JOIN provider_page page
+           ON page.provider = link.provider
+          AND page.entity_type = link.entity_type
+          AND page.address = link.address
+         WHERE page.fetched_at IS NOT NULL AND NOT page.is_dead
+         ON CONFLICT (provider, entity_type, address, fetched_at) DO NOTHING",
         anime_id,
         &columns.providers as &[&str],
         &columns.scores as &[Option<f64>],

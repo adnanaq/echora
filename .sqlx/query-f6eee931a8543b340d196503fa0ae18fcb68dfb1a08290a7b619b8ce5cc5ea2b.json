@@ -1,0 +1,16 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "WITH moved AS (\n             DELETE FROM provider_page_statistics_history history\n             USING UNNEST($1::text[], $2::text[], $3::text[])\n                   AS renamed(provider, old_address, new_address)\n             WHERE history.provider = renamed.provider\n               AND history.entity_type = 'anime'\n               AND history.address = renamed.old_address\n             RETURNING history.*, renamed.new_address\n         )\n         INSERT INTO provider_page_statistics_history (\n             provider, entity_type, address, fetched_at, score, scored_by, members, favorites,\n             rank, popularity\n         )\n         SELECT provider, entity_type, new_address, fetched_at, score, scored_by, members,\n                favorites, rank, popularity\n         FROM moved\n         ON CONFLICT (provider, entity_type, address, fetched_at) DO NOTHING",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "TextArray",
+        "TextArray",
+        "TextArray"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "f6eee931a8543b340d196503fa0ae18fcb68dfb1a08290a7b619b8ce5cc5ea2b"
+}

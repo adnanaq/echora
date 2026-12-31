@@ -335,7 +335,7 @@ erDiagram
 
 ### Anime statistics and schedule
 
-Provider statistics with their contextual ranks and their history, the broadcast slot and the hiatus history of `Anime`.
+Provider statistics with their contextual ranks and their history, the history of the work's own scores, the broadcast slot and the hiatus history of `Anime`.
 
 ```mermaid
 erDiagram
@@ -343,6 +343,7 @@ erDiagram
   anime ||--o{ anime_statistics : "rated on"
   anime_statistics ||--o{ anime_statistics_contextual_rank : "ranked as"
   provider_page ||--o{ provider_page_statistics_history : "measured over time"
+  anime ||--o{ anime_score_history : "scored over time"
   anime ||--o| anime_broadcast : "airs"
   anime ||--o{ anime_hiatus : "paused"
 
@@ -377,6 +378,13 @@ erDiagram
     timestamptz fetched_at PK
     numeric score
     int members
+  }
+  anime_score_history {
+    uuid anime_id PK
+    timestamptz recorded_at PK
+    numeric score_weighted
+    numeric score_mean
+    numeric score_median
   }
   anime_broadcast {
     uuid anime_id PK
@@ -1525,7 +1533,7 @@ CREATE TABLE anime_statistics (  -- (ECHO-101)
 );
 
 -- How those numbers moved over time, one row per fetch that changed them. Keyed by the provider's
--- page, so the history stays with the page when it moves to another work. (ECHO-226)
+-- page, so the history stays with the page when it moves to another work. (~~ECHO-226~~)
 CREATE TABLE provider_page_statistics_history (
   provider     text NOT NULL,
   entity_type  text NOT NULL,
@@ -1538,6 +1546,16 @@ CREATE TABLE provider_page_statistics_history (
   rank         int,
   popularity   int,
   PRIMARY KEY (provider, entity_type, address, fetched_at)
+);
+
+-- How a work's own scores moved over time, one row per save that changed them. (~~ECHO-226~~)
+CREATE TABLE anime_score_history (
+  anime_id        uuid NOT NULL REFERENCES anime(id) ON DELETE CASCADE,
+  recorded_at     timestamptz NOT NULL,         -- the save's time, as in anime.updated_at
+  score_weighted  numeric(4,2),
+  score_mean      numeric(4,2),
+  score_median    numeric(4,2),
+  PRIMARY KEY (anime_id, recorded_at)
 );
 
 -- Statistics.contextual_ranks (ECHO-101) (ECHO-133). A provider can give one context for a
@@ -1622,13 +1640,16 @@ CREATE UNIQUE INDEX anime_hiatus_current_key ON anime_hiatus(anime_id) WHERE end
 - **Open point:** finding every work that uses an image. `anime_image` has no index that starts with `source`, so each recorded image reads the whole table, 8.1 ms with 144,404 rows against 0.01 ms with an index. (ECHO-248)
 - **Later:** check whether the character and episode image tables need the same index once their images are copied.
 
-**Statistics history.** (ECHO-226)
+**Statistics history.** (~~ECHO-226~~)
 
 - `SaveAnime` compares a provider's new numbers with the stored `anime_statistics` row before updating it, and adds a history row only when one of the six changed. It never reads the history table.
-- Merging the same fetch again adds nothing, through `ON CONFLICT DO NOTHING`.
-- A page that moves to another work can add one repeated row, which charts skip.
+- Merging the same fetch again adds nothing, through `ON CONFLICT DO NOTHING`. When newer merge code reads other numbers from the same fetch, the first row stays.
+- When a provider's numbers all disappear, a row with every number empty records it. A dead page or one never fetched adds no row.
+- A page that moves to another work can add one repeated row, which charts skip. A page the provider renamed takes its history to the new address. Where both addresses have a row for one fetch time, the new address keeps its own.
+- `anime_score_history` does the same for the work's own three scores. The update of the work's row compares them with the stored ones, and a save that changes one adds a row. The first merge adds one only when the work has a score.
 - A week without a fetch stays a gap. No value is estimated.
 - Recording starts before the full seed load, since lost numbers cannot be recovered. The table is split by year on `fetched_at` once it reaches about 20 million rows, not before. The split copies no rows. The existing table gets a checked constraint on `fetched_at` and is attached as the first partition, which took under 0.2 s for 3 million rows without other indexes.
+- **Later:** a chart reads one page's rows through the primary key. Adding the numbers to that index with `INCLUDE` would read fewer blocks, at the price of a larger index.
 
 ---
 
