@@ -216,6 +216,8 @@ class QdrantClient(VectorDBClient):
         config fields not present in the SDK response. The result includes
         all nested config (HNSW, optimizer, WAL, quantization, payload schema,
         vector and sparse vector definitions) alongside operational counts.
+        ``total_documents`` is approximate, because an exact count visits every
+        point.
 
         Returns:
             Dictionary with all ``CollectionInfo`` fields plus
@@ -234,7 +236,7 @@ class QdrantClient(VectorDBClient):
                 count_result = await self._async_client.count(
                     collection_name=self.collection_name,
                     count_filter=None,
-                    exact=True,
+                    exact=False,
                 )
             stats = collection_info.model_dump(mode="json")
             stats.update(
