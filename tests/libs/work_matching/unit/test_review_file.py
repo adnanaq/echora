@@ -381,7 +381,7 @@ def test_review_file_case_answered_twice_logs_warning(
         path, doubled_case.case_name, {SIGEWINNE: "work 1", VARESA: "work 1"}
     )
     path.write_text(path.read_text(encoding="utf-8") * 2, encoding="utf-8")
-    ReviewFile(path)
+    ReviewFile(path).get_answers()
     assert doubled_case.case_name in caplog.text
 
 
@@ -392,7 +392,7 @@ def test_review_file_line_not_case_object_raises_naming_file_and_line(
     path = tmp_path / "review.jsonl"
     path.write_text(f"{line}\n", encoding="utf-8")
     with pytest.raises(ValidationError) as error_info:
-        ReviewFile(path)
+        ReviewFile(path).get_answers()
     assert error_info.value.__notes__ == [f"{path}, line 1"]
 
 
@@ -402,7 +402,7 @@ def test_review_file_broken_line_raises_naming_file_and_line(tmp_path) -> None:
         '{"case_name": "split work: mal:anime:1"}\n{"case_name": \n', encoding="utf-8"
     )
     with pytest.raises(ValidationError) as error_info:
-        ReviewFile(path)
+        ReviewFile(path).get_answers()
     assert error_info.value.__notes__ == [f"{path}, line 2"]
 
 
@@ -439,6 +439,30 @@ def test_review_file_save_answers_writes_answer_of_named_case(
         )
     }
     assert saved_cases[case_name].answer == {"anilist:anime:102289": "skip"}
+
+
+def test_review_file_save_answers_reads_file_once(
+    review_file_path, review_cases
+) -> None:
+    with patch.object(Path, "open", autospec=True, side_effect=Path.open) as open_file:
+        ReviewFile(review_file_path).save_answers(
+            {review_cases["nami"].case_name: {"anilist:anime:102289": "skip"}}
+        )
+    assert [call.args for call in open_file.call_args_list].count(
+        (review_file_path,)
+    ) == 1
+
+
+def test_review_file_save_answers_after_reading_answers_returns_new_answer(
+    review_file_path, review_cases
+) -> None:
+    case_name = review_cases["nami"].case_name
+    new_answer = {"anilist:anime:102289": "skip"}
+    review = ReviewFile(review_file_path)
+    assert review.get_answers().get(case_name) != new_answer
+    review.save_answers({case_name: new_answer})
+    assert review.get_answers()[case_name] == new_answer
+    assert new_answer in [case.answer for case in review.list_kept_cases()]
 
 
 def test_review_file_save_answers_keeps_other_lines_unchanged(

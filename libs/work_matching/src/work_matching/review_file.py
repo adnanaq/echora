@@ -22,6 +22,7 @@ import uuid
 from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from functools import cached_property
 from pathlib import Path
 
 from filelock import FileLock, Timeout
@@ -57,21 +58,17 @@ class ReviewFile:
     kept. One process at a time writes the file: ``save_answers`` holds the
     file's lock (``hold_review_file_lock``), and a run holds the lock around
     ``write_cases``, so an answer is never saved between a run's read and
-    rewrite.
+    rewrite. The answers are read when they are first asked for, because
+    ``save_answers`` reads the file itself and needs none of them.
     """
 
     def __init__(self, path: str | Path) -> None:
-        """Read the answers already written, if the file exists.
+        """Keep the review file's path, with nothing read yet.
 
         Args:
             path: The JSON Lines review file.
-
-        Raises:
-            ValidationError: A line is not a case. The error note names the file
-                and line.
         """
         self._path = Path(path)
-        self._answers_and_lines_by_case_name = self._read_answers_in_file()
 
     def attach_kept_answer(self, case: ReviewCase) -> ReviewCase:
         """Return the case with the answer kept for the case, or unchanged if none is.
@@ -263,7 +260,17 @@ class ReviewFile:
                     for line, kept_answer in zip(lines, kept_answers, strict=True)
                 ),
             )
-        self._answers_and_lines_by_case_name = self._read_answers_in_file()
+        self.__dict__.pop("_answers_and_lines_by_case_name", None)
+
+    @cached_property
+    def _answers_and_lines_by_case_name(self) -> dict[str, tuple[JsonValue, str]]:
+        """Each answered case's answer and line, kept until the next save or run.
+
+        Returns:
+            A mapping from case name to a tuple of the saved answer and raw JSON
+            line.
+        """
+        return self._read_answers_in_file()
 
     def _read_answers_in_file(self) -> dict[str, tuple[JsonValue, str]]:
         """Return each answered case's answer and line as written.
