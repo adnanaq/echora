@@ -9,7 +9,7 @@ class CollectionMonitor(ABC):
 
     @abstractmethod
     async def health_check(self) -> bool:
-        """Check if the database connection is healthy."""
+        """Check that the database responds and holds the collection."""
         ...
 
     @abstractmethod

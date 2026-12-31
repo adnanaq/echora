@@ -196,18 +196,18 @@ class QdrantClient(VectorDBClient):
         return client
 
     async def health_check(self) -> bool:
-        """Check Qdrant reachability using a lightweight collection request.
+        """Check that Qdrant responds and holds the collection.
 
         Returns:
-            ``True`` when Qdrant responds, else ``False``.
+            ``True`` when Qdrant responds and the collection exists, else ``False``.
         """
-        try:
-            with qdrant_span("get_collections"):
-                await self._async_client.get_collections()
-            return True
-        except Exception:
-            logger.exception("Health check failed")
-            return False
+        is_healthy = await self.collection_exists()
+        if not is_healthy:
+            logger.error(
+                f"Health check failed: collection {self.collection_name!r} is missing "
+                "or Qdrant does not answer"
+            )
+        return is_healthy
 
     async def get_stats(self) -> dict[str, Any]:
         """Return full collection statistics and schema.

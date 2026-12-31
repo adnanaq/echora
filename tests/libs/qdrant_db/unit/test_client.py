@@ -911,13 +911,22 @@ def test_qdrant_client_properties_expose_configured_settings(
 
 
 @pytest.mark.asyncio
-async def test_health_check_client_error_returns_false(
+@pytest.mark.parametrize(
+    ("collection_answer", "is_healthy"),
+    [([True], True), ([False], False), (RuntimeError("down"), False)],
+    ids=["collection_present", "collection_missing", "qdrant_down"],
+)
+async def test_health_check_reports_whether_collection_answers(
+    collection_answer: list[bool] | Exception,
+    is_healthy: bool,
     qdrant_client: QdrantClient,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     async_client = cast(AsyncMock, qdrant_client._async_client)
-    async_client.get_collections.side_effect = RuntimeError("down")
+    async_client.collection_exists.side_effect = collection_answer
 
-    assert await qdrant_client.health_check() is False
+    assert await qdrant_client.health_check() is is_healthy
+    assert ("Health check failed" in caplog.text) is not is_healthy
 
 
 @pytest.mark.asyncio
