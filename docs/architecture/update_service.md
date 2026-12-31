@@ -457,10 +457,17 @@ Each field is written once, and a blank field is tried again on the daily sweep 
 
 ~~The merge sets no AI-only field, the synopsis included, and its load leaves out corrections of those fields (ECHO-161).~~ The methods that decide one write it, a correction first, then the AI value, then nothing, and the merge still never falls back to a provider's text: the Agent Service's save (ECHO-162), the feel pass (ECHO-163), an approval (ECHO-167) and a person's correction (ECHO-132). See [[agent_service#Who writes an AI-only field|Agent Service]].
 
+### Kept simple on purpose
+
+- **Polling page fetches.** `poll_any_ready` in `refresh_workflow.rs` checks each running fetch in turn, at most 8. `FuturesUnordered` would break Temporal's replay.
+- **Grouping relinks.** `group_relinks` in `seed_load_plan.rs` always joins the higher index to the lower one, so the result does not depend on the order of the links. It takes less than a millisecond for about 40,000 works.
+
 ### Still open
 
 - ~~**Bulk-diff `sync_anime_episodes` (folded into ECHO-118).** Today, when a work's merged record changes, `SaveAnime` calls `sync_anime_episodes`, which loops over every episode in turn with `SELECT … FOR UPDATE`, `pg_advisory_xact_lock`, and per-episode page-link/list-entry queries whether or not anything changed—354 statements for Cowboy Bebop (26 episodes) and 10,840 statements / 1,410 row locks held for 3–5 seconds for One Piece (1,410 episodes), starving the connection pool and blocking concurrent `SaveEpisode` calls triggered at air time. ECHO-118 replaces the per-episode lock loop with three unlocked bulk reads (existing episodes, page links, and list entries, serialized by the parent `anime` `FOR UPDATE` lock), diffs them in Rust, and locks/writes only new, restored, or changed episodes with multi-row statements. A merge that changes no episode locks and writes zero episode rows.~~ (~~ECHO-118~~)
 - **The size of a full load.** The merge loads every stored response of an entity. One Piece's `LoadAnime` measured 29.6 MB with 6 of its 9 providers stored, 73% of it character pages, against the clients' 64 MiB gRPC limit, so the largest long-running works can reach it as their character pages grow.
+  - `LoadAnime` will leave out the character lists. They are a third of the uncompressed responses at the median and up to 60%, and the merged work was identical without them for all 63 works checked. They stay stored, since finding characters reads them. (ECHO-135)
+- **Relinks and deletes in a seed load.** `seed_load_steps.rs` runs them one after another. Running some side by side may be faster. Time it on a load that has both, since the test load had none.
 - ~~How `merge_anime` reports that the provider synopses changed: `MergeAnimeResponse.provider_synopses_hash` carries the SHA-256 hash of sorted non-empty provider synopses. (ECHO-105)~~ The agent design does not use the hash; see [[agent_service#When Text Is Written|Agent Service]].
 
 The rules for the written text, the review of each kind of output, and what search embeds are decided in [[agent_service|Agent Service]], and its open items are listed in [[agent_service#Still Open|Agent Service]].

@@ -454,6 +454,10 @@ Both kinds are optional arguments, `weights` and `directions`, of the same `simi
 
 ## Still Open
 
+- **Direction slider steps.** Once works have their `−1` to `+1` values, check on a sample of works that each handle position replaces the intended number of the top 20, near a pole and with several handles moved. Also time how many searches one drag needs.
+- **One search per drag.** Check whether a small table worked out ahead for each work, from handle position to search weight, lets one drag need a single search.
+- **Unexpected Discoveries.** Decide how to allow at most one shared genre, which a search filter cannot express directly. Fetching about 100 results and filtering them afterwards is one way to test.
+- **Weight slider candidate limit.** Check `limit=50` once the dimension vectors exist. With today's text, sparse and image vectors, 50 candidates a branch kept 80% of the top 20 found with 1,000, 100 kept 90% and 300 kept 98%, all within about 5 ms. Works that lack one of the vectors need their own check.
 - **How the website is built.** Its design, framework, typography and libraries are planned later. This document covers what the website shows and what it asks the backend for.
 
 ---

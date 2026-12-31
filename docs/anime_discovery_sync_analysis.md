@@ -79,6 +79,13 @@ This document outlines the verified strategies for detecting new anime entries a
 
 ---
 
+### Later: checking discovery on real listings
+
+- **Anime-Planet's boundary search.** Compare its result with a full read of the first pages of the real listing. The search assumes that every work above the boundary is new. In a simulation it missed 7.3% of the new works when 5% of them were already stored, and 32% when 20% were.
+- **MAL's stop condition.** Check on real listings whether works with a lower `mal_id` appear after a higher one is stored, since stopping at `last_known_max` would miss them.
+
+---
+
 ## The "New Entry" Discovery Algorithm (Consolidated)
 
 1.  **Pivot on MAL:** Fetch newest `mal_id` using Jikan.

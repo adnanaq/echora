@@ -385,6 +385,8 @@ async fn relay_batch(&self) -> anyhow::Result<usize> {
 - ~~**Shutdown needs no step of its own.** When the service stops, the relay stops wherever it is. A row published but not yet marked is claimed again after its claim runs out and dropped by JetStream as a duplicate, and a row not yet published is simply sent later. (ECHO-106)~~
 - ~~**Order.** Rows are published in `id` order within a batch, but a retried row can arrive after newer ones. Consumers do not rely on order, since every event carries a version. (ECHO-106)~~
 - Published rows older than the stream's retention are deleted by a daily job. (ECHO-116)
+  - 300,000 published rows with 1.9 KB payloads take 344 MB.
+  - Adding `claimed_until` to the index of unpublished rows does not make claiming faster, 14.2 against 14.3 ms behind 90,000 claimed rows.
 - ~~**Waking the relay on commit.** The insert of the outbox rows calls `pg_notify`, which PostgreSQL delivers once per transaction and only if it commits. An idle relay waits for it through `PgListener` and then publishes everything that is waiting. It reads notifications the whole time, even while NATS is down, because PostgreSQL keeps unread ones and refuses commits that notify once its notification queue is full. It also looks for rows every `RELAY_POLL_INTERVAL`, since notifications are lost while its connection is down and an expired claim sends none. (ECHO-215)~~
 - ~~**Notifying commits wait for each other.** PostgreSQL commits transactions that notify one at a time, so their rate is limited by how fast the disk confirms a commit. (ECHO-215)~~
 - ~~**The relay connects to PostgreSQL directly.** PgBouncer's transaction mode does not support `LISTEN`, so the relay uses `DATABASE_DIRECT_URL`, as the migrations do. (ECHO-215)~~
@@ -456,6 +458,7 @@ An episode is adult when its work is. A character is adult only when every visib
 - **What the vector service does with it.** Both steps run without the version check, since the versions did not change. They use the current state, so a repeated delivery gives the same result. (ECHO-257)
   1. It updates all episode points of the work with one filtered `set_payload` call.
   2. It asks the PostgreSQL Service for the current flag of each linked character and updates those points.
+  - **Open point:** time this for a work with about 1,600 characters. Two grouped Qdrant calls, one for each flag value, may be enough. (ECHO-257)
 - **Repair.** Each point stores a `derived_payload_hash`, whose recipe only the vector service knows. `ListEntityVersions` returns `is_nsfw` beside the version, so the comparison job finds and corrects a wrong flag even when the versions match. (ECHO-246, ECHO-257)
 
 ## Subjects

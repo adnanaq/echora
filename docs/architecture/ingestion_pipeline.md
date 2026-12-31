@@ -89,6 +89,8 @@ flowchart TD
 
 What the rules cannot settle becomes a review case, answered on the review page. Answers are kept across runs and seed releases. The result is a list of seed corrections, and the cleaned seed is the release with those corrections applied. The release itself is never edited.
 
+The review page reads the whole review file three times for every saved answer, which takes 83 ms with 2,068 cases. Only the read under the file lock is needed. The run summary is read again on every page load. (ECHO-322)
+
 The run ends by writing the cleaned seed to `cleaned_seed.jsonl` in its data folder, one line per work with its source page keys and its partial-source page keys (`work_matching.WorkPageKeys`). Entries keep the seed's order, an entry left without pages is dropped, and new entries come last. That file is what the load step reads, and discovery feeds the load works of the same shape. (~~ECHO-92~~)
 
 Right after the cleaned seed, the run writes its SHA-256 hash to `cleaned_seed.jsonl.sha256` beside it, in the format `sha256sum` writes and checks, so the load starts from the file a finished run wrote. `work_matching.write_work_page_keys_file` writes both, so discovery writes the load's file the same way. (~~ECHO-120~~)
@@ -192,6 +194,7 @@ Characters have their own list, as works have the cleaned seed. Every provider w
 | Anime-Planet, aniSearch | the work's characters page |
 
 1. **Build the list.** Every work's character lists are read, each character page is kept once, and pages of one character on different providers become one entry: matched by name and role within one work's lists, with Jev deciding unclear pairs and an uncertain pair going to review as `character_match`. The list is written as a JSONL file. (ECHO-135)
+   - **Later:** measure how many pairs reach Jev for the works with the largest casts, and how often a character appearing in several works is matched differently in each. Comparing every character of one provider with every one of another gives 96,866 pairs for *One Piece* on MAL and AniList alone (119 and 814 characters).
 2. **Load it.** `CreateCharacter` creates each new character with its name and page links. A page that already belongs to a character links the entry's other pages to that character instead, so a repeated load creates nothing twice. (ECHO-135)
 3. **Refresh.**
    - Each new character's `RefreshCharacterWorkflow` fetches its own pages, merges them and saves it. (~~ECHO-112~~)
@@ -230,6 +233,27 @@ What exists today, and what the plan above still needs:
 - **Episodes and characters** are processed by the stage 2 and stage 5 scripts (`process_stage2_episodes.py`, `process_stage5_characters.py`), which are removed afterwards. (ECHO-123)
   - ~~Episode processing moves into `MergeEpisode`. (ECHO-109)~~
   - ~~Character processing moves into `MergeCharacter`. (ECHO-110)~~
+- **Failed calls retry at the same moment.** The shared retry helper waits exactly 1, 2 or 4 seconds, so callers that fail together also retry together. The provider word maps are built again for every lookup. (ECHO-323)
+- **`utils/deduplication.py` in `libs/enrichment` has no caller.** Its semantic functions are removed first (ECHO-148). Only a test and the package's `__init__.py` use the other two, so the whole file can go.
+
+### Not measured yet
+
+- **Page pairs for Jev.** `suggest_stored_page_answers` looks up every pair of a case's pages. Check whether pairs of two pages that are both already placed can be left out without changing a suggestion.
+- **Large cases in the split check.** `_is_tied_together` checks every entry again for each entry it reaches. Time it on the cases with the most entries.
+- **Shared cache misses.** Several callers that miss the same key in `result_cache.py` at once each fetch it, and large batch reads and writes are not split. Count how often this happens in a full load.
+
+### Small speed gains for later
+
+- **Review page choices.** `list_group_page_choices` takes 38 ms for the largest case and 0.05 ms for a typical one. Working out the pages of each work and provider once took 2 ms, with the same choices for all 705 cases. Do it if large cases become common.
+- **Page key cache.** The cache of `resolve_page_key` holds 65,536 of 192,859 addresses and never hits on a second pass. A cache of 262,144 cut that pass from 239 to 39 ms.
+- **Reference page key.** `WorkEntry.reference_page_key` is computed again on every read. Reading it once per entry saves 160 ms over the whole seed.
+
+### Kept simple on purpose
+
+- **Request pacing.** `NetworkRequestPacer` keeps one timestamp for each provider. A queue or timing wheel would add code and no speed.
+- **Part pages of a split work.** `_list_covering_runs` in `covered_part_pages.py` tries every run of part pages, since one split work has only about 2 to 6 of them.
+- **Provider loops in the merge.** `page_sources.py` and `link_rules.py` use nested loops over one work's pages, at most about 12 providers and 20 addresses.
+- **Merging and matching.** `cast_proto_mapper.py`, `anime_proto_mapper.py`, `episode_reference_merger.py`, `previous_answers.py` and `comparable_title.py` already look entries up by key, so their cost grows with the number of entries and not with the number of pairs.
 
 ---
 

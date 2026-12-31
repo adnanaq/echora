@@ -1608,7 +1608,10 @@ CREATE UNIQUE INDEX anime_hiatus_current_key ON anime_hiatus(anime_id) WHERE end
 - The save writes it in the same transaction as the work's titles, as it does `graph_edge`. A work gets its rows with its first merge and loses them when it is deleted, so the table holds visible works only.
 - Company names need no such table. `company.name` gets the same two kinds of index.
 - Trigrams of Japanese text need a UTF-8 locale, checked with `SHOW lc_ctype`. A Japanese search of two characters, such as `進撃`, finds only names that start with it, since `pg_bigm` is not available on OVHcloud.
-- **Open points:** the table's key, and how a search that includes adult works is indexed, since both indexes above leave them out.
+- **Open points:** (ECHO-284)
+  - The table's key. Without one, 10,469 of 256,112 names repeat a name of the same work. Without an index on `anime_id`, deleting one work's names takes 7.8 ms against 0.02 ms.
+  - How a search that includes adult works is indexed, since both indexes above leave them out. Such a search takes 2.8 ms against 0.09 ms.
+  - Whether popularity is stored beside each name. A search of one or two common letters matches many names, and sorting them by popularity has not been timed.
 
 **Popularity.** The merge computes both numbers and every save stores them. `popularity_members` stays empty when no provider reports members. The number of scorers never replaces it, so the column never mixes two units. (ECHO-230, ECHO-237)
 
@@ -1616,13 +1619,16 @@ CREATE UNIQUE INDEX anime_hiatus_current_key ON anime_hiatus(anime_id) WHERE end
 
 **Mirrored images.** `RecordMirroredImage` writes the row. When an image is first mirrored, or its content changed, the same transaction raises the version of every work that uses it and writes `anime.updated`. Reads take a work's images by `image_type` and `position`, skip failed ones, and return the hash, extension and size, never the provider's URL. A work without a mirrored image returns none. The copying itself is in [[update_service|Update Service]]. (ECHO-248)
 
+- **Open point:** finding every work that uses an image. `anime_image` has no index that starts with `source`, so each recorded image reads the whole table, 8.1 ms with 144,404 rows against 0.01 ms with an index. (ECHO-248)
+- **Later:** check whether the character and episode image tables need the same index once their images are copied.
+
 **Statistics history.** (ECHO-226)
 
 - `SaveAnime` compares a provider's new numbers with the stored `anime_statistics` row before updating it, and adds a history row only when one of the six changed. It never reads the history table.
 - Merging the same fetch again adds nothing, through `ON CONFLICT DO NOTHING`.
 - A page that moves to another work can add one repeated row, which charts skip.
 - A week without a fetch stays a gap. No value is estimated.
-- Recording starts before the full seed load, since lost numbers cannot be recovered. The table is split by year on `fetched_at` once it reaches about 20 million rows, not before.
+- Recording starts before the full seed load, since lost numbers cannot be recovered. The table is split by year on `fetched_at` once it reaches about 20 million rows, not before. The split copies no rows. The existing table gets a checked constraint on `fetched_at` and is attached as the first partition, which took under 0.2 s for 3 million rows without other indexes.
 
 ---
 
@@ -3207,6 +3213,7 @@ All reads share these rules:
 
 - SQL is parameterized; no input is spliced into the query text.
 - Hard caps on the server: at most 5 hops, 50 results and 50 neighbours per hop.
+  - **Open point:** the `k_hop` query below does not apply the limit of 50 neighbours per hop. From a work of the largest studio, five hops take 137 ms without it and 56 ms with it. The limit also changes which works are found, so it needs a fixed order. (ECHO-252)
 - A 2-second statement timeout, set with `SET LOCAL statement_timeout = '2s'` inside the read's own transaction, so it never stays on a pooled connection.
 - Reads use `graph_edge`, which holds both directions of every edge, and skip deleted or unmerged entities through the `*_visible` views.
 - Cycles are handled by PostgreSQL itself, never by a hand-written visited list. `k_hop` and `path` both use a recursive `UNION`, which discards rows that repeat an earlier result row, so each node is expanded once per depth ([PostgreSQL 19, Recursive Queries](https://www.postgresql.org/docs/19/queries-with.html#QUERIES-WITH-RECURSIVE)).
@@ -3320,6 +3327,10 @@ For works, shared genres, tags and themes come from the category tables by the s
 - **Character-to-character relations.** Rivals, siblings, mentor and student. Providers barely supply them (AniList has a few types, MAL none), so they would be extracted by AI from character descriptions, and they change over a story. Whether to store one canonical relation per pair or relations per arc is undecided, so `character_relation` is not in the DDL yet. In a sample of 100 characters per provider, 84 on AniDB and 19 on aniSearch had relationships, and no list of them was found on the other four providers. AniDB has the most data, but its strict limits make it unreliable as the main source. This comes later, once these questions are settled. (ECHO-220)
 - **People.** `person`, `anime_staff`, `character_voice` and `source_material_creator`, with staff and voice actors from MAL, AniList and AniDB (P-ECHO-20). A producer can be a person (`anime_staff`) or a company (`anime_company`); both are kept.
 - **Episodes as nodes.** `episode_character` already links episodes to characters; episodes join the graph when an episode-level question needs them.
+- **Graph walks with characters.** Measure `k_hop` and `path` again once character edges are loaded. With work and studio edges only (301,970 edges), five hops from a work of the largest studio took 137 ms and the slowest path 167 ms, against the 2 s limit. Popular characters may connect far more works.
+- **Adult and hidden works in graph walks.** Check whether `k_hop` and `path` may pass through deleted, unmerged or adult works on the way to a visible one. The queries above do not filter the works in between. (ECHO-252)
+- **Browse filters.** Measure `BrowseAnime` with rare filter combinations on the full catalogue, with and without adult works, before adding any filter index.
+- **Listing franchise links.** Measure `ListFranchiseLinks` once `confirmed_franchise_link` holds real rows, since its lookup by the second page has no index.
 - **Series inside a franchise.** Community detection finds sub-series such as Gundam's Universal Century and SEED lines. Whether they become a stored level below the franchise is decided with the franchise tables.
 
 ---

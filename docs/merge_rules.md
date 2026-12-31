@@ -646,6 +646,10 @@ and the database would never settle.
 evidence a title needs before its own score is trusted. Revisit it only when the
 provider set changes enough to move typical vote totals.
 
+**Still open.** Which service runs this recalculation is not decided. Before the
+first one, check on the full catalogue how many scores a run every 5,000 works
+changes.
+
 ### What recalculating does to existing scores
 
 An anime's score moves by `ΔC * m / (V + m)`, where `ΔC` is how far `C` moved.
