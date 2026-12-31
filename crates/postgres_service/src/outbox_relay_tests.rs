@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -15,7 +16,8 @@ use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMete
 use postgres_db::{OutboxRowState, insert_test_outbox_row, read_outbox_row_state};
 use sqlx::ConnectOptions as _;
 use sqlx::postgres::PgPoolOptions;
-use tokio::sync::{Notify, RwLockReadGuard, RwLockWriteGuard};
+use tokio::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tracing::Instrument as _;
 use tracing_test::traced_test;
@@ -699,16 +701,81 @@ async fn wait_for_listener_session(pool: &PgPool, ended_session: Option<i32>) ->
     .expect("the relay listens")
 }
 
+/// Connects a pool like the service's own relay pool, apart from the limits `#[sqlx::test]` shares.
+async fn connect_relay_pool(pool: &PgPool, pool_options: PgPoolOptions) -> PgPool {
+    pool_options
+        .max_connections(1)
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .expect("connect the relay's pool")
+}
+
+/// Runs a relay on `relay_pool` until it is idle, and returns its task and listener session.
+async fn start_idle_relay(
+    pool: &PgPool,
+    relay_pool: PgPool,
+    jetstream: jetstream::Context,
+) -> (JoinHandle<Infallible>, i32) {
+    let relay = OutboxRelay::new(relay_pool, jetstream, &ParkedRowsMetric::new().meter());
+    let relay_task = tokio::spawn(relay.run());
+    let listener_session = wait_for_listener_session(pool, None).await;
+    let first_id = insert_test_outbox_row(pool, "anime.updated", b"first", None)
+        .await
+        .expect("insert outbox row");
+    wait_until_published(pool, &[first_id], WAKE_LIMIT).await;
+    // The relay still looks once more for rows after the batch that published this one.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    (relay_task, listener_session)
+}
+
+async fn insert_row_without_notification(pool: &PgPool) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO outbox (subject, entity_id, version, payload)
+         VALUES ('anime.updated', uuidv7(), 1, 'silent') RETURNING id",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("insert a row without a notification")
+}
+
+async fn wait_until_nothing_listens(pool: &PgPool) {
+    tokio::time::timeout(WAKE_LIMIT, async {
+        while sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND (query LIKE 'LISTEN %' OR query LIKE 'UNLISTEN %')",
+        )
+        .fetch_one(pool)
+        .await
+        .expect("read the database sessions")
+            > 0
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the listener's session ends");
+}
+
+fn count_listener_failures(log_lines: &[&str]) -> usize {
+    log_lines
+        .iter()
+        .filter(|log_line| log_line.contains("outbox relay cannot listen for new rows"))
+        .count()
+}
+
+async fn cut_session(pool: &PgPool, session_id: i32) {
+    sqlx::query("SELECT pg_terminate_backend($1)")
+        .bind(session_id)
+        .execute(pool)
+        .await
+        .expect("cut the session");
+}
+
 #[sqlx::test(migrations = "../postgres_db/migrations")]
 async fn run_idle_relay_publishes_burst_of_saves_before_next_poll(pool: PgPool) {
     let (jetstream, _stream_guard) = connect_test_jetstream().await;
-    let relay = OutboxRelay::new(pool.clone(), jetstream, &ParkedRowsMetric::new().meter());
-    let relay_task = tokio::spawn(relay.run());
-    let first_id = insert_test_outbox_row(&pool, "anime.updated", b"first", None)
-        .await
-        .expect("insert outbox row");
-    wait_until_published(&pool, &[first_id], WAKE_LIMIT).await;
-    wait_for_listener_session(&pool, None).await;
+    let relay_pool = connect_relay_pool(&pool, PgPoolOptions::new()).await;
+    let (relay_task, _) = start_idle_relay(&pool, relay_pool, jetstream).await;
 
     let mut burst_ids = Vec::new();
     for _ in 0..RELAY_BATCH_SIZE + 50 {
@@ -725,22 +792,162 @@ async fn run_idle_relay_publishes_burst_of_saves_before_next_poll(pool: PgPool) 
 #[sqlx::test(migrations = "../postgres_db/migrations")]
 async fn run_row_without_notification_is_published_by_poll(pool: PgPool) {
     let (jetstream, _stream_guard) = connect_test_jetstream().await;
-    let relay = OutboxRelay::new(pool.clone(), jetstream, &ParkedRowsMetric::new().meter());
-    let relay_task = tokio::spawn(relay.run());
-    let first_id = insert_test_outbox_row(&pool, "anime.updated", b"first", None)
-        .await
-        .expect("insert outbox row");
-    wait_until_published(&pool, &[first_id], WAKE_LIMIT).await;
+    let relay_pool = connect_relay_pool(&pool, PgPoolOptions::new()).await;
+    let (relay_task, _) = start_idle_relay(&pool, relay_pool, jetstream).await;
 
-    let silent_id: Uuid = sqlx::query_scalar(
-        "INSERT INTO outbox (subject, entity_id, version, payload)
-         VALUES ('anime.updated', uuidv7(), 1, 'silent') RETURNING id",
-    )
-    .fetch_one(&pool)
-    .await
-    .expect("insert a row without a notification");
+    let silent_id = insert_row_without_notification(&pool).await;
+    let inserted_at = Instant::now();
 
     wait_until_published(&pool, &[silent_id], RELAY_POLL_INTERVAL + WAKE_LIMIT).await;
+    relay_task.abort();
+    let waited = inserted_at.elapsed();
+    assert!(waited > WAKE_LIMIT, "a poll did not find it: {waited:?}");
+}
+
+#[sqlx::test(migrations = "../postgres_db/migrations")]
+async fn run_cut_listener_connection_publishes_waiting_row_before_next_poll(pool: PgPool) {
+    let (jetstream, _stream_guard) = connect_test_jetstream().await;
+    let relay_pool = connect_relay_pool(&pool, PgPoolOptions::new()).await;
+    let (relay_task, listener_session) = start_idle_relay(&pool, relay_pool, jetstream).await;
+    let silent_id = insert_row_without_notification(&pool).await;
+
+    cut_session(&pool, listener_session).await;
+
+    wait_until_published(&pool, &[silent_id], WAKE_LIMIT).await;
+    relay_task.abort();
+}
+
+#[sqlx::test(migrations = "../postgres_db/migrations")]
+async fn run_reconnect_longer_than_poll_still_publishes_row_saved_meanwhile(pool: PgPool) {
+    let (jetstream, _stream_guard) = connect_test_jetstream().await;
+    let connect_gate = Arc::new(RwLock::new(()));
+    let relay_gate = Arc::clone(&connect_gate);
+    let gated_options = PgPoolOptions::new()
+        .acquire_timeout(RELAY_POLL_INTERVAL * 3)
+        .after_connect(move |_, _| {
+            let relay_gate = Arc::clone(&relay_gate);
+            Box::pin(async move {
+                drop(relay_gate.read().await);
+                Ok(())
+            })
+        });
+    let relay_pool = connect_relay_pool(&pool, gated_options).await;
+    let (relay_task, listener_session) = start_idle_relay(&pool, relay_pool, jetstream).await;
+
+    let closed_gate = connect_gate.write().await;
+    cut_session(&pool, listener_session).await;
+    tokio::time::sleep(RELAY_POLL_INTERVAL + Duration::from_secs(1)).await;
+    let silent_id = insert_row_without_notification(&pool).await;
+    drop(closed_gate);
+
+    wait_until_published(&pool, &[silent_id], WAKE_LIMIT).await;
+    relay_task.abort();
+}
+
+#[sqlx::test(migrations = "../postgres_db/migrations")]
+async fn run_pool_of_one_connection_publishes_before_next_poll(pool: PgPool) {
+    let (jetstream, _stream_guard) = connect_test_jetstream().await;
+    let relay_pool = connect_relay_pool(&pool, PgPoolOptions::new()).await;
+    let (relay_task, _) = start_idle_relay(&pool, relay_pool, jetstream).await;
+
+    let outbox_id = insert_test_outbox_row(&pool, "anime.updated", b"saved", None)
+        .await
+        .expect("insert outbox row");
+
+    wait_until_published(&pool, &[outbox_id], WAKE_LIMIT).await;
+    relay_task.abort();
+}
+
+#[sqlx::test(migrations = "../postgres_db/migrations")]
+#[traced_test]
+async fn run_refused_second_connection_never_delays_waiting_batches(pool: PgPool) {
+    let (jetstream, _stream_guard) = connect_test_jetstream().await;
+    let opened_connections = AtomicUsize::new(0);
+    let refusing_options = PgPoolOptions::new()
+        .acquire_timeout(Duration::from_secs(1))
+        .after_connect(move |_, _| {
+            let is_first = opened_connections.fetch_add(1, Ordering::SeqCst) == 0;
+            Box::pin(async move {
+                if is_first {
+                    Ok(())
+                } else {
+                    Err(sqlx::Error::Protocol("too many connections".to_owned()))
+                }
+            })
+        });
+    let relay_pool = connect_relay_pool(&pool, refusing_options).await;
+    let mut outbox_ids = Vec::new();
+    for _ in 0..RELAY_BATCH_SIZE * 5 {
+        outbox_ids.push(insert_row_without_notification(&pool).await);
+    }
+
+    let relay = OutboxRelay::new(relay_pool, jetstream, &ParkedRowsMetric::new().meter());
+    let relay_task = tokio::spawn(relay.run().in_current_span());
+
+    wait_until_published(&pool, &outbox_ids, WAKE_LIMIT).await;
+    tokio::time::sleep(WAKE_LIMIT).await;
+    relay_task.abort();
+    logs_assert(|log_lines| match count_listener_failures(log_lines) {
+        1 => Ok(()),
+        failure_count => Err(format!("listening was tried {failure_count} times")),
+    });
+}
+
+#[sqlx::test(migrations = "../postgres_db/migrations")]
+async fn run_unreachable_nats_still_reads_notifications(pool: PgPool) {
+    let relay = OutboxRelay::new(
+        pool.clone(),
+        connect_unreachable_jetstream().await,
+        &ParkedRowsMetric::new().meter(),
+    );
+    let relay_task = tokio::spawn(relay.run());
+    let listener_session = wait_for_listener_session(&pool, None).await;
+
+    // Far more than the socket between PostgreSQL and the relay can hold unread.
+    sqlx::query(
+        "SELECT pg_notify('outbox', repeat('x', 7900) || number)
+         FROM generate_series(1, 2000) AS number",
+    )
+    .execute(&pool)
+    .await
+    .expect("send the notifications");
+
+    // PostgreSQL has started sending by now, and waits in ClientWrite while nothing reads.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while sqlx::query_scalar::<_, Option<String>>(
+            "SELECT wait_event FROM pg_stat_activity WHERE pid = $1",
+        )
+        .bind(listener_session)
+        .fetch_one(&pool)
+        .await
+        .expect("read the listener's session")
+        .is_none_or(|wait_event| wait_event != "ClientRead")
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the relay reads every notification");
+    relay_task.abort();
+}
+
+#[sqlx::test(migrations = "../postgres_db/migrations")]
+async fn run_unreachable_nats_never_blocks_pool_close(pool: PgPool) {
+    let relay_pool = connect_relay_pool(&pool, PgPoolOptions::new()).await;
+    let relay = OutboxRelay::new(
+        relay_pool.clone(),
+        connect_unreachable_jetstream().await,
+        &ParkedRowsMetric::new().meter(),
+    );
+    let relay_task = tokio::spawn(relay.run());
+    wait_for_listener_session(&pool, None).await;
+
+    tokio::time::timeout(WAKE_LIMIT, relay_pool.close())
+        .await
+        .expect("the pool closes");
+
+    wait_until_nothing_listens(&pool).await;
     relay_task.abort();
 }
 
@@ -852,9 +1059,13 @@ async fn run_two_woken_relays_send_each_row_once(pool: PgPool) {
         .flush()
         .await
         .expect("register the subscription");
-    let relay_tasks = [(); 2].map(|()| {
+    let relay_pools = [
+        connect_relay_pool(&pool, PgPoolOptions::new()).await,
+        connect_relay_pool(&pool, PgPoolOptions::new()).await,
+    ];
+    let relay_tasks = relay_pools.map(|relay_pool| {
         let relay = OutboxRelay::new(
-            pool.clone(),
+            relay_pool,
             jetstream.clone(),
             &ParkedRowsMetric::new().meter(),
         );
@@ -894,54 +1105,90 @@ async fn run_two_woken_relays_send_each_row_once(pool: PgPool) {
 
 #[sqlx::test(migrations = "../postgres_db/migrations")]
 async fn wait_for_outbox_rows_many_notifications_end_one_wait(pool: PgPool) {
-    let mut listener = Some(listen_for_outbox_rows(&pool).await.expect("listen"));
-    for _ in 0..20 {
-        insert_test_outbox_row(&pool, "anime.updated", b"notice", None)
-            .await
-            .expect("insert outbox row");
-    }
-    // Lets the socket receive every notification before the first wait reads it.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    tokio::time::timeout(WAKE_LIMIT, wait_for_outbox_rows(&mut listener))
-        .await
-        .expect("a notification ends the wait");
-    let second_wait = tokio::time::timeout(WAKE_LIMIT, wait_for_outbox_rows(&mut listener)).await;
-
-    assert!(
-        second_wait.is_err(),
-        "the first wait read every notification"
+    let relay = OutboxRelay::new(
+        pool.clone(),
+        connect_unreachable_jetstream().await,
+        &ParkedRowsMetric::new().meter(),
     );
-    assert!(listener.is_some());
+    let committed_rows = Notify::new();
+    let check_waits = async {
+        tokio::time::timeout(WAKE_LIMIT, wait_for_outbox_rows(&committed_rows))
+            .await
+            .expect("the start of listening ends a wait");
+        let listener_session = wait_for_listener_session(&pool, None).await;
+        for _ in 0..20 {
+            insert_test_outbox_row(&pool, "anime.updated", b"notice", None)
+                .await
+                .expect("insert outbox row");
+        }
+        // Lets the listener read every notification before the first wait.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        tokio::time::timeout(WAKE_LIMIT, wait_for_outbox_rows(&committed_rows))
+            .await
+            .expect("a notification ends the wait");
+        let second_wait =
+            tokio::time::timeout(WAKE_LIMIT, wait_for_outbox_rows(&committed_rows)).await;
+
+        assert!(
+            second_wait.is_err(),
+            "the first wait covered every notification"
+        );
+        assert_eq!(
+            wait_for_listener_session(&pool, None).await,
+            listener_session
+        );
+    };
+
+    tokio::select! {
+        never = relay.listen_for_rows(&committed_rows) => match never {},
+        () = check_waits => {}
+    }
 }
 
 #[sqlx::test(migrations = "../postgres_db/migrations")]
 #[traced_test]
-async fn wait_for_outbox_rows_closed_pool_logs_and_drops_listener(pool: PgPool) {
-    let mut listener = Some(listen_for_outbox_rows(&pool).await.expect("listen"));
+async fn listen_for_rows_closed_pool_logs_and_drops_listener(pool: PgPool) {
+    let relay_pool = connect_relay_pool(&pool, PgPoolOptions::new()).await;
+    let relay = OutboxRelay::new(
+        relay_pool.clone(),
+        connect_unreachable_jetstream().await,
+        &ParkedRowsMetric::new().meter(),
+    );
+    let committed_rows = Notify::new();
+    let failure_count = Cell::new(0);
+    let close_pool = async {
+        committed_rows.notified().await;
+        let started_at = Instant::now();
+        relay_pool.close().await;
+        wait_until_nothing_listens(&pool).await;
+        assert!(logs_contain("outbox relay cannot listen for new rows"));
+        assert!(logs_contain("database connections are closed"));
+        while failure_count.get() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            logs_assert(|log_lines| {
+                failure_count.set(count_listener_failures(log_lines));
+                Ok(())
+            });
+        }
+        started_at.elapsed()
+    };
 
-    // Closing the pool waits until the listener gives its connection back.
-    let (waited, ()) = tokio::time::timeout(RELAY_FAILURE_WAIT + WAKE_LIMIT, async {
-        tokio::join!(
-            async {
-                let started_at = Instant::now();
-                wait_for_outbox_rows(&mut listener).await;
-                started_at.elapsed()
-            },
-            pool.close(),
-        )
+    let waited = tokio::time::timeout(RELAY_FAILURE_WAIT + WAKE_LIMIT, async {
+        tokio::select! {
+            never = relay.listen_for_rows(&committed_rows) => match never {},
+            waited = close_pool => waited,
+        }
     })
     .await
     .expect("the pool closes");
 
-    assert!(listener.is_none());
     assert!(waited >= RELAY_FAILURE_WAIT, "waited only {waited:?}");
-    assert!(logs_contain("outbox relay cannot listen for new rows"));
 }
 
 #[tokio::test(start_paused = true)]
 #[traced_test]
-async fn run_without_listener_waits_for_next_poll() {
+async fn wait_for_outbox_rows_without_listener_waits_for_next_poll() {
     let closed_pool = PgPoolOptions::new()
         .connect_lazy("postgres://127.0.0.1:1/unused")
         .expect("a well-formed URL needs no server");
@@ -951,12 +1198,14 @@ async fn run_without_listener_waits_for_next_poll() {
         connect_unreachable_jetstream().await,
         &ParkedRowsMetric::new().meter(),
     );
-
-    let mut listener = relay.start_listener().await;
+    let committed_rows = Notify::new();
     let started_at = Instant::now();
-    wait_for_outbox_rows(&mut listener).await;
 
-    assert!(listener.is_none());
+    tokio::select! {
+        never = relay.listen_for_rows(&committed_rows) => match never {},
+        () = wait_for_outbox_rows(&committed_rows) => {}
+    }
+
     assert_eq!(started_at.elapsed(), RELAY_POLL_INTERVAL);
     assert!(logs_contain("outbox relay cannot listen for new rows"));
 }

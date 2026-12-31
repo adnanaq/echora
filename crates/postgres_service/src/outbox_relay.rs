@@ -35,15 +35,14 @@ use async_nats::jetstream::{self, ErrorCode};
 use async_nats::subject::Subject;
 use chrono::{DateTime, Utc};
 use event_bus::EventStream;
-use futures::FutureExt as _;
 use futures::future::join_all;
 use opentelemetry::metrics::{Counter, Meter};
 use postgres_db::{
-    ClaimedOutboxRow, ParkedOutboxRow, claim_outbox_rows, listen_for_outbox_rows,
+    ClaimedOutboxRow, OutboxListener, ParkedOutboxRow, claim_outbox_rows,
     mark_outbox_rows_published, record_outbox_publish_failures, release_outbox_claims,
 };
 use sqlx::PgPool;
-use sqlx::postgres::PgListener;
+use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tracing::Level;
 use uuid::Uuid;
@@ -223,8 +222,8 @@ pub struct OutboxRelay {
 impl OutboxRelay {
     /// Creates a relay that reads `pool`, publishes through `jetstream` and counts parked rows in `meter`.
     ///
-    /// A running relay uses two connections of `pool`, one to listen for new rows and one for
-    /// its statements.
+    /// A running relay uses one connection of `pool` for its statements, and opens one more with
+    /// the same settings to listen for new rows.
     ///
     /// The parked-rows counter is recorded as 0 at once, so its series exists before any row
     /// is parked.
@@ -246,19 +245,25 @@ impl OutboxRelay {
 
     /// Publishes batches until the task is stopped, pausing when idle and after a failure.
     ///
-    /// The relay listens before its first claim, so a row committed after a claim always wakes
-    /// it. While it cannot listen, it finds rows by polling and keeps trying to listen again.
+    /// The relay listens for new rows the whole time, also while it publishes and while NATS is
+    /// down, so its notifications never pile up in PostgreSQL. While it cannot listen, it finds
+    /// rows by polling.
+    pub async fn run(self) -> Infallible {
+        let committed_rows = Notify::new();
+        tokio::select! {
+            never = self.publish_batches(&committed_rows) => never,
+            never = self.listen_for_rows(&committed_rows) => never,
+        }
+    }
+
+    /// Publishes batch after batch, waiting for `committed_rows` or the next poll when idle.
     ///
     /// A failed batch is logged as `outbox.relay.failed` and tried again after
     /// `RELAY_FAILURE_WAIT`, so one PostgreSQL or NATS outage never stops the relay.
-    pub async fn run(self) -> Infallible {
-        let mut listener = None;
+    async fn publish_batches(&self, committed_rows: &Notify) -> Infallible {
         loop {
-            if listener.is_none() {
-                listener = self.start_listener().await;
-            }
             match self.relay_batch().await {
-                Ok(0) => wait_for_outbox_rows(&mut listener).await,
+                Ok(0) => wait_for_outbox_rows(committed_rows).await,
                 Ok(_) => {}
                 Err(batch_error) => {
                     tracing::event!(
@@ -274,12 +279,31 @@ impl OutboxRelay {
         }
     }
 
-    /// Starts listening for new rows, or logs why it cannot and returns `None`.
-    async fn start_listener(&self) -> Option<PgListener> {
-        listen_for_outbox_rows(&self.pool)
-            .await
-            .inspect_err(|listen_error| log_listener_failure(listen_error))
-            .ok()
+    /// Signals `committed_rows` whenever rows may be waiting, listening again after a failure.
+    ///
+    /// A failure is logged as `outbox.listener.failed` and listening starts again after
+    /// `RELAY_FAILURE_WAIT`.
+    async fn listen_for_rows(&self, committed_rows: &Notify) -> Infallible {
+        loop {
+            let Err(listen_error) = self.signal_committed_rows(committed_rows).await;
+            log_listener_failure(&listen_error);
+            tokio::time::sleep(RELAY_FAILURE_WAIT).await;
+        }
+    }
+
+    /// Signals `committed_rows` once listening has started and at every report after that.
+    ///
+    /// The first signal covers rows committed before the listener was connected. [`Notify`]
+    /// keeps one signal however many arrive during a batch, and one claim covers them all.
+    async fn signal_committed_rows(
+        &self,
+        committed_rows: &Notify,
+    ) -> Result<Infallible, postgres_db::Error> {
+        let mut listener = OutboxListener::connect(&self.pool).await?;
+        loop {
+            committed_rows.notify_one();
+            listener.wait_for_rows().await?;
+        }
     }
 
     /// Claims, publishes and marks one batch of outbox rows, returning how many were claimed.
@@ -452,28 +476,10 @@ impl OutboxRelay {
     }
 }
 
-/// Waits until new rows are reported or `RELAY_POLL_INTERVAL` has passed.
-///
-/// A listener that lost its connection connects again and ends the wait, since rows may have
-/// been committed in between. One that cannot connect again is logged and dropped, and the wait
-/// ends after `RELAY_FAILURE_WAIT`.
-async fn wait_for_outbox_rows(listener: &mut Option<PgListener>) {
-    let Some(active_listener) = listener else {
-        tokio::time::sleep(RELAY_POLL_INTERVAL).await;
-        return;
-    };
-    match tokio::time::timeout(RELAY_POLL_INTERVAL, active_listener.try_recv()).await {
-        Ok(Ok(_)) => {
-            // Saves made during a batch each left a notification, and one claim covers them all.
-            while let Some(Ok(Some(_))) = active_listener.try_recv().now_or_never() {}
-        }
-        Ok(Err(listen_error)) => {
-            log_listener_failure(&listen_error);
-            *listener = None;
-            tokio::time::sleep(RELAY_FAILURE_WAIT).await;
-        }
-        Err(_poll_is_due) => {}
-    }
+/// Waits until `committed_rows` is signaled or `RELAY_POLL_INTERVAL` has passed.
+async fn wait_for_outbox_rows(committed_rows: &Notify) {
+    // Both outcomes mean the same, that it is time to look for rows.
+    let _ = tokio::time::timeout(RELAY_POLL_INTERVAL, committed_rows.notified()).await;
 }
 
 /// Runs the relay task `start_relay` returns, and starts a new one whenever it exits.
@@ -535,7 +541,7 @@ fn build_outbox_message(
 }
 
 /// Logs that the relay cannot listen for new rows and finds them by polling until it can.
-fn log_listener_failure(listen_error: &dyn std::error::Error) {
+fn log_listener_failure(listen_error: &postgres_db::Error) {
     tracing::event!(
         name: "outbox.listener.failed",
         Level::WARN,

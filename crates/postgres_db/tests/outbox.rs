@@ -6,14 +6,20 @@
 )]
 
 use std::collections::HashSet;
+use std::net::Ipv4Addr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use postgres_db::{
-    OutboxRowState, claim_outbox_rows, insert_test_outbox_row, mark_outbox_rows_published,
-    read_outbox_row_state, record_outbox_publish_failures, release_outbox_claims,
+    OutboxListener, OutboxRowState, claim_outbox_rows, insert_test_outbox_row,
+    mark_outbox_rows_published, read_outbox_row_state, record_outbox_publish_failures,
+    release_outbox_claims,
 };
 use sqlx::PgPool;
+use sqlx::postgres::PgPoolOptions;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
@@ -443,4 +449,109 @@ async fn release_outbox_claims_ignores_stale_claim_and_parked_rows(pool: PgPool)
         claim_outbox_rows(&pool, 10, CLAIM).await.expect("reclaim"),
         []
     );
+}
+
+/// Longest a listener takes to report rows it was notified of.
+const WAKE_LIMIT: Duration = Duration::from_secs(3);
+
+async fn cut_listener_session(pool: &PgPool) {
+    sqlx::query(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+         WHERE datname = current_database() AND query LIKE 'LISTEN %'",
+    )
+    .execute(pool)
+    .await
+    .expect("cut the listener's connection");
+}
+
+async fn wait_for_report(listener: &mut OutboxListener) {
+    tokio::time::timeout(WAKE_LIMIT, listener.wait_for_rows())
+        .await
+        .expect("the listener reports rows")
+        .expect("the listener keeps working");
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn wait_for_rows_connection_lost_after_notification_reports_both(pool: PgPool) {
+    let mut listener = OutboxListener::connect(&pool).await.expect("listen");
+    insert_outbox_rows(&pool, 1).await;
+    cut_listener_session(&pool).await;
+    // Lets both the notification and the end of the connection arrive before the first wait.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    wait_for_report(&mut listener).await;
+    wait_for_report(&mut listener).await;
+
+    insert_outbox_rows(&pool, 1).await;
+    wait_for_report(&mut listener).await;
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn connect_full_pool_still_listens(pool: PgPool) {
+    let full_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .expect("connect the full pool");
+    let only_connection = full_pool.acquire().await.expect("take the connection");
+
+    let mut listener = OutboxListener::connect(&full_pool).await.expect("listen");
+    insert_outbox_rows(&pool, 1).await;
+
+    wait_for_report(&mut listener).await;
+    drop(only_connection);
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn wait_for_rows_proxy_without_server_fails_instead_of_retrying_forever(pool: PgPool) {
+    let server_options = pool.connect_options();
+    let server_address = (
+        server_options.get_host().to_owned(),
+        server_options.get_port(),
+    );
+    let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("open the proxy");
+    let proxy_port = proxy.local_addr().expect("read the proxy's port").port();
+    let is_server_gone = Arc::new(AtomicBool::new(false));
+    let drops_clients = Arc::clone(&is_server_gone);
+    let proxy_task = tokio::spawn(async move {
+        let mut open_streams = JoinSet::new();
+        loop {
+            let (mut client, _) = proxy.accept().await.expect("accept a client");
+            // A proxy that lost its server still accepts a client, then hangs up.
+            if drops_clients.load(Ordering::SeqCst) {
+                continue;
+            }
+            let mut server = TcpStream::connect(&server_address)
+                .await
+                .expect("reach PostgreSQL");
+            open_streams.spawn(async move {
+                tokio::io::copy_bidirectional(&mut client, &mut server).await
+            });
+        }
+    });
+    let proxied_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            server_options
+                .as_ref()
+                .clone()
+                .host("127.0.0.1")
+                .port(proxy_port),
+        )
+        .await
+        .expect("connect through the proxy");
+    let mut listener = OutboxListener::connect(&proxied_pool)
+        .await
+        .expect("listen");
+
+    is_server_gone.store(true, Ordering::SeqCst);
+    cut_listener_session(&pool).await;
+
+    tokio::time::timeout(WAKE_LIMIT, listener.wait_for_rows())
+        .await
+        .expect("the listener gives up")
+        .expect_err("no connection can be opened");
+    proxy_task.abort();
 }

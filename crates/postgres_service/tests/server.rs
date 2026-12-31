@@ -484,6 +484,7 @@ async fn postgres_service_invalid_direct_database_url_exits_with_error(
             "invalid environment variable DATABASE_DIRECT_URL",
         ),
         (OsStr::new("not a url"), "relative URL without a base"),
+        (OsStr::new(""), "relative URL without a base"),
     ] {
         let (_port_socket, port) = reserve_port();
         let child = build_server_command(port, Some(&database_url), "127.0.0.1", &[])
@@ -503,6 +504,10 @@ async fn postgres_service_invalid_direct_database_url_exits_with_error(
             .read_to_string(&mut error_output)
             .expect("read the server's errors");
         assert!(error_output.contains(expected_error), "{error_output}");
+        assert!(
+            error_output.contains("DATABASE_DIRECT_URL"),
+            "{error_output}"
+        );
     }
 }
 
