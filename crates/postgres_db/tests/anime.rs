@@ -9,6 +9,7 @@ mod support;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use chrono::{DateTime, Utc};
 use echora_domain::{AnimeRelationType, EntityType, PageKey, Provider};
 use postgres_db::{
     AnimeRelationsAndGraphInput, EpisodeListEntry, EpisodeReference, PageSource, SaveAnimeInput,
@@ -21,8 +22,9 @@ use uuid::Uuid;
 use crate::support::{
     TestEventEncoder, build_anime_save, build_defined_term, build_full_anime_details,
     build_full_company, build_full_schedule_and_stats, build_full_source_material,
-    build_mal_relation, count_outbox_events, insert_unmerged_anime, link_mal_anime_pages,
-    read_row_versions, read_scan_counts, refuse_commits_after_update,
+    build_mal_page_key, build_mal_relation, count_outbox_events, insert_unmerged_anime,
+    link_mal_anime_pages, read_row_versions, read_scan_counts, refuse_commits_after_update,
+    store_page_body,
 };
 
 #[sqlx::test(migrations = "./migrations")]
@@ -520,7 +522,7 @@ async fn load_anime_lists_deleted_episodes_after_undeleted_ones_and_refuses_numb
 
 /// Every table a work's save writes, including the shared rows, graph edges and episodes it
 /// reaches.
-const WORK_SAVE_TABLES: [&str; 34] = [
+const WORK_SAVE_TABLES: [&str; 36] = [
     "anime",
     "anime_title",
     "anime_synonym",
@@ -537,6 +539,8 @@ const WORK_SAVE_TABLES: [&str; 34] = [
     "anime_streaming_source_subtitle_language",
     "anime_statistics",
     "anime_statistics_contextual_rank",
+    "provider_page_statistics_history",
+    "anime_score_history",
     "anime_broadcast",
     "anime_hiatus",
     "anime_related_anime",
@@ -569,11 +573,27 @@ fn count_row_changes(
     )
 }
 
+/// Stores a fetch of a work's MAL page, and returns the version the fetch leaves the work at.
+async fn store_work_page(pool: &PgPool, anime_id: Uuid, address: &str, body: &str) -> i64 {
+    store_page_body(
+        pool,
+        &build_mal_page_key(EntityType::Anime, address),
+        body.as_bytes().to_vec(),
+    )
+    .await;
+    sqlx::query_scalar("SELECT version FROM anime WHERE id = $1")
+        .bind(anime_id)
+        .fetch_one(pool)
+        .await
+        .expect("read the version")
+}
+
 async fn save_work_with_every_detail(pool: &PgPool) -> SaveAnimeInput {
     let sequel_id = insert_unmerged_anime(pool).await;
     link_mal_anime_pages(pool, sequel_id, &["2"]).await;
     let anime_id = insert_unmerged_anime(pool).await;
     link_mal_anime_pages(pool, anime_id, &["1"]).await;
+    let expected_version = store_work_page(pool, anime_id, "1", "first fetch").await;
 
     let mut episode = build_mal_episode(1, Some("1:1"));
     episode.list_entries.push(EpisodeListEntry {
@@ -584,7 +604,9 @@ async fn save_work_with_every_detail(pool: &PgPool) -> SaveAnimeInput {
         is_filler: Some(false),
         is_recap: Some(false),
     });
-    let mut anime_save = build_anime_save(anime_id, 1, "every-detail-v1", vec![episode]);
+    let mut anime_save =
+        build_anime_save(anime_id, expected_version, "every-detail-v1", vec![episode]);
+    anime_save.score_weighted = Some(8.75);
     anime_save.details = build_full_anime_details();
     anime_save
         .details
@@ -609,6 +631,8 @@ async fn save_work_with_every_detail(pool: &PgPool) -> SaveAnimeInput {
 #[sqlx::test(migrations = "./migrations")]
 async fn save_anime_changed_member_count_rewrites_only_its_statistics_row(pool: PgPool) {
     let mut anime_save = save_work_with_every_detail(&pool).await;
+    anime_save.expected_version =
+        store_work_page(&pool, anime_save.anime_id, "1", "second fetch").await;
     let before = read_row_versions(&pool, &WORK_SAVE_TABLES).await;
     for (table, row_versions) in &before {
         assert!(
@@ -628,7 +652,7 @@ async fn save_anime_changed_member_count_rewrites_only_its_statistics_row(pool: 
     for table in WORK_SAVE_TABLES {
         let expected_changes = match table {
             "anime" | "anime_statistics" => (1, 1),
-            "outbox" => (0, 1),
+            "provider_page_statistics_history" | "outbox" => (0, 1),
             _ => (0, 0),
         };
         assert_eq!(
@@ -647,6 +671,7 @@ async fn save_anime_changed_values_rewrite_only_their_rows_and_read_back(pool: P
     "every-detail-v2".clone_into(&mut anime_save.merged_record_hash);
     let details = &mut anime_save.details;
     "Cowboy Bebop (TV)".clone_into(&mut details.titles[0].title);
+    anime_save.score_mean = Some(8.6);
     let schedule = &mut anime_save.schedule_and_stats;
     schedule.external_sources[0].label = Some("Official Website".to_owned());
     schedule.streaming_sources[1].has_dub = Some(false);
@@ -681,7 +706,7 @@ async fn save_anime_changed_values_rewrite_only_their_rows_and_read_back(pool: P
             | "episode"
             | "episode_list_entry" => (1, 1),
             "anime_statistics_contextual_rank" => (2, 2),
-            "outbox" => (0, 1),
+            "anime_score_history" | "outbox" => (0, 1),
             _ => (0, 0),
         };
         assert_eq!(
@@ -799,4 +824,69 @@ async fn save_anime_failed_commit_leaves_no_outbox_event(pool: PgPool) {
         "{save_error}"
     );
     assert_eq!(count_outbox_events(&pool, anime_id).await, 0);
+}
+
+/// One `anime_score_history` row: its save's time, then the weighted, mean and median score.
+type ScoreHistoryRow = (DateTime<Utc>, Option<f64>, Option<f64>, Option<f64>);
+
+#[sqlx::test(migrations = "./migrations")]
+async fn save_anime_changed_own_score_adds_score_history_row(pool: PgPool) {
+    let anime_id = insert_unmerged_anime(&pool).await;
+    let saved_scores = [
+        (None, None, None),
+        (Some(8.61), Some(8.58), Some(8.6)),
+        (Some(8.61), Some(8.58), Some(8.6)),
+        (Some(8.612), Some(8.58), Some(8.6)),
+        (Some(8.63), Some(8.58), Some(8.6)),
+        (Some(8.63), Some(8.59), Some(8.6)),
+        (Some(8.63), Some(8.59), Some(8.65)),
+        (None, Some(8.59), Some(8.65)),
+        (None, None, None),
+    ];
+    let mut stored_version = 1;
+    let mut updated_times = Vec::with_capacity(saved_scores.len());
+    for (score_weighted, score_mean, score_median) in saved_scores {
+        let anime_save = SaveAnimeInput {
+            score_weighted,
+            score_mean,
+            score_median,
+            ..build_anime_save(
+                anime_id,
+                stored_version,
+                &format!("work-v{stored_version}"),
+                Vec::new(),
+            )
+        };
+        stored_version = save_anime(&pool, &anime_save, &TestEventEncoder)
+            .await
+            .expect("the score saves")
+            .version;
+        let updated_at: DateTime<Utc> =
+            sqlx::query_scalar("SELECT updated_at FROM anime WHERE id = $1")
+                .bind(anime_id)
+                .fetch_one(&pool)
+                .await
+                .expect("read the save time");
+        updated_times.push(updated_at);
+    }
+
+    let score_history: Vec<ScoreHistoryRow> = sqlx::query_as(
+        "SELECT recorded_at, score_weighted::float8, score_mean::float8, score_median::float8
+             FROM anime_score_history WHERE anime_id = $1 ORDER BY recorded_at",
+    )
+    .bind(anime_id)
+    .fetch_all(&pool)
+    .await
+    .expect("read the score history");
+    assert_eq!(
+        score_history,
+        vec![
+            (updated_times[1], Some(8.61), Some(8.58), Some(8.6)),
+            (updated_times[4], Some(8.63), Some(8.58), Some(8.6)),
+            (updated_times[5], Some(8.63), Some(8.59), Some(8.6)),
+            (updated_times[6], Some(8.63), Some(8.59), Some(8.65)),
+            (updated_times[7], None, Some(8.59), Some(8.65)),
+            (updated_times[8], None, None, None),
+        ]
+    );
 }

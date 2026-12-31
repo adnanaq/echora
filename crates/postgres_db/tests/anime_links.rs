@@ -4802,3 +4802,72 @@ async fn source_page_change_naming_character_reads_transaction_time_once(pool: P
         );
     }
 }
+
+#[sqlx::test(migrations = "./migrations")]
+async fn relink_pages_rename_moves_statistics_history_and_keeps_new_page_rows(pool: PgPool) {
+    let first_work_id = insert_unmerged_anime(&pool).await;
+    let second_work_id = insert_unmerged_anime(&pool).await;
+    for statement in [
+        "INSERT INTO provider_page (provider, entity_type, address) VALUES
+             ('anime_planet', 'anime', 'old-slug'), ('anime_planet', 'anime', 'other-old')",
+        "INSERT INTO provider_page_statistics_history
+             (provider, entity_type, address, fetched_at, score, scored_by, members, favorites,
+              rank, popularity)
+         VALUES
+             ('anime_planet', 'anime', 'old-slug', '2026-01-01', 8.11, 1, 2, 3, 4, 5),
+             ('anime_planet', 'anime', 'old-slug', '2026-01-02', 8.12, 1, 2, 3, 4, 5),
+             ('anime_planet', 'anime', 'new-slug', '2026-01-02', 8.99, 9, 9, 9, 9, 9),
+             ('anime_planet', 'anime', 'other-old', '2026-01-03', NULL, NULL, 7, NULL, NULL, NULL),
+             ('anime_planet', 'character', 'old-slug', '2026-01-04', 1, 1, 1, 1, 1, 1),
+             ('kitsu', 'anime', 'old-slug', '2026-01-05', 2, 2, 2, 2, 2, 2)",
+    ] {
+        sqlx::raw_sql(statement)
+            .execute(&pool)
+            .await
+            .expect("store the pages and their history");
+    }
+    for (anime_id, address) in [(first_work_id, "old-slug"), (second_work_id, "other-old")] {
+        sqlx::query(
+            "INSERT INTO anime_source (anime_id, provider, address)
+             VALUES ($1, 'anime_planet', $2)",
+        )
+        .bind(anime_id)
+        .bind(address)
+        .execute(&pool)
+        .await
+        .expect("link the page");
+    }
+    let page_renames =
+        [("old-slug", "new-slug"), ("other-old", "other-new")].map(|(old_address, new_address)| {
+            PageRenameInput {
+                old_page_key: build_page_key(Provider::AnimePlanet, EntityType::Anime, old_address),
+                new_page_key: build_page_key(Provider::AnimePlanet, EntityType::Anime, new_address),
+            }
+        });
+
+    for attempt in ["rename", "retry"] {
+        relink_pages(&pool, &[], &page_renames, &[], None, &TestEventEncoder)
+            .await
+            .expect(attempt);
+        let stored_history: Vec<String> = sqlx::query_scalar(
+            "SELECT concat_ws(' ', provider, entity_type, address, to_char(fetched_at, 'DD'),
+                              score, scored_by, members, favorites, rank, popularity)
+             FROM provider_page_statistics_history
+             ORDER BY fetched_at",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("read the history");
+        assert_eq!(
+            stored_history,
+            [
+                "anime_planet anime new-slug 01 8.11 1 2 3 4 5",
+                "anime_planet anime new-slug 02 8.99 9 9 9 9 9",
+                "anime_planet anime other-new 03 7",
+                "anime_planet character old-slug 04 1.00 1 1 1 1 1",
+                "kitsu anime old-slug 05 2.00 2 2 2 2 2",
+            ],
+            "{attempt}"
+        );
+    }
+}
