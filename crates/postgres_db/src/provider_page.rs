@@ -1,20 +1,27 @@
-//! Provider page storage, response compression, and dead-page tracking.
+//! Provider page storage, body compression and decompression, and dead-page tracking.
 
 use std::collections::{BTreeMap, HashSet};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
+use std::num::NonZero;
+use std::sync::LazyLock;
+use std::{panic, thread};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use echora_domain::{ApprovalKind, EntityType, KeyError, PageKey};
 use flate2::Compression;
+use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use sha2::{Digest as _, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
+use tokio::sync::Semaphore;
+use tokio::task::spawn_blocking;
 use tracing::Level;
 
 use url::Url;
 use uuid::Uuid;
 
 use crate::Error;
+use crate::anime::LoadedSourcePage;
 use crate::approval::ApprovalDecision;
 use crate::error::ErrorKind;
 
@@ -39,6 +46,13 @@ const MAX_FETCH_CLOCK_AHEAD: TimeDelta = TimeDelta::minutes(5);
 /// limit, or a body `StorePage` accepted could never be loaded again. Every load holds each of
 /// its bodies in memory, so a higher value also raises the memory one load can use.
 pub const MAX_PAGE_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Limits how many page body jobs run at once to the number of CPUs.
+///
+/// The jobs only compute, so more of them would share the same CPUs and hold more bodies in
+/// memory. Tokio's own limit of 512 blocking threads is far too high for that.
+static PAGE_BODY_JOBS: LazyLock<Semaphore> =
+    LazyLock::new(|| Semaphore::new(thread::available_parallelism().map_or(1, NonZero::get)));
 
 /// A provider page with its URL.
 ///
@@ -387,18 +401,29 @@ struct ExistingPageRow {
     fetch_failed_at: Option<DateTime<Utc>>,
 }
 
+/// A page response with its body compressed, as `provider_page_response` stores it.
 #[derive(Debug)]
-struct PreparedResponse {
-    request_name: String,
-    content_type: String,
-    compressed_body: Vec<u8>,
+pub(crate) struct CompressedResponse {
+    pub(crate) request_name: String,
+    pub(crate) content_type: String,
+    pub(crate) compressed_body: Vec<u8>,
+}
+
+/// A stored page read inside a transaction, for [`decompress_pages`] once that has ended.
+#[derive(Debug)]
+pub(crate) struct CompressedPage {
+    pub(crate) page_key: PageKey,
+    pub(crate) fetched_at: DateTime<Utc>,
+    pub(crate) is_dead: bool,
+    pub(crate) is_not_found: bool,
+    pub(crate) responses: Vec<CompressedResponse>,
 }
 
 #[derive(Debug)]
 enum PreparedOutcome {
     Success {
         responses_hash: String,
-        responses: Vec<PreparedResponse>,
+        responses: Vec<CompressedResponse>,
     },
     NotFound {
         require_review: bool,
@@ -468,13 +493,119 @@ fn compress_body(body: &[u8]) -> Vec<u8> {
         .expect("gzip encoder finishing into memory cannot fail")
 }
 
-/// Checks a fetch outcome and compresses its responses before the transaction opens.
+/// Decompresses the stored gzip body of response `request_name` of page `page_key`.
+///
+/// # Errors
+///
+/// Returns a corrupt-data error naming the response and the page when the body is not valid
+/// gzip or decompresses to more than [`MAX_PAGE_BODY_BYTES`].
+fn decompress_body(
+    compressed_body: &[u8],
+    request_name: &str,
+    page_key: &PageKey,
+) -> Result<Vec<u8>, Error> {
+    let name_body = || format!("body of response {request_name:?} of page {page_key}");
+    let mut body = Vec::new();
+    // One byte past the limit tells a body over it from one exactly at it.
+    GzDecoder::new(compressed_body)
+        .take(MAX_PAGE_BODY_BYTES as u64 + 1)
+        .read_to_end(&mut body)
+        .map_err(|err| Error::corrupt_data_with_source(name_body(), err))?;
+    if body.len() > MAX_PAGE_BODY_BYTES {
+        return Err(Error::corrupt_data_with_source(
+            name_body(),
+            format!("decompresses to more than {MAX_PAGE_BODY_BYTES} bytes"),
+        ));
+    }
+    Ok(body)
+}
+
+/// Runs `job` on a blocking thread once `job_permits` has a permit free.
+///
+/// A blocking job cannot be stopped once it runs, so it holds its permit itself. A caller that
+/// gives up, such as a request past its time limit, then never lets another job start early.
+///
+/// # Panics
+///
+/// Panics when `job` panics, with the same payload.
+#[expect(
+    clippy::expect_used,
+    reason = "acquire fails only on a closed semaphore, and none is ever closed"
+)]
+async fn run_page_body_job<JobOutput: Send + 'static>(
+    job_permits: &'static Semaphore,
+    job: impl FnOnce() -> JobOutput + Send + 'static,
+) -> JobOutput {
+    let permit = job_permits
+        .acquire()
+        .await
+        .expect("the semaphore of page body jobs is never closed");
+    let job_handle = spawn_blocking(move || {
+        let _permit = permit;
+        job()
+    });
+    match job_handle.await {
+        Ok(job_output) => job_output,
+        // Nothing aborts the job, so it can only have panicked.
+        Err(join_error) => panic::resume_unwind(join_error.into_panic()),
+    }
+}
+
+/// Decompresses the responses of `pages`, keeping the order of the pages and their responses.
+///
+/// Call it after the transaction that read the pages has ended, so no connection waits for it.
+///
+/// # Errors
+///
+/// Returns a corrupt-data error naming the response and the page when a body is not valid gzip
+/// or decompresses to more than [`MAX_PAGE_BODY_BYTES`].
+pub(crate) async fn decompress_pages(
+    pages: Vec<CompressedPage>,
+) -> Result<Vec<LoadedSourcePage>, Error> {
+    run_page_body_job(&PAGE_BODY_JOBS, move || {
+        pages.into_iter().map(decompress_page).collect()
+    })
+    .await
+}
+
+/// Decompresses the responses of one page.
+///
+/// # Errors
+///
+/// Returns a corrupt-data error when a body cannot be decompressed.
+fn decompress_page(page: CompressedPage) -> Result<LoadedSourcePage, Error> {
+    let responses = page
+        .responses
+        .into_iter()
+        .map(|response| {
+            let body = decompress_body(
+                &response.compressed_body,
+                &response.request_name,
+                &page.page_key,
+            )?;
+            Ok(PageResponse {
+                request_name: response.request_name,
+                content_type: response.content_type,
+                body,
+            })
+        })
+        .collect::<Result<_, Error>>()?;
+    Ok(LoadedSourcePage {
+        page_key: page.page_key,
+        fetched_at: page.fetched_at,
+        is_dead: page.is_dead,
+        is_not_found: page.is_not_found,
+        responses,
+    })
+}
+
+/// Checks a fetch outcome, then hashes and compresses its responses.
 ///
 /// # Errors
 ///
 /// Returns an invalid-argument error for a successful fetch with no responses, a blank
 /// request name or content type, or a repeated request name.
-fn prepare_outcome(outcome: FetchOutcome) -> Result<PreparedOutcome, Error> {
+async fn prepare_outcome(outcome: FetchOutcome) -> Result<PreparedOutcome, Error> {
     match outcome {
         FetchOutcome::Success { responses } => {
             if responses.is_empty() {
@@ -498,20 +629,23 @@ fn prepare_outcome(outcome: FetchOutcome) -> Result<PreparedOutcome, Error> {
                 }
             }
 
-            let responses_hash = compute_responses_hash(&responses);
-            let prepared_responses = responses
-                .into_iter()
-                .map(|response| PreparedResponse {
-                    compressed_body: compress_body(&response.body),
-                    request_name: response.request_name,
-                    content_type: response.content_type,
-                })
-                .collect();
-
-            Ok(PreparedOutcome::Success {
-                responses_hash,
-                responses: prepared_responses,
+            let prepared_success = run_page_body_job(&PAGE_BODY_JOBS, move || {
+                let responses_hash = compute_responses_hash(&responses);
+                let compressed_responses = responses
+                    .into_iter()
+                    .map(|response| CompressedResponse {
+                        compressed_body: compress_body(&response.body),
+                        request_name: response.request_name,
+                        content_type: response.content_type,
+                    })
+                    .collect();
+                PreparedOutcome::Success {
+                    responses_hash,
+                    responses: compressed_responses,
+                }
             })
+            .await;
+            Ok(prepared_success)
         }
         FetchOutcome::NotFound { require_review } => {
             Ok(PreparedOutcome::NotFound { require_review })
@@ -577,7 +711,7 @@ pub async fn record_page_observation(
     pool: &PgPool,
     observation: PageObservation,
 ) -> Result<RecordOutcome, Error> {
-    let prepared_outcome = prepare_outcome(observation.outcome)?;
+    let prepared_outcome = prepare_outcome(observation.outcome).await?;
 
     let mut tx = pool.begin().await?;
     let transaction_time = crate::read_transaction_time(&mut tx).await?;
@@ -993,7 +1127,7 @@ async fn record_success(
     page_key: &PageKey,
     observed_at: DateTime<Utc>,
     responses_hash: &str,
-    responses: Vec<PreparedResponse>,
+    responses: Vec<CompressedResponse>,
     existing_page: Option<&ExistingPageRow>,
 ) -> Result<RecordOutcome, Error> {
     let responses_changed =
@@ -1082,9 +1216,22 @@ async fn record_success(
 
 #[cfg(test)]
 mod tests {
+    use std::pin::pin;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
     use echora_domain::Provider;
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+    use tokio::time::timeout;
 
     use super::*;
+    use crate::{load_anime, load_character, load_episode};
+
+    /// Long enough for a load to reach its wait for a permit, and for a blocked call to show.
+    const BLOCKED_WAIT: Duration = Duration::from_secs(1);
+
+    /// Far longer than a call that is not blocked ever takes.
+    const UNBLOCKED_LIMIT: Duration = Duration::from_secs(30);
 
     #[test]
     fn collect_named_page_details_keeps_longest_url_first_title_and_skips_empty_pages() {
@@ -1164,8 +1311,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn prepare_outcome_success_invalid_responses_returns_invalid_argument() {
+    #[tokio::test]
+    async fn prepare_outcome_success_invalid_responses_returns_invalid_argument() {
         let main_response = PageResponse {
             request_name: "main".to_owned(),
             content_type: "application/json".to_owned(),
@@ -1186,9 +1333,10 @@ mod tests {
             vec![untyped_response],
             vec![main_response.clone(), main_response],
         ] {
-            let prepare_error = (prepare_outcome(FetchOutcome::Success {
+            let prepare_error = prepare_outcome(FetchOutcome::Success {
                 responses: invalid_responses,
-            }))
+            })
+            .await
             .expect_err("invalid responses must be refused");
             assert!(prepare_error.is_invalid_argument());
         }
@@ -1248,5 +1396,163 @@ mod tests {
             base_timestamp + TimeDelta::hours(5),
         ));
         assert!(!is_stale_observation(None, base_timestamp));
+    }
+
+    fn build_page_key() -> PageKey {
+        PageKey::new(Provider::Mal, EntityType::Anime, "21").expect("valid page key")
+    }
+
+    #[test]
+    fn decompress_body_damaged_gzip_returns_corrupt_data_keeping_decoder_error() {
+        let compressed_body = compress_body(b"{\"mal_id\":21}");
+        assert_eq!(
+            decompress_body(&compressed_body, "main", &build_page_key())
+                .ok()
+                .as_deref(),
+            Some(b"{\"mal_id\":21}".as_slice())
+        );
+
+        let truncated_body = &compressed_body[..compressed_body.len() - 1];
+        let mut wrong_checksum = compressed_body.clone();
+        let checksum_start = wrong_checksum.len() - 8;
+        wrong_checksum[checksum_start] ^= 0xff;
+        for damaged_body in [b"not-gzip".as_slice(), b"", truncated_body, &wrong_checksum] {
+            let decode_error = decompress_body(damaged_body, "main", &build_page_key())
+                .expect_err("the body is damaged");
+            assert!(decode_error.is_corrupt_data(), "{damaged_body:?}");
+            assert!(decode_error.to_string().starts_with(
+                "corrupt stored data: body of response \"main\" of page mal:anime:21: "
+            ));
+            assert!(
+                std::error::Error::source(&decode_error)
+                    .is_some_and(<dyn std::error::Error>::is::<std::io::Error>)
+            );
+        }
+    }
+
+    #[test]
+    fn decompress_body_size_limit_accepts_body_at_limit_and_refuses_one_byte_more() {
+        let mut body = vec![0; MAX_PAGE_BODY_BYTES];
+        let decompressed_body = decompress_body(&compress_body(&body), "main", &build_page_key())
+            .expect("a body at the limit loads");
+        assert!(
+            decompressed_body == body,
+            "the body came back changed, with {} bytes",
+            decompressed_body.len()
+        );
+
+        body.push(0);
+        let size_error = decompress_body(&compress_body(&body), "main", &build_page_key())
+            .expect_err("the body is one byte too large");
+        assert!(size_error.is_corrupt_data(), "{size_error}");
+        assert!(
+            size_error.to_string().starts_with(
+                "corrupt stored data: body of response \"main\" of page mal:anime:21: \
+                 decompresses to more than 67108864 bytes"
+            ),
+            "{size_error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_page_body_job_dropped_caller_keeps_permit_until_job_ends() {
+        let job_permits: &'static Semaphore = Box::leak(Box::new(Semaphore::new(1)));
+        let (started_sender, started_receiver) = tokio::sync::oneshot::channel();
+        let (release_sender, release_receiver) = mpsc::channel::<()>();
+        let first_caller = tokio::spawn(run_page_body_job(job_permits, move || {
+            started_sender.send(()).expect("the test waits for the job");
+            release_receiver.recv().expect("the test releases the job");
+        }));
+        started_receiver.await.expect("the first job starts");
+        first_caller.abort();
+        assert!(
+            first_caller
+                .await
+                .expect_err("the caller is aborted")
+                .is_cancelled()
+        );
+
+        let mut second_job = pin!(run_page_body_job(job_permits, || "second"));
+        timeout(BLOCKED_WAIT, &mut second_job)
+            .await
+            .expect_err("the first job still holds the only permit");
+
+        release_sender.send(()).expect("the first job still runs");
+        let second_output = timeout(UNBLOCKED_LIMIT, second_job)
+            .await
+            .expect("the first job gave its permit back");
+        assert_eq!(second_output, "second");
+    }
+
+    #[tokio::test]
+    async fn run_page_body_job_panicking_job_panics_in_caller_and_returns_permit() {
+        let job_permits: &'static Semaphore = Box::leak(Box::new(Semaphore::new(1)));
+        let caller_error = tokio::spawn(run_page_body_job(job_permits, || {
+            panic!("the encoder failed");
+        }))
+        .await
+        .expect_err("the job panics");
+
+        let panic_payload = caller_error.into_panic();
+        assert_eq!(
+            panic_payload.downcast_ref::<&str>(),
+            Some(&"the encoder failed")
+        );
+        assert_eq!(job_permits.available_permits(), 1);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn load_entity_waiting_to_decompress_holds_no_connection(
+        pool_options: PgPoolOptions,
+        connect_options: PgConnectOptions,
+    ) {
+        let pool = pool_options
+            .max_connections(1)
+            .connect_with(connect_options)
+            .await
+            .expect("connect a pool of one connection");
+        let entity_id = Uuid::now_v7();
+        for setup in [
+            "INSERT INTO anime (id) VALUES ($1)",
+            "INSERT INTO character (id, name) VALUES ($1, 'Luffy')",
+            "INSERT INTO episode (id, anime_id, episode_number) VALUES ($1, $1, 1)",
+        ] {
+            sqlx::query(setup)
+                .bind(entity_id)
+                .execute(&pool)
+                .await
+                .expect("insert the entity");
+        }
+
+        let job_permit_count = thread::available_parallelism().map_or(1, NonZero::get);
+        let held_permits = PAGE_BODY_JOBS
+            .acquire_many(u32::try_from(job_permit_count).expect("a CPU count fits"))
+            .await
+            .expect("the semaphore is open");
+        let mut loads = pin!(async {
+            tokio::join!(
+                load_anime(&pool, entity_id),
+                load_episode(&pool, entity_id),
+                load_character(&pool, entity_id),
+            )
+        });
+        timeout(BLOCKED_WAIT, &mut loads)
+            .await
+            .expect_err("every load waits for a permit");
+
+        let answer: i32 = timeout(
+            UNBLOCKED_LIMIT,
+            sqlx::query_scalar("SELECT 1").fetch_one(&pool),
+        )
+        .await
+        .expect("the only connection is free")
+        .expect("query while the loads wait");
+        assert_eq!(answer, 1);
+
+        drop(held_permits);
+        let (anime_outcome, episode_outcome, character_outcome) = loads.await;
+        assert_eq!(anime_outcome.expect("load the work").version, 1);
+        assert_eq!(episode_outcome.expect("load the episode").version, 1);
+        assert_eq!(character_outcome.expect("load the character").version, 1);
     }
 }

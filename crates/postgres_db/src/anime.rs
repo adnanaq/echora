@@ -1,15 +1,12 @@
 //! Work loading and version-checked saving, with the save's outbox events.
 
 use std::collections::HashMap;
-use std::fmt;
-use std::io::Read as _;
 
 use chrono::{DateTime, Utc};
 use echora_domain::{
     AnimeRating, AnimeSeason, AnimeStatus, AnimeType, CatalogueChange, EntityType, PageKey,
     Provider, SourceMaterialType,
 };
-use flate2::read::GzDecoder;
 use sqlx::{PgPool, Postgres, Transaction};
 use tracing::Level;
 use uuid::Uuid;
@@ -23,7 +20,8 @@ use crate::episode_sync::{
 use crate::error::ErrorKind;
 use crate::outbox::{EventEncoder, OutboxEvent, insert_outbox_events};
 use crate::provider_page::{
-    MAX_PAGE_BODY_BYTES, record_page_sources, record_referenced_page_sources,
+    CompressedPage, CompressedResponse, decompress_pages, record_page_sources,
+    record_referenced_page_sources,
 };
 use crate::{
     AnimeDetailsInput, AnimeRelationsAndGraphInput, AnimeScheduleAndStatsInput, EpisodeReference,
@@ -226,7 +224,7 @@ pub async fn load_anime(pool: &PgPool, anime_id: Uuid) -> Result<LoadAnimeOutcom
 
     Ok(LoadAnimeOutcome {
         version,
-        source_pages,
+        source_pages: decompress_pages(source_pages).await?,
         partial_source_pages,
         corrections,
         known_episodes,
@@ -240,11 +238,11 @@ pub async fn load_anime(pool: &PgPool, anime_id: Uuid) -> Result<LoadAnimeOutcom
 /// # Errors
 ///
 /// Returns a database error when a query fails, or a corrupt-data error when a stored page key
-/// no longer passes validation or a stored body cannot be decompressed.
+/// no longer passes validation.
 async fn load_linked_pages(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-) -> Result<(Vec<LoadedSourcePage>, Vec<PageKey>), Error> {
+) -> Result<(Vec<CompressedPage>, Vec<PageKey>), Error> {
     let source_rows = sqlx::query!(
         r#"
         SELECT
@@ -281,7 +279,7 @@ async fn load_linked_pages(
         let responses = responses_by_page
             .remove(&(row.provider, row.entity_type, row.address))
             .unwrap_or_default();
-        source_pages.push(LoadedSourcePage {
+        source_pages.push(CompressedPage {
             page_key,
             fetched_at,
             is_dead: row.is_dead,
@@ -319,16 +317,16 @@ async fn load_linked_pages(
     Ok((source_pages, partial_source_pages))
 }
 
-/// Loads the decompressed responses of a work's source pages, grouped by page.
+/// Loads the compressed responses of a work's source pages, grouped by page.
 ///
 /// # Errors
 ///
 /// Returns a database error when the query fails, or a corrupt-data error when a stored page's
-/// provider or entity type is unknown or a stored body cannot be decompressed.
+/// provider or entity type is unknown.
 async fn load_source_responses_by_page(
     tx: &mut Transaction<'_, Postgres>,
     anime_id: Uuid,
-) -> Result<HashMap<(Provider, EntityType, String), Vec<PageResponse>>, Error> {
+) -> Result<HashMap<(Provider, EntityType, String), Vec<CompressedResponse>>, Error> {
     let response_rows = sqlx::query!(
         r#"
         SELECT
@@ -357,21 +355,16 @@ async fn load_source_responses_by_page(
         )
     })?;
 
-    let mut responses_by_page: HashMap<(Provider, EntityType, String), Vec<PageResponse>> =
+    let mut responses_by_page: HashMap<(Provider, EntityType, String), Vec<CompressedResponse>> =
         HashMap::new();
     for row in response_rows {
-        let body = decompress_body(
-            &row.body,
-            &row.request_name,
-            format_args!("{}:anime:{}", row.provider, row.address),
-        )?;
         responses_by_page
             .entry((row.provider, row.entity_type, row.address))
             .or_default()
-            .push(PageResponse {
+            .push(CompressedResponse {
                 request_name: row.request_name,
                 content_type: row.content_type,
-                body,
+                compressed_body: row.body,
             });
     }
     Ok(responses_by_page)
@@ -831,37 +824,8 @@ fn validate_save_input(input: &SaveAnimeInput) -> Result<(), Error> {
     Ok(())
 }
 
-/// Decompresses the stored gzip body of response `request_name` of page `page_key`.
-///
-/// # Errors
-///
-/// Returns a corrupt-data error naming the response and the page when the body is not valid
-/// gzip or decompresses to more than [`MAX_PAGE_BODY_BYTES`].
-pub(crate) fn decompress_body(
-    compressed: &[u8],
-    request_name: &str,
-    page_key: impl fmt::Display,
-) -> Result<Vec<u8>, Error> {
-    let name_body = || format!("body of response {request_name:?} of page {page_key}");
-    let mut body = Vec::new();
-    // One byte past the limit tells a body over it from one exactly at it.
-    GzDecoder::new(compressed)
-        .take(MAX_PAGE_BODY_BYTES as u64 + 1)
-        .read_to_end(&mut body)
-        .map_err(|err| Error::corrupt_data_with_source(name_body(), err))?;
-    if body.len() > MAX_PAGE_BODY_BYTES {
-        return Err(Error::corrupt_data_with_source(
-            name_body(),
-            format!("decompresses to more than {MAX_PAGE_BODY_BYTES} bytes"),
-        ));
-    }
-    Ok(body)
-}
-
 #[cfg(test)]
 mod tests {
-    use std::io::Write as _;
-
     use super::*;
     use crate::provider_page::{
         FetchOutcome, PageObservation, PageResponse, record_page_observation,
@@ -871,8 +835,6 @@ mod tests {
     use echora_domain::AnimeImageType;
     use echora_protos::events_proto::v1::{AnimeStatusChangedNotification, CatalogueEvent};
     use echora_protos::shared_proto::v1::AnimeStatus as ProtoAnimeStatus;
-    use flate2::Compression;
-    use flate2::write::GzEncoder;
     use prost::Message as _;
 
     fn sample_save_input(anime_id: Uuid, expected_version: i64) -> SaveAnimeInput {
@@ -1035,67 +997,6 @@ mod tests {
                 "{unknown_status:?}"
             );
         }
-    }
-
-    #[test]
-    fn decompress_body_damaged_gzip_returns_corrupt_data_keeping_decoder_error() {
-        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-        encoder
-            .write_all(b"{\"mal_id\":21}")
-            .expect("compress the body");
-        let compressed = encoder.finish().expect("finish the body");
-        assert_eq!(
-            decompress_body(&compressed, "main", "mal:anime:21")
-                .ok()
-                .as_deref(),
-            Some(b"{\"mal_id\":21}".as_slice())
-        );
-
-        let truncated = &compressed[..compressed.len() - 1];
-        let mut wrong_checksum = compressed.clone();
-        let checksum_start = wrong_checksum.len() - 8;
-        wrong_checksum[checksum_start] ^= 0xff;
-        for damaged_body in [b"not-gzip".as_slice(), b"", truncated, &wrong_checksum] {
-            let decode_error = decompress_body(damaged_body, "main", "mal:anime:21")
-                .expect_err("the body is damaged");
-            assert!(decode_error.is_corrupt_data(), "{damaged_body:?}");
-            assert!(decode_error.to_string().starts_with(
-                "corrupt stored data: body of response \"main\" of page mal:anime:21: "
-            ));
-            assert!(
-                std::error::Error::source(&decode_error)
-                    .is_some_and(<dyn std::error::Error>::is::<std::io::Error>)
-            );
-        }
-    }
-
-    #[test]
-    fn decompress_body_size_limit_accepts_body_at_limit_and_refuses_one_byte_more() {
-        let compress_zeros = |byte_count| {
-            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-            encoder
-                .write_all(&vec![0; byte_count])
-                .expect("compress the body");
-            encoder.finish().expect("finish the body")
-        };
-        let decompressed_body =
-            decompress_body(&compress_zeros(MAX_PAGE_BODY_BYTES), "main", "mal:anime:21")
-                .expect("a body at the limit loads");
-        assert_eq!(decompressed_body.len(), MAX_PAGE_BODY_BYTES);
-
-        let size_error = decompress_body(
-            &compress_zeros(MAX_PAGE_BODY_BYTES + 1),
-            "main",
-            "mal:anime:21",
-        )
-        .expect_err("the body is one byte too large");
-        assert!(size_error.is_corrupt_data(), "{size_error}");
-        assert!(
-            size_error
-                .to_string()
-                .contains("decompresses to more than 67108864 bytes"),
-            "{size_error}"
-        );
     }
 
     #[sqlx::test]

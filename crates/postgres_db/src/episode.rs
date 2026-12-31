@@ -8,12 +8,15 @@ use sqlx::{PgPool, Postgres, Transaction};
 use tracing::Level;
 use uuid::Uuid;
 
-use crate::anime::{FieldCorrectionRecord, LoadedSourcePage, decompress_body};
+use crate::anime::{FieldCorrectionRecord, LoadedSourcePage};
 use crate::anime_details::sort_unique_strings;
 use crate::error::ErrorKind;
 use crate::outbox::{EventEncoder, OutboxEvent, insert_outbox_event, insert_outbox_events};
-use crate::provider_page::{record_page_sources, record_referenced_page_sources};
-use crate::{Error, PageResponse, PageSource};
+use crate::provider_page::{
+    CompressedPage, CompressedResponse, decompress_pages, record_page_sources,
+    record_referenced_page_sources,
+};
+use crate::{Error, PageSource};
 use crate::{begin_snapshot_transaction, read_transaction_time};
 
 /// Lowest episode score that `episode.score numeric(5, 2)` cannot store.
@@ -219,7 +222,7 @@ pub async fn load_episode(pool: &PgPool, episode_id: Uuid) -> Result<LoadEpisode
         version: episode_row.version,
         anime_id: episode_row.anime_id,
         episode_number: episode_row.episode_number,
-        source_pages,
+        source_pages: decompress_pages(source_pages).await?,
         corrections,
         list_entries,
     })
@@ -231,12 +234,12 @@ pub async fn load_episode(pool: &PgPool, episode_id: Uuid) -> Result<LoadEpisode
 ///
 /// # Errors
 ///
-/// Returns a database error when a query fails, or a corrupt-data error when a stored page
-/// key or body cannot be read.
+/// Returns a database error when a query fails, or a corrupt-data error when a stored page key
+/// cannot be read.
 async fn load_episode_pages(
     tx: &mut Transaction<'_, Postgres>,
     episode_id: Uuid,
-) -> Result<Vec<LoadedSourcePage>, Error> {
+) -> Result<Vec<CompressedPage>, Error> {
     let linked_rows = sqlx::query!(
         r#"
         SELECT
@@ -276,7 +279,7 @@ async fn load_episode_pages(
         let responses = responses_by_page
             .remove(&(row.provider, row.address))
             .unwrap_or_default();
-        pages.push(LoadedSourcePage {
+        pages.push(CompressedPage {
             page_key,
             fetched_at,
             is_dead: row.is_dead,
@@ -288,16 +291,16 @@ async fn load_episode_pages(
     Ok(pages)
 }
 
-/// Loads the decompressed responses of an episode's pages, grouped by page.
+/// Loads the compressed responses of an episode's pages, grouped by page.
 ///
 /// # Errors
 ///
 /// Returns a database error when the query fails, or a corrupt-data error when a stored page's
-/// provider or entity type is unknown or a stored body cannot be decompressed.
+/// provider or entity type is unknown.
 async fn load_episode_responses_by_page(
     tx: &mut Transaction<'_, Postgres>,
     episode_id: Uuid,
-) -> Result<HashMap<(Provider, String), Vec<PageResponse>>, Error> {
+) -> Result<HashMap<(Provider, String), Vec<CompressedResponse>>, Error> {
     let response_rows = sqlx::query!(
         r#"
         SELECT
@@ -325,20 +328,16 @@ async fn load_episode_responses_by_page(
         )
     })?;
 
-    let mut responses_by_page: HashMap<(Provider, String), Vec<PageResponse>> = HashMap::new();
+    let mut responses_by_page: HashMap<(Provider, String), Vec<CompressedResponse>> =
+        HashMap::new();
     for row in response_rows {
-        let body = decompress_body(
-            &row.body,
-            &row.request_name,
-            format_args!("{}:episode:{}", row.provider, row.address),
-        )?;
         responses_by_page
             .entry((row.provider, row.address))
             .or_default()
-            .push(PageResponse {
+            .push(CompressedResponse {
                 request_name: row.request_name,
                 content_type: row.content_type,
-                body,
+                compressed_body: row.body,
             });
     }
     Ok(responses_by_page)
@@ -1204,6 +1203,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+    use crate::PageResponse;
     use crate::episode_sync::{sync_anime_episodes, validate_anime_episode_references};
     use crate::provider_page::{FetchOutcome, PageObservation, record_page_observation};
     use crate::test_event_encoder::{TestEventEncoder, UncalledEventEncoder};
