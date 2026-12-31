@@ -27,7 +27,7 @@ use crate::{
     AnimeDetailsInput, AnimeRelationsAndGraphInput, AnimeScheduleAndStatsInput, EpisodeReference,
     Error, PageResponse, PageSource,
 };
-use crate::{begin_read_snapshot, read_transaction_time};
+use crate::{begin_snapshot_transaction, read_transaction_time};
 
 /// Minimum valid release year stored in `anime.year`.
 pub(crate) const MIN_ANIME_YEAR: i16 = 1900;
@@ -203,7 +203,7 @@ pub struct SaveAnimeOutcome {
 pub async fn load_anime(pool: &PgPool, anime_id: Uuid) -> Result<LoadAnimeOutcome, Error> {
     // Read version, linked page metadata, response bodies, and corrections from
     // one consistent snapshot so concurrent store_page calls cannot mix fields.
-    let mut tx = begin_read_snapshot(pool).await?;
+    let mut tx = begin_snapshot_transaction(pool).await?;
 
     let version = sqlx::query_scalar!(
         r#"

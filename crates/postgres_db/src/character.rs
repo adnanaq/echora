@@ -22,7 +22,7 @@ use crate::advisory_locks::LockMode;
 use crate::anime::{FieldCorrectionRecord, LoadedSourcePage, decompress_body};
 use crate::anime_details::sort_unique_strings;
 use crate::anime_relations::{SourceMaterialXref, lock_anime_pages, lock_source_material_xrefs};
-use crate::begin_read_snapshot;
+use crate::begin_snapshot_transaction;
 use crate::defined_term::{
     DefinedTerm, DefinedTermTable, build_defined_term_columns, upsert_defined_terms,
     validate_defined_terms,
@@ -167,7 +167,7 @@ pub async fn load_character(
     pool: &PgPool,
     character_id: Uuid,
 ) -> Result<LoadCharacterOutcome, Error> {
-    let mut tx = begin_read_snapshot(pool).await?;
+    let mut tx = begin_snapshot_transaction(pool).await?;
 
     let version = sqlx::query_scalar!(
         "SELECT version FROM character WHERE id = $1 AND deleted_at IS NULL",

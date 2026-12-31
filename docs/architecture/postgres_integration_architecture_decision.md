@@ -83,7 +83,7 @@ A read a visitor waits for gets its own time limit in the database, so a slow qu
 | Browse, filter facets, airing schedule | 450 ms |
 | Knowledge graph | 2 seconds |
 
-- Background callers, such as the comparison job, keep `begin_read_snapshot` with the limits every connection has. (ECHO-241)
+- Background callers, such as the comparison job, keep `begin_snapshot_transaction` with the limits every connection has. (ECHO-241)
 - A read stopped by its limit answers `DEADLINE_EXCEEDED`, and one that got no connection in time answers `UNAVAILABLE`. (ECHO-241)
 
 **Reads from a replica (later).** At launch every read goes to the primary database. Once a read replica exists, browse, list, typeahead and graph reads may use it. Every `Get*` method, `GetAnimeRedirect` among them, and `ListEntityVersions` always read the primary, so a caller never sees a state older than the event it is handling. (ECHO-273)

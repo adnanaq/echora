@@ -8,7 +8,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::error::ErrorKind;
-use crate::{CharacterAnime, DefinedTerm, Error, begin_read_snapshot};
+use crate::{CharacterAnime, DefinedTerm, Error, begin_snapshot_transaction};
 
 /// One work, manga or novel in a character's animeography or mangaography.
 ///
@@ -92,7 +92,7 @@ pub async fn read_visible_character(
     pool: &PgPool,
     character_id: Uuid,
 ) -> Result<VisibleCharacterRecord, Error> {
-    let mut tx = begin_read_snapshot(pool).await?;
+    let mut tx = begin_snapshot_transaction(pool).await?;
     let character_row = sqlx::query!(
         r#"
         SELECT id AS "id!", version AS "version!", next_refresh_at, name AS "name!",

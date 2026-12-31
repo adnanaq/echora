@@ -14,7 +14,7 @@ use crate::error::ErrorKind;
 use crate::outbox::{EventEncoder, OutboxEvent, insert_outbox_event, insert_outbox_events};
 use crate::provider_page::{record_page_sources, record_referenced_page_sources};
 use crate::{Error, PageResponse, PageSource};
-use crate::{begin_read_snapshot, read_transaction_time};
+use crate::{begin_snapshot_transaction, read_transaction_time};
 
 /// Lowest episode score that `episode.score numeric(5, 2)` cannot store.
 ///
@@ -196,7 +196,7 @@ pub struct MarkEpisodeAiredOutcome {
 /// [`Error::is_corrupt_data`] when a stored page key, provider or body cannot be read, or a
 /// database error when a query fails.
 pub async fn load_episode(pool: &PgPool, episode_id: Uuid) -> Result<LoadEpisodeOutcome, Error> {
-    let mut tx = begin_read_snapshot(pool).await?;
+    let mut tx = begin_snapshot_transaction(pool).await?;
 
     let episode_row = sqlx::query!(
         r#"

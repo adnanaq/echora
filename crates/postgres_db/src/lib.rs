@@ -270,7 +270,7 @@ pub async fn run_migrations(database_url: &str) -> Result<(), Error> {
 /// # Errors
 ///
 /// Returns a database error when no connection can be acquired or the transaction cannot begin.
-pub(crate) async fn begin_read_snapshot(
+pub(crate) async fn begin_snapshot_transaction(
     pool: &PgPool,
 ) -> Result<Transaction<'static, Postgres>, Error> {
     Ok(pool

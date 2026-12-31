@@ -21,7 +21,7 @@ use crate::{
     AnimeBroadcast, AnimeCompany, AnimeContextualRank, AnimeExternalSource, AnimeHiatus,
     AnimeImage, AnimeSourceMaterial, AnimeStatistics, AnimeStreamingSource, AnimeTheme,
     AnimeThemeSong, AnimeTitle, AnimeTrailer, CompanyXref, DefinedTerm, EpisodeRange, Error,
-    SourceMaterialXref, begin_read_snapshot,
+    SourceMaterialXref, begin_snapshot_transaction,
 };
 
 /// A related work that a work's own pages list, with its target page URLs.
@@ -190,7 +190,7 @@ pub async fn read_visible_anime(
     pool: &PgPool,
     anime_id: Uuid,
 ) -> Result<VisibleAnimeRecord, Error> {
-    let mut tx = begin_read_snapshot(pool).await?;
+    let mut tx = begin_snapshot_transaction(pool).await?;
     let work = sqlx::query!(
         r#"
         SELECT id AS "id!", version AS "version!", next_refresh_at,

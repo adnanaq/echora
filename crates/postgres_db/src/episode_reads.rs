@@ -8,7 +8,7 @@ use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::error::ErrorKind;
-use crate::{EpisodeStreaming, EpisodeTitle, Error, begin_read_snapshot};
+use crate::{EpisodeStreaming, EpisodeTitle, Error, begin_snapshot_transaction};
 
 /// Visible episode record returned by [`read_visible_episode`] and [`list_visible_episodes`].
 #[derive(Debug, Clone, PartialEq)]
@@ -127,7 +127,7 @@ pub async fn read_visible_episode(
     pool: &PgPool,
     episode_id: Uuid,
 ) -> Result<VisibleEpisodeRecord, Error> {
-    let mut tx = begin_read_snapshot(pool).await?;
+    let mut tx = begin_snapshot_transaction(pool).await?;
     let episode_row = sqlx::query_as!(
         EpisodeRow,
         r#"
@@ -172,7 +172,7 @@ pub async fn list_visible_episodes(
     pool: &PgPool,
     anime_id: Uuid,
 ) -> Result<Vec<VisibleEpisodeRecord>, Error> {
-    let mut tx = begin_read_snapshot(pool).await?;
+    let mut tx = begin_snapshot_transaction(pool).await?;
     let episode_rows = sqlx::query_as!(
         EpisodeRow,
         r#"
