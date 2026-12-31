@@ -10,16 +10,23 @@
 //! - [`mark_outbox_rows_published`] records the rows NATS confirmed;
 //! - [`record_outbox_publish_failures`] counts refused rows and parks those that reached the
 //!   limit, and [`release_outbox_claims`] hands back rows NATS could not be reached for.
+//!
+//! Each insert also notifies the sessions [`listen_for_outbox_rows`] opened, so a relay learns
+//! of new rows when their transaction commits.
 
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use echora_domain::{AnimeStatus, CatalogueChange, EntityType};
+use sqlx::postgres::PgListener;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 use crate::Error;
 use crate::error::ErrorKind;
+
+/// PostgreSQL notification channel that reports new outbox rows.
+const OUTBOX_CHANNEL: &str = "outbox";
 
 /// An event a write reports, before an [`EventEncoder`] turns it into a stored message.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,6 +188,36 @@ fn validate_claim_duration(claim_duration: Duration) -> Result<(), Error> {
         ))));
     }
     Ok(())
+}
+
+/// Opens a session that is notified whenever a transaction that wrote outbox rows commits.
+///
+/// The listener keeps one connection of `pool` for as long as it lives. A transaction sends one
+/// notification however many rows it wrote, and none when it rolls back. The notification has
+/// no payload, since a relay claims whatever is waiting.
+///
+/// Notifications sent while the connection is down are lost, so a caller also has to look for
+/// rows from time to time. `pool` must connect to PostgreSQL directly or through a pooler in
+/// session mode, since `PgBouncer`'s transaction mode does not support `LISTEN`.
+///
+/// # Examples
+///
+/// ```no_run
+/// # async fn example(pool: &sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> {
+/// let mut listener = postgres_db::listen_for_outbox_rows(pool).await?;
+/// let notification = listener.recv().await?;
+/// assert_eq!(notification.payload(), "");
+/// # Ok(())
+/// # }
+/// ```
+///
+/// # Errors
+///
+/// Returns a database error when `pool` has no free connection or the statement fails.
+pub async fn listen_for_outbox_rows(pool: &PgPool) -> Result<PgListener, Error> {
+    let mut listener = PgListener::connect_with(pool).await?;
+    listener.listen(OUTBOX_CHANNEL).await?;
+    Ok(listener)
 }
 
 /// Claims up to `row_limit` unpublished rows for `claim_duration` and returns them in ID order.
@@ -514,10 +551,12 @@ fn build_outbox_row(
     }
 }
 
-/// Inserts `outbox_rows` in one statement.
+/// Inserts `outbox_rows` and notifies the relays, in one statement.
 ///
 /// The relay publishes rows by ID, so the caller creates each `event_id` in the order the
-/// events are meant to go out. Nothing runs when `outbox_rows` is empty.
+/// events are meant to go out. PostgreSQL sends the notification when the transaction commits,
+/// and only once if the transaction inserts rows several times. Nothing runs when `outbox_rows`
+/// is empty.
 ///
 /// # Errors
 ///
@@ -540,10 +579,13 @@ async fn insert_outbox_rows(
         .collect();
     sqlx::query!(
         r#"
-        INSERT INTO outbox (id, subject, entity_id, version, payload, traceparent)
-        SELECT event.id, event.subject, event.entity_id, event.version, event.payload, $1
-        FROM UNNEST($2::uuid[], $3::text[], $4::uuid[], $5::int8[], $6::bytea[])
-          AS event(id, subject, entity_id, version, payload)
+        WITH inserted AS (
+            INSERT INTO outbox (id, subject, entity_id, version, payload, traceparent)
+            SELECT event.id, event.subject, event.entity_id, event.version, event.payload, $1
+            FROM UNNEST($2::uuid[], $3::text[], $4::uuid[], $5::int8[], $6::bytea[])
+              AS event(id, subject, entity_id, version, payload)
+        )
+        SELECT pg_notify($7, '')
         "#,
         traceparent,
         &event_ids,
@@ -551,8 +593,9 @@ async fn insert_outbox_rows(
         &entity_ids,
         &versions,
         &payloads as &[&[u8]],
+        OUTBOX_CHANNEL,
     )
-    .execute(&mut **tx)
+    .fetch_one(&mut **tx)
     .await?;
     Ok(())
 }
@@ -798,6 +841,51 @@ mod tests {
                 .await
                 .expect("count insert statements");
         assert_eq!(statement_count, 1);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn insert_outbox_events_notifies_once_per_commit_and_never_on_rollback(pool: PgPool) {
+        let mut listener = listen_for_outbox_rows(&pool).await.expect("listen");
+        let event = OutboxEvent::EntityChanged {
+            entity_type: EntityType::Anime,
+            catalogue_change: CatalogueChange::Updated,
+            entity_id: Uuid::now_v7(),
+            version: 1,
+            anime_id: None,
+        };
+        for is_committed in [false, true] {
+            let mut transaction = pool.begin().await.expect("begin transaction");
+            for _ in 0..3 {
+                insert_outbox_events(
+                    &mut transaction,
+                    &[event, event],
+                    DateTime::UNIX_EPOCH,
+                    None,
+                    &TestEventEncoder,
+                )
+                .await
+                .expect("insert events");
+            }
+            if is_committed {
+                transaction.commit().await.expect("commit events");
+            } else {
+                transaction.rollback().await.expect("roll back events");
+            }
+        }
+        // Notifications arrive in commit order, so this one ends the list.
+        sqlx::query("SELECT pg_notify($1, 'last')")
+            .bind(OUTBOX_CHANNEL)
+            .execute(&pool)
+            .await
+            .expect("send the last notification");
+
+        let mut payloads = Vec::new();
+        while payloads.last().is_none_or(|payload| payload != "last") {
+            let notification = listener.recv().await.expect("receive a notification");
+            payloads.push(notification.payload().to_owned());
+        }
+
+        assert_eq!(payloads, ["", "last"]);
     }
 
     #[sqlx::test(migrations = "./migrations")]

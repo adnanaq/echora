@@ -121,7 +121,8 @@ pub use error::Error;
 #[doc(inline)]
 pub use outbox::{
     ClaimedOutboxRow, EncodedEvent, EventEncoder, OutboxEvent, ParkedOutboxRow, claim_outbox_rows,
-    mark_outbox_rows_published, record_outbox_publish_failures, release_outbox_claims,
+    listen_for_outbox_rows, mark_outbox_rows_published, record_outbox_publish_failures,
+    release_outbox_claims,
 };
 #[cfg(feature = "test-util")]
 #[doc(inline)]

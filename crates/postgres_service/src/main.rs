@@ -1,5 +1,6 @@
 //! Entry point for the Echora PostgreSQL gRPC service.
 
+use std::env::VarError;
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -40,11 +41,11 @@ const STREAM_SETUP_RETRY_WAIT: Duration = Duration::from_secs(5);
 /// below PostgreSQL's `max_connections`, 100 by default.
 const REQUEST_CONNECTIONS: u32 = 10;
 
-/// Connections kept for the outbox relay, which runs one statement at a time.
+/// Connections kept for the outbox relay, one to listen for new rows and one for its statements.
 ///
 /// They are apart from [`REQUEST_CONNECTIONS`], so blocked requests never stop saved events
 /// from being published.
-const RELAY_CONNECTIONS: u32 = 1;
+const RELAY_CONNECTIONS: u32 = 2;
 
 /// Longest a request may take, from its headers to its answer.
 ///
@@ -77,12 +78,20 @@ async fn main() -> anyhow::Result<()> {
     let listen_addr = settings.postgres_service_addr()?;
     let database_url =
         std::env::var("DATABASE_URL").context("DATABASE_URL must be set for postgres_service")?;
+    // Migrations hold a session lock and the relay listens, and neither works through PgBouncer
+    // in transaction mode.
+    let direct_database_url = match std::env::var("DATABASE_DIRECT_URL") {
+        Err(VarError::NotPresent) => database_url.clone(),
+        configured_url => {
+            configured_url.context("invalid environment variable DATABASE_DIRECT_URL")?
+        }
+    };
     let interrupt_signal = signal(SignalKind::interrupt())?;
     let terminate_signal = signal(SignalKind::terminate())?;
 
-    run_migrations(&database_url).await?;
+    run_migrations(&direct_database_url).await?;
     let request_pool = connect_pool(&database_url, REQUEST_CONNECTIONS).await?;
-    let relay_pool = connect_pool(&database_url, RELAY_CONNECTIONS).await?;
+    let relay_pool = connect_pool(&direct_database_url, RELAY_CONNECTIONS).await?;
 
     // Reads and saves never wait for NATS, since saved rows wait in the outbox until it answers.
     // The connection lives as long as `event_bus`, and the streams are set up after every connect.

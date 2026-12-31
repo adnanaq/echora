@@ -8,7 +8,10 @@
     reason = "a failed setup step stops the test, as a test's own expect does"
 )]
 
+use std::ffi::OsStr;
+use std::io::Read as _;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::os::unix::ffi::OsStrExt as _;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -29,6 +32,7 @@ use tonic_health::pb::health_check_response::ServingStatus;
 use tonic_health::pb::health_client::HealthClient;
 use tonic_health::pb::{HealthCheckRequest, HealthCheckResponse};
 use tonic_prost::ProstCodec;
+use url::Url;
 use uuid::Uuid;
 
 /// Longest wait for the server to start or stop before the test fails.
@@ -127,6 +131,7 @@ fn build_server_command(
         .env("POSTGRES_SERVICE_PORT", port.to_string())
         .env("OTEL_ENABLED", "false")
         .env_remove("DATABASE_URL")
+        .env_remove("DATABASE_DIRECT_URL")
         .envs(settings.iter().copied());
     if let Some(url) = database_url {
         server_command.env("DATABASE_URL", url);
@@ -414,6 +419,91 @@ async fn postgres_service_startup_creates_streams_on_nats(
 
     send_signal(&server, "TERM");
     assert!(wait_for_exit(&mut server).success());
+}
+
+#[sqlx::test(migrations = false)]
+async fn postgres_service_direct_database_url_serves_migrations_and_relay(
+    pool_options: PgPoolOptions,
+    connect_options: PgConnectOptions,
+) {
+    // Migrations and the relay's claims fail on this address, so they must use the direct one.
+    let mut request_url = Url::parse(&build_database_url(&connect_options)).expect("parse the URL");
+    let mut direct_url = request_url.clone();
+    request_url
+        .query_pairs_mut()
+        .append_pair("application_name", "requests")
+        .append_pair("options", "-c default_transaction_read_only=on");
+    direct_url
+        .query_pairs_mut()
+        .append_pair("application_name", "direct");
+    let _streams_guard = NATS_STREAMS.lock().await;
+    let (_port_socket, port) = reserve_port();
+    let mut server = start_server_with_settings(
+        port,
+        Some(request_url.as_str()),
+        "127.0.0.1",
+        &[
+            ("NATS_URL", &read_nats_test_url()),
+            ("DATABASE_DIRECT_URL", direct_url.as_str()),
+        ],
+    );
+    wait_until_listening(&mut server, port);
+    let pool = pool_options
+        .connect_with(connect_options)
+        .await
+        .expect("connect to the test database");
+
+    let outbox_id = insert_updated_event(&pool).await;
+    wait_for_published_row(&pool, outbox_id).await;
+    let sessions: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT application_name, count(*) FROM pg_stat_activity
+         WHERE datname = current_database() AND application_name IN ('requests', 'direct')
+         GROUP BY application_name ORDER BY application_name",
+    )
+    .fetch_all(&pool)
+    .await
+    .expect("read the server's sessions");
+
+    send_signal(&server, "TERM");
+    assert!(wait_for_exit(&mut server).success());
+    assert_eq!(
+        sessions,
+        [("direct".to_owned(), 2), ("requests".to_owned(), 1)]
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn postgres_service_invalid_direct_database_url_exits_with_error(
+    _pool_options: PgPoolOptions,
+    connect_options: PgConnectOptions,
+) {
+    let database_url = build_database_url(&connect_options);
+    for (direct_url, expected_error) in [
+        (
+            OsStr::from_bytes(b"\xff"),
+            "invalid environment variable DATABASE_DIRECT_URL",
+        ),
+        (OsStr::new("not a url"), "relative URL without a base"),
+    ] {
+        let (_port_socket, port) = reserve_port();
+        let child = build_server_command(port, Some(&database_url), "127.0.0.1", &[])
+            .env("DATABASE_DIRECT_URL", direct_url)
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start postgres_service");
+        let mut server = ServerProcess { child };
+
+        assert!(!wait_for_exit(&mut server).success());
+        let mut error_output = String::new();
+        server
+            .child
+            .stderr
+            .take()
+            .expect("stderr is piped")
+            .read_to_string(&mut error_output)
+            .expect("read the server's errors");
+        assert!(error_output.contains(expected_error), "{error_output}");
+    }
 }
 
 #[sqlx::test(migrations = false)]
